@@ -3,6 +3,7 @@
 
 use rustterm::i18n::messages as i18n_key;
 mod components;
+pub mod jetbrains;
 pub mod metrics;
 pub mod popup;
 mod preferences;
@@ -14,7 +15,7 @@ pub use components::{
     dialog_surface, empty_state, feedback, form_row, panel_header, setting_row, toggle_row, toolbar,
 };
 pub use preferences::{preferences_item, preferences_layout, preferences_navigation};
-pub use theme::{Colors, colors, set_theme};
+pub use theme::{Colors, colors, is_light_theme, set_theme};
 
 pub use scroll_area::scrollable;
 pub use scrollbar::{
@@ -49,13 +50,23 @@ pub const SEARCH_HEIGHT: f32 = 30.0;
 // Keep enum, path lookup and embedded bytes in one catalog so a new icon cannot
 // be named without supplying the corresponding asset.
 macro_rules! icons {
-    ($($variant:ident => $file:literal),+ $(,)?) => {
+    ($($variant:ident => $file:literal $(for $ext:literal in $ink:ident)?),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Icon { $($variant),+ }
 
         impl Icon {
+            #[cfg(test)]
+            pub const FILE_EXTENSIONS: &[&str] = &[$($($ext,)?)+];
+
             pub const fn path(self) -> &'static str {
                 match self { $(Self::$variant => concat!("icons/", $file, ".svg")),+ }
+            }
+
+            pub fn for_file_extension(extension: &str, palette: &Colors) -> Option<(Self, u32)> {
+                match extension {
+                    $($( $ext => Some((Self::$variant, palette.$ink)), )?)+
+                    _ => None,
+                }
             }
         }
 
@@ -68,19 +79,19 @@ macro_rules! icons {
 icons! {
     Logo => "logo",
     Sidebar => "sidebar",
-    Terminal => "terminal",
+    Terminal => "terminal" for "sh" in success,
     Ssh => "ssh",
     Local => "local",
     Telnet => "telnet",
     Connections => "connections",
-    Database => "database",
+    Database => "database" for "db" in teal,
     Redis => "redis",
     Elasticsearch => "elasticsearch",
     Mysql => "mysql",
     ClickHouse => "clickhouse",
     Postgres => "postgres",
-    Sqlite => "sqlite",
-    Table => "table",
+    Sqlite => "sqlite" for "sqlite" in teal,
+    Table => "table" for "xlsx" in success,
     View => "view",
     Desktop => "desktop",
     Search => "search",
@@ -92,17 +103,81 @@ icons! {
     ChevronUp => "chevron-up",
     SplitHorizontal => "split-horizontal",
     SplitVertical => "split-vertical",
-    Settings => "settings",
+    Settings => "settings" for "ini" in accent,
     Shield => "shield",
     Folder => "folder",
     File => "file",
+    FileCode => "file-code",
+    FileText => "file-text" for "txt" in muted,
+    Archive => "archive" for "zip" in brand,
+    Image => "image" for "jpeg" in pink,
+    // Seti UI 2d6c5e68, fitted to the 16px grid. See LICENSE.
+    FileRust => "seti/rust" for "rs" in brand,
+    FilePython => "seti/python" for "py" in blue,
+    FileJavaScript => "seti/javascript" for "js" in warning,
+    FileTypeScript => "seti/typescript" for "ts" in blue,
+    FileReact => "seti/react" for "jsx" in teal,
+    FileGo => "seti/go" for "go" in teal,
+    FileC => "seti/c" for "c" in blue,
+    FileCpp => "seti/cpp" for "cpp" in blue,
+    FileCSharp => "seti/c-sharp" for "cs" in accent,
+    FileJava => "seti/java" for "java" in brand,
+    FileKotlin => "seti/kotlin" for "kt" in accent,
+    FileRuby => "seti/ruby" for "rb" in danger,
+    FilePhp => "seti/php" for "php" in accent,
+    FileLua => "seti/lua" for "lua" in blue,
+    FileSwift => "seti/swift" for "swift" in brand,
+    FileHtml => "seti/html" for "html" in brand,
+    FileCss => "seti/css" for "css" in blue,
+    FileVue => "seti/vue" for "vue" in success,
+    FileSvelte => "seti/svelte" for "svelte" in brand,
+    FileJson => "seti/json" for "json" in warning,
+    FileXml => "seti/xml" for "xml" in brand,
+    FileYaml => "seti/yml" for "yaml" in accent,
+    FileMarkdown => "seti/markdown" for "md" in blue,
+    FilePdf => "seti/pdf" for "pdf" in danger,
+    FileCsv => "seti/csv" for "csv" in success,
+    FilePowerShell => "seti/powershell" for "ps1" in blue,
+    FileSvg => "seti/svg" for "svg" in brand,
+    FileWord => "seti/word" for "docx" in blue,
+    SetiDefault => "seti/default",
+    SetiImage => "seti/image",
+    SetiConfig => "seti/config",
+    SetiArchive => "seti/zip",
+    SetiDatabase => "seti/db",
+    SetiShell => "seti/shell",
+    SetiGo => "seti/go2",
+    SetiLicense => "seti/license",
+    SetiInfo => "seti/info",
+    SetiGit => "seti/git",
+    SetiDocker => "seti/docker",
+    SetiMake => "seti/makefile",
+    SetiLock => "seti/lock",
+    SetiAudio => "seti/audio",
+    SetiVideo => "seti/video",
+    SetiSpreadsheet => "seti/xls",
+    SetiTsconfig => "seti/tsconfig",
+    // Bootstrap Icons v1.13.1. The upstream notices are included in LICENSE.
+    FileJpg => "bootstrap/jpg" for "jpg" in pink,
+    FilePng => "bootstrap/png" for "png" in pink,
+    FileGif => "bootstrap/gif" for "gif" in pink,
+    FileBmp => "bootstrap/bmp" for "bmp" in pink,
+    FileTiff => "bootstrap/tiff" for "tiff" in pink,
+    FileSql => "bootstrap/sql" for "sql" in teal,
+    FileTsx => "bootstrap/tsx" for "tsx" in blue,
+    FileYml => "bootstrap/yml" for "yml" in accent,
+    FileMp3 => "bootstrap/mp3" for "mp3" in accent,
+    FileMp4 => "bootstrap/mp4" for "mp4" in pink,
+    FileDoc => "bootstrap/doc" for "doc" in blue,
+    FileXls => "bootstrap/xls" for "xls" in success,
+    FilePptx => "bootstrap/pptx" for "pptx" in brand,
     Link => "link",
     Edit => "edit",
     Copy => "copy",
     Trash => "trash",
     More => "more",
     Check => "check",
-    Key => "key",
+    Key => "key" for "key" in warning,
     Eye => "eye",
     EyeOff => "eye-off",
     Enter => "enter",
@@ -571,22 +646,28 @@ impl AssetSource for Assets {
         }
         Ok(ICON_ASSETS
             .iter()
+            .chain(jetbrains::ASSETS)
             .find(|(name, _)| *name == path)
             .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        match path.trim_matches('/') {
-            "" => Ok(std::iter::once(APP_ICON)
-                .chain(ICON_ASSETS.iter().map(|(name, _)| *name))
-                .map(SharedString::from)
-                .collect()),
-            "icons" => Ok(ICON_ASSETS
-                .iter()
-                .map(|(name, _)| SharedString::from(*name))
-                .collect()),
-            _ => Ok(Vec::new()),
-        }
+        let directory = path.trim_matches('/');
+        Ok(std::iter::once(APP_ICON)
+            .chain(
+                ICON_ASSETS
+                    .iter()
+                    .chain(jetbrains::ASSETS)
+                    .map(|(name, _)| *name),
+            )
+            .filter(|name| {
+                directory.is_empty()
+                    || name
+                        .strip_prefix(directory)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map(SharedString::from)
+            .collect())
     }
 }
 

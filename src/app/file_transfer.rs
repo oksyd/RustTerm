@@ -3,12 +3,14 @@
 
 use rustterm::i18n::messages as i18n_key;
 mod editing;
+mod icons;
+pub(super) use icons::sample_icon;
 mod navigation;
 
 use crate::app::{
     interaction::PromptGate,
     text_input::{InputEvent, TextInput},
-    ui::{self, ButtonStyle, Icon, icon, icon_button, text_button},
+    ui::{self, ButtonStyle, Icon, icon_button, text_button},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
@@ -16,6 +18,7 @@ use gpui::{
     ScrollStrategy, Subscription, Task, Timer, UniformListScrollHandle, Window, div, prelude::*,
     px, rgb, uniform_list,
 };
+use rustterm::config::SftpIconTheme;
 use rustterm::i18n::tr;
 use rustterm::session::{
     SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer, SftpTransferProgress,
@@ -46,10 +49,11 @@ fn file_list_row(
         .gap(px(8.))
         .child(
             div()
-                .w(px(14.))
+                .w(px(icons::WIDTH))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
+                .justify_center()
                 .child(marker),
         )
         .child(div().flex_1().min_w_0().truncate().child(name))
@@ -109,6 +113,7 @@ enum Mutation {
 }
 
 pub struct FileTransferView {
+    icon_theme: SftpIconTheme,
     client: SftpClient,
     prompts: PromptGate,
     focus: FocusHandle,
@@ -152,6 +157,7 @@ impl FileTransferView {
     pub fn new(
         client: SftpClient,
         followed_directory: Option<String>,
+        icon_theme: SftpIconTheme,
         prompts: PromptGate,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -194,6 +200,7 @@ impl FileTransferView {
             });
         });
         let mut view = Self {
+            icon_theme,
             client,
             prompts,
             focus: cx.focus_handle(),
@@ -293,7 +300,8 @@ impl FileTransferView {
                 .is_some_and(|editor| editor.input.read(cx).is_composing())
     }
 
-    pub fn refresh_language(&mut self, cx: &mut Context<Self>) {
+    pub fn apply_settings(&mut self, theme: SftpIconTheme, cx: &mut Context<Self>) {
+        self.icon_theme = theme;
         self.path_input.update(cx, |_, cx| cx.notify());
         if let Some(editor) = &self.editor {
             editor.input.update(cx, |_, cx| cx.notify());
@@ -1420,13 +1428,7 @@ impl FileTransferView {
         let entry = &self.entries[index];
         let generation = self.generation;
         file_list_row(
-            icon(if entry.is_dir {
-                Icon::Folder
-            } else if entry.is_symlink {
-                Icon::Link
-            } else {
-                Icon::File
-            }),
+            icons::marker(entry, self.icon_theme),
             display_name(&entry.name),
             div()
                 .text_color(rgb(ui::colors().muted))

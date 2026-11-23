@@ -18,7 +18,10 @@ use gpui::{
 };
 use rustterm::{
     app_lock,
-    config::{AppLockConfig, AppTheme, QuickOpenOrder, Secret, Settings, TabSwitchOrder},
+    config::{
+        AppLockConfig, AppTheme, QuickOpenOrder, Secret, Settings, SftpIconTheme, TabSwitchOrder,
+        Theme,
+    },
     i18n::{Language, tr},
 };
 
@@ -33,6 +36,13 @@ const COLOR_FIELDS: &[&str] = &[
     i18n_key::WORKSPACE_WARN_COLOR_RGB,
     i18n_key::WORKSPACE_ERROR_COLOR_RGB,
 ];
+fn color_fields(theme: &Theme) -> impl Iterator<Item = (&'static str, u32)> {
+    COLOR_FIELDS
+        .iter()
+        .copied()
+        .zip([theme.background, theme.foreground, theme.warn, theme.error])
+}
+
 const TERMINAL_FIELDS: &[&str] = &[
     i18n_key::SETTINGS_WORD_DELIMITERS,
     i18n_key::WORKSPACE_HISTORY_LINE_LIMIT,
@@ -86,7 +96,9 @@ struct SettingsDraft {
     tab_switch_order: TabSwitchOrder,
     quick_open_order: QuickOpenOrder,
     sftp_follow_directory: bool,
+    sftp_icon_theme: SftpIconTheme,
     app_theme: AppTheme,
+    terminal_theme: Theme,
     sidebar_connection_details: bool,
     line_numbers: bool,
     line_timestamps: bool,
@@ -136,56 +148,41 @@ impl SettingsForm {
         updates: Entity<Updates>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let fields = Fields::new(
-            vec![
-                (i18n_key::UPDATES_PROXY, settings.update_proxy.clone()),
-                (
-                    i18n_key::SETTINGS_WORD_DELIMITERS,
-                    settings.word_delimiters.clone(),
-                ),
-                (
-                    i18n_key::WORKSPACE_MONOSPACE_FONT,
-                    settings.font_family.clone(),
-                ),
-                (
-                    i18n_key::WORKSPACE_FONT_SIZE,
-                    settings.font_size.to_string(),
-                ),
-                (
-                    i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER,
-                    settings.line_height.to_string(),
-                ),
-                (
-                    i18n_key::WORKSPACE_HISTORY_LINE_LIMIT,
-                    settings.history_lines.to_string(),
-                ),
-                (
-                    i18n_key::WORKSPACE_HISTORY_PER_PANE_MIB,
-                    format_mib(settings.history_bytes),
-                ),
-                (
-                    i18n_key::WORKSPACE_GLOBAL_HISTORY_MIB,
-                    format_mib(settings.global_history_bytes),
-                ),
-                (
-                    i18n_key::WORKSPACE_BACKGROUND_COLOR_RGB,
-                    format!("{:06x}", settings.theme.background),
-                ),
-                (
-                    i18n_key::WORKSPACE_TEXT_COLOR_RGB,
-                    format!("{:06x}", settings.theme.foreground),
-                ),
-                (
-                    i18n_key::WORKSPACE_WARN_COLOR_RGB,
-                    format!("{:06x}", settings.theme.warn),
-                ),
-                (
-                    i18n_key::WORKSPACE_ERROR_COLOR_RGB,
-                    format!("{:06x}", settings.theme.error),
-                ),
-            ],
-            cx,
+        let mut field_values = vec![
+            (i18n_key::UPDATES_PROXY, settings.update_proxy.clone()),
+            (
+                i18n_key::SETTINGS_WORD_DELIMITERS,
+                settings.word_delimiters.clone(),
+            ),
+            (
+                i18n_key::WORKSPACE_MONOSPACE_FONT,
+                settings.font_family.clone(),
+            ),
+            (
+                i18n_key::WORKSPACE_FONT_SIZE,
+                settings.font_size.to_string(),
+            ),
+            (
+                i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER,
+                settings.line_height.to_string(),
+            ),
+            (
+                i18n_key::WORKSPACE_HISTORY_LINE_LIMIT,
+                settings.history_lines.to_string(),
+            ),
+            (
+                i18n_key::WORKSPACE_HISTORY_PER_PANE_MIB,
+                format_mib(settings.history_bytes),
+            ),
+            (
+                i18n_key::WORKSPACE_GLOBAL_HISTORY_MIB,
+                format_mib(settings.global_history_bytes),
+            ),
+        ];
+        field_values.extend(
+            color_fields(&settings.theme).map(|(key, value)| (key, format!("{value:06x}"))),
         );
+        let fields = Fields::new(field_values, cx);
         let delimiter_field = fields.field(i18n_key::SETTINGS_WORD_DELIMITERS).clone();
         delimiter_field.update(cx, |field, cx| field.set_literal(false, cx));
         let word_preview =
@@ -197,7 +194,9 @@ impl SettingsForm {
             tab_switch_order: settings.tab_switch_order,
             quick_open_order: settings.quick_open_order,
             sftp_follow_directory: settings.sftp_follow_directory,
+            sftp_icon_theme: settings.sftp_icon_theme,
             app_theme: settings.app_theme,
+            terminal_theme: settings.theme.clone(),
             sidebar_connection_details: settings.sidebar_connection_details,
             line_numbers: settings.line_numbers,
             line_timestamps: settings.line_timestamps,
@@ -274,7 +273,11 @@ impl SettingsForm {
                 tab_switch_order: self.values.tab_switch_order,
                 quick_open_order: self.values.quick_open_order,
                 sftp_follow_directory: self.values.sftp_follow_directory,
+                sftp_icon_theme: self.values.sftp_icon_theme,
                 app_theme: self.values.app_theme,
+                terminal_theme: self
+                    .draft_theme(cx)
+                    .unwrap_or_else(|_| self.values.theme.clone()),
                 sidebar_connection_details: self.values.sidebar_connection_details,
                 line_numbers: self.values.line_numbers,
                 line_timestamps: self.values.line_timestamps,
@@ -350,6 +353,34 @@ impl SettingsForm {
         self.parsed_settings(cx).map_err(|(_, error)| error)
     }
 
+    fn draft_theme(&self, cx: &App) -> anyhow::Result<Theme> {
+        let color = |label| {
+            parse_color(&self.fields.get(label, cx)).ok_or_else(|| {
+                anyhow::anyhow!(rustterm::msg!(
+                    i18n_key::CONNECTIONS_ENTER_SIX_HEXADECIMAL_DIGITS_FOR_FIELD,
+                    field = Message::new(label)
+                ))
+            })
+        };
+        Ok(Theme {
+            background: color(i18n_key::WORKSPACE_BACKGROUND_COLOR_RGB)?,
+            foreground: color(i18n_key::WORKSPACE_TEXT_COLOR_RGB)?,
+            warn: color(i18n_key::WORKSPACE_WARN_COLOR_RGB)?,
+            error: color(i18n_key::WORKSPACE_ERROR_COLOR_RGB)?,
+            ..self.values.theme.clone()
+        })
+    }
+
+    fn apply_terminal_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        for (field, value) in color_fields(&theme) {
+            self.fields.field(field).update(cx, |input, cx| {
+                input.set_value(format!("{value:06x}"), cx);
+            });
+        }
+        self.values.theme = theme;
+        cx.notify();
+    }
+
     fn parsed_settings(&self, cx: &App) -> Result<Settings, (SettingsSection, anyhow::Error)> {
         let get = |key| self.fields.get(key, cx);
         let mut settings = self.values.clone();
@@ -364,26 +395,7 @@ impl SettingsForm {
                 i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER,
                 &get(i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER),
             )?;
-            let color = |label| -> anyhow::Result<u32> {
-                let value = get(label);
-                let value = value.trim().strip_prefix('#').unwrap_or(value.trim());
-                if value.len() != 6 {
-                    anyhow::bail!(rustterm::msg!(
-                        i18n_key::CONNECTIONS_ENTER_SIX_HEXADECIMAL_DIGITS_FOR_FIELD,
-                        field = Message::new(label)
-                    ));
-                }
-                u32::from_str_radix(value, 16).map_err(|_| {
-                    anyhow::anyhow!(rustterm::msg!(
-                        i18n_key::CONNECTIONS_ENTER_SIX_HEXADECIMAL_DIGITS_FOR_FIELD,
-                        field = Message::new(label)
-                    ))
-                })
-            };
-            settings.theme.background = color(i18n_key::WORKSPACE_BACKGROUND_COLOR_RGB)?;
-            settings.theme.foreground = color(i18n_key::WORKSPACE_TEXT_COLOR_RGB)?;
-            settings.theme.warn = color(i18n_key::WORKSPACE_WARN_COLOR_RGB)?;
-            settings.theme.error = color(i18n_key::WORKSPACE_ERROR_COLOR_RGB)?;
+            settings.theme = self.draft_theme(cx)?;
             settings.validate()?;
             Ok(settings)
         };
@@ -539,6 +551,14 @@ fn parse_mib(label: &'static str, text: &str) -> anyhow::Result<usize> {
 
 pub struct RestartForUpdate;
 impl gpui::EventEmitter<RestartForUpdate> for SettingsForm {}
+
+fn parse_color(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let value = value.strip_prefix('#').unwrap_or(value);
+    (value.len() == 6)
+        .then(|| u32::from_str_radix(value, 16).ok())
+        .flatten()
+}
 
 #[cfg(test)]
 mod tests {

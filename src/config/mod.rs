@@ -32,8 +32,8 @@ pub use rdp::{RdpConfig, RdpQuality, RdpRemoteApp, RdpSharedFolder};
 pub use recents::RecentConnections;
 pub use redis::{RedisConfig, RedisEndpoint, RedisTopology};
 pub use settings::{
-    AppLockConfig, AppTheme, QuickOpenOrder, Settings, ShortcutAction, ShortcutChord, Shortcuts,
-    TabSwitchOrder, Theme,
+    AppLockConfig, AppTheme, QuickOpenOrder, Settings, SftpIconTheme, ShortcutAction,
+    ShortcutChord, Shortcuts, TabSwitchOrder, Theme,
 };
 pub use sql::{DatabaseConfig, SqlConfig, SqlEngine, SqliteConfig};
 pub use ssh::{AuthMethod, ForwardKind, PortForward, SshConfig, SshJumpHost, SshProfile};

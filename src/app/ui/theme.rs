@@ -130,6 +130,10 @@ thread_local! {
     static ACTIVE: Cell<AppTheme> = const { Cell::new(AppTheme::Dark) };
 }
 
+pub fn is_light_theme() -> bool {
+    ACTIVE.get() == AppTheme::Light
+}
+
 pub fn colors() -> Colors {
     Colors::for_theme(ACTIVE.get())
 }

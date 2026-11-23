@@ -200,3 +200,128 @@
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+Seti UI file icons
+https://github.com/jesseweed/seti-ui
+
+Seti UI shapes are fitted to the RustTerm file list grid.
+VS Code Seti file associations and colors
+https://github.com/microsoft/vscode/tree/1.105.1/extensions/theme-seti
+
+Copyright (c) Microsoft Corporation.
+Copyright (c) 2014 Jesse Weed
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Bootstrap file type icons
+https://github.com/twbs/icons
+
+The MIT License (MIT)
+
+Copyright (c) 2019-2024 The Bootstrap Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+IntelliJ Platform New UI file icons (Apache License, Version 2.0, reproduced above)
+https://github.com/JetBrains/intellij-community/tree/1d4d71234aae374c1a21e9fbb9cfd5951d23608b
+
+This software includes code from IntelliJ IDEA Community Edition
+Copyright (C) JetBrains s.r.o.
+https://www.jetbrains.com/idea/
+
+IntelliJ Rust plugin file icons
+https://github.com/intellij-rust/intellij-rust/tree/c6657c02bb62075bf7b7ceb84d000f93dda34dc1/src/main/resources/icons/expui
+
+The MIT License (MIT)
+
+Copyright (c) 2015 Aleksey Kladov, Evgeny Kurbatsky, Alexey Kudinkin and contributors
+Copyright (c) 2016 JetBrains
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Additional JetBrains and IntelliJ plugin file icons
+
+IntelliJ Platform fileTypes (Apache License, Version 2.0)
+https://github.com/JetBrains/intellij-community/tree/acc183fc0a7a5838741f249abac6ce8c1511d2c0/platform/icons/src/expui/fileTypes
+Docker Compose artwork (Apache License, Version 2.0)
+JetBrains Docker plugin, PyCharm build 263.7307.329, intellij.clouds.docker.shared.jar,
+icons/expui/dockerCompose.svg and icons/expui/dockerCompose_dark.svg.
+
+IntelliJ Platform Icons gallery (Apache License, Version 2.0)
+https://intellij-icons.jetbrains.design/
+The gallery SVGs in assets/icons/jetbrains retain their individual
+copyright and license notices. These include artwork from the platform,
+JavaScript, Database, Go, Ruby, PHP, Gradle, Maven and Toolbox icon sets.
+
+IntelliJ plugin artwork (Apache License, Version 2.0)
+Astro, Vue and Handlebars:
+https://github.com/JetBrains/intellij-plugins/tree/27bcc6425a06b938f8d1ee2dfa0dfc4520cffff6
+Handlebars: Copyright 2012 Daniel Marcotte
+EmmyLua:
+https://github.com/EmmyLua/IntelliJ-EmmyLua/tree/7f72caa2bec7287165bd704a3700ffb331561749
+PowerShell:
+https://github.com/intellij-powershell/intellij-powershell/tree/b3a6796d95384518aad2c6b28078b18cde733b96
+
+The following IntelliJ plugin icons are distributed under the MIT License
+reproduced above.
+Makefile: Copyright (c) 2016 Victor Kropp
+MDX: Copyright (c) 2020 valentinnodan
+WebAssembly: Copyright (c) 2020 Pluralia
+https://github.com/JetBrains/intellij-plugins/tree/27bcc6425a06b938f8d1ee2dfa0dfc4520cffff6
+Svelte: Copyright (c) 2019 Tomasz Błachut
+https://github.com/tomblachut/svelte-intellij/tree/cce431e0d36267ee1fc0c214520f741ed8eaedc1
+PDF Viewer: Copyright (c) 2020 Ivan Posti
+https://github.com/FirstTimeInForever/intellij-pdf-viewer/tree/c5721a99bc8ce1ba92ecffff3be5d8b7722287fc
+The PDF file glyph uses Font Awesome by Dave Gandy (file-pdf-o).
+https://fontawesome.com/v4/icon/file-pdf-o/
+https://fontawesome.com/v4/license/

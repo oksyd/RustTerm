@@ -58,6 +58,24 @@ impl QuickOpenOrder {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SftpIconTheme {
+    #[default]
+    #[serde(rename = "rustterm")]
+    RustTerm,
+    #[serde(rename = "vscode_seti")]
+    VsCodeSeti,
+    #[serde(rename = "jetbrains")]
+    JetBrains,
+}
+
+impl SftpIconTheme {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 fn default_delimiters(value: &str) -> bool {
     value == crate::terminal::default_word_delimiters()
 }
@@ -73,6 +91,8 @@ pub struct Settings {
     pub quick_open_order: QuickOpenOrder,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sftp_follow_directory: bool,
+    #[serde(skip_serializing_if = "SftpIconTheme::is_default")]
+    pub sftp_icon_theme: SftpIconTheme,
     #[serde(skip_serializing_if = "default_delimiters")]
     pub word_delimiters: String,
     pub restore_workspace: bool,
@@ -113,6 +133,7 @@ impl Default for Settings {
             tab_switch_order: TabSwitchOrder::default(),
             quick_open_order: QuickOpenOrder::default(),
             sftp_follow_directory: false,
+            sftp_icon_theme: SftpIconTheme::default(),
             word_delimiters: crate::terminal::default_word_delimiters(),
             restore_workspace: true,
             auto_reconnect: true,
@@ -187,6 +208,20 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{AppTheme, Settings};
+
+    #[test]
+    fn sftp_icon_theme_round_trips_and_old_settings_keep_the_default() {
+        let old: Settings = toml::from_str("font_size = 15").unwrap();
+        assert_eq!(old.sftp_icon_theme, super::SftpIconTheme::RustTerm);
+        assert!(!toml::to_string(&old).unwrap().contains("sftp_icon_theme"));
+        for name in ["vscode_seti", "jetbrains"] {
+            let settings: Settings =
+                toml::from_str(&format!("sftp_icon_theme = '{name}'")).unwrap();
+            let saved: toml::Table = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(saved["sftp_icon_theme"].as_str(), Some(name));
+        }
+        assert!(toml::from_str::<Settings>("sftp_icon_theme = 'missing'").is_err());
+    }
 
     #[test]
     fn tab_switch_order_defaults_and_round_trips() {

@@ -598,23 +598,7 @@ fn command_effect(
             None
         }
         ActorCommand::User(Command::SetTheme(theme)) => {
-            terminal.set_theme(crate::terminal::Theme {
-                background: theme.background,
-                foreground: theme.foreground,
-                selection: theme.selection,
-                cursor: theme.cursor,
-                line_number: theme.line_number,
-                trace: theme.trace,
-                debug: theme.debug,
-                info: theme.info,
-                warn: theme.warn,
-                error: theme.error,
-                fatal: theme.fatal,
-                timestamp: theme.timestamp,
-                address: theme.address,
-                url: theme.url,
-                path: theme.path,
-            });
+            terminal.set_theme(theme);
             None
         }
         ActorCommand::User(Command::SetHighlight(enabled)) => {

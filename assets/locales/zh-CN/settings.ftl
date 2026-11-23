@@ -63,7 +63,12 @@ settings-set-a-password-to-enable-locking = 设置密码以启用应用锁定。
 
 settings-show-password = 显示密码
 
-settings-terminal-preview = 终端预览
+settings-palette-rustterm = RustTerm
+settings-palette-windterm = WindTerm · Dige Black
+settings-palette-solarized = Solarized Light
+settings-palette-gruvbox = Gruvbox Dark
+settings-palette-nord = Nord
+settings-palette-custom = 已保存的自定义配色
 
 settings-the-new-passwords-do-not-match = 两次输入的新密码不一致。
 
@@ -129,3 +134,8 @@ settings-quick-open-order-help = 打开连接面板且搜索框为空时生效�
 settings-sftp-follow-directory = 默认跟随终端目录
 settings-sftp-follow-directory-help = SSH 会话报告当前目录时，在文件面板中打开该目录。可在各会话中单独切换。
 settings-word-delimiters-invalid = 分隔符最多 256 字节，且不能包含控制字符。
+
+settings-sftp-file-icons = SFTP 文件图标
+settings-icons-rustterm = RustTerm
+settings-icons-vscode = VS Code · Seti
+settings-icons-jetbrains = JetBrains

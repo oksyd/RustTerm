@@ -1,5 +1,6 @@
 use super::*;
 use rustterm::i18n::messages as i18n_key;
+use rustterm::terminal::AnsiPalette;
 
 impl SettingsForm {
     pub(super) fn general(&self, cx: &Context<Self>) -> Div {
@@ -144,6 +145,8 @@ impl SettingsForm {
             .child(section_heading(i18n_key::SETTINGS_APPLICATION_THEME))
             .child(hint(i18n_key::SETTINGS_APPLICATION_THEME_HELP))
             .child(self.theme_picker(cx))
+            .child(section_heading(i18n_key::SETTINGS_SFTP_FILE_ICONS))
+            .child(self.sftp_icon_picker(cx))
             .child(section_heading(i18n_key::SETTINGS_CONNECTION_LIST))
             .child(
                 toggle(
@@ -178,9 +181,9 @@ impl SettingsForm {
                 None,
                 self.number_control(i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER, "×"),
             ))
-            .child(section_heading(i18n_key::SETTINGS_TERMINAL_PREVIEW))
-            .child(self.terminal_preview(cx))
-            .child(section_heading(i18n_key::CONNECTIONS_TERMINAL_COLORS));
+            .child(section_heading(i18n_key::CONNECTIONS_TERMINAL_COLORS))
+            .child(self.terminal_theme_picker(cx))
+            .child(self.terminal_preview(cx));
         for (field, label, saved) in [
             (
                 i18n_key::WORKSPACE_BACKGROUND_COLOR_RGB,
@@ -227,6 +230,90 @@ impl SettingsForm {
             body = body.child(setting_row(label, None, control));
         }
         body
+    }
+
+    fn sftp_icon_picker(&self, cx: &Context<Self>) -> Div {
+        let theme = self.values.sftp_icon_theme;
+        let choices = [
+            (SftpIconTheme::RustTerm, i18n_key::SETTINGS_ICONS_RUSTTERM),
+            (SftpIconTheme::VsCodeSeti, i18n_key::SETTINGS_ICONS_VSCODE),
+            (SftpIconTheme::JetBrains, i18n_key::SETTINGS_ICONS_JETBRAINS),
+        ];
+        column()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(choices.into_iter().map(|(choice, label)| {
+                        ui::choice_button(label, label, theme == choice, true).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.values.sftp_icon_theme = choice;
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            .child(div().flex().flex_wrap().gap_3().children(
+                ["main.py", "config.json", "archive.zip"].map(|name| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::colors().muted))
+                        .child(crate::app::file_transfer::sample_icon(name, theme))
+                        .child(name)
+                }),
+            ))
+    }
+
+    fn terminal_theme_picker(&self, cx: &Context<Self>) -> Div {
+        let presets = [
+            (i18n_key::SETTINGS_PALETTE_RUSTTERM, AnsiPalette::RustTerm),
+            (
+                i18n_key::SETTINGS_PALETTE_WINDTERM,
+                AnsiPalette::WindTermDigeBlack,
+            ),
+            (
+                i18n_key::SETTINGS_PALETTE_SOLARIZED,
+                AnsiPalette::SolarizedLight,
+            ),
+            (i18n_key::SETTINGS_PALETTE_GRUVBOX, AnsiPalette::GruvboxDark),
+            (i18n_key::SETTINGS_PALETTE_NORD, AnsiPalette::Nord),
+        ]
+        .map(|(label, palette)| (label, palette.preset()));
+        let saved = &self.initial.terminal_theme;
+        let saved_custom = (!presets.iter().any(|(_, theme)| theme == saved))
+            .then(|| (i18n_key::SETTINGS_PALETTE_CUSTOM, saved.clone()));
+        let current = self.draft_theme(cx).ok();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(
+                presets
+                    .into_iter()
+                    .chain(saved_custom)
+                    .map(|(label, theme)| {
+                        ui::choice_button(label, label, current.as_ref() == Some(&theme), true)
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .rounded(px(2.))
+                                    .overflow_hidden()
+                                    .children(
+                                        [theme.background, theme.foreground, theme.warn, theme.url]
+                                            .map(|color| div().w(px(7.)).h(px(10.)).bg(rgb(color))),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_terminal_theme(theme.clone(), cx);
+                            }))
+                    }),
+            )
     }
 
     fn theme_picker(&self, cx: &Context<Self>) -> Div {
@@ -437,6 +524,7 @@ impl SettingsForm {
     }
 
     fn terminal_preview(&self, cx: &App) -> Div {
+        const PROJECT_URL: &str = env!("CARGO_PKG_REPOSITORY");
         let font = self.fields.get(i18n_key::WORKSPACE_MONOSPACE_FONT, cx);
         let font =
             if font.trim().is_empty() || font.len() > 256 || font.chars().any(char::is_control) {
@@ -462,6 +550,16 @@ impl SettingsForm {
             .filter(|height| (1. ..=3.).contains(height))
             .unwrap_or(self.values.line_height);
         let color = |field, saved| parse_color(&self.fields.get(field, cx)).unwrap_or(saved);
+        let theme = &self.values.theme;
+        let ansi = theme.ansi.colors();
+        let sample_line = |label: &'static str, ink, text: &'static str| {
+            div()
+                .whitespace_nowrap()
+                .flex()
+                .gap_2()
+                .child(div().text_color(rgb(ink)).child(label))
+                .child(text)
+        };
         div()
             .min_w_0()
             .p_3()
@@ -480,36 +578,30 @@ impl SettingsForm {
                 self.values.theme.foreground,
             )))
             .overflow_hidden()
+            .child(div().whitespace_nowrap().child("$ ls --color"))
+            .child(sample_line("src/", ansi[4], "Cargo.toml"))
             .child(
-                div()
-                    .whitespace_nowrap()
-                    .child("rustterm@ubuntu:~$ cargo run"),
+                div().flex().child(
+                    div()
+                        .id("terminal-preview-link")
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .underline()
+                        .text_color(rgb(theme.url))
+                        .child(PROJECT_URL)
+                        .on_click(|_, _, cx| cx.open_url(PROJECT_URL)),
+                ),
             )
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .text_color(rgb(color(
-                        i18n_key::WORKSPACE_WARN_COLOR_RGB,
-                        self.values.theme.warn,
-                    )))
-                    .child("WARN  connection is slow"),
-            )
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .text_color(rgb(color(
-                        i18n_key::WORKSPACE_ERROR_COLOR_RGB,
-                        self.values.theme.error,
-                    )))
-                    .child("ERROR connection refused"),
-            )
+            .child(sample_line(
+                "WARN",
+                color(i18n_key::WORKSPACE_WARN_COLOR_RGB, theme.warn),
+                "connection is slow",
+            ))
+            .child(sample_line(
+                "ERROR",
+                color(i18n_key::WORKSPACE_ERROR_COLOR_RGB, theme.error),
+                "connection refused",
+            ))
     }
-}
-
-fn parse_color(value: &str) -> Option<u32> {
-    let value = value.trim();
-    let value = value.strip_prefix('#').unwrap_or(value);
-    (value.len() == 6)
-        .then(|| u32::from_str_radix(value, 16).ok())
-        .flatten()
 }

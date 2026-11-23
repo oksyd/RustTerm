@@ -25,54 +25,14 @@ impl AppTheme {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Theme {
-    pub background: u32,
-    pub foreground: u32,
-    pub selection: u32,
-    pub cursor: u32,
-    pub line_number: u32,
-    pub trace: u32,
-    pub debug: u32,
-    pub info: u32,
-    pub warn: u32,
-    pub error: u32,
-    pub fatal: u32,
-    pub timestamp: u32,
-    pub address: u32,
-    pub url: u32,
-    pub path: u32,
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        let palette = crate::terminal::Theme::default();
-        Self {
-            background: palette.background,
-            foreground: palette.foreground,
-            selection: palette.selection,
-            cursor: palette.cursor,
-            line_number: palette.line_number,
-            trace: palette.trace,
-            debug: palette.debug,
-            info: palette.info,
-            warn: palette.warn,
-            error: palette.error,
-            fatal: palette.fatal,
-            timestamp: palette.timestamp,
-            address: palette.address,
-            url: palette.url,
-            path: palette.path,
-        }
-    }
-}
+pub use crate::terminal::Theme;
 
 impl Theme {
     /// Refresh only complete historical built-in palettes. A single customized color
     /// preserves the entire user's theme; font preferences are deliberately unrelated.
     pub fn upgrade_legacy_default(&mut self) -> bool {
         let legacy = Self {
+            ansi: Default::default(),
             background: 0x10151d,
             foreground: 0xcbd5e1,
             selection: 0x365373,
@@ -90,6 +50,7 @@ impl Theme {
             path: 0x5eead4,
         };
         let previous = Self {
+            ansi: Default::default(),
             background: 0x202124,
             foreground: 0xbac6d1,
             selection: 0x3a3b46,
@@ -108,6 +69,7 @@ impl Theme {
         };
         let previous_readable = Self {
             foreground: 0xbac6d1,
+            ansi: Default::default(),
             background: 0x202124,
             selection: 0x4b6f97,
             cursor: 0xc3c6ed,
@@ -165,9 +127,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windterm_ansi_palette_round_trips_with_custom_colors() {
+        let custom: Theme =
+            toml::from_str("ansi = 'windterm_dige_black'\nforeground = 1193046").unwrap();
+        assert_eq!(custom.foreground, 0x123456);
+        let saved = toml::to_string(&custom).unwrap();
+        assert!(saved.contains("windterm_dige_black"));
+        assert_eq!(toml::from_str::<Theme>(&saved).unwrap(), custom);
+        assert!(!toml::to_string(&Theme::default()).unwrap().contains("ansi"));
+    }
+
+    #[test]
     fn previous_readable_default_upgrades_without_replacing_custom_colors() {
         let previous = Theme {
             foreground: 0xbac6d1,
+            ansi: Default::default(),
             background: 0x202124,
             selection: 0x4b6f97,
             cursor: 0xc3c6ed,

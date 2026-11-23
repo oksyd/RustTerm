@@ -414,9 +414,71 @@ fn inverse_and_hidden_styles_are_preserved_for_renderer() {
     let mut t = Terminal::new(8, 2, 10);
     t.feed(b"\x1b[31;44;7mX\x1b[0;8mY");
     let s = t.snapshot();
-    assert_eq!(s.lines[0].cells[0].foreground, palette(4));
-    assert_eq!(s.lines[0].cells[0].background, palette(1));
+    assert_eq!(s.lines[0].cells[0].foreground, t.theme.indexed_color(4));
+    assert_eq!(s.lines[0].cells[0].background, t.theme.indexed_color(1));
     assert!(s.lines[0].cells[1].hidden);
+}
+
+#[test]
+fn saved_terminal_palettes_recolor_existing_ansi_output() {
+    let mut t = Terminal::new(16, 2, 0);
+    t.feed(b"\x1b[31;104mR\x1b[0mT\x1b[38;2;1;2;3mX");
+    for (name, fg, bg, red, bright_blue) in [
+        ("solarized_light", 0x586e75, 0xfdf6e3, 0xdc322f, 0x839496),
+        ("gruvbox_dark", 0xebdbb2, 0x282828, 0xcc241d, 0x83a598),
+        ("nord", 0xd8dee9, 0x2e3440, 0xbf616a, 0x81a1c1),
+    ] {
+        let selection: Theme = toml::from_str(&format!("ansi = '{name}'")).unwrap();
+        let preset = selection.ansi.preset();
+        let saved = toml::to_string(&preset).unwrap();
+        let restored: Theme = toml::from_str(&saved).unwrap();
+        assert_eq!(restored, preset);
+        assert_eq!(restored.ansi, selection.ansi);
+        t.set_theme(restored);
+        let snapshot = t.snapshot();
+        let cells = &snapshot.lines[0].cells;
+        assert_eq!(
+            (cells[0].foreground, cells[0].background),
+            (red, bright_blue)
+        );
+        assert_eq!((cells[1].foreground, cells[1].background), (fg, bg));
+        assert_eq!(cells[2].foreground, 0x010203);
+    }
+}
+
+#[test]
+fn windterm_colors_apply_to_existing_output_and_terminal_queries() {
+    let mut t = Terminal::new(10, 2, 0);
+    t.feed(b"A\x1b[31;104mB\x1b[38;5;196mC\x1b[38;2;1;2;3mD");
+    let default = t.snapshot();
+    t.set_theme(Theme::windterm_dige_black());
+    let windterm = t.snapshot();
+    let cells = &windterm.lines[0].cells;
+    assert_eq!(
+        (cells[0].foreground, cells[0].background),
+        (0xf8f8f2, 0x1c1c1c)
+    );
+    assert_eq!(
+        (cells[1].foreground, cells[1].background),
+        (0xc4265e, 0x819aff)
+    );
+    assert_eq!(cells[2].foreground, 0xff0000);
+    assert_eq!(cells[3].foreground, 0x010203);
+    assert_eq!(
+        t.feed(b"\x1b]4;1;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07"),
+        [
+            b"\x1b]4;1;rgb:c4c4/2626/5e5e\x07".as_slice(),
+            b"\x1b]10;rgb:f8f8/f8f8/f2f2\x07",
+            b"\x1b]11;rgb:1c1c/1c1c/1c1c\x07",
+            b"\x1b]12;rgb:ffff/ffff/ffff\x07",
+        ]
+    );
+    t.feed(b"\x1b]4;1;#abcdef\x07");
+    assert_eq!(t.snapshot().lines[0].cells[1].foreground, 0xabcdef);
+    t.feed(b"\x1b]104;1\x07");
+    assert_eq!(t.snapshot().lines[0].cells[1].foreground, 0xc4265e);
+    t.set_theme(Theme::default());
+    assert_eq!(t.snapshot().lines[0].cells, default.lines[0].cells);
 }
 
 #[test]
@@ -1210,7 +1272,10 @@ fn semantic_highlight_respects_ansi_and_overwrites() {
     t.feed(b"ERROR \x1b[31mERROR\x1b[0m WARN");
     let snapshot = t.snapshot();
     assert_eq!(snapshot.lines[0].cells[0].foreground, t.theme.error);
-    assert_eq!(snapshot.lines[0].cells[6].foreground, palette(1));
+    assert_eq!(
+        snapshot.lines[0].cells[6].foreground,
+        t.theme.indexed_color(1)
+    );
     assert_eq!(snapshot.lines[0].cells[12].foreground, t.theme.warn);
     t.feed(b"\rOK   ");
     assert_eq!(

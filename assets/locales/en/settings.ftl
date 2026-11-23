@@ -63,7 +63,12 @@ settings-set-a-password-to-enable-locking = Set a password to enable locking.
 
 settings-show-password = Show password
 
-settings-terminal-preview = Terminal preview
+settings-palette-rustterm = RustTerm
+settings-palette-windterm = WindTerm · Dige Black
+settings-palette-solarized = Solarized Light
+settings-palette-gruvbox = Gruvbox Dark
+settings-palette-nord = Nord
+settings-palette-custom = Saved custom palette
 
 settings-the-new-passwords-do-not-match = The new passwords do not match.
 
@@ -129,3 +134,8 @@ settings-quick-open-order-help = Used when the connection search is empty.
 settings-sftp-follow-directory = Follow the terminal directory by default
 settings-sftp-follow-directory-help = When the SSH session reports its directory, show it in the file panel. You can toggle this for each session.
 settings-word-delimiters-invalid = Word delimiters must fit in 256 bytes and contain no control characters.
+
+settings-sftp-file-icons = SFTP file icons
+settings-icons-rustterm = RustTerm
+settings-icons-vscode = VS Code · Seti
+settings-icons-jetbrains = JetBrains

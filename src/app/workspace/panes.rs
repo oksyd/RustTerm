@@ -88,6 +88,7 @@ impl Workspace {
             FileTransferView::new(
                 client,
                 directory,
+                self.config.settings.sftp_icon_theme,
                 self.window_state.prompts.clone(),
                 window,
                 cx,

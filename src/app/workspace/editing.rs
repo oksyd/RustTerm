@@ -597,7 +597,9 @@ impl Workspace {
                             pane.apply_settings(&this.config.settings, cx);
                         }
                         for files in this.files.values() {
-                            files.update(cx, |files, cx| files.refresh_language(cx));
+                            files.update(cx, |files, cx| {
+                                files.apply_settings(this.config.settings.sftp_icon_theme, cx)
+                            });
                         }
                         this.session_filter.update(cx, |_, cx| cx.notify());
                     }

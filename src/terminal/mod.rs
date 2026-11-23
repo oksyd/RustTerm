@@ -596,14 +596,9 @@ impl Terminal {
                 Event::Title(title) => self.title = title,
                 Event::ResetTitle => self.title.clear(),
                 Event::ColorRequest(index, format) => {
-                    let rgb =
-                        self.term.colors()[index]
-                            .map(rgb_u32)
-                            .unwrap_or_else(|| match index {
-                                256 => self.theme.foreground,
-                                257 => self.theme.background,
-                                _ => palette(index),
-                            });
+                    let rgb = self.term.colors()[index]
+                        .map(rgb_u32)
+                        .unwrap_or_else(|| self.theme.indexed_color(index));
                     replies.push(
                         format(Rgb {
                             r: (rgb >> 16) as u8,
@@ -906,11 +901,7 @@ impl Terminal {
             .as_ref()
             .unwrap_or_else(|| self.term.colors())[index]
             .map(rgb_u32)
-            .unwrap_or_else(|| match index {
-                256 => self.theme.foreground,
-                257 => self.theme.background,
-                _ => palette(index),
-            })
+            .unwrap_or_else(|| self.theme.indexed_color(index))
     }
     pub fn encode_key(&self, key: &str, ctrl: bool, alt: bool, shift: bool) -> Vec<u8> {
         input::key(key, ctrl, alt, shift, self.modes().application_cursor)
@@ -951,31 +942,12 @@ fn rgb_u32(rgb: Rgb) -> u32 {
 fn dim(c: u32) -> u32 {
     (((c >> 16) & 255) * 2 / 3) << 16 | (((c >> 8) & 255) * 2 / 3) << 8 | ((c & 255) * 2 / 3)
 }
-fn palette(index: usize) -> u32 {
-    use theme::ANSI;
-    match index {
-        0..=15 => ANSI[index],
-        16..=231 => {
-            let n = index - 16;
-            let v = |x: usize| if x == 0 { 0 } else { 55 + x * 40 };
-            ((v(n / 36) << 16) | (v(n / 6 % 6) << 8) | v(n % 6)) as u32
-        }
-        232..=255 => {
-            let v = (8 + 10 * (index - 232)) as u32;
-            v * 0x010101
-        }
-        257 => 0x0d1117,
-        259..=266 => dim(ANSI[index - 259]),
-        268 => dim(ANSI[7]),
-        _ => ANSI[7],
-    }
-}
 
 mod content;
 mod delimiters;
 mod enclosed;
 mod theme;
-pub use theme::Theme;
+pub use theme::{AnsiPalette, Theme};
 mod reading;
 pub use reading::{
     SearchMatch, SearchScope, SearchStatus, SelectionKind, SelectionPoint, SelectionSide,
