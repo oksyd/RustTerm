@@ -51,3 +51,5 @@ ports-qr-hint = Open this address on a device that can reach this computer.
 ports-retry = Retry
 ports-invalid-address = Select a concrete loopback or local network address.
 ports-finish-edit = Save or cancel the port rule being edited first.
+ports-rules = Forwarding rules
+ports-failed = Failed

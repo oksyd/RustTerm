@@ -211,7 +211,7 @@ terminal-no-retained-command-location-is-available-captured-output-can-still = �
 
 terminal-pane-actions-shift-f10 = 分屏操作 · Shift+F10
 
-terminal-parent-folder-backspace = 上一级 · Backspace
+terminal-parent-folder = 上一级 · Alt+↑
 
 terminal-paste-into-target = 粘贴到 { $target }？
 
@@ -404,3 +404,6 @@ terminal-invalid-shell-action = 不支持的 Shell 或无效的 Shell 操作。
 
 terminal-select-enclosed = 选择括号或引号内的内容
 terminal-select-enclosed-shortcut = Alt + 双击
+terminal-retry-plain-shell = 用普通 Shell 重连
+terminal-retry-session-changed = 会话或连接目标已变化，请使用当前连接设置重新连接。
+terminal-retry-plain-shell-once = 在当前标签重连，仅本次关闭 Shell 集成

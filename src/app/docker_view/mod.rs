@@ -50,6 +50,7 @@ pub struct DockerView {
     client: DockerClient,
     window_state: WindowState,
     focus: FocusHandle,
+    list_focus: FocusHandle,
     active: bool,
     collecting: bool,
     closed: bool,
@@ -60,6 +61,7 @@ pub struct DockerView {
     show_socket: bool,
     containers: Vec<Container>,
     rows: Vec<ListRow>,
+    list_cursor: Option<String>,
     version: Option<EngineVersion>,
     selected: Option<String>,
     details: Option<ContainerDetails>,
@@ -121,6 +123,7 @@ impl DockerView {
             client,
             window_state,
             focus: cx.focus_handle(),
+            list_focus: cx.focus_handle().tab_stop(true),
             active: false,
             collecting: false,
             closed: false,
@@ -131,6 +134,7 @@ impl DockerView {
             show_socket: false,
             containers: Vec::new(),
             rows: Vec::new(),
+            list_cursor: None,
             version: None,
             selected: None,
             details: None,
@@ -163,7 +167,11 @@ impl DockerView {
         self.session
     }
     pub fn focus_handle(&self) -> &FocusHandle {
-        &self.focus
+        if self.selected.is_some() {
+            &self.focus
+        } else {
+            &self.list_focus
+        }
     }
     pub fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
@@ -313,6 +321,25 @@ impl DockerView {
         }
         self.fetch(true, cx);
     }
+    fn container_items(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, item)| match item {
+                ListRow::Container(index) => Some((row, self.containers[*index].id.as_str())),
+                ListRow::Project(..) => None,
+            })
+    }
+
+    fn reveal_cursor(&self) {
+        if let Some((row, _)) = self
+            .container_items()
+            .find(|(_, id)| Some(*id) == self.list_cursor.as_deref())
+        {
+            self.list_scroll.scroll_to_reveal_item(row);
+        }
+    }
+
     fn filter(&mut self, cx: &App) {
         let offset = self.list_scroll.logical_scroll_top();
         self.rows.clear();
@@ -340,6 +367,13 @@ impl DockerView {
                     count = 0;
                 }
             }
+        }
+        if !self
+            .container_items()
+            .any(|(_, id)| Some(id) == self.list_cursor.as_deref())
+        {
+            let first = self.container_items().next().map(|(_, id)| id.to_owned());
+            self.list_cursor = first;
         }
         self.list_scroll.reset(self.rows.len());
         self.list_scroll.scroll_to(offset);
@@ -418,6 +452,11 @@ impl DockerView {
         }
         self.request = None;
         self.log_task = None;
+        if let Some(id) = &id {
+            self.list_cursor = Some(id.clone());
+        } else {
+            self.reveal_cursor();
+        }
         self.selected = id;
         self.details = None;
         self.stats = None;

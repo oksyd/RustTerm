@@ -163,11 +163,14 @@ async fn connect(
         &mut channel,
         timeout,
         &shared,
-        crate::i18n::tr(i18n_key::CONNECTIONS_THE_SERVER_REFUSED_TO_ALLOCATE_A_PTY),
+        (
+            FailureKind::Protocol,
+            i18n_key::CONNECTIONS_THE_SERVER_REFUSED_TO_ALLOCATE_A_PTY,
+        ),
         &mut startup_output,
     )
     .await?;
-    if shell_integration {
+    let refusal = if shell_integration {
         stage(
             channel.exec(true, crate::terminal::integration::remote_command()),
             timeout,
@@ -175,6 +178,10 @@ async fn connect(
             &shared,
         )
         .await?;
+        (
+            FailureKind::ShellIntegrationRefused,
+            i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED,
+        )
     } else {
         stage(
             channel.request_shell(true),
@@ -183,19 +190,12 @@ async fn connect(
             &shared,
         )
         .await?;
-    }
-    expect_success(
-        &mut channel,
-        timeout,
-        &shared,
-        crate::i18n::tr(if shell_integration {
-            i18n_key::CONNECTIONS_THE_SERVER_REFUSED_SHELL_INTEGRATION_DISABLE_IT_IN_THE_SSH
-        } else {
-            i18n_key::CONNECTIONS_THE_SERVER_REFUSED_TO_START_A_SHELL
-        }),
-        &mut startup_output,
-    )
-    .await?;
+        (
+            FailureKind::Protocol,
+            i18n_key::CONNECTIONS_THE_SERVER_REFUSED_TO_START_A_SHELL,
+        )
+    };
+    expect_success(&mut channel, timeout, &shared, refusal, &mut startup_output).await?;
     let (mut reader, writer) = channel.split();
     let (output_tx, output) = mpsc::channel(OUTPUT_CAPACITY);
     let (input, mut write_rx) = mpsc::channel(WRITE_CAPACITY);
@@ -381,14 +381,15 @@ async fn expect_success(
     channel: &mut russh::Channel<client::Msg>,
     timeout: Duration,
     shared: &Shared,
-    message: &str,
+    refusal: (FailureKind, &'static str),
     pending: &mut Vec<Vec<u8>>,
 ) -> SshResult<()> {
-    stage(
+    let accepted = stage(
         async {
             loop {
                 match channel.wait().await {
-                    Some(ChannelMsg::Success) => return Ok(()),
+                    Some(ChannelMsg::Success) => return Ok(true),
+                    Some(ChannelMsg::Failure) => return Ok(false),
                     // Flow-control notifications are independent of request
                     // acknowledgements; Ctrl-S/Ctrl-Q stay owned by the remote PTY.
                     Some(ChannelMsg::WindowAdjusted { .. } | ChannelMsg::XonXoff { .. }) => {}
@@ -398,12 +399,20 @@ async fn expect_success(
                         if used.saturating_add(data.len()) > OUTPUT_CAPACITY * OUTPUT_CHUNK_BYTES {
                             return Err(crate::i18n::tr(
                                 i18n_key::CONNECTIONS_SSH_STARTUP_OUTPUT_EXCEEDED_THE_BUFFER_LIMIT,
-                            )
-                            .to_owned());
+                            ));
                         }
                         pending.push(data.to_vec());
                     }
-                    _ => return Err(message.to_owned()),
+                    Some(ChannelMsg::Close | ChannelMsg::Eof) | None => {
+                        return Err(crate::i18n::tr(
+                            i18n_key::CONNECTIONS_SSH_STARTUP_CHANNEL_CLOSED,
+                        ));
+                    }
+                    _ => {
+                        return Err(crate::i18n::tr(
+                            i18n_key::CONNECTIONS_SSH_STARTUP_UNEXPECTED_REPLY,
+                        ));
+                    }
                 }
             }
         },
@@ -411,7 +420,12 @@ async fn expect_success(
         FailureKind::Protocol,
         shared,
     )
-    .await
+    .await?;
+    if accepted {
+        Ok(())
+    } else {
+        Err((refusal.0, crate::i18n::tr(refusal.1).to_owned()))
+    }
 }
 async fn send_data(sender: &mpsc::Sender<Output>, data: &[u8]) -> bool {
     for chunk in data.chunks(OUTPUT_CHUNK_BYTES) {

@@ -85,32 +85,35 @@ impl Workspace {
             return;
         }
         if self.utility_overlay {
-            if let Some(ports) = self.active_ports() {
-                ports.read(cx).focus_handle().focus(window);
-                return;
-            }
-            if let Some(commands) = self.active_commands() {
-                commands.read(cx).focus_handle().focus(window);
-                return;
-            }
-            if let Some(docker) = self.active_docker() {
-                docker.read(cx).focus_handle().focus(window);
-                return;
-            }
-            if let Some(resources) = self.active_resources() {
-                resources.read(cx).focus_handle().focus(window);
-                return;
-            }
-            if let Some(files) = self.active_files() {
-                files.read(cx).focus(window);
-                return;
-            }
-            self.utility_focus.focus(window);
+            self.focus_active_tool(window, cx);
             return;
         }
         if let Some(p) = self.panes.get(&self.focused) {
             p.focus_handle(cx).focus(window);
         }
+    }
+    pub(super) fn focus_active_tool(&self, window: &mut Window, cx: &App) {
+        if let Some(ports) = self.active_ports() {
+            ports.read(cx).focus(window, cx);
+            return;
+        }
+        if let Some(commands) = self.active_commands() {
+            commands.read(cx).focus(window, cx);
+            return;
+        }
+        if let Some(docker) = self.active_docker() {
+            docker.read(cx).focus_handle().focus(window);
+            return;
+        }
+        if let Some(resources) = self.active_resources() {
+            resources.read(cx).focus_handle().focus(window);
+            return;
+        }
+        if let Some(files) = self.active_files() {
+            files.read(cx).focus(window, cx);
+            return;
+        }
+        self.utility_focus.focus(window);
     }
     pub(super) fn visible_ids(&self) -> Vec<usize> {
         if let Some(id) = self.immersive_rdp {
@@ -244,22 +247,26 @@ impl Workspace {
             ids[0]
         };
         self.tabs[self.active].focused = self.focused;
+        let layout = WorkspaceLayout::new(
+            f32::from(
+                WindowFrame::new(window)
+                    .content_size(window.viewport_size())
+                    .width,
+            ),
+            &self.config.settings,
+            self.sidebar_overlay_requested,
+            self.preferred_content_minimum(cx).0,
+            self.utility_is_open(),
+        );
+        if !layout.files_docked && self.tools.get(&self.focused) != self.dock_tool.as_ref() {
+            // A narrow tool covers the terminal. Reveal the session the user switched to.
+            self.dock_tool = None;
+            self.tools.clear();
+        }
+        self.utility_overlay = self.utility_is_open() && !layout.files_docked;
         self.follow_dock_tool(window, cx);
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
-        self.utility_overlay = self.utility_is_open()
-            && !WorkspaceLayout::new(
-                f32::from(
-                    WindowFrame::new(window)
-                        .content_size(window.viewport_size())
-                        .width,
-                ),
-                &self.config.settings,
-                self.sidebar_overlay_requested,
-                self.preferred_content_minimum(cx).0,
-                self.utility_is_open(),
-            )
-            .files_docked;
         self.sync_visibility(cx);
         self.restore_focus(window, cx);
         cx.notify();

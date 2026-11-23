@@ -219,7 +219,7 @@ terminal-no-retained-command-location-is-available-captured-output-can-still = N
 
 terminal-pane-actions-shift-f10 = Pane actions · Shift+F10
 
-terminal-parent-folder-backspace = Parent folder · Backspace
+terminal-parent-folder = Parent folder · Alt+↑
 
 terminal-paste-into-target = Paste into { $target }?
 
@@ -379,6 +379,9 @@ terminal-zmodem-select-files-to-upload = ZMODEM: select files to upload
 
 terminal-reconnect-in-this-tab = Reconnect (Ctrl+Shift+R) in this tab; previous output remains available in earlier connections.
 terminal-reconnect-ended-session = Reconnect the disconnected terminal session
+terminal-retry-plain-shell = Retry with plain shell
+terminal-retry-session-changed = The session or its destination has changed. Reconnect using the current connection settings.
+terminal-retry-plain-shell-once = Reconnect in this tab with shell integration off for this attempt only
 terminal-status-executing = { " " }· Running command
 terminal-status-history-search = { " " }· Searching history
 terminal-interaction-history-supported = The status bar can show incremental history search in this shell.

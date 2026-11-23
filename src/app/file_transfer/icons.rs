@@ -86,7 +86,9 @@ fn entry_icon(entry: &SftpEntry, theme: SftpIconTheme, c: &ui::Colors) -> (FileM
 
 fn file_mark(name: &str, theme: SftpIconTheme, light: bool, c: &ui::Colors) -> (FileMark, u32) {
     let name = name.to_ascii_lowercase();
-    let ext = file_extension(&name);
+    let ext = rustterm::session::sftp_filename_parts(&name, false)
+        .1
+        .strip_prefix('.');
     let rustterm = || match ext {
         Some(ext) => Icon::for_file_extension(ext, c),
         None => rustterm_basename(&name, c),
@@ -130,20 +132,6 @@ fn rustterm_basename(name: &str, c: &ui::Colors) -> Option<(Icon, u32)> {
         "makefile" => (Icon::FileCode, c.blue),
         _ => return None,
     })
-}
-
-// SFTP basenames use remote path rules on both Windows and Linux clients.
-fn file_extension(name: &str) -> Option<&str> {
-    let (stem, extension) = name.rsplit_once('.')?;
-    if stem.is_empty() || extension.is_empty() {
-        return None;
-    }
-    if matches!(extension, "gz" | "xz" | "bz2" | "zst")
-        && let Some(prefix) = stem.strip_suffix(".tar")
-    {
-        return name.get(prefix.len() + 1..);
-    }
-    Some(extension)
 }
 
 #[cfg(test)]

@@ -62,3 +62,5 @@ docker-scroll-bottom = Latest logs
 docker-default-user = Image default
 docker-console-close-hint = Closing a Docker console disconnects it. Processes inside the container may continue running. Use exit in the shell before closing to end it.
 docker-disconnect-close = Disconnect and close
+docker-no-match = No containers match your search.
+docker-count = { $running } running · { $total } total

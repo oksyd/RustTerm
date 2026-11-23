@@ -8,13 +8,6 @@ use rustterm::i18n::messages as key;
 use rustterm::i18n::tr;
 
 impl Workspace {
-    pub(super) fn select_tool(&mut self, tool: SessionTool, cx: &mut Context<Self>) {
-        self.release_rdp_control(cx);
-        self.dock_tool = Some(tool);
-        self.tools.clear();
-        self.tools.insert(self.focused, tool);
-    }
-
     pub(super) fn follow_dock_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tool) = self.dock_tool else {
             return;
@@ -27,15 +20,7 @@ impl Workspace {
         {
             return;
         }
-        match tool {
-            SessionTool::Files => self.open_files(window, cx),
-            SessionTool::Commands => self.open_commands(window, cx),
-            SessionTool::Resources => self.open_resources(window, cx),
-            SessionTool::Docker => self.open_docker(window, cx),
-            SessionTool::Ports => {
-                self.select_tool(tool, cx);
-            }
-        }
+        self.bind_session_tool(tool, window, cx);
     }
 
     pub(super) fn render_panel_buttons(

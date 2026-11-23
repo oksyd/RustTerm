@@ -253,3 +253,4 @@ common-wait-for-the-current-file-operation-to-finish = Wait for the current file
 common-wait-for-the-current-redis-request-to-finish = Wait for the current Redis request to finish.
 
 common-working-directory = Working directory
+common-connection-failed = Connection failed

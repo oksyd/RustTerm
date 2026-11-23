@@ -55,7 +55,7 @@ impl Workspace {
                     && self.dock_tool == Some(SessionTool::Files)
                     && !self.lock_screen.locked =>
             {
-                terminal.read(cx).followed_sftp_directory()
+                terminal.read(cx).sftp_follow().target()
             }
             _ => None,
         };
@@ -84,17 +84,40 @@ impl Workspace {
             self.close_utility_panel(window, cx);
             return;
         }
+        self.open_session_tool(tool, window, cx);
+    }
+
+    pub(super) fn open_session_tool(
+        &mut self,
+        tool: SessionTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.release_rdp_control(cx);
+        self.bind_session_tool(tool, window, cx);
+        self.focus_active_tool(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn bind_session_tool(
+        &mut self,
+        tool: SessionTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_tool = Some(tool);
+        self.tools.clear();
+        self.tools.insert(self.focused, tool);
         match tool {
-            SessionTool::Files => self.open_files(window, cx),
-            SessionTool::Resources => self.open_resources(window, cx),
-            SessionTool::Docker => self.open_docker(window, cx),
-            SessionTool::Ports => self.open_ports(window, cx),
-            SessionTool::Commands => self.open_commands(window, cx),
+            SessionTool::Files => self.bind_files(window, cx),
+            SessionTool::Commands => self.bind_commands(window, cx),
+            SessionTool::Docker => self.bind_docker(window, cx),
+            SessionTool::Resources => self.sync_resources(window, cx),
+            SessionTool::Ports => self.sync_port_panel(cx),
         }
     }
 
-    pub(super) fn open_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_tool(SessionTool::Commands, cx);
+    fn bind_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.focused;
         let Some(Pane::Terminal(terminal)) = self.panes.get(&pane) else {
             return;
@@ -135,8 +158,6 @@ impl Workspace {
             entry.insert(view);
             self.command_subscriptions.insert(pane, subscription);
         }
-        self.tools.insert(pane, SessionTool::Commands);
-        self.command_views[&pane].read(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -158,10 +179,14 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn render_utility_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_utility_panel(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let tool = self.dock_tool?;
         let name = if tool == SessionTool::Ports {
-            Some(tr(i18n_key::WORKSPACE_ALL_CONNECTIONS).to_owned())
+            None
         } else {
             self.pane_display_name(self.focused).or_else(|| {
                 match self.panes.get(&self.focused)? {
@@ -172,17 +197,26 @@ impl Workspace {
         }
         .unwrap_or_default();
         let (icon, label) = match tool {
-            SessionTool::Files => (Icon::Folder, "SFTP"),
+            SessionTool::Files => (Icon::Folder, i18n_key::TERMINAL_FILES),
             SessionTool::Commands => (Icon::Terminal, i18n_key::WORKSPACE_COMMANDS),
             SessionTool::Resources => (Icon::Pulse, i18n_key::RESOURCES_RESOURCES),
-            SessionTool::Docker => (Icon::Container, i18n_key::DOCKER_TITLE),
-            SessionTool::Ports => (Icon::Link, i18n_key::PORTS_TITLE),
+            SessionTool::Docker => (Icon::Container, i18n_key::DOCKER_BACK),
+            SessionTool::Ports => (Icon::Link, i18n_key::CONNECTIONS_SSH_PORT_FORWARDING),
+        };
+        let tool_first = matches!(
+            tool,
+            SessionTool::Files | SessionTool::Ports | SessionTool::Docker
+        );
+        let (title, scope) = if tool_first {
+            (tr(label).to_owned(), name)
+        } else {
+            (name, tr(label).to_owned())
         };
         let content = match tool {
-            SessionTool::Files => self
-                .active_files()
-                .cloned()
-                .map(IntoElement::into_any_element),
+            SessionTool::Files => self.active_files().map(|files| {
+                files.update(cx, |files, cx| files.set_width(width, cx));
+                files.clone().into_any_element()
+            }),
             SessionTool::Commands => self
                 .active_commands()
                 .cloned()
@@ -192,21 +226,28 @@ impl Workspace {
             SessionTool::Ports => self.active_ports().map(IntoElement::into_any_element),
         }
         .unwrap_or_else(|| {
-            div()
-                .p_4()
-                .text_color(rgb(ui::colors().muted))
-                .child(tr(if tool == SessionTool::Ports {
-                    i18n_key::WORKSPACE_NO_PORTS
-                } else if self
-                    .pane_profiles
-                    .get(&self.focused)
-                    .is_some_and(|p| matches!(p.connection, rustterm::config::Connection::Ssh(_)))
-                {
-                    i18n_key::WORKSPACE_WAITING_FOR_SSH_CONNECTION
-                } else {
-                    i18n_key::WORKSPACE_TOOL_NEEDS_SSH
-                }))
-                .into_any_element()
+            let message = tr(if tool == SessionTool::Ports {
+                i18n_key::WORKSPACE_NO_PORTS
+            } else if self
+                .pane_profiles
+                .get(&self.focused)
+                .is_some_and(|p| matches!(p.connection, rustterm::config::Connection::Ssh(_)))
+            {
+                i18n_key::WORKSPACE_WAITING_FOR_SSH_CONNECTION
+            } else {
+                i18n_key::WORKSPACE_TOOL_NEEDS_SSH
+            });
+            if tool_first {
+                ui::empty_state(icon, message)
+                    .size_full()
+                    .into_any_element()
+            } else {
+                div()
+                    .p_4()
+                    .text_color(rgb(ui::colors().muted))
+                    .child(message)
+                    .into_any_element()
+            }
         });
         Some(
             div()
@@ -226,7 +267,7 @@ impl Workspace {
                 .bg(rgb(ui::colors().surface))
                 .child(
                     div()
-                        .h(px(40.))
+                        .h(px(if tool_first { 44. } else { 40. }))
                         .px_3()
                         .flex_shrink_0()
                         .flex()
@@ -234,13 +275,27 @@ impl Workspace {
                         .gap_2()
                         .border_b_1()
                         .border_color(rgb(ui::colors().border))
-                        .child(ui::icon(icon))
-                        .child(div().min_w_0().flex_1().truncate().child(name))
+                        .when(!tool_first, |header| header.child(ui::icon(icon)))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
+                                .when(tool_first, |title| {
+                                    title
+                                        .flex_shrink_0()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                })
+                                .when(!tool_first, |title| title.flex_1())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(tool_first, |context| context.flex_1().text_right())
                                 .text_size(px(11.))
                                 .text_color(rgb(ui::colors().muted))
-                                .child(tr(label)),
+                                .child(scope),
                         )
                         .child(
                             ui::icon_button(
@@ -324,7 +379,7 @@ impl Workspace {
                                 return;
                             }
                             this.focus_pane(id, window, cx);
-                            this.open_files(window, cx);
+                            this.open_session_tool(SessionTool::Files, window, cx);
                         }))
                 }))
                 .into_any_element(),

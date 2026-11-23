@@ -48,6 +48,7 @@ pub struct TerminalView {
     runs: Vec<Session>,
     viewed_run: usize,
     awaiting_reconnect: bool,
+    retry_progress: Option<crate::app::pane::RetryProgress>,
     generation: usize,
     settings: Settings,
     unread: bool,
@@ -146,6 +147,21 @@ impl TerminalView {
     pub fn set_configured_production(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.configured_production != enabled {
             self.configured_production = enabled;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn is_ssh(&self) -> bool {
+        self.kind == TerminalKind::Ssh
+    }
+
+    pub(super) fn set_retry_progress(
+        &mut self,
+        progress: Option<crate::app::pane::RetryProgress>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.retry_progress != progress {
+            self.retry_progress = progress;
             cx.notify();
         }
     }

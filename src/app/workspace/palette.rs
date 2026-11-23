@@ -2,7 +2,7 @@ mod history;
 use super::Workspace;
 use super::connection_kind::{ConnectionKind, target};
 use crate::app::forms::SettingsSection;
-use crate::app::pane::{Pane, PaneEvent};
+use crate::app::pane::{Pane, PaneEvent, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
@@ -419,7 +419,7 @@ impl Workspace {
                 && !self.input_composing(window, cx)
                 && !self.window_state.prompts.is_busy()
                 && !self.window_state.prompts.is_blocked()
-                && view.update(cx, |view, cx| view.reconnect_ended(window, cx))
+                && view.update(cx, |view, cx| view.reconnect_ended(None, window, cx))
             {
                 self.menu = None;
                 cx.notify();
@@ -463,12 +463,9 @@ impl Workspace {
             (i18n_key::WORKSPACE_COMMAND_HISTORY, "", Action::OpenHistory),
             (i18n_key::SFTP_FILE_MANAGER_DIALOG, "", Action::Files),
             (
-                if matches!(self.panes.get(&self.focused), Some(Pane::Terminal(terminal))
-                    if terminal.read(cx).followed_sftp_directory().is_some())
-                {
-                    i18n_key::WORKSPACE_STOP_FOLLOWING_TERMINAL_DIRECTORY
-                } else {
-                    i18n_key::WORKSPACE_FOLLOW_TERMINAL_DIRECTORY_IN_SFTP
+                match self.panes.get(&self.focused) {
+                    Some(Pane::Terminal(terminal)) => terminal.read(cx).sftp_follow().toggle_hint(),
+                    _ => i18n_key::WORKSPACE_FOLLOW_TERMINAL_DIRECTORY_IN_SFTP,
                 },
                 "SFTP",
                 Action::SyncFiles,
@@ -570,7 +567,7 @@ impl Workspace {
                     Action::Files => {
                         self.files.contains_key(&self.focused) || terminal.sftp_client().is_some()
                     }
-                    Action::SyncFiles => terminal.sftp_directory().is_some(),
+                    Action::SyncFiles => terminal.sftp_follow().next_choice().is_ok(),
                     Action::Forwards => terminal.forwarding().is_some(),
                     Action::PasteSaved { run, .. } => {
                         !self.utility_overlay
@@ -728,9 +725,9 @@ impl Workspace {
                     });
                 }
             }
-            Action::OpenHistory => self.open_commands(window, cx),
+            Action::OpenHistory => self.open_session_tool(SessionTool::Commands, window, cx),
             Action::NewTerminal => self.pane_event(&PaneEvent::NewTab, window, cx),
-            Action::Files => self.open_files(window, cx),
+            Action::Files => self.open_session_tool(SessionTool::Files, window, cx),
             Action::SyncFiles => self.follow_terminal_directory(window, cx),
             Action::Forwards => self.open_tunnels(window, cx),
             Action::Lock => self.lock_workspace(window, cx),
@@ -760,26 +757,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.lock_screen.locked
+            || self.modal.is_some()
+            || self.window_state.prompts.is_busy()
+            || self.input_composing(window, cx)
+        {
+            return;
+        }
         let Some(Pane::Terminal(terminal)) = self.panes.get(&self.focused) else {
             return;
         };
-        let view = terminal.read(cx);
-        if view.sftp_directory().is_none() {
-            self.error = Some(
-                if view.production_protected() {
-                    i18n_key::CONNECTIONS_PRODUCTION_BLOCKED
-                } else {
-                    i18n_key::WORKSPACE_ENABLE_SHELL_INTEGRATION_TO_FOLLOW_THE_TERMINAL_DIRECTORY
-                }
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let enable = view.followed_sftp_directory().is_none();
+        let enable = match terminal.read(cx).sftp_follow().next_choice() {
+            Ok(enable) => enable,
+            Err(reason) => {
+                self.error = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         terminal.update(cx, |terminal, _| terminal.set_sftp_follow(enable));
-        if enable {
-            self.open_files(window, cx);
+        if enable && self.active_files().is_none() {
+            self.open_session_tool(SessionTool::Files, window, cx);
         }
         cx.notify();
     }

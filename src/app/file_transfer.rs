@@ -2,13 +2,17 @@
 //! outside GPUI; only active transfers have a progress timer, and listings are virtualized.
 
 use rustterm::i18n::messages as i18n_key;
+mod actions;
+use actions::FileMenu;
 mod editing;
 mod icons;
 pub(super) use icons::sample_icon;
+mod listing;
 mod navigation;
 
 use crate::app::{
     interaction::PromptGate,
+    terminal_view::TerminalView,
     text_input::{InputEvent, TextInput},
     ui::{self, ButtonStyle, Icon, icon_button, text_button},
 };
@@ -21,8 +25,8 @@ use gpui::{
 use rustterm::config::SftpIconTheme;
 use rustterm::i18n::tr;
 use rustterm::session::{
-    SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer, SftpTransferProgress,
-    SftpTransferState,
+    SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome,
+    SftpTransferProgress, SftpTransferState, sftp_filename_parts,
 };
 use std::{
     collections::BTreeSet,
@@ -34,46 +38,12 @@ const MAX_TRANSFER_ROWS: usize = 128;
 const ACTIVE_TRANSFERS: usize = 2;
 const FILE_ROW_HEIGHT: f32 = 28.;
 
-fn file_list_row(
-    marker: impl IntoElement,
-    name: impl IntoElement,
-    kind: impl IntoElement,
-    size: impl IntoElement,
-) -> gpui::Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .w(px(icons::WIDTH))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(marker),
-        )
-        .child(div().flex_1().min_w_0().truncate().child(name))
-        .child(div().w(px(50.)).flex_shrink_0().truncate().child(kind))
-        .child(
-            div()
-                .w(px(74.))
-                .flex_shrink_0()
-                .text_right()
-                .truncate()
-                .child(size),
-        )
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum FileTransferEvent {
     Hide,
     Close,
+    ToggleFollow,
     Updated,
-    FollowDirectory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,6 +54,7 @@ enum Direction {
 
 struct TransferRow {
     id: usize,
+    batch: usize,
     name: String,
     local: PathBuf,
     remote: String,
@@ -95,9 +66,44 @@ struct TransferRow {
     retry: Option<SftpTransfer>,
 }
 
+impl TransferRow {
+    fn update_progress(&mut self, progress: SftpTransferProgress) -> bool {
+        let uploaded = self.direction == Direction::Upload
+            && matches!(
+                progress.state,
+                SftpTransferState::Completed(SftpTransferOutcome::Transferred { .. })
+            );
+        if matches!(progress.state, SftpTransferState::Completed(_)) {
+            self.transfer = None;
+        }
+        self.progress = progress;
+        uploaded
+    }
+
+    fn displayed_name(&self) -> &str {
+        match &self.progress.state {
+            SftpTransferState::Completed(SftpTransferOutcome::Transferred { name, .. }) => name,
+            _ => &self.name,
+        }
+    }
+}
+
 enum NameAction {
     CreateDirectory { directory: String },
     Rename { entry: SftpEntry, directory: String },
+}
+
+impl NameAction {
+    fn input(&self, cx: &mut Context<TextInput>) -> TextInput {
+        let mut input = TextInput::new(i18n_key::TERMINAL_ENTER_A_NAME, false, cx);
+        input.set_compact(true, cx);
+        if let Self::Rename { entry, .. } = self {
+            input.set_value(&entry.name, cx);
+            let end = sftp_filename_parts(input.value(), entry.is_dir).0.len();
+            input.select_prefix(end, cx);
+        }
+        input
+    }
 }
 
 struct NameEditor {
@@ -115,6 +121,7 @@ enum Mutation {
 pub struct FileTransferView {
     icon_theme: SftpIconTheme,
     client: SftpClient,
+    terminal: Entity<TerminalView>,
     prompts: PromptGate,
     focus: FocusHandle,
     path_input: Entity<TextInput>,
@@ -122,7 +129,12 @@ pub struct FileTransferView {
     _connection_task: Task<()>,
     directory: String,
     pending_directory: Option<String>,
-    path_dirty: bool,
+    path_controls: FocusHandle,
+    _path_blur: Subscription,
+    history: navigation::DirectoryHistory,
+    search: listing::FileSearch,
+    sort: listing::FileSort,
+    wide: bool,
     entries: Vec<SftpEntry>,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -134,7 +146,9 @@ pub struct FileTransferView {
     native_pending: bool,
     closed: bool,
     followed_directory: Option<String>,
-    actions_open: bool,
+    menu: Option<FileMenu>,
+    actions_focus: FocusHandle,
+    _actions_blur: Subscription,
     editor: Option<NameEditor>,
     error: Option<rustterm::i18n::Message>,
     notice: Option<rustterm::i18n::Message>,
@@ -147,6 +161,7 @@ pub struct FileTransferView {
     scroll: UniformListScrollHandle,
     transfer_scroll: UniformListScrollHandle,
     conflict_policy: SftpConflictPolicy,
+    last_download_directory: Option<PathBuf>,
     preview: Option<editing::TextPreview>,
     preview_task: Option<Task<()>>,
 }
@@ -156,41 +171,37 @@ impl EventEmitter<FileTransferEvent> for FileTransferView {}
 impl FileTransferView {
     pub fn new(
         client: SftpClient,
-        followed_directory: Option<String>,
+        terminal: Entity<TerminalView>,
         icon_theme: SftpIconTheme,
         prompts: PromptGate,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let path_input = cx.new(|cx| {
-            let mut input = TextInput::new(i18n_key::TERMINAL_REMOTE_PATH, false, cx);
-            input.set_compact(true, cx);
-            input.set_value(".", cx);
-            input
-        });
+        let followed_directory = terminal.read(cx).sftp_follow().target().map(str::to_owned);
+        let path_input = cx.new(|cx| navigation::path_input(".", cx));
         let path_subscription = cx.subscribe_in(
             &path_input,
             window,
-            |this, input, event, _, cx| match event {
-                InputEvent::Submit => {
-                    let path = input.read(cx).value().to_owned();
-                    this.navigate(path, cx);
-                }
-                InputEvent::Changed => {
-                    this.path_dirty = input.read(cx).value() != this.directory;
-                    cx.notify();
-                }
+            |this, _, event, window, cx| match event {
+                InputEvent::Submit => this.submit_path(window, cx),
+                InputEvent::Changed => {}
                 InputEvent::Rejected(message) => {
                     this.error = Some((*message).into());
                     cx.notify();
                 }
             },
         );
+        let path_controls = cx.focus_handle();
+        let path_blur = cx.on_focus_out(&path_controls, window, |this, _, _, cx| {
+            this.cancel_path_edit(cx);
+            this.refresh_completed_uploads(cx);
+        });
         let connection = client.clone();
         let connection_task = cx.spawn(async move |this, cx| {
             connection.closed().await;
             let _ = this.update(cx, |this, cx| {
                 if !this.closed {
+                    this.cancel_path_edit(cx);
                     this.directory_ready = false;
                     this.error =
                         Some(i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED.into());
@@ -199,9 +210,16 @@ impl FileTransferView {
                 }
             });
         });
+        let actions_focus = cx.focus_handle();
+        let actions_blur = cx.on_focus_out(&actions_focus, window, |this, _, _, cx| {
+            if this.menu.take().is_some() {
+                cx.notify();
+            }
+        });
         let mut view = Self {
             icon_theme,
             client,
+            terminal,
             prompts,
             focus: cx.focus_handle(),
             path_input,
@@ -209,7 +227,12 @@ impl FileTransferView {
             _connection_task: connection_task,
             directory: ".".into(),
             pending_directory: None,
-            path_dirty: false,
+            path_controls,
+            _path_blur: path_blur,
+            history: Default::default(),
+            search: listing::FileSearch::new(window, cx),
+            sort: Default::default(),
+            wide: false,
             entries: Vec::new(),
             selected: BTreeSet::new(),
             anchor: None,
@@ -221,7 +244,9 @@ impl FileTransferView {
             native_pending: false,
             closed: false,
             followed_directory,
-            actions_open: false,
+            menu: None,
+            actions_focus,
+            _actions_blur: actions_blur,
             editor: None,
             error: None,
             notice: None,
@@ -234,6 +259,7 @@ impl FileTransferView {
             scroll: UniformListScrollHandle::default(),
             transfer_scroll: UniformListScrollHandle::default(),
             conflict_policy: SftpConflictPolicy::Rename,
+            last_download_directory: None,
             preview: None,
             preview_task: None,
         };
@@ -243,12 +269,52 @@ impl FileTransferView {
                 .unwrap_or_else(|| ".".into()),
             cx,
         );
-        view.focus.focus(window);
         view
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        self.focus.focus(window);
+    pub fn focus(&self, window: &mut Window, cx: &App) {
+        self.focus_handle(cx).focus(window);
+    }
+
+    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let wide = listing::wide_listing(width);
+        if wide != self.wide {
+            self.wide = wide;
+            cx.notify();
+        }
+    }
+
+    fn follow_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let follow = self.terminal.read(cx).sftp_follow();
+        let dialog_open = self.prompts.is_blocked() || self.prompts.is_busy();
+        let enabled = follow.next_choice().is_ok() && !dialog_open;
+        let hint = if dialog_open {
+            i18n_key::COMMON_FINISH_THE_OPEN_DIALOG_FIRST
+        } else {
+            follow.toggle_hint()
+        };
+        ui::icon_button_enabled(
+            "follow-terminal",
+            if follow.enabled {
+                Icon::Link
+            } else {
+                Icon::Unlink
+            },
+            hint,
+            enabled,
+        )
+        .when(follow.enabled, |button| {
+            button.bg(rgb(ui::colors().selected))
+        })
+        .when(self.wide, |button| {
+            button
+                .w_auto()
+                .px_2()
+                .gap_1()
+                .text_size(px(11.))
+                .child(tr(i18n_key::WORKSPACE_FOLLOW_TERMINAL))
+        })
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(FileTransferEvent::ToggleFollow)))
     }
 
     pub fn followed_directory(&self) -> Option<&str> {
@@ -271,8 +337,9 @@ impl FileTransferView {
             || self.prompts.is_busy()
             || self.preview.is_some()
             || self.editor.is_some()
-            || self.path_dirty
+            || self.editing_path(cx)
             || self.input_composing(cx)
+            || self.menu.is_some()
         {
             return;
         }
@@ -289,7 +356,8 @@ impl FileTransferView {
     }
 
     pub fn input_composing(&self, cx: &App) -> bool {
-        self.path_input.read(cx).is_composing()
+        self.search.query.read(cx).is_composing()
+            || self.path_input.read(cx).is_composing()
             || self
                 .preview
                 .as_ref()
@@ -434,7 +502,8 @@ impl FileTransferView {
         if self.loading || self.mutating || generation != self.generation {
             return;
         }
-        self.focus.focus(window);
+        self.clear_file_search(cx);
+        self.focus(window, cx);
         self.cursor = Some(index);
         if event.modifiers.shift {
             let anchor = self.anchor.unwrap_or(index);
@@ -492,7 +561,7 @@ impl FileTransferView {
                     }
                     this.loading = false;
                     match result {
-                        Ok((entry, true)) => this.navigate(entry.path, cx),
+                        Ok((entry, true)) => this.enter_directory(entry.path, cx),
                         Ok((entry, false)) => this.download_entries(vec![entry], cx),
                         Err(error) => {
                             this.error = Some(rustterm::i18n::Message::with_arg(
@@ -508,11 +577,11 @@ impl FileTransferView {
             }));
             cx.notify();
         } else if entry.is_dir {
-            self.navigate(entry.path, cx);
+            self.enter_directory(entry.path, cx);
         } else {
             self.download_entries(vec![entry], cx);
         }
-        self.focus.focus(window);
+        self.focus(window, cx);
     }
 
     fn begin_name(&mut self, rename: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -524,34 +593,28 @@ impl FileTransferView {
         {
             return;
         }
-        let (action, value) = if rename {
-            let entries = self.selected_entries();
-            if entries.len() != 1 {
+        let action = if rename {
+            if self.selected.len() != 1 {
                 return;
             }
-            let entry = entries.into_iter().next().expect("one selected entry");
-            let name = entry.name.clone();
-            (
-                NameAction::Rename {
-                    entry,
-                    directory: self.directory.clone(),
-                },
-                name,
-            )
+            let Some(entry) = self
+                .selected
+                .first()
+                .and_then(|i| self.entries.get(*i))
+                .cloned()
+            else {
+                return;
+            };
+            NameAction::Rename {
+                entry,
+                directory: self.directory.clone(),
+            }
         } else {
-            (
-                NameAction::CreateDirectory {
-                    directory: self.directory.clone(),
-                },
-                String::new(),
-            )
+            NameAction::CreateDirectory {
+                directory: self.directory.clone(),
+            }
         };
-        let input = cx.new(|cx| {
-            let mut input = TextInput::new(i18n_key::TERMINAL_ENTER_A_NAME, false, cx);
-            input.set_compact(true, cx);
-            input.set_value(value, cx);
-            input
-        });
+        let input = cx.new(|cx| action.input(cx));
         let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Submit) {
                 this.submit_name(window, cx);
@@ -591,23 +654,33 @@ impl FileTransferView {
             cx.notify();
             return;
         }
-        let editor = self.editor.take().expect("name editor exists");
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
         let operation = match editor.action {
             NameAction::CreateDirectory { directory } => {
                 Mutation::CreateDirectory(remote_join(&directory, &name))
             }
-            NameAction::Rename { entry, directory } => Mutation::Rename {
-                old: entry.path,
-                new: remote_join(&directory, &name),
-            },
+            NameAction::Rename { entry, directory } => {
+                if entry.name == name {
+                    self.focus(window, cx);
+                    self.refresh_completed_uploads(cx);
+                    cx.notify();
+                    return;
+                }
+                Mutation::Rename {
+                    old: entry.path,
+                    new: remote_join(&directory, &name),
+                }
+            }
         };
-        self.focus.focus(window);
+        self.focus(window, cx);
         self.mutate(operation, cx);
     }
 
     fn cancel_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor = None;
-        self.focus.focus(window);
+        self.focus(window, cx);
         self.refresh_completed_uploads(cx);
         cx.notify();
     }
@@ -646,6 +719,7 @@ impl FileTransferView {
         };
         let detail = rustterm::trf!(
             i18n_key::SFTP_NAMES_MORE_THIS_CANNOT_BE_UNDONE_ONLY_FILES_AND_EMPTY,
+            directory = escaped_name(&self.directory).into_owned(),
             names = names,
             more = more
         );
@@ -657,7 +731,10 @@ impl FileTransferView {
                 count = entries.len()
             ),
             Some(&detail),
-            &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::COMMON_DELETE)],
+            &[
+                gpui::PromptButton::cancel(tr(i18n_key::COMMON_CANCEL)),
+                gpui::PromptButton::new(tr(i18n_key::COMMON_DELETE)),
+            ],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -681,27 +758,32 @@ impl FileTransferView {
             return;
         }
         self.mutating = true;
-        self.path_input
-            .update(cx, |input, cx| input.set_read_only(true, cx));
+        self.cancel_path_edit(cx);
         self.error = None;
         self.notice = None;
         let client = self.client.clone();
         let task = cx.background_executor().spawn(async move {
             match operation {
-                Mutation::CreateDirectory(path) => client.mkdir(&path).await.map_err(|error| {
-                    rustterm::i18n::Message::with_arg(
-                        i18n_key::SFTP_COULD_NOT_CREATE_FOLDER_ERROR,
-                        "error",
-                        rustterm::i18n::Message::from_error(error),
-                    )
-                }),
-                Mutation::Rename { old, new } => client.rename(&old, &new).await.map_err(|error| {
-                    rustterm::i18n::Message::with_arg(
-                        i18n_key::SFTP_COULD_NOT_RENAME_ITEM_ERROR,
-                        "error",
-                        rustterm::i18n::Message::from_error(error),
-                    )
-                }),
+                Mutation::CreateDirectory(path) => {
+                    client.mkdir(&path).await.map(|()| None).map_err(|error| {
+                        rustterm::i18n::Message::with_arg(
+                            i18n_key::SFTP_COULD_NOT_CREATE_FOLDER_ERROR,
+                            "error",
+                            rustterm::i18n::Message::from_error(error),
+                        )
+                    })
+                }
+                Mutation::Rename { old, new } => client
+                    .rename(&old, &new)
+                    .await
+                    .map(|()| new.rsplit('/').next().map(str::to_owned))
+                    .map_err(|error| {
+                        rustterm::i18n::Message::with_arg(
+                            i18n_key::SFTP_COULD_NOT_RENAME_ITEM_ERROR,
+                            "error",
+                            rustterm::i18n::Message::from_error(error),
+                        )
+                    }),
                 Mutation::Delete(entries) => {
                     let mut failed = Vec::new();
                     for entry in entries {
@@ -713,7 +795,7 @@ impl FileTransferView {
                         }
                     }
                     if failed.is_empty() {
-                        Ok(())
+                        Ok(None)
                     } else {
                         let mut errors = failed
                             .iter()
@@ -740,17 +822,18 @@ impl FileTransferView {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.mutating = false;
-                this.path_input
-                    .update(cx, |input, cx| input.set_read_only(false, cx));
                 if this.closed {
                     return;
                 }
-                this.refresh_directory(cx);
                 match result {
-                    Ok(()) => {
+                    Ok(selected) => {
+                        this.refresh_directory_selecting(selected, cx);
                         this.notice = Some(i18n_key::TERMINAL_FILE_OPERATION_COMPLETED.into())
                     }
-                    Err(error) => this.error = Some(error),
+                    Err(error) => {
+                        this.refresh_directory(cx);
+                        this.error = Some(error);
+                    }
                 }
                 cx.notify();
             });
@@ -871,37 +954,47 @@ impl FileTransferView {
             return;
         };
         self.native_pending = true;
-        if entries.len() == 1 && !entries[0].is_dir {
-            let entry = entries.into_iter().next().expect("one download entry");
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let response = cx.prompt_for_new_path(&home, Some(&entry.name));
+        if let [entry] = entries.as_slice()
+            && !entry.is_dir
+        {
+            let entry = entry.clone();
+            let directory = download_start_directory(
+                self.last_download_directory.as_deref(),
+                dirs::download_dir,
+                dirs::home_dir,
+            );
+            let response = cx.prompt_for_new_path(&directory, Some(&entry.name));
             cx.spawn(async move |this, cx| {
                 let response = response.await;
-                let _ =
-                    this.update(cx, |this, cx| {
-                        let valid = permit.is_valid();
-                        drop(permit);
-                        this.native_pending = false;
-                        if !valid {
-                            cx.notify();
-                            return;
+                let _ = this.update(cx, |this, cx| {
+                    let valid = permit.is_valid();
+                    drop(permit);
+                    this.native_pending = false;
+                    if !valid {
+                        cx.notify();
+                        return;
+                    }
+                    match response {
+                        Ok(Ok(Some(local))) => {
+                            this.last_download_directory = local.parent().map(Path::to_owned);
+                            let name = local
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            this.enqueue(vec![(Direction::Download, local, entry.path, name)], cx);
                         }
-                        match response {
-                            Ok(Ok(Some(local))) => this.enqueue(
-                                vec![(Direction::Download, local, entry.path, entry.name)],
-                                cx,
-                            ),
-                            Ok(Ok(None)) => {}
-                            _ => this.error = Some(
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            this.error = Some(
                                 i18n_key::TERMINAL_COULD_NOT_OPEN_THE_SAVE_DIALOG_PLEASE_TRY_AGAIN
                                     .into(),
-                            ),
+                            )
                         }
-                        this.refresh_completed_uploads(cx);
-                        cx.notify();
-                    });
+                    }
+                    this.refresh_completed_uploads(cx);
+                    cx.notify();
+                });
             })
             .detach();
         } else {
@@ -924,6 +1017,7 @@ impl FileTransferView {
                     match response {
                         Ok(Ok(Some(paths))) => {
                             if let Some(directory) = paths.into_iter().next() {
+                                this.last_download_directory = Some(directory.clone());
                                 this.enqueue(
                                     entries
                                         .into_iter()
@@ -976,11 +1070,13 @@ impl FileTransferView {
         }
         self.error = None;
         self.notice = None;
+        let batch = self.next_transfer;
         for (direction, local, remote, name) in jobs {
             let id = self.next_transfer;
             self.next_transfer = self.next_transfer.wrapping_add(1);
             self.transfers.push(TransferRow {
                 id,
+                batch,
                 name,
                 local,
                 remote,
@@ -1044,13 +1140,9 @@ impl FileTransferView {
             match result {
                 Ok(transfer) => {
                     row.retry = None;
-                    row.progress = transfer.progress();
-                    if row.direction == Direction::Upload
-                        && matches!(row.progress.state, SftpTransferState::Completed)
-                    {
-                        self.refresh_after_upload = true;
-                    }
+                    let progress = transfer.progress();
                     row.transfer = Some(transfer);
+                    self.refresh_after_upload |= row.update_progress(progress);
                     slots -= 1;
                 }
                 // Another channel may still be releasing its permit. Keep the item queued
@@ -1075,15 +1167,7 @@ impl FileTransferView {
             if let Some(transfer) = &row.transfer {
                 let progress = transfer.progress();
                 if progress != row.progress {
-                    if matches!(progress.state, SftpTransferState::Completed)
-                        && row.direction == Direction::Upload
-                    {
-                        self.refresh_after_upload = true;
-                    }
-                    row.progress = progress;
-                    if matches!(row.progress.state, SftpTransferState::Completed) {
-                        row.transfer = None;
-                    }
+                    self.refresh_after_upload |= row.update_progress(progress);
                     changed = true;
                 }
             }
@@ -1109,7 +1193,7 @@ impl FileTransferView {
             || self.loading
             || self.editor.is_some()
             || self.preview.is_some()
-            || self.path_input.read(cx).value() != self.directory
+            || self.editing_path(cx)
         {
             return;
         }
@@ -1188,6 +1272,21 @@ impl FileTransferView {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if self.menu.is_some() {
+            match key {
+                "escape" => {
+                    self.menu = None;
+                    self.focus(window, cx);
+                    cx.notify();
+                }
+                "down" if !modifiers.modified() => window.focus_next(),
+                "up" if !modifiers.modified() => window.focus_prev(),
+                _ => return,
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if self.preview.is_some() {
             if key == "escape" {
                 self.close_preview(window, cx);
@@ -1197,25 +1296,76 @@ impl FileTransferView {
             cx.stop_propagation();
             return;
         }
+        let list_focused = self.search.query.read(cx).focus_handle().is_focused(window);
+        let searching = list_focused && !self.search.query.read(cx).value().is_empty();
+        if crate::app::text_input::alt_gr_text(&event.keystroke).is_some() {
+            return;
+        }
         if key == "escape" {
-            if self.editor.is_some() {
-                self.cancel_name(window, cx);
-            } else if self.actions_open {
-                self.actions_open = false;
+            if searching {
+                self.clear_file_search(cx);
                 cx.notify();
-            } else if self.path_input.read(cx).focus_handle().is_focused(window) {
-                self.cancel_navigation(cx);
-                self.focus.focus(window);
-            } else {
+            } else if self.editor.is_some() {
+                self.cancel_name(window, cx);
+            } else if self.path_controls.contains_focused(window, cx) {
+                self.cancel_path_edit(cx);
+                self.focus(window, cx);
+            } else if list_focused && self.history.origin().is_some() {
+                if !event.is_held && !self.loading {
+                    self.return_directory(cx);
+                }
+            } else if !event.is_held {
                 cx.emit(FileTransferEvent::Hide);
             }
         } else if (modifiers.control || modifiers.platform) && key == "l" {
-            self.path_input.update(cx, |input, cx| input.select_all(cx));
-            self.path_input.read(cx).focus(window);
-        } else if self.focus.is_focused(window) && !self.loading && !self.mutating {
+            self.begin_path_edit(window, cx);
+        } else if list_focused
+            && ((key == "menu" && modifiers == gpui::Modifiers::default())
+                || (key == "f10" && modifiers == gpui::Modifiers::shift()))
+        {
+            if !event.is_held {
+                let index = self
+                    .cursor
+                    .filter(|i| self.selected.contains(i))
+                    .or_else(|| self.selected.first().copied());
+                let scroll = self.scroll.0.borrow().base_handle.clone();
+                let y = index.map_or(px(12.), |i| {
+                    scroll.offset().y + px((i as f32 + 0.5) * FILE_ROW_HEIGHT)
+                });
+                let position = scroll.bounds().origin + gpui::point(px(12.), y);
+                self.open_listing_menu(index, self.generation, position, window, cx);
+            }
+        } else if searching {
+            if modifiers != gpui::Modifiers::default() || self.loading || self.mutating {
+                return;
+            }
             match key {
+                "up" | "down" => {
+                    let index = ui::speed_search::next_match(
+                        &self.search.matches,
+                        self.cursor.unwrap_or(usize::MAX),
+                        key == "up",
+                    );
+                    self.select_match(index);
+                    cx.notify();
+                }
+                "enter" => {
+                    if !event.is_held
+                        && let Some(index) = self
+                            .cursor
+                            .filter(|i| self.search.matches.binary_search(i).is_ok())
+                    {
+                        self.clear_file_search(cx);
+                        self.open_entry(index, window, cx);
+                    }
+                }
+                _ => return,
+            }
+        } else if list_focused && !self.loading && !self.mutating {
+            match key {
+                "enter" if event.is_held => {}
                 "f5" => self.refresh_directory(cx),
-                "backspace" | "up" if key == "backspace" || modifiers.alt => {
+                _ if opens_parent_folder(&event.keystroke) => {
                     self.navigate(remote_parent(&self.directory), cx)
                 }
                 "enter" => {
@@ -1227,9 +1377,6 @@ impl FileTransferView {
                         self.open_entry(index, window, cx);
                     }
                 }
-                "f2" => self.begin_name(true, window, cx),
-                "f4" => self.preview_selected(window, cx),
-                "delete" => self.confirm_delete(window, cx),
                 "a" if modifiers.control || modifiers.platform => {
                     self.selected.extend(0..self.entries.len());
                     self.anchor = Some(0);
@@ -1245,14 +1392,10 @@ impl FileTransferView {
                         / FILE_ROW_HEIGHT)
                         .floor()
                         .max(1.) as usize;
-                    let last = self.entries.len() - 1;
-                    let index = match key {
-                        "up" => current.saturating_sub(1),
-                        "down" => (current + usize::from(self.cursor.is_some())).min(last),
-                        "home" => 0,
-                        "end" => last,
-                        "pageup" | "page-up" => current.saturating_sub(page),
-                        _ => current.saturating_add(page).min(last),
+                    let Some(index) =
+                        ui::list_destination(key, self.cursor, self.entries.len(), page)
+                    else {
+                        return;
                     };
                     if !modifiers.shift {
                         self.selected.clear();
@@ -1270,7 +1413,12 @@ impl FileTransferView {
                     self.scroll.scroll_to_item(index, ScrollStrategy::Center);
                     cx.notify();
                 }
-                _ => return,
+                _ => {
+                    let Some(action) = actions::FileAction::for_list_key(key) else {
+                        return;
+                    };
+                    action.activate(self, window, cx);
+                }
             }
         } else {
             return;
@@ -1297,177 +1445,9 @@ impl FileTransferView {
         }
     }
 
-    fn render_file_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let unavailable = self.unavailable_reason(true);
-        let selected = self.selected.len();
-        let one_item =
-            unavailable.or((selected != 1).then_some(i18n_key::COMMON_SELECT_EXACTLY_ONE_ITEM));
-        let any_item =
-            unavailable.or((selected == 0).then_some(i18n_key::COMMON_SELECT_AT_LEAST_ONE_ITEM));
-        let regular_file = selected == 1
-            && self
-                .selected
-                .first()
-                .and_then(|index| self.entries.get(*index))
-                .is_some_and(|entry| !entry.is_dir && !entry.is_symlink);
-        let preview_unavailable = unavailable
-            .or((!regular_file).then_some(i18n_key::COMMON_SELECT_ONE_REGULAR_FILE_TO_PREVIEW));
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .bg(rgb(ui::colors().surface))
-            .border_b_1()
-            .border_color(rgb(ui::colors().border))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1()
-                    .p_2()
-                    .text_size(px(11.))
-                    .child(
-                        ui::text_button_enabled(
-                            "preview-remote",
-                            i18n_key::WORKSPACE_PREVIEW_EDIT,
-                            ButtonStyle::Neutral,
-                            preview_unavailable.is_none(),
-                        )
-                        .when_some(preview_unavailable, |button, reason| {
-                            button.tooltip(move |_, cx| {
-                                cx.new(|_| ui::Tooltip(tr(reason).into())).into()
-                            })
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.actions_open = false;
-                            this.preview_selected(window, cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ui::text_button_enabled(
-                            "mkdir",
-                            i18n_key::TERMINAL_NEW_FOLDER,
-                            ButtonStyle::Neutral,
-                            unavailable.is_none(),
-                        )
-                        .when_some(unavailable, |button, reason| {
-                            button.tooltip(move |_, cx| {
-                                cx.new(|_| ui::Tooltip(tr(reason).into())).into()
-                            })
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.actions_open = false;
-                            this.begin_name(false, window, cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ui::text_button_enabled(
-                            "rename",
-                            i18n_key::TERMINAL_RENAME,
-                            ButtonStyle::Neutral,
-                            one_item.is_none(),
-                        )
-                        .when_some(one_item, |button, reason| {
-                            button.tooltip(move |_, cx| {
-                                cx.new(|_| ui::Tooltip(tr(reason).into())).into()
-                            })
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.actions_open = false;
-                            this.begin_name(true, window, cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ui::text_button_enabled(
-                            "delete",
-                            i18n_key::COMMON_DELETE,
-                            ButtonStyle::Danger,
-                            any_item.is_none(),
-                        )
-                        .text_color(rgb(ui::colors().danger))
-                        .when_some(any_item, |button, reason| {
-                            button.tooltip(move |_, cx| {
-                                cx.new(|_| ui::Tooltip(tr(reason).into())).into()
-                            })
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.actions_open = false;
-                            this.confirm_delete(window, cx);
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(self.render_conflict_policy(cx))
-            .child(
-                div()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(rgb(ui::colors().border))
-                    .child(
-                        text_button(
-                            "disconnect-file-session",
-                            i18n_key::WORKSPACE_DISCONNECT_FILE_SESSION,
-                            ButtonStyle::Danger,
-                        )
-                        .tab_index(0)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.actions_open = false;
-                            this.request_close(window, cx);
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let entry = &self.entries[index];
-        let generation = self.generation;
-        file_list_row(
-            icons::marker(entry, self.icon_theme),
-            display_name(&entry.name),
-            div()
-                .text_color(rgb(ui::colors().muted))
-                .text_size(px(11.))
-                .child(if entry.is_symlink {
-                    tr(i18n_key::TERMINAL_LINK)
-                } else if entry.is_dir {
-                    tr(i18n_key::TERMINAL_FOLDER)
-                } else {
-                    tr(i18n_key::COMMON_FILE)
-                }),
-            div()
-                .text_color(rgb(ui::colors().muted))
-                .text_size(px(11.))
-                .child(if entry.is_dir {
-                    "—".into()
-                } else {
-                    format_bytes(entry.size)
-                }),
-        )
-        .id(("remote-file", index))
-        .h(px(FILE_ROW_HEIGHT))
-        .when(self.loading, |d| d.opacity(0.5))
-        .when(self.selected.contains(&index), |d| {
-            d.bg(rgb(ui::colors().selected))
-        })
-        .hover(|s| s.bg(rgb(ui::colors().hover)))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, event, window, cx| {
-                this.row_mouse_down(index, generation, event, window, cx)
-            }),
-        )
-        .into_any_element()
-    }
-
     fn render_transfer(&self, row: &TransferRow, cx: &mut Context<Self>) -> AnyElement {
         let id = row.id;
+        let name = escaped_name(row.displayed_name()).into_owned();
         let (state, color) = if row.cancel_requested && !finished(&row.progress.state) {
             (
                 tr(i18n_key::TERMINAL_CANCELLING).to_owned(),
@@ -1489,8 +1469,19 @@ impl FileTransferView {
                     },
                     ui::colors().accent,
                 ),
-                SftpTransferState::Completed => (
-                    tr(i18n_key::TERMINAL_COMPLETED).to_owned(),
+                SftpTransferState::Completed(SftpTransferOutcome::Skipped) => {
+                    (tr(i18n_key::SFTP_SKIPPED).to_owned(), ui::colors().muted)
+                }
+                SftpTransferState::Completed(SftpTransferOutcome::Transferred {
+                    files,
+                    skipped,
+                    ..
+                }) => (
+                    if *skipped > 0 || *files > 1 {
+                        transfer_counts(*files, *skipped)
+                    } else {
+                        tr(i18n_key::TERMINAL_COMPLETED).to_owned()
+                    },
                     ui::colors().success,
                 ),
                 SftpTransferState::Cancelled => (
@@ -1521,12 +1512,14 @@ impl FileTransferView {
             ))
             .child(
                 div()
+                    .id(("transfer-name", id))
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(display_name(&row.name)),
+                    .child(name.clone())
+                    .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(name.clone())).into()),
             )
             .child(
                 div()
@@ -1603,8 +1596,15 @@ impl FileTransferView {
 }
 
 impl Focusable for FileTransferView {
-    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
-        self.focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        let input = if let Some(preview) = &self.preview {
+            &preview.input
+        } else if let Some(editor) = &self.editor {
+            &editor.input
+        } else {
+            &self.search.query
+        };
+        input.read(cx).focus_handle()
     }
 }
 
@@ -1615,19 +1615,35 @@ impl Drop for FileTransferView {
 }
 
 impl Render for FileTransferView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.menu.is_some_and(|menu| !menu.is_current(self)) {
+            self.menu = None;
+            if self.actions_focus.contains_focused(window, cx) {
+                self.focus(window, cx);
+            }
+        }
         self.navigate_pending(cx);
-        let unavailable = self.unavailable_reason(true);
         let navigation_unavailable = self.unavailable_reason(false);
         let selected = self.selected.len();
-        let download_unavailable =
-            unavailable.or((selected == 0).then_some(i18n_key::COMMON_SELECT_AT_LEAST_ONE_ITEM));
-        let path_bar = ui::panel_header()
+        let active_search = ui::speed_search::active(&self.search.query, window, cx);
+        let match_number = self
+            .cursor
+            .and_then(|i| self.search.matches.binary_search(&i).ok())
+            .map_or(0, |i| i + 1);
+        let editing_path = self.editing_path(cx);
+        let location = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap_1()
             .child(
                 ui::icon_button_enabled(
                     "remote-parent",
                     Icon::ChevronUp,
-                    navigation_unavailable.unwrap_or(i18n_key::TERMINAL_PARENT_FOLDER_BACKSPACE),
+                    navigation_unavailable.unwrap_or(i18n_key::TERMINAL_PARENT_FOLDER),
                     navigation_unavailable.is_none(),
                 )
                 .on_click(
@@ -1635,115 +1651,77 @@ impl Render for FileTransferView {
                 ),
             )
             .child(
+                div()
+                    .id("remote-path-controls")
+                    .track_focus(&self.path_controls)
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().flex_1().min_w_0().child(self.path_input.clone()))
+                    .child(
+                        ui::icon_button_enabled(
+                            "remote-edit-path",
+                            if editing_path {
+                                Icon::Enter
+                            } else {
+                                Icon::Edit
+                            },
+                            navigation_unavailable.unwrap_or(if editing_path {
+                                i18n_key::COMMON_GO
+                            } else {
+                                i18n_key::SFTP_EDIT_REMOTE_PATH
+                            }),
+                            navigation_unavailable.is_none(),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.editing_path(cx) {
+                                this.submit_path(window, cx);
+                            } else {
+                                this.begin_path_edit(window, cx);
+                            }
+                        })),
+                    ),
+            )
+            .child(
                 ui::icon_button_enabled(
-                    "remote-refresh",
+                    "remote-location",
                     Icon::Refresh,
                     navigation_unavailable.unwrap_or(i18n_key::TERMINAL_REFRESH_F5),
                     navigation_unavailable.is_none(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.refresh_directory(cx))),
             )
-            .child(div().flex_1().min_w_0().child(self.path_input.clone()))
-            .child(
-                ui::text_button_enabled(
-                    "remote-go",
-                    if self.loading {
-                        i18n_key::COMMON_LOADING
-                    } else {
-                        i18n_key::COMMON_GO
-                    },
-                    ButtonStyle::Neutral,
-                    navigation_unavailable.is_none(),
-                )
-                .when_some(navigation_unavailable, |button, reason| {
-                    button.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(reason).into())).into())
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let path = this.path_input.read(cx).value().to_owned();
-                    this.navigate(path, cx);
-                })),
-            );
-        let toolbar = ui::toolbar()
-            .child(
-                ui::text_button_enabled(
-                    "upload",
-                    i18n_key::TERMINAL_UPLOAD,
-                    ButtonStyle::Primary,
-                    unavailable.is_none(),
-                )
-                .flex_shrink_0()
-                .when_some(unavailable, |button, reason| {
-                    button.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(reason).into())).into())
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.choose_upload(cx))),
-            )
-            .child(
-                ui::text_button_enabled(
-                    "download",
-                    i18n_key::TERMINAL_DOWNLOAD,
-                    ButtonStyle::Neutral,
-                    download_unavailable.is_none(),
-                )
-                .flex_shrink_0()
-                .when_some(download_unavailable, |button, reason| {
-                    button.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(reason).into())).into())
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.download_selected(cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                ui::choice_button(
-                    "follow-terminal",
-                    i18n_key::WORKSPACE_FOLLOW_TERMINAL,
-                    self.followed_directory.is_some(),
-                    !self.closed && !self.native_pending && !self.prompts.is_blocked(),
-                )
-                .flex_shrink_0()
-                .tooltip({
-                    let label = if self.followed_directory.is_some() {
-                        i18n_key::WORKSPACE_STOP_FOLLOWING_TERMINAL_DIRECTORY
-                    } else {
-                        i18n_key::WORKSPACE_FOLLOW_TERMINAL_DIRECTORY_IN_SFTP
-                    };
-                    move |_, cx| cx.new(|_| ui::Tooltip(tr(label).into())).into()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.closed && !this.native_pending && !this.prompts.is_blocked() {
-                        cx.emit(FileTransferEvent::FollowDirectory);
-                    }
-                })),
-            )
+            .child(ui::speed_search::field(
+                &self.search.query,
+                active_search,
+                match_number,
+                self.search.matches.len(),
+                4.,
+            ));
+        let path_bar = ui::dock_toolbar()
+            .child(location)
+            .child(self.follow_button(cx))
             .child(
                 icon_button(
                     "file-actions",
                     Icon::More,
                     i18n_key::WORKSPACE_MORE_FILE_ACTIONS,
                 )
-                .tab_index(0)
-                .when(self.actions_open, |button| {
-                    button.bg(rgb(ui::colors().selected))
+                .when(self.menu == Some(FileMenu::Panel), |d| {
+                    d.bg(rgb(ui::colors().selected))
                 })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.actions_open = !this.actions_open;
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.menu = Some(FileMenu::Panel);
+                    this.actions_focus.focus(window);
                     cx.notify();
                 })),
             );
-        let header = file_list_row(
-            div(),
-            tr(i18n_key::COMMON_NAME),
-            tr(i18n_key::COMMON_TYPE),
-            tr(i18n_key::COMMON_SIZE),
-        )
-        .pr(px(10. + ui::SCROLLBAR_WIDTH))
-        .h(px(24.))
-        .flex_shrink_0()
-        .text_size(px(10.))
-        .text_color(rgb(ui::colors().muted))
-        .bg(rgb(ui::colors().surface))
-        .border_y_1()
-        .border_color(rgb(ui::colors().border));
+        let header = self.listing_header(cx);
         let mut panel = div()
             .id("sftp-files")
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1754,23 +1732,32 @@ impl Render for FileTransferView {
             .text_color(rgb(ui::colors().text))
             .text_size(px(12.))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key_down))
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                if this.search.query.read(cx).focus_handle().is_focused(window) {
+                    this.key_down(event, window, cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if !this.search.query.read(cx).focus_handle().is_focused(window) {
+                    this.key_down(event, window, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     // Inputs stop propagation themselves. Clicking empty chrome or
                     // a toolbar action makes this dock the keyboard destination.
-                    this.focus.focus(window);
+                    this.focus(window, cx);
                     cx.stop_propagation();
                 }),
             )
-            .child(path_bar)
-            .child(toolbar);
-        if self.actions_open {
-            panel = panel.child(self.render_file_actions(cx));
-        }
+            .child(path_bar);
         if self.preview.is_some() {
-            return panel.child(self.render_preview(cx));
+            return panel
+                .child(self.render_preview(cx))
+                .when_some(self.menu, |p, menu| {
+                    p.child(self.render_file_actions(menu, cx))
+                });
         }
         if let Some(editor) = &self.editor {
             panel = panel.child(
@@ -1804,54 +1791,68 @@ impl Render for FileTransferView {
                     ),
             );
         }
-        panel = panel.child(header);
-        if self.entries.is_empty() {
-            panel = panel.child(
-                ui::empty_state(
-                    Icon::Folder,
-                    if self.loading {
-                        tr(i18n_key::TERMINAL_LOADING_FILES)
-                    } else if !self.directory_ready {
-                        tr(i18n_key::TERMINAL_COULD_NOT_READ_THIS_DIRECTORY_CHANGE_THE_PATH_AND_TRY)
-                    } else {
-                        tr(i18n_key::TERMINAL_THIS_DIRECTORY_IS_EMPTY)
-                    },
-                )
-                .flex_1(),
-            );
+        let listing = if self.entries.is_empty() {
+            ui::empty_state(
+                Icon::Folder,
+                if self.loading {
+                    tr(i18n_key::TERMINAL_LOADING_FILES)
+                } else if !self.directory_ready {
+                    tr(i18n_key::TERMINAL_COULD_NOT_READ_THIS_DIRECTORY_CHANGE_THE_PATH_AND_TRY)
+                } else {
+                    tr(i18n_key::TERMINAL_THIS_DIRECTORY_IS_EMPTY)
+                },
+            )
+            .id("sftp-empty-directory")
+            .track_scroll(&self.scroll.0.borrow().base_handle)
+            .flex_1()
         } else {
-            panel = panel.child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .pr(px(ui::SCROLLBAR_WIDTH))
-                    .child(
-                        uniform_list(
-                            "remote-files",
-                            self.entries.len(),
-                            cx.processor(
-                                |this, range: std::ops::Range<usize>, _, cx| -> Vec<AnyElement> {
-                                    range.map(|index| this.render_row(index, cx)).collect()
-                                },
-                            ),
-                        )
-                        .map(ui::preserve_scroll_axes)
-                        .track_scroll(self.scroll.clone())
-                        .w_full()
-                        .h_full()
-                        .min_w_0()
-                        .min_h_0(),
+            div()
+                .id("sftp-directory-entries")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .pr(px(ui::SCROLLBAR_WIDTH))
+                .child(
+                    uniform_list(
+                        "remote-files",
+                        self.entries.len(),
+                        cx.processor(
+                            |this, range: std::ops::Range<usize>, _, cx| -> Vec<AnyElement> {
+                                range.map(|index| this.render_row(index, cx)).collect()
+                            },
+                        ),
                     )
-                    .child(ui::scrollbars(
-                        "sftp-files-scrollbar",
-                        None,
-                        Some(self.scroll.0.borrow().base_handle.clone()),
-                    )),
+                    .map(ui::preserve_scroll_axes)
+                    .track_scroll(self.scroll.clone())
+                    .w_full()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0(),
+                )
+                .child(ui::scrollbars(
+                    "sftp-files-scrollbar",
+                    None,
+                    Some(self.scroll.0.borrow().base_handle.clone()),
+                ))
+        };
+        let generation = self.generation;
+        panel = panel.child(header).child(listing.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.open_listing_menu(None, generation, event.position, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }),
+        ));
+        if let Some(last) = self.transfers.last() {
+            let batch_counts = completed_batch_counts(
+                self.transfers
+                    .iter()
+                    .rev()
+                    .take_while(|row| row.batch == last.batch)
+                    .map(|row| &row.progress.state),
             );
-        }
-        if !self.transfers.is_empty() {
             panel = panel.child(
                 div()
                     .h(px(26.))
@@ -1864,9 +1865,18 @@ impl Render for FileTransferView {
                     .border_color(rgb(ui::colors().border))
                     .bg(rgb(ui::colors().surface))
                     .text_size(px(11.))
-                    .child(rustterm::trf!(
-                        i18n_key::SFTP_TRANSFER_ITEM_COUNT,
-                        count = self.transfers.len()
+                    .child(div().flex_1().min_w_0().truncate().child(
+                        if let Some((files, skipped)) = batch_counts {
+                            rustterm::trf!(
+                                i18n_key::SFTP_LATEST_BATCH,
+                                result = transfer_counts(files, skipped)
+                            )
+                        } else {
+                            rustterm::trf!(
+                                i18n_key::SFTP_TRANSFER_ITEM_COUNT,
+                                count = self.transfers.len()
+                            )
+                        },
                     ))
                     .when(
                         self.transfers
@@ -1944,40 +1954,80 @@ impl Render for FileTransferView {
                     .child(notice.render()),
             );
         }
-        panel.child(
-            div()
-                .h(px(24.))
-                .flex_shrink_0()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .border_t_1()
-                .border_color(rgb(ui::colors().border))
-                .text_size(px(10.))
-                .text_color(rgb(ui::colors().muted))
-                .child(div().flex_1().min_w_0().truncate().child(if self.mutating {
-                    tr(i18n_key::TERMINAL_PROCESSING_FILE_OPERATION).into()
-                } else {
-                    rustterm::trf!(
-                        i18n_key::SFTP_SELECTED_ITEM_COUNT,
-                        count = self.entries.len(),
-                        selected = selected
-                    )
-                }))
-                .child(icon_button(
-                    "file-safety",
-                    Icon::Shield,
-                    i18n_key::SFTP_DOUBLE_CLICK_TO_OPEN_F4_TO_PREVIEW_CTRL_SHIFT_TO,
-                )),
-        )
+        panel
+            .child(
+                ui::dock_footer()
+                    .id("file-status")
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            ui::Tooltip(
+                                tr(i18n_key::SFTP_DOUBLE_CLICK_TO_OPEN_F4_TO_PREVIEW_CTRL_SHIFT_TO)
+                                    .into(),
+                            )
+                        })
+                        .into()
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(if self.mutating {
+                        tr(i18n_key::TERMINAL_PROCESSING_FILE_OPERATION).into()
+                    } else if self.loading && !self.entries.is_empty() {
+                        tr(i18n_key::TERMINAL_LOADING_FILES).into()
+                    } else {
+                        rustterm::trf!(
+                            i18n_key::SFTP_SELECTED_ITEM_COUNT,
+                            count = self.entries.len(),
+                            selected = selected
+                        )
+                    })),
+            )
+            .when_some(self.menu, |p, menu| {
+                p.child(self.render_file_actions(menu, cx))
+            })
     }
+}
+
+fn transfer_counts(files: usize, skipped: usize) -> String {
+    rustterm::trf!(
+        i18n_key::SFTP_TRANSFER_COUNTS,
+        files = files,
+        skipped = skipped
+    )
+}
+
+fn completed_batch_counts<'a>(
+    states: impl Iterator<Item = &'a SftpTransferState>,
+) -> Option<(usize, usize)> {
+    let mut rows = 0;
+    let mut totals = (0, 0);
+    for state in states {
+        let SftpTransferState::Completed(outcome) = state else {
+            return None;
+        };
+        let (files, skipped) = outcome.counts();
+        totals.0 += files;
+        totals.1 += skipped;
+        rows += 1;
+    }
+    (rows > 1).then_some(totals)
+}
+
+fn download_start_directory(
+    last: Option<&Path>,
+    downloads: impl FnOnce() -> Option<PathBuf>,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
+    last.filter(|p| p.is_dir())
+        .map(Path::to_owned)
+        .or_else(|| downloads().filter(|p| p.is_dir()))
+        .or_else(home)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn finished(state: &SftpTransferState) -> bool {
     matches!(
         state,
-        SftpTransferState::Completed | SftpTransferState::Cancelled | SftpTransferState::Failed(_)
+        SftpTransferState::Completed(_)
+            | SftpTransferState::Cancelled
+            | SftpTransferState::Failed(_)
     )
 }
 
@@ -1998,6 +2048,10 @@ fn remote_join(directory: &str, name: &str) -> String {
     format!("{}/{name}", directory.trim_end_matches('/'))
 }
 
+fn opens_parent_folder(key: &gpui::Keystroke) -> bool {
+    key.key == "up" && key.modifiers == gpui::Modifiers::alt()
+}
+
 fn remote_parent(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     match trimmed.rsplit_once('/') {
@@ -2009,19 +2063,29 @@ fn remote_parent(path: &str) -> String {
 }
 
 fn display_name(name: &str) -> String {
-    let mut display = String::with_capacity(name.len().min(1024));
-    for (index, ch) in name.chars().enumerate() {
-        if index == 512 {
-            display.push('…');
-            break;
-        }
-        if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+    if let Some((end, _)) = name.char_indices().nth(512) {
+        format!("{}…", escaped_name(&name[..end]))
+    } else {
+        escaped_name(name).into_owned()
+    }
+}
+
+fn escaped_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let escape = |ch: char| {
+        ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !name.chars().any(escape) {
+        return name.into();
+    }
+    let mut display = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if escape(ch) {
             display.extend(ch.escape_default());
         } else {
             display.push(ch);
         }
     }
-    display
+    display.into()
 }
 
 pub(super) fn format_bytes(bytes: u64) -> String {
@@ -2040,6 +2104,71 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn typing_in_the_rename_editor_replaces_the_stem_or_the_whole_directory_name() {
+        gpui::Application::headless().run(|cx| {
+            for (name, is_dir, expected) in [
+                ("报告.pdf", false, "summary.pdf"),
+                ("backup.TAR.GZ", false, "summary.TAR.GZ"),
+                (".profile", false, "summary"),
+                ("logs.2026", true, "summary"),
+            ] {
+                let entry = SftpEntry {
+                    name: name.into(),
+                    path: format!("/{name}"),
+                    is_dir,
+                    is_symlink: false,
+                    size: 0,
+                    modified: None,
+                };
+                let action = NameAction::Rename {
+                    entry,
+                    directory: "/".into(),
+                };
+                let input = cx.new(|cx| action.input(cx));
+                input.update(cx, |input, cx| input.insert_text("summary", cx));
+                assert_eq!(input.read(cx).value(), expected);
+            }
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[test]
+    fn downloads_prefer_the_last_existing_folder_then_the_system_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let system = root.path().join("Downloads");
+        let chosen = root.path().join("project");
+        std::fs::create_dir(&system).unwrap();
+        std::fs::create_dir(&chosen).unwrap();
+        let start = |last| {
+            download_start_directory(last, || Some(system.clone()), || Some(root.path().into()))
+        };
+        assert_eq!(start(None), system);
+        assert_eq!(start(Some(chosen.as_path())), chosen);
+        std::fs::remove_dir(&chosen).unwrap();
+        assert_eq!(start(Some(chosen.as_path())), system);
+        std::fs::remove_dir(&system).unwrap();
+        assert_eq!(start(None), root.path());
+    }
+
+    #[test]
+    fn transfer_batch_counts_completed_files_and_skips_only_after_all_rows_finish() {
+        let copied = SftpTransferState::Completed(SftpTransferOutcome::Transferred {
+            name: "logs".into(),
+            files: 8,
+            skipped: 1,
+        });
+        let skipped = SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+        assert_eq!(
+            completed_batch_counts([&copied, &skipped].into_iter()),
+            Some((8, 2))
+        );
+        assert_eq!(
+            completed_batch_counts([&copied, &SftpTransferState::Queued].into_iter()),
+            None
+        );
+    }
     #[test]
     fn download_names_cannot_escape_the_selected_directory() {
         for name in [
@@ -2079,6 +2208,19 @@ mod tests {
             assert_eq!(target.parent(), Some(Path::new("/chosen")));
             assert_eq!(target.file_name().unwrap(), name);
         }
+    }
+
+    #[test]
+    fn file_list_backspace_never_opens_the_parent_folder() {
+        for key in ["backspace", "alt-backspace", "up", "ctrl-alt-up"] {
+            assert!(
+                !opens_parent_folder(&gpui::Keystroke::parse(key).unwrap()),
+                "{key}"
+            );
+        }
+        assert!(opens_parent_folder(
+            &gpui::Keystroke::parse("alt-up").unwrap()
+        ));
     }
 
     #[test]

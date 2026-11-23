@@ -1,6 +1,6 @@
 use super::{Modal, Tab, Workspace};
 use crate::app::layout::{Axis, PaneNode};
-use crate::app::pane::Pane;
+use crate::app::pane::{Pane, RetryProgress};
 use crate::app::text_input::TextInput;
 use crate::app::{pane::PaneEvent, ui};
 use gpui::{AnyElement, Context, Entity, MouseButton, Window, div, prelude::*, px, rgb};
@@ -39,13 +39,6 @@ struct Retry {
     due: Instant,
     connecting: bool,
     credentials: Option<gpui::Task<()>>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum RetryProgress {
-    Waiting { attempt: u32, seconds: u64 },
-    Connecting { attempt: u32 },
-    Stopped,
 }
 
 enum ReconnectCredential {
@@ -158,29 +151,46 @@ impl Recovery {
 }
 
 impl Workspace {
+    pub(super) fn stop_pane_retry(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(retry) = self.recovery.retries.get(&id) else {
+            return;
+        };
+        let connecting = retry.connecting;
+        self.recovery.stop_reconnect(id);
+        if connecting
+            && let Some(pane) = self.panes.get(&id)
+            && pane.is_running(cx)
+            && pane.diagnostic_state(cx) != "connected"
+        {
+            match pane {
+                Pane::Terminal(view) => view.update(cx, |view, cx| view.disconnect(cx)),
+                Pane::Rdp(view) => view.update(cx, |view, cx| view.disconnect_or_reconnect(cx)),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_reconnect_progress(
         &self,
         id: usize,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pane = self.panes.get(&id)?;
+        if let Pane::Terminal(view) = pane
+            && view.read(cx).is_ssh()
+        {
+            let progress = self.recovery.progress(id, Instant::now());
+            view.update(cx, |view, cx| view.set_retry_progress(progress, cx));
+            return None;
+        }
         if !matches!(pane, Pane::Terminal(_) | Pane::Rdp(_))
             || pane.diagnostic_state(cx) == "connected"
         {
             return None;
         }
         let progress = self.recovery.progress(id, Instant::now())?;
-        let text = match progress {
-            RetryProgress::Waiting { attempt, seconds } => rustterm::trf!(
-                i18n_key::WORKSPACE_RETRY_COUNTDOWN,
-                attempt = attempt,
-                seconds = seconds
-            ),
-            RetryProgress::Connecting { attempt } => {
-                rustterm::trf!(i18n_key::WORKSPACE_RETRY_CONNECTING, attempt = attempt)
-            }
-            RetryProgress::Stopped => tr(i18n_key::WORKSPACE_RETRY_STOPPED).into(),
-        };
+        let text = progress.label();
         let detail = if matches!(pane, Pane::Terminal(_)) {
             i18n_key::WORKSPACE_RETRY_SSH_DETAIL
         } else {
@@ -246,27 +256,7 @@ impl Workspace {
                         )
                         .tab_index(0)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let connecting = this
-                                .recovery
-                                .retries
-                                .get(&id)
-                                .is_some_and(|retry| retry.connecting);
-                            this.recovery.stop_reconnect(id);
-                            if connecting
-                                && let Some(pane) = this.panes.get(&id)
-                                && pane.is_running(cx)
-                            {
-                                match pane {
-                                    Pane::Terminal(view) => {
-                                        view.update(cx, |view, cx| view.disconnect_or_reconnect(cx))
-                                    }
-                                    Pane::Rdp(view) => {
-                                        view.update(cx, |view, cx| view.disconnect_or_reconnect(cx))
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            cx.notify();
+                            this.stop_pane_retry(id, cx);
                         })),
                     )
                 })
@@ -428,10 +418,10 @@ impl Workspace {
             .restoring
             .as_ref()
             .is_some_and(|restore| restore.current.is_some())
-            || reconnect.is_some_and(|id| {
+            || reconnect.is_some_and(|retry| {
                 self.recovery
                     .retries
-                    .get(&id)
+                    .get(&retry.pane())
                     .is_some_and(|retry| retry.connecting)
             });
         if (!auto_connect && !recovering) || sentinel_secret.is_some() {
@@ -632,11 +622,11 @@ impl Workspace {
 
     pub(super) fn cancel_reconnect_for_modal(&mut self, cx: &mut Context<Self>) {
         if let Some(Modal::Auth {
-            reconnect: Some(id),
+            reconnect: Some(retry),
             ..
         }) = &self.modal
         {
-            self.recovery.stop_reconnect(*id);
+            self.recovery.stop_reconnect(retry.pane());
         }
         if let Some(restore) = &mut self.recovery.restoring {
             // A new pane opened after dismissal must not inherit the skipped slot.

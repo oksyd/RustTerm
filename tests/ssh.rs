@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -25,13 +25,20 @@ struct Backpressure {
     all_inputs: Notify,
 }
 
+#[derive(Clone, Copy)]
+enum ExecReply {
+    Accept,
+    Reject,
+    Close,
+}
+
 #[derive(Clone)]
 struct Handler {
     authentications: Arc<AtomicUsize>,
     allowed_key: Option<PublicKey>,
     received: Arc<Mutex<Vec<u8>>>,
     exec_commands: Arc<Mutex<Vec<String>>>,
-    reject_exec: Arc<AtomicBool>,
+    exec_reply: Arc<Mutex<ExecReply>>,
     port_snapshot: Arc<Mutex<Option<String>>>,
     bridged: std::collections::HashSet<ChannelId>,
     remote_listeners: Arc<Mutex<std::collections::BTreeMap<u32, tokio::task::JoinHandle<()>>>>,
@@ -221,12 +228,14 @@ impl server::Handler for Handler {
             session.channel_failure(channel)?;
             return Ok(());
         }
-        if self.reject_exec.load(Ordering::SeqCst) {
-            session.channel_failure(channel)?;
-        } else {
-            session.xon_xoff_request(channel, true)?;
-            session.channel_success(channel)?;
-            session.data(channel, b"INTEGRATED\r\n".to_vec())?;
+        match *self.exec_reply.lock().unwrap() {
+            ExecReply::Reject => session.channel_failure(channel)?,
+            ExecReply::Close => session.close(channel)?,
+            ExecReply::Accept => {
+                session.xon_xoff_request(channel, true)?;
+                session.channel_success(channel)?;
+                session.data(channel, b"INTEGRATED\r\n".to_vec())?;
+            }
         }
         Ok(())
     }
@@ -312,7 +321,7 @@ impl Fixture {
             allowed_key,
             received: Arc::new(Mutex::new(Vec::new())),
             exec_commands: Arc::new(Mutex::new(Vec::new())),
-            reject_exec: Arc::new(AtomicBool::new(false)),
+            exec_reply: Arc::new(Mutex::new(ExecReply::Accept)),
             port_snapshot: Arc::new(Mutex::new(None)),
             bridged: std::collections::HashSet::new(),
             remote_listeners: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -498,7 +507,7 @@ async fn shell_integration_rejection_is_explicit_and_plain_shell_can_be_selected
     let directory = private_directory();
     let path = directory.path().join("hosts.toml");
     server.trust(&path);
-    server.handler.reject_exec.store(true, Ordering::SeqCst);
+    *server.handler.exec_reply.lock().unwrap() = ExecReply::Reject;
     let mut options = server.options(&path, SshAuth::Password("secret".into()));
     options.shell_integration = true;
     let rejected = Session::spawn_ssh(options.clone(), 80, 24, 100).unwrap();
@@ -506,18 +515,53 @@ async fn shell_integration_rejection_is_explicit_and_plain_shell_can_be_selected
     assert!(matches!(
         rejected.state(),
         SessionState::Failed {
-            kind: FailureKind::Protocol,
+            kind: FailureKind::ShellIntegrationRefused,
             ..
         }
     ));
     assert!(server.handler.received.lock().unwrap().is_empty());
     rejected.close();
-    options.shell_integration = false;
-    let plain = Session::spawn_ssh(options, 80, 24, 100).unwrap();
+    let plain = Session::spawn_ssh(
+        SshOptions {
+            shell_integration: false,
+            ..options.clone()
+        },
+        80,
+        24,
+        100,
+    )
+    .unwrap();
     until(|| plain.state() == SessionState::Connected).await;
     assert_eq!(server.handler.exec_commands.lock().unwrap().len(), 1);
     assert!(text(&plain).await.contains("READY"));
     plain.close();
+    *server.handler.exec_reply.lock().unwrap() = ExecReply::Accept;
+    let normal = Session::spawn_ssh(options, 80, 24, 100).unwrap();
+    until(|| normal.state() == SessionState::Connected).await;
+    assert_eq!(server.handler.exec_commands.lock().unwrap().len(), 2);
+    normal.close();
+}
+
+#[tokio::test]
+async fn closed_startup_channel_does_not_offer_plain_shell_recovery() {
+    let server = Fixture::new(None).await;
+    let directory = private_directory();
+    let path = directory.path().join("hosts.toml");
+    server.trust(&path);
+    *server.handler.exec_reply.lock().unwrap() = ExecReply::Close;
+    let mut options = server.options(&path, SshAuth::Password("secret".into()));
+    options.shell_integration = true;
+    let session = Session::spawn_ssh(options, 80, 24, 100).unwrap();
+    until(|| matches!(session.state(), SessionState::Failed { .. })).await;
+    assert!(matches!(
+        session.state(),
+        SessionState::Failed {
+            kind: FailureKind::Protocol,
+            ..
+        }
+    ));
+    assert_eq!(server.handler.exec_commands.lock().unwrap().len(), 1);
+    session.close();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

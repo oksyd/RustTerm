@@ -1,4 +1,4 @@
-use super::{Tab, Workspace};
+use super::{Reconnect, Tab, Workspace};
 use crate::app::database_view::{DatabaseLaunch, DatabaseView};
 use crate::app::elasticsearch_view::{ElasticsearchLaunch, ElasticsearchView};
 use crate::app::file_transfer::{FileTransferEvent, FileTransferView};
@@ -15,6 +15,12 @@ use rustterm::i18n::{Message, tr};
 use rustterm::session::{LocalOptions, Session};
 
 use super::layout::split_ratio;
+
+enum ReconnectFocus {
+    Pane,
+    Tool,
+    Elsewhere,
+}
 
 impl Workspace {
     pub(super) fn pane_display_name(&self, id: usize) -> Option<String> {
@@ -68,11 +74,9 @@ impl Workspace {
             .then(|| self.files.get(&self.focused))
             .flatten()
     }
-    pub(super) fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_tool(SessionTool::Files, cx);
+    pub(super) fn bind_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(files) = self.files.get(&self.focused) {
             self.sync_file_directory(self.focused, files, cx);
-            files.read(cx).focus(window);
             cx.notify();
             return;
         }
@@ -83,11 +87,10 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let directory = pane.read(cx).followed_sftp_directory().map(str::to_owned);
         let files = cx.new(|cx| {
             FileTransferView::new(
                 client,
-                directory,
+                pane.clone(),
                 self.config.settings.sftp_icon_theme,
                 self.window_state.prompts.clone(),
                 window,
@@ -96,16 +99,18 @@ impl Workspace {
         });
         let pane_id = self.focused;
         let subscription = cx.subscribe_in(&files, window, move |this, _, event, window, cx| {
+            if matches!(event, FileTransferEvent::ToggleFollow) {
+                if this.focused == pane_id && this.dock_tool == Some(SessionTool::Files) {
+                    this.follow_terminal_directory(window, cx);
+                }
+                return;
+            }
             if matches!(event, FileTransferEvent::Updated) {
                 cx.notify();
                 return;
             }
             if matches!(event, FileTransferEvent::Hide) && this.focused == pane_id {
                 this.close_utility_panel(window, cx);
-                return;
-            }
-            if matches!(event, FileTransferEvent::FollowDirectory) && this.focused == pane_id {
-                this.follow_terminal_directory(window, cx);
                 return;
             }
             if matches!(event, FileTransferEvent::Close) {
@@ -128,9 +133,6 @@ impl Workspace {
         });
         self.files_subscriptions.insert(pane_id, subscription);
         self.files.insert(pane_id, files);
-        self.tools.insert(pane_id, SessionTool::Files);
-        self.files[&pane_id].read(cx).focus(window);
-        self.menu = None;
         cx.notify();
     }
     pub(super) fn profile_open_action(&self, profile: &Profile) -> ProfileOpen {
@@ -274,7 +276,7 @@ impl Workspace {
                 }
             };
             if let Some(Pane::Terminal(pane)) = self.panes.get(&id) {
-                let refocus = self.replacement_has_focus(id, window, cx);
+                let refocus = self.reconnect_focus(id, window, cx);
                 let directory = self.pane_profiles.get(&id).and_then(|previous| {
                     same_ssh_target(&previous.connection, &profile.connection)
                         .then(|| pane.read(cx).reconnect_directory())
@@ -300,7 +302,7 @@ impl Workspace {
             session
         };
         let id = reconnect.unwrap_or_else(|| self.id());
-        let refocus = self.replacement_has_focus(id, window, cx);
+        let refocus = self.reconnect_focus(id, window, cx);
         let entity = cx.new(|cx| {
             let mut pane = TerminalView::new(
                 id,
@@ -345,7 +347,7 @@ impl Workspace {
             return;
         }
         let id = reconnect.unwrap_or_else(|| self.id());
-        let refocus = self.replacement_has_focus(id, window, cx);
+        let refocus = self.reconnect_focus(id, window, cx);
         let view = cx.new(|cx| {
             RedisView::new(
                 id,
@@ -387,7 +389,7 @@ impl Workspace {
             return;
         }
         let id = reconnect.unwrap_or_else(|| self.id());
-        let refocus = self.replacement_has_focus(id, window, cx);
+        let refocus = self.reconnect_focus(id, window, cx);
         let draft = self.panes.get(&id).and_then(|pane| match pane {
             Pane::Elasticsearch(view) => Some(view.read(cx).draft(cx)),
             _ => None,
@@ -436,7 +438,7 @@ impl Workspace {
             return;
         }
         let id = reconnect.unwrap_or_else(|| self.id());
-        let refocus = self.replacement_has_focus(id, window, cx);
+        let refocus = self.reconnect_focus(id, window, cx);
         let draft = self.panes.get(&id).and_then(|pane| match pane {
             Pane::Database(view) if view.read(cx).engine() == launch.config.engine() => {
                 Some(view.read(cx).draft(cx))
@@ -487,7 +489,7 @@ impl Workspace {
             return;
         }
         let id = reconnect.unwrap_or_else(|| self.id());
-        let refocus = self.replacement_has_focus(id, window, cx);
+        let refocus = self.reconnect_focus(id, window, cx);
         let (preview, audio_muted) = match self.panes.get(&id) {
             Some(Pane::Rdp(previous)) => previous.update(cx, |view, _| {
                 launch.view = Some(view.view_state());
@@ -531,28 +533,27 @@ impl Workspace {
         }
     }
 
-    fn replacement_has_focus(&self, id: usize, window: &Window, cx: &App) -> bool {
-        self.focused == id
-            && (self.ports_own_focus(window, cx)
-                || self
-                    .command_views
-                    .get(&id)
-                    .is_some_and(|commands| commands.read(cx).owns_focus(window, cx))
-                || self
-                    .panes
-                    .get(&id)
-                    .is_some_and(|pane| pane.focus_handle(cx).contains_focused(window, cx))
-                || self
-                    .files
-                    .get(&id)
-                    .is_some_and(|files| files.read(cx).owns_focus(window, cx)))
+    fn reconnect_focus(&self, id: usize, window: &Window, cx: &App) -> ReconnectFocus {
+        if self.focused != id {
+            ReconnectFocus::Elsewhere
+        } else if self.utility_focus.contains_focused(window, cx) {
+            ReconnectFocus::Tool
+        } else if self
+            .panes
+            .get(&id)
+            .is_some_and(|pane| pane.focus_handle(cx).contains_focused(window, cx))
+        {
+            ReconnectFocus::Pane
+        } else {
+            ReconnectFocus::Elsewhere
+        }
     }
 
     fn finish_reconnect(
         &mut self,
         id: usize,
         profile: Profile,
-        refocus: bool,
+        refocus: ReconnectFocus,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -573,15 +574,22 @@ impl Workspace {
             if let Some(tab) = self.tabs.get(self.active) {
                 window.set_window_title(&format!("{} — RustTerm", self.workspace_tab_title(tab)));
             }
-            if refocus
-                && self.focused == id
+            if self.focused == id
                 && self.modal.is_none()
                 && !self.palette.open
                 && !self.authentication.read(cx).is_active()
                 && !self.window_state.prompts.is_busy()
                 && !self.input_composing(window, cx)
             {
-                self.restore_focus(window, cx);
+                match refocus {
+                    ReconnectFocus::Pane => self.restore_focus(window, cx),
+                    ReconnectFocus::Tool
+                        if self.utility_is_open() && !self.tools.contains_key(&id) =>
+                    {
+                        self.utility_focus.focus(window)
+                    }
+                    _ => {}
+                }
             }
         }
         cx.notify();
@@ -719,7 +727,7 @@ impl Workspace {
                 if self.focused == *index
                     && matches!(self.panes.get(index), Some(Pane::Terminal(pane)) if pane.read(cx).history_run() == Some(*run))
                 {
-                    self.open_files(window, cx);
+                    self.open_session_tool(SessionTool::Files, window, cx);
                     if let Some(files) = self.files.get(index) {
                         files.update(cx, |files, cx| files.reveal_path(path.clone(), cx));
                     }
@@ -768,6 +776,7 @@ impl Workspace {
             PaneEvent::Docker => self.toggle_tool(SessionTool::Docker, window, cx),
             PaneEvent::Ports => self.toggle_tool(SessionTool::Ports, window, cx),
             PaneEvent::Resources => self.toggle_tool(SessionTool::Resources, window, cx),
+            PaneEvent::StopReconnect(id) => self.stop_pane_retry(*id, cx),
             PaneEvent::Reconnect(id) => {
                 // Ignore a queued terminal retry if another attempt already started.
                 if matches!(self.panes.get(id), Some(Pane::Terminal(view)) if view.read(cx).is_running())
@@ -780,6 +789,20 @@ impl Workspace {
                 self.reset_reconnect(*id);
                 if let Some(profile) = self.profile_for_pane(*id, cx) {
                     self.open_profile(profile, Some(*id), window, cx);
+                }
+            }
+            PaneEvent::ReconnectPlainShell { index, run } => {
+                if !matches!(self.panes.get(index), Some(Pane::Terminal(view)) if view.read(cx).refused_shell_run() == Some(*run))
+                {
+                    return;
+                }
+                let retry = Reconnect::PlainShell {
+                    pane: *index,
+                    run: *run,
+                };
+                if let Some(profile) = self.profile_for_pane(*index, cx) {
+                    self.reset_reconnect(*index);
+                    self.open_profile_at(profile, Some(retry), None, window, cx);
                 }
             }
             PaneEvent::DatabaseChanged { index, database } => {
@@ -932,7 +955,7 @@ fn profile_for_launch(original: &Profile, profiles: &[Profile]) -> Profile {
         .clone()
 }
 
-fn same_ssh_target(previous: &Connection, next: &Connection) -> bool {
+pub(super) fn same_ssh_target(previous: &Connection, next: &Connection) -> bool {
     let (Connection::Ssh(previous), Connection::Ssh(next)) = (previous, next) else {
         return false;
     };

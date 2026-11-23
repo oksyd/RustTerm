@@ -227,6 +227,7 @@ impl TerminalView {
             runs: session.into_iter().collect(),
             viewed_run: 0,
             awaiting_reconnect: false,
+            retry_progress: None,
             generation: 0,
             settings: settings.clone(),
             unread: false,
@@ -323,6 +324,18 @@ impl TerminalView {
         self.runs.last().is_some_and(|s| s.state().is_running())
     }
 
+    pub fn refused_shell_run(&self) -> Option<rustterm::config::Uuid> {
+        let run = self.runs.last()?;
+        matches!(
+            run.state(),
+            SessionState::Failed {
+                kind: FailureKind::ShellIntegrationRefused,
+                ..
+            }
+        )
+        .then(|| run.id())
+    }
+
     fn status_session(&self) -> Option<&Session> {
         if self.awaiting_reconnect {
             self.runs.last()
@@ -335,9 +348,20 @@ impl TerminalView {
     pub fn status_text(&self) -> String {
         let mut label = self
             .status_session()
-            .map(|run| state_label(run.state()))
-            .unwrap_or_else(|| tr(&self.state).to_owned());
-        if self.error.is_some() {
+            .map(|run| match run.state() {
+                SessionState::Failed { .. } if self.is_ssh() => {
+                    tr(i18n_key::COMMON_CONNECTION_FAILED).into()
+                }
+                state => state_label(state),
+            })
+            .unwrap_or_else(|| {
+                if self.is_ssh() && self.error.is_some() {
+                    tr(i18n_key::COMMON_CONNECTION_FAILED).to_owned()
+                } else {
+                    tr(&self.state).to_owned()
+                }
+            });
+        if self.error.is_some() && !(self.is_ssh() && self.runs.is_empty()) {
             label.push_str(tr(i18n_key::TERMINAL_STATUS_ATTENTION_NEEDED));
         }
         if self.show_final_alternate {
@@ -487,26 +511,43 @@ impl TerminalView {
         self.runs.last().and_then(Session::forwarding)
     }
 
-    pub fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
-        if self.is_running() {
-            self.manually_disconnected = true;
-            if let Some(session) = self.runs.last() {
-                session.disconnect();
-            }
-        } else {
-            cx.emit(PaneEvent::Reconnect(self.index));
+    pub(in crate::app) fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.manually_disconnected = true;
+        if let Some(session) = self.runs.last() {
+            session.disconnect();
         }
         cx.notify();
     }
 
+    pub fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.is_running() {
+            self.disconnect(cx);
+        } else {
+            cx.emit(PaneEvent::Reconnect(self.index));
+        }
+    }
+
     /// A retry action must never toggle an active connection into disconnecting.
-    pub fn reconnect_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn reconnect_ended(
+        &mut self,
+        plain_shell: Option<rustterm::config::Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.visible || self.chrome_blocked(cx) || self.is_running() {
             return false;
         }
+        let event = match plain_shell {
+            Some(run) if self.refused_shell_run() == Some(run) => PaneEvent::ReconnectPlainShell {
+                index: self.index,
+                run,
+            },
+            Some(_) => return false,
+            None => PaneEvent::Reconnect(self.index),
+        };
         self.close_menu(window, cx);
         cx.emit(PaneEvent::Focused(self.index));
-        cx.emit(PaneEvent::Reconnect(self.index));
+        cx.emit(event);
         true
     }
 
@@ -1084,6 +1125,7 @@ fn diagnostic_label(state: SessionState) -> &'static str {
             FailureKind::KnownHosts => "failed_known_hosts",
             FailureKind::PrivateKey => "failed_private_key",
             FailureKind::RemoteClosed => "failed_remote_closed",
+            FailureKind::ShellIntegrationRefused => "failed_shell_integration_refused",
             FailureKind::Protocol => "failed_protocol",
         },
     }
@@ -1106,6 +1148,7 @@ fn failure_label(kind: FailureKind) -> &'static str {
         FailureKind::KnownHosts => tr(i18n_key::TERMINAL_KNOWN_HOSTS),
         FailureKind::PrivateKey => tr(i18n_key::COMMON_PRIVATE_KEY),
         FailureKind::RemoteClosed => tr(i18n_key::TERMINAL_REMOTE_CONNECTION_CLOSED),
+        FailureKind::ShellIntegrationRefused => tr(i18n_key::CONNECTIONS_SHELL_INTEGRATION),
         FailureKind::Protocol => tr(i18n_key::TERMINAL_PROTOCOL),
     }
 }

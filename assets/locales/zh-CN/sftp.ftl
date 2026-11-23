@@ -34,9 +34,11 @@ sftp-delete-selected-confirmation = 删除选中的 { $count } 项？
 
 sftp-directory-transfers-do-not-follow-symbolic-links-or-special-files = 目录传输不跟随符号链接，也不传输特殊文件。
 
+sftp-edit-remote-path = 编辑远程路径（Ctrl+L）
+
 sftp-discard-edits = 放弃修改
 
-sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = 双击打开 · F4 预览 · Ctrl/Shift 多选
+sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = 双击打开 · 输入文件名定位 · F4 预览 · Ctrl/Shift 多选
 
 sftp-existing-files = 遇到已有文件：
 
@@ -52,7 +54,10 @@ sftp-finish-editing-before-changing-folders = 请先结束编辑，再切换目�
 
 sftp-large-or-special-text-is-previewed-only-use-the-external = 较大或包含特殊字符的文本仅显示预览。请用外部编辑器修改完整文件。
 
+sftp-modified = 修改时间
+
 sftp-names-more-this-cannot-be-undone-only-files-and-empty =
+    远程目录：{ $directory }
     { $names }{ $more }
 
     此操作无法撤销。仅删除文件和空文件夹，不会递归删除非空文件夹。
@@ -128,3 +133,10 @@ sftp-transfer-item-count = 传输任务 · { $count } 项
 sftp-unuploaded-edits-will-be-discarded-close-any-external-editor-first = 将放弃尚未上传的修改。请先关闭外部编辑器。
 
 sftp-upload-edits = 上传修改
+
+sftp-skipped = 已跳过
+
+sftp-transfer-counts = 已传 { $files } 个文件，跳过 { $skipped } 项
+
+sftp-latest-batch = 最近一批 · { $result }
+sftp-waiting-for-directory = 停止跟随终端目录（正在等待终端报告目录）

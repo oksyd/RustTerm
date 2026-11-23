@@ -51,3 +51,5 @@ ports-qr-hint = 在能够访问这台电脑的设备上打开此地址。
 ports-retry = 重试
 ports-invalid-address = 请选择具体的本机回环或局域网地址。
 ports-finish-edit = 请先保存或取消正在编辑的端口规则。
+ports-rules = 转发规则
+ports-failed = 失败

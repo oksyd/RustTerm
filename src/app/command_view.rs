@@ -110,13 +110,6 @@ impl CommandHistoryView {
     pub fn focus(&self, window: &mut Window, _: &App) {
         self.focus.focus(window);
     }
-    pub fn focus_handle(&self) -> &FocusHandle {
-        &self.focus
-    }
-    pub fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx) || self.menu_focus.is_focused(window)
-    }
-
     fn sync(&mut self, cx: &mut Context<Self>) {
         let terminal = self.terminal.read(cx);
         let run = terminal.history_run();

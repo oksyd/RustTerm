@@ -30,6 +30,17 @@ impl gpui::Render for Workspace {
             self.command_notice = None;
             return frame.wrap(self.render_locked(window, cx), window);
         }
+        // Transfer focus from an explicitly opened placeholder once the SSH channel is ready.
+        if self.utility_is_open()
+            && self.utility_focus.is_focused(window)
+            && self.modal.is_none()
+            && !self.palette.open
+            && !self.window_state.prompts.is_blocked()
+            && !self.window_state.prompts.is_busy()
+            && !self.authentication.read(cx).is_active()
+        {
+            self.focus_active_tool(window, cx);
+        }
         self.schedule_workspace_persistence(cx);
         self.bind_modal(window, cx);
         let immersive = window.is_fullscreen()
@@ -146,7 +157,7 @@ impl gpui::Render for Workspace {
         let mut utility_panel = if immersive {
             None
         } else {
-            self.render_utility_panel(cx)
+            self.render_utility_panel(layout.files_width.min(f32::from(content_size.width)), cx)
         };
         let session_header = external_header
             .map(|terminal| terminal.update(cx, |view, cx| view.external_header(cx)));

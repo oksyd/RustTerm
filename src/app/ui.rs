@@ -10,9 +10,11 @@ mod preferences;
 pub mod prompt;
 mod scroll_area;
 mod scrollbar;
+pub(crate) mod speed_search;
 mod theme;
 pub use components::{
-    dialog_surface, empty_state, feedback, form_row, panel_header, setting_row, toggle_row, toolbar,
+    dialog_surface, dock_footer, dock_section, dock_toolbar, empty_state, feedback, form_row,
+    panel_header, setting_row, toggle_row,
 };
 pub use preferences::{preferences_item, preferences_layout, preferences_navigation};
 pub use theme::{Colors, colors, is_light_theme, set_theme};
@@ -172,6 +174,7 @@ icons! {
     FileXls => "bootstrap/xls" for "xls" in success,
     FilePptx => "bootstrap/pptx" for "pptx" in brand,
     Link => "link",
+    Unlink => "unlink",
     Edit => "edit",
     Copy => "copy",
     Trash => "trash",
@@ -186,6 +189,8 @@ icons! {
     Restore => "restore",
     ExitFullscreen => "exit-fullscreen",
     Refresh => "refresh",
+    Upload => "upload",
+    Download => "download",
     Resume => "resume",
     Stop => "stop",
     Warning => "warning",
@@ -731,5 +736,41 @@ mod tests {
                 enabled,
             );
         }
+    }
+}
+
+/// Destination in a list of selectable rows. Section headings are excluded by the caller.
+pub(super) fn list_destination(
+    key: &str,
+    current: Option<usize>,
+    len: usize,
+    page: usize,
+) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let index = current.unwrap_or(0).min(last);
+    Some(match key {
+        "home" => 0,
+        "end" => last,
+        "up" => index.saturating_sub(1),
+        "down" => index
+            .saturating_add(usize::from(current.is_some()))
+            .min(last),
+        "pageup" | "page-up" => index.saturating_sub(page.max(1)),
+        "pagedown" | "page-down" => index.saturating_add(page.max(1)).min(last),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod list_navigation_tests {
+    use super::*;
+    #[test]
+    fn keyboard_list_navigation_starts_at_the_first_row_and_stops_at_each_edge() {
+        assert_eq!(list_destination("down", None, 3, 5), Some(0));
+        assert_eq!(list_destination("down", Some(0), 3, 5), Some(1));
+        assert_eq!(list_destination("page-down", Some(1), 3, 5), Some(2));
+        assert_eq!(list_destination("up", Some(0), 3, 5), Some(0));
+        assert_eq!(list_destination("up", Some(1), 0, 5), None);
+        assert_eq!(list_destination("tab", Some(1), 3, 5), None);
     }
 }

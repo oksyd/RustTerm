@@ -17,6 +17,59 @@ pub fn panel_header() -> Div {
         .text_size(px(metrics::BODY))
 }
 
+/// A single strip of controls above a tool's scrolling content.
+pub fn dock_toolbar() -> Div {
+    div()
+        .min_w_0()
+        .h(px(40.))
+        .flex_shrink_0()
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_1()
+}
+
+pub fn dock_section(label: impl IntoElement, count: usize) -> Div {
+    div()
+        .min_w_0()
+        .h(px(32.))
+        .flex_shrink_0()
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .bg(rgb(colors().raised))
+        .text_size(px(metrics::CAPTION))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_color(rgb(colors().muted))
+                .child(count.to_string()),
+        )
+}
+
+pub fn dock_footer() -> Div {
+    div()
+        .min_w_0()
+        .h(px(28.))
+        .flex_shrink_0()
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .border_t_1()
+        .border_color(rgb(colors().border))
+        .text_size(px(metrics::CAPTION))
+        .text_color(rgb(colors().muted))
+}
+
 pub fn dialog_surface() -> Div {
     div()
         .flex()
@@ -31,19 +84,6 @@ pub fn dialog_surface() -> Div {
         .border_color(rgb(colors().border))
         .rounded(px(metrics::DIALOG_RADIUS))
         .shadow_lg()
-}
-
-pub fn toolbar() -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(metrics::GAP))
-        .min_h(px(36.))
-        .flex_shrink_0()
-        .px(px(metrics::INSET))
-        .py(px(4.))
-        .text_size(px(metrics::BODY))
 }
 
 pub fn empty_state(glyph: Icon, message: impl IntoElement) -> Div {
@@ -149,37 +189,38 @@ pub fn setting_row(
         .child(control)
 }
 
+fn switch_indicator(selected: bool) -> Div {
+    div()
+        .w(px(34.))
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .px(px(3.))
+        .rounded(px(10.))
+        .bg(rgb(if selected {
+            colors().accent
+        } else {
+            colors().border
+        }))
+        .when(selected, |rail| rail.justify_end())
+        .child(div().size(px(14.)).rounded(px(7.)).bg(rgb(if selected {
+            colors().on_accent
+        } else {
+            colors().text
+        })))
+        .flex_shrink_0()
+}
+
 pub fn toggle_row(
     id: &'static str,
     label: impl IntoElement,
     description: Option<impl IntoElement>,
     selected: bool,
 ) -> gpui::Stateful<Div> {
-    setting_row(
-        label,
-        description,
-        div()
-            .w(px(34.))
-            .h(px(20.))
-            .flex()
-            .items_center()
-            .px(px(3.))
-            .rounded(px(10.))
-            .bg(rgb(if selected {
-                colors().accent
-            } else {
-                colors().border
-            }))
-            .when(selected, |rail| rail.justify_end())
-            .child(div().size(px(14.)).rounded(px(7.)).bg(rgb(if selected {
-                colors().on_accent
-            } else {
-                colors().text
-            }))),
-    )
-    .id(id)
-    .cursor_pointer()
-    .tab_index(0)
-    .hover(|style| style.bg(rgb(colors().hover)))
-    .focus(|style| style.border_color(rgb(colors().accent)))
+    setting_row(label, description, switch_indicator(selected))
+        .id(id)
+        .cursor_pointer()
+        .tab_index(0)
+        .hover(|style| style.bg(rgb(colors().hover)))
+        .focus(|style| style.border_color(rgb(colors().accent)))
 }

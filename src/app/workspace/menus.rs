@@ -6,7 +6,7 @@ use super::sidebar::LibraryItem;
 use super::{Modal, Workspace};
 use crate::app::forms::{Fields, ProfileKind, SettingsSection};
 use crate::app::layout::Axis;
-use crate::app::pane::{Pane, PaneEvent};
+use crate::app::pane::{Pane, PaneEvent, SessionTool};
 use crate::app::ui;
 use gpui::{App, Bounds, Context, KeyDownEvent, Pixels, Window, px};
 use rustterm::config::{Connection, Profile, Uuid};
@@ -816,7 +816,7 @@ impl Workspace {
             Quit => {
                 self.request_exit(window, cx);
             }
-            Files => self.open_files(window, cx),
+            Files => self.open_session_tool(SessionTool::Files, window, cx),
             Copy | Paste | Search | Disconnect => match self.panes.get(&self.focused) {
                 Some(Pane::Terminal(pane)) => pane.update(cx, |p, cx| match action {
                     Copy => p.copy_selection(cx),

@@ -104,7 +104,7 @@ impl Workspace {
             {
                 return;
             }
-            this.open_resources(window, cx);
+            this.open_session_tool(SessionTool::Resources, window, cx);
         });
         self.resources.monitors.insert(
             pane,
@@ -182,21 +182,9 @@ impl Workspace {
                 && !self.palette.open
                 && !self.window_state.prompts.is_busy()
             {
-                self.restore_focus(window, cx);
+                self.focus_active_tool(window, cx);
             }
         }
-    }
-    pub(super) fn open_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_tool(SessionTool::Resources, cx);
-        if self.resource_target(self.focused, cx).is_none() {
-            return;
-        }
-        self.tools.insert(self.focused, SessionTool::Resources);
-        self.sync_resources(window, cx);
-        if let Some(view) = self.resource_view(self.focused) {
-            view.read(cx).focus_handle().focus(window);
-        }
-        cx.notify();
     }
     pub(super) fn active_resources(&self) -> Option<Entity<ResourceView>> {
         (self.tools.get(&self.focused) == Some(&SessionTool::Resources))

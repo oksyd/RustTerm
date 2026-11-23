@@ -233,3 +233,4 @@ common-wait-for-the-current-file-operation-to-finish = 请等待当前文件操�
 common-wait-for-the-current-redis-request-to-finish = 请等待当前 Redis 请求完成。
 
 common-working-directory = 工作目录
+common-connection-failed = 连接失败

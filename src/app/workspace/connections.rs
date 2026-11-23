@@ -1,7 +1,7 @@
 //! Connection launch and per-service credentials. Database SSH forwarding uses a
 //! snapshot of the selected SSH profile; it never reuses a terminal's PTY.
 use super::persistence::profile_reference;
-use super::{Modal, TunnelAuth, Workspace};
+use super::{Modal, Reconnect, TunnelAuth, Workspace};
 use crate::app::database_view::DatabaseLaunch;
 use crate::app::elasticsearch_view::ElasticsearchLaunch;
 use crate::app::layout::Axis;
@@ -9,7 +9,7 @@ use crate::app::rdp_view::RdpLaunch;
 use crate::app::redis_view::RedisLaunch;
 use crate::app::text_input::TextInput;
 use gpui::prelude::*;
-use gpui::{Context, Entity, PromptLevel, Window};
+use gpui::{App, Context, Entity, PromptLevel, Window};
 use rustterm::config::CredentialStore;
 use rustterm::config::{
     AuthMethod, Connection, CredentialRef, KnownHosts, ProcessCredentialStore, Profile, Secret,
@@ -104,7 +104,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_profile_at(profile, reconnect, None, window, cx);
+        self.open_profile_at(
+            profile,
+            reconnect.map(Reconnect::Configured),
+            None,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn reconnect_with_credentials(
@@ -198,7 +204,7 @@ impl Workspace {
     pub(super) fn open_profile_at(
         &mut self,
         profile: Profile,
-        reconnect: Option<usize>,
+        reconnect: Option<Reconnect>,
         split: Option<(usize, Axis)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -255,7 +261,7 @@ impl Workspace {
     fn open_profile_confirmed(
         &mut self,
         profile: Profile,
-        reconnect: Option<usize>,
+        retry: Option<Reconnect>,
         split: Option<(usize, Axis)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -263,6 +269,12 @@ impl Workspace {
         if self.closing || self.window_state.is_locked() || self.modal.is_some() {
             return;
         }
+        if retry.is_some_and(|retry| !self.reconnect_is_current(retry, &profile, cx)) {
+            self.error = Some(i18n_key::TERMINAL_RETRY_SESSION_CHANGED.into());
+            cx.notify();
+            return;
+        }
+        let reconnect = retry.map(Reconnect::pane);
         self.interrupt_restore_for_open();
         if self.panes.len() >= 64 && reconnect.is_none() {
             self.error =
@@ -306,13 +318,12 @@ impl Workspace {
                 AuthMethod::Agent { .. } | AuthMethod::KeyboardInteractive
             )
         {
-            let mut options = ssh_options(
+            let options = self.interactive_ssh_options(
                 config,
                 &Secret::new(String::new()),
-                self.path.join("known_hosts.toml"),
+                profile.id,
+                retry,
             );
-            options.authentication = Some(self.window_state.authentication.clone());
-            options.forwarding_registry = Some((self.ports.registry.clone(), profile.id));
             let session = Session::spawn_ssh(options, 80, 24, self.config.settings.history_lines);
             self.add_session(profile, session, reconnect, split, window, cx);
             return;
@@ -374,7 +385,7 @@ impl Workspace {
         );
         self.modal = Some(Modal::Auth {
             profile: Box::new(profile),
-            reconnect,
+            reconnect: retry,
             split,
             secret: field,
             sentinel_secret,
@@ -484,11 +495,17 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            let stale = reconnect.is_some_and(|id| !self.panes.contains_key(&id))
-                || split.is_some_and(|(id, _)| !self.panes.contains_key(&id));
-            if stale {
-                self.error =
-                    Some(i18n_key::WORKSPACE_THE_TARGET_PANE_WAS_CLOSED_OR_IS_TOO_SMALL_THE.into());
+            let stale = if reconnect
+                .is_some_and(|retry| !self.reconnect_is_current(retry, profile, cx))
+            {
+                Some(i18n_key::TERMINAL_RETRY_SESSION_CHANGED)
+            } else {
+                split
+                    .is_some_and(|(id, _)| !self.panes.contains_key(&id))
+                    .then_some(i18n_key::WORKSPACE_THE_TARGET_PANE_WAS_CLOSED_OR_IS_TOO_SMALL_THE)
+            };
+            if let Some(reason) = stale {
+                self.error = Some(reason.into());
                 self.dismiss_modal(cx);
                 self.restore_popup_focus(window, cx);
                 cx.notify();
@@ -497,7 +514,7 @@ impl Workspace {
         }
         let Some(Modal::Auth {
             profile,
-            reconnect,
+            reconnect: retry,
             split,
             secret,
             sentinel_secret,
@@ -509,6 +526,7 @@ impl Workspace {
             return;
         };
         let profile = *profile;
+        let reconnect = retry.map(Reconnect::pane);
         let value = Secret::new(secret.read(cx).value().to_owned());
         secret.update(cx, |field, cx| field.clear(cx));
         if remember && self.can_save_connection_credential(&profile) && !value.expose().is_empty() {
@@ -545,9 +563,7 @@ impl Workspace {
         self.popup_return_focus = None;
         match &profile.connection {
             Connection::Ssh(config) => {
-                let mut options = ssh_options(config, &value, self.path.join("known_hosts.toml"));
-                options.authentication = Some(self.window_state.authentication.clone());
-                options.forwarding_registry = Some((self.ports.registry.clone(), profile.id));
+                let options = self.interactive_ssh_options(config, &value, profile.id, retry);
                 let session =
                     Session::spawn_ssh(options, 80, 24, self.config.settings.history_lines);
                 self.add_session(profile, session, reconnect, split, window, cx);
@@ -685,6 +701,35 @@ impl Workspace {
                 i18n_key::WORKSPACE_THE_CREDENTIAL_SERVICE_IS_BUSY_CREDENTIALS_WILL_BE_USED_FOR
                     .into(),
             );
+        }
+    }
+
+    fn interactive_ssh_options(
+        &self,
+        config: &SshConfig,
+        secret: &Secret,
+        profile: Uuid,
+        retry: Option<Reconnect>,
+    ) -> SshOptions {
+        let mut options = ssh_options(config, secret, self.path.join("known_hosts.toml"));
+        if matches!(retry, Some(Reconnect::PlainShell { .. })) {
+            options.shell_integration = false;
+        }
+        options.authentication = Some(self.window_state.authentication.clone());
+        options.forwarding_registry = Some((self.ports.registry.clone(), profile));
+        options
+    }
+
+    fn reconnect_is_current(&self, retry: Reconnect, profile: &Profile, cx: &App) -> bool {
+        match retry {
+            Reconnect::Configured(id) => self.panes.contains_key(&id),
+            Reconnect::PlainShell { pane, run } => {
+                matches!(self.panes.get(&pane), Some(crate::app::pane::Pane::Terminal(view))
+                    if view.read(cx).refused_shell_run() == Some(run))
+                    && self.pane_profiles.get(&pane).is_some_and(|failed| {
+                        super::panes::same_ssh_target(&failed.connection, &profile.connection)
+                    })
+            }
         }
     }
 

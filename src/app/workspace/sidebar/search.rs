@@ -1,11 +1,11 @@
 use super::{LibraryItem, LibraryRow, Workspace, library_sections};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
-use gpui::{AnyElement, div, prelude::*, px, rgb};
-use gpui::{App, Context, Entity, Subscription, Window};
+use gpui::{AnyElement, App, Context, Entity, Subscription, Window};
 use rustterm::config::Uuid;
-use rustterm::i18n::{messages as i18n_key, tr};
-use std::ops::Range;
+#[cfg(test)]
+use ui::speed_search::match_ranges;
+pub(super) use ui::speed_search::{highlighted, next_match};
 
 pub(in crate::app::workspace) struct LibrarySearch {
     pub(in crate::app::workspace) query: Entity<TextInput>,
@@ -14,12 +14,7 @@ pub(in crate::app::workspace) struct LibrarySearch {
 
 impl LibrarySearch {
     pub(in crate::app::workspace) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let query = cx.new(|cx| {
-            let mut input = TextInput::new("", false, cx);
-            input.set_borderless(true, cx);
-            input.set_compact(true, cx);
-            input
-        });
+        let query = ui::speed_search::input(cx);
         let subscriptions = vec![
             cx.subscribe(&query, |this, _, event, cx| {
                 if matches!(event, InputEvent::Changed) && !this.lock_screen.locked {
@@ -47,8 +42,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let input = self.library_search.query.read(cx);
-        let active = input.focus_handle().is_focused(window)
-            && (!input.value().is_empty() || input.is_composing());
+        let active = ui::speed_search::active(&self.library_search.query, window, cx);
         let rows = if active {
             self.library_rows(cx)
         } else {
@@ -59,60 +53,13 @@ impl Workspace {
             .iter()
             .position(|&index| Some(rows[index].item) == self.library_selection)
             .map_or(0, |index| index + 1);
-        // Keep an IME input handler mounted while the tree owns focus. Its
-        // invisible one-pixel surface accepts the very first composed character.
-        // The temporary field floats over the heading without moving tree rows.
-        div()
-            .absolute()
-            .top(px(6.))
-            .left_2()
-            .flex()
-            .items_center()
-            .when(active, |d| {
-                d.right_2()
-                    .h(px(32.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(rgb(if matches.is_empty() {
-                        ui::colors().danger
-                    } else {
-                        ui::colors().accent
-                    }))
-                    .bg(rgb(ui::colors().input))
-                    .shadow_md()
-                    .occlude()
-            })
-            .when(!active, |d| {
-                d.w(px(40.)).h(px(1.)).opacity(0.).overflow_hidden()
-            })
-            .when(active, |d| {
-                d.child(div().pl_2().child(ui::icon(ui::Icon::Search).size(px(12.))))
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.library_search.query.clone()),
-            )
-            .when(active, |d| {
-                d.child(
-                    div()
-                        .id("library-speed-search-count")
-                        .pr_2()
-                        .text_size(px(11.))
-                        .text_color(rgb(if matches.is_empty() {
-                            ui::colors().danger
-                        } else {
-                            ui::colors().muted
-                        }))
-                        .tooltip(|_, cx| {
-                            cx.new(|_| ui::Tooltip(tr(i18n_key::WORKSPACE_SPEED_SEARCH).to_owned()))
-                                .into()
-                        })
-                        .child(format!("{position}/{}", matches.len())),
-                )
-            })
-            .into_any_element()
+        ui::speed_search::field(
+            &self.library_search.query,
+            active,
+            position,
+            matches.len(),
+            6.,
+        )
     }
 
     pub(super) fn library_rows(&self, cx: &App) -> Vec<LibraryRow> {
@@ -201,80 +148,7 @@ fn visible_rows(
 }
 
 pub(super) fn matching_rows(rows: &[LibraryRow], query: &str) -> Vec<usize> {
-    rows.iter()
-        .enumerate()
-        .filter_map(|(index, row)| {
-            (query.is_empty() || !match_ranges(&row.name, query).is_empty()).then_some(index)
-        })
-        .collect()
-}
-
-pub(super) fn highlighted(name: String, query: &str) -> gpui::StyledText {
-    let ranges = match_ranges(&name, query);
-    gpui::StyledText::new(name).with_highlights(ranges.into_iter().map(|range| {
-        (
-            range,
-            gpui::HighlightStyle {
-                color: Some(gpui::rgb(ui::colors().accent).into()),
-                background_color: Some(gpui::rgba((ui::colors().accent << 8) | 0x30).into()),
-                font_weight: Some(gpui::FontWeight::SEMIBOLD),
-                ..Default::default()
-            },
-        )
-    }))
-}
-
-// Map lowercase matches back to the original UTF-8 text. A lowercase mapping
-// can expand a character (for example, İ), so byte offsets cannot be reused.
-fn match_ranges(name: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let mut folded = String::new();
-    let mut original = Vec::new();
-    for (start, ch) in name.char_indices() {
-        for lower in ch.to_lowercase() {
-            folded.push(lower);
-            original.extend(std::iter::repeat_n(
-                start..start + ch.len_utf8(),
-                lower.len_utf8(),
-            ));
-        }
-    }
-    let query = query.to_lowercase();
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for (start, _) in folded.match_indices(&query) {
-        let range = original[start].start..original[start + query.len() - 1].end;
-        if let Some(previous) = ranges.last_mut()
-            && range.start <= previous.end
-        {
-            previous.end = previous.end.max(range.end);
-        } else {
-            ranges.push(range);
-        }
-    }
-    ranges
-}
-
-pub(super) fn next_match(matches: &[usize], current: usize, backwards: bool) -> Option<usize> {
-    if matches.is_empty() {
-        return None;
-    }
-    let Some(index) = matches.iter().position(|index| *index == current) else {
-        return if backwards {
-            matches.last()
-        } else {
-            matches.first()
-        }
-        .copied();
-    };
-    Some(
-        matches[if backwards {
-            (index + matches.len() - 1) % matches.len()
-        } else {
-            (index + 1) % matches.len()
-        }],
-    )
+    ui::speed_search::matching_names(rows.iter().map(|row| &row.name), query)
 }
 
 #[cfg(test)]

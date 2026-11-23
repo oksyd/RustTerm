@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::tunnel_panel::TunnelPanel;
-use gpui::{App, Task, Timer};
+use gpui::{Task, Timer};
 use rustterm::{
     config::Connection,
     session::{ForwardRegistry, ForwardSettings},
@@ -160,17 +160,10 @@ impl Workspace {
         if self.lock_screen.locked || self.modal.is_some() {
             return;
         }
-        self.select_tool(SessionTool::Ports, cx);
-        self.sync_port_panel(cx);
-        if let Some(panel) = self.active_ports() {
-            panel.read(cx).focus(window, cx);
-        } else {
-            self.utility_focus.focus(window);
-        }
-        cx.notify();
+        self.open_session_tool(SessionTool::Ports, window, cx);
     }
 
-    fn sync_port_panel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_port_panel(&mut self, cx: &mut Context<Self>) {
         if self.dock_tool != Some(SessionTool::Ports) && self.ports.panel.is_none() {
             return;
         }
@@ -201,11 +194,6 @@ impl Workspace {
                     TunnelPanel::connections(connections, self.window_state.clone(), cx)
                 }));
         }
-    }
-
-    pub(super) fn ports_own_focus(&self, window: &Window, cx: &App) -> bool {
-        self.active_ports()
-            .is_some_and(|panel| panel.read(cx).focus_handle().contains_focused(window, cx))
     }
 }
 

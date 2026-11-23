@@ -2,9 +2,9 @@ use crate::i18n::messages as i18n_key;
 
 use super::{
     CHUNK, CLEANUP_TIMEOUT, ClientInner, Connection, MAX_ENTRIES, MAX_LIST_BYTES,
-    OPERATION_TIMEOUT, REQUEST_TIMEOUT, SftpError, TransferState, bounded, ensure_absent,
-    join_remote, list_directory, open_regular_file, remote_temporary, set_progress, validate_name,
-    validate_target,
+    OPERATION_TIMEOUT, REQUEST_TIMEOUT, SftpError, SftpTransferOutcome, TransferState, bounded,
+    ensure_absent, join_remote, list_directory, open_regular_file, remote_temporary, set_progress,
+    sftp_filename_parts, validate_name, validate_target,
 };
 use russh_sftp::{
     client::{RawSftpSession, error::Error as ProtocolError},
@@ -48,12 +48,16 @@ pub(super) struct TransferPlan {
     upload: bool,
     policy: SftpConflictPolicy,
     running: tokio::sync::Mutex<()>,
-    jobs: Mutex<Option<Vec<Job>>>,
+    manifest: Mutex<Option<Arc<Manifest>>>,
     checkpoints: Mutex<BTreeMap<usize, Checkpoint>>,
     completed: Mutex<BTreeMap<usize, u64>>,
 }
 
-#[derive(Clone)]
+struct Manifest {
+    jobs: Vec<Job>,
+    skipped: usize,
+}
+
 struct Job {
     local: PathBuf,
     remote: String,
@@ -130,7 +134,7 @@ impl TransferPlan {
             upload,
             policy,
             running: tokio::sync::Mutex::new(()),
-            jobs: Mutex::new(None),
+            manifest: Mutex::new(None),
             checkpoints: Mutex::new(BTreeMap::new()),
             completed: Mutex::new(BTreeMap::new()),
         }
@@ -141,18 +145,24 @@ impl TransferPlan {
         raw: &RawSftpSession,
         stop: &CancellationToken,
         state: &TransferState,
-    ) -> Result<(), SftpError> {
+    ) -> Result<SftpTransferOutcome, SftpError> {
         let _running = self.running.try_lock().map_err(|_| SftpError::Busy)?;
-        let existing = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let jobs = match existing {
-            Some(jobs) => jobs,
+        let existing = self
+            .manifest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let manifest = match existing {
+            Some(manifest) => manifest,
             None => {
-                let jobs =
-                    bounded(&state.cancel, Duration::from_secs(600), self.manifest(raw)).await?;
-                *self.jobs.lock().unwrap_or_else(|e| e.into_inner()) = Some(jobs.clone());
-                jobs
+                let manifest = Arc::new(
+                    bounded(&state.cancel, Duration::from_secs(600), self.manifest(raw)).await?,
+                );
+                *self.manifest.lock().unwrap_or_else(|e| e.into_inner()) = Some(manifest.clone());
+                manifest
             }
         };
+        let jobs = &manifest.jobs;
         let total = jobs
             .iter()
             .try_fold(0u64, |sum, job| sum.checked_add(job.size))
@@ -250,15 +260,36 @@ impl TransferPlan {
             }
         }
         set_progress(state, Some(base), Some(base), None);
-        Ok(())
+        let Some(root) = jobs.first() else {
+            return Ok(SftpTransferOutcome::Skipped);
+        };
+        let name = if self.upload {
+            root.remote
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            root.local
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        Ok(SftpTransferOutcome::Transferred {
+            name,
+            files: jobs.iter().filter(|job| !job.directory).count(),
+            skipped: manifest.skipped,
+        })
     }
 
-    async fn manifest(&self, raw: &RawSftpSession) -> Result<Vec<Job>, SftpError> {
+    async fn manifest(&self, raw: &RawSftpSession) -> Result<Manifest, SftpError> {
+        let mut skipped = 0;
         let mut pending = VecDeque::from([(self.local.clone(), self.remote.clone(), 0)]);
         let mut jobs = Vec::new();
         let mut name_bytes = 0usize;
         while let Some((mut local, mut remote, depth)) = pending.pop_front() {
-            if jobs.len() >= MAX_ENTRIES || depth > MAX_DEPTH {
+            if jobs.len() + skipped >= MAX_ENTRIES || depth > MAX_DEPTH {
                 return Err(failure(
                     i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
                 ));
@@ -299,9 +330,12 @@ impl TransferPlan {
                         && self.policy != SftpConflictPolicy::Rename;
                     if !merge {
                         match self.policy {
-                            SftpConflictPolicy::Skip => continue,
+                            SftpConflictPolicy::Skip => {
+                                skipped += 1;
+                                continue;
+                            }
                             SftpConflictPolicy::Rename => {
-                                remote = unique_remote(raw, &remote).await?;
+                                remote = unique_remote(raw, &remote, directory).await?;
                             }
                             SftpConflictPolicy::Overwrite
                                 if !directory && !attrs.is_dir() && !attrs.is_symlink() => {}
@@ -320,9 +354,12 @@ impl TransferPlan {
                     && self.policy != SftpConflictPolicy::Rename;
                 if !merge {
                     match self.policy {
-                        SftpConflictPolicy::Skip => continue,
+                        SftpConflictPolicy::Skip => {
+                            skipped += 1;
+                            continue;
+                        }
                         SftpConflictPolicy::Rename => {
-                            local = unique_local(&local).await?;
+                            local = unique_local(&local, directory).await?;
                         }
                         SftpConflictPolicy::Overwrite
                             if !directory
@@ -352,7 +389,7 @@ impl TransferPlan {
                 if self.upload {
                     let mut entries = tokio::fs::read_dir(&local).await?;
                     while let Some(entry) = entries.next_entry().await? {
-                        if jobs.len() + pending.len() >= MAX_ENTRIES {
+                        if jobs.len() + skipped + pending.len() >= MAX_ENTRIES {
                             return Err(failure(
                                 i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
                             ));
@@ -367,7 +404,7 @@ impl TransferPlan {
                     // Read from the source path, even if the local destination was renamed.
                     let entries = list_directory(raw, &remote).await?;
                     for entry in entries {
-                        if jobs.len() + pending.len() >= MAX_ENTRIES {
+                        if jobs.len() + skipped + pending.len() >= MAX_ENTRIES {
                             return Err(failure(
                                 i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
                             ));
@@ -378,7 +415,7 @@ impl TransferPlan {
                 }
             }
         }
-        Ok(jobs)
+        Ok(Manifest { jobs, skipped })
     }
 
     async fn upload_file(
@@ -721,12 +758,20 @@ fn regular_or_directory(attrs: &FileAttributes) -> Result<(), SftpError> {
         Ok(())
     }
 }
-fn renamed(path: &str, index: usize) -> String {
-    format!("{path} ({index})")
+fn numbered_name(name: &str, directory: bool, index: usize) -> String {
+    let (stem, extension) = sftp_filename_parts(name, directory);
+    format!("{stem} ({index}){extension}")
 }
-async fn unique_remote(raw: &RawSftpSession, path: &str) -> Result<String, SftpError> {
+
+async fn unique_remote(
+    raw: &RawSftpSession,
+    path: &str,
+    directory: bool,
+) -> Result<String, SftpError> {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let parent = &path[..path.len() - name.len()];
     for index in 1..=1000 {
-        let candidate = renamed(path, index);
+        let candidate = format!("{parent}{}", numbered_name(name, directory, index));
         validate_target(&candidate)?;
         if remote_metadata(raw, &candidate).await?.is_none() {
             return Ok(candidate);
@@ -736,13 +781,30 @@ async fn unique_remote(raw: &RawSftpSession, path: &str) -> Result<String, SftpE
         i18n_key::SFTP_TOO_MANY_CONFLICTING_FILENAMES_CHOOSE_ANOTHER_DESTINATION,
     ))
 }
-async fn unique_local(path: &Path) -> Result<PathBuf, SftpError> {
+async fn unique_local(path: &Path, directory: bool) -> Result<PathBuf, SftpError> {
     let name = path
         .file_name()
-        .ok_or_else(|| failure(i18n_key::CONNECTIONS_CHOOSE_A_COMPLETE_LOCAL_FILENAME))?
-        .to_string_lossy();
+        .ok_or_else(|| failure(i18n_key::CONNECTIONS_CHOOSE_A_COMPLETE_LOCAL_FILENAME))?;
+    // Keep native filename units intact, including non-UTF-8 local names.
+    let display = name.to_string_lossy();
+    let suffix = sftp_filename_parts(&display, directory).1;
+    let mut stem = name;
+    let mut extensions = Vec::new();
+    for _ in suffix.bytes().filter(|&byte| byte == b'.') {
+        let component = Path::new(stem);
+        if let (Some(base), Some(extension)) = (component.file_stem(), component.extension()) {
+            extensions.push(extension);
+            stem = base;
+        }
+    }
     for index in 1..=1000 {
-        let candidate = path.with_file_name(renamed(&name, index));
+        let mut candidate = stem.to_os_string();
+        candidate.push(format!(" ({index})"));
+        for extension in extensions.iter().rev() {
+            candidate.push(".");
+            candidate.push(extension);
+        }
+        let candidate = path.with_file_name(candidate);
         match tokio::fs::symlink_metadata(&candidate).await {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
             Err(error) => return Err(error.into()),
@@ -1048,6 +1110,24 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn numbered_copy_keeps_the_extension_and_advances_past_existing_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        for (original, first, second) in [
+            ("report.pdf", "report (1).pdf", "report (2).pdf"),
+            ("备份.TAR.GZ", "备份 (1).TAR.GZ", "备份 (2).TAR.GZ"),
+            (".env", ".env (1)", ".env (2)"),
+        ] {
+            let path = dir.path().join(original);
+            std::fs::write(&path, b"keep").unwrap();
+            std::fs::write(dir.path().join(first), b"keep too").unwrap();
+            assert_eq!(
+                unique_local(&path, false).await.unwrap(),
+                dir.path().join(second)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn renamed_download_never_reuses_a_symlink_destination() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("report");
@@ -1057,7 +1137,7 @@ mod tests {
         #[cfg(not(unix))]
         std::fs::write(directory.path().join("report (1)"), b"keep too").unwrap();
         assert_eq!(
-            unique_local(&path).await.unwrap(),
+            unique_local(&path, false).await.unwrap(),
             directory.path().join("report (2)")
         );
         assert_eq!(std::fs::read(path).unwrap(), b"keep");

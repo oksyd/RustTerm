@@ -2,7 +2,7 @@ use super::lifecycle::state_label;
 use super::{TerminalKind, TerminalView};
 use crate::app::{
     layout::Axis,
-    pane::{PaneEvent, SessionTool},
+    pane::{PaneEvent, RetryProgress, SessionTool},
     ui::{self, Icon},
 };
 use gpui::{
@@ -105,7 +105,9 @@ impl TerminalView {
                 );
             }
         }
-        if self
+        if self.refused_shell_run().is_some() {
+            notes.push(tr(i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED).into());
+        } else if self
             .runs
             .get(self.viewed_run)
             .is_some_and(Session::is_read_only)
@@ -361,6 +363,100 @@ impl TerminalView {
         true
     }
 
+    pub(super) fn recovery_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_ssh() {
+            return None;
+        }
+        let state = self.runs.last().map(Session::state);
+        let progress = self.retry_progress;
+        if !ssh_recovery_visible(state.as_ref(), progress, self.error.is_some()) {
+            return None;
+        }
+        let plain = self.refused_shell_run();
+        let message = if plain.is_some() {
+            tr(i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED).to_owned()
+        } else {
+            state
+                .filter(|state| !state.is_running())
+                .map(state_label)
+                .or_else(|| self.error.as_ref().map(|error| error.render()))
+                .unwrap_or_default()
+        };
+        let enabled = self.visible && !self.chrome_blocked(cx);
+        let mut bar = div()
+            .id(("ssh-recovery", self.index))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(rgb(ui::colors().raised))
+            .border_b_1()
+            .border_color(rgb(ui::colors().border))
+            .text_size(px(11.))
+            .child(
+                div()
+                    .id(("ssh-recovery-reason", self.index))
+                    .min_w(px(80.))
+                    .flex_1()
+                    .truncate()
+                    .child(message.clone())
+                    .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(message.clone())).into()),
+            );
+        if let Some(progress) = progress {
+            bar = bar.child(div().flex_shrink_0().child(progress.label()));
+        }
+        if !self.is_running() && !matches!(progress, Some(RetryProgress::Connecting { .. })) {
+            let label = if plain.is_some() {
+                i18n_key::TERMINAL_RETRY_PLAIN_SHELL
+            } else {
+                i18n_key::COMMON_RECONNECT
+            };
+            bar = bar.child(
+                ui::text_button_enabled(
+                    ("ssh-retry", self.index),
+                    label,
+                    ui::ButtonStyle::Neutral,
+                    enabled,
+                )
+                .when(plain.is_some(), |button| {
+                    button.tooltip(|_, cx| {
+                        cx.new(|_| {
+                            ui::Tooltip(tr(i18n_key::TERMINAL_RETRY_PLAIN_SHELL_ONCE).to_owned())
+                        })
+                        .into()
+                    })
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.reconnect_ended(plain, window, cx);
+                })),
+            );
+        }
+        if matches!(
+            progress,
+            Some(RetryProgress::Waiting { .. } | RetryProgress::Connecting { .. })
+        ) {
+            bar = bar.child(
+                ui::text_button_enabled(
+                    ("ssh-stop-retry", self.index),
+                    i18n_key::WORKSPACE_RETRY_STOP,
+                    ui::ButtonStyle::Neutral,
+                    enabled,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.visible && !this.chrome_blocked(cx) {
+                        cx.emit(PaneEvent::StopReconnect(this.index));
+                    }
+                })),
+            );
+        }
+        Some(bar.into_any_element())
+    }
+
     pub(super) fn header_actions(&self, cx: &mut Context<Self>) -> gpui::Div {
         let index = self.index;
         let interactive = !self.chrome_blocked(cx);
@@ -370,7 +466,7 @@ impl TerminalView {
             .flex_shrink_0()
             .items_center()
             .gap(px(4.))
-            .when(!self.is_running(), |d| {
+            .when(!self.is_ssh() && !self.is_running(), |d| {
                 d.child(
                     ui::icon_button_enabled(
                         ("reconnect", index),
@@ -389,7 +485,7 @@ impl TerminalView {
                     .text_color(rgb(ui::colors().accent))
                     .child(tr(i18n_key::COMMON_RECONNECT))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.reconnect_ended(window, cx);
+                        this.reconnect_ended(None, window, cx);
                     })),
                 )
             })
@@ -692,4 +788,49 @@ pub(super) fn pane_button(
         .px(px(4.))
         .gap(px(4.))
         .text_size(px(10.))
+}
+
+fn ssh_recovery_visible(
+    state: Option<&SessionState>,
+    progress: Option<RetryProgress>,
+    startup_error: bool,
+) -> bool {
+    match state {
+        Some(SessionState::Connected | SessionState::Closing) => false,
+        Some(state) => {
+            !state.is_running() || matches!(progress, Some(RetryProgress::Connecting { .. }))
+        }
+        None => startup_error || progress.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn ssh_recovery_is_visible_after_exit_and_during_retry_but_clears_on_success() {
+        let retry = Some(RetryProgress::Connecting { attempt: 2 });
+        assert!(!ssh_recovery_visible(
+            Some(&SessionState::Connecting),
+            None,
+            false
+        ));
+        assert!(ssh_recovery_visible(
+            Some(&SessionState::Connecting),
+            retry,
+            false
+        ));
+        assert!(!ssh_recovery_visible(
+            Some(&SessionState::Connected),
+            retry,
+            false
+        ));
+        assert!(ssh_recovery_visible(
+            Some(&SessionState::Disconnected { exit_code: Some(0) }),
+            None,
+            false
+        ));
+        assert!(ssh_recovery_visible(None, None, true));
+        assert!(!ssh_recovery_visible(None, None, false));
+    }
 }

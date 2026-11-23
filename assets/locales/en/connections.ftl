@@ -585,7 +585,9 @@ connections-the-selected-path-cannot-be-entered-as-text-choose-a = The selected 
 
 connections-the-server-did-not-negotiate-sftp-v3 = The server did not negotiate SFTP v3
 
-connections-the-server-refused-shell-integration-disable-it-in-the-ssh = The server refused Shell integration. Disable it in the SSH connection settings.
+connections-ssh-shell-integration-refused = The server refused to start an integrated shell.
+connections-ssh-startup-channel-closed = The server closed the SSH channel before confirming the startup request.
+connections-ssh-startup-unexpected-reply = The server sent an unexpected response to the SSH startup request.
 
 connections-the-server-refused-the-sftp-subsystem = The server refused the SFTP subsystem
 

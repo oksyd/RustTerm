@@ -1,28 +1,95 @@
 use super::*;
 use rustterm::i18n::messages as i18n_key;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+pub(super) fn path_input(directory: &str, cx: &mut Context<TextInput>) -> TextInput {
+    let mut input = TextInput::new(i18n_key::TERMINAL_REMOTE_PATH, false, cx);
+    input.set_compact(true, cx);
+    display_path(&mut input, directory, cx);
+    input
+}
+
+fn display_path(input: &mut TextInput, directory: &str, cx: &mut Context<TextInput>) {
+    input.set_read_only(true, cx);
+    input.set_value(directory, cx);
+}
+
+fn edit_path(input: &mut TextInput, cx: &mut Context<TextInput>) {
+    input.set_read_only(false, cx);
+    input.select_all(cx);
+}
+
+enum ListingTarget {
+    Directory { selected: Option<String> },
+    EnterDirectory,
+    RevealPath,
+}
 
 impl FileTransferView {
-    pub(super) fn cancel_navigation(&mut self, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
-        self.listing_task = None;
-        self.loading = false;
-        self.pending_directory = None;
-        self.path_input
-            .update(cx, |input, cx| input.set_value(&self.directory, cx));
-        self.path_dirty = false;
+    pub(super) fn editing_path(&self, cx: &App) -> bool {
+        !self.path_input.read(cx).is_read_only()
+    }
+
+    pub(super) fn begin_path_edit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unavailable_reason(false).is_some() {
+            return;
+        }
+        self.path_input.update(cx, edit_path);
+        self.path_input.read(cx).focus(window);
         cx.notify();
     }
 
+    pub(super) fn cancel_path_edit(&self, cx: &mut Context<Self>) {
+        if self.editing_path(cx) {
+            self.path_input
+                .update(cx, |input, cx| display_path(input, &self.directory, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_path(cx) || self.input_composing(cx) {
+            return;
+        }
+        let path = self.path_input.read(cx).value().to_owned();
+        self.navigate(path, cx);
+        if self.editing_path(cx) {
+            self.path_input.read(cx).focus(window);
+        } else {
+            self.focus(window, cx);
+        }
+    }
+
     pub(super) fn navigate(&mut self, requested: String, cx: &mut Context<Self>) {
-        self.navigate_requested(requested, false, cx);
+        self.navigate_requested(requested, ListingTarget::Directory { selected: None }, cx);
+    }
+
+    pub(super) fn enter_directory(&mut self, path: String, cx: &mut Context<Self>) {
+        self.navigate_requested(path, ListingTarget::EnterDirectory, cx);
+    }
+
+    pub(super) fn return_directory(&mut self, cx: &mut Context<Self>) {
+        if let Some((parent, entry)) = self.history.origin() {
+            self.navigate_requested(
+                parent.to_owned(),
+                ListingTarget::Directory {
+                    selected: Some(entry.to_owned()),
+                },
+                cx,
+            );
+        }
     }
 
     pub fn reveal_path(&mut self, requested: String, cx: &mut Context<Self>) {
-        self.navigate_requested(requested, true, cx);
+        self.navigate_requested(requested, ListingTarget::RevealPath, cx);
     }
 
-    fn navigate_requested(&mut self, requested: String, reveal: bool, cx: &mut Context<Self>) {
+    fn navigate_requested(
+        &mut self,
+        requested: String,
+        target: ListingTarget,
+        cx: &mut Context<Self>,
+    ) {
         if self.closed
             || !self.client.is_connected()
             || self.mutating
@@ -42,13 +109,19 @@ impl FileTransferView {
             return;
         }
         self.pending_directory = None;
-        self.path_dirty = false;
-        self.path_input
-            .update(cx, |input, cx| input.set_value(&requested, cx));
-        self.load_directory(requested, reveal, cx);
+        self.cancel_path_edit(cx);
+        self.load_directory(requested, target, cx);
     }
 
     pub(super) fn refresh_directory(&mut self, cx: &mut Context<Self>) {
+        self.refresh_directory_selecting(None, cx);
+    }
+
+    pub(super) fn refresh_directory_selecting(
+        &mut self,
+        selected: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.closed
             || !self.client.is_connected()
             || self.mutating
@@ -59,10 +132,14 @@ impl FileTransferView {
         {
             return;
         }
-        self.load_directory(self.directory.clone(), false, cx);
+        self.load_directory(
+            self.directory.clone(),
+            ListingTarget::Directory { selected },
+            cx,
+        );
     }
 
-    fn load_directory(&mut self, requested: String, reveal: bool, cx: &mut Context<Self>) {
+    fn load_directory(&mut self, requested: String, target: ListingTarget, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.loading = true;
@@ -70,22 +147,25 @@ impl FileTransferView {
         self.notice = None;
         let client = self.client.clone();
         let path = resolve_path(&self.directory, &requested);
+        let entering = matches!(target, ListingTarget::EnterDirectory);
         let task = cx.background_executor().spawn(async move {
             let resolved = client.canonicalize(&path).await?;
-            let (directory, selected) = if reveal && !client.is_dir(&resolved).await? {
-                let (parent, name) = resolved
-                    .rsplit_once('/')
-                    .ok_or_else(|| rustterm::session::SftpError::InvalidPath(resolved.clone()))?;
-                (
-                    if parent.is_empty() {
-                        "/".into()
-                    } else {
-                        parent.to_owned()
-                    },
-                    Some(name.to_owned()),
-                )
-            } else {
-                (resolved, None)
+            let (directory, selected) = match target {
+                ListingTarget::RevealPath if !client.is_dir(&resolved).await? => {
+                    let (parent, name) = resolved.rsplit_once('/').ok_or_else(|| {
+                        rustterm::session::SftpError::InvalidPath(resolved.clone())
+                    })?;
+                    (
+                        if parent.is_empty() {
+                            "/".into()
+                        } else {
+                            parent.to_owned()
+                        },
+                        Some(name.to_owned()),
+                    )
+                }
+                ListingTarget::Directory { selected } => (resolved, selected),
+                ListingTarget::RevealPath | ListingTarget::EnterDirectory => (resolved, None),
             };
             let entries = client.list_dir(&directory).await?;
             Ok::<_, rustterm::session::SftpError>((directory, entries, selected))
@@ -99,13 +179,19 @@ impl FileTransferView {
                 this.loading = false;
                 match result {
                     Ok((directory, entries, selected)) => {
-                        if this.path_input.read(cx).value() == requested
-                            && !this.path_input.read(cx).is_composing()
-                        {
+                        if directory != this.directory || selected.is_some() {
+                            this.clear_file_search(cx);
+                        }
+                        let entered = entering
+                            .then(|| requested.rsplit('/').next_back())
+                            .flatten();
+                        this.history.arrived(&this.directory, &directory, entered);
+                        if directory != this.directory && !this.editing_path(cx) {
                             this.path_input
                                 .update(cx, |input, cx| input.set_value(&directory, cx));
                         }
                         this.replace_listing(directory, entries);
+                        this.update_file_matches(cx);
                         if let Some(name) = selected
                             && let Some(index) =
                                 this.entries.iter().position(|entry| entry.name == name)
@@ -119,13 +205,6 @@ impl FileTransferView {
                         this.directory_ready = this.client.is_connected();
                     }
                     Err(error) => {
-                        if this.directory_ready
-                            && this.path_input.read(cx).value() == requested
-                            && !this.path_input.read(cx).is_composing()
-                        {
-                            this.path_input
-                                .update(cx, |input, cx| input.set_value(&this.directory, cx));
-                        }
                         this.error = Some(rustterm::i18n::Message::with_arg(
                             i18n_key::SFTP_COULD_NOT_READ_DIRECTORY_ERROR,
                             "error",
@@ -133,8 +212,6 @@ impl FileTransferView {
                         ));
                     }
                 }
-                let input = this.path_input.read(cx).value();
-                this.path_dirty = input != this.directory && input != requested;
                 this.refresh_completed_uploads(cx);
                 cx.notify();
             });
@@ -142,34 +219,59 @@ impl FileTransferView {
         cx.notify();
     }
 
-    fn replace_listing(&mut self, directory: String, entries: Vec<SftpEntry>) {
-        if directory == self.directory {
-            let mut scroll = self.scroll.0.borrow_mut();
-            let offset = scroll.base_handle.offset();
-            let top = (-f32::from(offset.y) / FILE_ROW_HEIGHT).max(0.).floor() as usize;
-            let mut position = ListingPosition {
-                selected: std::mem::take(&mut self.selected),
-                cursor: self.cursor,
-                anchor: self.anchor,
-                top,
-            };
-            position.remap(&self.entries, &entries);
-            self.selected = position.selected;
-            self.cursor = position.cursor;
-            self.anchor = position.anchor;
-            scroll.deferred_scroll_to_item = None;
-            scroll.base_handle.set_offset(gpui::point(
-                offset.x,
-                offset.y + px((top as f32 - position.top as f32) * FILE_ROW_HEIGHT),
-            ));
-        } else {
-            self.selected.clear();
-            self.cursor = None;
-            self.anchor = None;
-            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+    fn replace_listing(&mut self, directory: String, mut entries: Vec<SftpEntry>) {
+        if self.sort != listing::FileSort::default() {
+            self.sort.apply(&mut entries);
         }
-        self.directory = directory;
-        self.entries = entries;
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        if directory == self.directory {
+            let position = self.listing_position();
+            self.entries = entries;
+            self.restore_position(position);
+        } else {
+            if self.directory_ready {
+                self.history.remember(
+                    &self.directory,
+                    &self.entries,
+                    self.cursor.filter(|i| self.selected.contains(i)),
+                    -f32::from(offset.y),
+                );
+            }
+            let (cursor, offset) = self.history.restore(&directory, &self.directory, &entries);
+            self.entries = entries;
+            self.directory = directory;
+            self.selected = cursor.into_iter().collect();
+            self.cursor = cursor;
+            self.anchor = cursor;
+            self.set_scroll_offset(offset);
+            if let Some(index) = cursor {
+                self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+            }
+        }
+    }
+
+    pub(super) fn listing_position(&self) -> ListingPosition {
+        let scroll = self.scroll.0.borrow();
+        ListingPosition::capture(
+            &self.entries,
+            &self.selected,
+            self.cursor,
+            self.anchor,
+            -f32::from(scroll.base_handle.offset().y),
+        )
+    }
+
+    pub(super) fn restore_position(&mut self, position: ListingPosition) {
+        (self.selected, self.cursor, self.anchor) = position.selection(&self.entries);
+        self.set_scroll_offset(position.scroll.restore(&self.entries));
+    }
+
+    fn set_scroll_offset(&self, offset: f32) {
+        let mut scroll = self.scroll.0.borrow_mut();
+        scroll.deferred_scroll_to_item = None;
+        scroll
+            .base_handle
+            .set_offset(gpui::point(px(0.), px(-offset)));
     }
 }
 
@@ -181,38 +283,151 @@ fn resolve_path(directory: &str, requested: &str) -> String {
     }
 }
 
-struct ListingPosition {
-    selected: BTreeSet<usize>,
-    cursor: Option<usize>,
-    anchor: Option<usize>,
-    top: usize,
+struct ScrollPosition {
+    name: Option<String>,
+    row: usize,
+    inset: f32,
 }
 
-impl ListingPosition {
-    fn remap(&mut self, previous: &[SftpEntry], entries: &[SftpEntry]) {
-        let positions: HashMap<_, _> = entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| (entry.path.as_str(), index))
-            .collect();
-        let retained = |index: usize| {
-            previous
-                .get(index)
-                .and_then(|entry| positions.get(entry.path.as_str()))
-                .copied()
-        };
-        self.selected = self
-            .selected
-            .iter()
-            .filter_map(|&index| retained(index))
-            .collect();
-        self.cursor = self.cursor.and_then(retained);
-        self.anchor = self.anchor.and_then(retained);
-        self.top =
-            retained(self.top).unwrap_or_else(|| self.top.min(entries.len().saturating_sub(1)));
+impl ScrollPosition {
+    fn capture(entries: &[SftpEntry], offset: f32) -> Self {
+        let offset = offset.max(0.);
+        let row = (offset / FILE_ROW_HEIGHT) as usize;
+        Self {
+            name: entries.get(row).map(|e| e.name.clone()),
+            row,
+            inset: offset % FILE_ROW_HEIGHT,
+        }
+    }
+
+    fn restore(&self, entries: &[SftpEntry]) -> f32 {
+        if entries.is_empty() {
+            return 0.;
+        }
+        let row = self
+            .name
+            .as_ref()
+            .and_then(|name| entries.iter().position(|e| &e.name == name))
+            .unwrap_or_else(|| self.row.min(entries.len() - 1));
+        row as f32 * FILE_ROW_HEIGHT + self.inset
     }
 }
 
+pub(super) struct ListingPosition {
+    selected: Vec<String>,
+    cursor: Option<String>,
+    anchor: Option<String>,
+    scroll: ScrollPosition,
+}
+
+impl ListingPosition {
+    fn capture(
+        entries: &[SftpEntry],
+        selected: &BTreeSet<usize>,
+        cursor: Option<usize>,
+        anchor: Option<usize>,
+        offset: f32,
+    ) -> Self {
+        let name = |i: usize| entries.get(i).map(|e| e.name.clone());
+        Self {
+            selected: selected.iter().filter_map(|&i| name(i)).collect(),
+            cursor: cursor.and_then(name),
+            anchor: anchor.and_then(name),
+            scroll: ScrollPosition::capture(entries, offset),
+        }
+    }
+
+    fn selection(&self, entries: &[SftpEntry]) -> (BTreeSet<usize>, Option<usize>, Option<usize>) {
+        let positions: HashMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.name.as_str(), i))
+            .collect();
+        let index = |name: &String| positions.get(name.as_str()).copied();
+        (
+            self.selected.iter().filter_map(index).collect(),
+            self.cursor.as_ref().and_then(index),
+            self.anchor.as_ref().and_then(index),
+        )
+    }
+}
+
+struct Visit {
+    directory: String,
+    cursor: Option<String>,
+    scroll: ScrollPosition,
+}
+
+#[derive(Default)]
+pub(super) struct DirectoryHistory {
+    visits: VecDeque<Visit>,
+    opened_from: VecDeque<(String, String)>,
+}
+
+impl DirectoryHistory {
+    const LIMIT: usize = 32;
+
+    pub(super) fn origin(&self) -> Option<(&str, &str)> {
+        self.opened_from
+            .back()
+            .map(|(dir, entry)| (dir.as_str(), entry.as_str()))
+    }
+
+    fn arrived(&mut self, from: &str, to: &str, entered: Option<&str>) {
+        if from == to {
+            return;
+        }
+        if let Some(entry) = entered {
+            if self.opened_from.len() == Self::LIMIT {
+                self.opened_from.pop_front();
+            }
+            self.opened_from
+                .push_back((from.to_owned(), entry.to_owned()));
+        } else if self.origin().is_some_and(|(parent, _)| parent == to) {
+            self.opened_from.pop_back();
+        } else {
+            self.opened_from.clear();
+        }
+    }
+
+    fn remember(
+        &mut self,
+        directory: &str,
+        entries: &[SftpEntry],
+        cursor: Option<usize>,
+        offset: f32,
+    ) {
+        self.visits.retain(|visit| visit.directory != directory);
+        if self.visits.len() == Self::LIMIT {
+            self.visits.pop_front();
+        }
+        self.visits.push_back(Visit {
+            directory: directory.into(),
+            cursor: cursor
+                .and_then(|index| entries.get(index))
+                .map(|entry| entry.name.clone()),
+            scroll: ScrollPosition::capture(entries, offset),
+        });
+    }
+
+    fn restore(
+        &self,
+        directory: &str,
+        previous: &str,
+        entries: &[SftpEntry],
+    ) -> (Option<usize>, f32) {
+        let visit = self
+            .visits
+            .iter()
+            .find(|visit| visit.directory == directory);
+        let child = entries.iter().position(|entry| entry.path == previous);
+        let cursor = child.or_else(|| {
+            let saved = visit?.cursor.as_ref()?;
+            entries.iter().position(|entry| &entry.name == saved)
+        });
+        (cursor, visit.map_or(0., |v| v.scroll.restore(entries)))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,30 +443,83 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn browsing_preserves_selected_path_text_when_the_selection_is_deleted() {
+        gpui::Application::headless().run(|cx| {
+            let path = cx.new(|cx| path_input("/srv/app", cx));
+            path.update(cx, |path, cx| {
+                path.select_all(cx);
+                assert_eq!(path.selected_text(), Some("/srv/app"));
+                path.insert_text("", cx);
+                assert_eq!(path.value(), "/srv/app");
+                edit_path(path, cx);
+                path.insert_text("/srv/logs", cx);
+                assert_eq!(path.value(), "/srv/logs");
+                display_path(path, "/srv/app", cx);
+                path.select_all(cx);
+                path.insert_text("", cx);
+                assert_eq!(path.value(), "/srv/app");
+            });
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
     #[test]
     fn refresh_tracks_selection_and_scroll_by_path_not_row_number() {
         let previous = [entry("a"), entry("b"), entry("c"), entry("d")];
         let entries = [entry("new"), entry("a"), entry("c"), entry("d")];
-        let mut position = ListingPosition {
-            selected: BTreeSet::from([1, 3]),
-            cursor: Some(3),
-            anchor: Some(1),
-            top: 2,
-        };
-        position.remap(&previous, &entries);
-        assert_eq!(position.selected, BTreeSet::from([3]));
-        assert_eq!(position.cursor, Some(3));
-        assert_eq!(position.anchor, None);
-        assert_eq!(position.top, 2);
+        let position = ListingPosition::capture(
+            &previous,
+            &BTreeSet::from([1, 3]),
+            Some(3),
+            Some(1),
+            2. * FILE_ROW_HEIGHT,
+        );
+        assert_eq!(
+            position.selection(&entries),
+            (BTreeSet::from([3]), Some(3), None)
+        );
+        assert_eq!(position.scroll.restore(&entries), 2. * FILE_ROW_HEIGHT);
         let reordered = [entry("d"), entry("new"), entry("a"), entry("c")];
-        position.remap(&entries, &reordered);
-        assert_eq!(position.selected, BTreeSet::from([0]));
-        assert_eq!(position.cursor, Some(0));
-        assert_eq!(position.top, 3);
-        position.remap(&reordered, &[]);
-        assert!(position.selected.is_empty());
-        assert_eq!(position.cursor, None);
-        assert_eq!(position.top, 0);
+        assert_eq!(
+            position.selection(&reordered),
+            (BTreeSet::from([0]), Some(0), None)
+        );
+        assert_eq!(position.scroll.restore(&reordered), 3. * FILE_ROW_HEIGHT);
+        assert_eq!(position.selection(&[]), (BTreeSet::new(), None, None));
+        assert_eq!(position.scroll.restore(&[]), 0.);
+    }
+
+    #[test]
+    fn returning_to_a_directory_restores_the_child_and_partial_scroll_after_a_reorder() {
+        let mut history = DirectoryHistory::default();
+        let entries = [entry("a"), entry("b"), entry("logs")];
+        history.remember("/data", &entries, Some(2), FILE_ROW_HEIGHT + 5.);
+        let reordered = [entry("0"), entry("a"), entry("b"), entry("logs")];
+        assert_eq!(
+            history.restore("/data", "/data/logs", &reordered),
+            (Some(3), 2. * FILE_ROW_HEIGHT + 5.)
+        );
+        assert_eq!(history.restore("/other", "/data", &reordered), (None, 0.));
+        assert_eq!(history.restore("/data", "/data/logs", &[]), (None, 0.));
+        assert_eq!(
+            DirectoryHistory::default().restore("/data", "/data/logs", &reordered),
+            (Some(3), 0.)
+        );
+    }
+
+    #[test]
+    fn escape_retraces_the_opened_symlink_and_refresh_keeps_the_origin() {
+        let mut history = DirectoryHistory::default();
+        history.arrived("/work", "/mnt/share", Some("shortcut"));
+        history.arrived("/mnt/share", "/mnt/share/bin", Some("bin"));
+        history.arrived("/mnt/share/bin", "/mnt/share/bin", None);
+        assert_eq!(history.origin(), Some(("/mnt/share", "bin")));
+        history.arrived("/mnt/share/bin", "/mnt/share", None);
+        assert_eq!(history.origin(), Some(("/work", "shortcut")));
+        history.arrived("/mnt/share", "/elsewhere", None);
+        assert_eq!(history.origin(), None);
     }
 
     #[test]

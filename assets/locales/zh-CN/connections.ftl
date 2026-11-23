@@ -585,7 +585,9 @@ connections-the-selected-path-cannot-be-entered-as-text-choose-a = 所选路径�
 
 connections-the-server-did-not-negotiate-sftp-v3 = 服务器未协商 SFTP v3
 
-connections-the-server-refused-shell-integration-disable-it-in-the-ssh = 服务器拒绝启动 Shell 集成，请在 SSH 连接设置中关闭此选项。
+connections-ssh-shell-integration-refused = 服务器拒绝了 Shell 集成请求。
+connections-ssh-startup-channel-closed = 服务器在确认启动请求前关闭了 SSH 通道。
+connections-ssh-startup-unexpected-reply = 服务器对 SSH 启动请求返回了意外响应。
 
 connections-the-server-refused-the-sftp-subsystem = 服务器拒绝 SFTP 子系统
 

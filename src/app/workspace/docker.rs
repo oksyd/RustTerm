@@ -146,27 +146,14 @@ impl Workspace {
                 && !self.palette.open
                 && !self.window_state.prompts.is_busy()
             {
-                self.restore_focus(window, cx);
+                self.focus_active_tool(window, cx);
             }
         }
     }
 
-    pub(super) fn open_docker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_tool(SessionTool::Docker, cx);
-        let Some((session, client)) = self.docker_target(self.focused, cx) else {
-            return;
-        };
+    pub(super) fn bind_docker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.docker.monitors.entry(self.focused).or_insert(None);
-        if self.docker_view(self.focused).is_none()
-            && let Some(client) = client
-        {
-            self.create_docker_view(self.focused, session, client, window, cx);
-        }
-        self.tools.insert(self.focused, SessionTool::Docker);
         self.sync_docker(window, cx);
-        if let Some(view) = self.docker_view(self.focused) {
-            view.read(cx).focus_handle().focus(window);
-        }
         cx.notify();
     }
 

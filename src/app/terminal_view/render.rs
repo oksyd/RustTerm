@@ -241,7 +241,10 @@ impl TerminalView {
 
 impl TerminalView {
     fn header_notice(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !needs_notice(self.error.is_some(), self.snapshot.as_deref()) {
+        if !needs_notice(
+            self.error.is_some() && !(self.is_ssh() && self.runs.is_empty()),
+            self.snapshot.as_deref(),
+        ) {
             return None;
         }
         let text = self
@@ -657,6 +660,7 @@ impl Render for TerminalView {
             .when(!self.header_external, |root| {
                 root.child(self.render_header(window, cx))
             })
+            .children(self.recovery_banner(cx))
             .children(self.render_transfer(cx))
             .when(self.search_open, |d| {
                 d.child(

@@ -190,7 +190,7 @@ workspace-filter-connection-profiles = 筛选连接配置
 
 workspace-filter-sessions = 筛选会话
 
-workspace-follow-terminal = 跟随终端目录
+workspace-follow-terminal = 跟随
 
 workspace-follow-terminal-directory-in-sftp = 开始跟随终端目录
 

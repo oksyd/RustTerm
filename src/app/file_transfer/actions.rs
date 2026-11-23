@@ -1,0 +1,337 @@
+use super::*;
+use gpui::{Pixels, Point};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum FileMenu {
+    Panel,
+    Listing {
+        generation: usize,
+        position: Point<Pixels>,
+    },
+}
+
+impl FileMenu {
+    pub(super) fn is_current(self, view: &FileTransferView) -> bool {
+        match self {
+            Self::Panel => true,
+            Self::Listing { generation, .. } => {
+                generation == view.generation && view.unavailable_reason(true).is_none()
+            }
+        }
+    }
+}
+
+fn select_context_target(
+    index: Option<usize>,
+    selected: &mut BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+) {
+    if index.is_some_and(|i| selected.contains(&i)) {
+        return;
+    }
+    selected.clear();
+    selected.extend(index);
+    *anchor = index;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileAction {
+    Upload,
+    NewFolder,
+    Preview,
+    Download,
+    Rename,
+    Delete,
+    Disconnect,
+}
+
+impl FileAction {
+    const DIRECTORY_ACTIONS: [Self; 2] = [Self::Upload, Self::NewFolder];
+    const LIST_SHORTCUTS: &[(Self, &str)] = &[(Self::Preview, "F4")];
+
+    pub(super) fn for_list_key(key: &str) -> Option<Self> {
+        Self::LIST_SHORTCUTS
+            .iter()
+            .find(|(_, shortcut)| key.eq_ignore_ascii_case(shortcut))
+            .map(|(action, _)| *action)
+    }
+
+    fn shortcut(self) -> Option<&'static str> {
+        Self::LIST_SHORTCUTS
+            .iter()
+            .find(|(action, _)| *action == self)
+            .map(|(_, shortcut)| *shortcut)
+    }
+
+    fn for_selection<'a>(mut selected: impl Iterator<Item = &'a SftpEntry>) -> Vec<Self> {
+        let Some(first) = selected.next() else {
+            return Self::DIRECTORY_ACTIONS.to_vec();
+        };
+        let mut rest = selected.peekable();
+        let single = rest.peek().is_none();
+        let mut actions = Vec::with_capacity(4);
+        if single && !first.is_dir && !first.is_symlink {
+            actions.push(Self::Preview);
+        }
+        if !first.is_symlink && rest.all(|entry| !entry.is_symlink) {
+            actions.push(Self::Download);
+        }
+        if single {
+            actions.push(Self::Rename);
+        }
+        actions.push(Self::Delete);
+        actions
+    }
+
+    fn item(self) -> (Icon, &'static str) {
+        match self {
+            Self::Upload => (Icon::Upload, i18n_key::TERMINAL_UPLOAD),
+            Self::NewFolder => (Icon::Folder, i18n_key::TERMINAL_NEW_FOLDER),
+            Self::Preview => (Icon::Eye, i18n_key::WORKSPACE_PREVIEW_EDIT),
+            Self::Download => (Icon::Download, i18n_key::TERMINAL_DOWNLOAD),
+            Self::Rename => (Icon::Edit, i18n_key::TERMINAL_RENAME),
+            Self::Delete => (Icon::Trash, i18n_key::COMMON_DELETE),
+            Self::Disconnect => (
+                Icon::Disconnect,
+                i18n_key::WORKSPACE_DISCONNECT_FILE_SESSION,
+            ),
+        }
+    }
+
+    pub(super) fn activate(
+        self,
+        view: &mut FileTransferView,
+        window: &mut Window,
+        cx: &mut Context<FileTransferView>,
+    ) {
+        match self {
+            Self::Upload => view.choose_upload(cx),
+            Self::NewFolder => view.begin_name(false, window, cx),
+            Self::Preview => view.preview_selected(window, cx),
+            Self::Download => view.download_selected(cx),
+            Self::Rename => view.begin_name(true, window, cx),
+            Self::Delete => view.confirm_delete(window, cx),
+            Self::Disconnect => view.request_close(window, cx),
+        }
+    }
+}
+
+impl FileTransferView {
+    pub(super) fn open_listing_menu(
+        &mut self,
+        index: Option<usize>,
+        generation: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = FileMenu::Listing {
+            generation,
+            position,
+        };
+        if index.is_some_and(|i| i >= self.entries.len()) || !menu.is_current(self) {
+            return;
+        }
+        self.clear_file_search(cx);
+        select_context_target(index, &mut self.selected, &mut self.anchor);
+        self.cursor = index;
+        self.menu = Some(menu);
+        self.actions_focus.focus(window);
+        cx.notify();
+    }
+
+    fn action_row(
+        &self,
+        menu: FileMenu,
+        action: FileAction,
+        reason: Option<&'static str>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (icon, label) = action.item();
+        ui::popup::row(label, reason.is_none(), false)
+            .tab_index(0)
+            .tab_stop(reason.is_none())
+            .focus(|s| s.bg(rgb(ui::colors().selected)))
+            .child(ui::icon(icon).size(px(14.)))
+            .child(div().flex_1().child(tr(label)))
+            .when_some(action.shortcut(), |row, shortcut| {
+                row.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(ui::colors().muted))
+                        .child(shortcut),
+                )
+            })
+            .when_some(reason, |row, reason| {
+                row.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(reason).into())).into())
+            })
+            .when(reason.is_none(), |row| {
+                row.when(matches!(action, FileAction::Delete), |row| {
+                    row.text_color(rgb(ui::colors().danger))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.menu != Some(menu) {
+                        return;
+                    }
+                    this.menu = None;
+                    this.focus(window, cx);
+                    if menu.is_current(this) {
+                        action.activate(this, window, cx);
+                    }
+                    cx.notify();
+                }))
+            })
+    }
+
+    pub(super) fn render_file_actions(&self, menu: FileMenu, cx: &mut Context<Self>) -> AnyElement {
+        let surface = ui::popup::surface("file-actions-menu")
+            .track_focus(&self.actions_focus)
+            .tab_group()
+            .min_h_0()
+            .overflow_y_scroll();
+        let separator = || {
+            div()
+                .my_1()
+                .border_t_1()
+                .border_color(rgb(ui::colors().border))
+        };
+        if let FileMenu::Listing { position, .. } = menu {
+            let actions = FileAction::for_selection(
+                self.selected.iter().filter_map(|i| self.entries.get(*i)),
+            );
+            let height = ui::popup::PADDING * 2. + ui::metrics::ROW * actions.len() as f32;
+            let bounds = ui::popup::fit(
+                position,
+                gpui::size(px(204.), px(height)),
+                self.scroll.0.borrow().base_handle.bounds(),
+            );
+            let popup = surface
+                .w(bounds.size.width)
+                .max_h(bounds.size.height)
+                .children(
+                    actions
+                        .into_iter()
+                        .map(|action| self.action_row(menu, action, None, cx)),
+                )
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    this.menu = None;
+                    this.focus(window, cx);
+                    cx.notify();
+                }));
+            return gpui::anchored()
+                .position(bounds.origin)
+                .child(popup)
+                .into_any_element();
+        }
+
+        let unavailable = self.unavailable_reason(true);
+        let popup = surface
+            .w(px(276.))
+            .max_w_full()
+            .max_h_full()
+            .children(
+                FileAction::DIRECTORY_ACTIONS
+                    .into_iter()
+                    .map(|action| self.action_row(menu, action, unavailable, cx)),
+            )
+            .child(separator())
+            .child(self.render_conflict_policy(cx))
+            .child(separator())
+            .child(self.action_row(menu, FileAction::Disconnect, None, cx));
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_end()
+            .pt(px(40.))
+            .px_2()
+            .pb_1()
+            .occlude()
+            .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                this.menu = None;
+                this.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(popup)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_click_preserves_a_selected_group_or_targets_only_the_clicked_row() {
+        let mut selected = BTreeSet::from([2, 4, 5]);
+        let mut anchor = Some(2);
+        select_context_target(Some(4), &mut selected, &mut anchor);
+        assert_eq!(selected, BTreeSet::from([2, 4, 5]));
+        assert_eq!(anchor, Some(2));
+        select_context_target(Some(3), &mut selected, &mut anchor);
+        assert_eq!(selected, BTreeSet::from([3]));
+        assert_eq!(anchor, Some(3));
+        select_context_target(None, &mut selected, &mut anchor);
+        assert!(selected.is_empty());
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn context_menu_offers_actions_for_the_chosen_entries() {
+        use FileAction::{Delete, Download, Preview, Rename};
+        let file = SftpEntry {
+            name: "a.txt".into(),
+            path: "/a.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+        };
+        let dir = SftpEntry {
+            is_dir: true,
+            ..file.clone()
+        };
+        let link = SftpEntry {
+            is_symlink: true,
+            ..file.clone()
+        };
+        assert_eq!(
+            FileAction::for_selection([&file].into_iter()),
+            [Preview, Download, Rename, Delete]
+        );
+        assert_eq!(
+            FileAction::for_selection([&dir].into_iter()),
+            [Download, Rename, Delete]
+        );
+        assert_eq!(
+            FileAction::for_selection([&link].into_iter()),
+            [Rename, Delete]
+        );
+        assert_eq!(
+            FileAction::for_selection([&file, &dir].into_iter()),
+            [Download, Delete]
+        );
+        assert_eq!(
+            FileAction::for_selection([&file, &link].into_iter()),
+            [Delete]
+        );
+    }
+
+    #[test]
+    fn directory_context_offers_upload_and_new_folder() {
+        assert_eq!(
+            FileAction::for_selection([].into_iter()),
+            [FileAction::Upload, FileAction::NewFolder]
+        );
+    }
+
+    #[test]
+    fn list_keys_do_not_rename_or_delete_remote_entries() {
+        assert_eq!(FileAction::for_list_key("delete"), None);
+        assert_eq!(FileAction::for_list_key("backspace"), None);
+        assert_eq!(FileAction::for_list_key("f2"), None);
+        assert_eq!(FileAction::for_list_key("f4"), Some(FileAction::Preview));
+    }
+}

@@ -33,7 +33,7 @@ pub use resources::{
 };
 pub use sftp::{
     SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTextDocument, SftpTransfer,
-    SftpTransferProgress, SftpTransferState,
+    SftpTransferOutcome, SftpTransferProgress, SftpTransferState, sftp_filename_parts,
 };
 pub use ssh::{
     AuthenticationChallenge, AuthenticationPrompt, DiscoveredService, DiscoveryStatus,
@@ -82,6 +82,7 @@ pub enum FailureKind {
     KnownHosts,
     PrivateKey,
     RemoteClosed,
+    ShellIntegrationRefused,
     Protocol,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

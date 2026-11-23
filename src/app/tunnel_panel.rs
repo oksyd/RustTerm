@@ -1,3 +1,5 @@
+mod render;
+
 use super::{
     interaction::WindowState,
     port_editor::{EditorEvent, PortEditor},
@@ -34,6 +36,12 @@ pub struct TunnelPanel {
     discovery: DiscoveryStatus,
     editor: Option<Entity<PortEditor>>,
     editor_subscription: Option<Subscription>,
+    choosing_connection: bool,
+    expanded: Option<Uuid>,
+    rule_cursor: Option<Uuid>,
+    source_cursor: usize,
+    list_focus: FocusHandle,
+    scroll: gpui::ScrollHandle,
     qr: Option<(String, Arc<RenderImage>)>,
     error: Option<String>,
     focus: FocusHandle,
@@ -59,7 +67,7 @@ impl TunnelPanel {
                             || this.settings != settings
                             || this.discovery != discovery
                         {
-                            this.statuses = statuses;
+                            this.set_statuses(statuses);
                             this.settings = settings;
                             this.discovery = discovery;
                             cx.notify();
@@ -76,11 +84,17 @@ impl TunnelPanel {
             selected_connection: 0,
             controller,
             state,
+            rule_cursor: statuses.first().map(|status| status.rule.id),
+            source_cursor: 0,
+            list_focus: cx.focus_handle().tab_stop(true),
+            scroll: gpui::ScrollHandle::new(),
             statuses,
             settings,
             discovery,
             editor: None,
             editor_subscription: None,
+            choosing_connection: false,
+            expanded: None,
             qr: None,
             error: None,
             focus: cx.focus_handle(),
@@ -95,9 +109,6 @@ impl TunnelPanel {
         let mut panel = Self::new(connections[0].1.clone(), state, cx);
         panel.connections = connections;
         panel
-    }
-    pub fn focus_handle(&self) -> FocusHandle {
-        self.focus.clone()
     }
     pub fn update_connections(
         &mut self,
@@ -116,20 +127,137 @@ impl TunnelPanel {
         let selected = connections
             .iter()
             .position(|(_, controller)| self.controller.same_instance(controller));
-        self.selected_connection = selected.unwrap_or(0);
-        if selected.is_none() {
-            self.controller = connections[0].1.clone();
-            self.settings = self.controller.settings();
-            self.statuses = self.controller.statuses();
-            self.discovery = self.controller.discovery();
-            self.editor = None;
-            self.editor_subscription = None;
-            self.qr = None;
-            self.error = None;
-        }
+        self.source_cursor = self
+            .connections
+            .get(self.source_cursor)
+            .and_then(|(_, old)| {
+                connections
+                    .iter()
+                    .position(|(_, new)| new.same_instance(old))
+            })
+            .or(selected)
+            .unwrap_or(0);
         self.connections = connections;
+        if let Some(selected) = selected {
+            self.selected_connection = selected;
+            self.choosing_connection &= self.connections.len() > 1;
+        } else {
+            self.switch_connection(0);
+        }
         cx.notify();
     }
+    fn switch_connection(&mut self, index: usize) {
+        let Some((_, controller)) = self.connections.get(index) else {
+            return;
+        };
+        self.selected_connection = index;
+        self.controller = controller.clone();
+        self.settings = controller.settings();
+        self.discovery = controller.discovery();
+        let statuses = controller.statuses();
+        self.rule_cursor = None;
+        self.set_statuses(statuses);
+        self.choosing_connection = false;
+        self.expanded = None;
+        self.editor = None;
+        self.editor_subscription = None;
+        self.qr = None;
+        self.error = None;
+    }
+
+    fn set_statuses(&mut self, statuses: Vec<ForwardStatus>) {
+        if !statuses.iter().any(|s| Some(s.rule.id) == self.rule_cursor) {
+            self.rule_cursor = statuses.first().map(|s| s.rule.id);
+        }
+        if !statuses.iter().any(|s| Some(s.rule.id) == self.expanded) {
+            self.expanded = None;
+            self.qr = None;
+        }
+        self.statuses = statuses;
+    }
+
+    fn focus_rules(&self, window: &mut Window) {
+        self.list_focus.focus(window);
+        if let Some(index) = self
+            .statuses
+            .iter()
+            .position(|s| Some(s.rule.id) == self.rule_cursor)
+        {
+            self.scroll.scroll_to_item(index + 1);
+        }
+    }
+
+    fn toggle_rule_details(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.is_locked() || !self.statuses.iter().any(|s| s.rule.id == id) {
+            return;
+        }
+        self.rule_cursor = Some(id);
+        self.expanded = (self.expanded != Some(id)).then_some(id);
+        self.qr = None;
+        self.focus_rules(window);
+        cx.notify();
+    }
+
+    fn list_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.list_focus.is_focused(window)
+            || self.editor.is_some()
+            || self.state.is_locked()
+            || event.keystroke.modifiers.modified()
+        {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        if matches!(key, "enter" | "return") {
+            if !event.is_held {
+                if self.choosing_connection {
+                    self.switch_connection(self.source_cursor);
+                    self.focus_rules(window);
+                    cx.notify();
+                } else if let Some(id) = self.rule_cursor {
+                    self.toggle_rule_details(id, window, cx);
+                }
+            }
+            return true;
+        }
+        let (current, len) = if self.choosing_connection {
+            (Some(self.source_cursor), self.connections.len())
+        } else {
+            (
+                self.statuses
+                    .iter()
+                    .position(|s| Some(s.rule.id) == self.rule_cursor),
+                self.statuses.len(),
+            )
+        };
+        let row_height = if self.choosing_connection {
+            ui::metrics::ROW
+        } else {
+            48.
+        };
+        let page = (f32::from(self.scroll.bounds().size.height) / row_height) as usize;
+        let Some(index) = ui::list_destination(key, current, len, page) else {
+            return false;
+        };
+        if self.choosing_connection {
+            self.source_cursor = index;
+        } else {
+            let id = self.statuses[index].rule.id;
+            if self.rule_cursor != Some(id) {
+                self.expanded = None;
+                self.qr = None;
+            }
+            self.rule_cursor = Some(id);
+        }
+        self.scroll.scroll_to_item(index + 1);
+        cx.notify();
+        true
+    }
+
     pub fn input_composing(&self, cx: &App) -> bool {
         self.editor
             .as_ref()
@@ -139,7 +267,7 @@ impl TunnelPanel {
         if let Some(editor) = &self.editor {
             editor.read(cx).focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.list_focus.focus(window);
         }
     }
     fn apply(&mut self, settings: ForwardSettings, cx: &mut Context<Self>) {
@@ -209,13 +337,13 @@ impl TunnelPanel {
                             if this.error.is_none() {
                                 this.editor = None;
                                 this.editor_subscription = None;
-                                this.focus.focus(window);
+                                this.focus_rules(window);
                             }
                         }
                         EditorEvent::Cancel => {
                             this.editor = None;
                             this.editor_subscription = None;
-                            this.focus.focus(window);
+                            this.focus_rules(window);
                         }
                         EditorEvent::Changed => {}
                     }
@@ -326,472 +454,5 @@ impl TunnelPanel {
         }
         self.apply(settings, cx);
         let _ = self.controller.refresh();
-    }
-}
-
-fn address(status: &ForwardStatus) -> Option<(String, bool, bool)> {
-    if status.rule.kind == ForwardKind::Remote {
-        return None;
-    }
-    let mut address = status.local_address?;
-    if address.ip().is_unspecified() {
-        address.set_ip(match address.ip() {
-            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-            IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
-        });
-    }
-    let scheme = if status.rule.kind == ForwardKind::Dynamic {
-        None
-    } else {
-        match status.rule.protocol {
-            ForwardProtocol::Tcp => None,
-            ForwardProtocol::Http => Some("http"),
-            ForwardProtocol::Https => Some("https"),
-        }
-    };
-    Some((
-        scheme.map_or_else(
-            || address.to_string(),
-            |scheme| format!("{scheme}://{address}"),
-        ),
-        scheme.is_some(),
-        !address.ip().is_loopback(),
-    ))
-}
-fn qr_image(text: &str) -> Option<Arc<RenderImage>> {
-    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
-    let side = (qr.size() + 8) as u32;
-    let buffer = image::RgbaImage::from_fn(side * 5, side * 5, |x, y| {
-        let dark = qr.get_module((x / 5) as i32 - 4, (y / 5) as i32 - 4);
-        image::Rgba(if dark {
-            [0, 0, 0, 255]
-        } else {
-            [255, 255, 255, 255]
-        })
-    });
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
-}
-
-impl Render for TunnelPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut body = div()
-            .id("ports-panel")
-            .size_full()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_focus(&self.focus)
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .when(self.controller.protection().is_production(), |panel| {
-                panel.child(
-                    div()
-                        .text_color(rgb(ui::colors().muted))
-                        .child(tr(key::CONNECTIONS_PRODUCTION_PORTS_DISABLED)),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        ui::text_button(
-                            "ports-auto",
-                            key::PORTS_AUTO,
-                            if self.settings.automatic.enabled
-                                && self.controller.protection().allows_enhancements()
-                            {
-                                ui::ButtonStyle::Primary
-                            } else {
-                                ui::ButtonStyle::Neutral
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.controller.protection().allows_enhancements() {
-                                this.error = Some(
-                                    rustterm::i18n::tr(key::CONNECTIONS_PRODUCTION_BLOCKED).into(),
-                                );
-                                cx.notify();
-                                return;
-                            }
-                            let mut settings = this.settings.clone();
-                            settings.automatic.enabled = !settings.automatic.enabled;
-                            this.apply(settings, cx);
-                        })),
-                    )
-                    .child(
-                        ui::icon_button("ports-discover", ui::Icon::Refresh, key::PORTS_REFRESH)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.state.is_locked() {
-                                    this.error =
-                                        this.controller.refresh().err().map(|e| e.to_string());
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        ui::text_button("ports-add", key::PORTS_ADD, ui::ButtonStyle::Neutral)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.edit(None, None, window, cx)
-                                }),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(ui::colors().muted))
-                    .child(tr(key::PORTS_LOCAL_DEFAULT)),
-            );
-        if !self.connections.is_empty() {
-            body =
-                body.child(
-                    div().flex().flex_wrap().gap_1().children(
-                        self.connections
-                            .iter()
-                            .enumerate()
-                            .map(|(index, (name, _))| {
-                                div()
-                                    .id(("ports-connection", index))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .tab_index(0)
-                                    .bg(rgb(if self.selected_connection == index {
-                                        ui::colors().selected
-                                    } else {
-                                        ui::colors().surface
-                                    }))
-                                    .child(name.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.state.is_locked() {
-                                            return;
-                                        }
-                                        this.selected_connection = index;
-                                        this.controller = this.connections[index].1.clone();
-                                        this.settings = this.controller.settings();
-                                        this.statuses = this.controller.statuses();
-                                        this.discovery = this.controller.discovery();
-                                        this.editor = None;
-                                        this.editor_subscription = None;
-                                        this.qr = None;
-                                        this.error = None;
-                                        cx.notify();
-                                    }))
-                            }),
-                    ),
-                );
-        }
-        if let Some(editor) = &self.editor {
-            body = body.child(editor.clone());
-        }
-        if let Some((url, image)) = &self.qr {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .p_3()
-                    .bg(rgb(0xffffff))
-                    .child(img(image.clone()).size(px(image.size(0).width.0 as f32)))
-                    .child(div().text_color(rgb(0x222222)).text_xs().child(url.clone()))
-                    .child(
-                        div()
-                            .text_color(rgb(0x555555))
-                            .text_xs()
-                            .child(tr(key::PORTS_QR_HINT)),
-                    ),
-            );
-        }
-        if self.statuses.is_empty() {
-            body = body.child(
-                div()
-                    .text_color(rgb(ui::colors().muted))
-                    .child(tr(key::PORTS_EMPTY)),
-            );
-        }
-        for (index, status) in self.statuses.iter().enumerate() {
-            let label = match &status.state {
-                ForwardState::Starting => tr(key::CONNECTIONS_STARTING).to_owned(),
-                ForwardState::Running => tr(key::PORTS_LISTENING).to_owned(),
-                ForwardState::Stopping => tr(key::CONNECTIONS_STOPPING).to_owned(),
-                ForwardState::Stopped => tr(key::COMMON_STOPPED).to_owned(),
-                ForwardState::Waiting => tr(key::PORTS_WAITING).to_owned(),
-                ForwardState::Failed(error) => error.clone(),
-            };
-            let name = if status.rule.name.is_empty() {
-                status.rule.description()
-            } else {
-                status.rule.name.clone()
-            };
-            let id = status.rule.id;
-            let toggle = status.clone();
-            let remove = status.clone();
-            let edit = status.clone();
-            let mut row = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .border_1()
-                .rounded_md()
-                .border_color(rgb(ui::colors().border))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(
-                                    if matches!(status.state, ForwardState::Failed(_)) {
-                                        ui::colors().danger
-                                    } else {
-                                        ui::colors().muted
-                                    },
-                                ))
-                                .child(label),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(ui::colors().muted))
-                        .child(format!(
-                            "{} → {}",
-                            rustterm::config::ssh::endpoint(
-                                &status.rule.bind_host,
-                                status
-                                    .local_address
-                                    .map_or(status.rule.bind_port, |a| a.port())
-                            ),
-                            rustterm::config::ssh::endpoint(
-                                &status.rule.destination_host,
-                                status.rule.destination_port
-                            )
-                        )),
-                );
-            let mut actions = div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(
-                    ui::text_button(
-                        ("port-toggle", index),
-                        if status.enabled {
-                            key::PORTS_STOP
-                        } else {
-                            key::PORTS_START
-                        },
-                        ui::ButtonStyle::Neutral,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx))),
-                )
-                .child(
-                    ui::icon_button(("port-edit", index), ui::Icon::Edit, key::PORTS_EDIT)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let service = edit
-                                .service
-                                .as_ref()
-                                .and_then(|id| {
-                                    this.discovery.services.iter().find(|s| &s.identity == id)
-                                })
-                                .cloned()
-                                .or_else(|| {
-                                    edit.service.clone().map(|identity| DiscoveredService {
-                                        identity,
-                                        name: edit.rule.name.clone(),
-                                        project: None,
-                                        host: edit.rule.destination_host.clone(),
-                                        port: edit.rule.destination_port,
-                                        owned: false,
-                                        published: edit.available,
-                                    })
-                                });
-                            if edit.service.is_none() || service.is_some() {
-                                this.edit(Some(edit.rule.clone()), service, window, cx);
-                            }
-                        })),
-                );
-            if status.service.is_none() {
-                actions = actions.child(
-                    ui::icon_button(("port-remove", index), ui::Icon::Trash, key::PORTS_REMOVE)
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove(&remove, cx))),
-                );
-            }
-            if matches!(status.state, ForwardState::Failed(_)) {
-                actions = actions.child(
-                    ui::icon_button(("port-retry", index), ui::Icon::Refresh, key::PORTS_RETRY)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.state.is_locked() {
-                                this.error =
-                                    this.controller.retry_rule(id).err().map(|e| e.to_string());
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            if let Some((url, browser, lan)) = address(status) {
-                row = row.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(ui::colors().accent))
-                        .child(url.clone()),
-                );
-                let copy = url.clone();
-                actions = actions.child(
-                    ui::icon_button(("port-copy", index), ui::Icon::Copy, key::PORTS_COPY)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.state.is_locked() {
-                                crate::app::clipboard::write(
-                                    cx,
-                                    ClipboardItem::new_string(copy.clone()),
-                                );
-                            }
-                        })),
-                );
-                if browser {
-                    let open = url.clone();
-                    actions = actions.child(
-                        ui::icon_button(("port-open", index), ui::Icon::Link, key::PORTS_OPEN)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.state.is_locked() {
-                                    cx.open_url(&open);
-                                }
-                            })),
-                    );
-                }
-                if browser && lan {
-                    actions = actions.child(
-                        ui::text_button(
-                            ("port-qr", index),
-                            key::PORTS_QR,
-                            ui::ButtonStyle::Neutral,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.state.is_locked() {
-                                this.qr = qr_image(&url).map(|image| (url.clone(), image));
-                                cx.notify();
-                            }
-                        })),
-                    );
-                }
-            }
-            if let Some(error) = &status.target_error {
-                row = row.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(ui::colors().danger))
-                        .child(format!("{}: {error}", tr(key::PORTS_TARGET_UNAVAILABLE))),
-                );
-            }
-            body = body.child(row.child(actions));
-        }
-        if !self.discovery.services.is_empty() {
-            body = body.child(
-                div()
-                    .mt_2()
-                    .text_color(rgb(ui::colors().muted))
-                    .child(tr(key::PORTS_CANDIDATES)),
-            );
-        }
-        let mut last_project = None;
-        for (index, service) in self.discovery.services.iter().enumerate() {
-            if service.project != last_project {
-                last_project = service.project.clone();
-                if let Some(project) = &service.project {
-                    let project = project.clone();
-                    let enabled = self.settings.automatic.projects.contains(&project);
-                    body = body.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .mt_2()
-                            .child(project.clone())
-                            .child(
-                                ui::text_button(
-                                    ("port-project", index),
-                                    if enabled {
-                                        key::PORTS_PROJECT_STOP
-                                    } else {
-                                        key::PORTS_PROJECT_AUTO
-                                    },
-                                    ui::ButtonStyle::Neutral,
-                                )
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.project(&project, cx)),
-                                ),
-                            ),
-                    );
-                }
-            }
-            if self.statuses.iter().any(|status| {
-                status.service.as_ref() == Some(&service.identity)
-                    || status.rule.kind == ForwardKind::Local
-                        && status.rule.destination_host == service.host
-                        && status.rule.destination_port == service.port
-            }) {
-                continue;
-            }
-            let start = service.clone();
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .py_1()
-                    .child(div().flex_1().min_w_0().truncate().child(format!(
-                        "{} · {}",
-                        service.name,
-                        rustterm::config::ssh::endpoint(&service.host, service.port)
-                    )))
-                    .child(if service.published {
-                        ui::text_button(
-                            ("port-discovered", index),
-                            key::PORTS_START,
-                            ui::ButtonStyle::Neutral,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.forward(&start, cx)))
-                        .into_any_element()
-                    } else {
-                        div()
-                            .text_xs()
-                            .text_color(rgb(ui::colors().muted))
-                            .child(tr(key::PORTS_UNPUBLISHED))
-                            .into_any_element()
-                    }),
-            );
-        }
-        for error in [
-            &self.error,
-            &self.discovery.error,
-            &self.discovery.docker_error,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(ui::colors().danger))
-                    .child(error.clone()),
-            );
-        }
-        body.child(
-            div()
-                .mt_2()
-                .text_xs()
-                .text_color(rgb(ui::colors().muted))
-                .child(tr(key::PORTS_BACKGROUND)),
-        )
     }
 }

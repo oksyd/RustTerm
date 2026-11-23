@@ -161,11 +161,15 @@ impl TextInput {
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.select_prefix(self.content.len(), cx);
+    }
+
+    pub fn select_prefix(&mut self, end: usize, cx: &mut Context<Self>) {
         if self.is_composing() {
             return;
         }
         self.anchor = 0;
-        self.move_cursor(self.content.len(), true, cx);
+        self.move_cursor(grapheme_boundary(&self.content, end), true, cx);
     }
 
     pub fn set_multiline_height(&mut self, height: f32, cx: &mut Context<Self>) {
@@ -277,6 +281,10 @@ impl TextInput {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.set_value("", cx);
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {

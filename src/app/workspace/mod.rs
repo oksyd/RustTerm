@@ -51,6 +51,21 @@ struct Tab {
     layout: PaneNode,
     focused: usize,
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum Reconnect {
+    Configured(usize),
+    PlainShell { pane: usize, run: Uuid },
+}
+
+impl Reconnect {
+    fn pane(self) -> usize {
+        match self {
+            Self::Configured(pane) | Self::PlainShell { pane, .. } => pane,
+        }
+    }
+}
+
 enum Modal {
     Profile(Entity<ProfileForm>),
     Settings(Entity<SettingsForm>),
@@ -61,7 +76,7 @@ enum Modal {
     },
     Auth {
         profile: Box<Profile>,
-        reconnect: Option<usize>,
+        reconnect: Option<Reconnect>,
         split: Option<(usize, Axis)>,
         secret: Entity<TextInput>,
         sentinel_secret: Option<Entity<TextInput>>,

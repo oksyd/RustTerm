@@ -78,11 +78,61 @@ pub struct SftpEntry {
     pub modified: Option<u64>,
 }
 
+/// Split a remote basename for display, editing and conflict naming on any client OS.
+pub fn sftp_filename_parts(name: &str, directory: bool) -> (&str, &str) {
+    if !directory
+        && let Some((stem, extension)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !extension.is_empty()
+    {
+        let stem = if let Some((base, tar)) = stem.rsplit_once('.')
+            && !base.is_empty()
+            && tar.eq_ignore_ascii_case("tar")
+            && ["gz", "xz", "bz2", "zst"]
+                .iter()
+                .any(|ext| extension.eq_ignore_ascii_case(ext))
+        {
+            base
+        } else {
+            stem
+        };
+        return name.split_at(stem.len());
+    }
+    (name, "")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SftpTransferOutcome {
+    Skipped,
+    Transferred {
+        name: String,
+        files: usize,
+        skipped: usize,
+    },
+}
+
+impl SftpTransferOutcome {
+    fn single(name: String) -> Self {
+        Self::Transferred {
+            name,
+            files: 1,
+            skipped: 0,
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        match self {
+            Self::Skipped => (0, 1),
+            Self::Transferred { files, skipped, .. } => (*files, *skipped),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SftpTransferState {
     Queued,
     Running,
-    Completed,
+    Completed(SftpTransferOutcome),
     Cancelled,
     Failed(String),
 }
@@ -393,16 +443,29 @@ impl SftpClient {
                     let result = if let Some(plan) = &plan {
                         plan.run(&connection.raw, &inner.stop, &state).await
                     } else if upload {
-                        upload_file(&connection.raw, &inner.stop, &state, local, &remote).await
+                        upload_file(&connection.raw, &inner.stop, &state, local, &remote)
+                            .await
+                            .map(|()| {
+                                SftpTransferOutcome::single(
+                                    remote.rsplit('/').next().unwrap_or_default().into(),
+                                )
+                            })
                     } else {
-                        download_file(&connection.raw, &state, &remote, local).await
+                        let name = local
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        download_file(&connection.raw, &state, &remote, local)
+                            .await
+                            .map(|()| SftpTransferOutcome::single(name))
                     };
                     connection.shutdown().await;
                     result
                 }
                 .await;
                 let outcome = match result {
-                    Ok(()) => SftpTransferState::Completed,
+                    Ok(outcome) => SftpTransferState::Completed(outcome),
                     Err(SftpError::Cancelled) => SftpTransferState::Cancelled,
                     Err(error) => SftpTransferState::Failed(error.to_string()),
                 };
@@ -1747,7 +1810,10 @@ mod tests {
             .upload(source.clone(), "/home/test/sub/a".into())
             .unwrap();
         wait_transfer(&upload).await;
-        assert_eq!(upload.progress().state, SftpTransferState::Completed);
+        assert_eq!(
+            upload.progress().state,
+            SftpTransferState::Completed(SftpTransferOutcome::single("a".into()))
+        );
         assert_eq!(upload.progress().bytes_done, bytes.len() as u64);
         assert_eq!(
             remote.files.lock().unwrap().get("/home/test/sub/a"),
@@ -1761,6 +1827,18 @@ mod tests {
             duplicate.progress().state,
             SftpTransferState::Failed(_)
         ));
+        let skipped = client
+            .upload_tree(
+                source.clone(),
+                "/home/test/sub/a".into(),
+                SftpConflictPolicy::Skip,
+            )
+            .unwrap();
+        wait_transfer(&skipped).await;
+        assert_eq!(
+            skipped.progress().state,
+            SftpTransferState::Completed(SftpTransferOutcome::Skipped)
+        );
         assert!(
             client
                 .rename("/home/test/sub/a", "/home/test/sub/a")
@@ -1777,7 +1855,10 @@ mod tests {
             .download("/home/test/sub/b".into(), target.clone())
             .unwrap();
         wait_transfer(&download).await;
-        assert_eq!(download.progress().state, SftpTransferState::Completed);
+        assert_eq!(
+            download.progress().state,
+            SftpTransferState::Completed(SftpTransferOutcome::single("download".into()))
+        );
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
         let duplicate = client
             .download("/home/test/sub/b".into(), target.clone())
@@ -1971,6 +2052,84 @@ mod tests {
             assert_eq!(
                 std::fs::read(directory.path().join("download (1)/nested/data.bin")).unwrap(),
                 contents
+            );
+            std::fs::write(destination.join("nested/more.TAR.GZ"), b"new").unwrap();
+            let partial = workflows::TransferPlan::new(
+                destination.clone(),
+                "/target".into(),
+                true,
+                SftpConflictPolicy::Skip,
+                &client.0,
+            );
+            *remote.fail_write_offset.lock().unwrap() = Some(0);
+            assert!(
+                partial
+                    .run(&raw, &client.0.stop, &running_transfer())
+                    .await
+                    .is_err()
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    partial
+                        .run(&raw, &client.0.stop, &running_transfer())
+                        .await
+                        .unwrap(),
+                    SftpTransferOutcome::Transferred {
+                        name: "target".into(),
+                        files: 1,
+                        skipped: 1
+                    }
+                );
+            }
+            for upload in [true, false] {
+                let copy = workflows::TransferPlan::new(
+                    destination.join("nested/more.TAR.GZ"),
+                    "/target/nested/more.TAR.GZ".into(),
+                    upload,
+                    SftpConflictPolicy::Rename,
+                    &client.0,
+                );
+                assert_eq!(
+                    copy.run(&raw, &client.0.stop, &running_transfer())
+                        .await
+                        .unwrap(),
+                    SftpTransferOutcome::Transferred {
+                        name: "more (1).TAR.GZ".into(),
+                        files: 1,
+                        skipped: 0
+                    }
+                );
+            }
+            assert_eq!(
+                remote.files.lock().unwrap()["/target/nested/more (1).TAR.GZ"],
+                b"new"
+            );
+            assert_eq!(
+                std::fs::read(destination.join("nested/more (1).TAR.GZ")).unwrap(),
+                b"new"
+            );
+            std::fs::remove_file(destination.join("nested/more.TAR.GZ")).unwrap();
+            let mixed_download = workflows::TransferPlan::new(
+                destination.clone(),
+                "/target".into(),
+                false,
+                SftpConflictPolicy::Skip,
+                &client.0,
+            );
+            assert_eq!(
+                mixed_download
+                    .run(&raw, &client.0.stop, &running_transfer())
+                    .await
+                    .unwrap(),
+                SftpTransferOutcome::Transferred {
+                    name: "download".into(),
+                    files: 1,
+                    skipped: 2
+                }
+            );
+            assert_eq!(
+                std::fs::read(destination.join("nested/more.TAR.GZ")).unwrap(),
+                b"new"
             );
             raw.close_session().unwrap();
             server.await.unwrap();

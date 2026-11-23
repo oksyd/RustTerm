@@ -206,7 +206,7 @@ workspace-filter-connection-profiles = Filter connection profiles
 
 workspace-filter-sessions = Filter sessions
 
-workspace-follow-terminal = Follow terminal directory
+workspace-follow-terminal = Follow
 
 workspace-follow-terminal-directory-in-sftp = Start following terminal directory
 

@@ -62,3 +62,5 @@ docker-scroll-bottom = 最新日志
 docker-default-user = 镜像默认用户
 docker-console-close-hint = 关闭 Docker 控制台会断开连接，容器内的进程可能继续运行。如需结束 shell，请先在其中执行 exit。
 docker-disconnect-close = 断开并关闭
+docker-no-match = 没有与搜索条件匹配的容器。
+docker-count = 运行中 { $running } · 共 { $total } 个

@@ -209,7 +209,7 @@ impl FileTransferView {
         }
         if !self.preview_dirty(cx) {
             self.preview = None;
-            self.focus.focus(window);
+            self.focus(window, cx);
             cx.notify();
             return;
         }
@@ -237,7 +237,7 @@ impl FileTransferView {
                 this.native_pending = false;
                 if confirmed {
                     this.preview = None;
-                    this.focus.focus(window);
+                    this.focus(window, cx);
                 }
                 cx.notify();
             });

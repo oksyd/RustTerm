@@ -42,9 +42,11 @@ sftp-delete-selected-confirmation =
 
 sftp-directory-transfers-do-not-follow-symbolic-links-or-special-files = Directory transfers do not follow symbolic links or special files.
 
+sftp-edit-remote-path = Edit remote path (Ctrl+L)
+
 sftp-discard-edits = Discard edits
 
-sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = Double-click to open · F4 to preview · Ctrl/Shift to select
+sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = Double-click to open · Type to find a name · F4 to preview · Ctrl/Shift to select
 
 sftp-existing-files = Existing files:
 
@@ -60,7 +62,10 @@ sftp-finish-editing-before-changing-folders = Finish editing before changing fol
 
 sftp-large-or-special-text-is-previewed-only-use-the-external = Large or special text is previewed only. Use the external editor to edit the complete file.
 
+sftp-modified = Modified
+
 sftp-names-more-this-cannot-be-undone-only-files-and-empty =
+    Remote directory: { $directory }
     { $names }{ $more }
 
     This cannot be undone. Only files and empty folders are deleted; nonempty folders are not deleted recursively.
@@ -152,3 +157,10 @@ sftp-transfer-item-count =
 sftp-unuploaded-edits-will-be-discarded-close-any-external-editor-first = Unuploaded edits will be discarded. Close any external editor first.
 
 sftp-upload-edits = Upload edits
+
+sftp-skipped = Skipped
+
+sftp-transfer-counts = { $files } transferred · { $skipped } skipped
+
+sftp-latest-batch = Latest batch · { $result }
+sftp-waiting-for-directory = Stop following the terminal directory (waiting for the shell to report it)

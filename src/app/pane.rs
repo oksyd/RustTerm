@@ -16,10 +16,39 @@ pub enum SessionTool {
     Ports,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetryProgress {
+    Waiting { attempt: u32, seconds: u64 },
+    Connecting { attempt: u32 },
+    Stopped,
+}
+
+impl RetryProgress {
+    pub(super) fn label(self) -> String {
+        use rustterm::i18n::{messages as i18n_key, tr};
+        match self {
+            RetryProgress::Waiting { attempt, seconds } => rustterm::trf!(
+                i18n_key::WORKSPACE_RETRY_COUNTDOWN,
+                attempt = attempt,
+                seconds = seconds
+            ),
+            RetryProgress::Connecting { attempt } => {
+                rustterm::trf!(i18n_key::WORKSPACE_RETRY_CONNECTING, attempt = attempt)
+            }
+            RetryProgress::Stopped => tr(i18n_key::WORKSPACE_RETRY_STOPPED).into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum PaneEvent {
     Focused(usize),
     Reconnect(usize),
+    StopReconnect(usize),
+    ReconnectPlainShell {
+        index: usize,
+        run: rustterm::config::Uuid,
+    },
     Close(usize),
     NewTab,
     Split(Axis),

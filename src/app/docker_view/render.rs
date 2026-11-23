@@ -11,7 +11,7 @@ impl Render for DockerView {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(ui::colors().raised))
+            .bg(rgb(ui::colors().surface))
             .text_color(rgb(ui::colors().text))
             .text_size(px(12.))
             .track_focus(&self.focus)
@@ -19,15 +19,25 @@ impl Render for DockerView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     if !window.default_prevented() {
-                        this.focus.focus(window);
+                        this.focus_handle().focus(window);
                     }
                     cx.stop_propagation();
                 }),
             )
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.list_key(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.interactive(cx) {
-                    if this.selected.is_some() {
+                    if this.show_socket {
+                        this.show_socket = false;
+                        this.focus_handle().focus(window);
+                        cx.notify();
+                    } else if this.selected.is_some() {
                         this.select(None, cx);
+                        this.focus_handle().focus(window);
                     } else {
                         cx.emit(DockerEvent::Close);
                     }
@@ -35,16 +45,27 @@ impl Render for DockerView {
                 }
             }))
             .child(
-                ui::panel_header()
-                    .child(ui::icon(Icon::Container))
-                    .child(
-                        div().flex_1().min_w_0().truncate().child(
-                            self.version
-                                .as_ref()
-                                .map(|v| format!("Docker {} · API {}", v.version, v.api))
-                                .unwrap_or_else(|| tr(key::DOCKER_TITLE).into()),
-                        ),
-                    )
+                ui::dock_toolbar()
+                    .when(self.selected.is_none(), |bar| {
+                        bar.child(div().flex_1().min_w_0().child(self.search.clone()))
+                    })
+                    .when(self.selected.is_some(), |bar| {
+                        bar.child(
+                            ui::icon_button("docker-back", Icon::ChevronLeft, key::DOCKER_BACK)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.select(None, cx);
+                                    this.focus_handle().focus(window);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(self.selected_name()),
+                        )
+                    })
                     .child(
                         ui::icon_button_enabled(
                             "docker-refresh",
@@ -61,8 +82,14 @@ impl Render for DockerView {
                             key::DOCKER_SOCKET,
                             enabled && self.action_task.is_none(),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .when(self.show_socket, |d| d.bg(rgb(ui::colors().selected)))
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.show_socket = !this.show_socket;
+                            if this.show_socket {
+                                this.socket.read(cx).focus(window);
+                            } else {
+                                this.focus_handle().focus(window);
+                            }
                             cx.notify();
                         })),
                     ),
@@ -116,40 +143,68 @@ impl Render for DockerView {
     }
 }
 impl DockerView {
+    fn list_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.selected.is_some()
+            || !self.list_focus.is_focused(window)
+            || !self.interactive(cx)
+            || event.keystroke.modifiers.modified()
+        {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        if matches!(key, "enter" | "return") {
+            if !event.is_held
+                && let Some(id) = self.list_cursor.clone()
+            {
+                self.select(Some(id), cx);
+                self.focus_handle().focus(window);
+            }
+            return true;
+        }
+        let items: Vec<_> = self.container_items().collect();
+        let current = items
+            .iter()
+            .position(|(_, id)| Some(*id) == self.list_cursor.as_deref());
+        let page = (f32::from(self.list_scroll.viewport_bounds().size.height) / 48.) as usize;
+        let Some(index) = ui::list_destination(key, current, items.len(), page) else {
+            return false;
+        };
+        let (row, id) = items[index];
+        self.list_cursor = Some(id.to_owned());
+        self.list_scroll.scroll_to_reveal_item(row);
+        cx.notify();
+        true
+    }
+
     fn container_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let running = self.containers.iter().filter(|c| c.running()).count();
         let mut body = div()
+            .id("docker-list")
+            .track_focus(&self.list_focus)
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .min_w_0()
-            .child(div().px_3().pb_2().child(self.search.clone()))
-            .child(
-                div()
-                    .px_3()
-                    .pb_2()
-                    .text_color(rgb(ui::colors().muted))
-                    .child(format!(
-                        "{} / {} · {}",
-                        running,
-                        self.containers.len(),
-                        tr(key::DOCKER_RUNNING)
-                    )),
-            );
+            .min_w_0();
         if self.rows.is_empty() {
             body = body.child(
                 ui::empty_state(
                     Icon::Container,
-                    tr(if self.request.is_some() {
-                        key::DOCKER_LOADING
-                    } else if self.failed {
-                        key::DOCKER_UNAVAILABLE
-                    } else {
-                        key::DOCKER_EMPTY
-                    }),
+                    tr(empty_list_message(
+                        self.request.is_some(),
+                        self.failed,
+                        !self.containers.is_empty(),
+                    )),
                 )
-                .child(muted(tr(key::DOCKER_CONNECTING_HELP))),
+                .flex_1()
+                .when(self.failed, |d| {
+                    d.child(muted(tr(key::DOCKER_CONNECTING_HELP)))
+                }),
             );
         } else {
             body = body.child(
@@ -161,7 +216,9 @@ impl DockerView {
                     .child(
                         gpui::list(
                             self.list_scroll.clone(),
-                            cx.processor(|this, index: usize, _, cx| this.container_row(index, cx)),
+                            cx.processor(|this, index: usize, window, cx| {
+                                this.container_row(index, window, cx)
+                            }),
                         )
                         .size_full(),
                     )
@@ -171,37 +228,34 @@ impl DockerView {
                     )),
             );
         }
-        body.into_any_element()
+        body.child(
+            ui::dock_footer()
+                .child(div().flex_1().min_w_0().truncate().child(rustterm::trf!(
+                    key::DOCKER_COUNT,
+                    running = running,
+                    total = self.containers.len()
+                )))
+                .when_some(self.version.as_ref(), |d, v| {
+                    d.child(muted(format!("Docker {} · API {}", v.version, v.api)))
+                }),
+        )
+        .into_any_element()
     }
-    fn container_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn container_row(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match &self.rows[index] {
-            ListRow::Project(project, count) => div()
-                .w_full()
-                .h(px(32.))
-                .px_3()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(rgb(ui::colors().border))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(ui::colors().muted))
-                        .child(if project.is_empty() {
-                            tr(key::DOCKER_UNASSIGNED).to_owned()
-                        } else {
-                            project.clone()
-                        }),
-                )
-                .child(count.to_string())
-                .into_any_element(),
+            ListRow::Project(project, count) => ui::dock_section(
+                if project.is_empty() {
+                    tr(key::DOCKER_UNASSIGNED).to_owned()
+                } else {
+                    project.clone()
+                },
+                *count,
+            )
+            .into_any_element(),
             ListRow::Container(item) => {
                 let container = &self.containers[*item];
                 let id = container.id.clone();
-                let key_id = id.clone();
+
                 let detail = format!(
                     "{}\n{}\n{}",
                     container.image,
@@ -211,77 +265,55 @@ impl DockerView {
                 div()
                     .id(("docker-container", index))
                     .w_full()
-                    .h(px(68.))
+                    .min_w_0()
+                    .h(px(48.))
                     .px_3()
-                    .py_2()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_center()
+                    .gap_2()
                     .cursor_pointer()
+                    .when(
+                        self.list_focus.is_focused(window)
+                            && self.list_cursor.as_ref() == Some(&id),
+                        |d| d.bg(rgb(ui::colors().selected)),
+                    )
                     .hover(|d| d.bg(rgb(ui::colors().hover)))
-                    .tab_index(0)
+                    .child(
+                        ui::icon(Icon::Container)
+                            .size(px(16.))
+                            .text_color(rgb(ui::colors().muted)),
+                    )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().size(px(6.)).rounded_full().bg(rgb(
-                                if container.running() {
-                                    ui::colors().success
-                                } else {
-                                    ui::colors().muted
-                                },
-                            )))
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .truncate()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .child(container.name().to_owned()),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(ui::colors().muted))
-                                    .child(container.state.clone()),
-                            ),
+                            .child(muted(container.image.clone()).truncate()),
                     )
                     .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(rgb(ui::colors().muted))
-                            .child(container.image.clone()),
+                        muted(container.state.clone()).text_color(rgb(if container.running() {
+                            ui::colors().success
+                        } else {
+                            ui::colors().muted
+                        })),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(10.))
-                            .text_color(rgb(ui::colors().muted))
-                            .child({
-                                let ports = container.ports();
-                                if ports.is_empty() {
-                                    container.status.clone()
-                                } else {
-                                    format!("{} · {ports}", container.status)
-                                }
-                            }),
-                    )
+                    .child(ui::icon(Icon::ChevronRight).size(px(11.)))
                     .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(detail.clone())).into())
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(Some(id.clone()), cx)))
-                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "return" | "space") {
-                            this.select(Some(key_id.clone()), cx);
-                            cx.stop_propagation();
-                        }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select(Some(id.clone()), cx);
+                        this.focus_handle().focus(window);
                     }))
                     .into_any_element()
             }
         }
     }
-    fn container(&self, cx: &mut Context<Self>) -> AnyElement {
-        let name = self
-            .details
+    fn selected_name(&self) -> String {
+        self.details
             .as_ref()
             .map(|d| d.name.trim_start_matches('/').to_owned())
             .or_else(|| {
@@ -290,146 +322,136 @@ impl DockerView {
                     .find(|c| Some(&c.id) == self.selected.as_ref())
                     .map(|c| c.name().to_owned())
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+    fn container(&self, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.interactive(cx) && self.action_task.is_none();
         let running = self.details.as_ref().is_some_and(|d| d.state.running);
-        let mut body = div()
+        let tabs = div()
+            .min_w_0()
+            .flex_shrink_0()
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(ui::colors().border))
+            .children(
+                [
+                    (Page::Details, key::DOCKER_OVERVIEW),
+                    (Page::Logs, key::DOCKER_LOGS),
+                    (Page::Stats, key::DOCKER_STATS),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (page, label))| {
+                    let selected = self.page == page;
+                    div()
+                        .id(("docker-page", i))
+                        .h(px(32.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .tab_index(0)
+                        .border_b_2()
+                        .border_color(if selected {
+                            rgb(ui::colors().accent).into()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_color(rgb(if selected {
+                            ui::colors().text
+                        } else {
+                            ui::colors().muted
+                        }))
+                        .tab_stop(enabled)
+                        .child(tr(label))
+                        .when(enabled, |tab| {
+                            tab.cursor_pointer()
+                                .hover(|s| s.bg(rgb(ui::colors().hover)))
+                                .focus(|s| s.bg(rgb(ui::colors().selected)))
+                                .on_click(cx.listener(move |this, _, _, cx| this.page(page, cx)))
+                        })
+                        .when(!enabled, |tab| tab.opacity(0.5))
+                }),
+            );
+        div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .child(
-                        ui::icon_button("docker-back", Icon::ChevronLeft, key::DOCKER_BACK)
-                            .on_click(cx.listener(|this, _, _, cx| this.select(None, cx))),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(name)),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(
-                        [Action::Start, Action::Stop, Action::Restart]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, action)| {
-                                ui::text_button_enabled(
-                                    ("docker-action", i),
-                                    action_label(action),
-                                    ButtonStyle::Neutral,
-                                    enabled
-                                        && self.details.is_some()
-                                        && if action == Action::Start {
-                                            !running
-                                        } else {
-                                            running
-                                        },
+            .child(tabs)
+            .child(match self.page {
+                Page::Details => self.details(cx),
+                Page::Logs => self.log_view(cx),
+                Page::Stats => self.statistics(),
+            })
+            .when(running, |pane| {
+                pane.child(
+                    ui::dock_toolbar()
+                        .border_t_1()
+                        .border_color(rgb(ui::colors().border))
+                        .child(muted(tr(key::DOCKER_SHELL)))
+                        .children([Shell::Sh, Shell::Bash].into_iter().enumerate().map(
+                            |(i, shell)| {
+                                ui::choice_button(
+                                    ("docker-shell", i),
+                                    shell.path(),
+                                    self.shell == shell,
+                                    enabled,
                                 )
                                 .on_click(cx.listener(
-                                    move |this, _, window, cx| this.action(action, window, cx),
+                                    move |this, _, _, cx| {
+                                        if this.interactive(cx) {
+                                            this.shell = shell;
+                                            cx.notify();
+                                        }
+                                    },
                                 ))
-                            }),
-                    )
-                    .child(
-                        ui::text_button_enabled(
-                            "docker-console",
-                            key::DOCKER_CONSOLE,
-                            ButtonStyle::Primary,
-                            enabled && running,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.console(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .pb_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(muted(tr(key::DOCKER_SHELL)))
-                    .children([Shell::Sh, Shell::Bash].into_iter().enumerate().map(
-                        |(i, shell)| {
+                            },
+                        ))
+                        .child(div().flex_1())
+                        .child(
                             ui::text_button_enabled(
-                                ("docker-shell", i),
-                                shell.path(),
-                                if self.shell == shell {
-                                    ButtonStyle::Primary
-                                } else {
-                                    ButtonStyle::Neutral
-                                },
+                                "docker-console",
+                                key::DOCKER_CONSOLE,
+                                ButtonStyle::Neutral,
                                 enabled,
                             )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if this.interactive(cx) {
-                                        this.shell = shell;
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .flex()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(rgb(ui::colors().border))
-                    .children(
-                        [
-                            (Page::Details, key::DOCKER_OVERVIEW),
-                            (Page::Logs, key::DOCKER_LOGS),
-                            (Page::Stats, key::DOCKER_STATS),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (page, label))| {
-                            ui::text_button_enabled(
-                                ("docker-page", i),
-                                label,
-                                if self.page == page {
-                                    ButtonStyle::Primary
-                                } else {
-                                    ButtonStyle::Neutral
-                                },
-                                enabled,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| this.page(page, cx)))
-                        }),
-                    ),
-            );
-        body = body.child(match self.page {
-            Page::Details => self.details(),
-            Page::Logs => self.log_view(cx),
-            Page::Stats => self.statistics(),
-        });
-        body.into_any_element()
+                            .on_click(cx.listener(|this, _, _, cx| this.console(cx))),
+                        ),
+                )
+            })
+            .into_any_element()
     }
-    fn details(&self) -> AnyElement {
+    fn details(&self, cx: &Context<Self>) -> AnyElement {
         let mut body = div()
             .id("docker-details")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3();
+            .px_3()
+            .py_1();
         if let Some(d) = &self.details {
+            let actions = if d.state.running {
+                &[Action::Stop, Action::Restart][..]
+            } else {
+                &[Action::Start][..]
+            };
+            body = body.child(div().flex().items_center().gap_1().py_1().children(
+                actions.iter().copied().enumerate().map(|(i, action)| {
+                    ui::text_button_enabled(
+                        ("docker-action", i),
+                        action_label(action),
+                        ButtonStyle::Neutral,
+                        self.interactive(cx) && self.action_task.is_none(),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.action(action, window, cx)),
+                    )
+                }),
+            ));
             let command = d
                 .config
                 .entrypoint
@@ -537,6 +559,7 @@ impl DockerView {
             return stats.view.clone().into_any_element();
         }
         div()
+            .flex_1()
             .p_4()
             .child(tr(if self.failed {
                 key::DOCKER_UNAVAILABLE
@@ -587,63 +610,46 @@ impl DockerView {
             .min_w_0()
             .min_h_0()
             .child(
-                div()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.log_search.clone())
+                ui::dock_toolbar()
+                    .child(div().flex_1().min_w_0().child(self.log_search.clone()))
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                ui::text_button(
-                                    "docker-log-pause",
-                                    if self.log_paused {
-                                        key::DOCKER_RESUME
-                                    } else {
-                                        key::DOCKER_PAUSE
-                                    },
-                                    ButtonStyle::Neutral,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_logs(cx))),
-                            )
-                            .child(
-                                ui::text_button(
-                                    "docker-log-copy",
-                                    key::DOCKER_COPY,
-                                    ButtonStyle::Neutral,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        if this.interactive(cx) {
-                                            let text =
-                                                this.logs.text(this.log_search.read(cx).value());
-                                            crate::app::clipboard::write(
-                                                cx,
-                                                ClipboardItem::new_string(text),
-                                            );
-                                        }
-                                    },
-                                )),
-                            )
-                            .child(
-                                ui::icon_button(
-                                    "docker-log-bottom",
-                                    Icon::ChevronDown,
-                                    key::DOCKER_SCROLL_BOTTOM,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, _| {
-                                        this.log_follow = true;
-                                        this.log_scroll.scroll_to_item(
-                                            count.saturating_sub(1),
-                                            gpui::ScrollStrategy::Bottom,
-                                        )
-                                    },
-                                )),
-                            ),
+                        ui::text_button(
+                            "docker-log-pause",
+                            if self.log_paused {
+                                key::DOCKER_RESUME
+                            } else {
+                                key::DOCKER_PAUSE
+                            },
+                            ButtonStyle::Neutral,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_logs(cx))),
+                    )
+                    .child(
+                        ui::icon_button("docker-log-copy", Icon::Copy, key::DOCKER_COPY).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if this.interactive(cx) {
+                                    let text = this.logs.text(this.log_search.read(cx).value());
+                                    crate::app::clipboard::write(
+                                        cx,
+                                        ClipboardItem::new_string(text),
+                                    );
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        ui::icon_button(
+                            "docker-log-bottom",
+                            Icon::ChevronDown,
+                            key::DOCKER_SCROLL_BOTTOM,
+                        )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.log_follow = true;
+                            this.log_scroll.scroll_to_item(
+                                count.saturating_sub(1),
+                                gpui::ScrollStrategy::Bottom,
+                            );
+                        })),
                     ),
             )
             .child(
@@ -701,14 +707,24 @@ fn muted(value: impl Into<gpui::SharedString>) -> Div {
 fn field(label: &str, value: String) -> Div {
     div()
         .flex()
-        .flex_col()
-        .gap_1()
-        .child(muted(tr(label).to_owned()))
-        .child(if value.is_empty() {
-            "—".into()
-        } else {
-            value
-        })
+        .items_start()
+        .min_w_0()
+        .gap_2()
+        .py_2()
+        .border_b_1()
+        .border_color(rgb(ui::colors().border))
+        .child(muted(tr(label).to_owned()).w(px(94.)).flex_shrink_0())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .child(if value.is_empty() {
+                    "—".into()
+                } else {
+                    value
+                }),
+        )
 }
 fn timestamp(value: &str) -> String {
     use chrono::Datelike;
@@ -721,4 +737,36 @@ fn timestamp(value: &str) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "—".into())
+}
+
+fn empty_list_message(loading: bool, failed: bool, has_containers: bool) -> &'static str {
+    if has_containers {
+        key::DOCKER_NO_MATCH
+    } else if loading {
+        key::DOCKER_LOADING
+    } else if failed {
+        key::DOCKER_UNAVAILABLE
+    } else {
+        key::DOCKER_EMPTY
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filtered_out_container_list_keeps_its_search_feedback_during_refresh() {
+        assert_eq!(empty_list_message(false, false, false), key::DOCKER_EMPTY);
+        assert_eq!(empty_list_message(true, false, false), key::DOCKER_LOADING);
+        assert_eq!(
+            empty_list_message(false, true, false),
+            key::DOCKER_UNAVAILABLE
+        );
+        for refreshing in [false, true] {
+            assert_eq!(
+                empty_list_message(refreshing, false, true),
+                key::DOCKER_NO_MATCH
+            );
+        }
+    }
 }

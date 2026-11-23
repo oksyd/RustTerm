@@ -169,22 +169,27 @@ impl TerminalView {
         .detach();
     }
 
-    pub fn sftp_directory(&self) -> Option<&str> {
-        let (run_id, path) = self.observed_directory.as_ref()?;
-        let session = self.runs.get(self.viewed_run)?;
+    fn sftp_directory(&self) -> Result<Option<&str>, &'static str> {
+        let disconnected = i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED;
+        let session = self.runs.get(self.viewed_run).ok_or(disconnected)?;
         if self.kind != super::TerminalKind::Ssh
             || self.viewed_run + 1 != self.runs.len()
-            || session.id() != *run_id
-            || !session.protection().allows_enhancements()
             || session.sftp().is_none()
         {
-            return None;
+            return Err(disconnected);
         }
-        Some(path)
+        if !session.protection().allows_enhancements() {
+            return Err(i18n_key::CONNECTIONS_PRODUCTION_BLOCKED);
+        }
+        Ok(self
+            .observed_directory
+            .as_ref()
+            .filter(|(run_id, _)| *run_id == session.id())
+            .map(|(_, path)| path.as_str()))
     }
 
-    pub fn followed_sftp_directory(&self) -> Option<&str> {
-        sftp_follow_target(
+    pub fn sftp_follow(&self) -> SftpFollow<'_> {
+        SftpFollow::new(
             self.sftp_directory(),
             self.settings.sftp_follow_directory,
             self.sftp_follow_override,
@@ -293,12 +298,39 @@ impl TerminalView {
     }
 }
 
-fn sftp_follow_target(
-    directory: Option<&str>,
-    default: bool,
-    session_override: Option<bool>,
-) -> Option<&str> {
-    directory.filter(|_| session_override.unwrap_or(default))
+pub(crate) struct SftpFollow<'a> {
+    pub enabled: bool,
+    directory: Result<Option<&'a str>, &'static str>,
+}
+
+impl<'a> SftpFollow<'a> {
+    fn new(
+        directory: Result<Option<&'a str>, &'static str>,
+        default: bool,
+        session_override: Option<bool>,
+    ) -> Self {
+        Self {
+            enabled: session_override.unwrap_or(default),
+            directory,
+        }
+    }
+
+    pub fn target(&self) -> Option<&'a str> {
+        self.directory.ok().flatten().filter(|_| self.enabled)
+    }
+
+    pub fn next_choice(&self) -> Result<bool, &'static str> {
+        self.directory.map(|_| !self.enabled)
+    }
+
+    pub fn toggle_hint(&self) -> &'static str {
+        match self.directory {
+            Err(reason) => reason,
+            Ok(None) if self.enabled => i18n_key::SFTP_WAITING_FOR_DIRECTORY,
+            Ok(_) if self.enabled => i18n_key::WORKSPACE_STOP_FOLLOWING_TERMINAL_DIRECTORY,
+            Ok(_) => i18n_key::WORKSPACE_FOLLOW_TERMINAL_DIRECTORY_IN_SFTP,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -307,11 +339,61 @@ mod tests {
 
     #[test]
     fn sftp_follows_reported_directory_using_the_session_choice_before_the_default() {
-        let cwd = Some("/srv/app");
-        assert_eq!(sftp_follow_target(cwd, true, None), cwd);
-        assert_eq!(sftp_follow_target(cwd, false, None), None);
-        assert_eq!(sftp_follow_target(cwd, true, Some(false)), None);
-        assert_eq!(sftp_follow_target(cwd, false, Some(true)), cwd);
-        assert_eq!(sftp_follow_target(None, true, Some(true)), None);
+        let cwd = Ok(Some("/srv/app"));
+        assert_eq!(SftpFollow::new(cwd, true, None).target(), Some("/srv/app"));
+        assert_eq!(SftpFollow::new(cwd, false, None).target(), None);
+        assert_eq!(SftpFollow::new(cwd, true, Some(false)).target(), None);
+        assert_eq!(
+            SftpFollow::new(cwd, false, Some(true)).target(),
+            Some("/srv/app")
+        );
+        for reason in [
+            i18n_key::CONNECTIONS_PRODUCTION_BLOCKED,
+            i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED,
+        ] {
+            let blocked = SftpFollow::new(Err(reason), true, None);
+            assert_eq!(blocked.target(), None);
+            assert_eq!(blocked.toggle_hint(), reason);
+            assert_eq!(blocked.next_choice(), Err(reason));
+        }
+    }
+
+    #[test]
+    fn follow_switch_keeps_the_session_choice_while_waiting_for_the_directory() {
+        for (default, session_override, enabled) in [
+            (true, None, true),
+            (false, None, false),
+            (false, Some(true), true),
+            (true, Some(false), false),
+        ] {
+            let waiting = SftpFollow::new(Ok(None), default, session_override);
+            assert_eq!(waiting.enabled, enabled);
+            assert_eq!(waiting.target(), None);
+            let next = waiting
+                .next_choice()
+                .expect("waiting must allow either follow choice");
+            assert_eq!(next, !enabled);
+            assert_eq!(
+                waiting.toggle_hint(),
+                if enabled {
+                    i18n_key::SFTP_WAITING_FOR_DIRECTORY
+                } else {
+                    i18n_key::WORKSPACE_FOLLOW_TERMINAL_DIRECTORY_IN_SFTP
+                }
+            );
+            let reported = SftpFollow::new(Ok(Some("/work")), default, session_override);
+            assert_eq!(reported.enabled, enabled);
+            assert_eq!(reported.target(), enabled.then_some("/work"));
+            let after_toggle = SftpFollow::new(Ok(Some("/work")), default, Some(next));
+            assert_eq!(after_toggle.target(), next.then_some("/work"));
+            assert_eq!(
+                reported.toggle_hint(),
+                if enabled {
+                    i18n_key::WORKSPACE_STOP_FOLLOWING_TERMINAL_DIRECTORY
+                } else {
+                    i18n_key::WORKSPACE_FOLLOW_TERMINAL_DIRECTORY_IN_SFTP
+                }
+            );
+        }
     }
 }
