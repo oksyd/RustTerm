@@ -1,8 +1,19 @@
+## [0.1.19] - 2026-12-01
+
+### 🚀 Features
+
+- Add terminal color presets and selectable SFTP file icon themes
+- *(ssh)* Redesign SFTP, port forwarding, and Docker sidebars
+- Add built-in Cisco AnyConnect tunnels for SSH and RDP
 ## [0.1.18] - 2026-11-21
 
 ### 🐛 Bug Fixes
 
 - Ci
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.18
 ## [0.1.17] - 2026-11-20
 
 ### ⚡ Performance
