@@ -74,19 +74,29 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         .map_err(|_| RdpError::Timeout)?
                         .map_err(|_| RdpError::Connection)??;
                 }
+                Event::Deactivated => {
+                    self.graphics.completed = None;
+                    self.graphics.acknowledgement = None;
+                    self.graphics.clock.deactivate();
+                    self.graphics.snapshot.invalidate();
+                }
                 Event::GraphicsChanged | Event::Resized { .. } => {
                     if server_update {
-                        self.graphics.clock.graphics_dirty(Instant::now());
+                        // An END callback can already have delivered all changed
+                        // pixels. Desktop pointer metadata uses its own watch channel.
+                        if self.graphics.completed.is_some()
+                            || !self.graphics.separate_pointer
+                            || !self.session.graphics().damage_regions().is_empty()
+                        {
+                            self.graphics.clock.graphics_dirty(Instant::now());
+                        }
                     } else {
                         self.graphics.clock.dirty(Instant::now());
                     }
                 }
-                Event::GraphicsFrameBegin { .. } => {
-                    self.graphics.receive_deadline = Some(Instant::now() + self.duration);
-                }
-                Event::GraphicsFrameEnd { .. } => {
-                    self.graphics.receive_deadline = None;
-                }
+                // Frame boundaries are handled by process_with_frames. A logical
+                // frame can span packets, including across SUPPRESS and ALLOW.
+                Event::GraphicsFrameBegin { .. } | Event::GraphicsFrameEnd { .. } => {}
                 Event::Audio(event) => outputs.extend(handle_audio(
                     event,
                     &mut self.media.playback,

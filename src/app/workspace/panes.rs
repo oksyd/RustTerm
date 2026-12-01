@@ -959,7 +959,8 @@ pub(super) fn same_ssh_target(previous: &Connection, next: &Connection) -> bool 
     let (Connection::Ssh(previous), Connection::Ssh(next)) = (previous, next) else {
         return false;
     };
-    previous.host == next.host
+    rustterm::config::CstpGateway::same_route(previous.vpn.as_ref(), next.vpn.as_ref())
+        && previous.host == next.host
         && previous.port == next.port
         && previous.username == next.username
         && previous.jump_hosts.len() == next.jump_hosts.len()
@@ -1081,6 +1082,7 @@ mod tests {
             "jump_host",
             "jump_user",
             "jump_count",
+            "vpn",
         ] {
             let mut changed = original.clone();
             match field {
@@ -1090,6 +1092,13 @@ mod tests {
                 "jump_host" => changed.jump_hosts[0].host = "other-gateway".into(),
                 "jump_user" => changed.jump_hosts[0].username = "other-user".into(),
                 "jump_count" => changed.jump_hosts.clear(),
+                "vpn" => {
+                    changed.vpn = Some(rustterm::config::CstpGateway {
+                        url: "https://vpn.example.test".into(),
+                        username: "office".into(),
+                        credential: None,
+                    })
+                }
                 _ => unreachable!(),
             }
             assert!(

@@ -20,7 +20,6 @@ pub(super) struct Ready<S = TlsStream<NetworkStream>> {
     pub startup_files: Vec<Event>,
     pub frame_snapshot: FrameSnapshot,
     pub completed_frame: Option<RdpFrame>,
-    pub completed_acknowledgement: Option<rustrdp::FrameToken>,
 }
 struct Handshake<'a> {
     framed: Stream,
@@ -39,7 +38,6 @@ struct Handshake<'a> {
     startup_files: Vec<Event>,
     frame_snapshot: FrameSnapshot,
     completed_frame: Option<RdpFrame>,
-    completed_acknowledgement: Option<rustrdp::FrameToken>,
 }
 enum Advance {
     Pending,
@@ -125,7 +123,7 @@ fn client_config(config: &RdpConfig, tunneled: bool) -> Result<ClientConfig> {
 }
 pub(super) async fn connect(
     attempt: ConnectionAttempt,
-    tunnel: Option<TunnelConnector>,
+    tunnel: Option<Tunnel>,
     events: &mpsc::Sender<RdpEvent>,
 ) -> Result<Started> {
     let ConnectionAttempt {
@@ -184,7 +182,9 @@ pub(super) async fn connect(
     drop(handoff);
     framed.set_stage(ConnectionStage::SessionSetup);
     let startup_tunnel_limit = client_config.limits.max_channel_message;
-    let connector = Connector::from_negotiation(client_config, negotiation)?;
+    let connector = Connector::from_negotiation(client_config, negotiation)?
+        .with_pointer_composition(config.remote_app.is_some())
+        .with_standard_graphics_cache();
     let handshake = Handshake {
         framed,
         sidebands,
@@ -201,7 +201,6 @@ pub(super) async fn connect(
             std::env::var_os("RUSTTERM_RDP_AUDIT_DAMAGE").is_some_and(|v| v == "1"),
         ),
         completed_frame: None,
-        completed_acknowledgement: None,
     };
     tokio::time::timeout_at(deadline, handshake.activate(config))
         .await
@@ -261,7 +260,6 @@ impl Handshake<'_> {
                     startup_files: self.startup_files,
                     frame_snapshot: self.frame_snapshot,
                     completed_frame: self.completed_frame,
-                    completed_acknowledgement: self.completed_acknowledgement,
                 })));
             }
         }
@@ -275,18 +273,11 @@ impl Handshake<'_> {
                 }
                 let mut snapshot_error = None;
                 let output = self.connector.advance_with_frames(&packet, |completed| {
-                    let frame = self.frame_snapshot.capture_graphics(
-                        completed.graphics,
-                        completed.damage,
-                        completed.bits_per_pixel,
-                    );
-                    let mut frame = match frame {
-                        Ok(frame) => frame,
-                        Err(error) => { snapshot_error = Some(error); return; }
-                    };
-                    self.completed_acknowledgement = completed.acknowledgement;
-                    frame.acknowledgement = self.completed_acknowledgement.clone();
-                    self.completed_frame = Some(frame);
+                    match self.frame_snapshot.capture_completed(completed) {
+                        Ok(Some(frame)) => self.completed_frame = Some(frame),
+                        Ok(None) => {}
+                        Err(error) => snapshot_error = Some(error),
+                    }
                 })?;
                 if let Some(error) = snapshot_error { return Err(error); }
                 output
@@ -391,6 +382,10 @@ impl Handshake<'_> {
                 for packet in packets {
                     self.framed.write(&packet).await?;
                 }
+            }
+            Event::Deactivated => {
+                self.completed_frame = None;
+                self.frame_snapshot.invalidate();
             }
             Event::GraphicsChanged
             | Event::Resized { .. }

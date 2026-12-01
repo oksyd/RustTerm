@@ -179,16 +179,12 @@ async fn read_frame<S: AsyncRead + Unpin>(
         if available == 0 {
             return Err(RdpError::Limit("UDP tunnel receive buffer"));
         }
-        let mut data = [0; 16384];
-        let limit = available.min(data.len());
-        let count = stream
-            .read(&mut data[..limit])
+        let count = super::read_chunk(stream, buffered, available)
             .await
             .map_err(|_| RdpError::Connection)?;
         if count == 0 {
             return Err(RdpError::Disconnected);
         }
-        buffered.extend_from_slice(&data[..count]);
     }
 }
 
@@ -222,7 +218,7 @@ impl ReliableStream {
         let (stream, network) = tokio::io::duplex(STREAM_CAPACITY);
         let (ready, connected) = oneshot::channel();
         let driver = tokio::spawn(async move {
-            let _ = drive(socket, network, connection, ready).await;
+            let _ = drive(socket, network, connection, ready, RECEIVE_CAPACITY).await;
         });
         let result = Self { stream, driver };
         connected.await.map_err(|_| RdpError::Connection)?;
@@ -266,6 +262,7 @@ async fn drive(
     stream: DuplexStream,
     mut connection: Connection,
     ready: oneshot::Sender<()>,
+    receive_capacity: usize,
 ) -> io::Result<()> {
     let started = Instant::now();
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -274,6 +271,7 @@ async fn drive(
     let mut received = VecDeque::<Bytes>::new();
     let mut buffered = 0usize;
     let mut network = [0; 65536];
+    let receive_watermark = receive_capacity.saturating_sub(network.len());
     let mut outgoing = [0; 16384];
     loop {
         let now = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -294,7 +292,11 @@ async fn drive(
             burst += 1;
         }
         let mut released_data = false;
-        while let Some(event) = connection.poll_event() {
+        // Space for one datagram must still be available when releasing each
+        // event. One arriving packet can make several reordered packets ready.
+        while buffered <= receive_watermark
+            && let Some(event) = connection.poll_event()
+        {
             match event {
                 Event::Connected => {
                     if let Some(ready) = ready.take() {
@@ -306,20 +308,21 @@ async fn drive(
                     buffered = buffered
                         .checked_add(data.len())
                         .ok_or_else(|| io::Error::other("UDP receive limit"))?;
-                    if buffered > RECEIVE_CAPACITY {
+                    if buffered > receive_capacity {
                         return Err(io::Error::other("UDP receive limit"));
                     }
                     if !data.is_empty() {
                         received.push_back(data.into());
                     }
                 }
-                Event::Closed => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "RDP UDP peer closed",
-                    ));
-                }
+                Event::Closed => break,
             }
+        }
+        if connection.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "RDP UDP peer closed",
+            ));
         }
         if burst == 32 {
             tokio::task::yield_now().await;
@@ -333,7 +336,9 @@ async fn drive(
         let deadline = started + Duration::from_millis(connection.next_deadline());
         let front = received.front().map_or(&[][..], |bytes| bytes.as_ref());
         tokio::select! {
-            result = socket.recv(&mut network), if buffered <= RECEIVE_CAPACITY - 65536 => {
+            // Incoming ACKs govern outbound data even when TLS is not reading.
+            // Undelivered source packets occupy the protocol receive window.
+            result = socket.recv(&mut network) => {
                 let count = result?;
                 let now = started.elapsed().as_millis() as u64;
                 // Malformed datagrams cannot be authenticated by UDP. Ignore them
@@ -363,6 +368,105 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn reliable_pair(pipe_capacity: usize) -> (ReliableStream, UdpSocket) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        peer.connect(socket.local_addr().unwrap()).await.unwrap();
+        let (stream, pipe) = tokio::io::duplex(pipe_capacity);
+        let (ready, connected) = oneshot::channel();
+        let mut connection = Connection::new(
+            Config {
+                mode: Mode::Reliable,
+                initial_sequence: 10,
+                cookie_hash: None,
+            },
+            0,
+        );
+        connection.poll_transmit(0).unwrap();
+        // Legacy SYN-ACK with a closed outbound window and server ISN 100.
+        connection
+            .receive(
+                &[
+                    0, 0, 0, 10, 0, 0, 0x10, 5, 0, 0, 0, 100, 4, 0xd0, 4, 0xd0, 0, 1, 0, 2,
+                ],
+                0,
+            )
+            .unwrap();
+        let driver = tokio::spawn(async move {
+            drive(socket, pipe, connection, ready, 65536).await.unwrap();
+        });
+        connected.await.unwrap();
+        (ReliableStream { stream, driver }, peer)
+    }
+
+    fn source_packet(sequence: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0, 0, 0, 10, 0, 0, 0, 8];
+        packet.extend(sequence.to_be_bytes());
+        packet.extend(sequence.to_be_bytes());
+        packet.extend(bytes);
+        packet
+    }
+
+    async fn wait_for_ack(peer: &UdpSocket, sequence: u32) {
+        let mut packet = [0; 2048];
+        loop {
+            peer.recv(&mut packet).await.unwrap();
+            if packet[..4] == sequence.to_be_bytes() {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_reader_does_not_block_peer_window_updates_or_reverse_traffic() {
+        timeout(Duration::from_secs(2), async {
+            let (mut app, peer) = reliable_pair(1).await;
+            // Two bytes fill the application pipe and leave a byte pending.
+            peer.send(&source_packet(101, b"AB")).await.unwrap();
+            wait_for_ack(&peer, 101).await;
+            app.write_all(b"X").await.unwrap();
+            // The peer can now receive. Its ACK must pass while the app is stalled.
+            peer.send(&[0, 0, 0, 10, 0, 4, 0, 4, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let mut packet = [0; 2048];
+            loop {
+                let n = peer.recv(&mut packet).await.unwrap();
+                if packet[7] & 8 != 0 && packet[n - 1] == b'X' {
+                    break;
+                }
+            }
+            let mut data = [0; 2];
+            app.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"AB");
+        })
+        .await
+        .expect("window reopening must not require reading the inbound stream");
+    }
+
+    #[tokio::test]
+    async fn reordered_burst_larger_than_the_staging_buffer_is_delivered_in_order() {
+        timeout(Duration::from_secs(2), async {
+            let (mut app, peer) = reliable_pair(2048).await;
+            // Hold back the first of 65 KiB so the engine releases it all at once.
+            for sequence in 102..=165 {
+                peer.send(&source_packet(sequence, &[sequence as u8; 1024]))
+                    .await
+                    .unwrap();
+                wait_for_ack(&peer, sequence).await;
+            }
+            peer.send(&source_packet(101, &[101; 1024])).await.unwrap();
+            for expected in 101..=165 {
+                let mut block = [0; 1024];
+                app.read_exact(&mut block).await.unwrap();
+                assert_eq!(block, [expected; 1024]);
+            }
+        })
+        .await
+        .expect("all reordered bytes must reach the TLS stream");
+    }
 
     #[tokio::test]
     async fn reliable_socket_orders_duplicates_and_ignores_bad_datagrams() {
@@ -426,6 +530,27 @@ mod tests {
         drop(stream);
         tokio::task::yield_now().await;
         assert!(driver.is_finished());
+    }
+
+    #[tokio::test]
+    async fn reliable_tunnel_delivers_the_receive_storage_directly() {
+        const PACKET: &[u8] = &[2, 3, 0, 4, b'a', b'b', b'c'];
+        struct Reader(usize);
+        impl AsyncRead for Reader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                buf.put_slice(PACKET);
+                self.0 = buf.filled().as_ptr() as usize;
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut reader = Reader(0);
+        let packet = read_frame(&mut reader, &mut BytesMut::new()).await.unwrap();
+        assert_eq!(packet.as_ref(), PACKET);
+        assert_eq!(packet.as_ptr() as usize, reader.0);
     }
 
     #[tokio::test]

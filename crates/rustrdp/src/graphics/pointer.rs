@@ -8,13 +8,37 @@ pub struct Shape {
     pub(super) hotspot_y: u16,
     pub(super) width: usize,
     pub(super) height: usize,
-    pub(super) pixels: Vec<Pixel>,
+    pixels: Vec<Pixel>,
     alpha: bool,
+    requires_background: bool,
 }
 
-pub(super) struct Pixel {
+struct Pixel {
     color: [u8; 4],
     and: bool,
+}
+
+impl Pixel {
+    fn uses_mask(&self, alpha: bool) -> bool {
+        #[cfg(test)]
+        MASK_CHECKS.with(|count| count.set(count.get() + 1));
+        !alpha || self.and && self.color[3] == 255
+    }
+
+    fn overlay(&self, alpha: bool, sample: impl FnOnce() -> [u8; 4]) -> [u8; 4] {
+        if !self.uses_mask(alpha) {
+            return self.color;
+        }
+        let [b, g, r, _] = self.color;
+        if !self.and {
+            return [b, g, r, 255];
+        }
+        if [b, g, r] == [0; 3] {
+            return [0; 4];
+        }
+        let [db, dg, dr, _] = sample();
+        [db ^ b, dg ^ g, dr ^ r, 255]
+    }
 }
 
 impl Shape {
@@ -90,6 +114,8 @@ impl Shape {
         if !input.is_empty() {
             return Err(Error::Invalid("trailing pointer data"));
         }
+        let alpha = depth == 32;
+        let mut requires_background = false;
         let mut pixels = Vec::with_capacity(pixel_count);
         for y in 0..height {
             // Monochrome pointers use the T.128 top-down representation.
@@ -119,7 +145,9 @@ impl Shape {
                     }
                 };
                 let and = !and.is_empty() && bit(&and[row * and_stride..(row + 1) * and_stride], x);
-                pixels.push(Pixel { color, and });
+                let pixel = Pixel { color, and };
+                requires_background |= and && pixel.uses_mask(alpha) && color[..3] != [0; 3];
+                pixels.push(pixel);
             }
         }
         Ok((
@@ -130,7 +158,8 @@ impl Shape {
                 width,
                 height,
                 pixels,
-                alpha: depth == 32,
+                alpha,
+                requires_background,
             },
         ))
     }
@@ -153,9 +182,19 @@ impl Shape {
     /// Ordinary alpha, opaque and transparent pointers can be cached independently
     /// of the desktop contents and pointer position.
     pub fn requires_background(&self) -> bool {
-        self.pixels
-            .iter()
-            .any(|pixel| self.uses_mask(pixel) && pixel.and && pixel.color[..3] != [0, 0, 0])
+        self.requires_background
+    }
+
+    /// Render a top-down, straight-alpha BGRA overlay. Only pixels whose AND/XOR
+    /// masks combine with the desktop call `sample`, with cursor-relative coordinates.
+    pub fn render_overlay(&self, mut sample: impl FnMut(u16, u16) -> [u8; 4]) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(self.pixels.len() * 4);
+        for (i, pixel) in self.pixels.iter().enumerate() {
+            pixels.extend_from_slice(&pixel.overlay(self.alpha, || {
+                sample((i % self.width) as u16, (i / self.width) as u16)
+            }));
+        }
+        pixels
     }
 
     /// Convert a cursor-sized, top-down BGRA background into a straight-alpha overlay.
@@ -169,15 +208,8 @@ impl Shape {
         if background.len() != self.width * self.height * 4 {
             return Err(Error::Invalid("cursor background dimensions"));
         }
-        for (index, destination) in background.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let pixel = &self.pixels[index];
-            if !self.uses_mask(pixel) {
-                *destination = pixel.color;
-            } else if pixel.and && pixel.color[..3] == [0, 0, 0] {
-                *destination = [0; 4];
-            } else {
-                self.composite_pixel(index, destination);
-            }
+        for (pixel, destination) in self.pixels.iter().zip(background.as_chunks_mut::<4>().0) {
+            *destination = pixel.overlay(self.alpha, || *destination);
         }
         Ok(())
     }
@@ -196,7 +228,7 @@ impl Shape {
 
     pub(super) fn composite_pixel(&self, index: usize, destination: &mut [u8]) {
         let pixel = &self.pixels[index];
-        if self.uses_mask(pixel) {
+        if pixel.uses_mask(self.alpha) {
             for (dest, &source) in destination[..3].iter_mut().zip(&pixel.color[..3]) {
                 *dest = (if pixel.and { *dest } else { 0 }) ^ source;
             }
@@ -209,10 +241,11 @@ impl Shape {
         }
         destination[3] = 255;
     }
+}
 
-    fn uses_mask(&self, pixel: &Pixel) -> bool {
-        !self.alpha || pixel.and && pixel.color[3] == 255
-    }
+#[cfg(test)]
+std::thread_local! {
+    static MASK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn bit(mask: &[u8], index: usize) -> bool {
@@ -222,6 +255,43 @@ fn bit(mask: &[u8], index: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decoded_pixel(alpha: bool, and: bool, color: [u8; 4]) -> Shape {
+        let mut data = Vec::new();
+        for field in [if alpha { 32u16 } else { 24 }, 0, 0, 0, 1, 1, 2, 4] {
+            data.extend_from_slice(&field.to_le_bytes());
+        }
+        data.extend_from_slice(&color);
+        data.extend_from_slice(&[if and { 0x80 } else { 0 }, 0]);
+        Shape::decode(PointerKind::New, &data, Limits::default(), &[[0; 4]; 256])
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn cached_pointer_motion_reuses_the_decoded_mask_classification() {
+        for (last_and, expected) in [(0, false), (0x40, true)] {
+            // 2x1 color pointer: only the last pixel can invert the desktop.
+            let mut data = Vec::new();
+            for field in [0u16, 0, 0, 2, 1, 2, 6] {
+                data.extend_from_slice(&field.to_le_bytes());
+            }
+            data.extend_from_slice(&[0, 0, 0, 255, 255, 255, last_and, 0]);
+            let (_, shape) =
+                Shape::decode(PointerKind::Color, &data, Limits::default(), &[[0; 4]; 256])
+                    .unwrap();
+            assert_eq!(shape.requires_background(), expected);
+            MASK_CHECKS.with(|count| count.set(0));
+            for _ in 0..128 {
+                assert_eq!(shape.requires_background(), expected);
+            }
+            assert_eq!(
+                MASK_CHECKS.with(|count| count.get()),
+                0,
+                "cached pointer movement rescanned its pixels"
+            );
+        }
+    }
 
     fn over(pixel: [u8; 4], background: [u8; 4]) -> [u8; 4] {
         let alpha = u32::from(pixel[3]);
@@ -236,6 +306,29 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_cursor_samples_only_the_pixels_that_xor_the_desktop() {
+        let mut data = Vec::new();
+        for field in [0u16, 1, 0, 2, 2, 4, 12] {
+            data.extend_from_slice(&field.to_le_bytes());
+        }
+        // 24-bpp bottom-up rows, each with a separate word-aligned AND mask.
+        data.extend_from_slice(&[0, 0, 0, 7, 8, 9, 1, 2, 3, 0xff, 0x0f, 0x80]);
+        data.extend_from_slice(&[0x80, 0, 0x40, 0]);
+        let (_, shape) =
+            Shape::decode(PointerKind::Color, &data, Limits::default(), &[[0; 4]; 256]).unwrap();
+        let mut samples = Vec::new();
+        let pixels = shape.render_overlay(|x, y| {
+            samples.push((x, y));
+            [0xf0, 0x0f, 0x55, 255]
+        });
+        assert_eq!(samples, [(1, 0)]);
+        assert_eq!(
+            pixels,
+            [1, 2, 3, 255, 0x0f, 0, 0xd5, 255, 0, 0, 0, 0, 7, 8, 9, 255]
+        );
+    }
+
+    #[test]
     fn transparent_cursor_pixels_never_repaint_a_differently_sampled_background() {
         // At fractional zoom/HiDPI the desktop and cursor textures can sample
         // different source pixels. An unchanged cursor pixel must remain a no-op.
@@ -244,14 +337,7 @@ mod tests {
             (true, false, [120, 80, 40, 0]),
             (true, true, [0, 0, 0, 255]),
         ] {
-            let shape = Shape {
-                hotspot_x: 0,
-                hotspot_y: 0,
-                width: 1,
-                height: 1,
-                pixels: vec![Pixel { color, and }],
-                alpha,
-            };
+            let shape = decoded_pixel(alpha, and, color);
             assert!(!shape.requires_background());
             let captured = [10, 30, 50, 255];
             let displayed = [200, 160, 100, 255];
@@ -270,20 +356,21 @@ mod tests {
         for alpha in [false, true] {
             for and in [false, true] {
                 for color in [[0, 0, 0, 0], [0, 0, 0, 255], [255; 4], [30, 90, 160, 128]] {
-                    let shape = Shape {
-                        hotspot_x: 0,
-                        hotspot_y: 0,
-                        width: 1,
-                        height: 1,
-                        pixels: vec![Pixel { color, and }],
-                        alpha,
-                    };
+                    let shape = decoded_pixel(alpha, and, color);
                     for background in [[0, 0, 0, 255], [20, 40, 60, 255], [255; 4]] {
                         let mut expected = background;
                         shape.composite(&mut expected).unwrap();
                         let mut overlay = background;
                         shape.composite_overlay(&mut overlay).unwrap();
                         assert_eq!(over(overlay, background), expected);
+                        let mut samples = 0;
+                        let sampled = shape.render_overlay(|x, y| {
+                            assert_eq!((x, y), (0, 0));
+                            samples += 1;
+                            background
+                        });
+                        assert_eq!(sampled, overlay);
+                        assert_eq!(samples, usize::from(shape.requires_background()));
                         if !shape.requires_background() {
                             let mut without_background = [0; 4];
                             shape.composite_overlay(&mut without_background).unwrap();

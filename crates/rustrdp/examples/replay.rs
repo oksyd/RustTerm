@@ -46,6 +46,9 @@ fn main() -> rustrdp::Result<()> {
             for event in events {
                 match event {
                     Event::Send(packet) => sent_bytes += packet.len(),
+                    Event::Deactivated => {
+                        // A renderer discards pending frames from the previous activation.
+                    }
                     Event::GraphicsChanged
                     | Event::GraphicsFrameBegin { .. }
                     | Event::GraphicsFrameEnd { .. } => {

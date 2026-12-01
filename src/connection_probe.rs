@@ -1,7 +1,7 @@
 use crate::i18n::messages as i18n_key;
 
 use crate::{
-    config::{Connection, Profile, Secret, SqlEngine},
+    config::{Connection, CstpGateway, Profile, Secret, SqlEngine},
     database::{DatabaseClient, DatabaseError, QueryOutput},
     rdp::{RdpError, RdpEvent},
     redis::{RedisClient, RedisError, RedisValue},
@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub struct ProbeRequest {
     pub profile: Profile,
     pub secret: Secret,
+    pub vpn_secret: Option<Secret>,
     pub sentinel_secret: Option<Secret>,
     /// The target SSH options, or another remote connection's SSH route.
     pub ssh: Option<SshOptions>,
@@ -30,6 +31,7 @@ pub enum ProbeKind {
     SqliteReady,
     TelnetReachable,
     RdpAuthenticated,
+    VpnGateway,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +128,8 @@ pub enum ProbeError {
     Network,
     #[error("{message}")]
     Ssh { kind: FailureKind, message: String },
+    #[error("{0}")]
+    Vpn(String),
     #[error(transparent)]
     Redis(#[from] RedisError),
     #[error(transparent)]
@@ -145,13 +149,41 @@ pub async fn test(
     cancel: CancellationToken,
 ) -> Result<ProbeOutcome, ProbeError> {
     let stop = cancel.child_token();
+    on_probe_runtime(
+        stop.clone(),
+        run(request, host_keys, certificate_events, stop),
+    )
+    .await
+}
+
+/// Authenticate to a VPN gateway and establish a fresh CSTP session. No destination socket is opened.
+pub async fn test_gateway(
+    gateway: CstpGateway,
+    password: Option<Secret>,
+    cancel: CancellationToken,
+) -> Result<ProbeOutcome, ProbeError> {
+    on_probe_runtime(cancel.child_token(), async move {
+        let route = crate::session::CstpRoute::for_probe(gateway, password);
+        tokio::time::timeout(Duration::from_secs(30), route.verify_gateway())
+            .await
+            .map_err(|_| ProbeError::Timeout)?
+            .map_err(ProbeError::Vpn)?;
+        Ok(ProbeOutcome::new(ProbeKind::VpnGateway))
+    })
+    .await
+}
+
+async fn on_probe_runtime(
+    stop: CancellationToken,
+    probe: impl Future<Output = Result<ProbeOutcome, ProbeError>> + Send + 'static,
+) -> Result<ProbeOutcome, ProbeError> {
     let _guard = stop.clone().drop_guard();
     let (reply, result) = oneshot::channel();
     runtime()?.spawn(async move {
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => Err(ProbeError::Cancelled),
-            result = run(request, host_keys, certificate_events, stop.clone()) => result,
+            result = probe => result,
         };
         let _ = reply.send(result);
     });
@@ -168,13 +200,20 @@ async fn run(
         profile,
         secret,
         sentinel_secret,
+        vpn_secret,
         ssh,
     } = request;
+    if vpn_secret.is_some() && profile.connection.vpn_gateway().is_none() {
+        return Err(ProbeError::InvalidConfig);
+    }
     match profile.connection {
         Connection::Local(_) => Err(ProbeError::Unsupported),
         Connection::Ssh(config) => {
             config.validate().map_err(|_| ProbeError::InvalidConfig)?;
-            let options = ssh.ok_or(ProbeError::InvalidConfig)?;
+            let mut options = ssh.ok_or(ProbeError::InvalidConfig)?;
+            options.vpn = config
+                .vpn
+                .map(|gateway| crate::session::CstpRoute::for_probe(gateway, vpn_secret));
             let connection = crate::session::connect_tunnel(options, host_keys, stop.child_token())
                 .await
                 .map_err(|(kind, message)| ProbeError::Ssh { kind, message })?;
@@ -225,7 +264,7 @@ async fn run(
                         .map_err(|(kind, message)| ProbeError::Ssh { kind, message })
                 })
                 .await?;
-            crate::rdp::probe(connection, secret, &certificate_events).await?;
+            crate::rdp::probe(connection, secret, vpn_secret, &certificate_events).await?;
             Ok(ProbeOutcome::new(ProbeKind::RdpAuthenticated))
         }
         Connection::Redis(config) => {
@@ -429,6 +468,7 @@ mod tests {
             ProbeRequest {
                 profile,
                 secret: Secret::new(String::new()),
+                vpn_secret: None,
                 sentinel_secret: None,
                 ssh: None,
             },
@@ -437,6 +477,160 @@ mod tests {
             cancel,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn rdp_with_a_missing_vpn_password_never_reaches_the_direct_target() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = Profile::rdp(
+            "Office",
+            RdpConfig {
+                host: "127.0.0.1".into(),
+                port: target.local_addr().unwrap().port(),
+                username: "desktop".into(),
+                timeout_secs: 1,
+                vpn: Some(crate::config::CstpGateway {
+                    url: "https://vpn.example.test/".into(),
+                    username: "vpn-user".into(),
+                    credential: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let result = probe(profile, CancellationToken::new()).await.unwrap_err();
+        assert!(
+            matches!(result, ProbeError::Rdp(RdpError::Vpn(_))),
+            "{result}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), target.accept())
+                .await
+                .is_err(),
+            "a VPN-only probe reached the direct target"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_only_probe_requires_tls_and_cancels_a_pending_handshake() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for cancel_handshake in [false, true] {
+                let cancel = CancellationToken::new();
+                let probe = test_gateway(
+                    crate::config::CstpGateway {
+                        url: format!("https://{}/staff", gateway.local_addr().unwrap()),
+                        username: "vpn-user".into(),
+                        credential: None,
+                    },
+                    Some(Secret::new("draft-password".into())),
+                    cancel.clone(),
+                );
+                let (result, ()) = tokio::join!(probe, async {
+                    let (mut socket, _) = gateway.accept().await.unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), 0x16);
+                    if cancel_handshake {
+                        cancel.cancel();
+                        let mut remaining = Vec::new();
+                        socket.read_to_end(&mut remaining).await.unwrap();
+                    }
+                });
+                if cancel_handshake {
+                    assert!(matches!(result, Err(ProbeError::Cancelled)));
+                } else {
+                    assert!(matches!(result, Err(ProbeError::Vpn(_))), "{result:?}");
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ssh_first_hop_and_rdp_probes_use_the_vpn_gateway() {
+        use crate::config::{CstpGateway, SshConfig, SshJumpHost};
+        for protocol in ["ssh", "ssh-with-jump", "rdp"] {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = target.local_addr().unwrap().port();
+            let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let vpn = Some(CstpGateway {
+                url: format!("https://{}/", gateway.local_addr().unwrap()),
+                username: "vpn-user".into(),
+                credential: None,
+            });
+            let secret = Secret::new("target password".into());
+            let (profile, options) = if protocol == "rdp" {
+                (
+                    Profile::rdp(
+                        "Desktop",
+                        RdpConfig {
+                            host: "127.0.0.1".into(),
+                            port,
+                            username: "desktop".into(),
+                            vpn,
+                            ..Default::default()
+                        },
+                    ),
+                    None,
+                )
+            } else {
+                let mut config = SshConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    username: "ssh-user".into(),
+                    vpn,
+                    ..Default::default()
+                };
+                if protocol == "ssh-with-jump" {
+                    config.jump_hosts.push(SshJumpHost {
+                        host: "127.0.0.1".into(),
+                        port,
+                        username: "jump-user".into(),
+                        identity_file: None,
+                        agent_socket: None,
+                    });
+                }
+                let options = SshOptions::from_config(&config, &secret, Default::default());
+                (Profile::ssh("Terminal", config), Some(options))
+            };
+            let failure = tokio::time::timeout(Duration::from_secs(5), async {
+                let (host_keys, _trust) = mpsc::channel(1);
+                let (certificates, _decisions) = mpsc::channel(1);
+                let request = ProbeRequest {
+                    profile,
+                    secret,
+                    vpn_secret: Some(Secret::new("gateway password".into())),
+                    ssh: options,
+                    sentinel_secret: None,
+                };
+                let (_, outcome) = tokio::join!(
+                    async {
+                        let (mut socket, _) = gateway.accept().await.unwrap();
+                        assert_eq!(
+                            socket.read_u8().await.unwrap(),
+                            0x16,
+                            "expected a TLS handshake"
+                        );
+                    },
+                    test(request, host_keys, certificates, CancellationToken::new())
+                );
+                outcome.unwrap_err()
+            })
+            .await
+            .expect("the probe must contact the VPN gateway");
+            assert!(
+                matches!(
+                    failure,
+                    ProbeError::Ssh { .. } | ProbeError::Rdp(RdpError::Vpn(_))
+                ),
+                "{failure}"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), target.accept())
+                    .await
+                    .is_err(),
+                "{protocol} bypassed the VPN"
+            );
+        }
     }
 
     #[tokio::test]

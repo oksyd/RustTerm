@@ -75,6 +75,7 @@ async fn telnet_routes_session_and_probe_without_local_dns_or_a_remote_shell() {
         let request = rustterm::connection_probe::ProbeRequest {
             profile,
             secret: Secret::new(String::new()),
+            vpn_secret: None,
             sentinel_secret: None,
             ssh: Some(ssh(&fixture, directory.path())),
         };

@@ -3,7 +3,7 @@ pub(super) mod sidebands;
 pub(super) mod udp;
 use rustrdp::wire;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -142,12 +142,7 @@ impl<S: AsyncRead + Unpin> Framed<S> {
                 .checked_sub(self.buffered.len())
                 .filter(|n| *n > 0)
                 .ok_or(RdpError::Limit("transport receive buffer"))?;
-            let amount = remaining.min(READ_CHUNK);
-            self.buffered.reserve(amount);
-            let mut buffer = (&mut self.buffered).limit(amount);
-            let count = self
-                .stream
-                .read_buf(&mut buffer)
+            let count = read_chunk(&mut self.stream, &mut self.buffered, remaining)
                 .await
                 .map_err(|error| RdpError::io(self.stage, error))?;
             if count == 0 {
@@ -155,6 +150,19 @@ impl<S: AsyncRead + Unpin> Framed<S> {
             }
         }
     }
+}
+
+async fn read_chunk<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buffered: &mut BytesMut,
+    remaining: usize,
+) -> std::io::Result<usize> {
+    let amount = remaining.min(READ_CHUNK);
+    // Frozen frames can still own the prefix. Fill the tail before growing or detaching it.
+    if buffered.len() == buffered.capacity() {
+        buffered.reserve(amount);
+    }
+    stream.read_buf(&mut buffered.limit(amount)).await
 }
 
 impl<S: AsyncWrite + Unpin> Framed<S> {
@@ -198,8 +206,11 @@ struct Shared {
 }
 
 struct Queue {
-    channels: BTreeMap<u16, VecDeque<Queued>>,
-    ready: VecDeque<u16>,
+    // Only the negotiated outbound channels occur here. The front keeps its
+    // turn until the writer finishes the in-flight packet.
+    channels: VecDeque<ChannelQueue>,
+    // Only the very last enqueued packet may still be a replaceable hover.
+    last_hover_channel: Option<u16>,
     // Include the currently written packet, not just packets waiting in memory.
     bytes: usize,
     packets: usize,
@@ -207,6 +218,11 @@ struct Queue {
     packet_limit: usize,
     failure: Option<RdpError>,
     latency: RdpLatency,
+}
+
+struct ChannelQueue {
+    id: u16,
+    packets: VecDeque<Queued>,
 }
 
 struct Queued {
@@ -234,8 +250,8 @@ impl Writer {
         let stage = write.stage();
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
-                channels: BTreeMap::new(),
-                ready: VecDeque::new(),
+                channels: VecDeque::new(),
+                last_hover_channel: None,
                 bytes: 0,
                 packets: 0,
                 byte_limit,
@@ -339,7 +355,7 @@ impl Writer {
         receipt: Option<oneshot::Sender<Result<()>>>,
     ) -> Result<()> {
         self.sender()
-            .enqueue_inner(packet, cancel, receipt, None)
+            .enqueue_inner(packet, cancel, receipt, None, false)
             .await
     }
 
@@ -356,13 +372,23 @@ impl Writer {
 }
 
 impl WriterSender {
-    pub async fn enqueue_input(
-        &self,
-        packet: Vec<u8>,
-        generation: rustrdp::InputGeneration,
-    ) -> Result<()> {
-        self.enqueue_inner(packet, None, None, Some(generation))
-            .await
+    pub async fn enqueue_input(&self, batch: rustrdp::EncodedInput, is_hover: bool) -> Result<()> {
+        if batch.packets.is_empty() {
+            self.end_hover();
+        }
+        for packet in batch.packets {
+            self.enqueue_inner(packet, None, None, Some(batch.generation.clone()), is_hover)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub fn end_hover(&self) {
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_hover_channel = None;
     }
 
     /// `cancel` applies to a complete packet or a complete bundled channel message.
@@ -373,6 +399,7 @@ impl WriterSender {
         cancel: Option<CancellationToken>,
         receipt: Option<oneshot::Sender<Result<()>>>,
         input_generation: Option<rustrdp::InputGeneration>,
+        is_hover: bool,
     ) -> Result<()> {
         if packet.is_empty() || packet.len() > MAX_PDU {
             return Err(RdpError::Limit("outgoing transport packet"));
@@ -403,28 +430,34 @@ impl WriterSender {
                     if packet.len() > queue.byte_limit || queue.packet_limit == 0 {
                         return Err(RdpError::Limit("transport writer capacity"));
                     }
+                    if is_hover && queue.replace_hover(channel, &packet, input_generation.as_ref())
+                    {
+                        return Ok(());
+                    }
                     if let Some(bytes) = queue
                         .bytes
                         .checked_add(packet.len())
                         .filter(|bytes| *bytes <= queue.byte_limit)
                         && queue.packets < queue.packet_limit
                     {
-                        if !queue.channels.contains_key(&channel) {
-                            queue.ready.push_back(channel);
-                        }
-                        queue
-                            .channels
-                            .entry(channel)
-                            .or_default()
-                            .push_back(Queued {
-                                packet,
-                                cancel,
-                                receipt,
-                                queued_at: std::time::Instant::now(),
-                                input_generation,
+                        let queued = Queued {
+                            packet,
+                            cancel,
+                            receipt,
+                            queued_at: std::time::Instant::now(),
+                            input_generation,
+                        };
+                        if let Some(entry) = queue.channel_mut(channel) {
+                            entry.packets.push_back(queued);
+                        } else {
+                            queue.channels.push_back(ChannelQueue {
+                                id: channel,
+                                packets: VecDeque::from([queued]),
                             });
+                        }
                         queue.bytes = bytes;
                         queue.packets += 1;
+                        queue.last_hover_channel = is_hover.then_some(channel);
                         drop(queue);
                         self.shared.ready.notify_one();
                         return Ok(());
@@ -453,24 +486,44 @@ impl Drop for Writer {
 }
 
 impl Queue {
-    fn pop(&mut self) -> Option<Queued> {
-        let channel = self.ready.pop_front()?;
-        let entries = self
-            .channels
-            .get_mut(&channel)
-            .expect("ready channel is queued");
-        let packet = entries.pop_front().expect("ready channel has packets");
-        if entries.is_empty() {
-            self.channels.remove(&channel);
-        } else {
-            self.ready.push_back(channel);
+    fn channel_mut(&mut self, id: u16) -> Option<&mut ChannelQueue> {
+        self.channels.iter_mut().find(|channel| channel.id == id)
+    }
+
+    fn replace_hover(
+        &mut self,
+        channel: u16,
+        packet: &[u8],
+        generation: Option<&rustrdp::InputGeneration>,
+    ) -> bool {
+        if self.last_hover_channel == Some(channel)
+            && let Some(previous) = self
+                .channel_mut(channel)
+                .and_then(|entry| entry.packets.back_mut())
+            && previous.packet.len() == packet.len()
+            && previous.input_generation.as_ref() == generation
+        {
+            // Absolute moves have a fixed wire length within one activation.
+            // The writer owns an in-flight packet and cannot see this replacement.
+            previous.packet.copy_from_slice(packet);
+            previous.queued_at = std::time::Instant::now();
+            return true;
         }
-        Some(packet)
+        false
+    }
+
+    fn pop(&mut self) -> Option<Queued> {
+        self.channels.front_mut()?.packets.pop_front()
     }
 
     fn finished(&mut self, bytes: usize, latency: Option<std::time::Duration>) {
         // Drop can abort the task while its write completes on another thread.
         if self.failure.is_none() {
+            if let Some(channel) = self.channels.pop_front()
+                && !channel.packets.is_empty()
+            {
+                self.channels.push_back(channel);
+            }
             self.bytes -= bytes;
             self.packets -= 1;
             if let Some(elapsed) = latency {
@@ -479,17 +532,16 @@ impl Queue {
         }
     }
 
-    fn fail(&mut self, error: RdpError) -> BTreeMap<u16, VecDeque<Queued>> {
+    fn fail(&mut self, error: RdpError) -> VecDeque<ChannelQueue> {
         self.failure = Some(error);
         self.bytes = 0;
         self.packets = 0;
-        self.ready.clear();
         std::mem::take(&mut self.channels)
     }
 }
 
-fn reject_receipts(pending: BTreeMap<u16, VecDeque<Queued>>, error: RdpError) {
-    for queued in pending.into_values().flatten() {
+fn reject_receipts(pending: VecDeque<ChannelQueue>, error: RdpError) {
+    for queued in pending.into_iter().flat_map(|channel| channel.packets) {
         if let Some(receipt) = queued.receipt {
             let _ = receipt.send(Err(error.clone()));
         }
@@ -549,6 +601,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_arriving_during_a_channel_write_gets_the_next_turn() {
+        let (client, mut peer) = tokio::io::duplex(1);
+        let writer = Writer::new(Framed::new(client), Duration::from_secs(2));
+        let chunks = [1, 2, 3].map(|sequence| channel_packet(1004, sequence));
+        for packet in &chunks {
+            writer.enqueue(packet.clone(), None, None).await.unwrap();
+        }
+        // The first channel PDU is now on the wire and blocked partway through.
+        assert_eq!(peer.read_u8().await.unwrap(), chunks[0][0]);
+        let session = super::super::input_worker::test_session();
+        session.resume_input();
+        let input = session.input_controller();
+        let mut expected = chunks[0][1..].to_vec();
+        for (pressed, chunk) in [true, false].into_iter().zip(&chunks[1..]) {
+            let batch = input
+                .encode(rustrdp::Input::MouseButton {
+                    button: rustrdp::MouseButton::Left,
+                    pressed,
+                    x: 7,
+                    y: 8,
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.packets.len(), 1);
+            expected.extend_from_slice(&batch.packets[0]);
+            expected.extend_from_slice(chunk);
+            writer.sender().enqueue_input(batch, false).await.unwrap();
+        }
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
     async fn queued_paste_is_cancellable_and_receipts_follow_transport_flush() {
         let (client, mut server) = tokio::io::duplex(8);
         let writer = Writer::new(
@@ -602,8 +691,8 @@ mod tests {
         let session = super::super::input_worker::test_session();
         session.resume_input();
         let input = session.input_controller();
-        let batch = input
-            .encode(rustrdp::Input::Pointer { x: 10, y: 20 })
+        let (batch, is_hover) = input
+            .encode_with_hover(rustrdp::Input::Pointer { x: 10, y: 20 })
             .unwrap()
             .unwrap();
         let (client, mut peer) = tokio::io::duplex(1);
@@ -612,18 +701,28 @@ mod tests {
         writer.enqueue(first.clone(), None, None).await.unwrap();
         // The first packet is in flight and cannot be cancelled halfway through.
         tokio::task::yield_now().await;
-        for packet in batch.packets {
-            writer
-                .sender()
-                .enqueue_input(packet, batch.generation.clone())
-                .await
-                .unwrap();
-        }
+        let generation = batch.generation.clone();
+        writer
+            .sender()
+            .enqueue_input(batch, is_hover)
+            .await
+            .unwrap();
         drop(session);
-        assert!(!batch.generation.is_valid());
-        let last = channel_packet(1004, 2);
-        writer.enqueue(last.clone(), None, None).await.unwrap();
-        let expected: Vec<_> = first.into_iter().chain(last).collect();
+        assert!(!generation.is_valid());
+        let next = super::super::input_worker::test_session();
+        next.resume_input();
+        let (current, is_hover) = next
+            .input_controller()
+            .encode_with_hover(rustrdp::Input::Pointer { x: 30, y: 40 })
+            .unwrap()
+            .unwrap();
+        let mut expected = first;
+        expected.extend_from_slice(&current.packets[0]);
+        writer
+            .sender()
+            .enqueue_input(current, is_hover)
+            .await
+            .unwrap();
         let mut received = vec![0; expected.len()];
         timeout(Duration::from_secs(1), peer.read_exact(&mut received))
             .await
@@ -908,6 +1007,19 @@ mod tests {
         assert_eq!(first.as_ref(), &packets[..5]);
         assert_eq!(second.as_ref(), &packets[5..]);
         assert!(framed.into_stream().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn successive_reads_reuse_spare_storage_while_earlier_updates_are_in_use() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut framed = Framed::new(client);
+        server.write_all(&[0, 5, 6, 0, 0]).await.unwrap();
+        let first = framed.read_pdu().await.unwrap();
+        server.write_all(&[0, 5, 7, 0, 0]).await.unwrap();
+        let second = framed.read_pdu().await.unwrap();
+        assert_eq!(first.as_ref(), &[0, 5, 6, 0, 0]);
+        assert_eq!(second.as_ref(), &[0, 5, 7, 0, 0]);
+        assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(first.len()));
     }
 
     #[tokio::test]

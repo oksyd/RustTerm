@@ -9,6 +9,9 @@ mod tests;
 pub(super) struct Decoder {
     headers: u8,
     pair_mode: bool,
+    components: [Vec<i32>; 3],
+    intermediate: Vec<i32>,
+    pixels: Vec<u8>,
 }
 
 impl Decoder {
@@ -157,22 +160,25 @@ impl Decoder {
                             tile_data.u16_le()?,
                             tile_data.u16_le()?,
                         ];
-                        let mut components: [Vec<i32>; 3] = std::array::from_fn(|_| Vec::new());
-                        for component in 0..3 {
+                        for ((coefficients, table), length) in
+                            self.components.iter_mut().zip(tables).zip(lengths)
+                        {
                             let quant = *quants
-                                .get(usize::from(tables[component]))
+                                .get(usize::from(table))
                                 .ok_or(Error::Invalid("RemoteFX quantization index"))?;
-                            let coefficients = &mut components[component];
-                            *coefficients = wavelet::rlgr(
-                                tile_data.take(usize::from(lengths[component]))?,
+                            coefficients.resize(4096, 0);
+                            wavelet::rlgr(
+                                tile_data.take(usize::from(length))?,
                                 self.pair_mode,
+                                coefficients,
                             )?;
                             wavelet::differential(coefficients, false)?;
                             wavelet::dequantize(coefficients, quant, false)?;
-                            wavelet::inverse(coefficients, false);
+                            wavelet::inverse(coefficients, false, &mut self.intermediate);
                         }
                         tile_data.finish()?;
-                        tile(x, y, &wavelet::colors(&components), rectangles)?;
+                        wavelet::colors(&self.components, &mut self.pixels);
+                        tile(x, y, &self.pixels, rectangles)?;
                     }
                     encoded.finish()?;
                 }

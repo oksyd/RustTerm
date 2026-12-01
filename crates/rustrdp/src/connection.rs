@@ -124,7 +124,7 @@ pub struct HandshakeOutput {
 enum State {
     Ready,
     ConnectResponse,
-    AttachUser,
+    AttachUser { skip_channel_join: bool },
     Join { channels: Vec<u16>, next: usize },
     License,
     DemandActive,
@@ -142,15 +142,37 @@ pub struct Connector {
     config: ClientConfig,
     protocol: SecurityProtocol,
     extended_client_data_supported: bool,
+    pointer_composition: bool,
     info: ConnectionInfo,
     state: State,
     multitransport: crate::multitransport::State,
     message_channel: MessageChannel,
+    #[cfg(feature = "graphics")]
+    graphics_cache: crate::gfx::BitmapCacheSize,
     #[cfg(feature = "licensing")]
     licensing: Option<licensing::LicenseClient>,
 }
 
 impl Connector {
+    /// Choose whether to draw the remote pointer into desktop pixels, including
+    /// frames received during activation. Defaults to enabled. Set this before
+    /// [starting the handshake](Self::start) when rendering the pointer separately.
+    #[must_use]
+    pub fn with_pointer_composition(mut self, enabled: bool) -> Self {
+        self.pointer_composition = enabled;
+        self
+    }
+
+    /// Advertise the standard 100 MiB graphics pipeline bitmap cache. Call this
+    /// before [starting the handshake](Self::start). The default preference is
+    /// 16 MiB. Storage grows as the server caches bitmaps, up to the negotiated limit.
+    #[cfg(feature = "graphics")]
+    #[must_use]
+    pub fn with_standard_graphics_cache(mut self) -> Self {
+        self.graphics_cache = crate::gfx::BitmapCacheSize::Standard;
+        self
+    }
+
     /// Inspect an authenticated frame for a server handoff before activation.
     /// The returned sensitive payload must not be logged. If present, discard
     /// this connector and its transport before authenticating the new session.
@@ -214,17 +236,21 @@ impl Connector {
             surface_commands: 0,
             nscodec: false,
             frame_acknowledgements: false,
+            suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
         };
         Ok(Self {
             config,
             protocol: negotiation.protocol,
+            pointer_composition: true,
             extended_client_data_supported: negotiation.extended_client_data_supported,
             info,
             state: State::Ready,
             multitransport: crate::multitransport::State::default(),
             message_channel: MessageChannel::default(),
+            #[cfg(feature = "graphics")]
+            graphics_cache: crate::gfx::BitmapCacheSize::Small,
             #[cfg(feature = "licensing")]
             licensing: None,
         })
@@ -403,20 +429,29 @@ impl Connector {
                 self.info.multitransport_flags = server.multitransport_flags;
                 output.packets.push(wire::x224_data(&[4, 1, 0, 1, 0])?);
                 output.packets.push(wire::x224_data(&[0x28])?);
-                State::AttachUser
+                State::AttachUser {
+                    skip_channel_join: server.skip_channel_join,
+                }
             }
-            State::AttachUser => {
+            State::AttachUser { skip_channel_join } => {
                 self.info.user_id = attach_user(packet)?;
                 let mut channels = vec![self.info.user_id, self.info.io_channel_id];
-                channels.extend(self.info.channels.iter().map(|channel| channel.id));
                 channels.extend(self.info.message_channel_id);
+                channels.extend(self.info.channels.iter().map(|channel| channel.id));
                 if channels.iter().skip(1).any(|id| *id == self.info.user_id) {
                     return Err(Error::Invalid("MCS user/channel collision"));
                 }
-                output
-                    .packets
-                    .push(join_channel(self.info.user_id, channels[0])?);
-                State::Join { channels, next: 0 }
+                // MS-RDPBCGR 3.2.5.3.8: Attach User Confirm completes all
+                // channel joins when both peers advertised the optimization.
+                if skip_channel_join {
+                    output.packets.push(client_info(&self.config, &self.info)?);
+                    State::License
+                } else {
+                    output
+                        .packets
+                        .push(join_channel(self.info.user_id, channels[0])?);
+                    State::Join { channels, next: 0 }
+                }
             }
             State::Join { channels, next } => {
                 confirm_join(packet, self.info.user_id, channels[next])?;
@@ -479,6 +514,11 @@ impl Connector {
                     return Err(Error::Invalid("MCS server source"));
                 }
                 let mut session = Session::activating(self.config.clone(), self.info.clone())?;
+                session.set_pointer_composition(self.pointer_composition);
+                #[cfg(feature = "graphics")]
+                {
+                    session.graphics_cache = self.graphics_cache;
+                }
                 session.multitransport = std::mem::take(&mut self.multitransport);
                 session.message_channel = std::mem::take(&mut self.message_channel);
                 session.initialize_multitransport()?;
@@ -701,13 +741,35 @@ pub(crate) mod tests {
     // MS-RDPBCGR 4.1.4's BER/GCC structure, with TLS security (zero legacy
     // encryption), the HYBRID|HYBRID_EX echo and two allocated static channels.
     fn connect_response() -> Vec<u8> {
-        hex("03 00 00 68 02 f0 80 7f 66 5e 0a 01 00 02 01 00
+        connect_response_with_channels(None, None)
+    }
+
+    fn connect_response_with_channels(
+        early_flags: Option<u32>,
+        message_channel: Option<u16>,
+    ) -> Vec<u8> {
+        let mut response = hex("03 00 00 68 02 f0 80 7f 66 5e 0a 01 00 02 01 00
              30 1a 02 01 22 02 01 03 02 01 00 02 01 01 02 01 00
              02 01 01 02 03 00 ff f8 02 01 02 04 3a
              00 05 00 14 7c 00 01 2a 14 76 0a 01 01 00 01 c0 00 4d 63 44 6e 24
              01 0c 0c 00 04 00 08 00 0a 00 00 00
              03 0c 0c 00 eb 03 02 00 ec 03 ed 03
-             02 0c 0c 00 00 00 00 00 00 00 00 00")
+             02 0c 0c 00 00 00 00 00 00 00 00 00");
+        let initial_length = response.len();
+        if let Some(flags) = early_flags {
+            response.splice(80..80, flags.to_le_bytes());
+            response[70] += 4; // SC_CORE length
+        }
+        if let Some(id) = message_channel {
+            response.extend([4, 0x0c, 6, 0]); // SC_MCS_MSGCHANNEL
+            response.extend(id.to_le_bytes());
+        }
+        let added = (response.len() - initial_length) as u8;
+        for length in [3, 9, 45, 67] {
+            // enclosing TPKT, MCS and GCC lengths
+            response[length] += added;
+        }
+        response
     }
 
     pub(crate) fn demand_active() -> Vec<u8> {
@@ -734,8 +796,12 @@ pub(crate) mod tests {
     }
 
     fn licensed_connector() -> Connector {
-        let mut connector =
-            Connector::new(ClientConfig::default(), SecurityProtocol::Hybrid).unwrap();
+        license_connector(
+            Connector::new(ClientConfig::default(), SecurityProtocol::Hybrid).unwrap(),
+        )
+    }
+
+    fn license_connector(mut connector: Connector) -> Connector {
         let initial = connector.start().unwrap();
         assert_eq!(&initial[7..9], &[0x7f, 0x65]);
         let output = connector.advance(&connect_response()).unwrap();
@@ -780,6 +846,132 @@ pub(crate) mod tests {
         assert_eq!(activated.packets.len(), 5);
         assert!(connector.info.mouse_extended && connector.info.horizontal_wheel);
         connector
+    }
+
+    #[test]
+    fn attach_sends_client_info_without_joins_only_when_the_server_supports_skipping() {
+        for (server_flags, user_offset) in [(4u32, 0u16), (12, 0), (12, 3)] {
+            let mut connector =
+                Connector::new(ClientConfig::default(), SecurityProtocol::Hybrid).unwrap();
+            let initial = connector.start().unwrap();
+            let core = initial
+                .windows(4)
+                .position(|b| b == [1, 0xc0, 234, 0])
+                .unwrap();
+            let flags = u16::from_le_bytes(initial[core + 144..core + 146].try_into().unwrap());
+            assert_ne!(flags & 0x0800, 0, "client did not offer skip-channel-join");
+
+            let response = connect_response_with_channels(Some(server_flags), None);
+            assert_eq!(connector.advance(&response).unwrap().packets.len(), 2);
+            let mut attach = vec![0x2e, 0];
+            attach.extend(user_offset.to_be_bytes());
+            let attached = connector.advance(&wire::x224_data(&attach).unwrap());
+            if user_offset == 3 {
+                assert_eq!(
+                    attached.err(),
+                    Some(Error::Invalid("MCS user/channel collision"))
+                );
+            } else if server_flags & 8 == 0 {
+                assert_eq!(
+                    attached.unwrap().packets,
+                    [join_channel(1001, 1001).unwrap()]
+                );
+            } else {
+                assert_eq!(
+                    attached.unwrap().packets,
+                    [client_info(&connector.config, &connector.info).unwrap()]
+                );
+                let license = hex("80 00 00 00 ff 03 10 00 07 00 00 00 02 00 00 00 04 00 00 00");
+                assert!(
+                    connector
+                        .advance(&indication_frame(1002, 1003, &license).unwrap())
+                        .unwrap()
+                        .packets
+                        .is_empty()
+                );
+                assert_eq!(
+                    connector
+                        .advance(&indication_frame(1002, 1003, &demand_active()).unwrap())
+                        .unwrap()
+                        .packets
+                        .len(),
+                    5
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_joins_the_message_channel_before_static_channels() {
+        let mut connector = Connector::from_negotiation(
+            ClientConfig {
+                multitransport: true,
+                ..ClientConfig::default()
+            },
+            NegotiationResponse {
+                protocol: SecurityProtocol::Hybrid,
+                extended_client_data_supported: true,
+            },
+        )
+        .unwrap();
+        connector.start().unwrap();
+        let response = connect_response_with_channels(None, Some(1006));
+        assert_eq!(connector.advance(&response).unwrap().packets.len(), 2);
+        let mut output = connector
+            .advance(&wire::x224_data(&[0x2e, 0, 0, 0]).unwrap())
+            .unwrap();
+        for channel in [1001u16, 1003, 1006, 1004, 1005] {
+            assert_eq!(output.packets, [join_channel(1001, channel).unwrap()]);
+            let mut confirm = vec![0x3e, 0, 0, 0];
+            confirm.extend(channel.to_be_bytes());
+            confirm.extend(channel.to_be_bytes());
+            output = connector
+                .advance(&wire::x224_data(&confirm).unwrap())
+                .unwrap();
+        }
+        assert_eq!(
+            output.packets,
+            [client_info(&connector.config, &connector.info).unwrap()]
+        );
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn early_graphics_channel_advertises_the_connectors_bitmap_cache_preference() {
+        let channel_pdu = |data: &[u8]| {
+            let mut body = (data.len() as u32).to_le_bytes().to_vec();
+            body.extend(3u32.to_le_bytes());
+            body.extend(data);
+            indication_frame(1002, 1005, &body).unwrap()
+        };
+        for standard in [false, true] {
+            let config = ClientConfig {
+                graphics_pipeline: true,
+                frame_acknowledgements: std::num::NonZeroU32::new(3),
+                ..ClientConfig::default()
+            };
+            let mut connector = Connector::new(config, SecurityProtocol::Hybrid).unwrap();
+            if standard {
+                connector = connector.with_standard_graphics_cache();
+            }
+            let mut connector = license_connector(connector);
+            let activated = connector
+                .advance(&indication_frame(1002, 1003, &demand_active()).unwrap())
+                .unwrap();
+            assert!(activated.session.is_none());
+            let dynamic = connector.advance(&channel_pdu(&[0x50, 0, 1, 0])).unwrap();
+            assert_eq!(dynamic.packets.len(), 1);
+            let mut create = vec![0x10, 7];
+            create.extend(b"Microsoft::Windows::RDS::Graphics\0");
+            let opened = connector.advance(&channel_pdu(&create)).unwrap();
+            let caps = opened.packets.last().unwrap();
+            // The final advertised set is RDPGFX_CAPSET_VERSION8.
+            let expected: Vec<_> = [0x0008_0004u32, 4, if standard { 0 } else { 2 }]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert!(caps.ends_with(&expected));
+        }
     }
 
     #[test]
@@ -969,22 +1161,47 @@ pub(crate) mod tests {
 
     #[test]
     fn message_channel_rtt_survives_handshake_activation_and_resize() {
-        let mut connector = activated_connector();
-        connector.info.message_channel_id = Some(1006);
-        let request = indication_frame(1002, 1006, &[0, 16, 0, 0, 6, 0, 0, 0, 1, 0]).unwrap();
+        let mut connector = Connector::from_negotiation(
+            ClientConfig::default(),
+            NegotiationResponse {
+                protocol: SecurityProtocol::Hybrid,
+                extended_client_data_supported: true,
+            },
+        )
+        .unwrap();
+        connector.start().unwrap();
+        let connected = connector
+            .advance(&connect_response_with_channels(Some(8), Some(1006)))
+            .unwrap();
+        assert_eq!(connected.packets.len(), 2);
+        let attached = connector
+            .advance(&wire::x224_data(&[0x2e, 0, 0, 0]).unwrap())
+            .unwrap();
+        assert_eq!(
+            attached.packets,
+            [client_info(&connector.config, &connector.info).unwrap()]
+        );
+        let connect_rtt = indication_frame(1002, 1006, &[0, 16, 0, 0, 6, 0, 0, 0, 1, 16]).unwrap();
         let response = wire::mcs_send_data(1001, 1006, &[0, 32, 0, 0, 6, 1, 0, 0, 0, 0]).unwrap();
-        for state in [State::License, State::DemandActive] {
-            connector.state = state;
-            let output = connector.advance(&request).unwrap();
-            assert_eq!(output.packets, std::slice::from_ref(&response));
-            assert!(output.events.is_empty());
-            assert!(output.session.is_none());
-        }
+        assert_eq!(
+            connector.advance(&connect_rtt).unwrap().packets,
+            std::slice::from_ref(&response)
+        );
+        let license = hex("80 00 00 00 ff 03 10 00 07 00 00 00 02 00 00 00 04 00 00 00");
+        let licensed = connector
+            .advance(&indication_frame(1002, 1003, &license).unwrap())
+            .unwrap();
+        assert!(licensed.packets.is_empty());
+        assert_eq!(
+            connector.advance(&connect_rtt).unwrap().packets,
+            std::slice::from_ref(&response)
+        );
         let activation = connector
             .advance(&indication_frame(1002, 1003, &demand_active()).unwrap())
             .unwrap();
         assert!(!activation.packets.is_empty());
         assert!(activation.session.is_none());
+        let request = indication_frame(1002, 1006, &[0, 16, 0, 0, 6, 0, 0, 0, 1, 0]).unwrap();
         assert_eq!(
             connector.advance(&request).unwrap().packets,
             std::slice::from_ref(&response)
@@ -1408,6 +1625,42 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(session.acknowledge_frame(&next.unwrap()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pointer_composition_applies_to_updates_received_before_activation() {
+        for composed in [true, false] {
+            let mut connector =
+                Connector::new(ClientConfig::default(), SecurityProtocol::Hybrid).unwrap();
+            if !composed {
+                connector = connector.with_pointer_composition(false);
+            }
+            let mut connector = license_connector(connector);
+            let activation = connector
+                .advance(&indication_frame(1002, 1003, &demand_active()).unwrap())
+                .unwrap();
+            assert!(activation.session.is_none());
+            // A white 1x1 color pointer at the origin of the black desktop.
+            let shape =
+                hex("00 19 09 14 00 00 00 00 00 00 00 01 00 01 00 02 00 04 00 ff ff ff 00 00 00");
+            let early = connector.advance(&shape).unwrap();
+            assert!(early.session.is_none());
+            let mut finalization = server_share(31, &[1, 0, 0, 0], 1);
+            finalization.extend(server_share(20, &[4, 0, 0, 0, 0, 0, 0, 0], 1));
+            finalization.extend(server_share(20, &[2, 0, 0, 0, 0, 0, 0, 0], 1));
+            finalization.extend(server_share(40, &[0; 8], 1));
+            let active = connector
+                .advance(&indication_frame(1002, 1003, &finalization).unwrap())
+                .unwrap()
+                .session
+                .unwrap();
+            assert!(matches!(
+                active.graphics().pointer().image,
+                crate::graphics::Pointer::Custom(_)
+            ));
+            let expected = if composed { [255; 4] } else { [0, 0, 0, 255] };
+            assert_eq!(&active.graphics().pixels()[..4], &expected);
+        }
     }
 
     #[test]

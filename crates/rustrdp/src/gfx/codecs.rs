@@ -34,7 +34,7 @@ pub(super) fn decode(
             if data.len() != size {
                 return Err(Error::Invalid("uncompressed graphics bitmap length"));
             }
-            surface.put(rect, data, rect.width());
+            surface.put_with(rect, data, rect.width(), copy_rgb);
         }
         3 => {
             rfx.decode(data, |x, y, pixels, regions| {
@@ -50,7 +50,7 @@ pub(super) fn decode(
                     bottom: (top + 64).min(usize::from(rect.bottom)) as u16,
                 };
                 if regions.is_empty() {
-                    put_bgra_tile(surface, tile, left, top, pixels)?;
+                    put_tile(surface, tile, left, top, pixels, copy_rgb)?;
                 }
                 for region in regions {
                     let region = Rect {
@@ -60,7 +60,7 @@ pub(super) fn decode(
                         bottom: rect.top.saturating_add(region.bottom),
                     };
                     if let Some(part) = tile.intersect(region) {
-                        put_bgra_tile(surface, part, left, top, pixels)?;
+                        put_tile(surface, part, left, top, pixels, copy_rgb)?;
                     }
                 }
                 Ok(())
@@ -71,12 +71,16 @@ pub(super) fn decode(
             if pixels.len() != size {
                 return Err(Error::Invalid("ClearCodec bitmap dimensions"));
             }
-            surface.put(rect, &pixels, rect.width());
+            surface.put_with(rect, &pixels, rect.width(), copy_rgb);
         }
         10 => {
-            let pixels =
-                crate::graphics::planar::decode_top_down(data, rect.width(), rect.height())?;
-            surface.put(rect, &pixels, rect.width());
+            crate::graphics::planar::decode_to_surface(
+                data,
+                rect.width(),
+                rect.height(),
+                surface.rows_mut(rect),
+            )?;
+            surface.dirty(rect);
         }
         11 | 14 | 15 => {
             if surface.codecs.avc.is_none() {
@@ -100,15 +104,10 @@ pub(super) fn decode(
         }
         12 => {
             let alpha = super::alpha::decode(data, rect.width() as u16, rect.height() as u16)?;
-            let width = rect.width();
-            let stride = usize::from(surface.width);
-            for (index, value) in alpha.into_iter().enumerate() {
-                let destination = ((usize::from(rect.top) + index / width) * stride
-                    + usize::from(rect.left)
-                    + index % width)
-                    * 4
-                    + 3;
-                surface.pixels[destination] = value;
+            for (pixels, values) in surface.rows_mut(rect).zip(alpha.chunks_exact(rect.width())) {
+                for (pixel, &value) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                    pixel[3] = value;
+                }
             }
             surface.dirty(rect);
         }
@@ -117,32 +116,25 @@ pub(super) fn decode(
     Ok(())
 }
 
-pub(super) fn put_bgra_tile(
+// MS-RDPEGFX 3.3.5.1: WIRE_TO_SURFACE_1 color updates leave the alpha channel in place.
+fn copy_rgb(target: &mut [u8], source: &[u8]) {
+    for (to, from) in target
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(source.as_chunks::<4>().0)
+    {
+        to[..3].copy_from_slice(&from[..3]);
+    }
+}
+
+pub(super) fn put_tile(
     surface: &mut Surface,
     rect: Rect,
     left: usize,
     top: usize,
     pixels: &[u8],
-) -> Result<()> {
-    blit_bgra(
-        &mut surface.pixels,
-        usize::from(surface.width),
-        rect,
-        left,
-        top,
-        pixels,
-    )?;
-    surface.dirty(rect);
-    Ok(())
-}
-
-fn blit_bgra(
-    target: &mut [u8],
-    stride: usize,
-    rect: Rect,
-    left: usize,
-    top: usize,
-    pixels: &[u8],
+    copy_row: impl Fn(&mut [u8], &[u8]),
 ) -> Result<()> {
     if usize::from(rect.left) < left
         || usize::from(rect.top) < top
@@ -152,11 +144,9 @@ fn blit_bgra(
     {
         return Err(Error::Invalid("graphics tile bounds"));
     }
-    let width = rect.width() * 4;
-    for y in rect.top..rect.bottom {
-        let source = ((usize::from(y) - top) * 64 + usize::from(rect.left) - left) * 4;
-        let destination = (usize::from(y) * stride + usize::from(rect.left)) * 4;
-        target[destination..destination + width].copy_from_slice(&pixels[source..source + width]);
+    if rect.width() > 0 && rect.height() > 0 {
+        let source = ((usize::from(rect.top) - top) * 64 + usize::from(rect.left) - left) * 4;
+        surface.put_with(rect, &pixels[source..], 64, copy_row);
     }
     Ok(())
 }

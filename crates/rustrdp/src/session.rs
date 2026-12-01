@@ -1,6 +1,4 @@
 //! Active connection state, Share PDUs and fast-path update reassembly.
-use std::borrow::Cow;
-
 use crate::{
     AudioEvent, AudioToken, ClientConfig, ClipboardContent, ClipboardFile, ClipboardFileRequest,
     ConnectionInfo, Error, Input, Result,
@@ -37,6 +35,25 @@ pub struct GraphicsFrame<'a> {
     pub acknowledgement: Option<FrameToken>,
 }
 
+impl GraphicsFrame<'_> {
+    fn deliver(
+        graphics: &mut Graphics,
+        id: u32,
+        bits_per_pixel: u16,
+        acknowledgement: Option<FrameToken>,
+        callback: &mut FrameCallback<'_>,
+    ) {
+        callback(GraphicsFrame {
+            id,
+            bits_per_pixel,
+            damage: graphics.damage_bounds(),
+            graphics,
+            acknowledgement,
+        });
+        graphics.clear_damage();
+    }
+}
+
 /// Ordered output from a session operation.
 ///
 /// Send protocol packets in order. Render the session's latest framebuffer when
@@ -65,6 +82,8 @@ pub enum Event {
     },
     /// Framebuffer pixels or pointer visibility changed; schedule a redraw.
     GraphicsChanged,
+    /// Deactivate All ended this activation. Discard its unpublished frames.
+    Deactivated,
     /// The server started a logical graphics frame; defer presentation.
     GraphicsFrameBegin {
         /// Server-assigned frame identifier.
@@ -153,7 +172,7 @@ enum State {
 }
 
 struct Fragment {
-    code: u8,
+    update_format: u8,
     bytes: Vec<u8>,
 }
 
@@ -175,8 +194,11 @@ pub struct Session {
     bulk: Option<(BulkCompression, BulkDecoder)>,
     fragment: Option<Fragment>,
     frame_acknowledgements: Acknowledgements,
+    last_display_updates: Option<bool>,
     pub(crate) multitransport: crate::multitransport::State,
     pub(crate) message_channel: connection::MessageChannel,
+    #[cfg(feature = "graphics")]
+    pub(crate) graphics_cache: crate::gfx::BitmapCacheSize,
     #[cfg(feature = "graphics")]
     gfx: Option<crate::gfx::Gfx>,
 }
@@ -203,8 +225,11 @@ impl Session {
         Ok(Self {
             input: SessionInput::new(&info),
             frame_acknowledgements: Acknowledgements::new(info.frame_acknowledgements),
+            last_display_updates: Some(true),
             multitransport: crate::multitransport::State::default(),
             message_channel: connection::MessageChannel::default(),
+            #[cfg(feature = "graphics")]
+            graphics_cache: crate::gfx::BitmapCacheSize::Small,
             graphics: Graphics::new(info.width, info.height, config.limits)?,
             channels: Channels::new(&info.channels, &config, info.vc_chunk_size)?,
             remote_windows: crate::remote_app::Windows::default(),
@@ -290,6 +315,44 @@ impl Session {
     /// error. Keep processing frames during reactivation until [`Event::Resized`].
     pub fn is_active(&self) -> bool {
         matches!(self.state, State::Active)
+    }
+
+    /// Whether the current activation was sent a request to stop graphics output.
+    pub fn display_updates_suppressed(&self) -> bool {
+        self.last_display_updates == Some(false)
+    }
+
+    /// Encode a Suppress Output PDU for an active server that supports it.
+    ///
+    /// Reapply the desired state after activation and after a frame ends. A
+    /// pause waits for an in-progress logical frame to finish. On resumption
+    /// the inclusive rectangle covers the current graphics output.
+    pub fn set_display_updates(&mut self, allow: bool) -> Result<Option<Vec<u8>>> {
+        if self.last_display_updates == Some(allow)
+            || !self.info.suppress_output_supported
+            || !self.is_active()
+            || (!allow && self.graphics_frame_in_progress())
+        {
+            return Ok(None);
+        }
+        let mut data = [0; 12];
+        let payload = if allow {
+            data[0] = 1;
+            data[8..10].copy_from_slice(&(self.graphics.width() - 1).to_le_bytes());
+            data[10..12].copy_from_slice(&(self.graphics.height() - 1).to_le_bytes());
+            &data[..]
+        } else {
+            &data[..4]
+        };
+        let packet = wire::share_data(
+            self.info.user_id,
+            self.info.io_channel_id,
+            self.info.share_id,
+            35,
+            payload,
+        )?;
+        self.last_display_updates = Some(allow);
+        Ok(Some(packet))
     }
 
     /// Process one complete decrypted TPKT or fast-path frame in network order.
@@ -384,12 +447,16 @@ impl Session {
                     let mut header = Reader::new(data);
                     let length = header.u32_le()? as usize;
                     let flags = header.u32_le()?;
-                    let payload = self.bulk_payload((flags >> 16) as u8, header.remaining())?;
+                    let payload = Self::bulk_payload(
+                        &mut self.bulk,
+                        (flags >> 16) as u8,
+                        header.remaining(),
+                    )?;
                     let actions = self.channels.receive_parts(
                         channel,
                         length,
                         flags & !0x00ff_0000,
-                        &payload,
+                        payload,
                     )?;
                     self.channel_events_with_frames(actions, &mut events, on_frame)?;
                 }
@@ -426,7 +493,7 @@ impl Session {
     /// servers to interpret it as acknowledgement of all in-flight frames,
     /// including newer frames. This engine never synthesizes that special ID.
     pub fn acknowledge_frame(&mut self, token: &FrameToken) -> Result<Vec<Event>> {
-        self.acknowledge_completed_frame(token, true)
+        self.acknowledge_completed_frame(frames::Consumed::Presented(token))
     }
 
     /// Acknowledge completed graphics pipeline frames after copying their mapped
@@ -434,13 +501,19 @@ impl Session {
     /// require a monitor refresh. Legacy Surface frames remain pending until
     /// [`Self::acknowledge_frame`] confirms presentation (MS-RDPRFX 2.2.3.1).
     pub fn acknowledge_graphics_output(&mut self, token: &FrameToken) -> Result<Vec<Event>> {
-        self.acknowledge_completed_frame(token, false)
+        self.acknowledge_completed_frame(frames::Consumed::CopiedThrough(token))
+    }
+
+    /// Acknowledge every pending graphics pipeline frame of the active desktop.
+    /// Call after copying all completed GFX output, including frames received
+    /// during activation. Legacy Surface receipts still require presentation.
+    pub fn acknowledge_all_graphics_output(&mut self) -> Result<Vec<Event>> {
+        self.acknowledge_completed_frame(frames::Consumed::AllCopied)
     }
 
     fn acknowledge_completed_frame(
         &mut self,
-        token: &FrameToken,
-        presented: bool,
+        consumed: frames::Consumed<'_>,
     ) -> Result<Vec<Event>> {
         if !self.is_active() {
             return Ok(Vec::new());
@@ -449,7 +522,7 @@ impl Session {
         #[cfg(feature = "graphics")]
         let channels = &mut self.channels;
         self.frame_acknowledgements
-            .acknowledge_with(token, presented, |id, kind| match kind {
+            .acknowledge_with(consumed, |id, kind| match kind {
                 frames::Acknowledgement::Legacy => Ok(vec![Event::Send(wire::share_data(
                     info.user_id,
                     info.io_channel_id,
@@ -792,8 +865,11 @@ impl Session {
                 ChannelEvent::DisplayReady => {} // Channels sends any pending latest size itself.
                 #[cfg(feature = "graphics")]
                 ChannelEvent::GraphicsOpened => {
-                    let gfx =
-                        crate::gfx::Gfx::new(self.config.limits, self.config.allow_lossy_bitmaps);
+                    let gfx = crate::gfx::Gfx::new(
+                        self.config.limits,
+                        self.config.allow_lossy_bitmaps,
+                        self.graphics_cache,
+                    );
                     let actions = self.channels.send_graphics(gfx.capabilities())?;
                     self.gfx = Some(gfx);
                     self.channel_events(actions, events)?;
@@ -856,9 +932,15 @@ impl Session {
                     gfx.deactivate();
                 }
                 self.state = State::Deactivated;
+                if self.last_display_updates == Some(false) {
+                    // The new activation may require either a pause or an
+                    // explicit resume if visibility changed during activation.
+                    self.last_display_updates = None;
+                }
                 self.graphics.cancel_frame();
                 self.frame_acknowledgements.reset(false);
                 self.fragment = None;
+                events.push(Event::Deactivated);
                 Ok(false)
             }
             7 => self.share_data(reader.remaining(), events),
@@ -890,19 +972,6 @@ impl Session {
         Ok(events)
     }
 
-    fn window_orders(&mut self, data: &[u8], slow: bool, events: &mut Vec<Event>) -> Result<bool> {
-        if self.config.remote_app.is_none() {
-            return Err(Error::Unsupported("drawing orders"));
-        }
-        events.extend(
-            self.remote_windows
-                .receive(data, slow)?
-                .into_iter()
-                .map(Event::RemoteApp),
-        );
-        Ok(false)
-    }
-
     fn share_data(&mut self, data: &[u8], events: &mut Vec<Event>) -> Result<bool> {
         let mut reader = Reader::new(data);
         let share_id = reader.u32_le()?;
@@ -916,14 +985,14 @@ impl Session {
         if compression & 0x20 != 0 && compressed_length != data.len() + 6 {
             return Err(Error::Invalid("compressed Share Data length"));
         }
-        let payload = self.bulk_payload(compression, reader.remaining())?;
+        let payload = Self::bulk_payload(&mut self.bulk, compression, reader.remaining())?;
         if payload.len().saturating_add(18) > self.config.limits.max_pdu {
             return Err(Error::Limit("Share Data payload"));
         }
         if let State::Activating(finalizer) = &mut self.state
             && matches!(kind, 20 | 31 | 38 | 40 | 47 | 54 | 55)
         {
-            if finalizer.advance_data(share_id, kind, &payload)? {
+            if finalizer.advance_data(share_id, kind, payload)? {
                 self.state = State::Active;
                 events.extend(
                     self.input
@@ -939,14 +1008,21 @@ impl Session {
             }
             return Ok(false);
         }
-        let payload = payload.as_ref();
         let mut reader = Reader::new(payload);
         if matches!(kind, 2 | 27) && matches!(self.state, State::Deactivated) {
             return Err(Error::Invalid("graphics before activation"));
         }
         match kind {
             2 => match reader.u16_le()? {
-                0 => self.window_orders(reader.remaining(), true, events),
+                0 => window_orders(
+                    self.config
+                        .remote_app
+                        .is_some()
+                        .then_some(&mut self.remote_windows),
+                    reader.remaining(),
+                    true,
+                    events,
+                ),
                 1 => self.graphics.bitmap_update(payload),
                 2 => self.graphics.palette_update(payload),
                 3 => {
@@ -954,7 +1030,9 @@ impl Session {
                     reader.finish()?;
                     Ok(false)
                 }
-                _ => Err(Error::Invalid("graphics update type")),
+                // MS-RDPBCGR 3.2.5.9.1: ignore an unknown slow-path update.
+                // Its enclosing Share Data PDU already delimits the payload.
+                _ => Ok(false),
             },
             27 => {
                 let kind = reader.u16_le()?;
@@ -1025,18 +1103,21 @@ impl Session {
         }
     }
 
-    fn bulk_payload<'a>(&mut self, flags: u8, payload: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    fn bulk_payload<'a>(
+        bulk: &'a mut Option<(BulkCompression, BulkDecoder)>,
+        flags: u8,
+        payload: &'a [u8],
+    ) -> Result<&'a [u8]> {
         if flags == 0 {
-            return Ok(Cow::Borrowed(payload));
+            return Ok(payload);
         }
-        let (maximum, decoder) = self
-            .bulk
+        let (maximum, decoder) = bulk
             .as_mut()
             .ok_or(Error::Unsupported("unnegotiated bulk compression"))?;
         if flags & 15 > *maximum as u8 {
             return Err(Error::Unsupported("unnegotiated bulk compression package"));
         }
-        decoder.decode(flags, payload)
+        decoder.decode_borrowed(flags, payload)
     }
 
     fn fast_path(
@@ -1052,9 +1133,22 @@ impl Session {
             .limits
             .max_pdu
             .min(self.config.limits.max_bitmap_bytes);
+        let mut output = FastPathOutput {
+            graphics: &mut self.graphics,
+            info: &self.info,
+            frame_acknowledgements: &mut self.frame_acknowledgements,
+            windows: self
+                .config
+                .remote_app
+                .is_some()
+                .then_some(&mut self.remote_windows),
+        };
         while !reader.is_empty() {
             let header = reader.u8()?;
             let code = header & 15;
+            // MS-RDPBCGR 3.2.5.9.3.1: only the fragmentation bits may vary
+            // within updateHeader. Each fragment still has its own compressionFlags.
+            let update_format = header & !0x30;
             let fragmentation = (header >> 4) & 3;
             let compression = match header >> 6 {
                 0 => 0,
@@ -1062,13 +1156,14 @@ impl Session {
                 _ => return Err(Error::Invalid("fast-path compression field")),
             };
             let size = usize::from(reader.u16_le()?);
-            let payload = self.bulk_payload(compression, reader.take(size)?)?;
-            match fragmentation {
+            let payload = Self::bulk_payload(&mut self.bulk, compression, reader.take(size)?)?;
+            let assembled;
+            let update = match fragmentation {
                 0 => {
                     if self.fragment.is_some() {
                         return Err(Error::Invalid("interrupted fast-path fragments"));
                     }
-                    changed |= self.graphics_update(code, &payload, events, on_frame)?;
+                    payload
                 }
                 2 => {
                     if self.fragment.is_some() {
@@ -1078,37 +1173,66 @@ impl Session {
                         return Err(Error::Limit("graphics fragments"));
                     }
                     self.fragment = Some(Fragment {
-                        code,
-                        bytes: payload.into_owned(),
+                        update_format,
+                        bytes: payload.to_vec(),
                     });
+                    continue;
                 }
                 1 | 3 => {
                     let fragment = self
                         .fragment
                         .as_mut()
                         .ok_or(Error::Invalid("missing first fast-path fragment"))?;
-                    if fragment.code != code {
-                        return Err(Error::Invalid("fast-path fragment type"));
+                    if fragment.update_format != update_format {
+                        return Err(Error::Invalid("inconsistent fast-path fragment header"));
                     }
                     if fragment.bytes.len().saturating_add(payload.len()) > fragment_limit {
                         return Err(Error::Limit("graphics fragments"));
                     }
-                    fragment.bytes.extend_from_slice(&payload);
-                    if fragmentation == 1 {
-                        let fragment = self
-                            .fragment
-                            .take()
-                            .ok_or(Error::Invalid("graphics fragment state"))?;
-                        changed |= self.graphics_update(code, &fragment.bytes, events, on_frame)?;
+                    fragment.bytes.extend_from_slice(payload);
+                    if fragmentation == 3 {
+                        continue;
                     }
+                    assembled = self
+                        .fragment
+                        .take()
+                        .ok_or(Error::Invalid("graphics fragment state"))?;
+                    &assembled.bytes
                 }
                 _ => return Err(Error::Invalid("fast-path fragmentation")),
-            }
+            };
+            changed |= output.apply(code, update, events, on_frame)?;
         }
         Ok(changed)
     }
+}
 
-    fn graphics_update(
+fn window_orders(
+    windows: Option<&mut crate::remote_app::Windows>,
+    data: &[u8],
+    slow: bool,
+    events: &mut Vec<Event>,
+) -> Result<bool> {
+    let windows = windows.ok_or(Error::Unsupported("drawing orders"))?;
+    events.extend(
+        windows
+            .receive(data, slow)?
+            .into_iter()
+            .map(Event::RemoteApp),
+    );
+    Ok(false)
+}
+
+// Keep the output state independent of the MPPC history borrowed by an update.
+struct FastPathOutput<'a> {
+    graphics: &'a mut Graphics,
+    info: &'a ConnectionInfo,
+    frame_acknowledgements: &'a mut Acknowledgements,
+    windows: Option<&'a mut crate::remote_app::Windows>,
+}
+
+impl FastPathOutput<'_> {
+    fn apply(
         &mut self,
         code: u8,
         data: &[u8],
@@ -1116,7 +1240,7 @@ impl Session {
         on_frame: &mut Option<&mut FrameCallback<'_>>,
     ) -> Result<bool> {
         let pointer = match code {
-            0 => return self.window_orders(data, false, events),
+            0 => return window_orders(self.windows.as_deref_mut(), data, false, events),
             1 => return self.graphics.bitmap_update(data),
             2 => return self.graphics.palette_update(data),
             3 => {
@@ -1124,7 +1248,6 @@ impl Session {
                 return Ok(false);
             }
             4 => {
-                let acknowledgements = &mut self.frame_acknowledgements;
                 let bits_per_pixel = self.info.color_depth;
                 let mut on_marker = |marker, graphics: &mut Graphics| {
                     match marker {
@@ -1132,16 +1255,15 @@ impl Session {
                             events.push(Event::GraphicsFrameBegin { frame_id });
                         }
                         FrameMarker::End(frame_id) => {
-                            let acknowledgement = acknowledgements.complete(frame_id)?;
+                            let acknowledgement = self.frame_acknowledgements.complete(frame_id)?;
                             if let Some(callback) = on_frame.as_deref_mut() {
-                                let damage = graphics.take_damage();
-                                callback(GraphicsFrame {
-                                    id: frame_id,
-                                    bits_per_pixel,
+                                GraphicsFrame::deliver(
                                     graphics,
-                                    damage,
-                                    acknowledgement: acknowledgement.clone(),
-                                });
+                                    frame_id,
+                                    bits_per_pixel,
+                                    acknowledgement.clone(),
+                                    callback,
+                                );
                             }
                             events.push(Event::GraphicsFrameEnd {
                                 frame_id,
@@ -1290,6 +1412,46 @@ mod tests {
     }
 
     #[test]
+    fn reactivation_reconciles_hidden_or_restored_desktops_after_finalization() {
+        for visible in [false, true] {
+            let mut session = session();
+            session.info.suppress_output_supported = true;
+            assert!(session.set_display_updates(false).unwrap().is_some());
+            let deactivate = wire::share_control(1002, 6, &[1, 0, 0, 0, 0, 0]).unwrap();
+            session.process(&share_packet(&deactivate)).unwrap();
+            assert!(session.set_display_updates(visible).unwrap().is_none());
+            let mut demand = crate::connection::tests::demand_active();
+            let bitmap = demand
+                .windows(4)
+                .position(|cap| cap == [2, 0, 28, 0])
+                .unwrap();
+            demand[bitmap + 12..bitmap + 16].copy_from_slice(&[11, 0, 9, 0]);
+            session.process(&share_packet(&demand)).unwrap();
+            for (kind, body) in [
+                (31, vec![1, 0, 0, 0]),
+                (20, vec![4, 0, 0, 0, 0, 0, 0, 0]),
+                (20, vec![2, 0, 0, 0, 0, 0, 0, 0]),
+                (40, vec![0; 8]),
+            ] {
+                assert!(session.set_display_updates(visible).unwrap().is_none());
+                session.process(&slow(kind, &body)).unwrap();
+            }
+            assert!(session.is_active());
+            let desired: &[u8] = if visible {
+                &[1, 0, 0, 0, 0, 0, 0, 0, 10, 0, 8, 0]
+            } else {
+                &[0; 4]
+            };
+            let expected = wire::share_data(1001, 1003, 1, 35, desired).unwrap();
+            assert_eq!(
+                session.set_display_updates(visible).unwrap(),
+                Some(expected)
+            );
+            assert_eq!(session.set_display_updates(visible).unwrap(), None);
+        }
+    }
+
+    #[test]
     fn deactivation_defers_releases_until_reactivation_with_negotiated_input_format() {
         for fastpath in [false, true] {
             let mut session = session();
@@ -1322,11 +1484,9 @@ mod tests {
             // before Deactivate All invalidates the writer's queued generation.
             let pending = input.encode(Input::ReleaseAll).unwrap().unwrap();
             let deactivate = wire::share_control(1002, 6, &[1, 0, 0, 0, 0, 0]).unwrap();
-            assert!(
-                session
-                    .process(&share_packet(&deactivate))
-                    .unwrap()
-                    .is_empty()
+            assert_eq!(
+                session.process(&share_packet(&deactivate)).unwrap(),
+                [Event::Deactivated]
             );
             assert!(!pending.generation.is_valid());
             session.resume_input();
@@ -1483,6 +1643,7 @@ mod tests {
             surface_commands: 0,
             nscodec: false,
             frame_acknowledgements: false,
+            suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
         };
@@ -1702,6 +1863,7 @@ mod tests {
         let mut observed = Vec::new();
         let events = session
             .process_with_frames(&fast(&[(4, &surface)]), |frame| {
+                assert_eq!(frame.graphics.damage_regions(), frame.damage.as_slice());
                 observed.push((
                     frame.id,
                     frame.graphics.pixels()[..4].to_vec(),
@@ -1739,6 +1901,7 @@ mod tests {
         let end = fast(&[(4, &surface_marker(1, 2))]);
         session
             .process_with_frames(&end, |frame| {
+                assert_eq!(frame.graphics.damage_regions(), frame.damage.as_slice());
                 observed.push((
                     frame.id,
                     frame.graphics.pixels()[..4].to_vec(),
@@ -1941,13 +2104,33 @@ mod tests {
         packet
     }
 
-    #[test]
-    fn bitmap_payload_format_is_shared_by_both_transports() {
+    fn single_pixel_bitmap() -> Vec<u8> {
         let mut payload = Vec::new();
         for field in [1_u16, 1, 0, 0, 0, 0, 1, 1, 24, 0, 4] {
             payload.extend_from_slice(&field.to_le_bytes());
         }
         payload.extend_from_slice(&[1, 2, 3, 0]);
+        payload
+    }
+
+    #[test]
+    fn unknown_slow_path_graphics_update_allows_the_following_bitmap_to_render() {
+        let mut session = session();
+        let unknown = slow(2, &[0x77, 0x77, 0xaa, 0xbb]);
+        let bitmap = slow(2, &single_pixel_bitmap());
+        let mut shares = wire::mcs_indication(&unknown).unwrap().2.to_vec();
+        shares.extend_from_slice(wire::mcs_indication(&bitmap).unwrap().2);
+        assert_eq!(
+            session.process(&share_packet(&shares)).unwrap(),
+            [Event::GraphicsChanged]
+        );
+        assert_eq!(&session.graphics().pixels()[..4], &[1, 2, 3, 255]);
+        assert!(session.is_active());
+    }
+
+    #[test]
+    fn bitmap_payload_format_is_shared_by_both_transports() {
+        let payload = single_pixel_bitmap();
         for packet in [fast(&[(1, &payload)]), slow(2, &payload)] {
             let mut session = session();
             assert_eq!(session.process(&packet).unwrap(), [Event::GraphicsChanged]);
@@ -2150,6 +2333,42 @@ mod tests {
             .unwrap();
         assert!(session.fragment.is_none());
         assert!(session.is_active());
+    }
+
+    #[test]
+    fn graphics_updates_read_bulk_history_without_intermediate_packet_copies() {
+        let mut session = bulk_session(Some(BulkCompression::Rdp5));
+        session
+            .process(&compressed_slow(27, 0x61, &[3, 0, 0, 0, 0, 0, 1, 0]))
+            .unwrap();
+        assert_eq!(session.graphics().pointer_position(), (0, 1));
+        session
+            .process(&compressed_fast(8, 0x21, &[1, 0, 1, 0]))
+            .unwrap();
+        assert_eq!(session.graphics().pointer_position(), (1, 1));
+        session.process(&compressed_fast(0x28, 0x21, &[1])).unwrap();
+        session.process(&compressed_fast(0x38, 0, &[0])).unwrap();
+        session
+            .process(&compressed_fast(0x18, 0x21, &[0, 0]))
+            .unwrap();
+        assert_eq!(session.graphics().pointer_position(), (1, 0));
+        assert_eq!(session.bulk.as_ref().unwrap().1.owned_packets, 0);
+    }
+
+    #[test]
+    fn fast_fragments_require_consistent_compression_header_presence() {
+        for (first, last) in [
+            (fast(&[(0x28, &[1, 0])]), compressed_fast(0x18, 0, &[0, 0])),
+            (compressed_fast(0x28, 0, &[1, 0]), fast(&[(0x18, &[0, 0])])),
+        ] {
+            let mut session = bulk_session(Some(BulkCompression::Rdp5));
+            session.process(&first).unwrap();
+            assert_eq!(
+                session.process(&last).unwrap_err(),
+                Error::Invalid("inconsistent fast-path fragment header")
+            );
+            assert_eq!(session.graphics().pointer_position(), (0, 0));
+        }
     }
 
     #[test]

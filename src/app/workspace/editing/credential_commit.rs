@@ -1,7 +1,7 @@
 use crate::app::forms::CredentialChange;
 use rustterm::config::{
-    AppConfig, AppPaths, ConfigError, CredentialRef, CredentialStore, ProcessCredentialStore, Uuid,
-    credentials::CredentialError,
+    AppConfig, AppPaths, ConfigError, CredentialRef, CredentialStore, ProcessCredentialStore,
+    Secret, Uuid, credentials::CredentialError,
 };
 use rustterm::i18n::messages as i18n_key;
 
@@ -26,15 +26,21 @@ impl SaveError {
     }
 }
 
+pub(super) struct ProfileCredentials {
+    pub id: Uuid,
+    pub destination: CredentialChange,
+    pub vpn_password: Option<Secret>,
+}
+
 pub(super) struct SaveOutcome {
     pub config: AppConfig,
     pub result: Result<(), SaveError>,
-    pub unused_credential: Option<CredentialRef>,
+    pub unused_credentials: Vec<CredentialRef>,
 }
 
 pub(super) fn save(
     config: AppConfig,
-    credential: Option<(Uuid, CredentialChange)>,
+    credential: Option<ProfileCredentials>,
     paths: &AppPaths,
 ) -> SaveOutcome {
     commit(
@@ -47,19 +53,26 @@ pub(super) fn save(
 
 fn commit(
     mut config: AppConfig,
-    credential: Option<(Uuid, CredentialChange)>,
+    credential: Option<ProfileCredentials>,
     store: &impl CredentialStore,
     save_config: impl FnOnce(&AppConfig) -> Result<(), ConfigError>,
 ) -> SaveOutcome {
-    let mut created = None;
+    let mut created = Vec::new();
+    let mut save_secret = |secret: Secret| -> Result<CredentialRef, SaveError> {
+        let reference = CredentialRef::new();
+        // Even an uncertain write may have created a vault entry.
+        created.push(reference);
+        store.set(reference, &secret)?;
+        Ok(reference)
+    };
     let result = (|| {
-        if let Some((id, change)) = credential {
+        if let Some(changes) = credential {
             let profile = config
                 .profiles
                 .iter_mut()
-                .find(|profile| profile.id == id)
+                .find(|profile| profile.id == changes.id)
                 .ok_or(SaveError::InvalidTarget)?;
-            match change {
+            match changes.destination {
                 CredentialChange::Keep => {}
                 CredentialChange::Remove => {
                     if !profile.connection.set_credential(None) {
@@ -67,16 +80,18 @@ fn commit(
                     }
                 }
                 CredentialChange::Store(secret) => {
-                    let reference = CredentialRef::new();
-                    let mut connection = profile.connection.clone();
-                    if !connection.set_credential(Some(reference)) {
+                    let reference = save_secret(secret)?;
+                    if !profile.connection.set_credential(Some(reference)) {
                         return Err(SaveError::InvalidTarget);
                     }
-                    created = Some(reference);
-                    // Never overwrite the old entry: a failed config commit must leave it usable.
-                    store.set(reference, &secret)?;
-                    profile.connection = connection;
                 }
+            }
+            if let Some(password) = changes.vpn_password {
+                let gateway = profile
+                    .connection
+                    .vpn_gateway_mut()
+                    .ok_or(SaveError::InvalidTarget)?;
+                gateway.credential = Some(save_secret(password)?);
             }
         }
         save_config(&config).map_err(SaveError::from)
@@ -87,7 +102,7 @@ fn commit(
     SaveOutcome {
         config,
         result,
-        unused_credential: (!committed).then_some(created).flatten(),
+        unused_credentials: if committed { Vec::new() } else { created },
     }
 }
 
@@ -159,14 +174,48 @@ mod tests {
     }
 
     #[test]
+    fn destination_and_gateway_passwords_commit_together_under_distinct_references() {
+        let (mut config, id, _, vault) = fixture();
+        let rustterm::config::Connection::Ssh(ssh) = &mut config.profiles[0].connection else {
+            panic!("fixture is SSH");
+        };
+        ssh.vpn = Some(rustterm::config::CstpGateway {
+            url: "https://vpn.example".into(),
+            username: "vpn-user".into(),
+            credential: None,
+        });
+        let outcome = commit(
+            config,
+            Some(ProfileCredentials {
+                id,
+                destination: CredentialChange::Store(Secret::new("destination".into())),
+                vpn_password: Some(Secret::new("gateway".into())),
+            }),
+            &vault,
+            |candidate| {
+                let connection = &candidate.profiles[0].connection;
+                let target = connection.credential_ref().unwrap();
+                let gateway = connection.vpn_gateway().unwrap().credential.unwrap();
+                assert_ne!(target, gateway);
+                assert_eq!(vault.get(target).unwrap().expose(), "destination");
+                assert_eq!(vault.get(gateway).unwrap().expose(), "gateway");
+                Err(ConfigError::Io(std::io::Error::other("rollback")))
+            },
+        );
+        assert!(outcome.result.is_err());
+        assert_eq!(outcome.unused_credentials.len(), 2);
+    }
+
+    #[test]
     fn new_password_exists_before_config_commit_without_overwriting_previous_entry() {
         let (config, id, previous, vault) = fixture();
         let outcome = commit(
             config,
-            Some((
+            Some(ProfileCredentials {
                 id,
-                CredentialChange::Store(Secret::new("new password".into())),
-            )),
+                destination: CredentialChange::Store(Secret::new("new password".into())),
+                vpn_password: None,
+            }),
             &vault,
             |candidate| {
                 let reference = candidate.profiles[0].connection.credential_ref().unwrap();
@@ -177,7 +226,7 @@ mod tests {
             },
         );
         assert!(outcome.result.is_ok());
-        assert!(outcome.unused_credential.is_none());
+        assert!(outcome.unused_credentials.is_empty());
         assert_eq!(vault.entries.borrow().len(), 2);
     }
 
@@ -188,10 +237,11 @@ mod tests {
             vault.fail_write = stage == 0;
             let outcome = commit(
                 config,
-                Some((
+                Some(ProfileCredentials {
                     id,
-                    CredentialChange::Store(Secret::new("new password".into())),
-                )),
+                    destination: CredentialChange::Store(Secret::new("new password".into())),
+                    vpn_password: None,
+                }),
                 &vault,
                 |_| {
                     assert_ne!(
@@ -210,14 +260,14 @@ mod tests {
             assert_eq!(vault.get(previous).unwrap().expose(), "previous password");
             if stage == 2 {
                 assert!(outcome.result.unwrap_err().was_committed());
-                assert!(outcome.unused_credential.is_none());
+                assert!(outcome.unused_credentials.is_empty());
                 let reference = outcome.config.profiles[0]
                     .connection
                     .credential_ref()
                     .unwrap();
                 assert_eq!(vault.get(reference).unwrap().expose(), "new password");
             } else {
-                let reference = outcome.unused_credential.unwrap();
+                let reference = outcome.unused_credentials[0];
                 assert_ne!(reference, previous);
                 vault.delete(reference).unwrap();
                 assert_eq!(vault.entries.borrow().len(), 1);
@@ -234,15 +284,24 @@ mod tests {
             } else {
                 CredentialChange::Keep
             };
-            let outcome = commit(config, Some((id, change)), &vault, |candidate| {
-                assert_eq!(
-                    candidate.profiles[0].connection.credential_ref(),
-                    (!remove).then_some(previous)
-                );
-                Ok(())
-            });
+            let outcome = commit(
+                config,
+                Some(ProfileCredentials {
+                    id,
+                    destination: change,
+                    vpn_password: None,
+                }),
+                &vault,
+                |candidate| {
+                    assert_eq!(
+                        candidate.profiles[0].connection.credential_ref(),
+                        (!remove).then_some(previous)
+                    );
+                    Ok(())
+                },
+            );
             assert!(outcome.result.is_ok());
-            assert!(outcome.unused_credential.is_none());
+            assert!(outcome.unused_credentials.is_empty());
             assert_eq!(vault.entries.borrow().len(), 1);
         }
     }

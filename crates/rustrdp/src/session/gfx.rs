@@ -17,20 +17,13 @@ impl Session {
         let info = &mut self.info;
         let input = &self.input;
         let acknowledgements = &mut self.frame_acknowledgements;
-        gfx.receive(data, &mut self.graphics, |event, graphics| {
+        let output_changed = gfx.receive(data, &mut self.graphics, |event, graphics| {
             match event {
                 FrameEvent::Begin(frame_id) => events.push(Event::GraphicsFrameBegin { frame_id }),
                 FrameEvent::End { id, total } => {
                     let acknowledgement = Some(acknowledgements.complete_graphics(id, total)?);
                     if let Some(callback) = on_frame.as_deref_mut() {
-                        let damage = graphics.take_damage();
-                        callback(GraphicsFrame {
-                            id,
-                            bits_per_pixel: 32,
-                            graphics,
-                            damage,
-                            acknowledgement: acknowledgement.clone(),
-                        });
+                        GraphicsFrame::deliver(graphics, id, 32, acknowledgement.clone(), callback);
                     }
                     events.push(Event::GraphicsFrameEnd {
                         frame_id: id,
@@ -47,7 +40,9 @@ impl Session {
             }
             Ok(())
         })?;
-        events.push(Event::GraphicsChanged);
+        if output_changed {
+            events.push(Event::GraphicsChanged);
+        }
         Ok(())
     }
 }

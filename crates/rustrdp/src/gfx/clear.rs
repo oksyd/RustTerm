@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::alpha::run_length;
 use crate::{Error, Result, wire::Reader};
 
@@ -27,7 +29,7 @@ impl Decoder {
         }
     }
 
-    pub fn decode(&mut self, data: &[u8], width: u16, height: u16) -> Result<Vec<u8>> {
+    pub fn decode(&mut self, data: &[u8], width: u16, height: u16) -> Result<Cow<'_, [u8]>> {
         let width = usize::from(width);
         let height = usize::from(height);
         let count = width * height;
@@ -56,13 +58,13 @@ impl Decoder {
             self.next_bar = 0;
             self.next_short = 0;
         }
-        let pixels = if flags & 2 != 0 {
+        let pixels: Cow<'_, [u8]> = if flags & 2 != 0 {
             input.finish()?;
             let stored = glyph
-                .and_then(|i| self.glyphs[i].as_ref())
+                .and_then(|i| self.glyphs[i].as_deref())
                 .filter(|pixels| pixels.len() == size)
                 .ok_or(Error::Invalid("ClearCodec glyph cache miss"))?;
-            stored.to_vec()
+            Cow::Borrowed(stored)
         } else {
             let residual_size = input.u32_le()? as usize;
             let bands_size = input.u32_le()? as usize;
@@ -83,9 +85,10 @@ impl Decoder {
             self.decode_bands(bands, &mut pixels, width, height)?;
             decode_subcodecs(subcodecs, &mut pixels, width, height)?;
             if let Some(index) = glyph {
-                self.glyphs[index] = Some(pixels.clone().into_boxed_slice());
+                Cow::Borrowed(self.glyphs[index].insert(pixels.into_boxed_slice()))
+            } else {
+                Cow::Owned(pixels)
             }
-            pixels
         };
         self.sequence = self.sequence.wrapping_add(1);
         Ok(pixels)
@@ -211,7 +214,14 @@ fn decode_subcodecs(data: &[u8], pixels: &mut [u8], width: usize, height: usize)
                     .flat_map(|p| [p[0], p[1], p[2], 255])
                     .collect()
             }
-            1 => crate::graphics::nscodec::decode_top_down(data, w, h)?,
+            1 => {
+                let planes = crate::graphics::nscodec::Planes::parse(data, w, h)?;
+                for row in 0..h {
+                    let start = (y + row) * width + x;
+                    planes.write_row(row, &mut pixels.as_chunks_mut::<4>().0[start..start + w]);
+                }
+                continue;
+            }
             2 => decode_rlex(data, w * h)?,
             _ => return Err(Error::Invalid("ClearCodec subcodec identifier")),
         };
@@ -321,8 +331,14 @@ mod tests {
         decoder.sequence = 255;
         let first = composite(1, 255, 17, &[9, 8, 7, 2], &[], &[]);
         let expected = vec![9, 8, 7, 255, 9, 8, 7, 255];
-        assert_eq!(decoder.decode(&first, 2, 1).unwrap(), expected);
-        assert_eq!(decoder.decode(&[7, 0, 17, 0], 2, 1).unwrap(), expected);
+        let stored = decoder.decode(&first, 2, 1).unwrap();
+        assert_eq!(stored, expected);
+        let address = stored.as_ptr();
+        assert_eq!(decoder.glyphs[17].as_ref().unwrap().as_ptr(), address);
+        // A hit may reuse the pixels for a differently shaped rectangle of equal area.
+        let hit = decoder.decode(&[7, 0, 17, 0], 1, 2).unwrap();
+        assert_eq!(hit, expected);
+        assert_eq!(hit.as_ptr(), address);
         assert!(decoder.decode(&[3, 1, 17, 0], 3, 1).is_err());
         assert!(decoder.decode(&[3, 2, 17, 0], 2, 1).is_err());
     }
@@ -349,7 +365,8 @@ mod tests {
         assert_eq!(
             decoder
                 .decode(&composite(0, 1, 0, &[], &next, &[]), 1, 3)
-                .unwrap(),
+                .unwrap()
+                .as_ref(),
             [1, 2, 3, 255, 10, 20, 30, 255, 10, 20, 30, 255]
         );
         let wrong_height = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 128];
@@ -381,7 +398,7 @@ mod tests {
         let sub = [1, 0, 0, 0, 1, 0, 1, 0, 3, 0, 0, 0, 0, 4, 5, 6];
         let packet = composite(0, 0, 0, &[9, 8, 7, 2], &[], &sub);
         assert_eq!(
-            Decoder::new().decode(&packet, 2, 1).unwrap(),
+            Decoder::new().decode(&packet, 2, 1).unwrap().as_ref(),
             [9, 8, 7, 255, 4, 5, 6, 255]
         );
         for length in 0..packet.len() {

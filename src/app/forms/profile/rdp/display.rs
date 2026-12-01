@@ -97,6 +97,7 @@ impl ProfileForm {
             };
             (!self.rdp.clear_certificate
                 && settings.ssh_profile == self.ssh_profile
+                && settings.vpn == self.vpn_config(std::slice::from_ref(profile), cx)
                 && settings.host == self.fields.get(i18n_key::WORKSPACE_HOST, cx)
                 && self
                     .fields

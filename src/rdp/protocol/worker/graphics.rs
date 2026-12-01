@@ -1,17 +1,44 @@
 use super::*;
 
+impl Graphics<'_> {
+    fn publish(&mut self, mut frame: RdpFrame, started: Instant) {
+        *self.sequence = self.sequence.wrapping_add(1);
+        frame.sequence = *self.sequence;
+        frame.published_at = std::time::Instant::now();
+        *self.presentation.lock().unwrap_or_else(|e| e.into_inner()) =
+            frame.acknowledgement.clone();
+        self.frames.send_replace(Some(Arc::new(frame)));
+        self.clock.published(started);
+    }
+}
+
 impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
     pub(super) async fn publish_frame(&mut self) -> Result<Step> {
         let started = Instant::now();
-        let mut frame = if !self.session.graphics_frame_in_progress() {
-            // Include legacy updates or local cursor changes after END.
-            // The snapshot cache shares all unchanged completed tiles.
-            self.graphics.completed = None;
-            let mut frame = self.graphics.snapshot.capture(&mut self.session)?;
-            frame.acknowledgement = self.graphics.acknowledgement.clone();
+        let frame = if !self.session.graphics_frame_in_progress() {
+            let skip_identical_damage = self.graphics.separate_pointer
+                && self
+                    .graphics
+                    .frames
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|visible| {
+                        visible.acknowledgement == self.graphics.acknowledgement
+                    });
+            let frame = self.graphics.snapshot.capture(
+                &mut self.session,
+                self.graphics.completed.take(),
+                skip_identical_damage,
+            )?;
             let elapsed = started.elapsed();
             self.performance.snapshot_time += elapsed;
             self.performance.max_snapshot_time = self.performance.max_snapshot_time.max(elapsed);
+            let Some(mut frame) = frame else {
+                // A repeated unmarked bitmap did not use a presentation slot.
+                self.graphics.clock.suspend();
+                return Ok(Step::Skip);
+            };
+            frame.acknowledgement = self.graphics.acknowledgement.clone();
             frame
         } else if let Some(frame) = self.graphics.completed.take() {
             frame
@@ -19,16 +46,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             self.graphics.clock.suspend();
             return Ok(Step::Skip);
         };
-        *self.graphics.sequence = self.graphics.sequence.wrapping_add(1);
-        frame.sequence = *self.graphics.sequence;
-        frame.published_at = std::time::Instant::now();
-        *self
-            .graphics
-            .presentation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = frame.acknowledgement.clone();
-        self.graphics.frames.send_replace(Some(Arc::new(frame)));
-        self.graphics.clock.published(started);
+        self.graphics.publish(frame, started);
         self.performance.frames += 1;
         Ok(Step::Skip)
     }
@@ -80,32 +98,43 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             let started = Instant::now();
             let mut snapshot_time = Duration::ZERO;
             let mut snapshot_error = None;
+            let was_active = self.session.is_active();
+            let active_desktop = was_active && self.config.remote_app.is_none();
+            let mut received_receipt = false;
             let on_frame = |completed: rustrdp::GraphicsFrame<'_>| {
                 // END can be followed by the next frame in the same PDU.
                 // Capture here, before those later updates mutate the desktop.
                 let capture_started = Instant::now();
-                let frame = self.graphics.snapshot.capture_graphics(
-                    completed.graphics,
-                    completed.damage,
-                    completed.bits_per_pixel,
-                );
-                let mut frame = match frame {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        snapshot_error = Some(error);
-                        return;
-                    }
-                };
-                self.graphics.acknowledgement = completed.acknowledgement;
-                frame.acknowledgement = self.graphics.acknowledgement.clone();
-                self.graphics.completed = Some(frame);
+                received_receipt |= completed.acknowledgement.is_some();
+                self.graphics.acknowledgement = completed.acknowledgement.clone();
+                self.performance.completed_frames += 1;
+                let captured = self.graphics.snapshot.capture_completed(completed);
                 let elapsed = capture_started.elapsed();
                 snapshot_time += elapsed;
                 self.performance.snapshot_time += elapsed;
                 self.performance.max_snapshot_time =
                     self.performance.max_snapshot_time.max(elapsed);
-                self.performance.completed_frames += 1;
-                self.graphics.clock.graphics_dirty(Instant::now());
+                let frame = match captured {
+                    Ok(Some(frame)) => frame,
+                    // Unchanged output without a presentation receipt needs no redraw.
+                    // GFX still gets its output ACK below.
+                    Ok(None) => return,
+                    Err(error) => {
+                        snapshot_error = Some(error);
+                        return;
+                    }
+                };
+                let now = Instant::now();
+                self.graphics.clock.graphics_dirty(now);
+                // A packet can carry several complete Surface or GFX frames.
+                // Publish at END; the renderer reports presentation separately.
+                if active_desktop && self.graphics.clock.is_due(now) {
+                    self.graphics.completed = None;
+                    self.graphics.publish(frame, now);
+                    self.performance.frames += 1;
+                } else {
+                    self.graphics.completed = Some(frame);
+                }
             };
             let mut outputs = decode_packet(|| {
                 if let Some(protocol) = tunnel {
@@ -120,22 +149,20 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             }
             if self.graphics.separate_pointer {
                 let current = self.session.graphics().pointer();
-                self.graphics.pointer.send_if_modified(|previous| {
-                    if previous.as_ref().is_some_and(|old| {
-                        old.image == current.image
-                            && old.position_revision == current.position_revision
-                    }) {
-                        return false;
-                    }
-                    *previous = Some(current);
-                    true
+                // Desktop-only traffic can compare under a shared read lock while
+                // the frontend reads its cursor. Only a cursor update needs a write.
+                let changed = self.graphics.pointer.borrow().as_ref().is_none_or(|old| {
+                    old.image != current.image || old.position_revision != current.position_revision
                 });
+                if changed {
+                    self.graphics.pointer.send_replace(Some(current));
+                }
             }
             // MS-RDPEGFX 3.3.5.12: the complete output bitmap has been
             // copied by on_frame. ACK now; monitor refresh is unrelated
             // to receipt, and must not add a display interval to the RTT.
-            if let Some(token) = &self.graphics.acknowledgement {
-                let acknowledgements = self.session.acknowledge_graphics_output(token)?;
+            if self.session.is_active() && (received_receipt || !was_active) {
+                let acknowledgements = self.session.acknowledge_all_graphics_output()?;
                 self.performance.acknowledged_frames += acknowledgements.len() as u64;
                 outputs.extend(acknowledgements);
             }
@@ -155,7 +182,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         };
         Ok(Step::Outputs(outputs))
     }
-    pub(super) async fn activation(&mut self, was_active: bool) -> Result<()> {
+    pub(super) async fn activation(&mut self) -> Result<()> {
         self.session.resume_input();
         if self.session.is_active() {
             self.activation_deadline = None;
@@ -188,13 +215,6 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             self.activation_deadline
                 .get_or_insert_with(|| Instant::now() + self.duration);
             self.graphics.clock.suspend();
-            if was_active {
-                // Discard the old activation once. Frames received while the
-                // next activation is finalizing must survive until presentation.
-                self.graphics.completed = None;
-                self.graphics.acknowledgement = None;
-                self.graphics.receive_deadline = None;
-            }
         }
         Ok(())
     }

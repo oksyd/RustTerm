@@ -20,10 +20,13 @@ ci-full: ci
 _ci-format:
   cargo fmt --all --check
   cargo fmt --manifest-path crates/rustrdp/Cargo.toml --check
+  cargo fmt --manifest-path crates/cstp/Cargo.toml --check
 
 [script("bash", "-euo", "pipefail")]
 _ci-rust:
   cargo clippy --locked --all-targets -p rustterm -p rustrdp -- -D warnings
+  cargo clippy --manifest-path crates/cstp/Cargo.toml --target-dir target --locked --all-targets -- -D warnings
+  cargo test --manifest-path crates/cstp/Cargo.toml --target-dir target --locked
   nextest_config=$(mktemp)
   trap 'rm -f "$nextest_config"' EXIT
   printf '%s\n' '[profile.default]' 'slow-timeout = { period = "30s", terminate-after = 2, grace-period = "2s" }' > "$nextest_config"

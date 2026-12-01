@@ -1,79 +1,138 @@
+use std::borrow::Cow;
+
 use crate::{Error, Result, wire::Reader};
 
-// MS-RDPEGDI 2.2.2.5.1 and 3.1.9: planar RGB/AYCoCg with optional
-// chroma reduction, 2x2 subsampling and per-plane RLE/delta coding.
-pub(crate) fn decode(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
-    decode_rows(data, width, height, true)
+#[cfg(test)]
+thread_local! {
+    pub(super) static COMBINED_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "graphics")]
+    static EXPANDED_PLANE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "graphics")]
-pub(crate) fn decode_top_down(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
-    decode_rows(data, width, height, false)
+pub(crate) fn decode_to_surface<'a>(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    rows: impl Iterator<Item = &'a mut [u8]>,
+) -> Result<()> {
+    // MS-RDPEGFX 3.3.5.1: color updates preserve the surface's separate alpha channel.
+    let planes = Planes::read(data, width, height, false)?;
+    for (y, row) in rows.enumerate() {
+        planes.write_row(y, row.as_chunks_mut::<4>().0, false);
+    }
+    Ok(())
 }
 
-fn decode_rows(data: &[u8], width: usize, height: usize, bottom_up: bool) -> Result<Vec<u8>> {
-    let bytes = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(4))
-        .filter(|n| *n > 0)
-        .ok_or(Error::Invalid("planar bitmap dimensions"))?;
-    let mut input = Reader::new(data);
-    let format = input.u8()?;
-    if format & 0xc0 != 0 {
-        return Err(Error::Invalid("planar bitmap flags"));
+// MS-RDPEGDI 2.2.2.5.1 and 3.1.9: validated color planes in wire row order.
+pub(super) struct Planes<'a> {
+    width: usize,
+    height: usize,
+    chroma_width: usize,
+    loss: u8,
+    subsampled: bool,
+    alpha: Option<Cow<'a, [u8]>>,
+    red_or_luma: Cow<'a, [u8]>,
+    green_or_co: Cow<'a, [u8]>,
+    blue_or_cg: Cow<'a, [u8]>,
+}
+
+impl<'a> Planes<'a> {
+    pub(super) fn parse(data: &'a [u8], width: usize, height: usize) -> Result<Self> {
+        Self::read(data, width, height, true)
     }
-    let loss = format & 7;
-    let subsampled = format & 8 != 0;
-    if subsampled && loss == 0 {
-        return Err(Error::Invalid("chroma subsampling without YCoCg"));
-    }
-    let rle = format & 0x10 != 0;
-    let alpha = if format & 0x20 == 0 {
-        Some(plane(&mut input, width, height, rle)?)
-    } else {
-        None
-    };
-    let (chroma_width, chroma_height) = if subsampled {
-        (width.div_ceil(2), height.div_ceil(2))
-    } else {
-        (width, height)
-    };
-    let red_or_luma = plane(&mut input, width, height, rle)?;
-    let green_or_co = plane(&mut input, chroma_width, chroma_height, rle)?;
-    let blue_or_cg = plane(&mut input, chroma_width, chroma_height, rle)?;
-    if !rle && input.remaining_len() == 1 {
-        input.skip(1)?;
-    }
-    if !input.is_empty() {
-        return Err(Error::Invalid("trailing planar bitmap data"));
-    }
-    let mut pixels = vec![0; bytes];
-    for y in 0..height {
-        for x in 0..width {
-            let source = y * width + x;
-            let target = ((if bottom_up { height - 1 - y } else { y }) * width + x) * 4;
-            let color = if loss == 0 {
-                [blue_or_cg[source], green_or_co[source], red_or_luma[source]]
+
+    fn read(data: &'a [u8], width: usize, height: usize, keep_alpha: bool) -> Result<Self> {
+        width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|n| *n > 0)
+            .ok_or(Error::Invalid("planar bitmap dimensions"))?;
+        let mut input = Reader::new(data);
+        let format = input.u8()?;
+        if format & 0xc0 != 0 {
+            return Err(Error::Invalid("planar bitmap flags"));
+        }
+        let loss = format & 7;
+        let subsampled = format & 8 != 0;
+        if subsampled && loss == 0 {
+            return Err(Error::Invalid("chroma subsampling without YCoCg"));
+        }
+        let rle = format & 0x10 != 0;
+        let alpha = if format & 0x20 != 0 {
+            None
+        } else if keep_alpha {
+            Some(plane(&mut input, width, height, rle)?)
+        } else {
+            if rle {
+                rle_segments(&mut input, width, height, |_, _, _, _| {})?;
             } else {
-                // Expand the chroma lookup, rather than allocating two full-size
-                // supersampled planes. The edge cells may contain just one pixel.
-                let chroma = if subsampled {
-                    (y / 2) * chroma_width + x / 2
+                input.skip(width * height)?;
+            }
+            None
+        };
+        let (chroma_width, chroma_height) = if subsampled {
+            (width.div_ceil(2), height.div_ceil(2))
+        } else {
+            (width, height)
+        };
+        let red_or_luma = plane(&mut input, width, height, rle)?;
+        let green_or_co = plane(&mut input, chroma_width, chroma_height, rle)?;
+        let blue_or_cg = plane(&mut input, chroma_width, chroma_height, rle)?;
+        if !rle && input.remaining_len() == 1 {
+            input.skip(1)?;
+        }
+        if !input.is_empty() {
+            return Err(Error::Invalid("trailing planar bitmap data"));
+        }
+        Ok(Self {
+            width,
+            height,
+            chroma_width,
+            loss,
+            subsampled,
+            alpha,
+            red_or_luma,
+            green_or_co,
+            blue_or_cg,
+        })
+    }
+
+    /// Classic bitmap rows are bottom-up and include alpha when present.
+    pub(super) fn write_bitmap_row(&self, y: usize, pixels: &mut [[u8; 4]]) {
+        self.write_row(self.height - 1 - y, pixels, true);
+    }
+
+    fn write_row(&self, y: usize, pixels: &mut [[u8; 4]], copy_alpha: bool) {
+        #[cfg(test)]
+        COMBINED_PIXELS.update(|count| count + pixels.len());
+        for (x, pixel) in pixels.iter_mut().enumerate() {
+            let source = y * self.width + x;
+            let color = if self.loss == 0 {
+                [
+                    self.blue_or_cg[source],
+                    self.green_or_co[source],
+                    self.red_or_luma[source],
+                ]
+            } else {
+                let chroma = if self.subsampled {
+                    (y / 2) * self.chroma_width + x / 2
                 } else {
                     source
                 };
                 ycocg(
-                    red_or_luma[source],
-                    green_or_co[chroma],
-                    blue_or_cg[chroma],
-                    loss,
+                    self.red_or_luma[source],
+                    self.green_or_co[chroma],
+                    self.blue_or_cg[chroma],
+                    self.loss,
                 )
             };
-            pixels[target..target + 3].copy_from_slice(&color);
-            pixels[target + 3] = alpha.as_ref().map_or(255, |a| a[source]);
+            pixel[..3].copy_from_slice(&color);
+            if copy_alpha {
+                pixel[3] = self.alpha.as_ref().map_or(255, |plane| plane[source]);
+            }
         }
     }
-    Ok(pixels)
 }
 
 fn ycocg(luma: u8, co: u8, cg: u8, loss: u8) -> [u8; 3] {
@@ -95,18 +154,42 @@ fn ycocg(luma: u8, co: u8, cg: u8, loss: u8) -> [u8; 3] {
     [y + co - cg, y + cg, y - co - cg].map(|value| value.clamp(0, 255) as u8)
 }
 
-fn plane(input: &mut Reader<'_>, width: usize, height: usize, rle: bool) -> Result<Vec<u8>> {
+fn plane<'a>(
+    input: &mut Reader<'a>,
+    width: usize,
+    height: usize,
+    rle: bool,
+) -> Result<Cow<'a, [u8]>> {
     let count = width
         .checked_mul(height)
         .ok_or(Error::Limit("planar bitmap size"))?;
     if !rle {
-        return Ok(input.take(count)?.to_vec());
+        return Ok(Cow::Borrowed(input.take(count)?));
     }
+    #[cfg(all(test, feature = "graphics"))]
+    EXPANDED_PLANE_BYTES.update(|bytes| bytes + count);
     let mut plane = Vec::with_capacity(count);
+    rle_segments(input, width, height, |y, raw, last, run| {
+        for &byte in raw {
+            append(&mut plane, width, y, byte);
+        }
+        for _ in 0..run {
+            append(&mut plane, width, y, last);
+        }
+    })?;
+    Ok(Cow::Owned(plane))
+}
+
+fn rle_segments(
+    input: &mut Reader<'_>,
+    width: usize,
+    height: usize,
+    mut visit: impl FnMut(usize, &[u8], u8, usize),
+) -> Result<()> {
     for y in 0..height {
-        let end = (y + 1) * width;
+        let mut remaining = width;
         let mut last = 0;
-        while plane.len() < end {
+        while remaining != 0 {
             let control = input.u8()?;
             let mut raw = usize::from(control >> 4);
             let mut run = usize::from(control & 15);
@@ -114,19 +197,18 @@ fn plane(input: &mut Reader<'_>, width: usize, height: usize, rle: bool) -> Resu
                 run = run * 16 + raw;
                 raw = 0;
             }
-            if raw + run == 0 || raw + run > end - plane.len() {
+            if raw + run == 0 || raw + run > remaining {
                 return Err(Error::Invalid("planar RLE scanline length"));
             }
-            for &byte in input.take(raw)? {
+            remaining -= raw + run;
+            let raw = input.take(raw)?;
+            if let Some(&byte) = raw.last() {
                 last = byte;
-                append(&mut plane, width, y, last);
             }
-            for _ in 0..run {
-                append(&mut plane, width, y, last);
-            }
+            visit(y, raw, last, run);
         }
     }
-    Ok(plane)
+    Ok(())
 }
 
 fn append(plane: &mut Vec<u8>, width: usize, row: usize, encoded: u8) {
@@ -147,6 +229,25 @@ fn append(plane: &mut Vec<u8>, width: usize, row: usize, encoded: u8) {
 mod tests {
     use super::*;
 
+    fn decode(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
+        let planes = Planes::parse(data, width, height)?;
+        let mut pixels = vec![0; width * height * 4];
+        for (y, row) in pixels.chunks_exact_mut(width * 4).enumerate() {
+            planes.write_bitmap_row(y, row.as_chunks_mut::<4>().0);
+        }
+        Ok(pixels)
+    }
+
+    #[test]
+    fn raw_plane_uses_the_packet_bytes_and_leaves_the_next_plane_unread() {
+        let packet = [1, 2, 3, 4, 5];
+        let mut input = Reader::new(&packet);
+        let decoded = plane(&mut input, 2, 2, false).unwrap();
+        assert_eq!(&decoded[..], &packet[..4]);
+        assert_eq!(decoded.as_ptr(), packet.as_ptr());
+        assert_eq!(input.remaining(), &[5]);
+    }
+
     #[test]
     fn raw_planes_are_bgra_and_bottom_up() {
         assert_eq!(
@@ -155,15 +256,47 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn surface_rle_validates_alpha_without_expanding_it() {
+        let data = [
+            0x10, 0x13, 40, 0x04, // alpha, then unchanged on the second scanline
+            0x13, 9, 0x04, // red
+            0x13, 8, 0x04, // green
+            0x13, 7, 0x04, // blue
+        ];
+        let paint = |data: &[u8], surface: &mut [[u8; 16]; 2]| {
+            decode_to_surface(data, 4, 2, surface.iter_mut().map(|row| row.as_mut_slice()))
+        };
+        let mut surface = [[19; 16]; 2];
+        EXPANDED_PLANE_BYTES.set(0);
+        paint(&data, &mut surface).unwrap();
+        assert_eq!(
+            surface.as_flattened().as_chunks::<4>().0,
+            &[[7, 8, 9, 19]; 8]
+        );
+        assert_eq!(EXPANDED_PLANE_BYTES.get(), 3 * 8);
+        assert_eq!(
+            decode(&data, 4, 2).unwrap().as_chunks::<4>().0,
+            &[[7, 8, 9, 40]; 8]
+        );
+
+        let mut invalid = data;
+        invalid[3] = 0x05;
+        let before = surface;
+        assert!(paint(&invalid, &mut surface).is_err());
+        assert_eq!(surface, before);
+    }
+
     #[test]
     fn rle_delta_and_extended_runs() {
         let mut input = Reader::new(&[0x13, 255, 0x40, 1, 125, 245, 194]);
         assert_eq!(
-            plane(&mut input, 4, 2, true).unwrap(),
+            plane(&mut input, 4, 2, true).unwrap().as_ref(),
             [255, 255, 255, 255, 254, 192, 132, 96]
         );
         let mut input = Reader::new(&[0x10, 42, 0x01]);
-        assert_eq!(plane(&mut input, 17, 1, true).unwrap(), [42; 17]);
+        assert_eq!(plane(&mut input, 17, 1, true).unwrap().as_ref(), [42; 17]);
     }
 
     #[test]

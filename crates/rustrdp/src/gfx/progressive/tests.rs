@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn decoded_bitmap_exposes_cached_tile_pixels_and_its_current_mask() {
+    let mut decoder = Decoder::new(64 * 64 * 4);
+    decoder.begin_frame();
+    let bitmap = include_bytes!("../fixtures/progressive-standard.bin");
+    let tiles = decoder.decode_bitmap(1, 10, 64, 64, bitmap).unwrap();
+    assert_eq!(tiles.len(), 1);
+    let pixels = tiles[0].pixels.as_ptr();
+    let mask = tiles[0].update_rectangles.as_ptr();
+    let surface = &decoder.surfaces[&1];
+    assert_eq!(pixels, surface.tiles[&(0, 0)].pixels.as_ptr());
+    assert_eq!(mask, surface.masks[&(0, 0)].as_ptr());
+}
+
+#[test]
 fn asymmetric_progressive_tiles_match_freerdp() {
     // Synthetic RLGR1 streams: signed coefficients in every band, varying LL3
     // deltas, and unequal horizontal/vertical quantization. BGRA references were
@@ -36,12 +50,17 @@ fn signed_upgrades_and_difference_tiles_match_freerdp() {
     let mut streams = Reader::new(include_bytes!("../fixtures/progressive-upgrades.bin"));
     let expected = include_bytes!("../fixtures/progressive-upgrades.bgra");
     let mut decoder = Decoder::new(64 * 64 * 4);
+    let mut previous_storage = None;
     for (frame, pixels) in expected.as_chunks::<{ 64 * 64 * 4 }>().0.iter().enumerate() {
         let length = streams.u32_le().unwrap() as usize;
         let tiles = decoder
             .decode_bitmap(1, 10, 64, 64, streams.take(length).unwrap())
             .unwrap();
         assert_eq!(tiles.len(), 1);
+        if let Some(previous) = previous_storage {
+            assert_eq!(previous, tiles[0].pixels.as_ptr(), "refining the same tile");
+        }
+        previous_storage = Some(tiles[0].pixels.as_ptr());
         for (index, (actual, expected)) in tiles[0].pixels.iter().zip(pixels).enumerate() {
             assert!(
                 actual.abs_diff(*expected) <= 1,
@@ -163,7 +182,7 @@ fn pending_tile_associations_survive_frame_boundaries() {
 
 #[test]
 fn pending_context_upgrade_survives_graphics_messages_and_frame_boundaries() {
-    use super::super::{CAPABILITIES, Gfx, pdu};
+    use super::super::{BitmapCacheSize, CAPABILITIES, Gfx, pdu};
     use crate::{Limits, graphics::Graphics};
     let mut streams = Reader::new(include_bytes!("../fixtures/progressive-upgrades.bin"));
     let first_length = streams.u32_le().unwrap() as usize;
@@ -172,7 +191,7 @@ fn pending_context_upgrade_survives_graphics_messages_and_frame_boundaries() {
     let upgrade = streams.take(upgrade_length).unwrap().to_vec();
     let expected = include_bytes!("../fixtures/progressive-upgrades.bgra");
     let limits = Limits::default();
-    let mut gfx = Gfx::new(limits, true);
+    let mut gfx = Gfx::new(limits, true, BitmapCacheSize::Small);
     let mut graphics = Graphics::new(64, 64, limits).unwrap();
     let receive = |gfx: &mut Gfx, graphics: &mut Graphics, pdus: Vec<Vec<u8>>| {
         let mut bytes = vec![0xe0, 4];
@@ -425,7 +444,8 @@ fn zero_base_quantization_retains_signed_odd_coefficients_across_passes() {
     for (encoded, sign) in [(0x80, 1), (0xa0, -1)] {
         // RLGR1: initial empty run, +/-1, then a final zero run.
         let data = [encoded, 0, 0, 0, 0];
-        let decoded = wavelet::rlgr(&data, false).unwrap();
+        let mut decoded = vec![0; 4096];
+        wavelet::rlgr(&data, false, &mut decoded).unwrap();
         assert_eq!(decoded[0], sign);
         assert!(decoded[1..].iter().all(|value| *value == 0));
         let mut decoder = Decoder::new(64 * 64 * 4);
@@ -515,13 +535,21 @@ fn later_progressive_bitmap_does_not_overwrite_an_intervening_repaint() {
         height: 64,
         pixels: vec![0; 64 * 64 * 4],
         origin: None,
-        damage: None,
+        damage: Default::default(),
         codecs: Default::default(),
     };
     let apply = |surface: &mut super::super::Surface, tiles: Vec<Tile>| {
         for tile in tiles {
-            for rect in tile.update_rectangles {
-                super::super::codecs::put_bgra_tile(surface, rect, 0, 0, &tile.pixels).unwrap();
+            for &rect in tile.update_rectangles {
+                super::super::codecs::put_tile(
+                    surface,
+                    rect,
+                    0,
+                    0,
+                    tile.pixels,
+                    <[u8]>::copy_from_slice,
+                )
+                .unwrap();
             }
         }
     };

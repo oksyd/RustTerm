@@ -99,10 +99,17 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 return Ok(Step::Skip);
             }
             RdpCommand::Resize { width, height } => self.session.resize(width & !1, height),
+            RdpCommand::SetDesktopLayout(layout) => {
+                let (width, height) = layout.size;
+                self.session.monitor_layout(vec![rustrdp::Monitor {
+                    scale: layout.desktop_scale,
+                    ..rustrdp::Monitor::primary(width, height)
+                }])
+            }
             RdpCommand::Clipboard { revision, action } => {
                 return self.clipboard_command(revision, action, paste).await;
             }
-            command => self.session.input(input(command)?),
+            command => encode_input(command, |input| self.session.input(input)),
         };
         self.command_result(result, command_revision).await
     }

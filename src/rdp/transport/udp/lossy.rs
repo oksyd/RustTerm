@@ -173,8 +173,6 @@ async fn drive(
     let mut ready = Some(ready);
     let mut created = false;
     let mut network = [0; 4096];
-    let mut timer = tokio::time::interval(Duration::from_millis(25));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let now = Instant::now();
         let millis = started.elapsed().as_millis() as u64;
@@ -246,6 +244,8 @@ async fn drive(
             tokio::task::yield_now().await;
             continue;
         }
+        let dtls_deadline = dtls.poll_timeout(&peer);
+        let deadline = next_wakeup(started, &udp, dtls_deadline);
         tokio::select! {
             count = socket.recv(&mut network) => {
                 let count = count.map_err(|_| RdpError::Connection)?;
@@ -256,19 +256,74 @@ async fn drive(
                 let Some(data) = data else { return Ok(()); };
                 dtls.write(Instant::now(), peer, &data).map_err(|_| RdpError::Tls)?;
             }
-            _ = timer.tick() => {
-                if dtls.poll_timeout(&peer).is_some_and(|deadline| deadline <= Instant::now()) {
-                    dtls.handle_timeout(peer, Instant::now()).map_err(|_| RdpError::Tls)?;
+            _ = tokio::time::sleep_until(deadline.into()) => {
+                let now = Instant::now();
+                if dtls_deadline.is_some_and(|deadline| deadline <= now) {
+                    dtls.handle_timeout(peer, now).map_err(|_| RdpError::Tls)?;
                 }
             }
         }
     }
 }
 
+fn next_wakeup(started: Instant, udp: &Connection, dtls_deadline: Option<Instant>) -> Instant {
+    let udp_deadline = started + Duration::from_millis(udp.next_deadline());
+    dtls_deadline.map_or(udp_deadline, |dtls| dtls.min(udp_deadline))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rtc_dtls::crypto::Certificate;
+
+    #[test]
+    fn lossy_driver_wakes_for_reordering_dtls_and_idle_deadlines() {
+        let started = Instant::now();
+        let at = |ms| started + Duration::from_millis(ms);
+        let mut udp = Connection::new(
+            Config {
+                initial_sequence: 42,
+                mode: Mode::Lossy,
+                cookie_hash: None,
+            },
+            0,
+        );
+        let peer = SocketAddr::from(([127, 0, 0, 1], 3389));
+        let local = SocketAddr::from(([127, 0, 0, 1], 40000));
+        let mut dtls = Endpoint::new(local, rtc_shared::TransportProtocol::UDP, None);
+        udp.poll_transmit(0).unwrap();
+        let syn_ack = [0, 0, 0, 42, 1, 0, 0, 5, 0, 0, 0, 100, 4, 0xd0, 4, 0xd0];
+        udp.receive(&syn_ack, 10).unwrap();
+        assert_eq!(udp.poll_event(), Some(Event::Connected));
+        udp.poll_transmit(10).unwrap();
+        let idle_deadline = at(udp.next_deadline());
+        assert_eq!(
+            next_wakeup(started, &udp, dtls.poll_timeout(&peer)),
+            idle_deadline
+        );
+
+        let config = handshake_config(peer, "localhost".into(), String::new()).unwrap();
+        dtls.connect(at(10), peer, config, None).unwrap();
+        let handshake_deadline = dtls.poll_timeout(&peer).unwrap();
+        assert!(handshake_deadline < idle_deadline);
+        assert_eq!(
+            next_wakeup(started, &udp, Some(handshake_deadline)),
+            handshake_deadline
+        );
+
+        // Source 102 arrived before 101 and must wait for the reordering timer.
+        let out_of_order = [0, 0, 0, 42, 1, 0, 0, 8, 0, 0, 0, 102, 0, 0, 0, 102, b'B'];
+        udp.receive(&out_of_order, 21).unwrap();
+        assert!(udp.poll_event().is_none());
+        let reorder_ms = udp.next_deadline();
+        let wake = next_wakeup(started, &udp, Some(handshake_deadline));
+        assert!(at(reorder_ms) < handshake_deadline);
+        assert_eq!(wake, at(reorder_ms));
+        udp.poll_transmit(reorder_ms - 1);
+        assert!(udp.poll_event().is_none());
+        udp.poll_transmit((wake - started).as_millis() as u64);
+        assert_eq!(udp.poll_event(), Some(Event::Data(vec![b'B'])));
+    }
 
     #[test]
     fn dtls_handshake_requires_the_authenticated_main_certificate() {

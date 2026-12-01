@@ -5,6 +5,7 @@
 //! in wire order, before their independent fragment reassembly.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::{Error, Result};
 
@@ -58,6 +59,10 @@ pub struct BulkDecoder {
     algorithm: Option<BulkCompression>,
     max_output: usize,
     failed: bool,
+    #[cfg(test)]
+    match_copies: usize,
+    #[cfg(test)]
+    pub(crate) owned_packets: usize,
 }
 
 impl BulkDecoder {
@@ -76,6 +81,10 @@ impl BulkDecoder {
             algorithm: None,
             max_output,
             failed: false,
+            #[cfg(test)]
+            match_copies: 0,
+            #[cfg(test)]
+            owned_packets: 0,
         }
     }
 
@@ -102,17 +111,38 @@ impl BulkDecoder {
     /// # Ok::<(), rustrdp::Error>(())
     /// ```
     pub fn decode<'a>(&mut self, flags: u8, payload: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+        Ok(match self.decode_packet(flags, payload)? {
+            Some(range) => {
+                #[cfg(test)]
+                {
+                    self.owned_packets += 1;
+                }
+                Cow::Owned(self.history[range].to_vec())
+            }
+            None => Cow::Borrowed(payload),
+        })
+    }
+
+    pub(crate) fn decode_borrowed<'a>(
+        &'a mut self,
+        flags: u8,
+        payload: &'a [u8],
+    ) -> Result<&'a [u8]> {
+        Ok(match self.decode_packet(flags, payload)? {
+            Some(range) => &self.history[range],
+            None => payload,
+        })
+    }
+
+    fn decode_packet(&mut self, flags: u8, payload: &[u8]) -> Result<Option<Range<usize>>> {
         if self.failed {
             return Err(Error::Invalid("failed bulk decompressor"));
         }
-        let result = self.decode_packet(flags, payload);
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.update_history(flags, payload)
+            .inspect_err(|_| self.failed = true)
     }
 
-    fn decode_packet<'a>(&mut self, flags: u8, payload: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    fn update_history(&mut self, flags: u8, payload: &[u8]) -> Result<Option<Range<usize>>> {
         if flags & 0x10 != 0 {
             return Err(Error::Invalid("bulk compression flags"));
         }
@@ -127,7 +157,7 @@ impl BulkDecoder {
             if payload.len() > self.max_output {
                 return Err(Error::Limit("bulk output"));
             }
-            return Ok(Cow::Borrowed(payload));
+            return Ok(None);
         }
         let algorithm = BulkCompression::from_flags(flags)?;
         if self.algorithm.is_some_and(|selected| selected != algorithm) {
@@ -160,15 +190,31 @@ impl BulkDecoder {
                 if source + length > size {
                     return Err(Error::Invalid("bulk copy source"));
                 }
-                // Source and destination can overlap. Read each byte after the
-                // previous write so repeated patterns expand correctly.
-                for index in 0..length {
-                    self.history[self.position] = self.history[source + index];
-                    self.position += 1;
-                }
+                self.copy_match(source, length);
             }
         }
-        Ok(Cow::Owned(self.history[start..self.position].to_vec()))
+        Ok(Some(start..self.position))
+    }
+
+    fn copy_match(&mut self, source: usize, length: usize) {
+        let end = self.position + length;
+        while self.position < end {
+            let remaining = end - self.position;
+            // MS-RDPBCGR 3.1.8.2 requires a replicating copy. Each completed
+            // block extends the available repetitions for the next copy.
+            let count = if source < self.position {
+                remaining.min(self.position - source)
+            } else {
+                remaining
+            };
+            self.history
+                .copy_within(source..source + count, self.position);
+            self.position += count;
+            #[cfg(test)]
+            {
+                self.match_copies += 1;
+            }
+        }
     }
 
     fn append(&mut self, byte: u8, start: usize, size: usize) -> Result<()> {
@@ -295,6 +341,26 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_consumers_read_decoded_packets_directly_from_shared_history() {
+        for (flags, wire) in [(0x60, RDP4_EXAMPLE), (0x61, RDP5_EXAMPLE)] {
+            let mut decoder = BulkDecoder::new(1024);
+            let expected = b"for.whom.the.bell.tolls,.the.bell.tolls.for.thee!";
+            let history = decoder.history.as_ptr();
+            let first = decoder.decode_borrowed(flags, wire).unwrap();
+            assert_eq!(first, expected);
+            assert_eq!(first.as_ptr(), history);
+            let next = decoder.decode_borrowed(flags & !AT_FRONT, b".").unwrap();
+            assert_eq!(next, b".");
+            assert_eq!(next.as_ptr(), history.wrapping_add(expected.len()));
+            let raw = b"plain";
+            assert_eq!(
+                decoder.decode_borrowed(0, raw).unwrap().as_ptr(),
+                raw.as_ptr()
+            );
+        }
+    }
+
+    #[test]
     fn microsoft_example_decodes_with_both_packages() {
         let expected = b"for.whom.the.bell.tolls,.the.bell.tolls.for.thee!";
         for (flags, bytes) in [(0x60, RDP4_EXAMPLE), (0x61, RDP5_EXAMPLE)] {
@@ -324,6 +390,38 @@ mod tests {
             BulkDecoder::new(32).decode(0x60, &data).unwrap().as_ref(),
             b"XcdcdcdYZ"
         );
+    }
+
+    #[test]
+    fn long_mppc_matches_replicate_in_blocks_and_preserve_history() {
+        for (flags, prefix) in [(0x20, "1111"), (0x21, "11111")] {
+            let mut decoder = BulkDecoder::new(256);
+            decoder.decode(flags | AT_FRONT, b"ABC").unwrap();
+            // Offset 3, length 97: the last copy ends partway through a repetition.
+            let token = wire(&format!("{prefix}000011111110100001"));
+            let expected = b"ABC".repeat(33);
+            assert_eq!(
+                decoder.decode(flags, &token).unwrap().as_ref(),
+                &expected[..97]
+            );
+            let copies = decoder.match_copies;
+            let next = wire(&format!("{prefix}0000110"));
+            assert_eq!(decoder.decode(flags, &next).unwrap().as_ref(), b"BCA");
+            assert!(copies <= 6, "expanded 97 bytes in {copies} copy operations");
+        }
+    }
+
+    #[test]
+    fn rewound_mppc_match_can_overlap_a_source_ahead_of_the_cursor() {
+        for (flags, offset) in [
+            (0x60, format!("110{:013b}", 8191 - 320)),
+            (0x61, format!("110{:016b}", 65535 - 2368)),
+        ] {
+            let mut decoder = BulkDecoder::new(32);
+            decoder.decode(flags, b"ABCDEF").unwrap();
+            let token = wire(&format!("{offset}1000")); // Copy four bytes from index one.
+            assert_eq!(decoder.decode(flags, &token).unwrap().as_ref(), b"BCDE");
+        }
     }
 
     #[test]

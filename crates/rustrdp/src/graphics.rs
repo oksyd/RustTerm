@@ -1,6 +1,7 @@
 //! Bounded bitmap decoding and software pointer composition.
 
 mod bitmap;
+mod damage;
 pub(crate) mod nscodec;
 pub(crate) mod planar;
 mod pointer;
@@ -17,21 +18,8 @@ pub(crate) use surface::FrameMarker;
 
 pub(crate) type SurfaceCallback<'a> = dyn FnMut(FrameMarker, &mut Graphics) -> Result<()> + 'a;
 
-/// A rectangle containing framebuffer changes since the previous damage read.
-///
-/// Coordinates are top-left based and clipped to the current desktop. A damage
-/// rectangle always has nonzero dimensions and may include unchanged pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Damage {
-    /// Left edge in desktop pixels.
-    pub x: u16,
-    /// Top edge in desktop pixels.
-    pub y: u16,
-    /// Width in desktop pixels.
-    pub width: u16,
-    /// Height in desktop pixels.
-    pub height: u16,
-}
+pub use damage::Damage;
+pub(crate) use damage::DamageRegions;
 
 /// A pointer update, with its transport header already removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,10 +85,14 @@ pub struct Graphics {
     height: u16,
     limits: Limits,
     pixels: Vec<u8>,
-    damage: Option<Damage>,
+    damage: DamageRegions,
     frame: Option<u32>,
     palette: [[u8; 4]; 256],
     indices: Option<Vec<u16>>,
+    #[cfg(feature = "graphics")]
+    synced_surfaces: Vec<(u16, crate::gfx::Rect)>,
+    #[cfg(all(test, feature = "graphics"))]
+    pub(crate) composed_pixels: usize,
     pointer: Pointer,
     pointer_x: u16,
     pointer_y: u16,
@@ -118,15 +110,14 @@ impl Graphics {
             height,
             limits,
             pixels: framebuffer(width, height, limits)?,
-            damage: Some(Damage {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            }),
+            damage: DamageRegions::desktop(width, height),
             frame: None,
             palette: [[0, 0, 0, 255]; 256],
             indices: None,
+            #[cfg(feature = "graphics")]
+            synced_surfaces: Vec::new(),
+            #[cfg(all(test, feature = "graphics"))]
+            composed_pixels: 0,
             pointer: Pointer::Default,
             pointer_x: 0,
             pointer_y: 0,
@@ -144,13 +135,10 @@ impl Graphics {
         self.height = height;
         self.pixels = pixels;
         self.frame = None;
-        self.damage = Some(Damage {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        });
+        self.damage = DamageRegions::desktop(width, height);
         self.indices = None;
+        #[cfg(feature = "graphics")]
+        self.synced_surfaces.clear();
         self.underlay.pixels.clear();
         if self.pointer_x >= width || self.pointer_y >= height {
             self.pointer_position_revision = self.pointer_position_revision.wrapping_add(1);
@@ -206,8 +194,25 @@ impl Graphics {
         (self.pointer_x, self.pointer_y)
     }
 
+    /// Accumulated desktop changes since the previous frame callback or
+    /// [explicit damage read](crate::Session::take_graphics_damage). During a
+    /// frame callback these regions belong to the frame at its END marker.
+    pub fn damage_regions(&self) -> &[Damage] {
+        self.damage.regions()
+    }
+
     pub(crate) fn take_damage(&mut self) -> Option<Damage> {
-        self.damage.take()
+        let bounds = self.damage_bounds();
+        self.clear_damage();
+        bounds
+    }
+
+    pub(crate) fn damage_bounds(&self) -> Option<Damage> {
+        self.damage.bounds()
+    }
+
+    pub(crate) fn clear_damage(&mut self) {
+        self.damage.clear();
     }
 
     pub(crate) fn frame_in_progress(&self) -> bool {
@@ -245,75 +250,112 @@ impl Graphics {
     }
 
     #[cfg(feature = "graphics")]
+    pub(crate) fn forget_surface(&mut self, id: u16) {
+        self.synced_surfaces.retain(|(other, _)| *other != id);
+    }
+
+    #[cfg(feature = "graphics")]
     pub(crate) fn compose(
         &mut self,
+        id: u16,
         pixels: &[u8],
-        stride: usize,
-        rect: crate::gfx::Rect,
-        x: usize,
-        y: usize,
-    ) {
-        let width = rect.width().min(usize::from(self.width).saturating_sub(x));
-        let height = rect
-            .height()
-            .min(usize::from(self.height).saturating_sub(y));
-        if width == 0 || height == 0 {
-            return;
+        bounds: crate::gfx::Rect,
+        regions: &[Damage],
+        origin: (usize, usize),
+    ) -> bool {
+        if regions.is_empty()
+            || origin.0 >= usize::from(self.width)
+            || origin.1 >= usize::from(self.height)
+        {
+            return false;
+        }
+        let (left, top) = (origin.0 as u16, origin.1 as u16);
+        let visible = crate::gfx::Rect {
+            right: bounds.right.min(self.width - left),
+            bottom: bounds.bottom.min(self.height - top),
+            ..bounds
+        };
+        let mapping = crate::gfx::Rect {
+            left,
+            top,
+            right: left + visible.right,
+            bottom: top + visible.bottom,
+        };
+        // Sparse copying is equivalent to presenting the complete surface only
+        // while its mapping still contains that surface's preceding image.
+        let full = Damage::from(bounds);
+        let regions = if self.synced_surfaces.contains(&(id, mapping)) {
+            regions
+        } else {
+            self.synced_surfaces
+                .retain(|(other, rect)| *other != id && rect.intersect(mapping).is_none());
+            self.synced_surfaces.push((id, mapping));
+            std::slice::from_ref(&full)
+        };
+        let mut regions = regions
+            .iter()
+            .filter_map(|&region| crate::gfx::Rect::from(region).intersect(visible))
+            .peekable();
+        if regions.peek().is_none() {
+            return false;
         }
         self.restore_pointer();
         let desktop_width = usize::from(self.width);
-        for row in 0..height {
-            let source = (usize::from(rect.top) + row) * stride + usize::from(rect.left);
-            let destination = (y + row) * desktop_width + x;
-            self.pixels[destination * 4..(destination + width) * 4]
-                .copy_from_slice(&pixels[source * 4..(source + width) * 4]);
-            // Output surfaces are composited onto an opaque desktop. Alpha is
-            // retained in the pipeline surface/cache for subsequent operations.
-            for alpha in self.pixels[destination * 4..(destination + width) * 4]
-                .iter_mut()
-                .skip(3)
-                .step_by(4)
+        for rect in regions {
+            let x = origin.0 + usize::from(rect.left);
+            let y = origin.1 + usize::from(rect.top);
+            let width = rect.width();
+            let height = rect.height();
+            #[cfg(test)]
             {
-                *alpha = 255;
+                self.composed_pixels += width * height;
             }
-            if let Some(indices) = &mut self.indices {
-                indices[destination..destination + width].fill(256);
+            for row in 0..height {
+                let source =
+                    (usize::from(rect.top) + row) * bounds.width() + usize::from(rect.left);
+                let destination = (y + row) * desktop_width + x;
+                self.pixels[destination * 4..(destination + width) * 4]
+                    .copy_from_slice(&pixels[source * 4..(source + width) * 4]);
+                // Output surfaces are composited onto an opaque desktop. Alpha is
+                // retained in the pipeline surface/cache for subsequent operations.
+                for alpha in self.pixels[destination * 4..(destination + width) * 4]
+                    .iter_mut()
+                    .skip(3)
+                    .step_by(4)
+                {
+                    *alpha = 255;
+                }
+                if let Some(indices) = &mut self.indices {
+                    indices[destination..destination + width].fill(256);
+                }
             }
+            self.mark_damage(x, y, width, height);
         }
-        self.mark_damage(x, y, width, height);
         self.draw_pointer();
+        true
     }
 
     fn mark_damage(&mut self, x: usize, y: usize, width: usize, height: usize) {
-        let mut right = x.saturating_add(width).min(usize::from(self.width));
-        let mut bottom = y.saturating_add(height).min(usize::from(self.height));
-        if x >= right || y >= bottom {
-            return;
+        let right = x.saturating_add(width).min(usize::from(self.width));
+        let bottom = y.saturating_add(height).min(usize::from(self.height));
+        if x < right && y < bottom {
+            self.damage.add(Damage {
+                x: x as u16,
+                y: y as u16,
+                width: (right - x) as u16,
+                height: (bottom - y) as u16,
+            });
         }
-        let mut left = x;
-        let mut top = y;
-        if let Some(previous) = self.damage {
-            left = left.min(usize::from(previous.x));
-            top = top.min(usize::from(previous.y));
-            right = right.max(usize::from(previous.x) + usize::from(previous.width));
-            bottom = bottom.max(usize::from(previous.y) + usize::from(previous.height));
-        }
-        self.damage = Some(Damage {
-            x: left as u16,
-            y: top as u16,
-            width: (right - left) as u16,
-            height: (bottom - top) as u16,
-        });
     }
 
     /// Decodes TS_UPDATE_BITMAP_DATA, including updateType and rectangle count.
     /// Invalid updates leave the framebuffer and pointer unchanged.
     pub(crate) fn bitmap_update(&mut self, data: &[u8]) -> Result<bool> {
-        let images = bitmap::update(data, self.limits, &self.palette)?;
+        let images = bitmap::update(data, self.limits)?;
         Ok(self.apply_bitmaps(images))
     }
 
-    fn apply_bitmaps(&mut self, images: impl IntoIterator<Item = bitmap::Bitmap>) -> bool {
+    fn apply_bitmaps<'a>(&mut self, images: impl IntoIterator<Item = bitmap::Bitmap<'a>>) -> bool {
         let mut changed = false;
         let desktop_width = usize::from(self.width);
         let desktop_height = usize::from(self.height);
@@ -330,31 +372,25 @@ impl Graphics {
             if !changed {
                 self.restore_pointer();
             }
-            if image.indices.is_some() && self.indices.is_none() {
+            if image.indexed() && self.indices.is_none() {
                 self.indices = Some(vec![256; desktop_width * desktop_height]);
             }
             for y in 0..height {
-                let source = y * image.width;
                 let destination = (image.top + y) * desktop_width + image.left;
-                self.pixels[destination * 4..(destination + width) * 4]
-                    .copy_from_slice(&image.pixels[source * 4..(source + width) * 4]);
-                if let Some(indices) = &mut self.indices {
-                    let row = &mut indices[destination..destination + width];
-                    if let Some(source_indices) = &image.indices {
-                        for (target, &index) in
-                            row.iter_mut().zip(&source_indices[source..source + width])
-                        {
-                            *target = u16::from(index);
-                        }
-                    } else {
-                        row.fill(256);
-                    }
-                }
+                let row = destination..destination + width;
+                image.paint_row(
+                    y,
+                    &mut self.pixels.as_chunks_mut::<4>().0[row.clone()],
+                    self.indices.as_mut().map(|indices| &mut indices[row]),
+                    &self.palette,
+                );
             }
             self.mark_damage(image.left, image.top, width, height);
             changed = true;
         }
         if changed {
+            #[cfg(feature = "graphics")]
+            self.synced_surfaces.clear();
             self.draw_pointer();
         }
         changed
@@ -629,6 +665,23 @@ mod tests {
             .bitmap_update(&bitmap(6, 4, 3, 2, 24, 0, &[0; 24]))
             .unwrap();
         assert_eq!(
+            graphics.damage_regions(),
+            &[
+                Damage {
+                    x: 1,
+                    y: 1,
+                    width: 1,
+                    height: 1
+                },
+                Damage {
+                    x: 6,
+                    y: 4,
+                    width: 2,
+                    height: 1
+                },
+            ]
+        );
+        assert_eq!(
             graphics.take_damage(),
             Some(Damage {
                 x: 1,
@@ -675,6 +728,23 @@ mod tests {
             })
         );
         graphics.move_pointer(4, 1).unwrap();
+        assert_eq!(
+            graphics.damage_regions(),
+            &[
+                Damage {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1
+                },
+                Damage {
+                    x: 3,
+                    y: 1,
+                    width: 2,
+                    height: 1
+                },
+            ]
+        );
         assert_eq!(
             graphics.take_damage(),
             Some(Damage {

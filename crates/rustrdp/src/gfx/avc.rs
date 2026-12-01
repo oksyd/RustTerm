@@ -92,8 +92,7 @@ impl Avc {
     ) -> Result<Vec<Rect>> {
         if codec == 11 {
             let stream = Stream::parse(data, width, height)?;
-            self.process(&stream, 0, pixels, width)?;
-            return Ok(stream.regions);
+            return self.process(stream, 0, pixels, width, false);
         }
         let mut input = Reader::new(data);
         let flags = input.u32_le()?;
@@ -121,27 +120,60 @@ impl Avc {
                 vec![128; self.width * self.height],
             ]);
         }
-        self.process(
-            &first,
+        // LC=0 contains both views in one update. A covering auxiliary view
+        // replaces every main RGB pixel; the main YUV planes are still required.
+        let defer_main = auxiliary
+            .as_ref()
+            .is_some_and(|aux| match aux.regions.as_slice() {
+                [cover] => first
+                    .regions
+                    .iter()
+                    .all(|&rect| cover.intersect(rect) == Some(rect)),
+                regions => regions == first.regions,
+            });
+        let mut regions = self.process(
+            first,
             if operation == 2 { chroma } else { 1 },
             pixels,
             width,
+            defer_main,
         )?;
-        let mut regions = first.regions;
         if let Some(auxiliary) = auxiliary {
-            self.process(&auxiliary, chroma, pixels, width)?;
-            regions.extend(auxiliary.regions);
+            let updated = self.process(auxiliary, chroma, pixels, width, false)?;
+            if defer_main {
+                if !updated.is_empty() {
+                    return Ok(updated);
+                }
+                // An H.264 parameter-set-only stream may produce no picture.
+                // The retained main view then supplies the color for this PDU.
+                let planes = self
+                    .planes
+                    .as_ref()
+                    .ok_or(Error::Invalid("AVC444 reconstruction state"))?;
+                for &rect in &regions {
+                    paint_reconstructed::<false>(
+                        planes,
+                        self.width,
+                        rect,
+                        pixels,
+                        usize::from(width),
+                    );
+                }
+            } else {
+                regions.extend(updated);
+            }
         }
         Ok(regions)
     }
 
     fn process(
         &mut self,
-        stream: &Stream<'_>,
+        stream: Stream<'_>,
         operation: u8,
         pixels: &mut [u8],
         width: u16,
-    ) -> Result<()> {
+        defer_main: bool,
+    ) -> Result<Vec<Rect>> {
         validate_parameter_sets(stream.bytes, self.limits)?;
         self.audit.0 = self.audit.0.saturating_add(1);
         let Some(frame) = self
@@ -150,7 +182,7 @@ impl Avc {
             .map_err(|_| Error::Invalid("H.264 bitstream"))?
         else {
             self.audit.1 = self.audit.1.saturating_add(1);
-            return Ok(());
+            return Ok(Vec::new());
         };
         let (decoded_width, decoded_height) = frame.dimensions();
         validate_canvas(decoded_width as u64, decoded_height as u64, self.limits)?;
@@ -160,54 +192,25 @@ impl Avc {
                 return Err(Error::Invalid("H.264 region bounds"));
             }
         }
-        if operation == 0 {
-            let (ys, us, vs) = frame.strides();
-            for rect in &stream.regions {
-                for y in usize::from(rect.top)..usize::from(rect.bottom) {
-                    for x in usize::from(rect.left)..usize::from(rect.right) {
-                        let color = to_bgra(
-                            frame.y()[y * ys + x],
-                            frame.u()[(y / 2) * us + x / 2],
-                            frame.v()[(y / 2) * vs + x / 2],
-                        );
-                        let offset = (y * usize::from(width) + x) * 4;
-                        pixels[offset..offset + 4].copy_from_slice(&color);
-                    }
+        let stride = usize::from(width);
+        for &rect in &stream.regions {
+            if operation != 0 {
+                let planes = self
+                    .planes
+                    .as_mut()
+                    .ok_or(Error::Invalid("AVC444 reconstruction state"))?;
+                combine(planes, self.width, &frame, rect, operation)?;
+                if operation >= 2 {
+                    paint_reconstructed::<true>(planes, self.width, rect, pixels, stride);
+                    continue;
                 }
             }
-        } else {
-            let planes = self
-                .planes
-                .as_mut()
-                .ok_or(Error::Invalid("AVC444 reconstruction state"))?;
-            for rect in &stream.regions {
-                combine(planes, self.width, &frame, *rect, operation)?;
-                for y in usize::from(rect.top)..usize::from(rect.bottom) {
-                    for x in usize::from(rect.left)..usize::from(rect.right) {
-                        let offset = y * self.width + x;
-                        let (u, v) = if operation >= 2 && x % 2 == 0 && y % 2 == 0 {
-                            let restore = |plane: &[u8]| {
-                                (4 * i32::from(plane[offset])
-                                    - i32::from(plane[offset + 1])
-                                    - i32::from(plane[offset + self.width])
-                                    - i32::from(plane[offset + self.width + 1]))
-                                .clamp(0, 255) as u8
-                            };
-                            (restore(&planes[1]), restore(&planes[2]))
-                        } else {
-                            (planes[1][offset], planes[2][offset])
-                        };
-                        let destination = (y * usize::from(width) + x) * 4;
-                        pixels[destination..destination + 4].copy_from_slice(&to_bgra(
-                            planes[0][offset],
-                            u,
-                            v,
-                        ));
-                    }
-                }
+            // MS-RDPEGFX 3.3.8.3.2/.3 use AVC420 conversion for the main view.
+            if !defer_main {
+                paint_420(&frame, rect, pixels, stride);
             }
         }
-        Ok(())
+        Ok(stream.regions)
     }
 }
 
@@ -219,56 +222,40 @@ fn combine(
     operation: u8,
 ) -> Result<()> {
     let (width, height) = frame.dimensions();
-    let (ys, us, vs) = frame.strides();
     if width % 16 != 0 || height % 16 != 0 {
         return Err(Error::Invalid("AVC444 macroblock alignment"));
     }
+    if operation == 1 {
+        copy_main_view(planes, stride, frame, rect);
+        return Ok(());
+    }
+    let (ys, us, vs) = frame.strides();
+    let (luma, u, v) = (frame.y(), frame.u(), frame.v());
     let left = usize::from(rect.left) / 16 * 16;
     let top = usize::from(rect.top) / 16 * 16;
     let right = usize::from(rect.right).div_ceil(16) * 16;
     let bottom = usize::from(rect.bottom).div_ceil(16) * 16;
-    // Each main-view chroma sample belongs to a 2x2 block. Retain samples
-    // outside this region's footprint for later chroma-only updates there.
-    let chroma_left = usize::from(rect.left) / 2 * 2;
-    let chroma_top = usize::from(rect.top) / 2 * 2;
-    let chroma_right = usize::from(rect.right).div_ceil(2) * 2;
-    let chroma_bottom = usize::from(rect.bottom).div_ceil(2) * 2;
     for y in top..bottom {
+        if operation == 2 && y % 2 == 1 {
+            // AVC444 v1 packs full U and V rows in successive eight-line bands.
+            let row = (y / 16) * 16 + (y % 16) / 2;
+            let target = y * stride + left..y * stride + right;
+            planes[1][target.clone()].copy_from_slice(&luma[row * ys + left..row * ys + right]);
+            planes[2][target].copy_from_slice(&luma[(row + 8) * ys + left..(row + 8) * ys + right]);
+            continue;
+        }
         for x in left..right {
             let index = y * stride + x;
-            if operation == 1 {
-                // Keep the last main-view luma for each declared region.
-                // Chroma reconstruction visits whole macroblocks, but an
-                // adjacent region can still refer to an older main view.
-                if x >= usize::from(rect.left)
-                    && x < usize::from(rect.right)
-                    && y >= usize::from(rect.top)
-                    && y < usize::from(rect.bottom)
-                {
-                    planes[0][index] = frame.y()[y * ys + x];
-                }
-                if x >= chroma_left && x < chroma_right && y >= chroma_top && y < chroma_bottom {
-                    planes[1][index] = frame.u()[(y / 2) * us + x / 2];
-                    planes[2][index] = frame.v()[(y / 2) * vs + x / 2];
-                }
-            } else if operation == 2 {
-                if y % 2 == 1 {
-                    let row = (y / 16) * 16 + (y % 16) / 2;
-                    planes[1][index] = frame.y()[row * ys + x];
-                    planes[2][index] = frame.y()[(row + 8) * ys + x];
-                } else if x % 2 == 1 {
-                    planes[1][index] = frame.u()[(y / 2) * us + x / 2];
-                    planes[2][index] = frame.v()[(y / 2) * vs + x / 2];
+            if operation == 2 {
+                if x % 2 == 1 {
+                    planes[1][index] = u[(y / 2) * us + x / 2];
+                    planes[2][index] = v[(y / 2) * vs + x / 2];
                 }
             } else if x % 2 == 1 {
-                planes[1][index] = frame.y()[y * ys + x / 2];
-                planes[2][index] = frame.y()[y * ys + width / 2 + x / 2];
+                planes[1][index] = luma[y * ys + x / 2];
+                planes[2][index] = luma[y * ys + width / 2 + x / 2];
             } else if y % 2 == 1 {
-                let (plane, step) = if x % 4 == 0 {
-                    (frame.u(), us)
-                } else {
-                    (frame.v(), vs)
-                };
+                let (plane, step) = if x % 4 == 0 { (u, us) } else { (v, vs) };
                 planes[1][index] = plane[(y / 2) * step + x / 4];
                 planes[2][index] = plane[(y / 2) * step + width / 4 + x / 4];
             }
@@ -277,18 +264,104 @@ fn combine(
     Ok(())
 }
 
-fn to_bgra(y: u8, u: u8, v: u8) -> [u8; 4] {
+fn paint_reconstructed<const REVERSE_CHROMA: bool>(
+    planes: &[Vec<u8>; 3],
+    stride: usize,
+    rect: Rect,
+    pixels: &mut [u8],
+    width: usize,
+) {
+    for y in usize::from(rect.top)..usize::from(rect.bottom) {
+        for x in usize::from(rect.left)..usize::from(rect.right) {
+            let offset = y * stride + x;
+            let chroma = |plane: &[u8]| {
+                let sample = plane[offset];
+                if REVERSE_CHROMA && x % 2 == 0 && y % 2 == 0 {
+                    let reversed = 4 * i32::from(sample)
+                        - i32::from(plane[offset + 1])
+                        - i32::from(plane[offset + stride])
+                        - i32::from(plane[offset + stride + 1]);
+                    // MS-RDPEGFX 3.3.8.3.2/.3 apply the cutoff independently to U and V.
+                    if (reversed - i32::from(sample)).abs() > 30 {
+                        return reversed.clamp(0, 255) as u8;
+                    }
+                }
+                sample
+            };
+            let destination = (y * width + x) * 4;
+            pixels[destination..destination + 3].copy_from_slice(&to_bgr(
+                planes[0][offset],
+                chroma_offsets(chroma(&planes[1]), chroma(&planes[2])),
+            ));
+        }
+    }
+}
+
+fn copy_main_view(planes: &mut [Vec<u8>; 3], stride: usize, frame: &impl YUVSource, rect: Rect) {
+    let [luma, u, v] = planes;
+    let (ys, us, vs) = frame.strides();
+    let source = frame.y();
+    let left = usize::from(rect.left);
+    let top = usize::from(rect.top);
+    let bottom = usize::from(rect.bottom);
+    for y in top..bottom {
+        let from = y * ys + left;
+        let to = y * stride + left;
+        luma[to..to + rect.width()].copy_from_slice(&source[from..from + rect.width()]);
+    }
+
+    // MS-RDPEGFX 3.3.8.3.2/.3: keep the last main view for subsequent
+    // auxiliary updates. Each 4:2:0 chroma sample supplies a 2x2 block.
+    let columns = left / 2..usize::from(rect.right).div_ceil(2);
+    let expanded = columns.start * 2..columns.end * 2;
+    for (target, source, source_stride) in [(u, frame.u(), us), (v, frame.v(), vs)] {
+        for y in top / 2..bottom.div_ceil(2) {
+            let from = y * source_stride + columns.start;
+            let samples = &source[from..from + columns.len()];
+            let (upper, lower) = target[2 * y * stride..].split_at_mut(stride);
+            let upper = &mut upper[expanded.clone()];
+            for (pair, &sample) in upper.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                *pair = [sample; 2];
+            }
+            lower[expanded.clone()].copy_from_slice(upper);
+        }
+    }
+}
+
+fn paint_420(frame: &impl YUVSource, rect: Rect, pixels: &mut [u8], stride: usize) {
+    let (ys, us, vs) = frame.strides();
+    let (luma, u, v) = (frame.y(), frame.u(), frame.v());
+    let (left, right) = (usize::from(rect.left), usize::from(rect.right));
+    let (top, bottom) = (usize::from(rect.top), usize::from(rect.bottom));
+    // A 4:2:0 sample supplies one 2x2 block. At odd rectangle edges only
+    // the pixels covered by the region mask belong to this update.
+    for cy in top / 2..bottom.div_ceil(2) {
+        let rows = top.max(2 * cy)..bottom.min(2 * cy + 2);
+        for cx in left / 2..right.div_ceil(2) {
+            let chroma = chroma_offsets(u[cy * us + cx], v[cy * vs + cx]);
+            let columns = left.max(2 * cx)..right.min(2 * cx + 2);
+            for y in rows.clone() {
+                for x in columns.clone() {
+                    let offset = (y * stride + x) * 4;
+                    // MS-RDPEGFX 3.3.5.1: color bitmaps update RGB independently of alpha.
+                    pixels[offset..offset + 3].copy_from_slice(&to_bgr(luma[y * ys + x], chroma));
+                }
+            }
+        }
+    }
+}
+
+fn chroma_offsets(u: u8, v: u8) -> [i32; 3] {
+    #[cfg(test)]
+    tests::CHROMA_CONVERSIONS.update(|count| count + 1);
     // MS-RDPEGFX 3.3.8.3.1 specifies full-range BT.709, not video-range BT.601.
-    let y = i32::from(y) << 16;
     let u = i32::from(u) - 128;
     let v = i32::from(v) - 128;
-    let component = |value: i32| ((value + 32768) >> 16).clamp(0, 255) as u8;
-    [
-        component(y + 121609 * u),
-        component(y - 12277 * u - 30679 * v),
-        component(y + 103206 * v),
-        255,
-    ]
+    [121609 * u, -12277 * u - 30679 * v, 103206 * v].map(|offset| (offset + 32768) >> 16)
+}
+
+fn to_bgr(y: u8, chroma: [i32; 3]) -> [u8; 3] {
+    chroma.map(|offset| (i32::from(y) + offset).clamp(0, 255) as u8)
 }
 
 // Validate only SPS allocation parameters before handing the stream to the

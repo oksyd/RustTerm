@@ -61,6 +61,7 @@ impl InputWorker {
                                 | RdpCommand::Pointer { .. }
                                 | RdpCommand::MouseButton { .. }
                                 | RdpCommand::Wheel { .. }
+                                | RdpCommand::ReleaseAll
                         )
                     {
                         let _order = input_order.lock().await;
@@ -68,15 +69,18 @@ impl InputWorker {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .record(queued.queued_at.elapsed());
-                        let result =
-                            protocol::input(queued.command).and_then(|input| encoder.encode(input));
+                        let result = match queued.command {
+                            RdpCommand::Pointer { x, y } => encoder.encode_pointer_motion(
+                                queued.preceding_moves.make_contiguous(),
+                                (x, y),
+                            ),
+                            command => protocol::encode_input(command, |input| {
+                                encoder.encode_with_hover(input)
+                            }),
+                        };
                         match result {
-                            Ok(Some(batch)) => {
-                                for packet in batch.packets {
-                                    writer
-                                        .enqueue_input(packet, batch.generation.clone())
-                                        .await?;
-                                }
+                            Ok(Some((batch, is_hover))) => {
+                                writer.enqueue_input(batch, is_hover).await?;
                                 rejection = None;
                                 // One watch value coalesces pointer redraws and idle activity.
                                 activity_tx.send_replace(Some(Instant::now()));
@@ -85,12 +89,14 @@ impl InputWorker {
                             Err(
                                 error @ (rustrdp::Error::Unsupported(_) | rustrdp::Error::Limit(_)),
                             ) => {
+                                writer.end_hover();
                                 protocol::notify_rejection(error, None, &events, &mut rejection)
                                     .await?;
                             }
                             Err(error) => return Err(RdpError::from(error)),
                         }
                     } else {
+                        writer.end_hover();
                         let (done, finished) = oneshot::channel();
                         queued.completion = Some(CommandCompletion(Some(done)));
                         forward
@@ -156,15 +162,25 @@ pub(super) fn test_session() -> rustrdp::Session {
 
 #[cfg(test)]
 pub(super) fn test_session_with_tail() -> (rustrdp::Session, &'static [u8]) {
+    session_from_fixture(include_bytes!(
+        "../../crates/rustrdp/examples/fixtures/server.rdp"
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn session_from_fixture(mut bytes: &[u8]) -> (rustrdp::Session, &[u8]) {
     let config = rustrdp::ClientConfig {
         username: "offline-example".into(),
         width: 320,
         height: 200,
+        graphics_pipeline: true,
+        frame_acknowledgements: std::num::NonZeroU32::new(3),
         ..rustrdp::ClientConfig::default()
     };
-    let mut connector = rustrdp::Connector::new(config, rustrdp::SecurityProtocol::Hybrid).unwrap();
+    let mut connector = rustrdp::Connector::new(config, rustrdp::SecurityProtocol::Hybrid)
+        .unwrap()
+        .with_pointer_composition(false);
     connector.start().unwrap();
-    let mut bytes = include_bytes!("../../crates/rustrdp/examples/fixtures/server.rdp").as_slice();
     let mut session: Option<rustrdp::Session> = None;
     while !bytes.is_empty() {
         let (_, length) = rustrdp::wire::frame_size(bytes, 4 * 1024 * 1024)
@@ -214,21 +230,229 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn diagonal_scroll_sends_only_negotiated_axes_without_rejecting_the_gesture() {
+        for horizontal_supported in [false, true] {
+            let mut transcript =
+                include_bytes!("../../crates/rustrdp/examples/fixtures/server.rdp").to_vec();
+            let cap = transcript
+                .windows(6)
+                .position(|w| w == [13, 0, 88, 0, 0x35, 1])
+                .unwrap();
+            if !horizontal_supported {
+                transcript[cap + 5] &= !1; // Clear TS_INPUT_FLAG_MOUSE_HWHEEL.
+            }
+            let session = session_from_fixture(&transcript).0;
+            assert_eq!(session.info().horizontal_wheel(), horizontal_supported);
+            session.resume_input();
+            let wheel = |horizontal| RdpCommand::Wheel {
+                horizontal,
+                delta: 30,
+                x: 11,
+                y: 13,
+            };
+            let mut reference = session_from_fixture(&transcript).0;
+
+            let (client, peer) = tokio::io::duplex(4096);
+            let mut peer = transport::Framed::new(peer);
+            let writer =
+                transport::Writer::new(transport::Framed::new(client), Duration::from_secs(2));
+            let (tx, mut source) = commands::channel(8, 4096);
+            let (events, mut received) = mpsc::channel(8);
+            let mut worker = InputWorker::start(
+                &mut source,
+                session.input_controller(),
+                writer.sender(),
+                events,
+            );
+            for horizontal in [true, false] {
+                tx.try_send(QueuedCommand::new(wheel(horizontal), None), None)
+                    .unwrap();
+            }
+            for axis in [true, false]
+                .into_iter()
+                .filter(|axis| !axis || horizontal_supported)
+            {
+                let packet = timeout(Duration::from_secs(2), peer.read_pdu())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(packet.as_ref(), packets(&mut reference, wheel(axis)));
+            }
+            assert!(matches!(
+                received.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            worker.finish(&mut source).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_motion_keeps_the_recent_drag_path_in_one_negotiated_input_packet() {
+        for fast in [false, true] {
+            let mut transcript =
+                include_bytes!("../../crates/rustrdp/examples/fixtures/server.rdp").to_vec();
+            if !fast {
+                // Clear INPUT_FLAG_FASTPATH_INPUT and INPUT_FLAG_FASTPATH_INPUT2
+                // in the offline server's TS_INPUT_CAPABILITYSET.
+                let cap = transcript
+                    .windows(6)
+                    .position(|w| w == [13, 0, 88, 0, 0x35, 1])
+                    .unwrap();
+                transcript[cap + 4] &= !0x28;
+            }
+            let session = session_from_fixture(&transcript).0;
+            assert_eq!(session.info().fastpath_input(), fast);
+            session.resume_input();
+            let mut reference = session_from_fixture(&transcript).0;
+            let (tx, mut source) = commands::channel(5, 4096);
+            let send = |command| {
+                tx.try_send(QueuedCommand::new(command, None), None)
+                    .unwrap()
+            };
+            let point = |x| RdpCommand::Pointer { x, y: x % 2 };
+            for x in 0..9 {
+                send(point(x));
+            }
+            send(button(true));
+            for x in 9..29 {
+                send(point(x));
+            }
+            send(button(false));
+            for x in 29..36 {
+                send(point(x));
+            }
+            assert_eq!(source.len(), 5);
+            let (client, peer) = tokio::io::duplex(4096);
+            let mut peer = transport::Framed::new(peer);
+            let writer =
+                transport::Writer::new(transport::Framed::new(client), Duration::from_secs(2));
+            let (events, _received) = mpsc::channel(16);
+            let mut worker = InputWorker::start(
+                &mut source,
+                session.input_controller(),
+                writer.sender(),
+                events,
+            );
+            let mut receive = async || {
+                timeout(Duration::from_secs(2), peer.read_pdu())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(receive().await, packets(&mut reference, point(8)));
+            assert_eq!(receive().await, packets(&mut reference, button(true)));
+            let drag = receive().await;
+            let mut expected = Vec::new();
+            for x in 9..29 {
+                let one = packets(&mut reference, point(x));
+                let event_bytes = if fast { 7 } else { 12 };
+                expected.extend_from_slice(&one[one.len() - event_bytes..]);
+            }
+            if fast {
+                assert_eq!(drag[0] >> 2, 0);
+                assert_eq!(drag[3], 20);
+            } else {
+                assert!(drag.ends_with(&[&[20, 0, 0, 0][..], &expected].concat()));
+            }
+            assert!(drag.ends_with(&expected));
+            assert_eq!(receive().await, packets(&mut reference, button(false)));
+            assert_eq!(receive().await, packets(&mut reference, point(35)));
+            worker.finish(&mut source).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_socket_keeps_the_latest_hover_but_all_drag_input() {
+        let (client, mut peer) = tokio::io::duplex(1);
+        let writer = transport::Writer::new(transport::Framed::new(client), Duration::from_secs(5));
+        writer.enqueue(vec![0x55; 4], None, None).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 0x55);
+
+        let session = test_session();
+        session.resume_input();
+        let (source_tx, mut source) = commands::channel(16, 4096);
+        let (events, _received) = mpsc::channel(16);
+        let mut worker = InputWorker::start(
+            &mut source,
+            session.input_controller(),
+            writer.sender(),
+            events,
+        );
+        let mut reference = test_session();
+        let mut expected = vec![0x55; 3];
+        let mut send = async |command| {
+            source_tx
+                .try_send(QueuedCommand::new(command, None), None)
+                .unwrap();
+            // Wait until this input has left the GUI mailbox with the socket blocked.
+            timeout(Duration::from_secs(2), worker.activity.changed())
+                .await
+                .unwrap()
+                .unwrap();
+        };
+        for (x, pressed, keep) in [
+            (10, None, false),
+            (11, None, true),
+            (12, Some(true), true),
+            (14, None, true),
+            (15, None, true),
+            (12, Some(false), true),
+            (16, None, false),
+            (17, None, true),
+        ] {
+            let command = || match pressed {
+                Some(pressed) => button(pressed),
+                None => RdpCommand::Pointer { x, y: 20 },
+            };
+            let packet = packets(&mut reference, command());
+            if keep {
+                expected.extend(packet);
+            }
+            send(command()).await;
+        }
+        // A focus release with no held input is an ordering barrier even though
+        // the protocol has no key-up or button-up packet to write.
+        assert!(packets(&mut reference, RdpCommand::ReleaseAll).is_empty());
+        send(RdpCommand::ReleaseAll).await;
+        let after_focus = || RdpCommand::Pointer { x: 18, y: 20 };
+        expected.extend(packets(&mut reference, after_focus()));
+        send(after_focus()).await;
+        writer.enqueue(vec![0x33], None, None).await.unwrap();
+        expected.push(0x33);
+        let mut actual = vec![0; expected.len()];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut actual))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, expected);
+        worker.finish(&mut source).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn drag_input_reaches_the_wire_before_blocked_graphics_finishes() {
-        let mut expected_session = test_session();
-        let mut expected = packets(&mut expected_session, button(true));
-        expected.extend(packets(
-            &mut expected_session,
-            RdpCommand::Pointer { x: 30, y: 40 },
-        ));
-        expected.extend(packets(&mut expected_session, button(false)));
+        let mut expected = [
+            // Move to (12,20) and press, then drag through both samples.
+            [8, 16, 0x20, 0, 8, 12, 0, 20, 0, 0x20, 0, 0x90, 12, 0, 20, 0],
+            [8, 16, 0x20, 0, 8, 20, 0, 30, 0, 0x20, 0, 8, 30, 0, 40, 0],
+            // The release's coordinates return to (12,20).
+            [8, 16, 0x20, 0, 8, 12, 0, 20, 0, 0x20, 0, 0x10, 12, 0, 20, 0],
+        ]
+        .concat();
+        // Start a second drag and leave the tab. The release must precede
+        // input from the next interaction even while the desktop is decoding.
+        expected.extend_from_slice(&[4, 9, 0x20, 0, 0x90, 12, 0, 20, 0]);
+        expected.extend_from_slice(&[4, 9, 0x20, 0, 0x10, 12, 0, 20, 0]);
+        expected.extend_from_slice(&[4, 9, 0x20, 0, 8, 7, 0, 8, 0]);
         let (source_tx, mut source) = commands::channel(16, 4096);
         for command in [
             button(true),
             RdpCommand::Pointer { x: 20, y: 30 },
             RdpCommand::Pointer { x: 30, y: 40 },
             button(false),
+            button(true),
+            RdpCommand::ReleaseAll,
+            RdpCommand::Pointer { x: 7, y: 8 },
         ] {
             source_tx
                 .try_send(QueuedCommand::new(command, None), None)
@@ -260,7 +484,7 @@ mod tests {
         read.unwrap().unwrap();
         assert!(independent, "drag input waited for graphics decoding");
         assert_eq!(received, expected);
-        assert_eq!(worker.take_latency().samples, 3);
+        assert_eq!(worker.take_latency().samples, 6);
         worker.finish(&mut source).await.unwrap();
         worker.finish(&mut source).await.unwrap();
         source_tx
@@ -366,7 +590,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn command_barrier_keeps_focus_release_before_later_input() {
+    async fn paste_cancelling_focus_release_finishes_before_later_input() {
         let mut session = test_session();
         session.resume_input();
         let (tx, mut source) = commands::channel(16, 4096);
@@ -378,8 +602,9 @@ mod tests {
             RdpCommand::ReleaseAll,
             RdpCommand::Pointer { x: 10, y: 11 },
         ] {
-            tx.try_send(QueuedCommand::new(command, None), None)
-                .unwrap();
+            let mut queued = QueuedCommand::new(command, None);
+            queued.synchronize = matches!(queued.command, RdpCommand::ReleaseAll);
+            tx.try_send(queued, None).unwrap();
         }
         let mut expected_session = test_session();
         let first = packets(

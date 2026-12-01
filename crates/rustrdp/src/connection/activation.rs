@@ -166,6 +166,7 @@ fn demand_active(
     info.surface_commands = 0;
     info.nscodec = false;
     info.frame_acknowledgements = false;
+    info.suppress_output_supported = false;
     for _ in 0..count {
         let kind = usize::from(caps.u16_le()?);
         let length = usize::from(caps.u16_le()?);
@@ -185,7 +186,8 @@ fn demand_active(
                 if cap.u16_le()? != 0x0200 {
                     return Err(Error::Unsupported("capability protocol version"));
                 }
-                cap.skip(14)?;
+                cap.skip(13)?;
+                info.suppress_output_supported = cap.u8()? != 0;
             }
             2 => {
                 info.color_depth = cap.u16_le()?;
@@ -537,6 +539,7 @@ mod tests {
             surface_commands: 0,
             nscodec: false,
             frame_acknowledgements: false,
+            suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
         }
@@ -659,6 +662,34 @@ mod tests {
         );
         assert_eq!(info.surface_commands, 0x42);
         assert!(!info.frame_acknowledgements);
+    }
+
+    #[test]
+    fn negotiated_display_suppression_restores_the_current_full_desktop_once() {
+        for supported in [false, true] {
+            let mut info = info();
+            let mut server = demand(None, false);
+            let general = server.windows(4).position(|p| p == [1, 0, 24, 0]).unwrap();
+            server[general + 4 + 19] = u8::from(supported);
+            let config = ClientConfig::default();
+            activate(&config, &mut info, &server, false).unwrap();
+            let packet = |payload: &[u8]| {
+                wire::share_data(info.user_id, info.io_channel_id, info.share_id, 35, payload)
+                    .unwrap()
+            };
+            let mut session = crate::Session::new(config, info.clone()).unwrap();
+            assert_eq!(session.set_display_updates(true).unwrap(), None);
+            assert_eq!(
+                session.set_display_updates(false).unwrap(),
+                supported.then(|| packet(&[0; 4]))
+            );
+            assert_eq!(session.set_display_updates(false).unwrap(), None);
+            assert_eq!(
+                session.set_display_updates(true).unwrap(),
+                supported.then(|| packet(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0]))
+            );
+            assert_eq!(session.set_display_updates(true).unwrap(), None);
+        }
     }
 
     #[test]

@@ -5,15 +5,105 @@ use gpui::{
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::rdp::RdpTile;
-use std::sync::Weak;
-use std::time::Instant;
+use std::{sync::Weak, time::Instant};
 use ui::{ButtonStyle, Icon};
 
 pub(super) struct TileImage {
     source: Weak<RdpTile>,
-    image: Arc<RenderImage>,
     region: Bounds<u16>,
+    sprite: TileSprite,
     uploaded: bool,
+}
+
+enum TileSprite {
+    Pending(Arc<RdpTile>),
+    Ready(TilePaint),
+}
+
+#[derive(Clone)]
+enum TilePaint {
+    Solid(gpui::Rgba),
+    Image(Arc<RenderImage>),
+}
+
+fn opaque_fill(pixels: &[u8]) -> Option<gpui::Rgba> {
+    let [blue, green, red, 255, rest @ ..] = pixels else {
+        return None;
+    };
+    // In packed BGRA, equality one pixel apart covers every pixel in the tile.
+    (rest == &pixels[..rest.len()]).then(|| rgb(u32::from_be_bytes([0, *red, *green, *blue])))
+}
+
+impl TileImage {
+    fn new(source: &Arc<RdpTile>) -> Result<Self, rustterm::rdp::RdpError> {
+        validate_tile(source)?;
+        Ok(Self {
+            source: Arc::downgrade(source),
+            region: Bounds::new(point(source.x, source.y), size(source.width, source.height)),
+            sprite: TileSprite::Pending(source.clone()),
+            uploaded: false,
+        })
+    }
+
+    fn into_image(self) -> Option<Arc<RenderImage>> {
+        match self.sprite {
+            TileSprite::Ready(TilePaint::Image(image)) => Some(image),
+            _ => None,
+        }
+    }
+
+    fn prepare_visible(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+        prepared: &mut performance::PreparedTiles,
+    ) -> Result<Option<TilePaint>, rustterm::rdp::RdpError> {
+        if bounds.is_empty() || !bounds.intersects(&visible) {
+            return Ok(None);
+        }
+        let source = match &self.sprite {
+            TileSprite::Ready(paint) => return Ok(Some(paint.clone())),
+            TileSprite::Pending(source) => source,
+        };
+        let started = Instant::now();
+        let (paint, bytes) = if let Some(color) = opaque_fill(&source.pixels) {
+            (TilePaint::Solid(color), 0)
+        } else {
+            let buffer = tile_buffer(source)?;
+            let bytes = buffer.as_raw().len();
+            let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
+            (TilePaint::Image(image), bytes)
+        };
+        self.sprite = TileSprite::Ready(paint.clone());
+        prepared.record(bytes, started.elapsed());
+        Ok(Some(paint))
+    }
+}
+
+fn update_tiles(
+    images: &mut Vec<TileImage>,
+    tiles: &[Arc<RdpTile>],
+    retired: &mut Vec<Arc<RenderImage>>,
+) -> Result<(), rustterm::rdp::RdpError> {
+    if tiles.len() < images.len() {
+        retired.extend(
+            images
+                .drain(tiles.len()..)
+                .filter_map(TileImage::into_image),
+        );
+    }
+    for (index, tile) in tiles.iter().enumerate() {
+        if let Some(current) = images.get_mut(index) {
+            if std::ptr::eq(current.source.as_ptr(), Arc::as_ptr(tile)) {
+                continue;
+            }
+            let previous = std::mem::replace(current, TileImage::new(tile)?);
+            retired.extend(previous.into_image());
+        } else {
+            images.push(TileImage::new(tile)?);
+        }
+    }
+    Ok(())
 }
 
 impl Render for RdpView {
@@ -169,6 +259,7 @@ impl Render for RdpView {
                                 window.set_cursor_style(CursorStyle::None, &hitbox);
                             }
                             paint_entity.update(cx, |this, cx| {
+                                this.capture_pointer_drag(window, cx);
                                 if this.remote_input_enabled() {
                                     window.handle_input(
                                         &this.focus,
@@ -237,7 +328,7 @@ impl Render for RdpView {
 }
 
 impl RdpView {
-    fn defer_native_cursor(&self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn defer_native_cursor(&self, window: &Window, cx: &mut Context<Self>) {
         cx.defer_in(window, |this, window, cx| {
             let desktop = (this.remote_input_enabled()
                 && !this.toolbar_hovered
@@ -463,34 +554,40 @@ impl RdpView {
         let visible = desktop.intersect(&viewport);
         let device_scale = window.scale_factor();
         let started = Instant::now();
+        let mut prepared = performance::PreparedTiles::default();
         let mut uploads = 0;
         let mut upload_bytes = 0;
         let mut errors = 0;
         let mut painted_tiles = 0;
         window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
             for tile in &mut self.images {
-                let bounds = tile_bounds(tile.region, desktop, self.image_size, device_scale);
-                if bounds.is_empty() || !bounds.intersects(&visible) {
-                    continue;
-                }
+                let region = tile.region;
+                let bounds = tile_bounds(region, desktop, self.image_size, device_scale);
+                let image = match tile.prepare_visible(bounds, visible, &mut prepared) {
+                    Ok(Some(TilePaint::Image(image))) => image,
+                    Ok(Some(TilePaint::Solid(color))) => {
+                        window.paint_quad(gpui::fill(bounds, color));
+                        painted_tiles += 1;
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
                 // The image includes a repeated edge pixel for linear sampling;
                 // only its core is visible, bounded by shared physical edges.
-                let image_bounds = padded_tile_bounds(bounds, tile.region.size);
+                let image_bounds = padded_tile_bounds(bounds, region.size);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    match window.paint_image(
-                        image_bounds,
-                        Default::default(),
-                        tile.image.clone(),
-                        0,
-                        false,
-                    ) {
+                    match window.paint_image(image_bounds, Default::default(), image, 0, false) {
                         Ok(()) => {
                             painted_tiles += 1;
                             if !tile.uploaded {
                                 tile.uploaded = true;
                                 uploads += 1;
-                                upload_bytes += (u64::from(tile.region.size.width) + 2)
-                                    * (u64::from(tile.region.size.height) + 2)
+                                upload_bytes += (u64::from(region.size.width) + 2)
+                                    * (u64::from(region.size.height) + 2)
                                     * 4;
                             }
                         }
@@ -503,7 +600,7 @@ impl RdpView {
             let cursor = self.cursor.paint(desktop, visible, window);
             self.performance.cursor_painted(cursor);
             self.performance
-                .painted(started.elapsed(), uploads, upload_bytes, errors);
+                .painted(started.elapsed(), prepared, uploads, upload_bytes, errors);
             if painted_tiles > 0 && errors == 0 {
                 self.acknowledge_consumed_frame();
             } else {
@@ -541,61 +638,24 @@ impl RdpView {
         if !self.surface_visible() {
             return;
         }
-        let frame = self
-            .frames
-            .as_mut()
-            .and_then(|frames| frames.borrow_and_update().clone());
+        let frame = self.frames.as_mut().and_then(frame_to_prepare);
         let Some(frame) = frame else {
             return;
         };
         let started = Instant::now();
-        let mut prepared_tiles = 0;
-        let mut prepared_bytes = 0;
         let mut retired = Vec::new();
-        if frame.tiles.len() < self.images.len() {
-            for tile in self.images.drain(frame.tiles.len()..) {
-                retired.push(tile.image);
-            }
-        }
-        for (index, tile) in frame.tiles.iter().enumerate() {
-            let source = Arc::downgrade(tile);
-            if self
-                .images
-                .get(index)
-                .is_some_and(|image| image.source.ptr_eq(&source))
-            {
-                continue;
-            }
-            let buffer = match tile_buffer(tile) {
-                Ok(buffer) => buffer,
-                Err(error) => {
-                    self.window_state.record_with_context(
-                        error.diagnostic_code(),
-                        error.diagnostic_context(),
-                        self.index,
-                    );
-                    self.disconnect();
-                    self.state = State::Failed;
-                    self.error = Some(Message::from_error(error));
-                    self.clear_images(window);
-                    retire_images(window, retired);
-                    return;
-                }
-            };
-            prepared_tiles += 1;
-            prepared_bytes += buffer.as_raw().len() as u64;
-            let image = TileImage {
-                source,
-                image: Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])),
-                region: Bounds::new(point(tile.x, tile.y), size(tile.width, tile.height)),
-                uploaded: false,
-            };
-            if let Some(previous) = self.images.get_mut(index) {
-                let previous = std::mem::replace(previous, image);
-                retired.push(previous.image);
-            } else {
-                self.images.push(image);
-            }
+        if let Err(error) = update_tiles(&mut self.images, &frame.tiles, &mut retired) {
+            self.window_state.record_with_context(
+                error.diagnostic_code(),
+                error.diagnostic_context(),
+                self.index,
+            );
+            self.disconnect();
+            self.state = State::Failed;
+            self.error = Some(Message::from_error(error));
+            self.clear_images(window);
+            retire_images(window, retired);
+            return;
         }
         self.image_size = (frame.width, frame.height);
         self.stale_desktop = false;
@@ -606,13 +666,16 @@ impl RdpView {
             .unwrap_or(frame.hide_local_pointer);
         self.cursor.frame(frame.clone());
         retire_images(window, retired);
-        self.performance
-            .prepared(&frame, prepared_tiles, prepared_bytes, started.elapsed());
+        self.performance.prepared(&frame, started.elapsed());
     }
 
     pub(super) fn clear_images(&mut self, window: &mut Window) {
         self.cursor.clear(window);
-        let retired = self.images.drain(..).map(|tile| tile.image).collect();
+        let retired = self
+            .images
+            .drain(..)
+            .filter_map(TileImage::into_image)
+            .collect();
         retire_images(window, retired);
         self.image_size = (0, 0);
         self.image_acknowledgement = None;
@@ -720,6 +783,15 @@ impl RdpView {
     }
 }
 
+fn frame_to_prepare(frames: &mut watch::Receiver<Option<Arc<RdpFrame>>>) -> Option<Arc<RdpFrame>> {
+    let latest = frames.borrow_and_update();
+    if latest.has_changed() {
+        latest.clone()
+    } else {
+        None
+    }
+}
+
 // An image may have been painted in a synchronous draw that GPUI has not yet
 // submitted. In particular, Blade queues atlas uploads until submission and
 // reuses texture IDs after drop_image. Removing an image immediately can make
@@ -771,16 +843,8 @@ pub(super) fn desktop_bounds(
 }
 
 pub(super) fn tile_buffer(tile: &RdpTile) -> Result<image::RgbaImage, rustterm::rdp::RdpError> {
+    validate_tile(tile)?;
     let stride = usize::from(tile.width) * 4;
-    if tile.width == 0
-        || tile.height == 0
-        || usize::from(tile.height).checked_mul(stride) != Some(tile.pixels.len())
-        || usize::from(tile.width) * usize::from(tile.height) > rustterm::rdp::MAX_FRAME_PIXELS
-    {
-        return Err(rustterm::rdp::RdpError::Protocol(
-            "desktop tile pixel buffer",
-        ));
-    }
     let mut pixels = Vec::with_capacity((stride + 8) * (usize::from(tile.height) + 2));
     let first_row = &tile.pixels[..stride];
     let last_row = &tile.pixels[tile.pixels.len() - stride..];
@@ -804,6 +868,20 @@ pub(super) fn tile_buffer(tile: &RdpTile) -> Result<image::RgbaImage, rustterm::
     .ok_or(rustterm::rdp::RdpError::Protocol(
         "desktop tile pixel buffer",
     ))
+}
+
+fn validate_tile(tile: &RdpTile) -> Result<(), rustterm::rdp::RdpError> {
+    let stride = usize::from(tile.width) * 4;
+    if tile.width == 0
+        || tile.height == 0
+        || usize::from(tile.height).checked_mul(stride) != Some(tile.pixels.len())
+        || usize::from(tile.width) * usize::from(tile.height) > rustterm::rdp::MAX_FRAME_PIXELS
+    {
+        return Err(rustterm::rdp::RdpError::Protocol(
+            "desktop tile pixel buffer",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn tile_bounds(
@@ -836,36 +914,87 @@ pub(super) fn padded_tile_bounds(
     Bounds::from_corners(core.origin - gutter, core.bottom_right() + gutter)
 }
 
-fn map_position(
+pub(super) fn map_position(
     position: Point<Pixels>,
     viewport: Bounds<Pixels>,
     image: Bounds<Pixels>,
     desktop: (u16, u16),
     clamp: bool,
 ) -> Option<(u16, u16)> {
-    if desktop.0 == 0 || desktop.1 == 0 || image.size.width <= px(0.) || image.size.height <= px(0.)
-    {
+    let visible = viewport.intersect(&image);
+    if visible.is_empty() || desktop.0 == 0 || desktop.1 == 0 {
         return None;
     }
-    if !clamp && (!viewport.contains(&position) || !image.contains(&position)) {
-        return None;
-    }
-    // Form the scale first: at 100% it is exactly 1, so integer coordinates
-    // cannot round down one pixel through a divide-then-multiply round trip.
-    // f64 also keeps fractional fit coordinates accurate before flooring.
-    let scale_x = f64::from(desktop.0) / f64::from(f32::from(image.size.width));
-    let scale_y = f64::from(desktop.1) / f64::from(f32::from(image.size.height));
-    let x = (f64::from(f32::from(position.x - image.left())) * scale_x).floor();
-    let y = (f64::from(f32::from(position.y - image.top())) * scale_y).floor();
+    let axis = |p: Pixels, clip: Range<Pixels>, origin: Pixels, length: Pixels, count: u16| {
+        if !clamp && !clip.contains(&p) {
+            return None;
+        }
+        let scale = f64::from(count) / f64::from(f32::from(length));
+        let project =
+            |coord: Pixels| (f64::from(f32::from(coord)) - f64::from(f32::from(origin))) * scale;
+        // Captured moves and button-up outside the view stay on the last
+        // visible source pixel. A fractional edge may expose part of a pixel.
+        let pixel = if p >= clip.end {
+            project(clip.end).ceil() - 1.
+        } else {
+            project(p.max(clip.start)).floor()
+        };
+        Some(pixel.clamp(0., f64::from(count - 1)) as u16)
+    };
     Some((
-        x.clamp(0., f64::from(desktop.0 - 1)) as u16,
-        y.clamp(0., f64::from(desktop.1 - 1)) as u16,
+        axis(
+            position.x,
+            visible.left()..visible.right(),
+            image.left(),
+            image.size.width,
+            desktop.0,
+        )?,
+        axis(
+            position.y,
+            visible.top()..visible.bottom(),
+            image.top(),
+            image.size.height,
+            desktop.1,
+        )?,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_repaints_reuse_the_prepared_snapshot_and_pick_up_the_latest_publication() {
+        let frame = |sequence| {
+            Arc::new(RdpFrame {
+                sequence,
+                published_at: Instant::now(),
+                width: 1,
+                height: 1,
+                bits_per_pixel: 32,
+                tiles: vec![],
+                remote_windows: vec![],
+                acknowledgement: None,
+                hide_local_pointer: false,
+            })
+        };
+        let (sender, mut frames) = watch::channel(None);
+        assert!(frame_to_prepare(&mut frames).is_none());
+        sender.send_replace(Some(frame(1)));
+        assert_eq!(frame_to_prepare(&mut frames).unwrap().sequence, 1);
+        assert!(
+            frame_to_prepare(&mut frames).is_none(),
+            "local cursor repaint"
+        );
+        sender.send_replace(Some(frame(2)));
+        sender.send_replace(Some(frame(3)));
+        drop(sender);
+        assert_eq!(frame_to_prepare(&mut frames).unwrap().sequence, 3);
+        assert!(
+            frame_to_prepare(&mut frames).is_none(),
+            "retained desktop repaint"
+        );
+    }
 
     #[test]
     fn actual_pixels_and_pointer_coordinates_agree_at_fractional_display_scales() {
@@ -920,6 +1049,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn opaque_solid_desktop_tile_needs_no_atlas_image() {
+        let source = Arc::new(RdpTile {
+            x: 0,
+            y: 0,
+            width: 41,
+            height: 19,
+            pixels: [17, 53, 149, 255].repeat(41 * 19),
+        });
+        let mut tile = TileImage::new(&source).unwrap();
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(41.), px(19.)));
+        let mut prepared = performance::PreparedTiles::default();
+        assert!(matches!(
+            tile.prepare_visible(bounds, bounds, &mut prepared).unwrap(),
+            Some(TilePaint::Solid(color)) if color == rgb(0x953511)
+        ));
+        assert!(
+            tile.into_image().is_none(),
+            "a solid fill allocated an atlas image"
+        );
+    }
+
+    #[test]
+    fn every_pixel_including_alpha_must_match_for_a_solid_fill() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(3.), px(2.)));
+        for last_pixel in [[12, 23, 47, 255], [11, 23, 47, 254]] {
+            let mut pixels = [11, 23, 47, 255].repeat(5);
+            pixels.extend(last_pixel);
+            let mut image = TileImage::new(&Arc::new(RdpTile {
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 2,
+                pixels,
+            }))
+            .unwrap();
+            let Some(TilePaint::Image(sprite)) = image
+                .prepare_visible(bounds, bounds, &mut Default::default())
+                .unwrap()
+            else {
+                panic!("a differing last pixel was lost");
+            };
+            assert!(sprite.as_bytes(0).unwrap().ends_with(&last_pixel));
+        }
+    }
+
+    #[test]
+    fn unseen_tile_defers_its_padded_sprite_until_display() {
+        let source = |pixel: [u8; 4]| {
+            Arc::new(RdpTile {
+                x: 2,
+                y: 0,
+                width: 1,
+                height: 1,
+                pixels: pixel.to_vec(),
+            })
+        };
+        let mut images = Vec::new();
+        let mut retired = Vec::new();
+        let mut prepared = performance::PreparedTiles::default();
+        let bounds = Bounds::new(point(px(2.), px(0.)), size(px(1.), px(1.)));
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(2.), px(1.)));
+        for pixel in [[7, 8, 9, 128], [3, 5, 7, 128]] {
+            update_tiles(&mut images, &[source(pixel)], &mut retired).unwrap();
+            assert!(
+                images[0]
+                    .prepare_visible(bounds, viewport, &mut prepared)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(retired.is_empty(), "offscreen update retired a GPU image");
+        }
+        let viewport = Bounds::new(point(px(1.), px(0.)), size(px(2.), px(1.)));
+        let Some(TilePaint::Image(image)) = images[0]
+            .prepare_visible(bounds, viewport, &mut prepared)
+            .unwrap()
+        else {
+            panic!("expected a translucent sprite");
+        };
+        assert_eq!(image.as_bytes(0).unwrap(), [3, 5, 7, 128].repeat(9));
+        let Some(TilePaint::Image(repaint)) = images[0]
+            .prepare_visible(bounds, viewport, &mut prepared)
+            .unwrap()
+        else {
+            panic!("expected the prepared sprite");
+        };
+        assert!(Arc::ptr_eq(&image, &repaint));
+
+        update_tiles(&mut images, &[], &mut retired).unwrap();
+        assert_eq!(retired.len(), 1);
+        assert!(Arc::ptr_eq(&retired[0], &image));
     }
 
     #[test]
@@ -1106,6 +1328,32 @@ mod tests {
     }
 
     #[test]
+    fn captured_pointer_stays_on_the_visible_part_of_a_panned_desktop() {
+        let viewport = Bounds::new(point(px(10.), px(20.)), size(px(320.), px(180.)));
+        let dimensions = (1920, 1080);
+        let image = desktop_bounds(viewport, dimensions, Zoom::Actual, (200., 150.), 1.25);
+        for (position, expected) in [
+            (point(px(-90.), px(-50.)), (200, 150)),
+            (viewport.bottom_right(), (599, 374)),
+            (point(px(830.), px(650.)), (599, 374)),
+        ] {
+            assert_eq!(
+                map_position(position, viewport, image, dimensions, true),
+                Some(expected)
+            );
+            assert_eq!(
+                map_position(position, viewport, image, dimensions, false),
+                None
+            );
+        }
+        let partial = Bounds::new(viewport.origin, size(px(320.5), px(180.5)));
+        assert_eq!(
+            map_position(partial.bottom_right(), partial, image, dimensions, true),
+            Some((600, 375))
+        );
+    }
+
+    #[test]
     fn actual_pixels_map_pan_without_losing_remote_coordinates() {
         let viewport = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(600.)));
         let image = desktop_bounds(viewport, (1920, 1080), Zoom::Actual, (1000., 480.), 1.);
@@ -1127,7 +1375,7 @@ mod tests {
                 (1920, 1080),
                 true
             ),
-            Some((1800, 1079))
+            Some((1799, 1079))
         );
     }
 }

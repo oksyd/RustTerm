@@ -370,6 +370,7 @@ pub(super) async fn connect_authenticated(
             port: hop.port,
             username: hop.username.clone(),
             auth,
+            vpn: options.vpn.clone(),
             known_hosts_path: options.known_hosts_path.clone(),
             timeout_secs: options.timeout_secs,
             keepalive_secs: options.keepalive_secs,
@@ -437,6 +438,16 @@ async fn connect_one(
     let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
     let stream: Box<dyn SshStream> = if let Some(stream) = stream {
         stream
+    } else if let Some(vpn) = &options.vpn {
+        Box::new(
+            stage(
+                vpn.open(&options.host, options.port),
+                timeout,
+                FailureKind::Network,
+                &stop,
+            )
+            .await?,
+        )
     } else {
         let addresses = stage(
             tokio::net::lookup_host((options.host.as_str(), options.port)),
@@ -1093,6 +1104,7 @@ mod tests {
             port: 22,
             username: "operator".into(),
             auth: SshAuth::Password(String::new()),
+            vpn: None,
             known_hosts_path: PathBuf::new(),
             timeout_secs: 15,
             keepalive_secs: 30,

@@ -1110,3 +1110,109 @@ fn interaction_preferences_keep_legacy_defaults_and_round_trip() {
     settings.word_delimiters = "a\nb".into();
     assert!(settings.validate().is_err());
 }
+
+#[test]
+fn vpn_profile_round_trips_without_credentials_in_plaintext() {
+    let source = r#"
+host = "server.example"
+username = "target"
+[vpn]
+url = "https://vpn.example/engineering"
+username = "vpn-user"
+credential = "10000000-0000-4000-8000-000000000001"
+"#;
+    let ssh: SshConfig = toml::from_str(source).unwrap();
+    let rdp: RdpConfig = toml::from_str(source).unwrap();
+    ssh.validate().unwrap();
+    rdp.validate().unwrap();
+    for saved in [
+        toml::to_string(&ssh).unwrap(),
+        toml::to_string(&rdp).unwrap(),
+    ] {
+        assert!(saved.contains("https://vpn.example/engineering"));
+        assert!(saved.contains("10000000-0000-4000-8000-000000000001"));
+        assert!(!saved.contains("password ="));
+    }
+}
+
+#[test]
+fn vpn_gateway_changes_reset_target_identity_and_reject_ambiguous_routes() {
+    let gateway = CstpGateway {
+        url: "https://vpn.example.test/staff".into(),
+        username: "staff".into(),
+        credential: Some(CredentialRef::new()),
+    };
+    for url in [
+        "http://vpn.example.test/",
+        "https://user:pw@vpn.example.test/",
+        "https://vpn.example.test/?ticket=a",
+        "https://vpn.example.test/#secret",
+        "https://vpn.example.test:0/",
+        "https://vpn.example.test/\n",
+    ] {
+        assert!(
+            CstpGateway {
+                url: url.into(),
+                ..gateway.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    let ssh = SshConfig {
+        vpn: Some(gateway.clone()),
+        ..Default::default()
+    };
+    let rdp = RdpConfig {
+        vpn: Some(gateway.clone()),
+        username: "desktop".into(),
+        ..Default::default()
+    };
+    for (new, keep_identity) in [
+        (None, false),
+        (
+            Some(CstpGateway {
+                url: "https://vpn.example.test/guest".into(),
+                ..gateway.clone()
+            }),
+            false,
+        ),
+        (
+            Some(CstpGateway {
+                username: "guest".into(),
+                ..gateway.clone()
+            }),
+            false,
+        ),
+        (
+            Some(CstpGateway {
+                credential: Some(CredentialRef::new()),
+                ..gateway
+            }),
+            true,
+        ),
+    ] {
+        assert_eq!(
+            ssh.same_auth_identity(&SshConfig {
+                vpn: new.clone(),
+                ..ssh.clone()
+            }),
+            keep_identity
+        );
+        assert_eq!(
+            rdp.same_server(&RdpConfig {
+                vpn: new,
+                ..rdp.clone()
+            }),
+            keep_identity
+        );
+    }
+    assert!(
+        RdpConfig {
+            ssh_profile: Some(Uuid::new_v4()),
+            ..rdp
+        }
+        .validate()
+        .is_err()
+    );
+}

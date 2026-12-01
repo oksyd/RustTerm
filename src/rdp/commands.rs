@@ -113,14 +113,18 @@ impl Sender {
             }
             // One slot is reserved for releasing every accepted key/button, even
             // when the rejected command itself was a key-up or focus-loss event.
-            if !matches!(
-                state.queue.back().map(|entry| &entry.command),
-                Some(RdpCommand::ReleaseAll)
-            ) {
+            let recovery = if let Some(last) = state.queue.back_mut()
+                && matches!(last.command, RdpCommand::ReleaseAll)
+            {
+                last
+            } else {
                 state
                     .queue
-                    .push_back(QueuedCommand::new(RdpCommand::ReleaseAll, None));
-            }
+                    .push_back_mut(QueuedCommand::new(RdpCommand::ReleaseAll, None))
+            };
+            // The rejected command may have cancelled a paste. Complete its
+            // protocol cleanup before accepting input after the release.
+            recovery.synchronize = true;
             state.recovering = true;
             drop(state);
             self.shared.ready.notify_one();
@@ -273,9 +277,23 @@ fn payload_bytes(command: &RdpCommand) -> usize {
 fn coalesce_tail(queue: &mut VecDeque<QueuedCommand>, next: &RdpCommand) -> bool {
     if let Some(previous) = queue.back_mut()
         && !previous.synchronize
-        && coalesce(&mut previous.command, next)
     {
-        return true;
+        if let (RdpCommand::Pointer { x, y }, RdpCommand::Pointer { x: nx, y: ny }) =
+            (&mut previous.command, next)
+        {
+            // Keep the newest packet of motion in one queue slot. MS-RDPBCGR
+            // 2.2.8.1.2 uses an extended count for 16 through 255 events.
+            const MAX_PRECEDING_MOVES: usize = u8::MAX as usize - 1;
+            if previous.preceding_moves.len() == MAX_PRECEDING_MOVES {
+                previous.preceding_moves.pop_front();
+            }
+            previous.preceding_moves.push_back((*x, *y));
+            (*x, *y) = (*nx, *ny);
+            return true;
+        }
+        if coalesce(&mut previous.command, next) {
+            return true;
+        }
     }
     // A diagonal scroll emits Y then X for each event. Combine each axis across
     // its perpendicular partner only, without crossing position/input barriers.
@@ -307,15 +325,8 @@ fn coalesce_tail(queue: &mut VecDeque<QueuedCommand>, next: &RdpCommand) -> bool
 
 fn coalesce(previous: &mut RdpCommand, next: &RdpCommand) -> bool {
     match (previous, next) {
-        (
-            RdpCommand::Pointer { x, y },
-            RdpCommand::Pointer {
-                x: next_x,
-                y: next_y,
-            },
-        ) => {
-            *x = *next_x;
-            *y = *next_y;
+        (RdpCommand::SetDesktopLayout(previous), RdpCommand::SetDesktopLayout(next)) => {
+            *previous = *next;
             true
         }
         (
@@ -428,10 +439,16 @@ mod tests {
                 ..
             }
         ));
+        let drag = receiver.try_recv().unwrap();
         assert!(matches!(
-            receiver.try_recv().unwrap().command,
+            drag.command,
             RdpCommand::Pointer { x: 9_999, y: 9_999 }
         ));
+        assert!(
+            drag.preceding_moves
+                .into_iter()
+                .eq((9_745..9_999).map(|x| (x, x)))
+        );
     }
 
     #[test]
@@ -683,7 +700,9 @@ mod tests {
         let (sender, mut receiver) = channel(2, 128);
         sender.try_send(key(1), None).unwrap();
         sender.try_send(key(2), None).unwrap();
-        assert_eq!(sender.try_send(key(3), None), Err(SendError::Full));
+        let paste = CancellationToken::new();
+        assert_eq!(sender.try_send(key(3), Some(&paste)), Err(SendError::Full));
+        assert!(paste.is_cancelled());
         for _ in 0..100 {
             sender
                 .try_send(queued(RdpCommand::ReleaseAll), None)
@@ -698,10 +717,12 @@ mod tests {
             ));
             assert_eq!(sender.try_send(key(4), None), Err(SendError::Full));
         }
-        assert!(matches!(
-            receiver.try_recv().unwrap().command,
-            RdpCommand::ReleaseAll
-        ));
+        let recovery = receiver.try_recv().unwrap();
+        assert!(matches!(recovery.command, RdpCommand::ReleaseAll));
+        assert!(
+            recovery.synchronize,
+            "overflow may have cancelled a queued paste"
+        );
         sender.try_send(key(5), None).unwrap();
         assert!(matches!(
             receiver.try_recv().unwrap().command,

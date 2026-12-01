@@ -13,7 +13,11 @@ mod zgfx;
 
 use std::collections::BTreeMap;
 
-use crate::{Error, Limits, Result, graphics::Graphics, wire::Reader};
+use crate::{
+    Error, Limits, Result,
+    graphics::{Damage, DamageRegions, Graphics},
+    wire::Reader,
+};
 
 const CAPABILITIES: [(u32, u32); 7] = [
     (0x000a_0701, 0xc2),
@@ -25,6 +29,24 @@ const CAPABILITIES: [(u32, u32); 7] = [
     (0x0008_0004, 2),
 ];
 const MAX_SURFACES: usize = 64;
+const SMALL_CACHE_FLAG: u32 = 0x02;
+const VERSION_103: u32 = 0x000a_0301;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BitmapCacheSize {
+    Small,
+    Standard,
+}
+
+impl BitmapCacheSize {
+    fn limits(self) -> (u16, usize) {
+        // MS-RDPEGFX 3.3.1.4: one-based slots and total bytes of live entries.
+        match self {
+            Self::Small => (4_096, 16 * 1024 * 1024),
+            Self::Standard => (25_600, 100 * 1024 * 1024),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rect {
@@ -59,7 +81,7 @@ impl Rect {
         }
         Ok(self)
     }
-    fn intersect(self, other: Self) -> Option<Self> {
+    pub(crate) fn intersect(self, other: Self) -> Option<Self> {
         let result = Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -68,12 +90,26 @@ impl Rect {
         };
         (result.left < result.right && result.top < result.bottom).then_some(result)
     }
-    fn union(self, other: Self) -> Self {
+}
+
+impl From<Rect> for Damage {
+    fn from(rect: Rect) -> Self {
         Self {
-            left: self.left.min(other.left),
-            top: self.top.min(other.top),
-            right: self.right.max(other.right),
-            bottom: self.bottom.max(other.bottom),
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        }
+    }
+}
+
+impl From<Damage> for Rect {
+    fn from(region: Damage) -> Self {
+        Self {
+            left: region.x,
+            top: region.y,
+            right: region.x + region.width,
+            bottom: region.y + region.height,
         }
     }
 }
@@ -83,7 +119,7 @@ struct Surface {
     height: u16,
     pixels: Vec<u8>,
     origin: Option<(usize, usize)>,
-    damage: Option<Rect>,
+    damage: DamageRegions,
     codecs: codecs::Codecs,
 }
 
@@ -97,11 +133,11 @@ impl Surface {
         }
     }
     fn dirty(&mut self, rect: Rect) {
-        if rect.width() != 0 && rect.height() != 0 {
-            self.damage = Some(self.damage.map_or(rect, |previous| previous.union(rect)));
-        }
+        self.damage.add(rect.into());
     }
     fn copy(&self, rect: Rect) -> Vec<u8> {
+        #[cfg(test)]
+        tests::SNAPSHOT_BYTES.set(tests::SNAPSHOT_BYTES.get() + rect.width() * rect.height() * 4);
         let mut pixels = Vec::with_capacity(rect.width() * rect.height() * 4);
         for y in rect.top..rect.bottom {
             let start = (usize::from(y) * usize::from(self.width) + usize::from(rect.left)) * 4;
@@ -109,15 +145,80 @@ impl Surface {
         }
         pixels
     }
+    fn copy_within(&mut self, source: Rect, destination: Rect) {
+        let stride = usize::from(self.width) * 4;
+        let row_bytes = source.width() * 4;
+        let source_start = usize::from(source.top) * stride + usize::from(source.left) * 4;
+        let destination_start =
+            usize::from(destination.top) * stride + usize::from(destination.left) * 4;
+        let copy_row = |row: usize| {
+            let start = source_start + row * stride;
+            self.pixels
+                .copy_within(start..start + row_bytes, destination_start + row * stride);
+        };
+        let rows = 0..source.height();
+        // SRCCOPY must read the original pixels, including when both rectangles overlap.
+        if destination.top > source.top {
+            rows.rev().for_each(copy_row);
+        } else {
+            rows.for_each(copy_row);
+        }
+        self.dirty(destination);
+    }
+    fn read_destination(&self, reader: &mut Reader<'_>, width: u16, height: u16) -> Result<Rect> {
+        let left = reader.u16_le()?;
+        let top = reader.u16_le()?;
+        Rect {
+            left,
+            top,
+            right: left
+                .checked_add(width)
+                .ok_or(Error::Invalid("graphics copy rectangle"))?,
+            bottom: top
+                .checked_add(height)
+                .ok_or(Error::Invalid("graphics copy rectangle"))?,
+        }
+        .checked(self.width, self.height)
+    }
+    fn rows_mut(&mut self, rect: Rect) -> impl Iterator<Item = &mut [u8]> {
+        let left = usize::from(rect.left) * 4;
+        let right = usize::from(rect.right) * 4;
+        self.pixels
+            .chunks_exact_mut(usize::from(self.width) * 4)
+            .skip(usize::from(rect.top))
+            .take(rect.height())
+            .map(move |row| &mut row[left..right])
+    }
     fn put(&mut self, rect: Rect, pixels: &[u8], stride: usize) {
-        for y in 0..rect.height() {
-            let start = ((usize::from(rect.top) + y) * usize::from(self.width)
-                + usize::from(rect.left))
-                * 4;
-            self.pixels[start..start + rect.width() * 4]
-                .copy_from_slice(&pixels[y * stride * 4..(y * stride + rect.width()) * 4]);
+        self.put_with(rect, pixels, stride, <[u8]>::copy_from_slice);
+    }
+    fn put_with(
+        &mut self,
+        rect: Rect,
+        pixels: &[u8],
+        stride: usize,
+        copy_row: impl Fn(&mut [u8], &[u8]),
+    ) {
+        for (y, row) in self.rows_mut(rect).enumerate() {
+            let start = y * stride * 4;
+            copy_row(row, &pixels[start..start + row.len()]);
         }
         self.dirty(rect);
+    }
+
+    fn put_points(
+        &mut self,
+        reader: &mut Reader<'_>,
+        count: u16,
+        size: (u16, u16),
+        pixels: &[u8],
+        stride: usize,
+    ) -> Result<()> {
+        for _ in 0..count {
+            let target = self.read_destination(reader, size.0, size.1)?;
+            self.put(target, pixels, stride);
+        }
+        Ok(())
     }
 }
 
@@ -143,7 +244,7 @@ pub(crate) struct Gfx {
     cache: BTreeMap<u16, CachedBitmap>,
     cache_bytes: usize,
     surface_bytes: usize,
-    cache_limit: usize,
+    cache_size: BitmapCacheSize,
     zgfx: zgfx::Decoder,
     progressive: progressive::Decoder,
     clear: clear::Decoder,
@@ -154,7 +255,7 @@ pub(crate) struct Gfx {
 }
 
 impl Gfx {
-    pub(crate) fn new(limits: Limits, allow_avc: bool) -> Self {
+    pub(crate) fn new(limits: Limits, allow_avc: bool, cache_size: BitmapCacheSize) -> Self {
         Self {
             limits,
             allow_avc,
@@ -165,7 +266,7 @@ impl Gfx {
             cache: BTreeMap::new(),
             cache_bytes: 0,
             surface_bytes: 0,
-            cache_limit: 16 * 1024 * 1024,
+            cache_size,
             zgfx: zgfx::Decoder::new(),
             progressive: progressive::Decoder::new(limits.max_bitmap_bytes),
             clear: clear::Decoder::new(),
@@ -189,6 +290,11 @@ impl Gfx {
     }
     fn offered_capabilities(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         CAPABILITIES.into_iter().map(|(version, flags)| {
+            let flags = if self.cache_size == BitmapCacheSize::Standard {
+                flags & !SMALL_CACHE_FLAG
+            } else {
+                flags
+            };
             let flags = if self.allow_avc {
                 flags
             } else if version >= 0x000a_0002 {
@@ -226,12 +332,13 @@ impl Gfx {
         data: &[u8],
         graphics: &mut Graphics,
         mut on_frame: impl FnMut(FrameEvent, &mut Graphics) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if data.len() > self.limits.max_channel_message {
             return Err(Error::Limit("graphics channel message"));
         }
         let decoded = self.zgfx.decode(data, self.limits.max_bitmap_bytes)?;
         let mut reader = Reader::new(&decoded);
+        let mut output_changed = false;
         while !reader.is_empty() {
             let kind = reader.u16_le()?;
             let flags = reader.u16_le()?;
@@ -270,15 +377,22 @@ impl Gfx {
                     // Restrictions must survive confirmation: clearing
                     // AVC_DISABLED or SCALEDMAP_DISABLE would enable operations
                     // that were explicitly excluded from our capabilities.
-                    if flags & !offered != 0 || flags & (offered & 0xa0) != offered & 0xa0 {
+                    // The server can constrain its own cache use. Version 10.3
+                    // fixes the cache at 16 MiB and has no small-cache flag.
+                    let supported = if version == VERSION_103 {
+                        offered
+                    } else {
+                        offered | SMALL_CACHE_FLAG
+                    };
+                    if flags & !supported != 0 || flags & (offered & 0xa0) != offered & 0xa0 {
                         return Err(Error::Invalid("unoffered graphics capabilities"));
                     }
                     self.version = Some(version);
                     self.confirmed_flags = flags;
-                    self.cache_limit = if flags & 3 != 0 || version == 0x000a_0301 {
-                        16 * 1024 * 1024
+                    self.cache_size = if flags & SMALL_CACHE_FLAG != 0 || version == VERSION_103 {
+                        BitmapCacheSize::Small
                     } else {
-                        100 * 1024 * 1024
+                        BitmapCacheSize::Standard
                     };
                 }
                 0x0e => {
@@ -297,6 +411,7 @@ impl Gfx {
                     body.skip(monitors as usize * 20)?;
                     body.skip(body.remaining_len())?;
                     graphics.resize_output(width, height)?;
+                    output_changed = true;
                     for surface in self.surfaces.values_mut() {
                         surface.dirty(surface.bounds());
                     }
@@ -330,15 +445,15 @@ impl Gfx {
                     for tile in tiles {
                         let left = usize::from(tile.x_idx) * 64;
                         let top = usize::from(tile.y_idx) * 64;
-                        for region in tile.update_rectangles {
-                            let rect = Rect {
-                                left: region.left,
-                                top: region.top,
-                                right: region.right,
-                                bottom: region.bottom,
-                            }
-                            .checked(surface.width, surface.height)?;
-                            codecs::put_bgra_tile(surface, rect, left, top, &tile.pixels)?;
+                        for &rect in tile.update_rectangles {
+                            codecs::put_tile(
+                                surface,
+                                rect,
+                                left,
+                                top,
+                                tile.pixels,
+                                <[u8]>::copy_from_slice,
+                            )?;
                         }
                     }
                 }
@@ -369,39 +484,20 @@ impl Gfx {
                         surface.dirty(rect);
                     }
                 }
-                5 => {
-                    let source = body.u16_le()?;
-                    let destination = body.u16_le()?;
-                    let source = self.require_surface(source)?;
-                    let rect = Rect::read(&mut body)?.checked(source.width, source.height)?;
-                    let bitmap = CachedBitmap {
-                        width: rect.width() as u16,
-                        height: rect.height() as u16,
-                        pixels: source.copy(rect),
-                    };
-                    let surface = self
-                        .surfaces
-                        .get_mut(&destination)
-                        .ok_or(Error::Invalid("graphics surface ID"))?;
-                    copy_points(surface, &bitmap, &mut body)?;
-                }
+                5 => self.surface_to_surface(&mut body)?,
                 6 => {
                     let id = body.u16_le()?;
                     body.skip(8)?;
                     let slot = body.u16_le()?;
-                    let max_slots = if self.cache_limit == 16 * 1024 * 1024 {
-                        4096
-                    } else {
-                        25600
-                    };
-                    if slot == 0 || usize::from(slot) > max_slots {
+                    let (max_slots, max_bytes) = self.cache_size.limits();
+                    if slot == 0 || slot > max_slots {
                         return Err(Error::Invalid("graphics cache slot"));
                     }
                     let source = self.require_surface(id)?;
                     let rect = Rect::read(&mut body)?.checked(source.width, source.height)?;
                     let bytes = rect.width() * rect.height() * 4;
                     let previous = self.cache.get(&slot).map_or(0, |entry| entry.pixels.len());
-                    if self.cache_bytes - previous + bytes > self.cache_limit {
+                    if self.cache_bytes - previous + bytes > max_bytes {
                         return Err(Error::Limit("graphics bitmap cache"));
                     }
                     let bitmap = CachedBitmap {
@@ -423,7 +519,14 @@ impl Gfx {
                         .surfaces
                         .get_mut(&id)
                         .ok_or(Error::Invalid("graphics surface ID"))?;
-                    copy_points(surface, bitmap, &mut body)?;
+                    let count = body.u16_le()?;
+                    surface.put_points(
+                        &mut body,
+                        count,
+                        (bitmap.width, bitmap.height),
+                        &bitmap.pixels,
+                        usize::from(bitmap.width),
+                    )?;
                 }
                 8 => {
                     let slot = body.u16_le()?;
@@ -461,7 +564,7 @@ impl Gfx {
                             height,
                             pixels,
                             origin: None,
-                            damage: None,
+                            damage: DamageRegions::default(),
                             codecs: codecs::Codecs::default(),
                         },
                     );
@@ -469,6 +572,7 @@ impl Gfx {
                 }
                 10 => {
                     let id = body.u16_le()?;
+                    graphics.forget_surface(id);
                     if let Some(mut surface) = self.surfaces.remove(&id) {
                         self.surface_bytes -= surface.pixels.len();
                         let (decoded, empty) = surface.codecs.take_avc_audit();
@@ -488,7 +592,7 @@ impl Gfx {
                     let id = body.u32_le()?;
                     graphics.end_frame(id)?;
                     self.progressive.end_frame();
-                    self.compose(graphics);
+                    output_changed |= self.compose(graphics);
                     self.decoded_frames = self.decoded_frames.wrapping_add(1);
                     on_frame(
                         FrameEvent::End {
@@ -520,9 +624,9 @@ impl Gfx {
             body.finish()?;
         }
         if !graphics.frame_in_progress() {
-            self.compose(graphics);
+            output_changed |= self.compose(graphics);
         }
-        Ok(())
+        Ok(output_changed)
     }
 
     fn require_surface(&self, id: u16) -> Result<&Surface> {
@@ -531,18 +635,66 @@ impl Gfx {
             .ok_or(Error::Invalid("graphics surface ID"))
     }
 
-    fn compose(&mut self, graphics: &mut Graphics) {
-        for surface in self.surfaces.values_mut() {
-            if let (Some(rect), Some((x, y))) = (surface.damage.take(), surface.origin) {
-                graphics.compose(
+    fn surface_to_surface(&mut self, body: &mut Reader<'_>) -> Result<()> {
+        let source_id = body.u16_le()?;
+        let destination_id = body.u16_le()?;
+        // The endpoints of this inclusive key range can be borrowed together
+        // even when other surfaces have IDs between them.
+        let mut range = self
+            .surfaces
+            .range_mut(source_id.min(destination_id)..=source_id.max(destination_id));
+        let (source, destination) = if source_id <= destination_id {
+            (range.next(), range.next_back())
+        } else {
+            (range.next_back(), range.next())
+        };
+        let (_, source) = source
+            .filter(|(id, _)| **id == source_id)
+            .ok_or(Error::Invalid("graphics surface ID"))?;
+        let rect = Rect::read(body)?.checked(source.width, source.height)?;
+        let count = body.u16_le()?;
+        let size = (rect.width() as u16, rect.height() as u16);
+        if source_id == destination_id {
+            for remaining in (0..count).rev() {
+                let target = source.read_destination(body, size.0, size.1)?;
+                // All destinations use the same source bitmap (MS-RDPEGFX 3.3.5.5).
+                // Snapshot only when this write can change a later point's source.
+                if remaining != 0 && target != rect && target.intersect(rect).is_some() {
+                    let pixels = source.copy(rect);
+                    source.put(target, &pixels, rect.width());
+                    return source.put_points(body, remaining, size, &pixels, rect.width());
+                }
+                source.copy_within(rect, target);
+            }
+            return Ok(());
+        }
+        let (_, destination) = destination
+            .filter(|(id, _)| **id == destination_id)
+            .ok_or(Error::Invalid("graphics surface ID"))?;
+        let stride = usize::from(source.width);
+        let pixels = if rect.height() == 0 {
+            &[][..]
+        } else {
+            &source.pixels[(usize::from(rect.top) * stride + usize::from(rect.left)) * 4..]
+        };
+        destination.put_points(body, count, size, pixels, stride)
+    }
+
+    fn compose(&mut self, graphics: &mut Graphics) -> bool {
+        let mut changed = false;
+        for (&id, surface) in &mut self.surfaces {
+            if let Some(origin) = surface.origin {
+                changed |= graphics.compose(
+                    id,
                     &surface.pixels,
-                    usize::from(surface.width),
-                    rect,
-                    x.saturating_add(usize::from(rect.left)),
-                    y.saturating_add(usize::from(rect.top)),
+                    surface.bounds(),
+                    surface.damage.regions(),
+                    origin,
                 );
             }
+            surface.damage.clear();
         }
+        changed
     }
 
     fn wire_to_surface(&mut self, reader: &mut Reader<'_>) -> Result<()> {
@@ -595,33 +747,6 @@ impl Gfx {
             _ => false,
         }
     }
-}
-
-fn copy_points(
-    surface: &mut Surface,
-    bitmap: &CachedBitmap,
-    reader: &mut Reader<'_>,
-) -> Result<()> {
-    let count = reader.u16_le()?;
-    for _ in 0..count {
-        let x = reader.u16_le()?;
-        let y = reader.u16_le()?;
-        let right = x
-            .checked_add(bitmap.width)
-            .ok_or(Error::Invalid("graphics copy rectangle"))?;
-        let bottom = y
-            .checked_add(bitmap.height)
-            .ok_or(Error::Invalid("graphics copy rectangle"))?;
-        let rect = Rect {
-            left: x,
-            top: y,
-            right,
-            bottom,
-        }
-        .checked(surface.width, surface.height)?;
-        surface.put(rect, &bitmap.pixels, usize::from(bitmap.width));
-    }
-    Ok(())
 }
 
 fn pixel_format(value: u8) -> Result<()> {

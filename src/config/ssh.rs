@@ -14,6 +14,8 @@ use std::{collections::HashSet, path::PathBuf};
 #[serde(default, deny_unknown_fields)]
 pub struct SshConfig {
     pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<super::CstpGateway>,
     pub port: u16,
     pub username: String,
     pub auth: AuthMethod,
@@ -30,6 +32,7 @@ pub struct SshConfig {
 impl Default for SshConfig {
     fn default() -> Self {
         Self {
+            vpn: None,
             host: String::new(),
             port: 22,
             username: String::new(),
@@ -50,7 +53,8 @@ impl SshConfig {
     /// Identity of the destination and authentication method, independent of
     /// rotating vault references and connection timing preferences.
     pub fn same_auth_identity(&self, other: &Self) -> bool {
-        self.host == other.host
+        super::CstpGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
+            && self.host == other.host
             && self.port == other.port
             && self.username == other.username
             && self.jump_hosts == other.jump_hosts
@@ -69,6 +73,9 @@ impl SshConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(vpn) = &self.vpn {
+            vpn.validate()?;
+        }
         known_hosts::normalize_host(&self.host)
             .map_err(|error| error.at_field(i18n_key::WORKSPACE_HOST))?;
         validate_text(&self.username, 256, i18n_key::CONNECTIONS_SSH_USERNAME)

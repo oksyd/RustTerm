@@ -1,5 +1,7 @@
 //! RDP 8.0 bulk decompression, MS-RDPEGFX 2.2.5 and 3.1.9.1.
 
+use std::borrow::Cow;
+
 use crate::{Error, Result, wire::Reader};
 
 const HISTORY_BYTES: usize = 2_500_000;
@@ -20,12 +22,16 @@ impl Decoder {
         }
     }
 
-    pub(super) fn decode(&mut self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    pub(super) fn decode<'a>(&mut self, data: &'a [u8], limit: usize) -> Result<Cow<'a, [u8]>> {
         let mut reader = Reader::new(data);
-        let mut output = Vec::new();
-        match reader.u8()? {
-            0xe0 => self.segment(reader.remaining(), &mut output, limit)?,
+        let output = match reader.u8()? {
+            0xe0 => {
+                let mut output = Cow::Borrowed(&[][..]);
+                self.segment(reader.remaining(), &mut output, limit)?;
+                output
+            }
             0xe1 => {
+                let mut output = Cow::Owned(Vec::new());
                 let count = reader.u16_le()?;
                 let expected = reader.u32_le()? as usize;
                 if expected > limit {
@@ -39,27 +45,37 @@ impl Decoder {
                 if output.len() != expected {
                     return Err(Error::Invalid("ZGFX multipart size"));
                 }
+                output
             }
             _ => return Err(Error::Invalid("ZGFX segment descriptor")),
-        }
+        };
         // Commit only complete messages. Current-message matches read directly
         // from output; earlier messages remain in the persistent ring.
         self.remember(&output);
         Ok(output)
     }
 
-    fn segment(&self, data: &[u8], output: &mut Vec<u8>, limit: usize) -> Result<()> {
+    fn segment<'a>(&self, data: &'a [u8], output: &mut Cow<'a, [u8]>, limit: usize) -> Result<()> {
         let (&header, bytes) = data.split_first().ok_or(Error::Truncated)?;
         if header & 15 != 4 {
             return Err(Error::Invalid("ZGFX compression type"));
         }
         let ceiling = output.len().saturating_add(SEGMENT_BYTES).min(limit);
         if header & 0x20 == 0 {
+            if matches!(output, Cow::Borrowed([])) {
+                if bytes.len() > ceiling {
+                    return Err(Error::Limit("ZGFX expansion"));
+                }
+                *output = Cow::Borrowed(bytes);
+                return Ok(());
+            }
+            let output = output.to_mut();
             grow(output, bytes.len(), ceiling)?;
             output.extend_from_slice(bytes);
             return Ok(());
         }
         let mut bits = Bits::new(bytes)?;
+        let output = output.to_mut();
         while bits.position != bits.end {
             match bits.token()? {
                 Token::Literal(value) => {

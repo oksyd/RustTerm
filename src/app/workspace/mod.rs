@@ -35,7 +35,6 @@ use crate::app::{Startup, diagnostics};
 use gpui::prelude::*;
 use gpui::{Bounds, Context, Entity, FocusHandle, Pixels, PromptLevel, Subscription, Window};
 use menus::Menu;
-use persistence::profile_reference;
 use rustterm::config::{AppConfig, ConfigLock, CredentialRef, KnownHosts, Profile, Uuid};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, set_language, tr};
@@ -129,7 +128,6 @@ pub struct Workspace {
     focused: usize,
     next_id: usize,
     modal: Option<Modal>,
-    profile_test: Option<probing::ProfileTest>,
     error: Option<Message>,
     command_notice: Option<command_notice::CommandNotice>,
     confirming_close: bool,
@@ -201,7 +199,7 @@ pub struct Workspace {
     palette: palette::Palette,
     updates: Entity<crate::app::updates::Updates>,
     _updates_subscription: Subscription,
-    update_restart_subscription: Option<Subscription>,
+    modal_action_subscription: Option<Subscription>,
     restart_requested: bool,
     restart: std::rc::Rc<std::cell::RefCell<Option<rustterm::update::Installation>>>,
 }
@@ -233,7 +231,7 @@ impl Workspace {
         let persisted_credentials = config
             .profiles
             .iter()
-            .filter_map(profile_reference)
+            .flat_map(Profile::credential_references)
             .collect();
         let session_filter = cx.new(|cx| {
             let mut input = TextInput::new(i18n_key::WORKSPACE_FILTER_CONNECTIONS, false, cx);
@@ -273,7 +271,7 @@ impl Workspace {
         let mut this = Self {
             updates,
             _updates_subscription: updates_subscription,
-            update_restart_subscription: None,
+            modal_action_subscription: None,
             restart_requested: false,
             restart: startup.restart.clone(),
             config,
@@ -294,7 +292,6 @@ impl Workspace {
             focused: 0,
             next_id: 1,
             modal: None,
-            profile_test: None,
             error: None,
             command_notice: None,
             confirming_close: false,

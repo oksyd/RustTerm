@@ -3,9 +3,15 @@ use openh264::{
     encoder::{Encoder, EncoderConfig, Profile},
     formats::YUVBuffer,
 };
+use std::cell::Cell;
+
+thread_local! {
+    pub(super) static CHROMA_CONVERSIONS: Cell<usize> = const { Cell::new(0) };
+}
 
 struct PlanarFixture {
     planes: [Vec<u8>; 3],
+    views: [Cell<usize>; 3],
 }
 
 impl PlanarFixture {
@@ -26,7 +32,15 @@ impl PlanarFixture {
                 planes[2][y * 28 + x] = ((128 + 5 * y + x) % 251) as u8;
             }
         }
-        Self { planes }
+        Self {
+            planes,
+            views: Default::default(),
+        }
+    }
+
+    fn plane(&self, index: usize) -> &[u8] {
+        self.views[index].set(self.views[index].get() + 1);
+        &self.planes[index]
     }
 }
 
@@ -38,13 +52,13 @@ impl YUVSource for PlanarFixture {
         (40, 24, 28)
     }
     fn y(&self) -> &[u8] {
-        &self.planes[0]
+        self.plane(0)
     }
     fn u(&self) -> &[u8] {
-        &self.planes[1]
+        self.plane(1)
     }
     fn v(&self) -> &[u8] {
-        &self.planes[2]
+        self.plane(2)
     }
 }
 
@@ -57,11 +71,31 @@ fn bounds() -> Rect {
     }
 }
 
+fn stream(encoded: &[u8], rect: Rect) -> Vec<u8> {
+    let mut bytes = 1u32.to_le_bytes().to_vec();
+    for edge in [rect.left, rect.top, rect.right, rect.bottom] {
+        bytes.extend(edge.to_le_bytes());
+    }
+    bytes.extend([0, 100]);
+    bytes.extend(encoded);
+    bytes
+}
+
+fn parameter_sets(encoded: &[u8]) -> Vec<u8> {
+    openh264::nal_units(encoded)
+        .filter(|nal| {
+            let start = nal.iter().position(|byte| *byte != 0).unwrap() + 1;
+            matches!(nal[start] & 0x1f, 7 | 8)
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
 #[test]
 fn avc444_auxiliary_views_follow_their_distinct_plane_layouts() {
     // MS-RDPEGFX 3.3.8.3.2/.3: v1 interleaves eight-row bands; v2
     // partitions full-frame rows and alternates the two chroma planes.
-    let fixture = PlanarFixture::new();
     type ChromaSample = (usize, usize, u8, u8);
     let cases: [(u8, &[ChromaSample]); 2] = [
         (
@@ -87,6 +121,7 @@ fn avc444_auxiliary_views_follow_their_distinct_plane_layouts() {
         ),
     ];
     for (operation, samples) in cases {
+        let fixture = PlanarFixture::new();
         let mut planes = [vec![77; 32 * 32], vec![101; 32 * 32], vec![151; 32 * 32]];
         combine(&mut planes, 32, &fixture, bounds(), operation).unwrap();
         for &(x, y, u, v) in samples {
@@ -97,6 +132,7 @@ fn avc444_auxiliary_views_follow_their_distinct_plane_layouts() {
             );
         }
         assert!(planes[0].iter().all(|value| *value == 77));
+        assert_eq!(fixture.views.each_ref().map(Cell::get), [1, 1, 1]);
         for y in (0..32).step_by(2) {
             for x in (0..32).step_by(2) {
                 assert_eq!((planes[1][y * 32 + x], planes[2][y * 32 + x]), (101, 151));
@@ -165,13 +201,144 @@ fn neighboring_main_view_does_not_replace_luma_needed_by_later_auxiliary_view() 
 }
 
 #[test]
+fn main_view_spanning_four_macroblocks_reads_each_plane_once() {
+    let frame = PlanarFixture::new();
+    let stride = 36;
+    let mut planes = [
+        vec![254; stride * 32],
+        vec![254; stride * 32],
+        vec![254; stride * 32],
+    ];
+    let rect = Rect {
+        left: 15,
+        top: 15,
+        right: 19,
+        bottom: 19,
+    };
+    combine(&mut planes, stride, &frame, rect, 1).unwrap();
+    for y in 0..32 {
+        for x in 0..stride {
+            let pixel = y * stride + x;
+            let y_value = if (15..19).contains(&x) && (15..19).contains(&y) {
+                frame.planes[0][y * 40 + x]
+            } else {
+                254
+            };
+            let (u, v) = if (14..20).contains(&x) && (14..20).contains(&y) {
+                (
+                    frame.planes[1][(y / 2) * 24 + x / 2],
+                    frame.planes[2][(y / 2) * 28 + x / 2],
+                )
+            } else {
+                (254, 254)
+            };
+            assert_eq!(
+                (planes[0][pixel], planes[1][pixel], planes[2][pixel]),
+                (y_value, u, v)
+            );
+        }
+    }
+    assert_eq!(frame.views.map(Cell::into_inner), [1, 1, 1]);
+}
+
+#[test]
 fn desktop_color_conversion_uses_full_range_bt709() {
-    assert_eq!(to_bgra(0, 128, 128), [0, 0, 0, 255]);
-    assert_eq!(to_bgra(255, 128, 128), [255, 255, 255, 255]);
-    assert_eq!(to_bgra(54, 99, 255), [0, 0, 254, 255]);
-    assert_eq!(to_bgra(182, 30, 12), [0, 255, 0, 255]);
-    assert_eq!(to_bgra(18, 255, 116), [254, 0, 0, 255]);
-    assert_eq!(to_bgra(96, 90, 200), [25, 69, 209, 255]);
+    for (y, u, v, expected) in [
+        (0, 128, 128, [0, 0, 0]),
+        (255, 128, 128, [255, 255, 255]),
+        (54, 99, 255, [0, 0, 254]),
+        (182, 30, 12, [0, 255, 0]),
+        (18, 255, 116, [254, 0, 0]),
+        (96, 90, 200, [25, 69, 209]),
+    ] {
+        assert_eq!(to_bgr(y, chroma_offsets(u, v)), expected);
+    }
+}
+
+#[test]
+fn avc420_uses_each_planes_stride_and_keeps_pixels_outside_the_region() {
+    let frame = PlanarFixture::new();
+    let width = 19;
+    let rect = Rect {
+        left: 7,
+        top: 8,
+        right: 14,
+        bottom: 15,
+    };
+    let mut pixels = vec![[73; 4]; width * 17];
+    paint_420(&frame, rect, pixels.as_flattened_mut(), width);
+    for (index, pixel) in pixels.iter().enumerate() {
+        let (x, y) = (index % width, index / width);
+        if (7..14).contains(&x) && (8..15).contains(&y) {
+            let y_sample = frame.planes[0][y * 40 + x];
+            let u = frame.planes[1][(y / 2) * 24 + x / 2];
+            let v = frame.planes[2][(y / 2) * 28 + x / 2];
+            assert_eq!(pixel[..3], to_bgr(y_sample, chroma_offsets(u, v)));
+            assert_eq!(pixel[3], 73);
+        } else {
+            assert_eq!(pixel, &[73; 4]);
+        }
+    }
+    assert_eq!(frame.views.map(Cell::into_inner), [1, 1, 1]);
+}
+
+#[test]
+fn auxiliary_chroma_reverses_only_components_beyond_the_cutoff() {
+    let rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    };
+    for (du, dv, expected_u, expected_v) in [
+        (-31i16, 29i16, 97, 128),
+        (-30, 31, 128, 159),
+        (30, -31, 128, 97),
+        (31, -30, 159, 128),
+    ] {
+        // One differing neighbor makes the inverse filter change the sample by d.
+        let plane = |d| vec![128, (128i16 - d) as u8, 128, 128];
+        let planes = [vec![128; 4], plane(du), plane(dv)];
+        let mut pixels = [0xa5; 16];
+        paint_reconstructed::<true>(&planes, 2, rect, &mut pixels, 2);
+        assert_eq!(
+            pixels[..3],
+            to_bgr(128, chroma_offsets(expected_u, expected_v)),
+            "U delta {du}, V delta {dv}"
+        );
+        assert_eq!(&pixels[3..], &[0xa5; 13]);
+    }
+}
+
+#[test]
+fn auxiliary_quantization_does_not_tint_a_neutral_main_sample() {
+    let mut encoder = Encoder::new().unwrap();
+    let mut encode = |value, flag: u32| {
+        let picture = YUVBuffer::from_vec(vec![value; 32 * 32 * 3 / 2], 32, 32);
+        let mut wire = (flag << 30).to_le_bytes().to_vec();
+        wire.extend(stream(
+            &encoder.encode(&picture).unwrap().to_vec(),
+            bounds(),
+        ));
+        wire
+    };
+    let main = encode(128, 1);
+    let auxiliary = encode(124, 2);
+    for codec in [14, 15] {
+        let mut decoder = Avc::new(32, 32, Limits::default()).unwrap();
+        let mut pixels = vec![0xa5; 32 * 32 * 4];
+        decoder.decode(codec, &main, &mut pixels, 32, 32).unwrap();
+        let original = pixels[..4].to_vec();
+        decoder
+            .decode(codec, &auxiliary, &mut pixels, 32, 32)
+            .unwrap();
+        assert_eq!(&pixels[..4], original, "codec {codec}");
+        assert_ne!(
+            &pixels[4..8],
+            original,
+            "neighbor receives auxiliary chroma"
+        );
+    }
 }
 
 #[test]
@@ -181,7 +348,7 @@ fn avc444_auxiliary_update_uses_the_last_main_colors_of_its_own_region() {
         (
             codec,
             Avc::new(32, 32, Limits::default()).unwrap(),
-            vec![0; 32 * 32 * 4],
+            vec![0x93; 32 * 32 * 4],
         )
     });
     // Two distinct regions in the same macroblock, followed by an auxiliary
@@ -217,7 +384,7 @@ fn avc444_auxiliary_update_uses_the_last_main_colors_of_its_own_region() {
                     pixel[..3].iter().all(|value| value.abs_diff(100) <= 4),
                     "codec {codec}, pixel ({x}, {y}): {pixel:?}"
                 );
-                assert_eq!(pixel[3], 255);
+                assert_eq!(pixel[3], 0x93);
             }
         }
     }
@@ -272,10 +439,10 @@ fn avc420_decodes_a_real_idr_masks_damage_and_rejects_oversized_sps() {
     ));
 
     let region = Rect {
-        left: 4,
-        top: 4,
+        left: 5,
+        top: 3,
         right: 28,
-        bottom: 28,
+        bottom: 27,
     };
     let mut payload = 1u32.to_le_bytes().to_vec();
     for edge in [region.left, region.top, region.right, region.bottom] {
@@ -285,6 +452,7 @@ fn avc420_decodes_a_real_idr_masks_damage_and_rejects_oversized_sps() {
     payload.extend_from_slice(&encoded);
     let mut pixels = vec![0xa5; 32 * 32 * 4];
     let mut decoder = Avc::new(32, 32, limits).unwrap();
+    CHROMA_CONVERSIONS.set(0);
     assert_eq!(
         decoder.decode(11, &payload, &mut pixels, 32, 32).unwrap(),
         [region]
@@ -292,8 +460,8 @@ fn avc420_decodes_a_real_idr_masks_damage_and_rejects_oversized_sps() {
     for y in 0..32 {
         for x in 0..32 {
             let pixel = &pixels[(y * 32 + x) * 4..(y * 32 + x + 1) * 4];
-            if (4..28).contains(&x) && (4..28).contains(&y) {
-                for (&actual, expected) in pixel.iter().zip([25, 69, 209, 255]) {
+            if (5..28).contains(&x) && (3..27).contains(&y) {
+                for (&actual, expected) in pixel[..3].iter().zip([25, 69, 209]) {
                     assert!(
                         actual.abs_diff(expected) <= 3,
                         "pixel ({x}, {y}): {pixel:?}"
@@ -302,41 +470,81 @@ fn avc420_decodes_a_real_idr_masks_damage_and_rejects_oversized_sps() {
             } else {
                 assert_eq!(pixel, [0xa5; 4]);
             }
+            assert_eq!(pixel[3], 0xa5);
         }
     }
+    assert_eq!(CHROMA_CONVERSIONS.get(), 12 * 13);
 }
 
 #[test]
-fn audit_counts_decodes_without_pictures_and_resets() {
+fn only_decoded_pictures_damage_their_regions_and_the_audit_counts_empty_decodes() {
     let mut encoder = Encoder::new().unwrap();
     let encoded = encoder
         .encode(&YUVBuffer::from_vec(vec![128; 32 * 32 * 3 / 2], 32, 32))
         .unwrap()
         .to_vec();
-    let headers: Vec<u8> = openh264::nal_units(&encoded)
-        .filter(|nal| {
-            let start = nal.iter().position(|byte| *byte != 0).unwrap() + 1;
-            matches!(nal[start] & 0x1f, 7 | 8)
-        })
-        .flatten()
-        .copied()
-        .collect();
+    let headers = parameter_sets(&encoded);
     assert!(!headers.is_empty());
     let mut decoder = Avc::new(32, 32, Limits::default()).unwrap();
     let mut pixels = vec![0; 32 * 32 * 4];
-    let mut payload = 1u32.to_le_bytes().to_vec();
-    for edge in [0u16, 0, 32, 32] {
-        payload.extend_from_slice(&edge.to_le_bytes());
-    }
-    payload.extend_from_slice(&[0, 100]);
-    let metadata_len = payload.len();
-    payload.extend_from_slice(&headers);
-    decoder.decode(11, &payload, &mut pixels, 32, 32).unwrap();
-    payload.truncate(metadata_len);
-    payload.extend_from_slice(&encoded);
-    decoder.decode(11, &payload, &mut pixels, 32, 32).unwrap();
+    assert!(
+        decoder
+            .decode(11, &stream(&headers, bounds()), &mut pixels, 32, 32)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pixels.iter().all(|&byte| byte == 0));
+    assert_eq!(
+        decoder
+            .decode(11, &stream(&encoded, bounds()), &mut pixels, 32, 32)
+            .unwrap(),
+        [bounds()]
+    );
+    assert!(pixels[0].abs_diff(128) <= 3);
+    assert_eq!(pixels[3], 0);
     assert_eq!(decoder.take_audit(), (2, 1));
     assert_eq!(decoder.take_audit(), (0, 0));
+
+    let left = Rect {
+        right: 16,
+        ..bounds()
+    };
+    let right = Rect {
+        left: 16,
+        ..bounds()
+    };
+    for codec in [14, 15] {
+        for main_has_picture in [false, true] {
+            let mut decoder = Avc::new(32, 32, Limits::default()).unwrap();
+            pixels.fill(0x73);
+            let (main, aux, updated) = if main_has_picture {
+                (&encoded, &headers, left)
+            } else {
+                (&headers, &encoded, right)
+            };
+            let main = stream(main, left);
+            let mut payload = (main.len() as u32).to_le_bytes().to_vec();
+            payload.extend(main);
+            payload.extend(stream(aux, right));
+            assert_eq!(
+                decoder
+                    .decode(codec, &payload, &mut pixels, 32, 32)
+                    .unwrap(),
+                [updated]
+            );
+            for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let x = (i % 32) as u16;
+                if (updated.left..updated.right).contains(&x) {
+                    // The chroma-only case has no prior main view and retains zero luma.
+                    assert!(pixel[0].abs_diff(if main_has_picture { 128 } else { 0 }) <= 3);
+                } else {
+                    assert_eq!(pixel, &[0x73; 4]);
+                }
+                assert_eq!(pixel[3], 0x73);
+            }
+            assert_eq!(decoder.take_audit(), (2, 1));
+        }
+    }
 }
 
 #[test]
@@ -445,15 +653,6 @@ fn avc444_main_and_auxiliary_pictures_stay_paired_for_all_profiles() {
                 vec![0; 64 * 32 * 4],
             )
         });
-        let stream = |encoded: &[u8], rect: Rect| {
-            let mut bytes = 1u32.to_le_bytes().to_vec();
-            for edge in [rect.left, rect.top, rect.right, rect.bottom] {
-                bytes.extend(edge.to_le_bytes());
-            }
-            bytes.extend([0, 100]);
-            bytes.extend(encoded);
-            bytes
-        };
         let mut previous = 0;
         for (frame, left) in [0usize, 16, 32, 48, 32, 16, 0].into_iter().enumerate() {
             let rect = if frame == 0 {
@@ -497,7 +696,10 @@ fn avc444_main_and_auxiliary_pictures_stay_paired_for_all_profiles() {
                     let mut wire = (main.len() as u32).to_le_bytes().to_vec();
                     wire.extend(&main);
                     wire.extend(&auxiliary);
-                    decoder.decode(*codec, &wire, pixels, 64, 32).unwrap();
+                    CHROMA_CONVERSIONS.set(0);
+                    let updated = decoder.decode(*codec, &wire, pixels, 64, 32).unwrap();
+                    assert_eq!(CHROMA_CONVERSIONS.get(), rect.width() * rect.height());
+                    assert_eq!(updated, [rect]);
                 } else {
                     // The same two views can also arrive in separate PDUs.
                     for (operation, bytes) in [(1u32, &main), (2, &auxiliary)] {
@@ -516,6 +718,78 @@ fn avc444_main_and_auxiliary_pictures_stay_paired_for_all_profiles() {
                 }
             }
             previous = left;
+        }
+    }
+}
+
+#[test]
+fn paired_views_match_separate_updates_at_mask_edges_and_with_header_only_chroma() {
+    let mut encoder = Encoder::new().unwrap();
+    let mut encode = |seed| {
+        let samples = (0..32 * 32 * 3 / 2)
+            .map(|i| ((i * 7 + i / 32 * 19 + seed) % 251) as u8)
+            .collect();
+        encoder
+            .encode(&YUVBuffer::from_vec(samples, 32, 32))
+            .unwrap()
+            .to_vec()
+    };
+    let main = encode(17);
+    let chroma = encode(81);
+    let headers = parameter_sets(&main);
+    let region = Rect {
+        left: 1,
+        top: 3,
+        right: 19,
+        bottom: 21,
+    };
+    let main = stream(&main, region);
+    for codec in [14, 15] {
+        for (aux_rect, bytes) in [
+            (region, &chroma),
+            (region, &headers),
+            (bounds(), &chroma),
+            (bounds(), &headers),
+            (Rect { left: 15, ..region }, &chroma),
+            (
+                Rect {
+                    left: 21,
+                    right: 27,
+                    ..region
+                },
+                &chroma,
+            ),
+        ] {
+            let auxiliary = stream(bytes, aux_rect);
+            let mut separate = Avc::new(32, 32, Limits::default()).unwrap();
+            let mut expected = vec![0xa5; 32 * 32 * 4];
+            for (operation, data) in [(1u32, &main), (2, &auxiliary)] {
+                let mut wire = (operation << 30).to_le_bytes().to_vec();
+                wire.extend(data);
+                separate
+                    .decode(codec, &wire, &mut expected, 32, 32)
+                    .unwrap();
+            }
+            let mut paired = Avc::new(32, 32, Limits::default()).unwrap();
+            let mut actual = vec![0xa5; 32 * 32 * 4];
+            let mut wire = (main.len() as u32).to_le_bytes().to_vec();
+            wire.extend(&main);
+            wire.extend(auxiliary);
+            CHROMA_CONVERSIONS.set(0);
+            let damage = paired.decode(codec, &wire, &mut actual, 32, 32).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(paired.planes, separate.planes);
+            if aux_rect == bounds() {
+                if bytes == &chroma {
+                    assert_eq!(
+                        CHROMA_CONVERSIONS.get(),
+                        aux_rect.width() * aux_rect.height()
+                    );
+                    assert_eq!(damage, [aux_rect]);
+                } else {
+                    assert_eq!(damage, [region]);
+                }
+            }
         }
     }
 }
@@ -558,17 +832,19 @@ fn aligned_encoder_canvas_can_exceed_the_surface_macroblock_extent() {
             payload.extend_from_slice(&(0x4000_0000 | stream.len() as u32).to_le_bytes());
         }
         payload.extend_from_slice(&stream);
+        CHROMA_CONVERSIONS.set(0);
         assert_eq!(
             decoder
                 .decode(codec, &payload, &mut pixels, 18, 19)
                 .unwrap(),
             [rect]
         );
+        assert_eq!(CHROMA_CONVERSIONS.get(), 9 * 9, "codec {codec}");
         for y in 0..19 {
             for x in 0..18 {
                 let pixel = &pixels[(y * 18 + x) * 4..(y * 18 + x + 1) * 4];
                 if (1..17).contains(&x) && (1..18).contains(&y) {
-                    for (&actual, expected) in pixel.iter().zip([25, 69, 209, 255]) {
+                    for (&actual, expected) in pixel.iter().zip([25, 69, 209, 0xa5]) {
                         assert!(
                             actual.abs_diff(expected) <= 3,
                             "codec {codec}, ({x},{y}): {pixel:?}"

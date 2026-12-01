@@ -164,6 +164,7 @@ async fn live_clickhouse_queries_metadata_limits_cancellation_and_version() {
         ProbeRequest {
             profile: Profile::clickhouse("Analytics", config),
             secret: Secret::new(String::new()),
+            vpn_secret: None,
             sentinel_secret: None,
             ssh: None,
         },

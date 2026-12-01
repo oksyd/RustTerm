@@ -28,6 +28,28 @@ use zeroize::Zeroizing;
 use crate::session::{TunnelConnector, stream::NetworkStream};
 type Stream = Framed<TlsStream<NetworkStream>>;
 
+#[derive(Clone)]
+pub(super) enum Tunnel {
+    Ssh(TunnelConnector),
+    Vpn(crate::session::CstpRoute),
+}
+
+impl Tunnel {
+    async fn open(&self, config: &RdpConfig) -> Result<NetworkStream> {
+        match self {
+            Self::Ssh(ssh) => ssh
+                .open(config.host.clone(), config.port)
+                .await
+                .map(NetworkStream::Ssh)
+                .map_err(|(kind, message)| RdpError::Ssh { kind, message }),
+            Self::Vpn(vpn) => vpn
+                .open(&config.host, config.port)
+                .await
+                .map_err(RdpError::Vpn),
+        }
+    }
+}
+
 pub(super) fn decode_packet<R>(decode: impl FnOnce() -> R) -> R {
     // A single graphics PDU can run for tens of milliseconds without yielding.
     // Hand off this worker's ready tasks (including its non-stealable LIFO slot)
@@ -149,7 +171,8 @@ impl ClipboardRequest {
 
 #[derive(Clone)]
 pub(super) struct RedirectionState {
-    pub tunnel: Option<TunnelConnector>,
+    pub tunnel: Option<Tunnel>,
+    pub display_updates: watch::Receiver<bool>,
     pub pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
     pub cache_directory: Option<std::path::PathBuf>,
     pub presentation: Arc<Mutex<Option<rustrdp::FrameToken>>>,
@@ -359,7 +382,7 @@ pub(super) async fn probe(
     config: RdpConfig,
     password: Secret,
     events: &mpsc::Sender<RdpEvent>,
-    tunnel: Option<TunnelConnector>,
+    tunnel: Option<Tunnel>,
 ) -> Result<()> {
     let (mut framed, negotiation, public_key) =
         begin_trusted(&config, events, tunnel.as_ref()).await?;
@@ -380,7 +403,7 @@ pub(super) async fn probe(
 async fn begin_trusted(
     config: &RdpConfig,
     events: &mpsc::Sender<RdpEvent>,
-    tunnel: Option<&TunnelConnector>,
+    tunnel: Option<&Tunnel>,
 ) -> Result<(Stream, NegotiationResponse, Vec<u8>)> {
     let mut pin = config.certificate_sha256.clone();
     let mut accepted = None;
@@ -429,7 +452,7 @@ async fn begin(
     config: &RdpConfig,
     pin: Option<String>,
     challenge: tls::Challenge,
-    tunnel: Option<&TunnelConnector>,
+    tunnel: Option<&Tunnel>,
 ) -> Result<(Stream, NegotiationResponse, Vec<u8>)> {
     begin_with_request(
         config,
@@ -448,21 +471,13 @@ async fn begin_with_request(
     challenge: tls::Challenge,
     request: &[u8],
     redirected: bool,
-    tunnel: Option<&TunnelConnector>,
+    tunnel: Option<&Tunnel>,
 ) -> Result<(Stream, NegotiationResponse, Vec<u8>)> {
     // One deadline for all pre-authentication steps: reporting the phase must
     // not multiply the configured timeout by the number of phases.
     let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
     let socket = if let Some(tunnel) = tunnel {
-        NetworkStream::Ssh(
-            connection_step(deadline, ConnectionStage::Connect, async {
-                tunnel
-                    .open(config.host.clone(), config.port)
-                    .await
-                    .map_err(|(kind, message)| RdpError::Ssh { kind, message })
-            })
-            .await?,
-        )
+        connection_step(deadline, ConnectionStage::Connect, tunnel.open(config)).await?
     } else {
         let addresses = connection_step(deadline, ConnectionStage::Resolve, async {
             let addresses: Vec<_> = tokio::net::lookup_host((config.host.as_str(), config.port))
@@ -620,6 +635,26 @@ async fn nla(
     Ok(())
 }
 
+pub(super) fn encode_input<T: Default>(
+    command: RdpCommand,
+    encode: impl FnOnce(Input) -> rustrdp::Result<T>,
+) -> rustrdp::Result<T> {
+    let input = input(command)?;
+    let horizontal_wheel = matches!(
+        input,
+        Input::Wheel {
+            horizontal: true,
+            ..
+        }
+    );
+    match encode(input) {
+        // A touchpad can report both axes in one gesture. When horizontal
+        // wheel support was not negotiated, only its vertical part applies.
+        Err(rustrdp::Error::Unsupported(_)) if horizontal_wheel => Ok(T::default()),
+        result => result,
+    }
+}
+
 pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
     Ok(match command {
         RdpCommand::Key { scancode, pressed } => Input::Key { scancode, pressed },
@@ -656,6 +691,7 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
         RdpCommand::ReleaseAll => Input::ReleaseAll,
         RdpCommand::PasteRemote => Input::Paste,
         RdpCommand::Resize { .. }
+        | RdpCommand::SetDesktopLayout(_)
         | RdpCommand::Clipboard { .. }
         | RdpCommand::SetAudioMuted(_)
         | RdpCommand::SetMicrophoneEnabled(_)

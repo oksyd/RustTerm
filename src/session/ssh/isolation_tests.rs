@@ -202,6 +202,7 @@ impl Fixture {
                 port,
                 username: "test".into(),
                 auth: SshAuth::Password("test".into()),
+                vpn: None,
                 known_hosts_path,
                 timeout_secs: 2,
                 keepalive_secs: 0,

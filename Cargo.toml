@@ -33,101 +33,92 @@ include = [
 ]
 
 [dependencies]
-dirs = { version = "5.0.1", default-features = false }
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
-gpui = { version = "0.2.2", default-features = false, features = ["x11", "wayland", "windows-manifest"] }
-image = { version = "0.25.9", default-features = false, features = ["png", "bmp"] }
-if-addrs = { version = "0.15.0", default-features = false }
-qrcodegen = { version = "1.8.0", default-features = false }
-unicode-segmentation = { version = "1.13.3", default-features = false }
+cstp = { version = "0.1.0", path = "crates/cstp", default-features = false }
+rustrdp = { version = "0.1.2", path = "crates/rustrdp", default-features = false, features = ["graphics"] }
 
 alacritty_terminal = { version = "0.26.0", default-features = false }
-portable-pty = { version = "0.9.0", default-features = false }
-regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
-
-russh = { version = "0.65.0", default-features = false, features = ["ring", "rsa"] }
-russh-sftp = { version = "3.0.1", default-features = false }
-ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["alloc", "ecdsa"] }
-
-redis = { version = "1.8.0", default-features = false, features = ["tokio-comp"] }
-mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
-tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
-tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
-rusqlite = { version = "0.40.1", default-features = false, features = ["bundled", "hooks", "limits"] }
-
-rustrdp = { version = "0.1.1", default-features = false, features = ["graphics"] }
-rtc-dtls = { version = "0.21.1", default-features = false, features = ["crypto-ring"] }
-rtc-shared = { version = "0.21.1", default-features = false }
-
-keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
+anyhow = { version = "1.0.104", default-features = false, features = ["std"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
-rustls-native-certs = { version = "0.8.5", default-features = false }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
-sha2 = { version = "0.10.9", default-features = false }
-ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+dirs = { version = "5.0.1", default-features = false }
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+fluent-bundle = { version = "0.16.0", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+gpui = { version = "0.2.2", default-features = false, features = ["x11", "wayland", "windows-manifest"] }
+http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.12.0", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
-http-body-util = { version = "0.1.5", default-features = false }
-url = { version = "2.5.8", default-features = false, features = ["std"] }
+if-addrs = { version = "0.15.0", default-features = false }
+image = { version = "0.25.9", default-features = false, features = ["png", "bmp"] }
+keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
+portable-pty = { version = "0.9.0", default-features = false }
+qrcodegen = { version = "1.8.0", default-features = false }
+redis = { version = "1.8.0", default-features = false, features = ["tokio-comp"] }
+regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+rtc-dtls = { version = "0.21.1", default-features = false, features = ["crypto-ring"] }
+rtc-shared = { version = "0.21.1", default-features = false }
+rusqlite = { version = "0.40.1", default-features = false, features = ["bundled", "hooks", "limits"] }
+russh = { version = "0.65.0", default-features = false, features = ["ring", "rsa"] }
+russh-sftp = { version = "3.0.1", default-features = false }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-native-certs = { version = "0.8.5", default-features = false }
 semver = { version = "1.0.28", default-features = false, features = ["std"] }
-flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
-tar = { version = "0.4.46", default-features = false }
-zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
-sspi = { version = "0.23.0", default-features = false }
-x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
-zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
-
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process", "fs"] }
-tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
-socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
-
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc", "raw_value"] }
-toml = { version = "1.1.8", default-features = false, features = ["serde", "parse", "display"] }
-uuid = { version = "1.26.1", default-features = false, features = ["v4", "serde"] }
-
-fluent-bundle = { version = "0.16.0", default-features = false }
-unic-langid = { version = "0.9.6", default-features = false, features = ["likelysubtags"] }
-
-anyhow = { version = "1.0.104", default-features = false, features = ["std"] }
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+sha2 = { version = "0.10.9", default-features = false }
+socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
+ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["alloc", "ecdsa"] }
+sspi = { version = "0.23.0", default-features = false }
+tar = { version = "0.4.46", default-features = false }
 tempfile = { version = "3.27.0", default-features = false, features = ["getrandom"] }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process", "fs"] }
+tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
+toml = { version = "1.1.8", default-features = false, features = ["serde", "parse", "display"] }
+unic-langid = { version = "0.9.6", default-features = false, features = ["likelysubtags"] }
+unicode-segmentation = { version = "1.13.3", default-features = false }
+ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
+url = { version = "2.5.8", default-features = false, features = ["std"] }
+uuid = { version = "1.26.1", default-features = false, features = ["v4", "serde"] }
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
+zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.186", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "event", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustrdp = { version = "0.1.1", default-features = false, features = ["audio-codecs"] }
-x11rb = { version = "0.13.2", default-features = false, features = ["xfixes"] }
-raw-window-handle = { version = "0.6.2", default-features = false, features = ["std"] }
-wayland-client = { version = "0.31.15", default-features = false, features = ["system"] }
-wayland-backend = { version = "0.3.17", default-features = false, features = ["client_system"] }
-wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "unstable"] }
+rustrdp = { version = "0.1.2", path = "crates/rustrdp", default-features = false, features = ["audio-codecs"] }
+
 libloading = { version = "0.8.9", default-features = false }
+raw-window-handle = { version = "0.6.2", default-features = false, features = ["std"] }
+wayland-backend = { version = "0.3.17", default-features = false, features = ["client_system"] }
+wayland-client = { version = "0.31.15", default-features = false, features = ["system"] }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "unstable"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["xfixes"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = { version = "0.6.2", default-features = false, features = ["std"] }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 
 [build-dependencies]
-toml = { version = "1.1.8", default-features = false, features = ["serde", "parse"] }
 embed-resource = { version = "3.0.12", default-features = false }
 fluent-syntax = { version = "0.12.0", default-features = false }
-unic-langid = { version = "0.9.6", default-features = false }
+proc-macro2 = { version = "1.0.107", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
-proc-macro2 = { version = "1.0.107", default-features = false }
+toml = { version = "1.1.8", default-features = false, features = ["serde", "parse"] }
+unic-langid = { version = "0.9.6", default-features = false }
 
 [dev-dependencies]
 rand = { version = "0.10.3", default-features = false, features = ["thread_rng"] }
-
-[patch.crates-io]
-rustrdp = { path = "crates/rustrdp" }
 
 [profile.dev]
 debug = 0

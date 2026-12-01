@@ -25,7 +25,7 @@ impl ProfileForm {
                 }
                 inputs
             } else {
-                self.fields.selected_inputs(&self.advanced_fields())
+                self.advanced_field_inputs(&self.advanced_fields())
             };
             if let Some(editor) = &self.forward_editor {
                 inputs.extend(editor.read(cx).inputs());

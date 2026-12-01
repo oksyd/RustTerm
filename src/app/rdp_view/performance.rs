@@ -99,6 +99,21 @@ struct FrameStamp {
 }
 
 #[derive(Default)]
+pub(super) struct PreparedTiles {
+    tiles: u64,
+    bytes: u64,
+    elapsed: Duration,
+}
+
+impl PreparedTiles {
+    pub(super) fn record(&mut self, bytes: usize, elapsed: Duration) {
+        self.tiles += 1;
+        self.bytes += bytes as u64;
+        self.elapsed += elapsed;
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Performance {
     started: Option<Instant>,
     frame: Option<FrameStamp>,
@@ -139,11 +154,9 @@ impl Performance {
         self.cursor_errors += stats.errors;
     }
 
-    pub fn prepared(&mut self, frame: &RdpFrame, tiles: u64, bytes: u64, elapsed: Duration) {
+    pub fn prepared(&mut self, frame: &RdpFrame, elapsed: Duration) {
         self.started.get_or_insert_with(Instant::now);
         self.prepare_calls += 1;
-        self.prepared_tiles += tiles;
-        self.prepared_bytes += bytes;
         self.prepare.add(elapsed);
         if self
             .frame
@@ -159,7 +172,18 @@ impl Performance {
         self.prepared_frames += 1;
     }
 
-    pub fn painted(&mut self, elapsed: Duration, uploads: u64, bytes: u64, errors: u64) {
+    pub fn painted(
+        &mut self,
+        elapsed: Duration,
+        prepared: PreparedTiles,
+        uploads: u64,
+        bytes: u64,
+        errors: u64,
+    ) {
+        self.prepared_tiles += prepared.tiles;
+        self.prepared_bytes += prepared.bytes;
+        self.prepare.add(prepared.elapsed);
+        let elapsed = elapsed.saturating_sub(prepared.elapsed);
         let now = Instant::now();
         self.started.get_or_insert(now);
         self.paint_calls += 1;
@@ -352,22 +376,27 @@ mod tests {
             tiles: Vec::new(),
             hide_local_pointer: false,
         };
-        performance.prepared(&frame, 1, 36, Duration::from_micros(2));
-        performance.painted(Duration::from_micros(3), 1, 36, 0);
-        performance.prepared(&frame, 0, 0, Duration::from_micros(1));
-        performance.painted(Duration::from_micros(1), 0, 0, 0);
+        performance.prepared(&frame, Duration::from_micros(2));
+        let prepared = || PreparedTiles {
+            tiles: 1,
+            bytes: 36,
+            elapsed: Duration::from_micros(1),
+        };
+        performance.painted(Duration::from_micros(4), prepared(), 1, 36, 0);
+        performance.prepared(&frame, Duration::from_micros(1));
+        performance.painted(Duration::from_micros(1), PreparedTiles::default(), 0, 0, 0);
         frame.sequence = 8;
-        performance.prepared(&frame, 1, 36, Duration::from_micros(2));
+        performance.prepared(&frame, Duration::from_micros(2));
         frame.sequence = 10;
-        performance.prepared(&frame, 1, 36, Duration::from_micros(2));
-        performance.painted(Duration::from_micros(4), 1, 36, 0);
+        performance.prepared(&frame, Duration::from_micros(2));
+        performance.painted(Duration::from_micros(5), prepared(), 1, 36, 0);
 
         assert_eq!(performance.prepare_calls, 4);
         assert_eq!(performance.prepared_frames, 3);
         assert_eq!(performance.painted_frames, 2);
         assert_eq!(performance.paint_calls, 3);
         assert_eq!(performance.skipped_frames, 2);
-        assert_eq!(performance.prepared_bytes, 108);
+        assert_eq!(performance.prepared_bytes, 72);
         assert_eq!(performance.uploaded_bytes, 72);
         assert_eq!(performance.paint.total, Duration::from_micros(8));
         assert_eq!(performance.paint.maximum, Duration::from_micros(4));

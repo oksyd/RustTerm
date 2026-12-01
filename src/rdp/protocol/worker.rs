@@ -32,6 +32,7 @@ enum Incoming {
     DesktopActivity,
     Presented(Option<rustrdp::FrameToken>),
     InputActivity,
+    VisibilityChanged,
     Progress,
     Download(Option<DownloadCompleted>),
     DownloadTimedOut,
@@ -78,11 +79,11 @@ pub(super) struct Worker<'a, R> {
     media: Media,
 }
 pub(super) struct Graphics<'a> {
+    display_updates: watch::Receiver<bool>,
     clock: FrameClock,
     snapshot: FrameSnapshot,
     completed: Option<RdpFrame>,
     acknowledgement: Option<rustrdp::FrameToken>,
-    receive_deadline: Option<Instant>,
     sequence: &'a mut u64,
     frames: watch::Sender<Option<Arc<RdpFrame>>>,
     pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
@@ -133,7 +134,6 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }) => Some(*revision),
                 _ => None,
             };
-            let was_active = self.session.is_active();
             let server_update = matches!(incoming, Incoming::Pdu { .. });
             let order = self.input_order.clone();
             let _activity_order = if matches!(incoming, Incoming::DesktopActivity) {
@@ -153,13 +153,14 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             {
                 return Ok(None);
             }
-            self.activation(was_active).await?;
+            self.activation().await?;
         }
     }
     async fn next(
         &mut self,
         interaction_budget: &mut InteractionBudget,
     ) -> Result<Option<Incoming>> {
+        let allow_updates = *self.graphics.display_updates.borrow_and_update();
         // Each iteration adds at most one receipt. Reap completions first and
         // apply backpressure before accepting work when all slots are occupied.
         let incoming = if let Some(delivered) = self.clipboard.deliveries.try_join_next() {
@@ -188,6 +189,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             }
         } else if !self.initial_outputs.is_empty() {
             Incoming::Outputs(self.initial_outputs.drain(..).collect())
+        } else if self.config.remote_app.is_none()
+            && let Some(packet) = self.session.set_display_updates(allow_updates)?
+        {
+            Incoming::Outputs(vec![Event::Send(packet)])
         } else if self
             .clipboard
             .request
@@ -219,6 +224,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     if changed.is_err() { return self.input_worker.failures.try_recv().map_or(Ok(None), Err); }
                     Incoming::InputActivity
                 },
+                Ok(()) = self.graphics.display_updates.changed(), if self.config.remote_app.is_none() => Incoming::VisibilityChanged,
                 result = self.framed.read_pdu() => Incoming::Pdu { packet: result?, tunnel: None },
                 Some(update) = self.sidebands.next() => match update {
                     sidebands::Update::Connected { request_id, result } => Incoming::TunnelConnected(request_id, result),
@@ -231,7 +237,6 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     Incoming::Presented(self.presented.borrow_and_update().clone())
                 },
                 _ = sleep_until(self.graphics.clock.deadline().unwrap_or_else(Instant::now)), if self.graphics.clock.deadline().is_some() => Incoming::Publish,
-                _ = sleep_until(self.graphics.receive_deadline.unwrap_or_else(Instant::now)), if self.graphics.receive_deadline.is_some() => return Err(RdpError::Timeout),
                 _ = sleep_until(self.performance_deadline) => Incoming::Performance,
                 _ = sleep_until(self.desktop_activity.deadline().unwrap_or_else(Instant::now)), if self.desktop_activity.deadline().is_some() => Incoming::DesktopActivity,
                 _ = sleep_until(self.clipboard.progress_deadline.unwrap_or_else(Instant::now)), if self.clipboard.progress_deadline.is_some() => Incoming::Progress,
@@ -260,6 +265,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         command_revision: Option<u64>,
     ) -> Result<Step> {
         let outputs = match incoming {
+            Incoming::VisibilityChanged => return Ok(Step::Skip),
             Incoming::InputActivity => {
                 if let Some(at) = *self.input_worker.activity.borrow_and_update() {
                     self.desktop_activity.input_at(at);

@@ -1,6 +1,5 @@
-use super::probing;
 use super::{LeaveAction, Modal, Workspace};
-use crate::app::forms::ProfileKind;
+use crate::app::forms::{ProbeScope, ProfileKind};
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
 use gpui::prelude::*;
@@ -365,7 +364,12 @@ impl Workspace {
                     .map(|content| ui::scrollable(content, None)),
             );
         }
-        if let Some(test) = &self.profile_test {
+        let test = match modal {
+            Modal::Profile(form) => form.read(cx).test.as_ref(),
+            _ => None,
+        };
+        let running = test.filter(|test| test.is_running()).map(|t| t.scope);
+        if let Some(test) = test {
             card = card.child(
                 ui::feedback(test.message(), false)
                     .id("profile-test-result")
@@ -400,15 +404,14 @@ impl Workspace {
                 })
                 .when(matches!(modal, Modal::Profile(form) if form.read(cx).kind != ProfileKind::Local), |footer| {
                     footer
-                        .child(ui::text_button("test-profile", if self.profile_test.as_ref().is_some_and(probing::ProfileTest::is_running) {
+                        .child(ui::text_button_enabled("test-profile", if running == Some(ProbeScope::Destination) {
                             tr(i18n_key::CONNECTIONS_CANCEL_TEST)
                         } else if matches!(modal, Modal::Profile(form) if form.read(cx).kind == ProfileKind::Sqlite) {
                             tr(i18n_key::DATABASE_CHECK_DATABASE_ACCESS)
                         } else {
                             tr(i18n_key::CONNECTIONS_TEST_CONNECTION)
-                        }, ui::ButtonStyle::Neutral)
-                        .tab_index(0)
-                        .on_click(cx.listener(|this, _, window, cx| this.test_profile(window, cx))))
+                        }, ui::ButtonStyle::Neutral, running != Some(ProbeScope::Gateway))
+                        .on_click(cx.listener(|this, _, window, cx| this.test_profile(ProbeScope::Destination, window, cx))))
                         .child(div().flex_1())
                 })
                 .child(

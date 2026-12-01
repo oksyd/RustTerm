@@ -1,5 +1,6 @@
 //! Editable drafts remain alive until their configuration is durably saved.
 use super::locking;
+#[cfg(test)]
 use super::persistence::profile_reference;
 use super::{LeaveAction, Modal, Workspace};
 use crate::app::forms::{
@@ -57,7 +58,7 @@ impl Workspace {
             )
         });
         form.update(cx, |form, cx| form.select_section(section, window, cx));
-        self.update_restart_subscription = Some(cx.subscribe_in(
+        self.modal_action_subscription = Some(cx.subscribe_in(
             &form,
             window,
             |this, _, _: &RestartForUpdate, window, cx| {
@@ -119,14 +120,14 @@ impl Workspace {
         }
     }
     pub(super) fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
-        self.cancel_profile_test();
+        self.cancel_profile_test(cx);
         self.clear_recovery_credentials();
         // Theme selection is a visual preview. A successful save updates the
         // config first; every other dismissal restores the committed choice.
         crate::app::ui::set_theme(self.config.settings.app_theme, cx);
         self.modal = None;
         self.modal_observer = None;
-        self.update_restart_subscription = None;
+        self.modal_action_subscription = None;
         self.modal_bound = false;
         self.modal_scroll = gpui::ScrollHandle::new();
         self.modal_generation += 1;
@@ -147,7 +148,9 @@ impl Workspace {
                     Some(cx.observe(form, move |this, form, cx| {
                         let current = form.read(cx).change_stamp(cx);
                         if current != stamp {
-                            this.cancel_profile_test();
+                            if form.read(cx).test_affected_by_edit(None) {
+                                this.cancel_profile_test(cx);
+                            }
                             stamp = current;
                         }
                         cx.notify();
@@ -178,7 +181,9 @@ impl Workspace {
                 window,
                 |this, input, event, window, cx| {
                     if matches!(event, InputEvent::Changed) {
-                        this.cancel_profile_test();
+                        if matches!(&this.modal, Some(Modal::Profile(form)) if form.read(cx).test_affected_by_edit(Some(input))) {
+                            this.cancel_profile_test(cx);
+                        }
                         // Manual edits revoke autofill, including typing and
                         // then clearing a credential while the vault is loading.
                         this.pending_credential_autofill.remove(&input.entity_id());
@@ -260,6 +265,13 @@ impl Workspace {
                 cx,
             )
         });
+        self.modal_action_subscription = Some(cx.subscribe_in(
+            &form,
+            window,
+            |this, _, scope: &crate::app::forms::ProbeScope, window, cx| {
+                this.test_profile(*scope, window, cx)
+            },
+        ));
         form.read(cx).focus(window, cx);
         self.modal = Some(Modal::Profile(form));
         self.error = None;
@@ -409,7 +421,14 @@ impl Workspace {
             Some(Modal::Settings(form)) => Ok((form.read(cx).lock_change(cx)?, None)),
             Some(Modal::Profile(form)) => {
                 let form = form.read(cx);
-                Ok((None, Some((form.id(), form.credential_change(cx)?))))
+                Ok((
+                    None,
+                    Some(credential_commit::ProfileCredentials {
+                        id: form.id(),
+                        destination: form.credential_change(cx)?,
+                        vpn_password: form.vpn_password_override(&self.config.profiles, cx)?,
+                    }),
+                ))
             }
             _ => Ok((None, None)),
         });
@@ -437,7 +456,7 @@ impl Workspace {
         if changing_lock && !self.can_change_lock_settings(cx) {
             return;
         }
-        self.cancel_profile_test();
+        self.cancel_profile_test(cx);
         self.modal_saving = true;
         // The captured secrets survive an idle lock. Keep the draft intact for write retries.
         self.modal_focus.focus(window);
@@ -493,7 +512,7 @@ impl Workspace {
                     let credential_commit::SaveOutcome {
                         config: candidate,
                         result,
-                        unused_credential,
+                        unused_credentials,
                     } = match prepared {
                         Ok(prepared) => prepared,
                         Err(error) => {
@@ -523,7 +542,12 @@ impl Workspace {
                         }
                     }
                     if committed {
-                        for reference in this.config.profiles.iter().filter_map(profile_reference) {
+                        for reference in this
+                            .config
+                            .profiles
+                            .iter()
+                            .flat_map(Profile::credential_references)
+                        {
                             if !candidate.uses_credential(reference) {
                                 this.credential_cleanup.insert(reference);
                             }
@@ -546,13 +570,17 @@ impl Workspace {
                                 .config
                                 .profiles
                                 .iter()
-                                .filter_map(profile_reference)
+                                .flat_map(Profile::credential_references)
                                 .collect();
                         } else {
                             // The rename happened. Keep that state and protect both sets of
                             // references until a later save confirms directory durability.
-                            this.persisted_credentials
-                                .extend(this.config.profiles.iter().filter_map(profile_reference));
+                            this.persisted_credentials.extend(
+                                this.config
+                                    .profiles
+                                    .iter()
+                                    .flat_map(Profile::credential_references),
+                            );
                         }
                         this.updates.update(cx, |updates, cx| {
                             updates.configure(&this.config.settings, cx)
@@ -603,9 +631,7 @@ impl Workspace {
                         }
                         this.session_filter.update(cx, |_, cx| cx.notify());
                     }
-                    if let Some(reference) = unused_credential {
-                        this.credential_cleanup.insert(reference);
-                    }
+                    this.credential_cleanup.extend(unused_credentials);
                     match result {
                         Ok(()) => {
                             this.save_failed = false;
@@ -732,10 +758,9 @@ impl Workspace {
                     this.library_selection = None;
                 }
                 this.pending_credential_writes.remove(&id);
-                if answer == 2
-                    && let Some(reference) = removed.as_ref().and_then(profile_reference)
-                {
-                    this.credential_cleanup.insert(reference);
+                if answer == 2 {
+                    this.credential_cleanup
+                        .extend(removed.iter().flat_map(Profile::credential_references));
                 }
                 this.save(cx);
                 cx.notify();

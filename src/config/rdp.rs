@@ -11,6 +11,8 @@ use std::path::PathBuf;
 #[serde(default, deny_unknown_fields)]
 pub struct RdpConfig {
     pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<super::CstpGateway>,
     pub ssh_profile: Option<super::Uuid>,
     pub port: u16,
     pub username: String,
@@ -51,6 +53,7 @@ pub struct RdpConfig {
 impl Default for RdpConfig {
     fn default() -> Self {
         Self {
+            vpn: None,
             host: "localhost".into(),
             ssh_profile: None,
             port: 3389,
@@ -159,7 +162,10 @@ impl RdpConfig {
     }
 
     pub fn same_server(&self, other: &Self) -> bool {
-        self.host == other.host && self.port == other.port && self.ssh_profile == other.ssh_profile
+        super::CstpGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
+            && self.host == other.host
+            && self.port == other.port
+            && self.ssh_profile == other.ssh_profile
     }
 
     /// Presentation preferences and rotating vault references do not change identity.
@@ -168,6 +174,12 @@ impl RdpConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(vpn) = &self.vpn {
+            vpn.validate()?;
+            if self.ssh_profile.is_some() {
+                return Err(invalid(i18n_key::CONNECTIONS_VPN_ROUTE_CONFLICT));
+            }
+        }
         if self.ssh_profile.is_some_and(|id| id.is_nil()) {
             return Err(invalid(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE));
         }

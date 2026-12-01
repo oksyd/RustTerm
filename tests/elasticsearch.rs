@@ -49,6 +49,7 @@ async fn live_cluster_supports_index_discovery_mapping_and_search() {
         ProbeRequest {
             profile: Profile::elasticsearch("Elasticsearch", config),
             secret: Secret::new(String::new()),
+            vpn_secret: None,
             sentinel_secret: None,
             ssh: None,
         },

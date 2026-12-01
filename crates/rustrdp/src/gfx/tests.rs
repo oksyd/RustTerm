@@ -1,5 +1,9 @@
 use super::*;
 
+thread_local! {
+    pub(super) static SNAPSHOT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn message(pdus: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
     let mut bytes = vec![0xe0, 4];
     for pdu in pdus {
@@ -18,22 +22,133 @@ fn reset(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn setup() -> (Gfx, Graphics) {
+    setup_desktop(2, 2)
+}
+
+fn setup_desktop(width: u16, height: u16) -> (Gfx, Graphics) {
+    setup_surface(width, height, 0x20)
+}
+
+fn setup_surface(width: u16, height: u16, pixel_format: u8) -> (Gfx, Graphics) {
     let limits = Limits::default();
-    let mut gfx = Gfx::new(limits, true);
-    let mut output = Graphics::new(2, 2, limits).unwrap();
+    let mut gfx = Gfx::new(limits, true, BitmapCacheSize::Small);
+    let mut output = Graphics::new(width, height, limits).unwrap();
     let mut caps = Vec::new();
     for value in [CAPABILITIES[0].0, 4, CAPABILITIES[0].1] {
         caps.extend(value.to_le_bytes());
     }
-    let create = pdu(9, &[1, 0, 2, 0, 2, 0, 0x20]);
+    let mut create = vec![1, 0];
+    create.extend(width.to_le_bytes());
+    create.extend(height.to_le_bytes());
+    create.push(pixel_format);
     let map = pdu(15, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     gfx.receive(
-        &message([pdu(19, &caps), reset(2, 2), create, map]),
+        &message([
+            pdu(19, &caps),
+            reset(u32::from(width), u32::from(height)),
+            pdu(9, &create),
+            map,
+        ]),
         &mut output,
         |_, _| Ok(()),
     )
     .unwrap();
     (gfx, output)
+}
+
+#[test]
+fn planar_updates_only_the_target_colors_and_preserves_the_alpha_bitmap() {
+    let (mut gfx, mut output) = setup_surface(4, 4, 0x21);
+    let update = |codec: u16, data: &[u8]| {
+        let mut body = 1u16.to_le_bytes().to_vec();
+        body.extend(codec.to_le_bytes());
+        body.push(0x21);
+        body.extend([1u16, 1, 3, 3].into_iter().flat_map(u16::to_le_bytes));
+        body.extend((data.len() as u32).to_le_bytes());
+        body.extend(data);
+        pdu(1, &body)
+    };
+    let alpha = update(12, &[0x4c, 0x41, 0, 0, 11, 22, 33, 44]);
+    let planar = [
+        0, 91, 92, 93, 94, // alpha in the color bitmap
+        1, 2, 3, 4, // red
+        5, 6, 7, 8, // green
+        9, 10, 11, 12, // blue
+    ];
+    gfx.receive(
+        &message([alpha, update(10, &planar)]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let mut expected = vec![[0, 0, 0, 255]; 16];
+    for (i, offset) in [5, 6, 9, 10].into_iter().enumerate() {
+        let n = i as u8 + 1;
+        expected[offset] = [n + 8, n + 4, n, n * 11];
+    }
+    assert_eq!(gfx.surfaces[&1].pixels, expected.as_flattened());
+    for pixel in &mut expected {
+        pixel[3] = 255;
+    }
+    assert_eq!(output.pixels(), expected.as_flattened());
+
+    let before = gfx.surfaces[&1].pixels.clone();
+    let mut truncated = planar;
+    truncated[5] = 100;
+    assert!(
+        gfx.receive(
+            &message([update(10, &truncated[..16])]),
+            &mut output,
+            |_, _| Ok(())
+        )
+        .is_err()
+    );
+    assert_eq!(gfx.surfaces[&1].pixels, before);
+}
+
+#[test]
+fn wire_color_bitmaps_keep_separately_received_alpha_for_raw_clear_and_remotefx() {
+    let (mut gfx, mut output) = setup_surface(64, 64, 0x21);
+    let update = |codec: u16, bytes: &[u8]| {
+        let mut body = 1u16.to_le_bytes().to_vec();
+        body.extend(codec.to_le_bytes());
+        body.push(0x21);
+        body.extend([0u16, 0, 64, 64].into_iter().flat_map(u16::to_le_bytes));
+        body.extend((bytes.len() as u32).to_le_bytes());
+        body.extend(bytes);
+        pdu(1, &body)
+    };
+    let alpha = [0x4c, 0x41, 1, 0, 12, 255, 0, 8, 89, 255, 0, 8];
+    let raw = [91, 55, 23, 182].repeat(4096);
+    let clear = [
+        0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 92, 19, 255, 0, 16,
+    ];
+    let clear_colors = [31, 92, 19, 255].repeat(4096);
+    let rfx = include_bytes!("fixtures/rfx.bin");
+    let reference = include_bytes!("fixtures/rfx.bgra");
+    gfx.receive(&message([update(12, &alpha)]), &mut output, |_, _| Ok(()))
+        .unwrap();
+    for (codec, data, colors) in [
+        (0, raw.as_slice(), raw.as_slice()),
+        (8, clear.as_slice(), clear_colors.as_slice()),
+        (3, rfx.as_slice(), reference.as_slice()),
+    ] {
+        gfx.receive(&message([update(codec, data)]), &mut output, |_, _| Ok(()))
+            .unwrap();
+        for (i, (pixel, color)) in gfx.surfaces[&1]
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(colors.as_chunks::<4>().0)
+            .enumerate()
+        {
+            for channel in 0..3 {
+                assert!(pixel[channel].abs_diff(color[channel]) <= u8::from(codec == 3));
+            }
+            assert_eq!(pixel[3], if i < 2048 { 12 } else { 89 }, "codec {codec}");
+        }
+    }
 }
 
 #[test]
@@ -98,7 +213,7 @@ fn progressive_shared_tile_refinement_with_a_new_context_reaches_the_desktop() {
 #[test]
 fn clarity_keeps_the_pipeline_but_disables_avc_in_every_version() {
     let limits = Limits::default();
-    let gfx = Gfx::new(limits, false);
+    let gfx = Gfx::new(limits, false, BitmapCacheSize::Small);
     let bytes = gfx.capabilities();
     let mut reader = Reader::new(&bytes[8..]);
     let count = reader.u16_le().unwrap();
@@ -118,13 +233,13 @@ fn clarity_keeps_the_pipeline_but_disables_avc_in_every_version() {
             confirm.extend(value.to_le_bytes());
         }
         let mut graphics = Graphics::new(2, 2, limits).unwrap();
-        let mut session = Gfx::new(limits, false);
+        let mut session = Gfx::new(limits, false, BitmapCacheSize::Small);
         session
             .receive(&message([pdu(19, &confirm)]), &mut graphics, |_, _| Ok(()))
             .unwrap();
         if version >= 0x000a_0002 {
             confirm[8..12].copy_from_slice(&(flags & !0x20).to_le_bytes());
-            let mut session = Gfx::new(limits, false);
+            let mut session = Gfx::new(limits, false, BitmapCacheSize::Small);
             assert!(
                 session
                     .receive(&message([pdu(19, &confirm)]), &mut graphics, |_, _| Ok(()))
@@ -153,11 +268,11 @@ fn clarity_keeps_the_pipeline_but_disables_avc_in_every_version() {
 #[test]
 fn every_offered_version_decodes_the_baseline_desktop() {
     for allow_avc in [false, true] {
-        let offered: Vec<_> = Gfx::new(Limits::default(), allow_avc)
+        let offered: Vec<_> = Gfx::new(Limits::default(), allow_avc, BitmapCacheSize::Small)
             .offered_capabilities()
             .collect();
         for (version, flags) in offered {
-            let mut gfx = Gfx::new(Limits::default(), allow_avc);
+            let mut gfx = Gfx::new(Limits::default(), allow_avc, BitmapCacheSize::Small);
             let mut output = Graphics::new(2, 2, Limits::default()).unwrap();
             let confirm: Vec<_> = [version, 4, flags]
                 .into_iter()
@@ -187,6 +302,75 @@ fn every_offered_version_decodes_the_baseline_desktop() {
 }
 
 #[test]
+fn graphics_cache_copies_pixels_through_the_last_negotiated_slot() {
+    for (standard, version, server_small, last_slot) in [
+        (true, 0x000a_0701, false, 25_600u16),
+        (true, 0x000a_0701, true, 4_096),
+        (true, 0x000a_0301, false, 4_096),
+        (false, 0x000a_0701, true, 4_096),
+    ] {
+        let limits = Limits::default();
+        let cache_size = if standard {
+            BitmapCacheSize::Standard
+        } else {
+            BitmapCacheSize::Small
+        };
+        let mut gfx = Gfx::new(limits, true, cache_size);
+        let mut output = Graphics::new(2, 2, limits).unwrap();
+        let capabilities = gfx.capabilities();
+        let mut reader = Reader::new(&capabilities[8..]);
+        let count = reader.u16_le().unwrap();
+        let mut confirmed = None;
+        for _ in 0..count {
+            let v = reader.u32_le().unwrap();
+            assert_eq!(reader.u32_le().unwrap(), 4);
+            let flags = reader.u32_le().unwrap();
+            if v == version {
+                assert_eq!(flags & 2 != 0, !standard && v != 0x000a_0301);
+                confirmed = Some([v, 4, flags | if server_small { 2 } else { 0 }]);
+            }
+        }
+        let caps: Vec<_> = confirmed
+            .unwrap()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let cache = |slot: u16| {
+            let mut body = vec![1, 0];
+            body.extend(0u64.to_le_bytes());
+            body.extend([slot, 0, 0, 2, 2].into_iter().flat_map(u16::to_le_bytes));
+            pdu(6, &body)
+        };
+        let restore: Vec<_> = [last_slot, 1, 1, 0, 0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let color = [11, 22, 33, 255];
+        gfx.receive(
+            &message([
+                pdu(19, &caps),
+                reset(2, 2),
+                pdu(9, &[1, 0, 2, 0, 2, 0, 0x20]),
+                pdu(15, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                fill(color),
+                cache(last_slot),
+                fill([0; 4]),
+                pdu(7, &restore),
+            ]),
+            &mut output,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(output.pixels(), color.repeat(4));
+        assert_eq!(gfx.cache_bytes, 16);
+        assert_eq!(
+            gfx.receive(&message([cache(last_slot + 1)]), &mut output, |_, _| Ok(())),
+            Err(Error::Invalid("graphics cache slot"))
+        );
+    }
+}
+
+#[test]
 fn codec_selection_respects_the_confirmed_version_and_avc_flags() {
     // The server can select 8.0 or 8.1 without AVC even when the client offered
     // H.264 for newer versions. The decoder must follow that selected set.
@@ -197,7 +381,7 @@ fn codec_selection_respects_the_confirmed_version_and_avc_flags() {
         (0x000a_0002, 2, &[15][..]),
     ] {
         for &codec in forbidden {
-            let mut gfx = Gfx::new(Limits::default(), true);
+            let mut gfx = Gfx::new(Limits::default(), true, BitmapCacheSize::Small);
             let mut output = Graphics::new(2, 2, Limits::default()).unwrap();
             let confirm: Vec<_> = [version, 4, flags]
                 .into_iter()
@@ -222,7 +406,7 @@ fn codec_selection_respects_the_confirmed_version_and_avc_flags() {
 
 #[test]
 fn unsupported_scaled_mapping_cannot_be_enabled_by_confirmation() {
-    let mut gfx = Gfx::new(Limits::default(), true);
+    let mut gfx = Gfx::new(Limits::default(), true, BitmapCacheSize::Small);
     let mut output = Graphics::new(2, 2, Limits::default()).unwrap();
     let confirm: Vec<_> = [0x000a_0701u32, 4, 0x42]
         .into_iter()
@@ -236,7 +420,7 @@ fn unsupported_scaled_mapping_cannot_be_enabled_by_confirmation() {
 
 #[test]
 fn unknown_capability_sets_are_ignored_without_advancing_negotiation() {
-    let mut gfx = Gfx::new(Limits::default(), true);
+    let mut gfx = Gfx::new(Limits::default(), true, BitmapCacheSize::Small);
     let mut output = Graphics::new(2, 2, Limits::default()).unwrap();
     let unknown: Vec<_> = [0x1234_5678u32, 8, 0, 0]
         .into_iter()
@@ -261,7 +445,7 @@ fn unknown_capability_sets_are_ignored_without_advancing_negotiation() {
     assert_eq!(gfx.version, Some(0x0008_0004));
 
     // Unknown formats still have to obey their enclosing PDU lengths.
-    let mut fresh = Gfx::new(Limits::default(), true);
+    let mut fresh = Gfx::new(Limits::default(), true, BitmapCacheSize::Small);
     assert_eq!(
         fresh.receive(&message([pdu(19, &unknown[..12])]), &mut output, |_, _| Ok(
             ()
@@ -277,10 +461,113 @@ fn start(id: u32) -> Vec<u8> {
 }
 
 fn fill(color: [u8; 4]) -> Vec<u8> {
-    let mut bytes = vec![1, 0];
+    fill_rects(1, color, &[[0, 0, 2, 2]])
+}
+
+fn fill_rects(surface: u16, color: [u8; 4], rects: &[[u16; 4]]) -> Vec<u8> {
+    let mut bytes = surface.to_le_bytes().to_vec();
     bytes.extend(color);
-    bytes.extend([1, 0, 0, 0, 0, 0, 2, 0, 2, 0]);
+    bytes.extend((rects.len() as u16).to_le_bytes());
+    bytes.extend(rects.iter().flatten().flat_map(|value| value.to_le_bytes()));
     pdu(4, &bytes)
+}
+
+#[test]
+fn sparse_frame_composes_only_the_two_updated_corners() {
+    let (mut gfx, mut output) = setup_desktop(320, 200);
+    let before = output.composed_pixels;
+    let color = [10, 20, 30, 255];
+    gfx.receive(
+        &message([
+            start(1),
+            fill_rects(1, color, &[[0, 0, 1, 1], [319, 199, 320, 200]]),
+        ]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let blank = [0, 0, 0, 255];
+    assert_eq!(&output.pixels()[..4], &blank);
+    gfx.receive(
+        &message([pdu(12, &1u32.to_le_bytes())]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    for (i, pixel) in output.pixels().as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(
+            pixel,
+            if i == 0 || i == 320 * 200 - 1 {
+                &color
+            } else {
+                &blank
+            }
+        );
+    }
+    assert_eq!(output.composed_pixels - before, 2);
+}
+
+#[test]
+fn fragmented_updates_keep_both_columns_without_filling_the_gap() {
+    let (mut gfx, mut output) = setup_desktop(320, 200);
+    let rects: Vec<_> = (0..64)
+        .map(|i| {
+            let x = if i % 2 == 0 { 0 } else { 319 };
+            let y = (i / 2) * 3;
+            [x, y, x + 1, y + 1]
+        })
+        .collect();
+    let color = [11, 22, 33, 255];
+    gfx.receive(
+        &message([start(2), fill_rects(1, color, &rects)]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let regions = gfx.surfaces[&1].damage.regions();
+    assert!(regions.len() <= DamageRegions::MAX_RECTS);
+    assert!(regions.iter().all(|rect| rect.width == 1));
+    gfx.receive(
+        &message([pdu(12, &2u32.to_le_bytes())]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    for (i, pixel) in output.pixels().as_chunks::<4>().0.iter().enumerate() {
+        let filled = matches!(i % 320, 0 | 319) && (i / 320).is_multiple_of(3) && i / 320 <= 93;
+        assert_eq!(pixel, if filled { &color } else { &[0, 0, 0, 255] });
+    }
+}
+
+#[test]
+fn updating_an_overlapped_surface_restores_its_complete_mapped_image() {
+    let (mut gfx, mut output) = setup_desktop(4, 1);
+    let first = [10, 20, 30, 255];
+    let second = [40, 50, 60, 255];
+    let packet = message([
+        start(1),
+        fill_rects(1, first, &[[0, 0, 4, 1]]),
+        pdu(12, &1u32.to_le_bytes()),
+        pdu(9, &[2, 0, 2, 0, 1, 0, 0x20]),
+        pdu(15, &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+        start(2),
+        fill_rects(2, second, &[[0, 0, 2, 1]]),
+        pdu(12, &2u32.to_le_bytes()),
+    ]);
+    gfx.receive(&packet, &mut output, |_, _| Ok(())).unwrap();
+    assert_eq!(output.pixels(), [first, second, second, first].concat());
+    let edit = [70, 80, 90, 255];
+    gfx.receive(
+        &message([
+            start(3),
+            fill_rects(1, edit, &[[0, 0, 1, 1]]),
+            pdu(12, &3u32.to_le_bytes()),
+        ]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(output.pixels(), [edit, first, first, first].concat());
 }
 
 #[test]
@@ -385,6 +672,166 @@ fn moving_pixels_with_surface_copy_and_repaint_marks_both_areas() {
             height: 2
         })
     );
+}
+
+#[test]
+fn overlapping_surface_copies_preserve_pixels_in_each_direction() {
+    let (mut gfx, mut output) = setup_desktop(4, 4);
+    let mut bitmap = vec![1, 0, 0, 0, 0x20, 0, 0, 0, 0, 4, 0, 4, 0];
+    bitmap.extend(64u32.to_le_bytes());
+    let original: Vec<_> = (0..16).flat_map(|n| [n, 0, 0, 255]).collect();
+    bitmap.extend(&original);
+    for (left, top, destinations) in [
+        (0u16, 0u16, &[(1u16, 0u16)][..]),
+        (1, 0, &[(0, 0)]),
+        (0, 0, &[(0, 1)]),
+        (0, 1, &[(0, 0)]),
+        (0, 0, &[(1, 1)]),
+        (1, 1, &[(0, 0)]),
+        (0, 0, &[(1, 0), (1, 1)]),
+    ] {
+        gfx.receive(&message([pdu(1, &bitmap)]), &mut output, |_, _| Ok(()))
+            .unwrap();
+        output.take_damage();
+        let mut body: Vec<_> = [
+            1,
+            1,
+            left,
+            top,
+            left + 3,
+            top + 3,
+            destinations.len() as u16,
+        ]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+        let mut expected = original.clone();
+        for &(x, y) in destinations {
+            body.extend(x.to_le_bytes());
+            body.extend(y.to_le_bytes());
+            for row in 0..3 {
+                let src = usize::from((top + row) * 4 + left) * 4;
+                let dst = usize::from((y + row) * 4 + x) * 4;
+                expected[dst..dst + 12].copy_from_slice(&original[src..src + 12]);
+            }
+        }
+        assert!(
+            gfx.receive(&message([pdu(5, &body)]), &mut output, |_, _| Ok(()))
+                .unwrap()
+        );
+        assert_eq!(output.pixels(), expected);
+        if let [point] = destinations {
+            assert_eq!(
+                output.take_damage(),
+                Some(crate::graphics::Damage {
+                    x: point.0,
+                    y: point.1,
+                    width: 3,
+                    height: 3,
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn same_surface_copies_snapshot_only_before_a_source_overwrite_needed_by_later_points() {
+    let (mut gfx, mut output) = setup_desktop(6, 2);
+    let original: Vec<_> = (0..12).flat_map(|n| [n, 0, 0, 255]).collect();
+    let mut bitmap = vec![1, 0, 0, 0, 0x20, 0, 0, 0, 0, 6, 0, 2, 0];
+    bitmap.extend(48u32.to_le_bytes());
+    bitmap.extend(&original);
+    for (columns, snapshot_bytes) in [
+        ([0u16, 2, 4], 0), // Identical and disjoint rectangles.
+        ([4, 2, 1], 0),    // The final point may overwrite its own source.
+        ([4, 1, 2], 16),   // The final point still needs the original source.
+    ] {
+        let mut command: Vec<_> = [1u16, 1, 0, 0, 2, 2, 3]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut expected = original.clone();
+        for x in columns {
+            command.extend(x.to_le_bytes());
+            command.extend(0u16.to_le_bytes());
+            for row in 0..2 {
+                let source = row * 24;
+                let destination = source + usize::from(x) * 4;
+                expected[destination..destination + 8]
+                    .copy_from_slice(&original[source..source + 8]);
+            }
+        }
+        SNAPSHOT_BYTES.set(0);
+        gfx.receive(
+            &message([pdu(1, &bitmap), pdu(5, &command)]),
+            &mut output,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(output.pixels(), expected);
+        assert_eq!(
+            SNAPSHOT_BYTES.get(),
+            snapshot_bytes,
+            "destinations {columns:?}"
+        );
+    }
+}
+
+#[test]
+fn cross_surface_copies_read_the_source_rows_directly_for_every_destination() {
+    let (mut gfx, mut output) = setup_desktop(6, 4);
+    let copy = |source, destination, rect: [u16; 4], points: &[[u16; 2]]| {
+        let body: Vec<u8> = [source, destination]
+            .into_iter()
+            .chain(rect)
+            .chain([points.len() as u16])
+            .chain(points.iter().flatten().copied())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        pdu(5, &body)
+    };
+    let pixels: Vec<u8> = (0..24).flat_map(|n| [n, 0, 0, 255]).collect();
+    let mut raw = vec![1, 0, 0, 0, 0x20, 0, 0, 0, 0, 6, 0, 4, 0];
+    raw.extend((pixels.len() as u32).to_le_bytes());
+    raw.extend(&pixels);
+    SNAPSHOT_BYTES.set(0);
+    gfx.receive(
+        &message([
+            pdu(9, &[2, 0, 1, 0, 1, 0, 0x20]),
+            pdu(9, &[3, 0, 5, 0, 3, 0, 0x20]),
+            pdu(1, &raw),
+            copy(1, 3, [1, 1, 3, 3], &[[0, 0], [3, 1]]),
+            copy(3, 1, [3, 1, 5, 3], &[[4, 2]]),
+            copy(1, 3, [5, 4, 6, 4], &[[2, 3]]),
+        ]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let blue = |bytes: &[u8]| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        blue(&gfx.surfaces[&3].pixels),
+        [7, 8, 0, 0, 0, 13, 14, 0, 7, 8, 0, 0, 0, 13, 14]
+    );
+    let mut expected: Vec<_> = (0..24).collect();
+    expected[16..18].copy_from_slice(&[7, 8]);
+    expected[22..24].copy_from_slice(&[13, 14]);
+    assert_eq!(blue(output.pixels()), expected);
+    assert_eq!(SNAPSHOT_BYTES.get(), 0);
+    for (source, destination) in [(1, 4), (4, 1), (0, 3), (3, 0)] {
+        let packet = message([copy(source, destination, [0, 0, 1, 1], &[[0, 0]])]);
+        assert_eq!(
+            gfx.receive(&packet, &mut output, |_, _| Ok(())),
+            Err(Error::Invalid("graphics surface ID"))
+        );
+    }
 }
 
 #[test]

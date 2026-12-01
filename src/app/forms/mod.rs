@@ -1,4 +1,6 @@
 use rustterm::i18n::messages as i18n_key;
+mod probe;
+pub(crate) use probe::{ProbeScope, ProfileTest};
 mod profile;
 mod settings;
 pub use profile::{CredentialChange, ProfileForm, ProfileKind};

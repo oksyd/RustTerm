@@ -4,13 +4,14 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollWheelEvent, UTF16Selection, WeakEntity,
     canvas,
 };
+use rustrdp::remote_app::Rect;
 use rustterm::rdp::RdpTile;
 use std::sync::Weak;
 
 pub(super) struct ApplicationWindow {
     pub remote: RemoteWindow,
     pub window_state: WindowState,
-    pub surface: surface::Surface,
+    surface: surface::Surface,
     pub limits: SizeLimits,
     owner: WeakEntity<RdpView>,
     sender: RdpSender,
@@ -28,7 +29,7 @@ pub(super) struct ApplicationWindow {
     expected_size: gpui::Size<Pixels>,
     position_anchor: (Point<Pixels>, (i32, i32)),
     pub desktop_size: (u16, u16),
-    pub hide_local_pointer: bool,
+    hide_local_pointer: bool,
     resize_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -43,6 +44,8 @@ impl ApplicationWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(windows)]
+        super::super::input::win32_wheel::install(window);
         let focus = cx.focus_handle();
         focus.focus(window);
         let entity = cx.weak_entity();
@@ -286,7 +289,30 @@ impl ApplicationWindow {
         );
     }
 
-    pub fn refresh_images(&mut self, window: &mut Window) -> Result<(), rustterm::rdp::RdpError> {
+    pub fn update_frame(
+        &mut self,
+        frame: &RdpFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), rustterm::rdp::RdpError> {
+        self.desktop_size = (frame.width, frame.height);
+        let mut repaint = self.hide_local_pointer != frame.hide_local_pointer;
+        self.hide_local_pointer = frame.hide_local_pointer;
+        if let Some(remote) = frame.remote_windows.iter().find(|w| w.id == self.remote.id) {
+            let changed = self.surface.update(remote, frame);
+            // Locking retires GPU images while keeping obscured window pixels.
+            if changed || self.images.len() != self.surface.tiles.len() {
+                self.refresh_images(window)?;
+                repaint = true;
+            }
+        }
+        if repaint {
+            cx.notify();
+        }
+        Ok(())
+    }
+
+    fn refresh_images(&mut self, window: &mut Window) -> Result<(), rustterm::rdp::RdpError> {
         let mut retired = Vec::new();
         if self.images.len() > self.surface.tiles.len() {
             retired.extend(
@@ -346,22 +372,7 @@ impl ApplicationWindow {
     }
 
     fn position(&self, position: Point<Pixels>) -> Option<(u16, u16)> {
-        let bounds = self.bounds?;
-        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-            return None;
-        }
-        let rect = surface::content(&self.remote);
-        let x = rect.left
-            + ((f32::from(position.x - bounds.origin.x) / f32::from(bounds.size.width))
-                .clamp(0., 1.)
-                * (rect.right - rect.left - 1).max(0) as f32)
-                .round() as i32;
-        let y = rect.top
-            + ((f32::from(position.y - bounds.origin.y) / f32::from(bounds.size.height))
-                .clamp(0., 1.)
-                * (rect.bottom - rect.top - 1).max(0) as f32)
-                .round() as i32;
-        Some((x.clamp(0, 32767) as u16, y.clamp(0, 32767) as u16))
+        application_position(self.bounds?, surface::content(&self.remote), position)
     }
 
     fn modifiers(&mut self, current: Modifiers) {
@@ -491,6 +502,22 @@ impl ApplicationWindow {
     }
 }
 
+fn application_position(
+    bounds: Bounds<Pixels>,
+    rect: Rect,
+    position: Point<Pixels>,
+) -> Option<(u16, u16)> {
+    let dimensions = (
+        u16::try_from(rect.right - rect.left).ok()?,
+        u16::try_from(rect.bottom - rect.top).ok()?,
+    );
+    let (x, y) = super::super::render::map_position(position, bounds, bounds, dimensions, true)?;
+    Some((
+        (rect.left + i32::from(x)).clamp(0, 32767) as u16,
+        (rect.top + i32::from(y)).clamp(0, 32767) as u16,
+    ))
+}
+
 impl Render for ApplicationWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
@@ -549,10 +576,10 @@ impl Render for ApplicationWindow {
                 this.send(RdpCommand::Pointer { x, y });
             }
         }))
-        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
             if let Some((x, y)) = this.position(event.position) {
                 for (horizontal, delta) in
-                    super::super::input::wheel_deltas(event.delta, &mut this.wheel)
+                    super::super::input::window_wheel_deltas(event, &mut this.wheel, window)
                 {
                     if delta != 0 {
                         this.send(RdpCommand::Wheel {
@@ -692,5 +719,36 @@ impl EntityInputHandler for ApplicationWindow {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         Some(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_app_mouse_hits_the_displayed_content_pixel() {
+        let rect = Rect {
+            left: 120,
+            top: 80,
+            right: 124,
+            bottom: 83,
+        };
+        for scale in [0.5, 1., 1.5] {
+            let bounds = Bounds::new(
+                point(px(10.), px(20.)),
+                size(px(4. * scale), px(3. * scale)),
+            );
+            for y in 0..3 {
+                for x in 0..4 {
+                    let position =
+                        bounds.origin + point(px(f32::from(x) * scale), px(f32::from(y) * scale));
+                    assert_eq!(
+                        application_position(bounds, rect, position),
+                        Some((120 + x, 80 + y))
+                    );
+                }
+            }
+        }
     }
 }

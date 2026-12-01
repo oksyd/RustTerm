@@ -27,7 +27,7 @@ use super::{
         WriteCommand, write_all_cancellable,
     },
 };
-use crate::config::{ForwardKind, known_hosts::normalize_host};
+use crate::config::{AuthMethod, ForwardKind, Secret, SshConfig, known_hosts::normalize_host};
 use crate::terminal::Terminal;
 use connection::{SshResult, Ui, connect_authenticated};
 use russh::{ChannelMsg, client};
@@ -68,6 +68,7 @@ pub struct SshOptions {
     pub port: u16,
     pub username: String,
     pub auth: SshAuth,
+    pub vpn: Option<super::CstpRoute>,
     pub known_hosts_path: PathBuf,
     pub timeout_secs: u64,
     pub keepalive_secs: u64,
@@ -80,6 +81,40 @@ pub struct SshOptions {
     pub forwarding_registry: Option<(ForwardRegistry, crate::config::Uuid)>,
     pub authentication: Option<mpsc::Sender<AuthenticationChallenge>>,
 }
+impl SshOptions {
+    pub fn from_config(config: &SshConfig, secret: &Secret, known_hosts_path: PathBuf) -> Self {
+        let auth = match &config.auth {
+            AuthMethod::Password { .. } => SshAuth::Password(secret.expose().to_owned()),
+            AuthMethod::PrivateKey { path, .. } => SshAuth::PrivateKey {
+                path: path.clone(),
+                passphrase: (!secret.expose().is_empty()).then(|| secret.expose().to_owned()),
+            },
+            AuthMethod::Agent { socket } => SshAuth::Agent {
+                socket: socket.clone(),
+            },
+            AuthMethod::KeyboardInteractive => SshAuth::KeyboardInteractive,
+        };
+        Self {
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            auth,
+            vpn: config.vpn.clone().map(Into::into),
+            known_hosts_path,
+            timeout_secs: config.timeout_secs,
+            keepalive_secs: config.keepalive_secs,
+            keepalive_max: config.keepalive_max,
+            shell_integration: config.shell_integration,
+            production_protection: config.production_protection,
+            jump_hosts: config.jump_hosts.clone(),
+            forwards: config.forwards.clone(),
+            auto_forward: config.auto_forward.clone(),
+            forwarding_registry: None,
+            authentication: None,
+        }
+    }
+}
+
 pub(super) async fn run(
     options: SshOptions,
     terminal: Terminal,

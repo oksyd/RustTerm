@@ -24,6 +24,8 @@ mod state;
 pub(crate) mod stream;
 mod telnet;
 mod transport;
+mod vpn;
+pub use vpn::CstpRoute;
 mod zmodem;
 
 pub use crate::terminal::SelectionKind;

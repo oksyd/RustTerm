@@ -1,16 +1,16 @@
 use super::connections;
 use super::{Modal, Workspace};
-use crate::app::ui;
-use gpui::{Context, PromptLevel, Window};
+use crate::app::forms::{ProbeScope, ProfileForm, ProfileTest};
+use gpui::{App, Context, PromptLevel, Window};
 use rustterm::config::CredentialStore;
 use rustterm::config::{Connection, CredentialRef, ProcessCredentialStore, Secret};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
 use std::time::Duration;
 
-use gpui::{Task, Timer};
+use gpui::Timer;
 use rustterm::{
-    connection_probe::{self, ProbeKind, ProbeOutcome, ProbeRequest},
+    connection_probe::{self, ProbeOutcome, ProbeRequest},
     rdp::{CertificateDecision, RdpEvent},
     session::HostKeyChallenge,
 };
@@ -18,93 +18,31 @@ use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct ProfileTest {
-    id: usize,
-    status: TestStatus,
-    cancel: CancellationToken,
-    _task: Task<()>,
-}
-
-enum TestStatus {
-    Running,
-    Success(ProbeOutcome, Duration),
-    Failed(Message),
-}
-
-impl ProfileTest {
-    pub(super) fn is_running(&self) -> bool {
-        matches!(self.status, TestStatus::Running)
-    }
-
-    pub(super) fn color(&self) -> u32 {
-        match self.status {
-            TestStatus::Running => ui::colors().muted,
-            TestStatus::Success(..) => ui::colors().success,
-            TestStatus::Failed(_) => ui::colors().danger,
-        }
-    }
-
-    pub(super) fn message(&self) -> String {
-        match &self.status {
-            TestStatus::Running => tr(i18n_key::DATABASE_TESTING_CONNECTION).into(),
-            TestStatus::Failed(error) => error.render(),
-            TestStatus::Success(outcome, elapsed) => success_message(outcome, *elapsed),
-        }
-    }
-}
-
-fn success_message(outcome: &ProbeOutcome, elapsed: Duration) -> String {
-    let result_key = match outcome.kind {
-        ProbeKind::Authenticated => i18n_key::CONNECTIONS_SSH_HOST_VERIFICATION_AND_AUTHENTICATION_SUCCEEDED,
-        ProbeKind::DatabaseReady => i18n_key::CONNECTIONS_DATABASE_AUTHENTICATION_AND_QUERY_SUCCEEDED,
-        ProbeKind::ElasticsearchReady => i18n_key::ES_CONNECT_OK,
-        ProbeKind::SqliteReady => i18n_key::DATABASE_DATABASE_ACCESS_CHECK_SUCCEEDED,
-        ProbeKind::TelnetReachable => i18n_key::CONNECTIONS_TELNET_PORT_IS_REACHABLE_LOGIN_WAS_NOT_TESTED,
-        ProbeKind::RdpAuthenticated => i18n_key::CONNECTIONS_RDP_TLS_AND_NLA_AUTHENTICATION_SUCCEEDED_DESKTOP_ACTIVATION_WAS_NOT,
-    };
-    let result = tr(result_key);
-    if let Some(server) = &outcome.server {
-        rustterm::trf!(
-            i18n_key::CONNECTIONS_RESULT_VERSION_ELAPSED_MS,
-            result = result,
-            product = server.product,
-            version = server
-                .version
-                .as_deref()
-                .unwrap_or_else(|| tr(i18n_key::CONNECTIONS_VERSION_UNAVAILABLE)),
-            elapsed = elapsed.as_millis(),
-        )
-    } else {
-        rustterm::trf!(
-            i18n_key::CONNECTIONS_RESULT_ELAPSED_MS,
-            result = result,
-            elapsed = elapsed.as_millis(),
-        )
-    }
-}
-
-impl Drop for ProfileTest {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
 impl Workspace {
-    pub(super) fn cancel_profile_test(&mut self) {
-        self.profile_test = None;
+    pub(super) fn cancel_profile_test(&self, cx: &mut Context<Self>) {
+        if let Some(Modal::Profile(form)) = &self.modal
+            && form.read(cx).test.is_some()
+        {
+            form.update(cx, |form, cx| {
+                form.test = None;
+                cx.notify();
+            });
+        }
     }
 
-    fn profile_test_current(&self, id: usize) -> bool {
+    fn profile_test_current(&self, id: usize, cx: &App) -> bool {
         !self.closing
             && !self.window_state.is_locked()
-            && matches!(self.modal, Some(Modal::Profile(_)))
-            && self
-                .profile_test
-                .as_ref()
-                .is_some_and(|test| test.id == id && test.is_running())
+            && matches!(&self.modal, Some(Modal::Profile(form)) if form.read(cx).test.as_ref()
+                .is_some_and(|test| test.id == id && test.is_running()))
     }
 
-    pub(super) fn test_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn test_profile(
+        &mut self,
+        scope: ProbeScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.closing
             || self.modal_saving
             || self.window_state.is_locked()
@@ -114,31 +52,34 @@ impl Workspace {
         {
             return;
         }
-        if self
-            .profile_test
-            .as_ref()
-            .is_some_and(ProfileTest::is_running)
-        {
-            self.cancel_profile_test();
-            cx.notify();
-            return;
-        }
-        let Some(Modal::Profile(form)) = &self.modal else {
+        let Some(Modal::Profile(form)) = self.modal.as_ref() else {
             return;
         };
-        let prepared = (|| {
-            let profile = form.read(cx).profile(&self.config.profiles, cx)?;
-            let credentials = form.read(cx).secret_for_test(&self.config.profiles, cx)?;
-            let tunnel = profile.connection.ssh_profile().map(|id| {
-                self.config.profiles.iter()
-                    .find(|saved| saved.id == id && matches!(saved.connection, Connection::Ssh(_)))
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!(tr(i18n_key::REDIS_THE_SELECTED_SSH_PROFILE_IS_NO_LONGER_AVAILABLE_CHOOSE_ANOTHER)))
-            }).transpose()?;
-            Ok::<_, anyhow::Error>((profile, credentials, tunnel))
-        })();
-        let (mut profile, credentials, tunnel) = match prepared {
-            Ok(prepared) => prepared,
+        let form = form.clone();
+        if let Some(running) = form.read(cx).test.as_ref().filter(|test| test.is_running()) {
+            if running.scope == scope {
+                self.cancel_profile_test(cx);
+            }
+            return;
+        }
+        self.cancel_profile_test(cx);
+        self.error = None;
+        let id = self.id();
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let (host_keys, mut hosts) = mpsc::channel(1);
+        let (certificates, mut certificate_events) = mpsc::channel(4);
+        let started = Instant::now();
+        let prepared = self.start_probe(
+            scope,
+            form.read(cx),
+            worker_cancel,
+            host_keys,
+            certificates,
+            cx,
+        );
+        let mut test = match prepared {
+            Ok(test) => test,
             Err(error) => {
                 let shown = form.update(cx, |form, cx| {
                     form.reveal_validation_error(&error, window, cx)
@@ -148,62 +89,20 @@ impl Workspace {
                 return;
             }
         };
-        if matches!(profile.connection, Connection::Local(_)) {
-            return;
-        }
-        if credentials.1.is_some() {
-            profile.connection.set_credential(None);
-        }
-        self.cancel_profile_test();
-        self.error = None;
-        let id = self.id();
-        let cancel = CancellationToken::new();
-        let worker_cancel = cancel.clone();
-        let known_hosts = self.path.join("known_hosts.toml");
-        let authentication = self.window_state.authentication.clone();
-        let (host_keys, mut hosts) = mpsc::channel(1);
-        let (certificates, mut certificate_events) = mpsc::channel(4);
-        let started = Instant::now();
-        let mut test = cx.background_executor().spawn(async move {
-            let secret = resolve_secret(credentials)?;
-            if connections::needs_password(&profile) && secret.expose().is_empty() {
-                return Err(i18n_key::WORKSPACE_ENTER_A_PASSWORD_NO_AUTHENTICATION_REQUEST_HAS_BEEN_SENT.into());
-            }
-            let mut ssh = if let Connection::Ssh(config) = &profile.connection {
-                Some(connections::ssh_options(config, &secret, known_hosts))
-            } else if let Some(tunnel) = tunnel {
-                let secret = resolve_secret((tunnel.connection.credential_ref(), None))?;
-                if connections::needs_password(&tunnel) && secret.expose().is_empty() {
-                    return Err(i18n_key::CONNECTIONS_SAVE_A_PASSWORD_IN_THE_SSH_TUNNEL_PROFILE_BEFORE_TESTING.into());
-                }
-                let Connection::Ssh(config) = &tunnel.connection else {
-                    return Err(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE.into());
-                };
-                Some(connections::ssh_options(config, &secret, known_hosts))
-            } else { None };
-            if let Some(options) = &mut ssh {
-                options.authentication = Some(authentication);
-            }
-            connection_probe::test(
-                ProbeRequest { profile, secret, sentinel_secret: None, ssh },
-                host_keys,
-                certificates,
-                worker_cancel,
-            ).await.map_err(Message::from_error)
-        });
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 tokio::select! {
                     result = &mut test => {
                         let _ = this.update(cx, |this, cx| {
-                            if !this.profile_test_current(id) { return; }
-                            if let Some(test) = &mut this.profile_test {
-                                test.status = match result {
-                                    Ok(outcome) => TestStatus::Success(outcome, started.elapsed()),
-                                    Err(error) => TestStatus::Failed(error),
-                                };
+                            if !this.profile_test_current(id, cx) { return; }
+                            if let Some(Modal::Profile(form)) = &this.modal {
+                                form.update(cx, |form, cx| {
+                                    if let Some(test) = &mut form.test {
+                                        test.finish(result, started.elapsed());
+                                        cx.notify();
+                                    }
+                                });
                             }
-                            cx.notify();
                         });
                         return;
                     },
@@ -226,13 +125,71 @@ impl Workspace {
                 }
             }
         });
-        self.profile_test = Some(ProfileTest {
-            id,
-            status: TestStatus::Running,
-            cancel,
-            _task: task,
+        form.update(cx, |form, cx| {
+            form.test = Some(ProfileTest::new(id, scope, cancel, task));
+            cx.notify();
         });
         cx.notify();
+    }
+
+    fn start_probe(
+        &self,
+        scope: ProbeScope,
+        form: &ProfileForm,
+        cancel: CancellationToken,
+        host_keys: mpsc::Sender<HostKeyChallenge>,
+        certificates: mpsc::Sender<RdpEvent>,
+        cx: &App,
+    ) -> anyhow::Result<gpui::Task<Result<ProbeOutcome, Message>>> {
+        if scope == ProbeScope::Gateway {
+            let (gateway, password) = form.gateway_for_test(&self.config.profiles, cx)?;
+            return Ok(cx.background_executor().spawn(async move {
+                connection_probe::test_gateway(gateway, password, cancel)
+                    .await
+                    .map_err(Message::from_error)
+            }));
+        }
+        let mut profile = form.profile(&self.config.profiles, cx)?;
+        let credentials = form.secret_for_test(&self.config.profiles, cx)?;
+        let vpn_secret = form.vpn_password_override(&self.config.profiles, cx)?;
+        let tunnel = profile.connection.ssh_profile().map(|id| {
+            self.config.profiles.iter()
+                .find(|saved| saved.id == id && matches!(saved.connection, Connection::Ssh(_)))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!(tr(i18n_key::REDIS_THE_SELECTED_SSH_PROFILE_IS_NO_LONGER_AVAILABLE_CHOOSE_ANOTHER)))
+        }).transpose()?;
+        if credentials.1.is_some() {
+            profile.connection.set_credential(None);
+        }
+        let known_hosts = self.path.join("known_hosts.toml");
+        let authentication = self.window_state.authentication.clone();
+        Ok(cx.background_executor().spawn(async move {
+            let secret = resolve_secret(credentials)?;
+            if connections::needs_password(&profile) && secret.expose().is_empty() {
+                return Err(i18n_key::WORKSPACE_ENTER_A_PASSWORD_NO_AUTHENTICATION_REQUEST_HAS_BEEN_SENT.into());
+            }
+            let mut ssh = if let Connection::Ssh(config) = &profile.connection {
+                Some(rustterm::session::SshOptions::from_config(config, &secret, known_hosts))
+            } else if let Some(tunnel) = tunnel {
+                let secret = resolve_secret((tunnel.connection.credential_ref(), None))?;
+                if connections::needs_password(&tunnel) && secret.expose().is_empty() {
+                    return Err(i18n_key::CONNECTIONS_SAVE_A_PASSWORD_IN_THE_SSH_TUNNEL_PROFILE_BEFORE_TESTING.into());
+                }
+                let Connection::Ssh(config) = &tunnel.connection else {
+                    return Err(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE.into());
+                };
+                Some(rustterm::session::SshOptions::from_config(config, &secret, known_hosts))
+            } else { None };
+            if let Some(options) = &mut ssh {
+                options.authentication = Some(authentication);
+            }
+            connection_probe::test(
+                ProbeRequest { profile, secret, vpn_secret, sentinel_secret: None, ssh },
+                host_keys,
+                certificates,
+                cancel,
+            ).await.map_err(Message::from_error)
+        }))
     }
 
     fn prompt_probe_trust(
@@ -251,8 +208,8 @@ impl Workspace {
                     return;
                 }
                 let state = this
-                    .update(cx, |this, _| {
-                        this.profile_test_current(id).then(|| {
+                    .update(cx, |this, cx| {
+                        this.profile_test_current(id, cx).then(|| {
                             this.window_state
                                 .visibility
                                 .is_visible()
@@ -284,7 +241,7 @@ impl Workspace {
                 Err(_) => false,
             };
             let current = this
-                .update(cx, |this, _| this.profile_test_current(id))
+                .update(cx, |this, cx| this.profile_test_current(id, cx))
                 .unwrap_or(false);
             challenge
                 .reply
@@ -351,44 +308,6 @@ impl TrustReply {
                     CertificateDecision::Reject
                 });
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rustterm::connection_probe::ServerVersion;
-
-    #[test]
-    fn test_feedback_preserves_success_version_and_elapsed_time() {
-        let mut outcome = ProbeOutcome {
-            kind: ProbeKind::ElasticsearchReady,
-            server: Some(ServerVersion {
-                product: "Elasticsearch",
-                version: Some("7.4.2".into()),
-            }),
-        };
-        let text = success_message(&outcome, Duration::from_millis(42));
-        assert!(text.contains(tr(i18n_key::ES_CONNECT_OK)));
-        assert!(text.contains("Elasticsearch 7.4.2"));
-        assert!(text.contains("42"));
-        outcome.server.as_mut().unwrap().version = None;
-        let text = success_message(&outcome, Duration::from_millis(42));
-        assert!(text.contains(tr(i18n_key::ES_CONNECT_OK)));
-        assert!(text.contains(tr(i18n_key::CONNECTIONS_VERSION_UNAVAILABLE)));
-        assert!(!text.contains("7.4.2"));
-    }
-
-    #[test]
-    fn telnet_and_rdp_keep_their_actual_test_scope() {
-        for (kind, message) in [
-            (ProbeKind::TelnetReachable, i18n_key::CONNECTIONS_TELNET_PORT_IS_REACHABLE_LOGIN_WAS_NOT_TESTED),
-            (ProbeKind::RdpAuthenticated, i18n_key::CONNECTIONS_RDP_TLS_AND_NLA_AUTHENTICATION_SUCCEEDED_DESKTOP_ACTIVATION_WAS_NOT),
-        ] {
-            let text = success_message(&ProbeOutcome { kind, server: None }, Duration::from_millis(42));
-            assert!(text.contains(tr(message)));
-            assert!(!text.contains(tr(i18n_key::CONNECTIONS_VERSION_UNAVAILABLE)));
         }
     }
 }

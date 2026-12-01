@@ -76,7 +76,7 @@ impl ProfileForm {
             {
                 self.fields.selected_inputs(DIMENSIONS)
             }
-            RdpPage::Advanced => self.fields.selected_inputs(ADVANCED),
+            RdpPage::Advanced => self.advanced_field_inputs(ADVANCED),
             _ => Vec::new(),
         }
     }
@@ -255,7 +255,7 @@ impl ProfileForm {
         if DIMENSIONS.contains(&field) {
             self.rdp_view.page = RdpPage::Display;
             self.rdp_view.custom_dimensions = true;
-        } else if ADVANCED.contains(&field) {
+        } else if ADVANCED.contains(&field) || Self::is_vpn_field(field) {
             self.rdp_view.page = RdpPage::Advanced;
         } else {
             self.rdp_view.page = RdpPage::Connection;

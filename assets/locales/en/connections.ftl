@@ -766,3 +766,16 @@ connections-production-tunnel-restart = Applying the protection change for { $na
 connections-production-ports-disabled = Production protection disables automatic forwarding and service discovery. Configured tunnels remain available.
 
 connections-production-reconnect-required = Reconnect required
+connections-invalid-vpn-gateway = Enter an HTTPS VPN gateway URL without embedded credentials, a query, or a fragment.
+connections-vpn-route-conflict = Choose either an SSH tunnel or a Cisco AnyConnect VPN gateway.
+connections-cstp-failed = VPN connection failed: { $reason }
+connections-network-route = Network route
+connections-cstp-vpn = Cisco AnyConnect VPN
+connections-cstp-gateway-url = HTTPS gateway URL
+connections-cstp-username = VPN username
+connections-cstp-password = VPN password
+connections-cstp-password-saved = Saved · Enter to replace
+connections-enter-cstp-password = Enter the VPN gateway password.
+connections-test-vpn-gateway = Test VPN gateway
+connections-testing-vpn-gateway = Testing VPN gateway…
+connections-vpn-gateway-test-succeeded = VPN authentication succeeded and the CSTP tunnel was established.

@@ -17,9 +17,8 @@ use rustterm::config::{
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
-use rustterm::session::{Session, SshAuth, SshOptions};
+use rustterm::session::{Session, SshOptions};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use rustterm::config::credentials::CredentialError;
@@ -135,7 +134,7 @@ impl Workspace {
                 let Connection::Ssh(config) = profile.connection else {
                     return Err(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE);
                 };
-                Ok(ssh_options(
+                Ok(SshOptions::from_config(
                     &config,
                     &secret,
                     self.path.join("known_hosts.toml"),
@@ -153,7 +152,8 @@ impl Workspace {
         match &profile.connection {
             Connection::Ssh(config) => {
                 // Automatic recovery never opens an interactive authentication prompt.
-                let mut options = ssh_options(config, &secret, self.path.join("known_hosts.toml"));
+                let mut options =
+                    SshOptions::from_config(config, &secret, self.path.join("known_hosts.toml"));
                 options.forwarding_registry = Some((self.ports.registry.clone(), profile.id));
                 let session =
                     Session::spawn_ssh(options, 80, 24, self.config.settings.history_lines);
@@ -546,7 +546,8 @@ impl Workspace {
                 let Connection::Ssh(config) = &tunnel.profile.connection else {
                     return Err(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE);
                 };
-                let mut options = ssh_options(config, &secret, self.path.join("known_hosts.toml"));
+                let mut options =
+                    SshOptions::from_config(config, &secret, self.path.join("known_hosts.toml"));
                 options.authentication = Some(self.window_state.authentication.clone());
                 Ok(options)
             })
@@ -711,7 +712,8 @@ impl Workspace {
         profile: Uuid,
         retry: Option<Reconnect>,
     ) -> SshOptions {
-        let mut options = ssh_options(config, secret, self.path.join("known_hosts.toml"));
+        let mut options =
+            SshOptions::from_config(config, secret, self.path.join("known_hosts.toml"));
         if matches!(retry, Some(Reconnect::PlainShell { .. })) {
             options.shell_integration = false;
         }
@@ -869,41 +871,6 @@ pub(super) fn credential_optional(profile: &Profile) -> bool {
                 ..
             })
         )
-}
-
-pub(super) fn ssh_options(
-    config: &SshConfig,
-    secret: &Secret,
-    known_hosts_path: PathBuf,
-) -> SshOptions {
-    let auth = match &config.auth {
-        AuthMethod::Password { .. } => SshAuth::Password(secret.expose().to_owned()),
-        AuthMethod::PrivateKey { path, .. } => SshAuth::PrivateKey {
-            path: path.clone(),
-            passphrase: (!secret.expose().is_empty()).then(|| secret.expose().to_owned()),
-        },
-        AuthMethod::Agent { socket } => SshAuth::Agent {
-            socket: socket.clone(),
-        },
-        AuthMethod::KeyboardInteractive => SshAuth::KeyboardInteractive,
-    };
-    SshOptions {
-        host: config.host.clone(),
-        port: config.port,
-        username: config.username.clone(),
-        auth,
-        known_hosts_path,
-        timeout_secs: config.timeout_secs,
-        keepalive_secs: config.keepalive_secs,
-        keepalive_max: config.keepalive_max,
-        shell_integration: config.shell_integration,
-        production_protection: config.production_protection,
-        jump_hosts: config.jump_hosts.clone(),
-        forwards: config.forwards.clone(),
-        auto_forward: config.auto_forward.clone(),
-        forwarding_registry: None,
-        authentication: None,
-    }
 }
 
 fn route_matches(route: Option<&(Uuid, Connection)>, profiles: &[Profile]) -> bool {

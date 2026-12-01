@@ -158,7 +158,9 @@ impl RdpView {
             }
             if let Some(handle) = self.applications.native.get(&remote.id) {
                 let _ = handle.update(cx, |view, window, cx| {
-                    view.update_remote(remote.clone(), window, cx)
+                    if &view.remote != remote {
+                        view.update_remote(remote.clone(), window, cx);
+                    }
                 });
                 continue;
             }
@@ -259,26 +261,20 @@ impl RdpView {
     }
 
     pub(super) fn refresh_application_frames(&mut self, cx: &mut Context<Self>) {
+        if self.applications.native.is_empty()
+            || self.applications.suspended
+            || self.window_state.is_locked()
+        {
+            return;
+        }
         let frame = self
             .frames
             .as_ref()
             .and_then(|frames| frames.borrow().clone());
         if let Some(frame) = frame {
             for handle in self.applications.native.values() {
-                let result = handle.update(cx, |view, window, cx| {
-                    view.desktop_size = (frame.width, frame.height);
-                    view.hide_local_pointer = frame.hide_local_pointer;
-                    if !view.window_state.is_locked()
-                        && !self.applications.suspended
-                        && let Some(remote) =
-                            frame.remote_windows.iter().find(|w| w.id == view.remote.id)
-                    {
-                        view.surface.update(remote, &frame);
-                        view.refresh_images(window)?;
-                    }
-                    cx.notify();
-                    Ok::<_, rustterm::rdp::RdpError>(())
-                });
+                let result =
+                    handle.update(cx, |view, window, cx| view.update_frame(&frame, window, cx));
                 if let Ok(Err(error)) = result {
                     self.window_state.record_with_context(
                         error.diagnostic_code(),

@@ -14,6 +14,7 @@ mod ssh;
 mod tests;
 mod tunnel;
 mod validation;
+mod vpn;
 
 pub use credentials::CredentialChange;
 
@@ -41,6 +42,10 @@ pub enum ProfileKind {
 }
 
 impl ProfileKind {
+    fn supports_vpn(self) -> bool {
+        matches!(self, Self::Ssh | Self::Rdp)
+    }
+
     pub fn icon(self) -> ui::Icon {
         match self {
             Self::Local => ui::Icon::Local,
@@ -86,10 +91,12 @@ struct ProfileDraft {
     sqlite_read_only: bool,
     redis_topology: rustterm::config::RedisTopology,
     ssh_profile: Option<Uuid>,
+    vpn_enabled: bool,
     rdp: rdp::RdpFormState,
 }
 
 pub struct ProfileForm {
+    pub(crate) test: Option<super::ProfileTest>,
     id: Uuid,
     pub original: Option<Profile>,
     pub kind: ProfileKind,
@@ -120,6 +127,9 @@ pub struct ProfileForm {
     rdp_view: rdp::RdpFormView,
     ssh_profiles: Vec<Profile>,
     ssh_profile: Option<Uuid>,
+    vpn_enabled: bool,
+    vpn_password: Entity<TextInput>,
+    vpn_password_cleared: bool,
     tunnel_open: bool,
     suppress_tunnel_key_up: bool,
     tunnel_cursor: usize,
@@ -181,6 +191,20 @@ impl ProfileForm {
         let mut sqlite_read_only = true;
         let mut redis_topology = rustterm::config::RedisTopology::Standalone;
         let mut ssh_profile = profile.as_ref().and_then(|p| p.connection.ssh_profile());
+        let vpn = profile.as_ref().and_then(|p| p.connection.vpn_gateway());
+        let vpn_enabled = vpn.is_some();
+        if kind.supports_vpn() {
+            values.extend([
+                (
+                    i18n_key::CONNECTIONS_CSTP_GATEWAY_URL,
+                    vpn.map_or_else(String::new, |g| g.url.clone()),
+                ),
+                (
+                    i18n_key::CONNECTIONS_CSTP_USERNAME,
+                    vpn.map_or_else(String::new, |g| g.username.clone()),
+                ),
+            ]);
+        }
         let mut rdp = rdp::RdpFormState::default();
         match kind {
             ProfileKind::Ssh => {
@@ -365,6 +389,7 @@ impl ProfileForm {
             })
             .unwrap_or_default();
         let mut form = Self {
+            test: None,
             forwards: ssh_config.forwards,
             auto_forward: ssh_config.auto_forward,
             forward_editor: None,
@@ -400,6 +425,10 @@ impl ProfileForm {
                 .filter(|profile| matches!(profile.connection, Connection::Ssh(_)))
                 .collect(),
             ssh_profile,
+            vpn_enabled,
+            vpn_password: cx
+                .new(|cx| TextInput::new(i18n_key::CONNECTIONS_CSTP_PASSWORD, true, cx)),
+            vpn_password_cleared: false,
             tunnel_open: false,
             suppress_tunnel_key_up: false,
             tunnel_cursor: 0,
@@ -468,12 +497,16 @@ impl ProfileForm {
             sqlite_read_only: self.sqlite_read_only,
             redis_topology: self.redis_topology,
             ssh_profile: self.ssh_profile,
+            vpn_enabled: self.vpn_enabled,
             rdp: self.rdp.clone(),
         }
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.draft(cx) != self.initial || self.credential_dirty(cx)
+        self.draft(cx) != self.initial
+            || self.credential_dirty(cx)
+            || (self.vpn_enabled
+                && (self.vpn_password_cleared || !self.vpn_password.read(cx).value().is_empty()))
     }
 
     pub fn id(&self) -> Uuid {

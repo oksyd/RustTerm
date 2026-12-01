@@ -40,7 +40,7 @@ pub(super) fn connect_initial(
     protocol: SecurityProtocol,
     extended_client_data_supported: bool,
 ) -> Result<Vec<u8>> {
-    let mut data = client_core(config, protocol);
+    let mut data = client_core(config, protocol, extended_client_data_supported);
     // External TLS supplies encryption; Standard RDP Security is not requested.
     block(&mut data, 0xc002, &[0; 8])?;
     let channels = requested_channels(config);
@@ -59,8 +59,10 @@ pub(super) fn connect_initial(
         network.extend_from_slice(&options.to_le_bytes());
     }
     block(&mut data, 0xc003, &network)?;
-    if extended_client_data_supported && config.multitransport {
+    if extended_client_data_supported {
         block(&mut data, 0xc006, &0u32.to_le_bytes())?;
+    }
+    if extended_client_data_supported && config.multitransport {
         block(
             &mut data,
             0xc00a,
@@ -114,7 +116,11 @@ pub(super) fn connect_initial(
     wire::x224_data(&mcs)
 }
 
-fn client_core(config: &ClientConfig, protocol: SecurityProtocol) -> Vec<u8> {
+fn client_core(
+    config: &ClientConfig,
+    protocol: SecurityProtocol,
+    network_detection: bool,
+) -> Vec<u8> {
     // Include the optional fields through deviceScaleFactor (234 bytes).
     let mut core = vec![0; 234];
     core[..2].copy_from_slice(&0xc001u16.to_le_bytes());
@@ -145,10 +151,11 @@ fn client_core(config: &ClientConfig, protocol: SecurityProtocol) -> Vec<u8> {
     core[134..136].copy_from_slice(&1u16.to_le_bytes());
     core[140..142].copy_from_slice(&high_depth.to_le_bytes());
     core[142..144].copy_from_slice(&0x000fu16.to_le_bytes());
-    // ERRINFO, color depth and the optional graphics pipeline.
+    // NETCHAR_AUTODETECT uses the main transport's MCS message channel.
     core[144..146].copy_from_slice(
-        &(1u16
+        &(0x0801u16
             | color_flags
+            | if network_detection { 0x0080 } else { 0 }
             | if config.graphics_pipeline && cfg!(feature = "graphics") {
                 0x0100
             } else {
@@ -259,6 +266,7 @@ pub(super) struct ServerData {
     pub channels: Vec<Channel>,
     pub message_channel: Option<u16>,
     pub multitransport_flags: u32,
+    pub skip_channel_join: bool,
 }
 
 #[cfg(test)]
@@ -327,6 +335,7 @@ fn server_blocks(
 ) -> Result<ServerData> {
     let mut reader = Reader::new(data);
     let mut core_seen = false;
+    let mut skip_channel_join = false;
     let mut security_seen = false;
     let mut network = None;
     let mut message_channel = None;
@@ -353,10 +362,8 @@ fn server_blocks(
                 if block.remaining_len() >= 4 && block.u32_le()? != requested {
                     return Err(Error::Invalid("GCC security negotiation mismatch"));
                 }
-                // earlyCapabilityFlags are optional; channel-join skipping
-                // was not requested and cannot be enabled by the server.
                 if block.remaining_len() >= 4 {
-                    block.skip(4)?;
+                    skip_channel_join = block.u32_le()? & 0x0000_0008 != 0;
                 }
             }
             0x0c02 => {
@@ -434,6 +441,7 @@ fn server_blocks(
         channels,
         message_channel,
         multitransport_flags: flags,
+        skip_channel_join,
     })
 }
 
@@ -458,6 +466,32 @@ mod tests {
     }
 
     #[test]
+    fn network_detection_uses_the_message_channel_independently_of_udp() {
+        for extended in [false, true] {
+            for multitransport in [false, true] {
+                let config = ClientConfig {
+                    multitransport,
+                    ..ClientConfig::default()
+                };
+                let data = blocks(&config, extended);
+                let core = &data[0].1;
+                let flags = u16::from_le_bytes([core[140], core[141]]);
+                assert_eq!(flags & 0x0080 != 0, extended);
+                let message_channels: Vec<_> =
+                    data.iter().filter(|(kind, _)| *kind == 0xc006).collect();
+                assert_eq!(message_channels.len(), usize::from(extended));
+                if extended {
+                    assert_eq!(message_channels[0].1, [0; 4]);
+                }
+                assert_eq!(
+                    data.iter().any(|(kind, _)| *kind == 0xc00a),
+                    extended && multitransport
+                );
+            }
+        }
+    }
+
+    #[test]
     fn requested_color_depth_uses_the_correct_legacy_and_32_bit_fields() {
         for (color_depth, legacy, high, want_32) in [
             (ColorDepth::Bpp16, 0xca03u16, 16u16, 0u16),
@@ -467,7 +501,7 @@ mod tests {
                 color_depth,
                 ..ClientConfig::default()
             };
-            let core = client_core(&config, SecurityProtocol::HybridEx);
+            let core = client_core(&config, SecurityProtocol::HybridEx, false);
             assert_eq!(core.len(), 234);
             assert_eq!(&core[2..4], &234u16.to_le_bytes());
             assert_eq!(&core[132..134], &legacy.to_le_bytes());

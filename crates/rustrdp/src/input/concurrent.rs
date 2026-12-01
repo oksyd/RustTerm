@@ -14,6 +14,14 @@ use crate::{ConnectionInfo, Result};
 #[derive(Clone, Debug)]
 pub struct InputGeneration(Arc<AtomicBool>);
 
+impl PartialEq for InputGeneration {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for InputGeneration {}
+
 impl InputGeneration {
     /// Whether this input still belongs to the active desktop.
     pub fn is_valid(&self) -> bool {
@@ -62,24 +70,62 @@ impl InputController {
     /// Encode without waiting for graphics processing. Inactive or closed
     /// desktops return `None`; they never accumulate input for later replay.
     pub fn encode(&self, input: Input) -> Result<Option<EncodedInput>> {
+        Ok(self.encode_with_hover(input)?.map(|(batch, _)| batch))
+    }
+
+    /// Like [`Self::encode`], also reporting whether the batch is an absolute
+    /// pointer move with no key or button held. The transport can replace an
+    /// adjacent, still-unsent hover in the same desktop generation.
+    pub fn encode_with_hover(&self, input: Input) -> Result<Option<(EncodedInput, bool)>> {
+        self.encode_buffered(input, &[])
+    }
+
+    /// Encode consecutive absolute pointer samples in arrival order. While a
+    /// button or key is held the samples share one negotiated input PDU.
+    /// Unmodified hover uses only the latest position. The batch can contain
+    /// up to 255 positions including `latest`.
+    pub fn encode_pointer_motion(
+        &self,
+        preceding: &[(u16, u16)],
+        latest: (u16, u16),
+    ) -> Result<Option<(EncodedInput, bool)>> {
+        if preceding.len() >= usize::from(u8::MAX) {
+            return Err(crate::Error::Limit("input event count"));
+        }
+        let (x, y) = latest;
+        self.encode_buffered(Input::Pointer { x, y }, preceding)
+    }
+
+    fn encode_buffered(
+        &self,
+        input: Input,
+        preceding: &[(u16, u16)],
+    ) -> Result<Option<(EncodedInput, bool)>> {
         let mut state = self.state();
         let Some(generation) = state.generation.clone() else {
             return Ok(None);
         };
         let pointer_changed = moves_pointer(&input);
+        let is_hover = matches!(input, Input::Pointer { .. })
+            && state.input.keys.is_empty()
+            && state.input.buttons.is_empty();
         let State {
             input: encoder,
             info,
             ..
         } = &mut *state;
-        let packets = encoder.encode(input, info)?;
+        let retained = if is_hover { &[][..] } else { preceding };
+        let packets = encoder.encode_with_motion(input, info, retained)?;
         Self::record_release_candidates(&mut state);
         state.pointer_changed |= pointer_changed;
-        Ok(Some(EncodedInput {
-            packets,
-            generation,
-            pointer_changed,
-        }))
+        Ok(Some((
+            EncodedInput {
+                packets,
+                generation,
+                pointer_changed,
+            },
+            is_hover,
+        )))
     }
 
     pub(crate) fn resume(&self, info: &ConnectionInfo) {

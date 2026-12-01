@@ -19,23 +19,51 @@ fn compressed(bits: &str) -> Vec<u8> {
 }
 
 #[test]
+fn single_raw_segment_is_read_in_place_and_retained_for_later_matches() {
+    let mut decoder = Decoder::new();
+    let mut packet = vec![0xe0, 4];
+    packet.resize(2 + SEGMENT_BYTES - 3, 0);
+    packet.extend(b"ABC");
+    let decoded = decoder.decode(&packet, SEGMENT_BYTES).unwrap();
+    assert_eq!(decoded.as_ptr(), packet[2..].as_ptr());
+    assert_eq!(&decoded[..], &packet[2..]);
+    drop(decoded);
+    packet[2..].fill(0);
+    assert!(matches!(
+        decoder.decode(&packet, SEGMENT_BYTES - 1),
+        Err(Error::Limit(_))
+    ));
+    packet.push(0);
+    assert!(matches!(
+        decoder.decode(&packet, SEGMENT_BYTES + 1),
+        Err(Error::Limit(_))
+    ));
+    drop(packet);
+    let distance_three = compressed("10001 00011 0");
+    assert_eq!(&decoder.decode(&distance_three, 3).unwrap()[..], b"ABC");
+}
+
+#[test]
 fn microsoft_compression_examples_decode_without_external_codecs() {
     // Published wire fixtures from MS-RDPEGFX 4.2.1.1.1 through 4.2.1.1.4.
     let first = [0xe0, 0x24, 0xce, 0x9b, 0x19, 0x62, 0x18, 0];
     assert_eq!(
-        Decoder::new().decode(&first, 8).unwrap(),
+        Decoder::new().decode(&first, 8).unwrap().as_ref(),
         [1, 2, 255, 101, 101, 101, 101, 101]
     );
     let sentence = b"The quick brown fox jumps over the lazy dog";
     let mut raw = vec![0xe0, 4];
     raw.extend(sentence);
     assert_eq!(
-        Decoder::new().decode(&raw, sentence.len()).unwrap(),
+        Decoder::new()
+            .decode(&raw, sentence.len())
+            .unwrap()
+            .as_ref(),
         sentence
     );
     let overlapping = [0xe0, 0x24, 0x20, 0x90, 0x88, 0x71, 0x1f, 0xb2, 1];
     assert_eq!(
-        Decoder::new().decode(&overlapping, 60).unwrap(),
+        Decoder::new().decode(&overlapping, 60).unwrap().as_ref(),
         b"ABC".repeat(20)
     );
     let multipart = [
@@ -45,7 +73,10 @@ fn microsoft_compression_examples_decode_without_external_codecs() {
         0x08, 0x0e, 0x91, 0xf8, 0xd8, 0x61, 0x3d, 0x1e, 0x44, 0x06, 0x43, 0x79, 0x9c, 2,
     ];
     assert_eq!(
-        Decoder::new().decode(&multipart, sentence.len()).unwrap(),
+        Decoder::new()
+            .decode(&multipart, sentence.len())
+            .unwrap()
+            .as_ref(),
         sentence
     );
 }
@@ -58,9 +89,12 @@ fn raw_runs_resume_at_byte_boundaries_and_populate_later_history() {
     raw.extend(&expected);
     raw.push(0);
     let mut decoder = Decoder::new();
-    assert_eq!(decoder.decode(&raw, 1000).unwrap(), expected);
+    assert_eq!(decoder.decode(&raw, 1000).unwrap().as_ref(), expected);
     let distance_three = compressed("10001 00011 0");
-    assert_eq!(decoder.decode(&distance_three, 3).unwrap(), expected[997..]);
+    assert_eq!(
+        decoder.decode(&distance_three, 3).unwrap().as_ref(),
+        &expected[997..]
+    );
 
     let mut raw_then_literal = compressed("10001 00000 000000000000011 0000000");
     raw_then_literal.pop();
@@ -68,7 +102,10 @@ fn raw_runs_resume_at_byte_boundaries_and_populate_later_history() {
     let literal = compressed("0 01000100");
     raw_then_literal.extend(&literal[2..]);
     assert_eq!(
-        Decoder::new().decode(&raw_then_literal, 4).unwrap(),
+        Decoder::new()
+            .decode(&raw_then_literal, 4)
+            .unwrap()
+            .as_ref(),
         b"ABCD"
     );
 }
@@ -86,7 +123,10 @@ fn every_short_literal_prefix_and_reserved_trailer_bits_are_handled() {
     let mut packet = compressed(&codes.join(""));
     *packet.last_mut().unwrap() |= 0xf8;
     assert_eq!(
-        Decoder::new().decode(&packet, expected.len()).unwrap(),
+        Decoder::new()
+            .decode(&packet, expected.len())
+            .unwrap()
+            .as_ref(),
         expected
     );
 }
@@ -98,13 +138,15 @@ fn overlapping_matches_can_cross_message_boundaries() {
     assert_eq!(
         decoder
             .decode(&compressed("10001 00011 110 100"), 12)
-            .unwrap(),
+            .unwrap()
+            .as_ref(),
         b"ABCABCABCABC"
     );
     assert_eq!(
         decoder
             .decode(&compressed("0 01000100 10001 00100 110 100"), 13)
-            .unwrap(),
+            .unwrap()
+            .as_ref(),
         b"DABCDABCDABCD"
     );
 }
@@ -117,7 +159,7 @@ fn history_wrap_and_the_largest_defined_distance_preserve_order() {
     decoder.remember(&history);
     decoder.decode(&[0xe0, 4, 90, 91], 2).unwrap();
     let farthest = compressed(&format!("10111101 {:021b} 0", HISTORY_BYTES - 2_414_240));
-    assert_eq!(decoder.decode(&farthest, 3).unwrap(), [3, 4, 5]);
+    assert_eq!(decoder.decode(&farthest, 3).unwrap().as_ref(), [3, 4, 5]);
     let outside = compressed(&format!(
         "10111101 {:021b} 0",
         HISTORY_BYTES - 2_414_240 + 1
@@ -138,7 +180,10 @@ fn malformed_messages_are_bounded_and_do_not_commit_partial_history() {
         Err(Error::Limit(_))
     ));
     assert_eq!(
-        decoder.decode(&compressed("10001 00001 0"), 3).unwrap(),
+        decoder
+            .decode(&compressed("10001 00001 0"), 3)
+            .unwrap()
+            .as_ref(),
         b"AAA"
     );
     let malformed: &[&[u8]] = &[

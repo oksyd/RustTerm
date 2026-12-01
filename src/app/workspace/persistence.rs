@@ -38,14 +38,18 @@ impl Workspace {
                         this.persisted_credentials = saved
                             .profiles
                             .iter()
-                            .filter_map(profile_reference)
+                            .flat_map(Profile::credential_references)
                             .collect();
                         this.cleanup_credentials(cx);
                     }
                     Err(error) => {
                         if error.was_committed() {
-                            this.persisted_credentials
-                                .extend(saved.profiles.iter().filter_map(profile_reference));
+                            this.persisted_credentials.extend(
+                                saved
+                                    .profiles
+                                    .iter()
+                                    .flat_map(Profile::credential_references),
+                            );
                         }
                         this.save_failed = true;
                         let message = rustterm::msg!(
@@ -116,7 +120,8 @@ fn cleanup_allowed(
     !committed.contains(&reference)
         && !current
             .iter()
-            .any(|p| profile_reference(p) == Some(reference))
+            .flat_map(Profile::credential_references)
+            .any(|saved| saved == reference)
 }
 pub(super) fn profile_reference(profile: &Profile) -> Option<CredentialRef> {
     profile.connection.credential_ref()

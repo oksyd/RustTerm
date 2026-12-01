@@ -1,59 +1,1005 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+// Server SendDataIndication to the fixture's drdynvc channel (1005).
+fn dynamic_packet(payload: &[u8]) -> tokio_util::bytes::Bytes {
+    let mut data = vec![3, 0, 0, 0, 2, 0xf0, 0x80, 0x68, 0, 1, 3, 0xed, 0x70];
+    let length = (payload.len() + 8) as u16;
+    if length >= 128 {
+        data.extend((length | 0x8000).to_be_bytes());
+    } else {
+        data.push(length as u8);
+    }
+    data.extend((payload.len() as u32).to_le_bytes());
+    data.extend(3u32.to_le_bytes());
+    data.extend(payload);
+    let length = (data.len() as u16).to_be_bytes();
+    data[2..4].copy_from_slice(&length);
+    data.into()
+}
+
+fn gfx_pdu(kind: u16, body: &[u8]) -> Vec<u8> {
+    let mut data = kind.to_le_bytes().to_vec();
+    data.extend([0, 0]);
+    data.extend(((body.len() + 8) as u32).to_le_bytes());
+    data.extend(body);
+    data
+}
+
+fn gfx_packet(pdus: impl IntoIterator<Item = Vec<u8>>) -> tokio_util::bytes::Bytes {
+    let mut message = vec![0x30, 7, 0xe0, 4]; // DVC DATA, uncompressed ZGFX segment
+    message.extend(pdus.into_iter().flatten());
+    dynamic_packet(&message)
+}
+
+fn surface_frames(frames: &[(u8, Option<u8>)]) -> tokio_util::bytes::Bytes {
+    let mut surface = Vec::new();
+    for &(id, blue) in frames {
+        surface.extend([4, 0, 0, 0, id, 0, 0, 0]); // BEGIN
+        if let Some(blue) = blue {
+            surface.extend([1, 0, 0, 0, 0, 0, 1, 0, 1, 0]); // SET_SURFACE_BITS rectangle
+            surface.extend([32, 0, 0, 0, 1, 0, 1, 0, 4, 0, 0, 0, blue, 0, 0, 0]);
+        }
+        surface.extend([4, 0, 1, 0, id, 0, 0, 0]); // END
+    }
+    let mut packet = vec![0, (surface.len() + 5) as u8, 4];
+    packet.extend((surface.len() as u16).to_le_bytes());
+    packet.extend(surface);
+    packet.into()
+}
+
+fn surface_session(acknowledge: bool) -> rustrdp::Session {
+    let (recording, _) = surface_recording(acknowledge);
+    crate::rdp::input_worker::session_from_fixture(&recording).0
+}
+
+fn surface_recording(acknowledge: bool) -> (Vec<u8>, std::ops::Range<usize>) {
+    let mut recording =
+        include_bytes!("../../../../crates/rustrdp/examples/fixtures/server.rdp").to_vec();
+    // Add Surface Commands and optionally Frame Acknowledge to the recorded Demand Active.
+    let mut caps = vec![28, 0, 12, 0, 0x52, 0, 0, 0, 0, 0, 0, 0];
+    if acknowledge {
+        caps.extend([30, 0, 8, 0, 3, 0, 0, 0]);
+    }
+    let mut offset = 0;
+    while offset < recording.len() {
+        let packet = &mut recording[offset..];
+        let (_, size) = rustrdp::wire::frame_size(packet, 4096).unwrap().unwrap();
+        if packet.get(29..33) == Some(b"RDP\0") {
+            let extra = caps.len() as u16;
+            packet[2..4].copy_from_slice(&(size as u16 + extra).to_be_bytes());
+            let share_length = u16::from_le_bytes([packet[15], packet[16]]) + extra;
+            packet[13..15].copy_from_slice(&(0x8000 | share_length).to_be_bytes());
+            packet[15..17].copy_from_slice(&share_length.to_le_bytes());
+            let caps_length = u16::from_le_bytes([packet[27], packet[28]]) + extra;
+            packet[27..29].copy_from_slice(&caps_length.to_le_bytes());
+            packet[33] += 1 + u8::from(acknowledge);
+            recording.splice(offset + size - 4..offset + size - 4, caps);
+            return (recording, offset..offset + size + usize::from(extra));
+        }
+        offset += size;
+    }
+    panic!("fixture has no Demand Active");
+}
+
+fn ready(
+    session: rustrdp::Session,
+    socket: tokio::io::DuplexStream,
+) -> startup::Ready<tokio::io::DuplexStream> {
+    let config = RdpConfig {
+        width: 320,
+        height: 200,
+        timeout_secs: 2,
+        audio_output: false,
+        audio_input: false,
+        ..RdpConfig::default()
+    };
+    startup::Ready {
+        config,
+        session,
+        framed: Framed::new(socket),
+        sidebands: Sidebands::new(
+            None,
+            "offline.test".into(),
+            String::new(),
+            Duration::from_secs(2),
+        ),
+        startup_tunnels: Default::default(),
+        last_rejection: None,
+        startup_audio: Vec::new(),
+        startup_files: Vec::new(),
+        frame_snapshot: FrameSnapshot::with_audit(true),
+        completed_frame: None,
+    }
+}
+
+fn redirection(
+    pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
+) -> RedirectionState {
+    RedirectionState {
+        tunnel: None,
+        display_updates: watch::channel(true).1,
+        pointer,
+        cache_directory: None,
+        presentation: Arc::new(Mutex::new(None)),
+        audio_muted: Arc::new(AtomicBool::new(false)),
+        microphone_enabled: Arc::new(AtomicBool::new(false)),
+        locked: Arc::new(AtomicBool::new(false)),
+        capture_transmission: Arc::new(Mutex::new(CancellationToken::new())),
+    }
+}
+
+fn gfx_session(width: u16, height: u16) -> rustrdp::Session {
+    let mut session = crate::rdp::input_worker::test_session();
+    open_gfx(&mut session, width, height);
+    session
+}
+
+fn open_gfx(session: &mut rustrdp::Session, width: u16, height: u16) {
+    session.process(&dynamic_packet(&[0x50, 0, 1, 0])).unwrap();
+    let mut create = vec![0x10, 7];
+    create.extend(b"Microsoft::Windows::RDS::Graphics\0");
+    session.process(&dynamic_packet(&create)).unwrap();
+    let mut reset = vec![0u8; 332];
+    reset[0..4].copy_from_slice(&u32::from(width).to_le_bytes());
+    reset[4..8].copy_from_slice(&u32::from(height).to_le_bytes());
+    let mut surface = vec![1, 0];
+    surface.extend(width.to_le_bytes());
+    surface.extend(height.to_le_bytes());
+    surface.push(0x20);
+    session
+        .process(&gfx_packet([
+            gfx_pdu(19, &[4, 0, 8, 0, 4, 0, 0, 0, 2, 0, 0, 0]), // v8, small cache
+            gfx_pdu(14, &reset),
+            gfx_pdu(9, &surface),
+            gfx_pdu(15, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ]))
+        .unwrap();
+}
+
+#[test]
+fn distant_gfx_updates_only_compare_touched_tiles_at_end_and_between_frames() {
+    let (width, height) = (
+        crate::rdp::RDP_TILE_SIZE * 2 + 1,
+        crate::rdp::RDP_TILE_SIZE + 1,
+    );
+    let mut session = gfx_session(width, height);
+    let mut snapshot = FrameSnapshot::with_audit(true);
+    let initial = snapshot
+        .capture(&mut session, None, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.tiles.len(), 6);
+    let fill = |blue: u8| {
+        let mut body = vec![1, 0, blue, 0, 0, 0, 2, 0];
+        for coord in [0, 0, 1, 1, width - 1, height - 1, width, height] {
+            body.extend(coord.to_le_bytes());
+        }
+        gfx_pdu(4, &body)
+    };
+    let mut framed = None;
+    session
+        .process_with_frames(
+            &gfx_packet([
+                gfx_pdu(11, &[0, 0, 0, 0, 1, 0, 0, 0]),
+                fill(42),
+                gfx_pdu(12, &[1, 0, 0, 0]),
+                fill(99),
+            ]),
+            |frame| {
+                assert_eq!(
+                    frame.damage,
+                    Some(rustrdp::graphics::Damage {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height
+                    })
+                );
+                framed = snapshot.capture_completed(frame).unwrap();
+            },
+        )
+        .unwrap();
+    let framed = framed.unwrap();
+    let finished = snapshot
+        .capture(&mut session, None, false)
+        .unwrap()
+        .unwrap();
+    for (before, after, blue) in [(&initial, &framed, 42), (&framed, &finished, 99)] {
+        assert_eq!(after.tiles[0].pixels[..4], [blue, 0, 0, 255]);
+        assert_eq!(after.tiles[5].pixels[..4], [blue, 0, 0, 255]);
+        for index in 1..5 {
+            assert!(Arc::ptr_eq(&before.tiles[index], &after.tiles[index]));
+        }
+    }
+    let audit = snapshot.take_audit().unwrap();
+    assert_eq!(audit.captures, 2);
+    assert_eq!(audit.mismatched_tiles, 0);
+    // Four of the six tiles in each capture lie outside the change regions.
+    assert_eq!(audit.checked_tiles, 8);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_order() {
+    let (recording, range) = surface_recording(false);
+    let demand = tokio_util::bytes::Bytes::copy_from_slice(&recording[range.clone()]);
+    // The recording interleaves early fast-path graphics with the four
+    // server finalization PDUs: Synchronize, Cooperate, Granted Control, Font Map.
+    let mut remaining = &recording[range.end..];
+    let mut finalization = Vec::new();
+    while finalization.len() < 4 {
+        let (kind, size) = rustrdp::wire::frame_size(remaining, 4096).unwrap().unwrap();
+        let (packet, rest) = remaining.split_at(size);
+        if kind == rustrdp::wire::FrameKind::X224 {
+            finalization.push(tokio_util::bytes::Bytes::copy_from_slice(packet));
+        }
+        remaining = rest;
+    }
+    // Deactivate All on the recording's global I/O channel (1003), share ID 1.
+    let deactivate = tokio_util::bytes::Bytes::from_static(&[
+        3, 0, 0, 26, 2, 0xf0, 0x80, 0x68, 0, 1, 3, 0xeb, 0x70, 12, 12, 0, 22, 0, 0xea, 3, 1, 0, 0,
+        0, 0, 0,
+    ]);
+    let gfx_frame = |id| {
+        gfx_packet([
+            gfx_pdu(11, &[0, 0, 0, 0, id, 0, 0, 0]),
+            gfx_pdu(12, &[id, 0, 0, 0]),
+        ])
+    };
+    let surface = tokio_util::bytes::Bytes::from_static(&[
+        0, 21, 4, 16, 0, 4, 0, 0, 0, 9, 0, 0, 0, 4, 0, 1, 0, 9, 0, 0, 0,
+    ]);
+    let expected_ack = |id, count| gfx_pdu(13, &[0, 0, 0, 0, id, 0, 0, 0, count, 0, 0, 0]);
+
+    for gfx_first in [true, false] {
+        let (socket, mut peer) = tokio::io::duplex(65536);
+        let mut session = surface_session(false);
+        open_gfx(&mut session, 2, 2);
+        let mut ready = ready(session, socket);
+        let pair = |id| {
+            if gfx_first {
+                [gfx_frame(id), surface.clone()]
+            } else {
+                [surface.clone(), gfx_frame(id)]
+            }
+        };
+        ready.session.process(&deactivate).unwrap();
+        ready.session.process(&demand).unwrap();
+        for packet in pair(1) {
+            ready
+                .session
+                .process_with_frames(&packet, |frame| {
+                    if let Some(frame) = ready.frame_snapshot.capture_completed(frame).unwrap() {
+                        ready.completed_frame = Some(frame);
+                    }
+                })
+                .unwrap();
+        }
+        for packet in &finalization {
+            ready.session.process(packet).unwrap();
+        }
+        let (_source, mut commands) = commands::channel(16, 65536);
+        let (events, _received) = mpsc::channel(16);
+        let (frames, displayed) = watch::channel(None);
+        let (_presented_sender, mut presented) = watch::channel(None);
+        let (pointer, _) = watch::channel(None);
+        let mut sequence = 0;
+        let frontend = Frontend {
+            events: &events,
+            frames,
+            presented: &mut presented,
+            frame_sequence: &mut sequence,
+            redirection: redirection(pointer),
+        };
+        let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
+        let outgoing: Vec<_> = worker.initial_outputs.drain(..).collect();
+        assert!(
+            matches!(&outgoing[..], [Event::Send(packet)] if packet.ends_with(&expected_ack(1, 1))),
+            "missing startup GFX ACK (GFX first: {gfx_first})"
+        );
+        worker.output(outgoing, None, None, false).await.unwrap();
+        let mut peer = Framed::new(&mut peer);
+        assert!(
+            timeout(Duration::from_secs(2), peer.read_pdu())
+                .await
+                .unwrap()
+                .unwrap()
+                .ends_with(&expected_ack(1, 1))
+        );
+        // Hold the previous desktop's display deadline well past reactivation.
+        // A complete frame for the new desktop must still reach the frontend.
+        let now = Instant::now();
+        worker.graphics.clock = FrameClock::new(Duration::from_secs(600), now);
+        worker.graphics.clock.graphics_dirty(now);
+        worker.publish_frame().await.unwrap();
+        let previous = displayed.borrow().clone().unwrap();
+
+        // Abort one activation with an unacknowledged GFX frame. Only the next
+        // activation's receipt may reach the wire, even when IDs are reused.
+        // The I/O channel may carry Deactivate All and the next Demand Active
+        // in the same SendDataIndication. Its final session state is Activating.
+        let mut combined = demand[..15].to_vec();
+        combined.extend_from_slice(&deactivate[14..]);
+        combined.extend_from_slice(&demand[15..]);
+        let length = combined.len() as u16;
+        combined[2..4].copy_from_slice(&length.to_be_bytes());
+        combined[13..15].copy_from_slice(&(0x8000 | (length - 15)).to_be_bytes());
+        let combined = tokio_util::bytes::Bytes::from(combined);
+        let mut incoming = vec![
+            deactivate.clone(),
+            demand.clone(),
+            gfx_frame(7),
+            combined.clone(),
+        ];
+        incoming.extend(pair(7));
+        incoming.extend_from_slice(&finalization);
+        let mut acks = Vec::new();
+        for packet in incoming {
+            let deactivated = packet == deactivate || packet == combined;
+            let expects_activation_responses = packet == demand || packet == combined;
+            let Step::Outputs(outputs) = worker.process_packet(packet, None).await.unwrap() else {
+                panic!("expected server output");
+            };
+            let mut notifications = Vec::new();
+            for event in outputs {
+                match event {
+                    Event::Send(packet) if !expects_activation_responses => {
+                        assert!(worker.session.is_active());
+                        acks.push(packet);
+                    }
+                    Event::Send(_) => {}
+                    event => notifications.push(event),
+                }
+            }
+            worker
+                .output(notifications, None, None, true)
+                .await
+                .unwrap();
+            worker.activation().await.unwrap();
+            if deactivated {
+                assert!(worker.graphics.completed.is_none());
+            }
+            if !worker.session.is_active() {
+                assert!(!worker.graphics.clock.is_due(Instant::now()));
+                assert_eq!(
+                    displayed.borrow().as_ref().unwrap().sequence,
+                    previous.sequence
+                );
+            }
+        }
+        // A pending image from the preceding activation was discarded. The
+        // identical pixels received during reactivation must still be deliverable.
+        assert!(
+            worker.graphics.completed.is_some(),
+            "missing reactivated desktop"
+        );
+        assert!(
+            worker.graphics.clock.is_due(Instant::now()),
+            "the first reactivated frame is waiting on the previous desktop"
+        );
+        let incoming = worker
+            .next(&mut InteractionBudget::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(incoming, Incoming::Publish));
+        worker.dispatch(incoming, None).await.unwrap();
+        let current = displayed.borrow().clone().unwrap();
+        assert_eq!(current.sequence, previous.sequence + 1);
+        assert_eq!(current.tiles[0].pixels, previous.tiles[0].pixels);
+        assert!(
+            matches!(&acks[..], [packet] if packet.ends_with(&expected_ack(7, 3))),
+            "wrong reactivation GFX ACKs: {acks:?}"
+        );
+        worker
+            .output(
+                acks.into_iter().map(Event::Send).collect(),
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(2), peer.read_pdu())
+                .await
+                .unwrap()
+                .unwrap()
+                .ends_with(&expected_ack(7, 3))
+        );
+        worker.input_worker.finish(&mut commands).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_handoff_can_publish_the_completed_desktop_while_the_next_frame_is_open() {
+    let (socket, _peer) = tokio::io::duplex(65536);
+    let mut ready = ready(gfx_session(2, 2), socket);
+    let start = |id| gfx_pdu(11, &[0, 0, 0, 0, id, 0, 0, 0]);
+    let fill = |blue| gfx_pdu(4, &[1, 0, blue, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0]);
+    ready
+        .session
+        .process_with_frames(
+            &gfx_packet([
+                start(1),
+                fill(42),
+                gfx_pdu(12, &[1, 0, 0, 0]),
+                start(2),
+                fill(99),
+            ]),
+            |completed| {
+                ready.completed_frame = ready.frame_snapshot.capture_completed(completed).unwrap();
+            },
+        )
+        .unwrap();
+    assert!(ready.session.graphics_frame_in_progress());
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, displayed) = watch::channel(None);
+    let (_presented_sender, mut presented) = watch::channel(None);
+    let (pointer, _) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(pointer),
+    };
+    let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
+    worker.publish_frame().await.unwrap();
+    let first = displayed
+        .borrow()
+        .clone()
+        .expect("completed activation frame");
+    assert_eq!(&first.tiles[0].pixels[..4], &[42, 0, 0, 255]);
+    assert_eq!(first.acknowledgement.as_ref().unwrap().frame_id(), 1);
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn surface_end_exposes_due_pixels_before_the_next_frame_and_ack_waits_for_paint() {
+    for acknowledge in [true, false] {
+        let (socket, _peer) = tokio::io::duplex(65536);
+        let (_source, mut commands) = commands::channel(16, 65536);
+        let (events, _received) = mpsc::channel(16);
+        let (frames, displayed) = watch::channel(None);
+        let (_presented_sender, mut presented) = watch::channel(None);
+        let (pointer, _) = watch::channel(None);
+        let mut sequence = 0;
+        let frontend = Frontend {
+            events: &events,
+            frames,
+            presented: &mut presented,
+            frame_sequence: &mut sequence,
+            redirection: redirection(pointer),
+        };
+        let mut session = surface_session(acknowledge);
+        open_gfx(&mut session, 2, 2);
+        let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
+            .await
+            .unwrap();
+        worker.graphics.clock = FrameClock::new(Duration::from_secs(600), Instant::now());
+        worker.publish_frame().await.unwrap();
+        // An empty, unacknowledged frame before the drag consumes no display slot.
+        let frames = [(0, None), (1, Some(42)), (2, Some(99))];
+        let packet = surface_frames(&frames[usize::from(acknowledge)..]);
+        let Step::Outputs(events) = worker.process_packet(packet, None).await.unwrap() else {
+            panic!("expected surface output");
+        };
+        assert!(!events.iter().any(|event| matches!(event, Event::Send(_))));
+        let first = displayed.borrow().clone().unwrap();
+        assert_eq!(&first.tiles[0].pixels[..4], &[42, 0, 0, 255]);
+        assert_eq!(first.acknowledgement.is_some(), acknowledge);
+        if let Some(receipt) = first.acknowledgement.clone() {
+            assert!(receipt.requires_presentation());
+            let Step::Outputs(events) = worker
+                .dispatch(Incoming::Presented(Some(receipt)), None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected presentation acknowledgement");
+            };
+            assert!(
+                matches!(&events[..], [Event::Send(bytes)] if bytes.ends_with(&[0x38,0,0,0,1,0,0,0]))
+            );
+        }
+        worker.publish_frame().await.unwrap();
+        let second = displayed.borrow().clone().unwrap();
+        assert_eq!(&second.tiles[0].pixels[..4], &[99, 0, 0, 255]);
+        // A new GFX frame can be displayed immediately while the second Surface
+        // receipt still awaits painting. Only the GFX output is acknowledged here.
+        worker.graphics.clock = FrameClock::new(Duration::from_secs(600), Instant::now());
+        let Step::Outputs(events) = worker
+            .process_packet(
+                gfx_packet([
+                    gfx_pdu(11, &[0, 0, 0, 0, 3, 0, 0, 0]),
+                    gfx_pdu(4, &[1, 0, 55, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0]),
+                    gfx_pdu(12, &[3, 0, 0, 0]),
+                ]),
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected graphics output");
+        };
+        let sent: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Send(packet) => Some(packet),
+                _ => None,
+            })
+            .collect();
+        let gfx_ack = gfx_pdu(13, &[0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0]);
+        assert!(matches!(&sent[..], [packet] if packet.ends_with(&gfx_ack)));
+        let mixed = displayed.borrow().clone().unwrap();
+        assert_eq!(&mixed.tiles[0].pixels[..4], &[55, 0, 0, 255]);
+        let receipt = mixed.acknowledgement.clone().unwrap();
+        assert_eq!(receipt.requires_presentation(), acknowledge);
+        let Step::Outputs(events) = worker
+            .dispatch(Incoming::Presented(Some(receipt)), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected presentation feedback");
+        };
+        if acknowledge {
+            assert!(
+                matches!(&events[..], [Event::Send(bytes)] if bytes.ends_with(&[0x38,0,0,0,2,0,0,0]))
+            );
+        } else {
+            assert!(events.is_empty());
+        }
+        // A classic Surface that repeats the displayed pixel still needs
+        // presentation feedback when the server negotiated Frame Acknowledgement.
+        worker.graphics.clock = FrameClock::new(Duration::from_secs(600), Instant::now());
+        let Step::Outputs(events) = worker
+            .process_packet(surface_frames(&[(4, Some(55))]), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected repeated surface output");
+        };
+        assert!(!events.iter().any(|event| matches!(event, Event::Send(_))));
+        let repeated = displayed.borrow().clone().unwrap();
+        if acknowledge {
+            assert_eq!(repeated.sequence, mixed.sequence + 1);
+            assert!(Arc::ptr_eq(&repeated.tiles[0], &mixed.tiles[0]));
+            let Step::Outputs(events) = worker
+                .dispatch(Incoming::Presented(repeated.acknowledgement.clone()), None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected surface presentation feedback");
+            };
+            assert!(
+                matches!(&events[..], [Event::Send(bytes)] if bytes.ends_with(&[0x38,0,0,0,4,0,0,0]))
+            );
+        } else {
+            assert!(Arc::ptr_eq(&repeated, &mixed));
+        }
+        worker.input_worker.finish(&mut commands).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphics_ack_is_independent_of_a_reader_of_the_current_pointer() {
+    let (socket, peer) = tokio::io::duplex(4096);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, displayed) = watch::channel(None);
+    let (_presented_sender, mut presented) = watch::channel(None);
+    let (pointer, mut cursor) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(pointer),
+    };
+    let mut worker = Worker::start(ready(gfx_session(2, 2), socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    let reader = cursor.clone();
+    let (holding, held) = oneshot::channel();
+    let on_wire = tokio::task::spawn_blocking(move || {
+        let guard = reader.borrow();
+        holding.send(()).unwrap();
+        let ack = tokio::runtime::Handle::current().block_on(async {
+            let mut wire = Framed::new(peer);
+            timeout(Duration::from_secs(2), wire.read_pdu()).await
+        });
+        drop(guard);
+        ack
+    });
+    held.await.unwrap();
+    let packet = gfx_packet([
+        gfx_pdu(11, &[0, 0, 0, 0, 1, 0, 0, 0]),
+        gfx_pdu(4, &[1, 0, 42, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0]),
+        gfx_pdu(12, &[1, 0, 0, 0]),
+    ]);
+    let Step::Outputs(outputs) = worker.process_packet(packet, None).await.unwrap() else {
+        panic!("expected graphics output");
+    };
+    worker.output(outputs, None, None, true).await.unwrap();
+    let ack = on_wire
+        .await
+        .unwrap()
+        .expect("GFX ACK waited for cursor reader")
+        .unwrap();
+    assert!(ack.ends_with(&gfx_pdu(13, &[0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])));
+    assert_eq!(displayed.borrow().as_ref().unwrap().tiles[0].pixels[0], 42);
+
+    // Even a repeated server position is a new request to position the local pointer.
+    for _ in 0..2 {
+        cursor.borrow_and_update();
+        worker
+            .process_packet(
+                tokio_util::bytes::Bytes::from_static(&[0, 9, 8, 4, 0, 1, 0, 1, 0]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(cursor.has_changed().unwrap());
+        assert_eq!(cursor.borrow().as_ref().unwrap().position, (1, 1));
+    }
+    for code in [6, 5] {
+        cursor.borrow_and_update();
+        worker
+            .process_packet(vec![0, 5, code, 0, 0].into(), None)
+            .await
+            .unwrap();
+    }
+    assert!(cursor.has_changed().unwrap());
+    assert!(matches!(
+        cursor.borrow().as_ref().unwrap().image,
+        rustrdp::graphics::Pointer::Hidden
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identical_unframed_bitmaps_do_not_publish_or_delay_the_next_changed_frame() {
+    let (socket, _peer) = tokio::io::duplex(4096);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, displayed) = watch::channel(None);
+    let (_presented_sender, mut presented) = watch::channel(None);
+    let (pointer, _) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(pointer),
+    };
+    let mut worker = Worker::start(
+        ready(crate::rdp::input_worker::test_session(), socket),
+        &mut commands,
+        frontend,
+    )
+    .await
+    .unwrap();
+    worker.graphics.clock = FrameClock::new(Duration::from_secs(600), Instant::now());
+    worker.publish_frame().await.unwrap();
+    let mut previous_deadline = None;
+    for (index, (blue, expected_sequence)) in [(42, 2), (42, 2), (99, 3)].into_iter().enumerate() {
+        // One unmarked TS_FP_UPDATE_BITMAP with a 1x1, bottom-up 24-bit bitmap.
+        let mut packet = vec![0, 31, 1, 26, 0];
+        for field in [1u16, 1, 0, 0, 0, 0, 1, 1, 24, 0, 4] {
+            packet.extend(field.to_le_bytes());
+        }
+        packet.extend([blue, 0, 0, 0]);
+        let Step::Outputs(outputs) = worker.process_packet(packet.into(), None).await.unwrap()
+        else {
+            panic!("expected bitmap output");
+        };
+        worker.output(outputs, None, None, true).await.unwrap();
+        let deadline = worker.graphics.clock.deadline().unwrap();
+        if index == 2 {
+            assert_eq!(
+                Some(deadline),
+                previous_deadline,
+                "repeated bitmap spent a display slot"
+            );
+        }
+        previous_deadline = Some(deadline);
+        worker.publish_frame().await.unwrap();
+        assert!(worker.graphics.clock.deadline().is_none());
+        let frame = displayed.borrow();
+        let frame = frame.as_ref().unwrap();
+        assert_eq!(frame.tiles[0].pixels[..4], [blue, 0, 0, 255]);
+        assert_eq!(frame.sequence, expected_sequence);
+    }
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_graphics_frames_acknowledge_without_republishing_or_replacing_visible_output() {
+    let session = gfx_session(2, 2);
+    let (socket, _peer) = tokio::io::duplex(65536);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, displayed) = watch::channel(None);
+    let (_presented_sender, mut presented) = watch::channel(None);
+    let (pointer, _) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(pointer),
+    };
+    let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    // Keep successive frames inside one publication interval, independently
+    // of how long the test runner is descheduled between packets.
+    let interval = Duration::from_secs(600);
+    worker.graphics.clock = FrameClock::new(interval, Instant::now());
+    worker.publish_frame().await.unwrap();
+    let start = |id: u8| gfx_pdu(11, &[0, 0, 0, 0, id, 0, 0, 0]);
+    let end = |id: u8| gfx_pdu(12, &[id, 0, 0, 0]);
+    let fill = |blue: u8| gfx_pdu(4, &[1, 0, blue, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0]);
+    for (id, pdus) in [
+        (1, vec![start(1), end(1)]),
+        (2, vec![start(2), fill(42), end(2), start(3)]),
+        (3, vec![end(3), start(4), fill(99)]),
+    ] {
+        let Step::Outputs(outputs) = worker.process_packet(gfx_packet(pdus), None).await.unwrap()
+        else {
+            panic!("expected graphics output");
+        };
+        let ack = gfx_pdu(13, &[0, 0, 0, 0, id, 0, 0, 0, id, 0, 0, 0]);
+        assert!(
+            outputs
+                .iter()
+                .any(|out| matches!(out, Event::Send(packet) if packet.ends_with(&ack)))
+        );
+        if id == 2 {
+            // The decoder reached END and started another frame in this same
+            // message. The completed pixels are already available to the UI.
+            let visible = displayed.borrow().clone().unwrap();
+            assert_eq!(visible.tiles[0].pixels[..4], [42, 0, 0, 255]);
+            assert_eq!(visible.acknowledgement.as_ref().unwrap().frame_id(), 2);
+        }
+        worker.output(outputs, None, None, true).await.unwrap();
+        assert!(worker.graphics.clock.deadline().is_none());
+        worker.activation().await.unwrap();
+        assert!(worker.graphics.clock.deadline().is_none());
+        assert_eq!(
+            worker.graphics.snapshot.take_audit().unwrap().captures,
+            u64::from(id == 2)
+        );
+    }
+    // Frame 4 is incomplete. Frame 2 remains visible through empty frame 3.
+    let frame = displayed.borrow().clone().unwrap();
+    assert_eq!(frame.tiles[0].pixels[..4], [42, 0, 0, 255]);
+    // Publishing frame 4 after END can use the snapshot already taken by the decoder.
+    worker
+        .process_packet(gfx_packet([end(4)]), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        displayed.borrow().as_ref().unwrap().sequence,
+        frame.sequence
+    );
+    let previously_hidden = worker.session.graphics().hide_local_pointer();
+    let pointer_order = if previously_hidden { 6 } else { 5 };
+    worker
+        .process_packet(vec![0, 5, pointer_order, 0, 0].into(), None)
+        .await
+        .unwrap();
+    worker.graphics.snapshot.take_audit();
+    worker.publish_frame().await.unwrap();
+    let frame = displayed.borrow().clone().unwrap();
+    assert_eq!(frame.tiles[0].pixels[..4], [99, 0, 0, 255]);
+    assert_eq!(frame.hide_local_pointer, !previously_hidden);
+    assert_eq!(worker.graphics.snapshot.take_audit().unwrap().captures, 0);
+
+    // A drawing order after END still belongs in the next published desktop.
+    worker
+        .process_packet(gfx_packet([start(5), fill(37), end(5), fill(88)]), None)
+        .await
+        .unwrap();
+    worker.publish_frame().await.unwrap();
+    let frame = displayed.borrow().clone().unwrap();
+    assert_eq!(frame.tiles[0].pixels[..4], [88, 0, 0, 255]);
+
+    // Both ENDs share one transport message. After idle, the first frame
+    // is immediately visible, the second waits for its presentation slot.
+    worker.graphics.clock = FrameClock::new(interval, Instant::now());
+    worker
+        .process_packet(
+            gfx_packet([start(6), fill(61), end(6), start(7), fill(71), end(7)]),
+            None,
+        )
+        .await
+        .unwrap();
+    let frame = displayed.borrow().clone().unwrap();
+    assert_eq!(frame.tiles[0].pixels[..4], [61, 0, 0, 255]);
+    assert_eq!(frame.acknowledgement.as_ref().unwrap().frame_id(), 6);
+    assert!(!worker.graphics.clock.is_due(Instant::now()));
+    worker.publish_frame().await.unwrap();
+    let next = displayed.borrow().clone().unwrap();
+    assert_eq!(next.sequence, frame.sequence + 1);
+    assert_eq!(next.tiles[0].pixels[..4], [71, 0, 0, 255]);
+    assert_eq!(next.acknowledgement.as_ref().unwrap().frame_id(), 7);
+    // A repeated fill reports damage for the entire surface but the displayed
+    // image is already current. END still needs its own GFX acknowledgement.
+    let Step::Outputs(outputs) = worker
+        .process_packet(gfx_packet([start(8), fill(71), end(8)]), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected graphics output");
+    };
+    let ack = gfx_pdu(13, &[0, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0]);
+    assert!(
+        outputs
+            .iter()
+            .any(|event| matches!(event, Event::Send(bytes) if bytes.ends_with(&ack)))
+    );
+    worker.output(outputs, None, None, true).await.unwrap();
+    assert!(
+        worker.graphics.clock.deadline().is_none(),
+        "identical pixels scheduled a repaint"
+    );
+    assert!(Arc::ptr_eq(displayed.borrow().as_ref().unwrap(), &next));
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_desktop_finishes_in_flight_graphics_and_resumes_the_current_output() {
+    async fn receive(
+        worker: &mut Worker<'_, tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        peer: &mut Framed<tokio::io::DuplexStream>,
+    ) -> tokio_util::bytes::Bytes {
+        timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                result = worker.run() => panic!("session ended before display control reached the peer: {:?}", result.err()),
+                packet = peer.read_pdu() => packet.unwrap(),
+            }
+        }).await.unwrap()
+    }
+
+    let mut session = gfx_session(13, 7);
+    session
+        .process(&gfx_packet([gfx_pdu(11, &[0, 0, 0, 0, 1, 0, 0, 0])]))
+        .unwrap();
+    let (socket, peer) = tokio::io::duplex(65536);
+    let mut peer = Framed::new(peer);
+    let (_sender, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, _displayed) = watch::channel(None);
+    let (_presented_sender, mut presented) = watch::channel(None);
+    let (pointer, _) = watch::channel(None);
+    let (visibility, display_updates) = watch::channel(false);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: RedirectionState {
+            display_updates,
+            ..redirection(pointer)
+        },
+    };
+    let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    peer.write(&gfx_packet([gfx_pdu(12, &[1, 0, 0, 0])]))
+        .await
+        .unwrap();
+    let ack = gfx_pdu(13, &[0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    assert!(receive(&mut worker, &mut peer).await.ends_with(&ack));
+    assert!(
+        receive(&mut worker, &mut peer)
+            .await
+            .ends_with(&[35, 0, 0, 0, 0, 0, 0, 0])
+    );
+
+    // START can already be in flight when the peer receives SUPPRESS. Its END
+    // may legitimately wait for the next ALLOW, however long the tab is hidden.
+    let begin = gfx_packet([gfx_pdu(11, &[0, 0, 0, 0, 2, 0, 0, 0])]);
+    let Step::Outputs(outputs) = worker.process_packet(begin, None).await.unwrap() else {
+        panic!("expected the frame begin");
+    };
+    worker.output(outputs, None, None, true).await.unwrap();
+    assert!(worker.session.graphics_frame_in_progress());
+    worker.duration = Duration::from_millis(20);
+    visibility.send(true).unwrap();
+    assert!(
+        receive(&mut worker, &mut peer)
+            .await
+            .ends_with(&[35, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0, 6, 0])
+    );
+    // Display updates have resumed. A slow server can keep this frame open
+    // beyond the connection timeout before the final drawing commands arrive.
+    assert!(
+        timeout(worker.duration * 3, worker.run()).await.is_err(),
+        "the live connection was closed while waiting for END_FRAME"
+    );
+    peer.write(&gfx_packet([gfx_pdu(12, &[2, 0, 0, 0])]))
+        .await
+        .unwrap();
+    let ack = gfx_pdu(13, &[0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]);
+    assert!(receive(&mut worker, &mut peer).await.ends_with(&ack));
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions() {
+    let mut session = crate::rdp::input_worker::test_session();
+    session.process(&dynamic_packet(&[0x50, 0, 1, 0])).unwrap();
+    let mut create = vec![0x10, 8];
+    create.extend(b"Microsoft::Windows::RDS::DisplayControl\0");
+    session.process(&dynamic_packet(&create)).unwrap();
+    let (socket, _peer) = tokio::io::duplex(65536);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, _displayed) = watch::channel(None);
+    let (_presented_sender, mut presented) = watch::channel(None);
+    let (pointer, _) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(pointer),
+    };
+    let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    let layout = RdpDesktopLayout {
+        size: (1920, 1080),
+        desktop_scale: 150,
+    };
+    let command = QueuedCommand::new(RdpCommand::SetDesktopLayout(layout), None);
+    assert!(
+        matches!(worker.command(command, None).await.unwrap(), Step::Outputs(packets) if packets.is_empty())
+    );
+    let mut caps = vec![0x30, 8];
+    for field in [5_u32, 20, 1, 3840, 2160] {
+        caps.extend(field.to_le_bytes());
+    }
+    let events = worker.session.process(&dynamic_packet(&caps)).unwrap();
+    // MS-RDPEDISP 2.2.2.2, including the complete primary monitor definition.
+    let mut expected = vec![0x30, 8];
+    for field in [2_u32, 56, 40, 1, 1, 0, 0, 1920, 1080, 0, 0, 0, 150, 100] {
+        expected.extend(field.to_le_bytes());
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Send(packet) if packet.ends_with(&expected)))
+    );
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_preserves_early_pixels_input_and_fragmented_server_disconnect() {
     for remote_disconnect in [true, false] {
         let (session, tail) = crate::rdp::input_worker::test_session_with_tail();
         let (socket, mut peer) = tokio::io::duplex(65536);
-        let config = RdpConfig {
-            width: 320,
-            height: 200,
-            timeout_secs: 2,
-            audio_output: false,
-            audio_input: false,
-            ..RdpConfig::default()
-        };
-        let ready = startup::Ready {
-            config,
-            session,
-            framed: Framed::new(socket),
-            sidebands: Sidebands::new(
-                None,
-                "offline.test".into(),
-                String::new(),
-                Duration::from_secs(2),
-            ),
-            startup_tunnels: Default::default(),
-            last_rejection: None,
-            startup_audio: Vec::new(),
-            startup_files: Vec::new(),
-            frame_snapshot: FrameSnapshot::default(),
-            completed_frame: None,
-            completed_acknowledgement: None,
-        };
+        let ready = ready(session, socket);
         let (sender, mut commands) = commands::channel(16, 65536);
         let (events, mut received) = mpsc::channel(16);
         let (frames, mut displayed) = watch::channel(None);
         let (presented_sender, mut presented) = watch::channel(None);
         let (pointer, cursor) = watch::channel(None);
         let mut sequence = 40;
-        let redirection = RedirectionState {
-            tunnel: None,
-            pointer,
-            cache_directory: None,
-            presentation: Arc::new(Mutex::new(None)),
-            audio_muted: Arc::new(AtomicBool::new(false)),
-            microphone_enabled: Arc::new(AtomicBool::new(false)),
-            locked: Arc::new(AtomicBool::new(false)),
-            capture_transmission: Arc::new(Mutex::new(CancellationToken::new())),
-        };
         let frontend = Frontend {
             events: &events,
             frames,
             presented: &mut presented,
             frame_sequence: &mut sequence,
-            redirection,
+            redirection: redirection(pointer),
         };
         let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
         assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));

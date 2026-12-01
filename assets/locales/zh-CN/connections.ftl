@@ -766,3 +766,16 @@ connections-production-tunnel-restart = 应用 { $name } 的保护设置会重�
 connections-production-ports-disabled = 生产保护已禁用自动转发和服务发现，手动配置的隧道仍可使用。
 
 connections-production-reconnect-required = 待重连
+connections-invalid-vpn-gateway = 请输入 HTTPS VPN 网关地址，不含内嵌凭据、查询参数或片段。
+connections-vpn-route-conflict = 请选择 SSH 隧道或 Cisco AnyConnect VPN 网关中的一种。
+connections-cstp-failed = VPN 连接失败：{ $reason }
+connections-network-route = 网络路由
+connections-cstp-vpn = Cisco AnyConnect VPN
+connections-cstp-gateway-url = HTTPS 网关地址
+connections-cstp-username = VPN 用户名
+connections-cstp-password = VPN 密码
+connections-cstp-password-saved = 已保存，输入新密码可替换
+connections-enter-cstp-password = 请输入 VPN 网关密码。
+connections-test-vpn-gateway = 测试 VPN 网关
+connections-testing-vpn-gateway = 正在测试 VPN 网关…
+connections-vpn-gateway-test-succeeded = VPN 认证成功，CSTP 隧道已建立。

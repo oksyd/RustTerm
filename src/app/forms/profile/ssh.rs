@@ -244,6 +244,7 @@ impl ProfileForm {
         );
         let get = |key| self.fields.get(key, cx);
         let mut config = SshConfig {
+            vpn: self.vpn_config(current_profiles, cx),
             host: get(i18n_key::WORKSPACE_HOST),
             port: parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?,
             username: get(i18n_key::WORKSPACE_USERNAME),
@@ -623,6 +624,7 @@ impl ProfileForm {
 
     pub(super) fn ssh_advanced(&self, cx: &mut Context<Self>) -> AnyElement {
         column().gap(px(16.))
+            .child(self.tunnel_picker(cx))
             .child(ui::toggle_row(
                 "ssh-shell-integration", tr(i18n_key::CONNECTIONS_SHELL_INTEGRATION),
                 Some(tr(i18n_key::CONNECTIONS_AUTOMATICALLY_INTEGRATES_BASH_ZSH_AND_FISH_WITHOUT_CHANGING_YOUR_STARTUP)),

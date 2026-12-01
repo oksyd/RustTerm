@@ -1,13 +1,25 @@
 use super::*;
 
 #[test]
+fn both_entropy_modes_overwrite_implicit_zero_runs_in_reused_coefficients() {
+    let mut coefficients = vec![12345; 4096];
+    for pairs in [false, true] {
+        for (first, expected) in [(0x80, 1), (0xa0, -1), (0, 0)] {
+            coefficients.fill(12345);
+            rlgr(&[first, 0, 0, 0, 0], pairs, &mut coefficients).unwrap();
+            assert_eq!(coefficients[0], expected);
+            assert!(coefficients[1..].iter().all(|&value| value == 0));
+        }
+    }
+}
+
+#[test]
 fn microsoft_first_progressive_pass_rlgr_vector() {
     // MS-RDPEGFX 4.1.2.1.1, original encoded bytes before LL reconstruction.
     let bytes = [0xa8, 0x62, 0x6d, 0xff, 0xf7, 0];
-    assert_eq!(
-        rlgr_values(&bytes, false, 14).unwrap(),
-        [-2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 1, -7, 6]
-    );
+    let mut coefficients = [9876; 14];
+    rlgr(&bytes, false, &mut coefficients).unwrap();
+    assert_eq!(coefficients, [-2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 1, -7, 6]);
 }
 
 #[test]
@@ -72,14 +84,37 @@ fn row_wise_vertical_lifting_matches_column_reference_at_every_codec_stage() {
 }
 
 #[test]
+fn flat_components_reconstruct_exactly_without_lifting_scratch() {
+    for reduced in [false, true] {
+        let (ll, _) = bands(reduced)[9];
+        for level in [0, -4095, 4095, i32::MIN, i32::MAX] {
+            let mut coefficients = vec![0; 4096];
+            coefficients[ll..].fill(level);
+            let mut scratch = Vec::new();
+            inverse(&mut coefficients, reduced, &mut scratch);
+            assert!(coefficients.iter().all(|&pixel| pixel == level));
+            assert_eq!(scratch.capacity(), 0);
+        }
+        // Even one detail coefficient or a nonuniform LL3 invalidates the shortcut.
+        for index in [ll - 1, 4095] {
+            let mut coefficients = vec![0; 4096];
+            coefficients[index] = 64;
+            inverse(&mut coefficients, reduced, &mut Vec::new());
+            assert!(coefficients.windows(2).any(|pair| pair[0] != pair[1]));
+        }
+    }
+}
+
+#[test]
 fn inverse_constant_tiles_and_full_range_color() {
     for reduced in [false, true] {
         let mut coefficients = vec![0; 4096];
         let (start, count) = bands(reduced)[9];
         coefficients[start..start + count].fill(-4096);
-        inverse(&mut coefficients, reduced);
+        inverse(&mut coefficients, reduced, &mut Vec::new());
         assert!(coefficients.iter().all(|value| *value == -4096));
-        let pixels = colors(&[coefficients, vec![0; 4096], vec![0; 4096]]);
+        let mut pixels = Vec::new();
+        colors(&[coefficients, vec![0; 4096], vec![0; 4096]], &mut pixels);
         assert!(
             pixels
                 .as_chunks::<4>()
@@ -102,5 +137,5 @@ fn quantization_uses_wire_band_order_and_bounded_coefficients() {
         );
     }
     assert!(scale(i32::MAX, 1).is_err());
-    assert!(rlgr(&[], false).is_err());
+    assert!(rlgr(&[], false, &mut coefficients).is_err());
 }

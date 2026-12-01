@@ -1,5 +1,6 @@
 # RustRDP
 
+[![crates.io version](https://img.shields.io/crates/v/rustrdp)](https://crates.io/crates/rustrdp)
 [![Rust](https://img.shields.io/badge/rust-1.100.0%2B-orange.svg)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 

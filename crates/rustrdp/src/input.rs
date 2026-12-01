@@ -135,14 +135,19 @@ impl InputState {
             x,
             y,
         });
-        Ok(vec![if info.fastpath_input {
-            fast_path(&events)?
-        } else {
-            slow_path(&events, info)?
-        }])
+        Ok(vec![packet(&events, info)?])
     }
 
     pub fn encode(&mut self, input: Input, info: &ConnectionInfo) -> Result<Vec<Vec<u8>>> {
+        self.encode_with_motion(input, info, &[])
+    }
+
+    fn encode_with_motion(
+        &mut self,
+        input: Input,
+        info: &ConnectionInfo,
+        preceding: &[(u16, u16)],
+    ) -> Result<Vec<Vec<u8>>> {
         if info.width == 0 || info.height == 0 {
             return Err(Error::Invalid("input dimensions"));
         }
@@ -177,7 +182,15 @@ impl InputState {
                 }
             }
             Input::Paste => self.paste(&mut events),
-            Input::Pointer { x, y } => self.move_to(x, y, info, &mut events),
+            Input::Pointer { x, y } => {
+                if preceding.is_empty() {
+                    let event = self.move_to(x, y, info);
+                    return Ok(vec![packet(&[event], info)?]);
+                }
+                events.reserve_exact(preceding.len() + 1);
+                events.extend(preceding.iter().map(|&(x, y)| self.move_to(x, y, info)));
+                events.push(self.move_to(x, y, info));
+            }
             Input::MouseButton {
                 button,
                 pressed,
@@ -189,12 +202,19 @@ impl InputState {
                 {
                     return Err(Error::Unsupported("extended mouse buttons"));
                 }
-                self.move_to(x, y, info, &mut events);
+                let previous = self.position;
+                let movement = self.move_to(x, y, info);
                 let changed = if pressed {
                     self.buttons.insert(button)
                 } else {
                     self.buttons.remove(&button)
                 };
+                // Button events carry their own coordinates (MS-RDPBCGR
+                // 2.2.8.1.1.3.1.1.3/.4). Only inject a move for a new pixel
+                // or when a redundant button transition amounts to a move.
+                if previous != self.position || !changed {
+                    events.push(movement);
+                }
                 if changed {
                     events.push(mouse_button(button, pressed, self.position));
                 }
@@ -208,10 +228,17 @@ impl InputState {
                 if horizontal && !info.horizontal_wheel {
                     return Err(Error::Unsupported("horizontal mouse wheel"));
                 }
-                self.move_to(x, y, info, &mut events);
+                events.push(self.move_to(x, y, info));
                 let mut remaining = i32::from(delta);
                 while remaining != 0 {
-                    let rotation = remaining.clamp(-256, 255);
+                    // Two WHEEL_DELTA detents fit in the signed 9-bit field.
+                    // Split oversized rotations on a detent boundary so an
+                    // ordinary wheel does not produce fractional wheel events.
+                    let rotation = if (-256..=255).contains(&remaining) {
+                        remaining
+                    } else {
+                        remaining.signum() * 240
+                    };
                     remaining -= rotation;
                     events.push(Event::Mouse {
                         extended: false,
@@ -237,24 +264,18 @@ impl InputState {
         }
         events
             .chunks(255)
-            .map(|events| {
-                if info.fastpath_input {
-                    fast_path(events)
-                } else {
-                    slow_path(events, info)
-                }
-            })
+            .map(|events| packet(events, info))
             .collect()
     }
 
-    fn move_to(&mut self, x: u16, y: u16, info: &ConnectionInfo, events: &mut Vec<Event>) {
+    fn move_to(&mut self, x: u16, y: u16, info: &ConnectionInfo) -> Event {
         self.position = (x.min(info.width - 1), y.min(info.height - 1));
-        events.push(Event::Mouse {
+        Event::Mouse {
             extended: false,
             flags: 0x0800,
             x: self.position.0,
             y: self.position.1,
-        });
+        }
     }
 
     fn paste(&self, events: &mut Vec<Event>) {
@@ -313,18 +334,38 @@ fn mouse_button(button: MouseButton, pressed: bool, (x, y): (u16, u16)) -> Event
     }
 }
 
+fn packet(events: &[Event], info: &ConnectionInfo) -> Result<Vec<u8>> {
+    if info.fastpath_input {
+        fast_path(events)
+    } else {
+        slow_path(events, info)
+    }
+}
+
 fn fast_path(events: &[Event]) -> Result<Vec<u8>> {
     let count = u8::try_from(events.len()).map_err(|_| Error::Limit("input event count"))?;
-    let mut body = Vec::new();
+    let event_bytes: usize = events
+        .iter()
+        .map(|event| match event {
+            Event::Key { .. } => 2,
+            Event::Unicode { .. } => 3,
+            Event::Mouse { .. } => 7,
+        })
+        .sum();
+    let short_length = 2 + usize::from(count > 15) + event_bytes;
+    let length = short_length + usize::from(short_length >= 128);
+    let mut packet = Vec::with_capacity(length);
+    packet.push(if count <= 15 { count << 2 } else { 0 });
+    wire::put_per_length(&mut packet, length)?;
     if count > 15 {
-        body.push(count);
+        packet.push(count);
     }
     for event in events {
         match *event {
-            Event::Key { code, flags } => body.extend_from_slice(&[flags, code]),
+            Event::Key { code, flags } => packet.extend_from_slice(&[flags, code]),
             Event::Unicode { code, released } => {
-                body.push(0x80 | u8::from(released));
-                body.extend_from_slice(&code.to_le_bytes());
+                packet.push(0x80 | u8::from(released));
+                packet.extend_from_slice(&code.to_le_bytes());
             }
             Event::Mouse {
                 extended,
@@ -332,20 +373,13 @@ fn fast_path(events: &[Event]) -> Result<Vec<u8>> {
                 x,
                 y,
             } => {
-                body.push(if extended { 0x40 } else { 0x20 });
+                packet.push(if extended { 0x40 } else { 0x20 });
                 for value in [flags, x, y] {
-                    body.extend_from_slice(&value.to_le_bytes());
+                    packet.extend_from_slice(&value.to_le_bytes());
                 }
             }
         }
     }
-    let mut packet = vec![if count <= 15 { count << 2 } else { 0 }];
-    if body.len() + 2 < 128 {
-        packet.push((body.len() + 2) as u8);
-    } else {
-        wire::put_per_length(&mut packet, body.len() + 3)?;
-    }
-    packet.extend_from_slice(&body);
     Ok(packet)
 }
 
@@ -401,8 +435,45 @@ mod tests {
             surface_commands: 0,
             nscodec: false,
             frame_acknowledgements: false,
+            suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
+        }
+    }
+
+    #[test]
+    fn only_unmodified_absolute_moves_can_replace_unsent_hover_in_either_wire_format() {
+        for fast in [true, false] {
+            let info = info(fast);
+            let controller = SessionInput::new(&info);
+            controller.resume(&info);
+            let mut reference = InputState::default();
+            let pointer = || Input::Pointer { x: 12, y: 8 };
+            let shift = |pressed| Input::Key {
+                scancode: 0x2a,
+                pressed,
+            };
+            let button = |pressed| Input::MouseButton {
+                button: MouseButton::Left,
+                pressed,
+                x: 12,
+                y: 8,
+            };
+            for (input, hover) in [
+                (pointer(), true),
+                (shift(true), false),
+                (pointer(), false),
+                (shift(false), false),
+                (button(true), false),
+                (pointer(), false),
+                (button(false), false),
+                (pointer(), true),
+            ] {
+                let expected = reference.encode(input.clone(), &info).unwrap();
+                let (batch, is_hover) = controller.encode_with_hover(input).unwrap().unwrap();
+                assert_eq!(is_hover, hover);
+                assert_eq!(batch.packets, expected);
+            }
         }
     }
 
@@ -493,6 +564,79 @@ mod tests {
             .collect();
         reader.finish().unwrap();
         positions
+    }
+
+    #[test]
+    fn buffered_motion_respects_modifiers_clamps_each_point_and_rejects_oversize_batches() {
+        for fast in [true, false] {
+            let info = info(fast);
+            let controller = SessionInput::new(&info);
+            controller.resume(&info);
+            let _ = controller
+                .encode(Input::Key {
+                    scancode: 0x2a,
+                    pressed: true,
+                })
+                .unwrap();
+            let (batch, hover) = controller
+                .encode_pointer_motion(&[(400, 500)], (3, 4))
+                .unwrap()
+                .unwrap();
+            assert!(!hover);
+            assert_eq!(batch.packets.len(), 1);
+            assert_eq!(
+                decode_activity(&batch.packets[0], fast),
+                [(319, 199), (3, 4)]
+            );
+            assert!(matches!(
+                controller.encode_pointer_motion(&[(0, 0); 255], (2, 3)),
+                Err(Error::Limit(_))
+            ));
+            assert_eq!(controller.position(), (3, 4));
+        }
+    }
+
+    #[test]
+    fn button_transitions_at_the_last_pointer_pixel_do_not_inject_another_move() {
+        for fast in [true, false] {
+            let info = info(fast);
+            let controller = SessionInput::new(&info);
+            controller.resume(&info);
+            for button in [MouseButton::Left, MouseButton::Back] {
+                controller
+                    .encode(Input::Pointer { x: 319, y: 199 })
+                    .unwrap();
+                for pressed in [true, false] {
+                    let input = Input::MouseButton {
+                        button,
+                        pressed,
+                        x: 500,
+                        y: 199,
+                    };
+                    let batch = controller.encode(input).unwrap().unwrap();
+                    let click = mouse_button(button, pressed, (319, 199));
+                    assert_eq!(batch.packets, [packet(&[click], &info).unwrap()]);
+                }
+                let batch = controller
+                    .encode(Input::MouseButton {
+                        button,
+                        pressed: true,
+                        x: 17,
+                        y: 11,
+                    })
+                    .unwrap()
+                    .unwrap();
+                let movement = Event::Mouse {
+                    extended: false,
+                    flags: 0x0800,
+                    x: 17,
+                    y: 11,
+                };
+                let click = mouse_button(button, true, (17, 11));
+                assert_eq!(batch.packets, [packet(&[movement, click], &info).unwrap()]);
+                controller.encode(Input::ReleaseAll).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -652,6 +796,52 @@ mod tests {
     }
 
     #[test]
+    fn fast_path_preserves_the_microsoft_move_and_variable_header_boundaries() {
+        let mut state = InputState::default();
+        let info = ConnectionInfo {
+            width: 800,
+            height: 600,
+            ..info(true)
+        };
+        let packets = state
+            .encode(Input::Pointer { x: 683, y: 367 }, &info)
+            .unwrap();
+        // MS-RDPBCGR 4.7, using the unencrypted header for an external TLS transport.
+        assert_eq!(packets, [vec![4, 9, 0x20, 0, 8, 0xab, 2, 0x6f, 1]]);
+
+        // One move followed by wheel events. Exercise both sides of the
+        // four-bit event count and of the one-byte packet length.
+        for (count, header) in [
+            (15i16, &[60, 107][..]),
+            (16, &[0, 115, 16]),
+            (17, &[0, 122, 17]),
+            (18, &[0, 0x80, 130, 18]),
+        ] {
+            let packets = state
+                .encode(
+                    Input::Wheel {
+                        horizontal: false,
+                        delta: (count - 1) * 240,
+                        x: 683,
+                        y: 367,
+                    },
+                    &info,
+                )
+                .unwrap();
+            let packet = &packets[0];
+            assert_eq!(&packet[..header.len()], header);
+            assert_eq!(
+                &packet[header.len()..header.len() + 7],
+                &[0x20, 0, 8, 0xab, 2, 0x6f, 1]
+            );
+            assert_eq!(
+                &packet[header.len() + 7..],
+                [0x20, 0xf0, 2, 0, 0, 0, 0].repeat(count as usize - 1)
+            );
+        }
+    }
+
+    #[test]
     fn unicode_surrogates_and_releases_keep_their_order() {
         let packets = InputState::default()
             .encode(Input::Unicode("😀".into()), &info(true))
@@ -714,6 +904,50 @@ mod tests {
             total += count;
         }
         assert_eq!(total, 8192);
+    }
+
+    #[test]
+    fn wheel_bursts_preserve_whole_detents_and_the_high_resolution_remainder() {
+        for fast in [true, false] {
+            let info = info(fast);
+            for horizontal in [true, false] {
+                for (delta, rotations) in [
+                    (360, &[240_i16, 120][..]),
+                    (-360, &[-240, -120]),
+                    (257, &[240, 17]),
+                    (-257, &[-240, -17]),
+                    (255, &[255]),
+                    (-256, &[-256]),
+                    (30, &[30]),
+                ] {
+                    let actual = InputState::default()
+                        .encode(
+                            Input::Wheel {
+                                horizontal,
+                                delta,
+                                x: 3,
+                                y: 5,
+                            },
+                            &info,
+                        )
+                        .unwrap();
+                    let mut expected = vec![Event::Mouse {
+                        extended: false,
+                        flags: 0x0800,
+                        x: 3,
+                        y: 5,
+                    }];
+                    expected.extend(rotations.iter().map(|&rotation| Event::Mouse {
+                        extended: false,
+                        flags: (if horizontal { 0x0400 } else { 0x0200 })
+                            | (rotation as u16 & 0x01ff),
+                        x: 0,
+                        y: 0,
+                    }));
+                    assert_eq!(actual, [packet(&expected, &info).unwrap()]);
+                }
+            }
+        }
     }
 
     #[test]

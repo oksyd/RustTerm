@@ -1,16 +1,18 @@
+use std::borrow::Cow;
+
 use crate::{Error, Result, wire::Reader};
 
 // MS-RDPEGFX 2.2.4.3. The caller has already bounded the destination rectangle.
-pub(super) fn decode(data: &[u8], width: u16, height: u16) -> Result<Vec<u8>> {
+pub(super) fn decode(data: &[u8], width: u16, height: u16) -> Result<Cow<'_, [u8]>> {
     let size = usize::from(width) * usize::from(height);
     let mut input = Reader::new(data);
     if input.u16_le()? != 0x414c || size == 0 {
         return Err(Error::Invalid("alpha bitmap header"));
     }
     if input.u16_le()? == 0 {
-        let output = input.take(size)?.to_vec();
+        let output = input.take(size)?;
         input.finish()?;
-        return Ok(output);
+        return Ok(Cow::Borrowed(output));
     }
     let mut output = Vec::new();
     output
@@ -27,7 +29,7 @@ pub(super) fn decode(data: &[u8], width: u16, height: u16) -> Result<Vec<u8>> {
     if output.len() != size {
         return Err(Error::Invalid("alpha bitmap size"));
     }
-    Ok(output)
+    Ok(Cow::Owned(output))
 }
 
 // Residual, alpha and RLEX runs use the same cascading 8/16/32-bit length.
@@ -49,12 +51,14 @@ mod tests {
 
     #[test]
     fn raw_and_compressed_planes_have_exact_bounds() {
+        let packet = [0x4c, 0x41, 0, 0, 0, 64, 128, 255];
+        let raw = decode(&packet, 2, 2).unwrap();
+        assert_eq!(&raw[..], &packet[4..]);
+        assert_eq!(raw.as_ptr(), packet[4..].as_ptr());
         assert_eq!(
-            decode(&[0x4c, 0x41, 0, 0, 0, 64, 128, 255], 2, 2).unwrap(),
-            [0, 64, 128, 255]
-        );
-        assert_eq!(
-            decode(&[0x4c, 0x41, 1, 0, 42, 3, 255, 1], 2, 2).unwrap(),
+            decode(&[0x4c, 0x41, 1, 0, 42, 3, 255, 1], 2, 2)
+                .unwrap()
+                .as_ref(),
             [42, 42, 42, 255]
         );
         assert_eq!(

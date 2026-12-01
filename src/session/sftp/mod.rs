@@ -1763,6 +1763,7 @@ mod tests {
                 port,
                 username: "test".into(),
                 auth: SshAuth::Password("test".into()),
+                vpn: None,
                 known_hosts_path: known_hosts,
                 timeout_secs: 5,
                 keepalive_secs: 0,

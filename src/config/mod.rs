@@ -4,6 +4,7 @@ use crate::i18n::{Message, messages as i18n_key};
 
 mod credential_process;
 pub mod credentials;
+mod cstp;
 mod elasticsearch;
 mod groups;
 pub mod known_hosts;
@@ -22,6 +23,7 @@ mod workspace;
 
 pub use credential_process::{ProcessCredentialStore, run_credential_worker};
 pub use credentials::{CredentialRef, CredentialStore, Secret, SystemCredentialStore};
+pub use cstp::CstpGateway;
 pub use elasticsearch::{ElasticsearchAuth, ElasticsearchConfig};
 pub use groups::GroupNode;
 pub use known_hosts::{HostKey, HostKeyStatus, KnownHosts};
@@ -53,9 +55,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Version 2 adds automatic SSH forwarding and selection highlighting. Readers
-// reject unknown fields, so new writers must advertise the incompatible format.
-pub const SCHEMA_VERSION: u32 = 2;
+// Version 3 adds per-connection VPN routes. Older readers reject unknown fields.
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -247,7 +248,8 @@ impl AppConfig {
     pub fn uses_credential(&self, reference: CredentialRef) -> bool {
         self.profiles
             .iter()
-            .any(|profile| profile.connection.credential_ref() == Some(reference))
+            .flat_map(Profile::credential_references)
+            .any(|saved| saved == reference)
     }
 
     /// Referenced SSH profiles must remain available until their connection routes are changed.

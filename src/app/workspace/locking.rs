@@ -284,7 +284,7 @@ impl Workspace {
             .password
             .update(cx, |input, cx| input.clear(cx));
         self.window_state.set_locked(true);
-        self.cancel_profile_test();
+        self.cancel_profile_test(cx);
         for pane in self.panes.values() {
             pane.set_locked(true, cx);
             pane.set_visible(false, cx);

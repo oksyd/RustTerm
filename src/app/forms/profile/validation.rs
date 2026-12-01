@@ -48,6 +48,8 @@ impl ProfileForm {
         };
         let input = if field == i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE {
             self.credentials.input.clone()
+        } else if field == i18n_key::CONNECTIONS_CSTP_PASSWORD {
+            self.vpn_password.clone()
         } else if let Some((_, input)) = self.fields.0.iter().find(|(label, _)| *label == field) {
             input.clone()
         } else {
@@ -59,10 +61,12 @@ impl ProfileForm {
         self.credentials
             .input
             .update(cx, |input, cx| input.clear_validation_error(cx));
+        self.vpn_password
+            .update(cx, |input, cx| input.clear_validation_error(cx));
         if self.kind == ProfileKind::Rdp {
             self.reveal_rdp_field(field);
         } else {
-            self.advanced = self.advanced_fields().contains(&field);
+            self.advanced = self.advanced_fields().contains(&field) || Self::is_vpn_field(field);
         }
         input.update(cx, |input, cx| input.set_validation_error(message, cx));
         input.read(cx).focus(window);

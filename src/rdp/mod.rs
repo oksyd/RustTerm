@@ -54,6 +54,8 @@ const COMMAND_BYTE_LIMIT: usize = MAX_CLIPBOARD_CONTENT_BYTES + 2 * MAX_CLIPBOAR
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RdpError {
+    #[error("{0}")]
+    Vpn(String),
     #[error("{message}")]
     Ssh {
         kind: crate::session::FailureKind,
@@ -170,6 +172,7 @@ impl RdpError {
     pub fn diagnostic_code(&self) -> &'static str {
         match self {
             Self::Ssh { .. } => "rdp-error-ssh",
+            Self::Vpn(_) => "rdp-error-vpn",
             Self::InvalidConfig => "rdp-error-invalid-config",
             Self::Connection => "rdp-error-connection",
             Self::Network { failure, .. } => failure.code(),
@@ -409,6 +412,13 @@ pub enum RdpMouseButton {
     Forward,
 }
 
+/// Single-monitor Display Control request in physical pixels and percent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdpDesktopLayout {
+    pub size: (u16, u16),
+    pub desktop_scale: u32,
+}
+
 pub enum RdpCommand {
     RemoteApp(rustrdp::remote_app::RemoteAppCommand),
     ReceiveFiles {
@@ -448,6 +458,7 @@ pub enum RdpCommand {
         width: u16,
         height: u16,
     },
+    SetDesktopLayout(RdpDesktopLayout),
     Clipboard {
         revision: u64,
         action: RdpClipboardAction,
@@ -468,6 +479,7 @@ impl RdpCommand {
                 | Self::Unicode(_)
                 | Self::Wheel { .. }
                 | Self::Resize { .. }
+                | Self::SetDesktopLayout(_)
                 | Self::Clipboard { .. }
         )
     }
@@ -475,6 +487,7 @@ impl RdpCommand {
 
 struct QueuedCommand {
     command: RdpCommand,
+    preceding_moves: std::collections::VecDeque<(u16, u16)>,
     paste: Option<CancellationToken>,
     queued_at: std::time::Instant,
     completion: Option<input_worker::CommandCompletion>,
@@ -485,6 +498,7 @@ impl QueuedCommand {
     fn new(command: RdpCommand, paste: Option<CancellationToken>) -> Self {
         Self {
             command,
+            preceding_moves: Default::default(),
             paste,
             queued_at: std::time::Instant::now(),
             completion: None,
@@ -511,10 +525,16 @@ impl Drop for Control {
 #[derive(Clone)]
 pub struct RdpSender {
     commands: commands::Sender,
+    display_updates: watch::Sender<bool>,
     presented: watch::Sender<Option<rustrdp::FrameToken>>,
     control: Arc<Control>,
 }
 impl RdpSender {
+    pub fn set_display_updates(&self, allow: bool) {
+        self.display_updates
+            .send_if_modified(|current| std::mem::replace(current, allow) != allow);
+    }
+
     /// Reports a complete desktop snapshot consumed by the renderer, without
     /// waiting for a monitor refresh or competing with the user input queue.
     /// Later receipts include earlier frames; only the latest feedback is needed.
@@ -575,6 +595,13 @@ impl RdpSender {
                 return Err(RdpError::FileSelection);
             }
             RdpCommand::Resize { width, height } => check_dimensions(*width, *height)?,
+            RdpCommand::SetDesktopLayout(layout) => {
+                let (width, height) = layout.size;
+                check_dimensions(width, height)?;
+                if !width.is_multiple_of(2) || !(100..=500).contains(&layout.desktop_scale) {
+                    return Err(RdpError::InvalidConfig);
+                }
+            }
             RdpCommand::Key { scancode, .. } if !matches!(*scancode >> 8, 0 | 0xe0 | 0xe1) => {
                 return Err(RdpError::InvalidConfig);
             }
@@ -725,6 +752,7 @@ impl RdpClient {
         let (frames_tx, frames) = watch::channel(None);
         let (pointer_tx, pointer) = watch::channel(None);
         let (presented_tx, presented) = watch::channel(None);
+        let (display_tx, display_updates) = watch::channel(true);
         let stop = CancellationToken::new();
         let audio_muted = Arc::new(AtomicBool::new(initially_muted));
         let microphone_enabled = Arc::new(AtomicBool::new(config.audio_input));
@@ -733,6 +761,7 @@ impl RdpClient {
         let presentation = Arc::new(Mutex::new(None));
         let sender = RdpSender {
             commands: commands_tx,
+            display_updates: display_tx,
             presented: presented_tx,
             control: Arc::new(Control {
                 stop: stop.clone(),
@@ -745,8 +774,12 @@ impl RdpClient {
             }),
         };
         let mut redirection = protocol::RedirectionState {
-            tunnel: None,
+            tunnel: config
+                .vpn
+                .clone()
+                .map(|gateway| protocol::Tunnel::Vpn(gateway.into())),
             pointer: pointer_tx,
+            display_updates,
             cache_directory,
             presentation,
             audio_muted,
@@ -761,7 +794,7 @@ impl RdpClient {
                 _ = stop.cancelled() => Ok(()),
                 result = async {
                     if let crate::connection_route::Route::Ssh(ssh) = route {
-                        redirection.tunnel = Some(open_ssh_tunnel(ssh, &events_tx, stop.clone()).await?);
+                        redirection.tunnel = Some(protocol::Tunnel::Ssh(open_ssh_tunnel(ssh, &events_tx, stop.clone()).await?));
                     }
                     protocol::run(config, password, commands, &events_tx, frames_tx, presented, redirection).await
                 } => result,
@@ -787,10 +820,16 @@ impl RdpClient {
 pub(crate) async fn probe(
     connection: crate::connection_route::Prepared<RdpConfig, crate::session::TunnelConnector>,
     password: Secret,
+    vpn_secret: Option<Secret>,
     events: &mpsc::Sender<RdpEvent>,
 ) -> Result<()> {
     let (mut config, route) = connection.into_parts();
-    let tunnel = route.into_option();
+    let tunnel = route.into_option().map(protocol::Tunnel::Ssh).or_else(|| {
+        config
+            .vpn
+            .clone()
+            .map(|g| protocol::Tunnel::Vpn(crate::session::CstpRoute::for_probe(g, vpn_secret)))
+    });
     config.validate().map_err(|_| RdpError::InvalidConfig)?;
     config.host = crate::config::known_hosts::normalize_host(&config.host)
         .map_err(|_| RdpError::InvalidConfig)?;
@@ -917,6 +956,7 @@ mod tests {
             RdpSender {
                 commands,
                 presented: watch::channel(None).0,
+                display_updates: watch::channel(true).0,
                 control: Arc::new(Control {
                     stop: CancellationToken::new(),
                     presentation: Arc::new(Mutex::new(None)),
@@ -929,6 +969,29 @@ mod tests {
             },
             receive,
         )
+    }
+
+    #[test]
+    fn queued_monitor_changes_keep_the_latest_valid_size_and_dpi_together() {
+        let (sender, mut commands) = sender();
+        let send = |size, desktop_scale| {
+            sender.try_send(RdpCommand::SetDesktopLayout(RdpDesktopLayout {
+                size,
+                desktop_scale,
+            }))
+        };
+        send((1280, 720), 100).unwrap();
+        send((1920, 1080), 150).unwrap();
+        assert_eq!(send((1921, 1080), 150), Err(RdpError::InvalidConfig));
+        assert_eq!(send((1920, 1080), 501), Err(RdpError::InvalidConfig));
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            RdpCommand::SetDesktopLayout(RdpDesktopLayout {
+                size: (1920, 1080),
+                desktop_scale: 150
+            })
+        ));
+        assert!(commands.is_empty());
     }
 
     #[test]

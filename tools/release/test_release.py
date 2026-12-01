@@ -118,7 +118,7 @@ class ReleaseTests(unittest.TestCase):
         source.mkdir()
         (source / 'Cargo.toml').write_text(
             '[package]\nname = "package-fixture"\nversion = "0.1.0"\nedition = "2024"\n'
-            f'include = {json.dumps(include)}\n', encoding='utf-8')
+            f'include = {json.dumps(include)}\n[workspace]\n', encoding='utf-8')
         public = {
             'README.md', 'LICENSE', 'build.rs', 'src/main.rs',
             'src/update/installer/install.py', 'src/terminal/integration/remote.bash',

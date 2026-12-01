@@ -44,19 +44,23 @@ pub(super) fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 }
 
 impl Surface {
-    pub fn update(&mut self, window: &RemoteWindow, frame: &RdpFrame) {
-        if self.last_frame == frame.sequence && self.last_window.as_ref() == Some(window) {
-            return;
-        }
+    /// Returns whether the dimensions or visible pixels of this window changed.
+    pub fn update(&mut self, window: &RemoteWindow, frame: &RdpFrame) -> bool {
         let unchanged_geometry = self.last_window.as_ref() == Some(window);
+        if unchanged_geometry && self.last_frame == frame.sequence {
+            return false;
+        }
         self.last_frame = frame.sequence;
-        self.last_window = Some(window.clone());
+        if !unchanged_geometry {
+            self.last_window = Some(window.clone());
+        }
         let region = content(window);
         let size = (
             (region.right - region.left).max(0) as u16,
             (region.bottom - region.top).max(0) as u16,
         );
-        if self.size != size {
+        let mut changed = self.size != size;
+        if changed {
             self.size = size;
             self.tiles.clear();
             for y in (0..size.1).step_by(usize::from(TILE)) {
@@ -100,10 +104,9 @@ impl Surface {
             let mut pixels = None;
             for (source_index, source) in frame.tiles.iter().enumerate() {
                 if unchanged_geometry
-                    && self
-                        .last_sources
-                        .get(source_index)
-                        .is_some_and(|previous| previous.ptr_eq(&Arc::downgrade(source)))
+                    && self.last_sources.get(source_index).is_some_and(|previous| {
+                        std::ptr::eq(previous.as_ptr(), Arc::as_ptr(source))
+                    })
                 {
                     continue;
                 }
@@ -137,6 +140,7 @@ impl Surface {
                 }
             }
             if let Some(pixels) = pixels {
+                changed = true;
                 *destination = Arc::new(RdpTile {
                     x: destination.x,
                     y: destination.y,
@@ -147,6 +151,7 @@ impl Surface {
             }
         }
         self.last_sources = frame.tiles.iter().map(Arc::downgrade).collect();
+        changed
     }
 }
 
@@ -189,6 +194,30 @@ mod tests {
             hide_local_pointer: false,
             remote_windows: vec![],
         }
+    }
+
+    #[test]
+    fn only_changes_to_this_windows_pixels_or_size_require_a_repaint() {
+        let mut surface = Surface::default();
+        let mut remote = window();
+        let first = frame(1, 5);
+        assert!(surface.update(&remote, &first));
+        assert!(!surface.update(&remote, &first));
+
+        // The top-left desktop pixel is outside this window, but shares its source tile.
+        let mut next = frame(2, 5);
+        Arc::get_mut(&mut next.tiles[0]).unwrap().pixels[0] = 9;
+        assert!(!surface.update(&remote, &next));
+        remote.title = "new caption".into();
+        assert!(!surface.update(&remote, &next));
+
+        let mut changed = frame(3, 5);
+        Arc::get_mut(&mut changed.tiles[0]).unwrap().pixels[(4 + 1) * 4] = 8;
+        assert!(surface.update(&remote, &changed));
+        assert_eq!(surface.tiles[0].pixels[0], 8);
+        remote.size = (1, 2);
+        assert!(surface.update(&remote, &changed));
+        assert_eq!(surface.size, (1, 2));
     }
 
     #[test]

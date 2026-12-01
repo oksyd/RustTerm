@@ -1,4 +1,4 @@
-//! A remote TCP stream may be carried by a direct socket or an SSH channel.
+//! TCP transports for remote connections. Tunneled streams have no direct peer address.
 use super::ssh::connection::DirectTcpStream;
 use std::{
     io,
@@ -13,12 +13,16 @@ use tokio::{
 pub(crate) enum NetworkStream {
     Tcp(TcpStream),
     Ssh(DirectTcpStream),
+    Cstp {
+        stream: cstp::Stream,
+        _session: std::sync::Arc<super::vpn::SessionSlot>,
+    },
 }
 impl NetworkStream {
     pub fn peer_addr(&self) -> io::Result<Option<SocketAddr>> {
         match self {
             Self::Tcp(stream) => stream.peer_addr().map(Some),
-            Self::Ssh(_) => Ok(None),
+            Self::Ssh(_) | Self::Cstp { .. } => Ok(None),
         }
     }
 }
@@ -31,6 +35,7 @@ impl AsyncRead for NetworkStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Ssh(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Cstp { stream, .. } => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -43,18 +48,21 @@ impl AsyncWrite for NetworkStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Self::Ssh(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Cstp { stream, .. } => Pin::new(stream).poll_write(cx, buf),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Ssh(s) => Pin::new(s).poll_flush(cx),
+            Self::Cstp { stream, .. } => Pin::new(stream).poll_flush(cx),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Ssh(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Cstp { stream, .. } => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }

@@ -10,8 +10,8 @@ use rustterm::{
     config::{RdpConfig, RdpViewMode as Zoom, RdpViewState, Secret, Settings},
     i18n::{Message, tr},
     rdp::{
-        RdpClient, RdpClipboardAction, RdpClipboardEvent, RdpCommand, RdpEvent, RdpFrame,
-        RdpMouseButton, RdpSender,
+        RdpClient, RdpClipboardAction, RdpClipboardEvent, RdpCommand, RdpDesktopLayout, RdpEvent,
+        RdpFrame, RdpMouseButton, RdpSender,
     },
 };
 use std::{
@@ -173,6 +173,8 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(windows)]
+        input::win32_wheel::install(window);
         let focus = cx.focus_handle();
         let menu_focus = cx.focus_handle();
         let subscriptions = vec![
@@ -191,7 +193,7 @@ impl RdpView {
                     return;
                 }
                 this.physical_modifiers = window.modifiers();
-                this.unread = false;
+                this.set_unread(false);
                 cx.emit(PaneEvent::Focused(this.index));
                 cx.notify();
             }),
@@ -261,6 +263,7 @@ impl RdpView {
                             return false;
                         }
                         this.invalidate_frame_acknowledgements();
+                        this.sync_display_updates();
                         // The X11 observer can report restoration after GPUI's
                         // MapNotify repaint. Wake the retained desktop even when
                         // the server is waiting for its outstanding frame ACKs.
@@ -291,10 +294,10 @@ impl RdpView {
                 launch.config.height,
             ),
             config: launch.config.clone(),
-            desktop_scale: launch
-                .config
-                .desktop_scale
-                .unwrap_or_else(|| automatic_desktop_scale(window.scale_factor())),
+            desktop_scale: resolved_desktop_scale(
+                launch.config.desktop_scale,
+                window.scale_factor(),
+            ),
             device_scale: window.scale_factor(),
             negotiated_color_depth: None,
             window_state,
@@ -520,6 +523,7 @@ impl RdpView {
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
+            self.sync_display_updates();
             if self.config.mute_audio_in_background {
                 self.sync_audio_mute(cx);
             }
@@ -613,6 +617,23 @@ impl RdpView {
         format!("{user}@{host}:{}", self.config.port)
     }
 
+    fn set_unread(&mut self, unread: bool) {
+        if self.unread != unread {
+            self.unread = unread;
+            self.sync_display_updates();
+        }
+    }
+
+    fn sync_display_updates(&self) {
+        if let Some(sender) = &self.sender {
+            sender.set_display_updates(desktop_updates_allowed(
+                self.window_state.visibility.is_visible(),
+                self.visible,
+                self.unread,
+            ));
+        }
+    }
+
     fn surface_visible(&self) -> bool {
         self.visible && !self.window_state.is_locked() && self.window_state.visibility.is_visible()
     }
@@ -651,6 +672,7 @@ impl RdpView {
                 | RdpCommand::Unicode(_)
                 | RdpCommand::Wheel { .. }
                 | RdpCommand::Resize { .. }
+                | RdpCommand::SetDesktopLayout(_)
                 | RdpCommand::ReleaseAll
                 | RdpCommand::PasteRemote
         ) {
@@ -787,12 +809,18 @@ impl RdpView {
         {
             return;
         }
-        let Some(requested) = resize_dimensions(self.connection_layout(), self.device_scale) else {
+        let current = RdpDesktopLayout {
+            size: self.last_resize.unwrap_or(self.desktop_size),
+            desktop_scale: self.desktop_scale,
+        };
+        let Some(requested) = resize_request(
+            self.connection_layout(),
+            self.device_scale,
+            self.config.desktop_scale,
+            current,
+        ) else {
             return;
         };
-        if self.last_resize.unwrap_or(self.desktop_size) == requested {
-            return;
-        }
         // Replace a pending resize instead of queueing every pixel of a drag.
         // This timer exists only while the viewport is actually changing.
         self.resize_task = Some(cx.spawn(async move |this, cx| {
@@ -802,21 +830,16 @@ impl RdpView {
                     && this.zoom == Zoom::Dynamic
                     && !this.window_state.is_locked()
                     && this.state == State::Connected
-                    && this.send(
-                        RdpCommand::Resize {
-                            width: requested.0,
-                            height: requested.1,
-                        },
-                        cx,
-                    )
+                    && this.send(RdpCommand::SetDesktopLayout(requested), cx)
                 {
-                    this.last_resize = Some(requested);
+                    this.last_resize = Some(requested.size);
+                    this.desktop_scale = requested.desktop_scale;
                     this.window_state.record_values(
                         "rdp-resize-requested",
                         [
                             this.index as u64,
-                            u64::from(requested.0),
-                            u64::from(requested.1),
+                            u64::from(requested.size.0),
+                            u64::from(requested.size.1),
                         ],
                     );
                 }
@@ -842,17 +865,38 @@ fn pan_limits(viewport: gpui::Size<Pixels>, desktop: (u16, u16), scale: f32) -> 
     )
 }
 
-fn automatic_desktop_scale(device_scale: f32) -> u32 {
-    (device_scale * 100.).round().clamp(100., 500.) as u32
+fn desktop_updates_allowed(window_visible: bool, pane_visible: bool, unread: bool) -> bool {
+    // Hidden tabs still receive their first change so they can mark unread.
+    window_visible && (pane_visible || !unread)
+}
+
+fn resolved_desktop_scale(configured: Option<u32>, device_scale: f32) -> u32 {
+    configured.unwrap_or_else(|| (device_scale * 100.).round().clamp(100., 500.) as u32)
+}
+
+fn resize_request(
+    layout: (f32, f32),
+    device_scale: f32,
+    configured_scale: Option<u32>,
+    current: RdpDesktopLayout,
+) -> Option<RdpDesktopLayout> {
+    let next = RdpDesktopLayout {
+        size: resize_dimensions(layout, device_scale)?,
+        desktop_scale: resolved_desktop_scale(configured_scale, device_scale),
+    };
+    (next != current).then_some(next)
 }
 
 fn resize_dimensions((width, height): (f32, f32), device_scale: f32) -> Option<(u16, u16)> {
-    (width > 0. && height > ui::PANE_HEADER_HEIGHT).then(|| {
+    let height = height - ui::PANE_HEADER_HEIGHT;
+    (width > 0. && height > 0. && width.is_finite() && height.is_finite()).then(|| {
+        let min_scale = (320. / width).max(200. / height);
+        let max_scale = (3840. / width).min(2160. / height);
+        let scale = device_scale.max(min_scale).min(max_scale);
+        // Only extreme aspect ratios cannot fit both minimums at the same scale.
         (
-            (width * device_scale).round().clamp(320., 3840.) as u16 & !1,
-            ((height - ui::PANE_HEADER_HEIGHT) * device_scale)
-                .round()
-                .clamp(200., 2160.) as u16,
+            (width * scale).round().max(320.) as u16 & !1,
+            (height * scale).round().max(200.) as u16,
         )
     })
 }
@@ -860,6 +904,18 @@ fn resize_dimensions((width, height): (f32, f32), device_scale: f32) -> Option<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_tabs_keep_their_first_unread_change_and_hidden_windows_pause_immediately() {
+        for unread in [false, true] {
+            for pane_visible in [false, true] {
+                assert!(!desktop_updates_allowed(false, pane_visible, unread));
+            }
+            assert!(desktop_updates_allowed(true, true, unread));
+        }
+        assert!(desktop_updates_allowed(true, false, false));
+        assert!(!desktop_updates_allowed(true, false, true));
+    }
 
     #[test]
     fn remote_resize_excludes_one_connection_bar() {
@@ -877,9 +933,25 @@ mod tests {
     }
 
     #[test]
+    fn moving_to_a_different_dpi_monitor_updates_the_layout_at_the_same_pixel_size() {
+        let current = RdpDesktopLayout {
+            size: (1920, 1080),
+            desktop_scale: 100,
+        };
+        let viewport = (1280., 720. + ui::PANE_HEADER_HEIGHT);
+        let expected = RdpDesktopLayout {
+            desktop_scale: 150,
+            ..current
+        };
+        assert_eq!(resize_request(viewport, 1.5, None, current), Some(expected));
+        assert_eq!(resize_request(viewport, 1.5, None, expected), None);
+        assert_eq!(resize_request(viewport, 1.5, Some(100), current), None);
+    }
+
+    #[test]
     fn hidpi_desktop_uses_physical_pixels_without_scaling_the_connection_bar() {
-        assert_eq!(automatic_desktop_scale(1.25), 125);
-        assert_eq!(automatic_desktop_scale(2.), 200);
+        assert_eq!(resolved_desktop_scale(None, 1.25), 125);
+        assert_eq!(resolved_desktop_scale(None, 2.), 200);
         let height = 720. + ui::PANE_HEADER_HEIGHT;
         assert_eq!(resize_dimensions((1280., height), 2.), Some((2560, 1440)));
         assert_eq!(resize_dimensions((1281., height), 1.25), Some((1600, 900)));

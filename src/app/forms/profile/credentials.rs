@@ -62,6 +62,7 @@ impl ProfileForm {
             self.draft(cx),
             self.credentials.mode,
             self.credentials.cleared_on_lock,
+            self.vpn_password_cleared,
         )
     }
 
@@ -169,6 +170,8 @@ impl ProfileForm {
     }
 
     pub fn clear_sensitive(&mut self, cx: &mut Context<Self>) {
+        self.vpn_password_cleared |= !self.vpn_password.read(cx).value().is_empty();
+        self.vpn_password.update(cx, |input, cx| input.clear(cx));
         self.credentials.cleared_on_lock |= self.credentials.mode == Mode::Replace
             || !self.credentials.input.read(cx).value().is_empty();
         self.credentials

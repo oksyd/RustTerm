@@ -437,6 +437,7 @@ pub struct ConnectionInfo {
     pub(crate) surface_commands: u32,
     pub(crate) nscodec: bool,
     pub(crate) frame_acknowledgements: bool,
+    pub(crate) suppress_output_supported: bool,
     pub(crate) message_channel_id: Option<u16>,
     pub(crate) multitransport_flags: u32,
 }

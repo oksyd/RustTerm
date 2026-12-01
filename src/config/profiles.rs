@@ -34,6 +34,15 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Vault entries owned or shared by this connection and its VPN gateway.
+    pub fn credential_references(&self) -> impl Iterator<Item = CredentialRef> {
+        self.connection.credential_ref().into_iter().chain(
+            self.connection
+                .vpn_gateway()
+                .and_then(|gateway| gateway.credential),
+        )
+    }
+
     pub fn elasticsearch(name: impl Into<String>, config: ElasticsearchConfig) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -189,6 +198,22 @@ impl Connection {
             Self::ClickHouse(config) => Some(DatabaseConfig::ClickHouse(config.clone())),
             Self::Postgres(config) => Some(DatabaseConfig::Postgres(config.clone())),
             Self::Sqlite(config) => Some(DatabaseConfig::Sqlite(config.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn vpn_gateway(&self) -> Option<&super::CstpGateway> {
+        match self {
+            Self::Ssh(c) => c.vpn.as_ref(),
+            Self::Rdp(c) => c.vpn.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn vpn_gateway_mut(&mut self) -> Option<&mut super::CstpGateway> {
+        match self {
+            Self::Ssh(c) => c.vpn.as_mut(),
+            Self::Rdp(c) => c.vpn.as_mut(),
             _ => None,
         }
     }

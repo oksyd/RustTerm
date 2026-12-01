@@ -19,6 +19,7 @@ async fn connection_probe_reuses_the_version_from_the_handshake() {
         ProbeRequest {
             profile: Profile::elasticsearch("ES", config),
             secret: Secret::new(String::new()),
+            vpn_secret: None,
             sentinel_secret: None,
             ssh: None,
         },

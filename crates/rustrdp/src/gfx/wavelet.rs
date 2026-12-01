@@ -88,16 +88,11 @@ fn signed(value: u32) -> i32 {
 }
 
 /// MS-RDPRFX 3.1.8.1.7, RLGR1 and RLGR3 with bounded output.
-pub(super) fn rlgr(data: &[u8], pair_mode: bool) -> Result<Vec<i32>> {
-    rlgr_values(data, pair_mode, 4096)
-}
-
-fn rlgr_values(data: &[u8], pair_mode: bool, count: usize) -> Result<Vec<i32>> {
+pub(super) fn rlgr(data: &[u8], pair_mode: bool, output: &mut [i32]) -> Result<()> {
     if data.is_empty() {
         return Err(Error::Truncated);
     }
     let mut bits = Bits::new(data);
-    let mut output = vec![0; count];
     let mut index = 0usize;
     let mut run_parameter = 8u32;
     let mut rice_parameter = 8u32;
@@ -114,11 +109,14 @@ fn rlgr_values(data: &[u8], pair_mode: bool, count: usize) -> Result<Vec<i32>> {
                 k = run_parameter >> 3;
                 // A final all-zero run need not encode a nonzero coefficient.
                 if zeros >= output.len() - index {
-                    return Ok(output);
+                    output[index..].fill(0);
+                    return Ok(());
                 }
             }
             zeros += bits.read(k)? as usize;
-            index = index.saturating_add(zeros).min(output.len());
+            let end = index.saturating_add(zeros).min(output.len());
+            output[index..end].fill(0);
+            index = end;
             if index == output.len() {
                 break;
             }
@@ -165,7 +163,7 @@ fn rlgr_values(data: &[u8], pair_mode: bool, count: usize) -> Result<Vec<i32>> {
             }
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 pub(super) fn differential(values: &mut [i32], extrapolate: bool) -> Result<()> {
@@ -234,13 +232,22 @@ fn synthesize(low: &[i32], high: &[i32], reduced: bool, output: &mut [i32]) {
     }
 }
 
-pub(super) fn inverse(values: &mut [i32], extrapolate: bool) {
+pub(super) fn inverse(values: &mut [i32], extrapolate: bool, intermediate: &mut Vec<i32>) {
+    let (details, ll3) = values.split_at_mut(bands(extrapolate)[9].0);
+    let level = ll3[0];
+    // With zero detail bands each lifting stage repeats a constant LL3 exactly.
+    if ll3.iter().all(|&value| value == level) && details.iter().all(|&value| value == 0) {
+        if level != 0 {
+            details.fill(level);
+        }
+        return;
+    }
     let stages = if extrapolate {
         [(3807, 9, 8), (3007, 17, 16), (0, 33, 31)]
     } else {
         [(3840, 8, 8), (3072, 16, 16), (0, 32, 32)]
     };
-    let mut intermediate = vec![0; 4096];
+    intermediate.resize(4096, 0);
     for (start, low, high) in stages {
         let size = low + high;
         let source = &values[start..start + size * size];
@@ -317,8 +324,8 @@ fn synthesize_vertical(input: &[i32], low: usize, high: usize, reduced: bool, ou
     }
 }
 
-pub(super) fn colors(components: &[Vec<i32>; 3]) -> Vec<u8> {
-    let mut pixels = vec![0; 4096 * 4];
+pub(super) fn colors(components: &[Vec<i32>; 3], pixels: &mut Vec<u8>) {
+    pixels.resize(4096 * 4, 0);
     for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let y = (i64::from(components[0][index]) + 4096) * 65536;
         let cb = i64::from(components[1][index]);
@@ -332,7 +339,6 @@ pub(super) fn colors(components: &[Vec<i32>; 3]) -> Vec<u8> {
         }
         pixel[3] = 255;
     }
-    pixels
 }
 
 pub(super) fn block<'a>(reader: &mut Reader<'a>) -> Result<(u16, Reader<'a>)> {

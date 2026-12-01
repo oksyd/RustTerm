@@ -64,6 +64,13 @@ pub(super) enum Acknowledgement {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Consumed<'a> {
+    Presented(&'a FrameToken),
+    CopiedThrough(&'a FrameToken),
+    AllCopied,
+}
+
 pub(super) struct Acknowledgements {
     session: Option<Arc<()>>,
     enabled: bool,
@@ -124,7 +131,7 @@ impl Acknowledgements {
 
     #[cfg(test)]
     pub fn acknowledge(&mut self, token: &FrameToken, info: &ConnectionInfo) -> Result<Vec<Event>> {
-        self.acknowledge_with(token, true, |id, _| {
+        self.acknowledge_with(Consumed::Presented(token), |id, _| {
             Ok(vec![Event::Send(wire::share_data(
                 info.user_id,
                 info.io_channel_id,
@@ -137,27 +144,31 @@ impl Acknowledgements {
 
     pub fn acknowledge_with(
         &mut self,
-        token: &FrameToken,
-        presented: bool,
+        consumed: Consumed<'_>,
         mut encode: impl FnMut(u32, Acknowledgement) -> Result<Vec<Event>>,
     ) -> Result<Vec<Event>> {
-        if !self
-            .session
-            .as_ref()
-            .is_some_and(|session| Arc::ptr_eq(session, &token.session))
-        {
-            return Ok(Vec::new());
-        }
+        let through = match consumed {
+            Consumed::AllCopied => self.next_sequence,
+            Consumed::CopiedThrough(token) | Consumed::Presented(token) => {
+                if !self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| Arc::ptr_eq(session, &token.session))
+                {
+                    return Ok(Vec::new());
+                }
+                token.sequence
+            }
+        };
+        let presented = matches!(consumed, Consumed::Presented(_));
         // A graphics token may already have been acknowledged after output
         // copying, while earlier legacy frames still await presentation. The
         // later presentation of that same token must release those frames too.
         // Tokens are opaque and session-bound; sequence order survives resets,
         // so stale activation tokens cannot release any newer pending receipt.
-        let Some(position) = self
-            .pending
-            .iter()
-            .rposition(|&(sequence, _, _)| sequence <= token.sequence)
-        else {
+        let Some(position) = self.pending.iter().rposition(|&(sequence, _, kind)| {
+            sequence <= through && (presented || kind != Acknowledgement::Legacy)
+        }) else {
             return Ok(Vec::new());
         };
         // Encode all packets before committing the acknowledgement. A local
@@ -169,7 +180,7 @@ impl Acknowledgements {
             }
         }
         self.pending.retain(|&(sequence, _, kind)| {
-            sequence > token.sequence || (!presented && kind == Acknowledgement::Legacy)
+            sequence > through || (!presented && kind == Acknowledgement::Legacy)
         });
         Ok(events)
     }
@@ -189,13 +200,14 @@ mod tests {
         assert!(graphics.requires_presentation());
         // A failed encoder must leave both types retryable.
         assert_eq!(
-            acknowledgements
-                .acknowledge_with(&graphics, false, |_, _| Err(Error::Invalid("test encoder"))),
+            acknowledgements.acknowledge_with(Consumed::CopiedThrough(&graphics), |_, _| Err(
+                Error::Invalid("test encoder")
+            )),
             Err(Error::Invalid("test encoder"))
         );
         let mut encoded = Vec::new();
         acknowledgements
-            .acknowledge_with(&graphics, false, |id, kind| {
+            .acknowledge_with(Consumed::CopiedThrough(&graphics), |id, kind| {
                 encoded.push((id, kind));
                 Ok(Vec::new())
             })
@@ -203,7 +215,9 @@ mod tests {
         assert_eq!(encoded, [(2, Acknowledgement::Graphics { total: 1 })]);
         assert_eq!(acknowledgements.pending.len(), 1);
         acknowledgements
-            .acknowledge_with(&legacy, false, |_, _| panic!("legacy frame not presented"))
+            .acknowledge_with(Consumed::CopiedThrough(&legacy), |_, _| {
+                panic!("legacy frame not presented")
+            })
             .unwrap();
         // The GUI can skip the earlier frame and paint the latest combined
         // output. Its GFX token must still release the older legacy receipt.
@@ -213,7 +227,9 @@ mod tests {
         );
         assert!(acknowledgements.pending.is_empty());
         acknowledgements
-            .acknowledge_with(&graphics, true, |_, _| panic!("duplicate acknowledgement"))
+            .acknowledge_with(Consumed::Presented(&graphics), |_, _| {
+                panic!("duplicate acknowledgement")
+            })
             .unwrap();
     }
 
@@ -260,7 +276,7 @@ mod tests {
         assert!(!second.requires_presentation());
         let mut encoded = Vec::new();
         acknowledgements
-            .acknowledge_with(&second, true, |id, kind| {
+            .acknowledge_with(Consumed::Presented(&second), |id, kind| {
                 encoded.push((id, kind));
                 Ok(Vec::new())
             })
@@ -274,7 +290,7 @@ mod tests {
         );
         assert!(
             acknowledgements
-                .acknowledge_with(&first, true, |_, _| panic!("stale frame"))
+                .acknowledge_with(Consumed::Presented(&first), |_, _| panic!("stale frame"))
                 .unwrap()
                 .is_empty()
         );

@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{CstpGateway, SshJumpHost};
 use std::collections::HashMap;
 
 /// Workspace ownership keeps forwarding independent of individual terminal tabs.
@@ -11,8 +12,33 @@ struct Registry {
     acquisition: tokio::sync::Mutex<()>,
     stop: CancellationToken,
 }
+struct Target {
+    host: String,
+    port: u16,
+    username: String,
+    jump_hosts: Vec<SshJumpHost>,
+    vpn: Option<CstpGateway>,
+}
+
+impl Target {
+    fn matches(
+        &self,
+        host: &str,
+        port: u16,
+        username: &str,
+        jumps: &[SshJumpHost],
+        vpn: Option<&CstpGateway>,
+    ) -> bool {
+        self.host == host
+            && self.port == port
+            && self.username == username
+            && self.jump_hosts == jumps
+            && CstpGateway::same_route(self.vpn.as_ref(), vpn)
+    }
+}
+
 struct Entry {
-    identity: String,
+    target: Target,
     controller: ForwardController,
     stop: CancellationToken,
     task: JoinHandle<()>,
@@ -33,14 +59,17 @@ impl ForwardRegistry {
         // cycle and keep listeners alive after their workspace is destroyed.
         options.forwarding_registry = None;
         let _acquisition = self.0.acquisition.lock().await;
-        let identity = format!(
-            "{}\0{}\0{}\0{:?}",
-            options.host, options.port, options.username, options.jump_hosts
-        );
+        let vpn = options.vpn.as_ref().map(|route| route.gateway());
         let old = {
             let mut entries = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = entries.get(&id)
-                && entry.identity == identity
+                && entry.target.matches(
+                    &options.host,
+                    options.port,
+                    &options.username,
+                    &options.jump_hosts,
+                    vpn,
+                )
                 && entry.controller.protection == options.production_protection.into()
                 && !entry.task.is_finished()
             {
@@ -65,6 +94,13 @@ impl ForwardRegistry {
             }
         }
         let stop = self.0.stop.child_token();
+        let target = Target {
+            host: options.host.clone(),
+            port: options.port,
+            username: options.username.clone(),
+            jump_hosts: options.jump_hosts.clone(),
+            vpn: vpn.cloned(),
+        };
         let (controller, task) = start(options, stop.clone());
         self.0
             .entries
@@ -73,7 +109,7 @@ impl ForwardRegistry {
             .insert(
                 id,
                 Entry {
-                    identity,
+                    target,
                     controller: controller.clone(),
                     stop,
                     task,
@@ -91,16 +127,20 @@ impl ForwardRegistry {
             .map(|e| e.controller.clone())
     }
     pub fn matches_target(&self, id: Uuid, config: &crate::config::SshConfig) -> bool {
-        let identity = format!(
-            "{}\0{}\0{}\0{:?}",
-            config.host, config.port, config.username, config.jump_hosts
-        );
         self.0
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
-            .is_some_and(|entry| entry.identity == identity)
+            .is_some_and(|entry| {
+                entry.target.matches(
+                    &config.host,
+                    config.port,
+                    &config.username,
+                    &config.jump_hosts,
+                    config.vpn.as_ref(),
+                )
+            })
     }
     pub fn connections(&self) -> Vec<(Uuid, ForwardController)> {
         self.0
@@ -125,5 +165,53 @@ impl ForwardRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CredentialRef, CstpGateway, Secret, SshConfig};
+
+    #[tokio::test]
+    async fn forwarded_ports_follow_the_profile_when_its_vpn_route_changes() {
+        let registry = ForwardRegistry::default();
+        let id = Uuid::new_v4();
+        let secret = Secret::new(String::new());
+        let mut profile = SshConfig {
+            host: "build.example.test".into(),
+            username: "operator".into(),
+            ..Default::default()
+        };
+        let options =
+            |config: &SshConfig| SshOptions::from_config(config, &secret, Default::default());
+        let direct = registry.acquire(id, options(&profile)).await;
+        assert!(registry.matches_target(id, &profile));
+        profile.vpn = Some(CstpGateway {
+            url: "https://vpn.example.test/staff".into(),
+            username: "vpn-user".into(),
+            credential: None,
+        });
+        assert!(!registry.matches_target(id, &profile));
+        let vpn = registry.acquire(id, options(&profile)).await;
+        assert!(!vpn.same_instance(&direct));
+        assert!(registry.matches_target(id, &profile));
+
+        profile.vpn.as_mut().unwrap().credential = Some(CredentialRef::new());
+        assert!(
+            registry
+                .acquire(id, options(&profile))
+                .await
+                .same_instance(&vpn)
+        );
+        profile.vpn.as_mut().unwrap().username = "another-user".into();
+        assert!(!registry.matches_target(id, &profile));
+        assert!(
+            !registry
+                .acquire(id, options(&profile))
+                .await
+                .same_instance(&vpn)
+        );
+        registry.stop_all();
     }
 }

@@ -2,115 +2,159 @@ use std::borrow::Cow;
 
 use crate::{Error, Result, wire::Reader};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CONVERTED_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // MS-RDPNSC 2.2.2 and 3.1.8.4. The caller validates the bitmap against its
 // dimension and decoded-byte limits before entering this codec.
-pub(crate) fn decode(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
-    decode_rows(data, width, height, true)
+pub(crate) struct Planes<'a> {
+    width: usize,
+    height: usize,
+    luma_stride: usize,
+    chroma_stride: usize,
+    chroma_shift: usize,
+    loss: u8,
+    luma: Cow<'a, [u8]>,
+    orange: Cow<'a, [u8]>,
+    green: Cow<'a, [u8]>,
+    alpha: Option<Cow<'a, [u8]>>,
 }
 
-#[cfg(feature = "graphics")]
-pub(crate) fn decode_top_down(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
-    decode_rows(data, width, height, false)
-}
-
-fn decode_rows(data: &[u8], width: usize, height: usize, bottom_up: bool) -> Result<Vec<u8>> {
-    if width == 0 || height == 0 {
-        return Err(Error::Invalid("NSCodec bitmap dimensions"));
-    }
-    let area = |width: usize, height: usize| {
-        width
-            .checked_mul(height)
-            .ok_or(Error::Limit("NSCodec bitmap dimensions"))
-    };
-    let pixel_count = area(width, height)?;
-    let output_size = area(pixel_count, 4)?;
-    let mut input = Reader::new(data);
-    let lengths = [
-        input.u32_le()? as usize,
-        input.u32_le()? as usize,
-        input.u32_le()? as usize,
-        input.u32_le()? as usize,
-    ];
-    let loss = input.u8()?;
-    let subsampled = match input.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::Invalid("NSCodec subsampling level")),
-    };
-    input.skip(2)?;
-    if !(1..=7).contains(&loss) {
-        return Err(Error::Invalid("NSCodec color loss level"));
-    }
-    let luma_stride = if subsampled {
-        width
-            .checked_add(7)
-            .ok_or(Error::Limit("NSCodec padded width"))?
-            & !7
-    } else {
-        width
-    };
-    let chroma_stride = if subsampled { luma_stride / 2 } else { width };
-    let chroma_height = if subsampled {
-        height.div_ceil(2)
-    } else {
-        height
-    };
-    let luma_size = area(luma_stride, height)?;
-    let chroma_size = area(chroma_stride, chroma_height)?;
-    let expected = [luma_size, chroma_size, chroma_size, pixel_count];
-    for (index, (&length, &size)) in lengths.iter().zip(&expected).enumerate() {
-        if length > size || (length == 0 && index != 3) {
-            return Err(Error::Invalid("NSCodec plane length"));
+impl<'a> Planes<'a> {
+    pub(crate) fn parse(data: &'a [u8], width: usize, height: usize) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(Error::Invalid("NSCodec bitmap dimensions"));
         }
-    }
-    // Validate all input slices before allocating decoded planes. Each RLE
-    // decoder is confined to its own declared plane, including the raw tail.
-    let encoded = [
-        input.take(lengths[0])?,
-        input.take(lengths[1])?,
-        input.take(lengths[2])?,
-        input.take(lengths[3])?,
-    ];
-    input.finish()?;
-    let luma = plane(encoded[0], luma_size)?;
-    let orange = plane(encoded[1], chroma_size)?;
-    let green = plane(encoded[2], chroma_size)?;
-    let alpha = if encoded[3].is_empty() {
-        None
-    } else {
-        Some(plane(encoded[3], pixel_count)?)
-    };
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(output_size)
-        .map_err(|_| Error::Limit("NSCodec bitmap allocation"))?;
-    pixels.resize(output_size, 0);
-    let chroma_shift = usize::from(subsampled);
-    let recover = |value: u8| i16::from(value.wrapping_shl(u32::from(loss - 1)) as i8);
-    // Legacy Surface Bits carries bottom-up planes; a ClearCodec subcodec is
-    // top-down. Select the source row before subsampled chroma and alpha lookup.
-    // Alpha remains tightly packed even when the color planes have padding.
-    for (output_y, row) in pixels.chunks_exact_mut(width * 4).enumerate() {
-        let y = if bottom_up {
-            height - 1 - output_y
-        } else {
-            output_y
+        let area = |width: usize, height: usize| {
+            width
+                .checked_mul(height)
+                .ok_or(Error::Limit("NSCodec bitmap dimensions"))
         };
-        let chroma_row = (y >> chroma_shift) * chroma_stride;
-        for (x, target) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let luma = i16::from(luma[y * luma_stride + x]);
-            let chroma = chroma_row + (x >> chroma_shift);
-            let co = recover(orange[chroma]);
-            let cg = recover(green[chroma]);
+        let pixel_count = area(width, height)?;
+        area(pixel_count, 4)?;
+        let mut input = Reader::new(data);
+        let lengths = [
+            input.u32_le()? as usize,
+            input.u32_le()? as usize,
+            input.u32_le()? as usize,
+            input.u32_le()? as usize,
+        ];
+        let loss = input.u8()?;
+        let subsampled = match input.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Invalid("NSCodec subsampling level")),
+        };
+        input.skip(2)?;
+        if !(1..=7).contains(&loss) {
+            return Err(Error::Invalid("NSCodec color loss level"));
+        }
+        let luma_stride = if subsampled {
+            width
+                .checked_add(7)
+                .ok_or(Error::Limit("NSCodec padded width"))?
+                & !7
+        } else {
+            width
+        };
+        let chroma_stride = if subsampled { luma_stride / 2 } else { width };
+        let chroma_height = if subsampled {
+            height.div_ceil(2)
+        } else {
+            height
+        };
+        let luma_size = area(luma_stride, height)?;
+        let chroma_size = area(chroma_stride, chroma_height)?;
+        let expected = [luma_size, chroma_size, chroma_size, pixel_count];
+        for (index, (&length, &size)) in lengths.iter().zip(&expected).enumerate() {
+            if length > size || (length == 0 && index != 3) {
+                return Err(Error::Invalid("NSCodec plane length"));
+            }
+        }
+        // Validate all input slices before allocating decoded planes. Each RLE
+        // decoder is confined to its own declared plane, including the raw tail.
+        let encoded = [
+            input.take(lengths[0])?,
+            input.take(lengths[1])?,
+            input.take(lengths[2])?,
+            input.take(lengths[3])?,
+        ];
+        input.finish()?;
+        let luma = plane(encoded[0], luma_size)?;
+        let orange = plane(encoded[1], chroma_size)?;
+        let green = plane(encoded[2], chroma_size)?;
+        let alpha = if encoded[3].is_empty() {
+            None
+        } else {
+            Some(plane(encoded[3], pixel_count)?)
+        };
+        Ok(Self {
+            width,
+            height,
+            luma_stride,
+            chroma_stride,
+            chroma_shift: usize::from(subsampled),
+            loss,
+            luma,
+            orange,
+            green,
+            alpha,
+        })
+    }
+
+    pub(super) fn owned_bytes(&self) -> usize {
+        [&self.luma, &self.orange, &self.green]
+            .into_iter()
+            .chain(self.alpha.iter())
+            .map(|plane| match plane {
+                Cow::Borrowed(_) => 0,
+                Cow::Owned(bytes) => bytes.capacity(),
+            })
+            .sum()
+    }
+
+    pub(super) fn bottom_up_bitmap(&self) -> Result<Vec<u8>> {
+        let size = self.width * self.height * 4;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(size)
+            .map_err(|_| Error::Limit("NSCodec bitmap allocation"))?;
+        pixels.resize(size, 0);
+        for (y, row) in pixels.chunks_exact_mut(self.width * 4).enumerate() {
+            self.write_bitmap_row(y, row.as_chunks_mut::<4>().0);
+        }
+        Ok(pixels)
+    }
+
+    pub(super) fn write_bitmap_row(&self, y: usize, targets: &mut [[u8; 4]]) {
+        self.write_row(self.height - 1 - y, targets);
+    }
+
+    // ClearCodec indexes rows top-down. Legacy Surface Bits reverses the row
+    // before subsampled chroma lookup. Alpha uses the unpadded bitmap width.
+    pub(crate) fn write_row(&self, y: usize, targets: &mut [[u8; 4]]) {
+        #[cfg(test)]
+        CONVERTED_PIXELS.update(|count| count + targets.len());
+        let chroma_row = (y >> self.chroma_shift) * self.chroma_stride;
+        let recover = |value: u8| i16::from(value.wrapping_shl(u32::from(self.loss - 1)) as i8);
+        for (x, target) in targets.iter_mut().enumerate() {
+            let luma = i16::from(self.luma[y * self.luma_stride + x]);
+            let chroma = chroma_row + (x >> self.chroma_shift);
+            let co = recover(self.orange[chroma]);
+            let cg = recover(self.green[chroma]);
             // NSCodec uses the normal inverse YCoCg transform, unlike the
             // legacy planar codec's R/B compatibility interchange.
             target[0] = (luma - co - cg).clamp(0, 255) as u8;
             target[1] = (luma + cg).clamp(0, 255) as u8;
             target[2] = (luma + co - cg).clamp(0, 255) as u8;
-            target[3] = alpha.as_ref().map_or(255, |plane| plane[y * width + x]);
+            target[3] = self
+                .alpha
+                .as_ref()
+                .map_or(255, |plane| plane[y * self.width + x]);
         }
     }
-    Ok(pixels)
 }
 
 fn plane(data: &[u8], size: usize) -> Result<Cow<'_, [u8]>> {
@@ -155,6 +199,10 @@ fn plane(data: &[u8], size: usize) -> Result<Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
+        Planes::parse(data, width, height)?.bottom_up_bitmap()
+    }
 
     fn bitmap(planes: [&[u8]; 4], loss: u8, subsampled: u8) -> Vec<u8> {
         let mut encoded = Vec::new();

@@ -17,6 +17,7 @@ use audio::{Audio, AudioEvent, AudioToken};
 use clipboard::Clipboard;
 use device::Device;
 use dynamic::DynamicChannels;
+use std::borrow::Cow;
 
 const FIRST: u32 = 0x01;
 const LAST: u32 = 0x02;
@@ -201,7 +202,7 @@ impl Channels {
             .iter()
             .position(|channel| channel.id == channel_id)
             .ok_or(Error::Invalid("unknown static channel ID"))?;
-        if flags & !(FIRST | LAST | 0x10 | SUSPEND | RESUME | 0x80) != 0 {
+        if flags & !(FIRST | LAST | SHOW_PROTOCOL | SUSPEND | RESUME | 0x80) != 0 {
             return Err(Error::Invalid("static channel flags"));
         }
         if flags & (SUSPEND | RESUME) != 0 {
@@ -429,12 +430,8 @@ impl Channels {
             .iter()
             .find(|channel| channel.id == channel_id)
             .ok_or(Error::Invalid("unknown static channel ID"))?;
-        // Windows' clipboard endpoint consumes the channel header, including
-        // on single-chunk messages; the dynamic-channel endpoint does not.
-        let protocol_flag = match channel.kind {
-            Kind::Clipboard => SHOW_PROTOCOL,
-            Kind::Dynamic | Kind::Audio | Kind::Device | Kind::Rail => 0,
-        };
+        // Clipboard and RAIL (MS-RDPERP 1.5) require visible headers even for a single PDU.
+        let endpoint_needs_header = matches!(channel.kind, Kind::Clipboard | Kind::Rail);
         let mut events = Vec::new();
         for action in actions {
             let synchronize = matches!(action, Action::Synchronize(_));
@@ -448,6 +445,12 @@ impl Channels {
                     }
                     let length = message.len() as u32;
                     let count = message.len().max(1).div_ceil(self.chunk_size);
+                    // MS-RDPBCGR 3.1.5.2.1 requires a visible header on every fragment.
+                    let protocol_flag = if count > 1 || endpoint_needs_header {
+                        SHOW_PROTOCOL
+                    } else {
+                        0
+                    };
                     let mut fragments = Vec::new();
                     for index in 0..count {
                         let start = index * self.chunk_size;
@@ -492,28 +495,23 @@ impl Channels {
     }
 }
 
-fn reassemble(
+fn reassemble<'a>(
     fragment: &mut Option<Fragment>,
     length: usize,
     flags: u32,
-    data: &[u8],
-) -> Result<Option<Vec<u8>>> {
+    data: &'a [u8],
+) -> Result<Option<Cow<'a, [u8]>>> {
     // MS-RDPBCGR 3.1.5.2.2 also permits an unmarked standalone chunk.
-    if flags & (FIRST | LAST) == 0 && fragment.is_none() {
+    let boundaries = flags & (FIRST | LAST);
+    if fragment.is_none() && (boundaries == (FIRST | LAST) || boundaries == 0) {
         if length != data.len() {
             return Err(Error::Invalid("static channel message length"));
         }
-        return Ok(Some(data.to_vec()));
+        return Ok(Some(Cow::Borrowed(data)));
     }
     if flags & FIRST != 0 {
         if fragment.is_some() {
             return Err(Error::Invalid("overlapping static channel messages"));
-        }
-        if flags & LAST != 0 {
-            if length != data.len() {
-                return Err(Error::Invalid("static channel message length"));
-            }
-            return Ok(Some(data.to_vec()));
         }
         if data.is_empty() || data.len() >= length {
             return Err(Error::Invalid("static channel first fragment length"));
@@ -535,7 +533,7 @@ fn reassemble(
         if current.data.len() != length {
             return Err(Error::Invalid("incomplete static channel message"));
         }
-        return Ok(fragment.take().map(|fragment| fragment.data));
+        return Ok(fragment.take().map(|fragment| Cow::Owned(fragment.data)));
     }
     if current.data.len() == length {
         return Err(Error::Invalid("missing static channel last flag"));
@@ -563,6 +561,18 @@ mod tests {
             1600,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn standalone_static_chunks_use_the_received_bytes_until_dispatch() {
+        let payload = b"channel payload";
+        for flags in [0, FIRST | LAST, FIRST | LAST | SHOW_PROTOCOL] {
+            let message = reassemble(&mut None, payload.len(), flags, payload)
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.as_ref(), payload);
+            assert_eq!(message.as_ptr(), payload.as_ptr());
+        }
     }
 
     // CHANNEL_FLAG_SHOW_PROTOCOL is present even on a single-chunk message.
@@ -628,16 +638,15 @@ mod tests {
     }
 
     #[test]
-    fn fragment_headers_preserve_the_channel_protocol_on_every_chunk() {
+    fn every_static_channel_fragment_exposes_its_reassembly_header() {
         let mut channels = channels();
-        // FreeRDP's transport takes SHOW_PROTOCOL from the channel option,
-        // not from fragment count. drdynvc does not enable that option.
-        for (channel_id, flags) in [(1004, [0x11, 0x10, 0x12]), (1005, [1, 0, 2])] {
+        for channel_id in [1004, 1005] {
             let events = channels
                 .events(channel_id, vec![Action::Send(vec![42; 3201])])
                 .unwrap();
             assert_eq!(events.len(), 3);
-            for ((event, flag), size) in events.iter().zip(flags).zip([1600, 1600, 1]) {
+            for (event, (flag, size)) in events.iter().zip([(0x11, 1600), (0x10, 1600), (0x12, 1)])
+            {
                 let ChannelEvent::Send {
                     channel_id: actual_channel_id,
                     data,
@@ -671,8 +680,8 @@ mod tests {
         };
         assert_eq!(*channel_id, 1005);
         assert_eq!(fragments.len(), 3);
-        assert_eq!(fragments[0][4], FIRST as u8);
-        assert_eq!(fragments[2][4], LAST as u8);
+        assert_eq!(fragments[0][4], 0x11);
+        assert_eq!(fragments[2][4], 0x12);
         channels.suspended = true;
         assert!(
             channels
@@ -700,11 +709,41 @@ mod tests {
     }
 
     #[test]
+    fn remote_app_handshake_exposes_the_header_on_single_chunk_responses() {
+        let mut channels = Channels::new(
+            &[Channel {
+                id: 1004,
+                name: "rail".into(),
+            }],
+            &ClientConfig {
+                remote_app: Some(crate::remote_app::RemoteApp {
+                    program: "||calc".into(),
+                    ..Default::default()
+                }),
+                ..ClientConfig::default()
+            },
+            1600,
+        )
+        .unwrap();
+        let events = channels
+            .receive_parts(1004, 8, FIRST | LAST, &[5, 0, 8, 0, 1, 0, 0, 0])
+            .unwrap();
+        let mut replies = 0;
+        for event in events {
+            if let ChannelEvent::Send { data, .. } = event {
+                assert_eq!(&data[4..8], &[0x13, 0, 0, 0]);
+                replies += 1;
+            }
+        }
+        assert!(replies > 0);
+    }
+
+    #[test]
     fn static_fragments_require_consistent_length_and_boundaries() {
         let mut fragment = None;
         assert_eq!(
-            reassemble(&mut fragment, 2, 0, &[1, 2]).unwrap(),
-            Some(vec![1, 2])
+            reassemble(&mut fragment, 2, 0, &[1, 2]).unwrap().as_deref(),
+            Some([1, 2].as_slice())
         );
         assert!(reassemble(&mut fragment, 3, 0, &[1, 2]).is_err());
         assert!(
@@ -714,8 +753,10 @@ mod tests {
         );
         assert!(reassemble(&mut fragment, 5, 0, &[3]).unwrap().is_none());
         assert_eq!(
-            reassemble(&mut fragment, 5, LAST, &[4, 5]).unwrap(),
-            Some(vec![1, 2, 3, 4, 5])
+            reassemble(&mut fragment, 5, LAST, &[4, 5])
+                .unwrap()
+                .as_deref(),
+            Some([1, 2, 3, 4, 5].as_slice())
         );
         assert!(reassemble(&mut fragment, 3, LAST, &[1, 2, 3]).is_err());
         assert!(reassemble(&mut fragment, 3, FIRST | LAST, &[1, 2]).is_err());

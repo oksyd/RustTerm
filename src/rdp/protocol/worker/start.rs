@@ -16,6 +16,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             redirection,
         } = frontend;
         let RedirectionState {
+            display_updates,
             pointer,
             cache_directory,
             presentation,
@@ -35,16 +36,13 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             startup_audio,
             startup_files,
             frame_snapshot,
-            mut completed_frame,
-            completed_acknowledgement,
+            completed_frame,
         } = ready;
         let duration = Duration::from_secs(config.timeout_secs);
         let frame_interval = Duration::from_secs(1) / u32::from(config.max_fps);
         let clipboard_revision = 0;
         let separate_pointer = config.remote_app.is_none();
         if separate_pointer {
-            session.set_pointer_composition(false);
-            completed_frame = None;
             pointer.send_replace(Some(session.graphics().pointer()));
         }
         framed.set_stage(ConnectionStage::Session);
@@ -52,9 +50,6 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         let writer = Writer::new(outgoing, duration);
         let deliveries = Deliveries::new();
         let frame_clock = FrameClock::new(frame_interval, Instant::now());
-        let frame_receive_deadline = session
-            .graphics_frame_in_progress()
-            .then(|| Instant::now() + duration);
         let mut performance = RdpPerformance::default();
         let performance_started = Instant::now();
         let performance_deadline = performance_started + Duration::from_secs(5);
@@ -97,11 +92,9 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             .await
             .map_err(|_| RdpError::Disconnected)?;
         let mut initial_outputs = std::collections::VecDeque::new();
-        if let Some(token) = &completed_acknowledgement {
-            let acknowledgements = session.acknowledge_graphics_output(token)?;
-            performance.acknowledged_frames += acknowledgements.len() as u64;
-            initial_outputs.extend(acknowledgements);
-        }
+        let acknowledgements = session.acknowledge_all_graphics_output()?;
+        performance.acknowledged_frames += acknowledgements.len() as u64;
+        initial_outputs.extend(acknowledgements);
         initial_outputs.extend(startup_files);
         for event in startup_audio {
             initial_outputs.extend(handle_audio(event, &mut playback, &mut session)?);
@@ -143,11 +136,13 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             startup_tunnels,
             initial_outputs,
             graphics: Graphics {
+                display_updates,
                 clock: frame_clock,
                 snapshot: frame_snapshot,
+                acknowledgement: completed_frame
+                    .as_ref()
+                    .and_then(|frame| frame.acknowledgement.clone()),
                 completed: completed_frame,
-                acknowledgement: completed_acknowledgement,
-                receive_deadline: frame_receive_deadline,
                 sequence: frame_sequence,
                 frames,
                 pointer,

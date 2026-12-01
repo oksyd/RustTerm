@@ -140,6 +140,7 @@ impl ProfileForm {
             });
         }
         settings.ssh_profile = self.ssh_profile;
+        settings.vpn = self.vpn_config(current_profiles, cx);
         settings.host = get(i18n_key::WORKSPACE_HOST);
         settings.port = parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?;
         settings.username = get(i18n_key::WORKSPACE_USERNAME);

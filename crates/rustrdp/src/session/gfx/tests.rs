@@ -209,6 +209,40 @@ fn graphics_resize_updates_concurrent_mouse_bounds_without_reactivation() {
 }
 
 #[test]
+fn only_mapped_output_changes_request_redraw_but_every_completed_frame_can_be_acknowledged() {
+    let mut session = session();
+    session.take_graphics_damage();
+    let [start, bitmap, end]: [_; 3] = frame(10, [1, 2, 3, 0]).try_into().unwrap();
+    let initial_pixels = session.graphics().pixels().to_vec();
+    for command in [start, bitmap] {
+        let events = session.process(&graphics_packet([command])).unwrap();
+        assert!(!events.contains(&Event::GraphicsChanged));
+        assert_eq!(session.graphics().pixels(), initial_pixels);
+    }
+    let events = session.process(&graphics_packet([end])).unwrap();
+    assert!(events.contains(&Event::GraphicsChanged));
+    assert_eq!(&session.graphics().pixels()[..4], &[1, 2, 3, 255]);
+    // Leave the previous damage unread. An empty frame still needs an ACK,
+    // but it does not produce another desktop update.
+    let [start, _, end]: [_; 3] = frame(11, [0; 4]).try_into().unwrap();
+    let events = session.process(&graphics_packet([start, end])).unwrap();
+    assert!(!events.contains(&Event::GraphicsChanged));
+    let token = events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::GraphicsFrameEnd {
+                acknowledgement, ..
+            } => acknowledgement,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        outgoing_dynamic(session.acknowledge_graphics_output(&token).unwrap()).len(),
+        2
+    );
+}
+
+#[test]
 fn graphics_channel_frames_acknowledge_after_consumption_without_legacy_capability() {
     let mut session = session();
     let packet = graphics_packet(

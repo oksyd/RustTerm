@@ -63,17 +63,14 @@ pub(super) fn decode(data: &[u8], width: usize, height: usize, bpp: u16) -> Resu
         let background = matches!(code, 0 | 0xf0);
         match code {
             0 | 0xf0 => {
-                for i in 0..length {
-                    let prior = predecessor(&pixels, width);
-                    pixels.push(
-                        prior
-                            ^ if i == 0 && previous_background {
-                                foreground
-                            } else {
-                                0
-                            },
-                    );
+                if previous_background {
+                    pixels.push(predecessor(&pixels, width) ^ foreground);
                 }
+                append_background(
+                    &mut pixels,
+                    width,
+                    length - usize::from(previous_background),
+                );
             }
             1 | 12 | 0xf1 | 0xf6 => {
                 if matches!(code, 12 | 0xf6) {
@@ -134,7 +131,23 @@ pub(super) fn decode(data: &[u8], width: usize, height: usize, bpp: u16) -> Resu
     Ok(pixels)
 }
 
+fn append_background(pixels: &mut Vec<u32>, width: usize, length: usize) {
+    let end = pixels.len() + length;
+    if pixels.len() < width {
+        pixels.resize(end.min(width), 0);
+    }
+    // The last scanline-width of pixels is the repeating unit, including
+    // when the order starts mid-scanline. Each append doubles the available run.
+    let source = pixels.len().saturating_sub(width);
+    while pixels.len() < end {
+        let count = (end - pixels.len()).min(pixels.len() - source);
+        pixels.extend_from_within(source..source + count);
+    }
+}
+
 fn predecessor(pixels: &[u32], width: usize) -> u32 {
+    #[cfg(test)]
+    tests::PIXEL_PREDICTIONS.update(|count| count + 1);
     pixels
         .len()
         .checked_sub(width)
@@ -152,6 +165,34 @@ fn pixel(input: &mut Reader<'_>, bytes: usize) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static PIXEL_PREDICTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn background_runs_repeat_the_previous_scanline_in_blocks() {
+        // The long run starts one pixel into the second scanline. The final
+        // consecutive background order inserts exactly one foreground pixel.
+        let stream = [0x85, 1, 2, 3, 4, 77, 0xf0, 122, 0, 0x01];
+        let mut expected = vec![1, 2, 3, 4];
+        expected.extend([77, 2, 3, 4].repeat(31));
+        expected[127] ^= 255;
+        PIXEL_PREDICTIONS.set(0);
+        assert_eq!(decode(&stream, 4, 32, 8).unwrap(), expected);
+        assert_eq!(
+            PIXEL_PREDICTIONS.get(),
+            1,
+            "only the foreground pixel requires a scalar prediction"
+        );
+
+        // Consecutive runs on the first scanline insert the foreground. The
+        // run starting the second scanline simply copies that first line.
+        assert_eq!(
+            decode(&[0x01, 0x03, 0x04], 4, 2, 8).unwrap(),
+            [0, 255, 0, 0, 0, 255, 0, 0]
+        );
+    }
 
     #[test]
     fn literal_background_and_foreground_prediction() {

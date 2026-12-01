@@ -29,6 +29,8 @@ To launch a published Windows application, select **RemoteApp** in an RDP connec
 
 Remote connections support SSH routing: SSH uses jump hosts; RDP, Telnet, Redis, Elasticsearch, MySQL, PostgreSQL, and ClickHouse can use a saved SSH connection on Ubuntu and Windows. Target names resolve from the SSH server, and TLS continues to verify the target hostname. RDP over SSH uses TCP.
 
+For an SSH or RDP host behind a Cisco AnyConnect SSL VPN, open **Advanced → Network route → Cisco AnyConnect VPN** and enter the HTTPS gateway URL, VPN username and VPN password. Use **Test VPN gateway** to verify the credentials and tunnel before filling in the destination. **Test connection** checks the complete route to the SSH or RDP host. RustTerm opens the tunnel in-process and resolves the destination through the gateway’s DNS. Other applications keep their existing network routes. The built-in client supports IPv4 TCP and XML password authentication. [Protocol support](crates/cstp/README.md)
+
 ClickHouse connects over HTTP/HTTPS (8123/8443), with SSH tunnels, SQL queries, and CSV export. Its table editor supports browsing; use SQL to modify data.
 
 Open **Docker** from a connected SSH terminal. The remote Linux host needs Docker CLI and permission to access its Unix socket; rootless and custom sockets are supported. No local Docker installation or exposed Docker TCP port is needed. Panel collection pauses when hidden; the active container console can continue sampling for its status bar. Container consoles follow Docker exec semantics: use `exit` to end the shell; closing a console disconnects it and may leave its process running.

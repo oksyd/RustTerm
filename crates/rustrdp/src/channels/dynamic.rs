@@ -3,7 +3,7 @@ use crate::{
     multitransport::{SoftSync, TransportProtocol},
     wire::Reader,
 };
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use super::{
     Action, ChannelEvent, Fragment,
@@ -203,7 +203,9 @@ impl DynamicChannels {
             Kind::Graphics => {
                 #[cfg(feature = "graphics")]
                 {
-                    Ok(vec![Action::Event(ChannelEvent::GraphicsData(message))])
+                    Ok(vec![Action::Event(ChannelEvent::GraphicsData(
+                        message.into_owned(),
+                    ))])
                 }
                 #[cfg(not(feature = "graphics"))]
                 {
@@ -447,12 +449,12 @@ impl DynamicChannels {
     }
 }
 
-fn reassemble(
+fn reassemble<'a>(
     fragment: &mut Option<Fragment>,
     first: Option<usize>,
-    data: &[u8],
+    data: &'a [u8],
     maximum: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Cow<'a, [u8]>>> {
     if let Some(length) = first {
         if length > maximum {
             return Err(Error::Limit("dynamic channel message"));
@@ -461,7 +463,7 @@ fn reassemble(
             return Err(Error::Invalid("dynamic channel first fragment"));
         }
         if length == data.len() {
-            return Ok(Some(data.to_vec()));
+            return Ok(Some(Cow::Borrowed(data)));
         }
         *fragment = Some(Fragment {
             length,
@@ -475,7 +477,7 @@ fn reassemble(
         }
         current.data.extend_from_slice(data);
         return Ok(if current.data.len() == current.length {
-            fragment.take().map(|complete| complete.data)
+            fragment.take().map(|complete| Cow::Owned(complete.data))
         } else {
             None
         });
@@ -483,7 +485,7 @@ fn reassemble(
     if data.len() > maximum {
         return Err(Error::Limit("dynamic channel message"));
     }
-    Ok(Some(data.to_vec()))
+    Ok(Some(Cow::Borrowed(data)))
 }
 
 fn variable(reader: &mut Reader<'_>, selector: u8) -> Result<u32> {
@@ -787,6 +789,18 @@ mod tests {
         ));
         assert_eq!(actions.len(), 2);
         assert_eq!(display.resize(1280, 720).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn complete_dynamic_messages_use_the_received_bytes_until_dispatch() {
+        let payload = b"dynamic payload";
+        for first in [None, Some(payload.len())] {
+            let message = reassemble(&mut None, first, payload, 1600)
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.as_ref(), payload);
+            assert_eq!(message.as_ptr(), payload.as_ptr());
+        }
     }
 
     #[test]

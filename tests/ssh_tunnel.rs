@@ -246,6 +246,7 @@ impl Fixture {
             port: self.port,
             username: "ssh-user".into(),
             auth,
+            vpn: None,
             known_hosts_path: path.into(),
             timeout_secs: 1,
             keepalive_secs: 0,
@@ -308,6 +309,7 @@ async fn ssh_connection_probe_reports_server_identification_without_opening_a_sh
         ProbeRequest {
             profile,
             secret: Secret::new("ssh-secret".into()),
+            vpn_secret: None,
             sentinel_secret: None,
             ssh: Some(options),
         },

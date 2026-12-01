@@ -8,8 +8,8 @@ pub(crate) enum FrameMarker {
     End(u32),
 }
 
-enum Command {
-    Bits(bitmap::Bitmap),
+enum Command<'a> {
+    Bits(bitmap::Bitmap<'a>),
     Marker(FrameMarker),
 }
 
@@ -22,7 +22,7 @@ impl Graphics {
         nscodec: bool,
         on_marker: &mut Option<&mut SurfaceCallback<'_>>,
     ) -> Result<bool> {
-        let commands = decode(data, self.limits, &self.palette, supported, nscodec)?;
+        let commands = decode(data, self.limits, supported, nscodec)?;
         let mut frame = self.frame;
         for command in &commands {
             match command {
@@ -58,13 +58,7 @@ impl Graphics {
     }
 }
 
-fn decode(
-    data: &[u8],
-    limits: Limits,
-    palette: &[[u8; 4]; 256],
-    supported: u32,
-    nscodec: bool,
-) -> Result<Vec<Command>> {
+fn decode(data: &[u8], limits: Limits, supported: u32, nscodec: bool) -> Result<Vec<Command<'_>>> {
     if supported == 0 {
         return Err(Error::Unsupported("unnegotiated surface commands"));
     }
@@ -130,9 +124,32 @@ fn decode(
             // SET_SURFACE_BITS uses the encoded dimensions, not the right/bottom hints.
             (width, height)
         };
-        let (pixels, indices) = match codec {
-            0 => raw(data, width, height, depth, palette)?,
-            1 if nscodec && depth == 32 => (nscodec::decode(data, width, height)?, None),
+        let pixels = match codec {
+            0 => {
+                if !matches!(depth, 8 | 15 | 16 | 24 | 32) {
+                    return Err(Error::Unsupported("surface bitmap color depth"));
+                }
+                // Unencoded surface scan lines are packed, without TS_BITMAP_DATA padding.
+                let stride = width * usize::from(depth.div_ceil(8));
+                if data.len() != stride * height {
+                    return Err(Error::Invalid("raw surface bitmap length"));
+                }
+                bitmap::Pixels::Raw {
+                    data,
+                    stride,
+                    depth,
+                }
+            }
+            1 if nscodec && depth == 32 => {
+                let planes = nscodec::Planes::parse(data, width, height)?;
+                // Narrow, padded RLE planes can exceed the bitmap's share of
+                // the update budget. Retain packed pixels in that case.
+                if planes.owned_bytes() > bytes {
+                    bitmap::Pixels::Bgra(planes.bottom_up_bitmap()?)
+                } else {
+                    bitmap::Pixels::NsCodec(Box::new(planes))
+                }
+            }
             1 if !nscodec => return Err(Error::Unsupported("unnegotiated NSCodec")),
             1 => return Err(Error::Invalid("NSCodec color depth")),
             _ => return Err(Error::Unsupported("surface bitmap codec")),
@@ -144,51 +161,9 @@ fn decode(
             visible_height,
             width,
             pixels,
-            indices,
         }));
     }
     Ok(commands)
-}
-
-fn raw(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    depth: u16,
-    palette: &[[u8; 4]; 256],
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    if !matches!(depth, 8 | 15 | 16 | 24 | 32) {
-        return Err(Error::Unsupported("surface bitmap color depth"));
-    }
-    let pixel_bytes = usize::from(depth.div_ceil(8));
-    let stride = width * pixel_bytes;
-    if data.len() != stride * height {
-        return Err(Error::Invalid("raw surface bitmap length"));
-    }
-    let mut pixels = Vec::with_capacity(width * height * 4);
-    if depth == 32 {
-        for row in data.chunks_exact(stride).rev() {
-            pixels.extend_from_slice(row);
-        }
-        for alpha in pixels.iter_mut().skip(3).step_by(4) {
-            *alpha = 255;
-        }
-        return Ok((pixels, None));
-    }
-    let mut indices = (depth == 8).then(|| Vec::with_capacity(width * height));
-    // Unencoded surface rows are packed and bottom-up, without four-byte padding.
-    for row in data.chunks_exact(stride).rev() {
-        for pixel in row.chunks_exact(pixel_bytes) {
-            let value = pixel.iter().enumerate().fold(0, |value, (index, byte)| {
-                value | (u32::from(*byte) << (index * 8))
-            });
-            pixels.extend_from_slice(&bitmap::color(value, depth, palette));
-            if let Some(indices) = &mut indices {
-                indices.push(value as u8);
-            }
-        }
-    }
-    Ok((pixels, indices))
 }
 
 #[cfg(test)]
@@ -214,6 +189,100 @@ mod tests {
         data.extend_from_slice(&action.to_le_bytes());
         data.extend_from_slice(&id.to_le_bytes());
         data
+    }
+
+    #[test]
+    fn clipped_nscodec_converts_only_visible_pixels_after_validating_all_planes() {
+        let wire = include_bytes!("fixtures/nscodec.bin");
+        let reference = include_bytes!("fixtures/nscodec.bgra");
+        let mut graphics = Graphics::new(4, 2, Limits::default()).unwrap();
+        let mut packet = bits(6, 1, 0, 15, 10, wire);
+        packet[13] = 1;
+        nscodec::CONVERTED_PIXELS.set(0);
+        graphics
+            .surface_update(&packet, 0x52, true, &mut None)
+            .unwrap();
+        for (y, row) in graphics.pixels().as_chunks::<16>().0.iter().enumerate() {
+            let start = (9 - y) * 15 * 4;
+            assert_eq!(&row[..4], &[0, 0, 0, 255]);
+            assert_eq!(&row[4..], &reference[start..start + 3 * 4]);
+        }
+        assert_eq!(nscodec::CONVERTED_PIXELS.get(), 6);
+        // Offscreen commands must still validate their full bitstream.
+        let mut bad = bits(6, 5, 0, 15, 10, &wire[..wire.len() - 1]);
+        bad[13] = 1;
+        assert!(
+            graphics
+                .surface_update(&bad, 0x52, true, &mut None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn narrow_rle_nscodec_commands_fit_their_decoded_bitmap_budget() {
+        // A 1x4 image has 16 bytes of BGRA but uses 48 padded Y/Co/Cg bytes.
+        let mut wire: Vec<_> = [7u32, 7, 7, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        wire.extend([1, 1, 0, 0]);
+        wire.extend([70, 70, 26, 70, 70, 70, 70]);
+        wire.extend([0, 0, 2, 0, 0, 0, 0].repeat(2));
+        let mut data = bits(6, 0, 0, 1, 4, &wire);
+        data[13] = 1;
+        let commands = decode(
+            &data,
+            Limits {
+                max_bitmap_bytes: 16,
+                ..Limits::default()
+            },
+            0x52,
+            true,
+        )
+        .unwrap();
+        let [
+            Command::Bits(bitmap::Bitmap {
+                pixels: bitmap::Pixels::Bgra(packed),
+                ..
+            }),
+        ] = commands.as_slice()
+        else {
+            panic!("expected a packed bitmap within the update budget");
+        };
+        assert_eq!(*packed, [70, 70, 70, 255].repeat(4));
+    }
+
+    #[test]
+    fn uncompressed_surface_rows_use_packed_stride_and_clip_to_the_destination() {
+        let mut graphics = Graphics::new(2, 2, Limits::default()).unwrap();
+        let data = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut packet = bits(6, 1, 0, 2, 2, &data);
+        packet[10] = 24;
+        packet[6..8].copy_from_slice(&2u16.to_le_bytes());
+        let commands = decode(&packet, Limits::default(), 0x52, false).unwrap();
+        let [
+            Command::Bits(bitmap::Bitmap {
+                pixels: bitmap::Pixels::Raw { data: rows, .. },
+                ..
+            }),
+        ] = &commands[..]
+        else {
+            panic!("expected borrowed surface pixels");
+        };
+        assert_eq!(rows.as_ptr(), packet[packet.len() - data.len()..].as_ptr());
+        graphics
+            .surface_update(&packet, 0x52, false, &mut None)
+            .unwrap();
+        assert_eq!(
+            graphics.pixels(),
+            [
+                [0, 0, 0, 255],
+                [7, 8, 9, 255],
+                [0, 0, 0, 255],
+                [1, 2, 3, 255]
+            ]
+            .as_flattened()
+        );
     }
 
     #[test]

@@ -657,6 +657,7 @@ async fn connection_probes_read_database_versions_without_requiring_metadata_per
                     ProbeRequest {
                         profile,
                         secret: Secret::new(String::new()),
+                        vpn_secret: None,
                         sentinel_secret: None,
                         ssh: None,
                     },

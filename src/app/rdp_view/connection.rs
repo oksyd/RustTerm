@@ -106,6 +106,7 @@ impl RdpView {
             }
         };
         self.sender = Some(handle.sender());
+        self.sync_display_updates();
         if self.window_state.is_locked() {
             self.set_locked(true, cx);
         }
@@ -167,7 +168,7 @@ impl RdpView {
                         if this.surface_visible() {
                             cx.notify();
                         } else if !this.unread {
-                            this.unread = true;
+                            this.set_unread(true);
                             activity = true;
                         }
                         if activity {
@@ -572,7 +573,7 @@ impl RdpView {
             }
         }
         if !self.visible || !self.focus.is_focused(window) {
-            self.unread = true;
+            self.set_unread(true);
         }
         cx.emit(PaneEvent::Activity);
         cx.notify();
@@ -581,11 +582,7 @@ impl RdpView {
 
 fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -> RdpConfig {
     let mut config = saved.clone();
-    config.desktop_scale = Some(
-        saved
-            .desktop_scale
-            .unwrap_or_else(|| automatic_desktop_scale(device_scale)),
-    );
+    config.desktop_scale = Some(resolved_desktop_scale(saved.desktop_scale, device_scale));
     if config.uses_dynamic_resolution()
         && let Some((width, height)) = resize_dimensions(layout, device_scale)
     {
@@ -607,6 +604,28 @@ mod tests {
         assert_eq!((config.width, config.height), (1800, 1125));
         assert_eq!(config.desktop_scale, Some(125));
         assert_eq!(saved, before);
+    }
+
+    #[test]
+    fn initial_and_dynamic_desktops_keep_the_viewport_aspect_at_size_limits() {
+        let saved = RdpConfig::default();
+        let current = RdpDesktopLayout {
+            size: (saved.width, saved.height),
+            desktop_scale: 100,
+        };
+        for (width, height, device_scale, expected) in [
+            (2560., 720., 2., (3840, 1080)),
+            (720., 1600., 2., (972, 2160)),
+            (200., 150., 1., (320, 240)),
+        ] {
+            let pane = (width, height + ui::PANE_HEADER_HEIGHT);
+            let initial = connection_config(&saved, pane, device_scale);
+            assert_eq!((initial.width, initial.height), expected);
+            let layout = resize_request(pane, device_scale, None, current).unwrap();
+            assert_eq!(layout.size, expected);
+            assert_eq!(Some(layout.desktop_scale), initial.desktop_scale);
+            assert_eq!(resize_request(pane, device_scale, None, layout), None);
+        }
     }
 
     #[test]

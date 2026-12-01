@@ -904,6 +904,7 @@ mod tests {
             port,
             username: "test".into(),
             auth: super::super::SshAuth::Password("test".into()),
+            vpn: None,
             known_hosts_path: std::path::PathBuf::new(),
             timeout_secs: 1,
             keepalive_secs: 0,

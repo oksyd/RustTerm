@@ -2,11 +2,14 @@ use super::clipboard::{ClipboardRead, Feedback};
 use super::*;
 use crate::app::text_input::alt_gr_text;
 use gpui::{
-    ClipboardEntry, ClipboardItem, EntityInputHandler, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, ScrollDelta, ScrollWheelEvent, UTF16Selection,
-    point, px, size,
+    ClipboardEntry, ClipboardItem, DispatchPhase, EntityInputHandler, KeyDownEvent, KeyUpEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseMoveEvent, ScrollDelta,
+    ScrollWheelEvent, UTF16Selection, point, px, size,
 };
 use rustterm::i18n::messages as i18n_key;
+
+#[cfg(any(windows, test))]
+pub(super) mod win32_wheel;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 type ModifierState = (u16, fn(Modifiers) -> bool);
@@ -16,6 +19,10 @@ const MODIFIERS: [ModifierState; 4] = [
     (0x2a, |m| m.shift),
     (0xe05b, |m| m.platform),
 ];
+
+fn captures_drag(buttons: &[RdpMouseButton], window_active: bool, input_enabled: bool) -> bool {
+    !buttons.is_empty() && window_active && input_enabled
+}
 
 fn is_modifier(key: &str) -> bool {
     matches!(
@@ -80,9 +87,32 @@ pub(super) fn modifier_changes(
     })
 }
 
-pub(super) fn wheel_deltas(delta: ScrollDelta, remainder: &mut (f32, f32)) -> [(bool, i16); 2] {
+pub(super) fn window_wheel_deltas(
+    event: &ScrollWheelEvent,
+    remainder: &mut (f32, f32),
+    _window: &Window,
+) -> [(bool, i16); 2] {
+    #[cfg(windows)]
+    if let ScrollDelta::Lines(lines) = event.delta {
+        return win32_wheel::deltas(
+            win32_wheel::hwnd(_window),
+            lines,
+            win32_wheel::scroll_amount,
+        );
+    }
+    wheel_deltas(event.delta, event.modifiers.shift && is_x11(), remainder)
+}
+
+fn wheel_deltas(
+    delta: ScrollDelta,
+    x11_shift: bool,
+    remainder: &mut (f32, f32),
+) -> [(bool, i16); 2] {
     // GPUI's Linux backend emits three lines per detent; Windows expects 120 units.
     let (horizontal, vertical) = match delta {
+        // GPUI's X11 backend places physical Y in X when Shift is held. The
+        // remote application receives Shift separately and interprets it there.
+        ScrollDelta::Lines(delta) if x11_shift => (0., delta.x * 40.),
         ScrollDelta::Lines(delta) => (-delta.x * 40., delta.y * 40.),
         ScrollDelta::Pixels(delta) => (-f32::from(delta.x) * 3., f32::from(delta.y) * 3.),
     };
@@ -480,10 +510,36 @@ impl RdpView {
         }
     }
 
+    // Register during paint. GPUI's element mouse-move listener stops at its
+    // hitbox, while a button accepted by the remote desktop owns the whole drag.
+    pub(super) fn capture_pointer_drag(&self, window: &mut Window, cx: &Context<Self>) {
+        let target = cx.weak_entity();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || event.pressed_button.is_none() {
+                return;
+            }
+            let Some(target) = target.upgrade() else {
+                return;
+            };
+            let view = target.read(cx);
+            if captures_drag(
+                &view.pressed_buttons,
+                window.is_window_active(),
+                view.remote_input_enabled(),
+            ) {
+                target.update(cx, |this, cx| {
+                    this.mouse_move(event.position, cx);
+                    this.defer_native_cursor(window, cx);
+                });
+                cx.stop_propagation();
+            }
+        });
+    }
+
     pub(super) fn scroll(
         &mut self,
         event: &ScrollWheelEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.interrupt_release_gesture();
@@ -523,7 +579,7 @@ impl RdpView {
             cx.stop_propagation();
             return;
         }
-        for (horizontal, delta) in wheel_deltas(event.delta, &mut self.wheel_remainder) {
+        for (horizontal, delta) in window_wheel_deltas(event, &mut self.wheel_remainder, window) {
             if delta != 0
                 && !self.send(
                     RdpCommand::Wheel {
@@ -1403,18 +1459,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_drag_keeps_delivering_edge_positions_until_release() {
+        use super::super::render::map_position;
+        let desktop = Bounds::new(point(px(10.), px(10.)), size(px(100.), px(80.)));
+        let mut positions = Vec::new();
+        let down = [RdpMouseButton::Left].as_slice();
+        for (x, y, buttons, active, enabled) in [
+            (20., 20., &[][..], true, true),
+            (90., 40., down, true, true),
+            (115., 55., down, true, true),
+            (130., 60., down, true, true),
+            (60., 50., down, true, true),
+            (130., 60., &[], true, true),
+            (130., 60., down, false, true),
+            (130., 60., down, true, false),
+        ] {
+            let position = point(px(x), px(y));
+            let captured = captures_drag(buttons, active, enabled);
+            if captured || desktop.contains(&position) {
+                positions.push(map_position(
+                    position,
+                    desktop,
+                    desktop,
+                    (100, 80),
+                    captured,
+                ));
+            }
+        }
+        assert_eq!(
+            positions,
+            [
+                Some((10, 10)),
+                Some((80, 30)),
+                Some((99, 45)),
+                Some((99, 50)),
+                Some((50, 40))
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_wheel_forwards_physical_rotation_at_custom_and_page_scroll_settings() {
+        for (setting, rotation) in [(6u32, 120i16), (1, -120), (7, 1), (u32::MAX, -30), (0, 60)] {
+            // GPUI converts each Win32 wheel message to a line distance.
+            let distance = (f32::from(rotation) / 120.) * setting as f32;
+            let wparam = usize::from(rotation as u16) << 16;
+            let deltas = |window, lines| win32_wheel::deltas(Some(window), lines, |_| setting);
+            win32_wheel::dispatch(1, false, wparam, || {
+                for lines in [point(0., distance), point(distance, 0.)] {
+                    // GPUI maps the vertical movement to x when Shift is held.
+                    assert_eq!(deltas(1, lines), [(false, rotation), (true, 0)]);
+                }
+                win32_wheel::dispatch(2, true, wparam, || {
+                    assert_eq!(
+                        deltas(2, point(-distance, 0.)),
+                        [(false, 0), (true, rotation)]
+                    );
+                });
+                assert_eq!(deltas(1, point(0., 0.)), [(false, rotation), (true, 0)]);
+                assert_eq!(deltas(2, point(0., 0.)), [(false, 0), (true, 0)]);
+            });
+            let fallback = if setting == 0 { 0 } else { rotation };
+            assert_eq!(
+                deltas(1, point(-distance, distance)),
+                [(false, fallback), (true, fallback)]
+            );
+        }
+    }
+
+    #[test]
     fn wheel_axes_keep_windows_direction_and_one_detent() {
         let mut remainder = (0., 0.);
         assert_eq!(
-            wheel_deltas(ScrollDelta::Lines(point(0., 3.)), &mut remainder),
+            wheel_deltas(ScrollDelta::Lines(point(0., 3.)), false, &mut remainder),
             [(false, 120), (true, 0)]
         );
         assert_eq!(
-            wheel_deltas(ScrollDelta::Lines(point(-3., 0.)), &mut remainder),
+            wheel_deltas(ScrollDelta::Lines(point(-3., 0.)), false, &mut remainder),
             [(false, 0), (true, 120)]
         );
         assert_eq!(
-            wheel_deltas(ScrollDelta::Lines(point(3., -3.)), &mut remainder),
+            wheel_deltas(ScrollDelta::Lines(point(3., -3.)), false, &mut remainder),
             [(false, -120), (true, -120)]
         );
     }
@@ -1425,27 +1550,50 @@ mod tests {
         assert_eq!(
             wheel_deltas(
                 ScrollDelta::Pixels(point(px(-0.25), px(0.))),
+                false,
                 &mut remainder
             ),
             [(false, 0), (true, 0)]
         );
         assert_eq!(
-            wheel_deltas(ScrollDelta::Pixels(point(px(0.), px(0.25))), &mut remainder),
+            wheel_deltas(
+                ScrollDelta::Pixels(point(px(0.), px(0.25))),
+                false,
+                &mut remainder
+            ),
             [(false, 0), (true, 0)]
         );
         assert_eq!(
             wheel_deltas(
                 ScrollDelta::Pixels(point(px(-0.25), px(0.))),
+                false,
                 &mut remainder
             ),
             [(false, 0), (true, 1)]
         );
         assert_eq!(remainder, (0.5, 0.75));
         assert_eq!(
-            wheel_deltas(ScrollDelta::Lines(point(30., -30.)), &mut remainder),
+            wheel_deltas(ScrollDelta::Lines(point(30., -30.)), false, &mut remainder),
             [(false, -1199), (true, -1199)]
         );
         assert_eq!(remainder, (-0.5, -0.25));
+    }
+
+    #[test]
+    fn shifted_x11_wheel_sends_vertical_rotation_for_the_remote_shift_key() {
+        let mut remainder = (0., 0.);
+        for lines in [3., -3., 0.75] {
+            // GPUI X11 emits (physical_y, 0) while Shift is held.
+            let reported = ScrollDelta::Lines(point(lines, 0.));
+            assert_eq!(
+                wheel_deltas(reported, true, &mut remainder),
+                [(false, (lines * 40.) as i16), (true, 0)]
+            );
+            assert_eq!(
+                wheel_deltas(reported, false, &mut remainder),
+                [(false, 0), (true, (-lines * 40.) as i16)]
+            );
+        }
     }
 
     #[test]

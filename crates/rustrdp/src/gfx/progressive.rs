@@ -15,11 +15,11 @@ const TILE_CONTEXT_BYTES: usize = 128;
 const MAX_MASKS: usize = 65_536;
 type Position = (u16, u16);
 
-pub(super) struct Tile {
+pub(super) struct Tile<'a> {
     pub x_idx: u16,
     pub y_idx: u16,
-    pub pixels: Vec<u8>,
-    pub update_rectangles: Vec<Rect>,
+    pub pixels: &'a [u8],
+    pub update_rectangles: &'a [Rect],
 }
 
 struct Pass {
@@ -39,15 +39,13 @@ struct StoredTile {
 }
 
 impl StoredTile {
-    fn render(&mut self) {
-        let mut components = self.current.clone();
-        for values in &mut components {
-            for value in values.iter_mut() {
-                *value >>= 1;
-            }
-            wavelet::inverse(values, self.extrapolate);
+    fn render(&mut self, components: &mut [Vec<i32>; 3], intermediate: &mut Vec<i32>) {
+        for (values, reference) in components.iter_mut().zip(&self.current) {
+            values.clear();
+            values.extend(reference.iter().map(|value| value >> 1));
+            wavelet::inverse(values, self.extrapolate, intermediate);
         }
-        self.pixels = wavelet::colors(&components);
+        wavelet::colors(components, &mut self.pixels);
     }
 
     fn bytes(&self) -> usize {
@@ -72,6 +70,29 @@ struct Surface {
 }
 
 impl Surface {
+    fn delete_context(&mut self, context: u32, bytes: &mut usize) {
+        if self.contexts.remove(&context) {
+            *bytes -= 64;
+        }
+        self.tile_contexts.retain(|_, contexts| {
+            if contexts.remove(&context) {
+                *bytes -= TILE_CONTEXT_BYTES;
+            }
+            !contexts.is_empty()
+        });
+        for tile in self.tiles.values_mut() {
+            if let Some(pass) = &mut tile.pass {
+                if pass.contexts.remove(&context) {
+                    *bytes -= 64;
+                }
+                if pass.contexts.is_empty() {
+                    tile.pass = None;
+                    *bytes -= PASS_BYTES;
+                }
+            }
+        }
+    }
+
     fn tile_context_bytes(&self) -> usize {
         self.tile_contexts
             .values()
@@ -83,6 +104,8 @@ impl Surface {
 
 pub(super) struct Decoder {
     surfaces: BTreeMap<u16, Surface>,
+    components: [Vec<i32>; 3],
+    intermediate: Vec<i32>,
     bytes: usize,
     max_bytes: usize,
     masks: usize,
@@ -94,6 +117,8 @@ impl Decoder {
     pub(super) fn new(max_bitmap_bytes: usize) -> Self {
         Self {
             surfaces: BTreeMap::new(),
+            components: Default::default(),
+            intermediate: Vec::new(),
             bytes: 0,
             // References, pixels and refinement signs need 19 bytes per pixel.
             // Five times the BGRA budget includes tile metadata; one additional
@@ -136,26 +161,7 @@ impl Decoder {
 
     pub(super) fn delete_context(&mut self, id: u16, context: u32) {
         if let Some(surface) = self.surfaces.get_mut(&id) {
-            if surface.contexts.remove(&context) {
-                self.bytes -= 64;
-            }
-            surface.tile_contexts.retain(|_, contexts| {
-                if contexts.remove(&context) {
-                    self.bytes -= TILE_CONTEXT_BYTES;
-                }
-                !contexts.is_empty()
-            });
-            for tile in surface.tiles.values_mut() {
-                if let Some(pass) = &mut tile.pass {
-                    if pass.contexts.remove(&context) {
-                        self.bytes -= 64;
-                    }
-                    if pass.contexts.is_empty() {
-                        tile.pass = None;
-                        self.bytes -= PASS_BYTES;
-                    }
-                }
-            }
+            surface.delete_context(context, &mut self.bytes);
         }
     }
 
@@ -166,7 +172,7 @@ impl Decoder {
         width: u16,
         height: u16,
         data: &[u8],
-    ) -> Result<Vec<Tile>> {
+    ) -> Result<Vec<Tile<'_>>> {
         // A region mask applies to this bitmap only. Tile references survive
         // across frames, but replaying an earlier bitmap's mask here
         // would overwrite intervening updates made by other codecs.
@@ -190,12 +196,22 @@ impl Decoder {
         });
         let known_context = surface.contexts.contains(&context);
         let result = self.decode_surface(&mut surface, context, width, height, data);
-        self.surfaces.insert(id, surface);
         if result.is_err() && !known_context {
             // A rejected first upgrade must not make that ID valid on retry.
-            self.delete_context(id, context);
+            surface.delete_context(context, &mut self.bytes);
         }
-        result
+        let stored = self.surfaces.entry(id).or_insert(surface);
+        Ok(result?
+            .into_iter()
+            .filter_map(|position| {
+                Some(Tile {
+                    x_idx: position.0,
+                    y_idx: position.1,
+                    pixels: &stored.tiles.get(&position)?.pixels,
+                    update_rectangles: stored.masks.get(&position)?,
+                })
+            })
+            .collect())
     }
 
     fn associate_tile(
@@ -248,7 +264,7 @@ impl Decoder {
         width: u16,
         height: u16,
         data: &[u8],
-    ) -> Result<Vec<Tile>> {
+    ) -> Result<BTreeSet<Position>> {
         if (surface.width, surface.height) != (width, height) {
             return Err(Error::Invalid("progressive surface dimensions changed"));
         }
@@ -298,20 +314,7 @@ impl Decoder {
             }
             block.finish()?;
         }
-        let mut output = Vec::with_capacity(changed.len());
-        for position in changed {
-            if let (Some(tile), Some(rectangles)) =
-                (surface.tiles.get(&position), surface.masks.get(&position))
-            {
-                output.push(Tile {
-                    x_idx: position.0,
-                    y_idx: position.1,
-                    pixels: tile.pixels.clone(),
-                    update_rectangles: rectangles.clone(),
-                });
-            }
-        }
-        Ok(output)
+        Ok(changed)
     }
 
     fn region(
@@ -486,7 +489,15 @@ impl Decoder {
                         contexts: BTreeSet::new(),
                     });
                 }
-                first(tile, &mut block, positions, difference, extrapolate)?;
+                self.intermediate.resize(4096, 0);
+                first(
+                    tile,
+                    &mut block,
+                    positions,
+                    difference,
+                    extrapolate,
+                    &mut self.intermediate,
+                )?;
             }
             block.finish()?;
             self.associate_tile(surface, position, context)?;
@@ -495,7 +506,7 @@ impl Decoder {
                 .get_mut(&position)
                 .ok_or(Error::Invalid("progressive tile state"))?;
             tile.frame = self.frame;
-            tile.render();
+            tile.render(&mut self.components, &mut self.intermediate);
             changed.insert(position);
         }
         payload.finish()?;
@@ -528,6 +539,7 @@ fn first(
     positions: [Quant; 3],
     difference: bool,
     extrapolate: bool,
+    values: &mut [i32],
 ) -> Result<()> {
     let lengths = [input.u16_le()?, input.u16_le()?, input.u16_le()?];
     let tail = input.u16_le()?;
@@ -536,11 +548,11 @@ fn first(
         .as_mut()
         .ok_or(Error::Invalid("progressive first pass state"))?;
     for (component, length) in lengths.into_iter().enumerate() {
-        let mut values = wavelet::rlgr(input.take(usize::from(length))?, false)?;
-        for (sign, value) in pass.signs[component].iter_mut().zip(&values) {
+        wavelet::rlgr(input.take(usize::from(length))?, false, values)?;
+        for (sign, value) in pass.signs[component].iter_mut().zip(values.iter()) {
             *sign = value.signum() as i8;
         }
-        wavelet::differential(&mut values, extrapolate)?;
+        wavelet::differential(values, extrapolate)?;
         for (band, (start, length)) in wavelet::bands(extrapolate).into_iter().enumerate() {
             let position = positions[component][QUANT_ORDER[band]];
             for (current, value) in tile.current[component][start..start + length]

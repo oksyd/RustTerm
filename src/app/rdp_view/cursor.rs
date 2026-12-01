@@ -2,6 +2,7 @@
 use super::*;
 use gpui::{ContentMask, point, size};
 use rustrdp::graphics::{Pointer, PointerState};
+use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
 
 #[cfg(any(target_os = "linux", windows))]
 mod native;
@@ -18,7 +19,7 @@ pub(super) struct CursorOverlay {
     state: Option<PointerState>,
     position: Option<(u16, u16)>,
     frame: Option<Arc<RdpFrame>>,
-    prepared: Option<(u64, (u16, u16))>,
+    prepared: Option<OverlayBackground>,
     image: Option<Arc<RenderImage>>,
     uploaded: bool,
     #[cfg(any(target_os = "linux", windows))]
@@ -113,6 +114,12 @@ impl CursorOverlay {
     }
 
     pub fn frame(&mut self, frame: Arc<RdpFrame>) {
+        if let Some(OverlayBackground::Desktop(region)) = self.prepared
+            && let Some(previous) = &self.frame
+            && background_changed(region, previous, &frame)
+        {
+            self.prepared = None;
+        }
         self.frame = Some(frame);
     }
 
@@ -157,32 +164,24 @@ impl CursorOverlay {
             i32::from(position.0) - i32::from(hotspot.0),
             i32::from(position.1) - i32::from(hotspot.1),
         );
-        let requires_background = shape.requires_background();
-        let key = overlay_key(requires_background, frame.sequence, position);
+        let Some((bounds, clipped)) = cursor_bounds(
+            desktop,
+            visible,
+            (frame.width, frame.height),
+            origin,
+            (width, height),
+        ) else {
+            return PaintStats::default();
+        };
+        let key = OverlayBackground::new(shape.requires_background(), origin, (width, height));
         if self.prepared != Some(key) {
-            let mut pixels = vec![0; usize::from(width) * usize::from(height) * 4];
-            if requires_background {
-                for y in 0..height {
-                    for x in 0..width {
-                        let offset = (usize::from(y) * usize::from(width) + usize::from(x)) * 4;
-                        pixels[offset..offset + 4].copy_from_slice(&background(
-                            frame,
-                            origin.0 + i32::from(x),
-                            origin.1 + i32::from(y),
-                        ));
-                    }
-                }
-            }
             // The desktop and cursor are sampled independently at fit/HiDPI scales.
             // Repainting a captured background here would warp a moving rectangle
             // around the cursor. Leave unchanged pixels transparent; only XOR
             // pixels need colors from the desktop snapshot below the pointer.
-            if shape.composite_overlay(&mut pixels).is_err() {
-                return PaintStats {
-                    errors: 1,
-                    ..PaintStats::default()
-                };
-            }
+            let pixels = shape.render_overlay(|x, y| {
+                background(frame, origin.0 + i32::from(x), origin.1 + i32::from(y))
+            });
             let tile = rustterm::rdp::RdpTile {
                 x: 0,
                 y: 0,
@@ -204,16 +203,6 @@ impl CursorOverlay {
         let Some(image) = &self.image else {
             return PaintStats::default();
         };
-        let bounds = cursor_bounds(
-            desktop,
-            (frame.width, frame.height),
-            origin,
-            (width, height),
-        );
-        let clipped = bounds.intersect(&visible);
-        if clipped.is_empty() {
-            return PaintStats::default();
-        }
         let padded = super::render::padded_tile_bounds(bounds, size(width, height));
         let painted = window.with_content_mask(Some(ContentMask { bounds: clipped }), |window| {
             window.paint_image(padded, Default::default(), image.clone(), 0, false)
@@ -236,34 +225,84 @@ impl CursorOverlay {
     }
 }
 
-fn overlay_key(
-    requires_background: bool,
-    sequence: u64,
-    position: (u16, u16),
-) -> (u64, (u16, u16)) {
-    if requires_background {
-        (sequence, position)
-    } else {
-        // Shape updates invalidate `prepared`; movement and desktop frames do not.
-        (0, (0, 0))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayBackground {
+    Independent,
+    Desktop(Bounds<i32>),
+}
+
+impl OverlayBackground {
+    fn new(required: bool, origin: (i32, i32), dimensions: (u16, u16)) -> Self {
+        if required {
+            Self::Desktop(Bounds::new(
+                point(origin.0, origin.1),
+                size(i32::from(dimensions.0), i32::from(dimensions.1)),
+            ))
+        } else {
+            Self::Independent
+        }
     }
+}
+
+fn background_changed(region: Bounds<i32>, previous: &RdpFrame, next: &RdpFrame) -> bool {
+    if (previous.width, previous.height) != (next.width, next.height) {
+        return true;
+    }
+    let desktop = Bounds::new(
+        point(0, 0),
+        size(i32::from(next.width), i32::from(next.height)),
+    );
+    let region = region.intersect(&desktop);
+    if region.is_empty() {
+        return false;
+    }
+    // Snapshots retain immutable tiles across skipped frames. Only tiles
+    // underneath the cursor's clipped AND/XOR masks can change its image.
+    let side = i32::from(RDP_TILE_SIZE);
+    (region.top() / side..=(region.bottom() - 1) / side).any(|row| {
+        (region.left() / side..=(region.right() - 1) / side).any(|col| {
+            let tile = |frame| background_tile(frame, col as u16, row as u16);
+            let Some((old, new)) = tile(previous).zip(tile(next)) else {
+                return true;
+            };
+            if Arc::ptr_eq(old, new) {
+                return false;
+            }
+            // Window updates can replace a whole tile while leaving the small
+            // background sampled by this cursor untouched.
+            let x = col * side;
+            let y = row * side;
+            let left = (region.left() - x).max(0) as usize * 4;
+            let right = (region.right() - x).min(i32::from(new.width)) as usize * 4;
+            let stride = usize::from(new.width) * 4;
+            let top = (region.top() - y).max(0) as usize;
+            let bottom = (region.bottom() - y).min(i32::from(new.height)) as usize;
+            (top..bottom).any(|row| {
+                let span = row * stride + left..row * stride + right;
+                old.pixels[span.clone()] != new.pixels[span]
+            })
+        })
+    })
 }
 
 fn cursor_bounds(
     desktop: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
     frame: (u16, u16),
     origin: (i32, i32),
     dimensions: (u16, u16),
-) -> Bounds<Pixels> {
+) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
     let sx = desktop.size.width / f32::from(frame.0);
     let sy = desktop.size.height / f32::from(frame.1);
-    Bounds::new(
+    let bounds = Bounds::new(
         point(
             desktop.left() + sx * origin.0 as f32,
             desktop.top() + sy * origin.1 as f32,
         ),
         size(sx * f32::from(dimensions.0), sy * f32::from(dimensions.1)),
-    )
+    );
+    let clipped = bounds.intersect(&visible);
+    (!clipped.is_empty()).then_some((bounds, clipped))
 }
 
 fn background(frame: &RdpFrame, x: i32, y: i32) -> [u8; 4] {
@@ -271,16 +310,25 @@ fn background(frame: &RdpFrame, x: i32, y: i32) -> [u8; 4] {
         return [0, 0, 0, 255];
     }
     let (x, y) = (x as u16, y as u16);
-    let side = rustterm::rdp::RDP_TILE_SIZE;
-    let columns = usize::from(frame.width.div_ceil(side));
-    let index = usize::from(y / side) * columns + usize::from(x / side);
-    let Some(tile) = frame.tiles.get(index) else {
+    let Some(tile) = background_tile(frame, x / RDP_TILE_SIZE, y / RDP_TILE_SIZE) else {
         return [0, 0, 0, 255];
     };
-    let offset = (usize::from(y - tile.y) * usize::from(tile.width) + usize::from(x - tile.x)) * 4;
-    tile.pixels[offset..offset + 4]
-        .try_into()
-        .expect("validated desktop tile")
+    let offset = usize::from(y - tile.y) * usize::from(tile.width) + usize::from(x - tile.x);
+    tile.pixels.as_chunks::<4>().0[offset]
+}
+
+fn background_tile(frame: &RdpFrame, col: u16, row: u16) -> Option<&Arc<RdpTile>> {
+    let columns = usize::from(frame.width.div_ceil(RDP_TILE_SIZE));
+    let tile = frame
+        .tiles
+        .get(usize::from(row) * columns + usize::from(col))?;
+    let x = col * RDP_TILE_SIZE;
+    let y = row * RDP_TILE_SIZE;
+    let width = RDP_TILE_SIZE.min(frame.width - x);
+    let height = RDP_TILE_SIZE.min(frame.height - y);
+    ((tile.x, tile.y, tile.width, tile.height) == (x, y, width, height)
+        && tile.pixels.len() == usize::from(width) * usize::from(height) * 4)
+        .then_some(tile)
 }
 
 #[cfg(test)]
@@ -289,12 +337,68 @@ mod tests {
     use gpui::px;
 
     #[test]
-    fn only_xor_overlays_depend_on_desktop_frames_and_pointer_motion() {
-        let alpha = overlay_key(false, 1, (4, 5));
-        let xor = overlay_key(true, 1, (4, 5));
-        for (sequence, position) in [(2, (4, 5)), (1, (10, 20)), (3, (40, 50))] {
-            assert_eq!(overlay_key(false, sequence, position), alpha);
-            assert_ne!(overlay_key(true, sequence, position), xor);
+    fn xor_overlay_reuses_its_image_across_unrelated_desktop_updates() {
+        let side = rustterm::rdp::RDP_TILE_SIZE;
+        let tile = |x, width, color| {
+            Arc::new(rustterm::rdp::RdpTile {
+                x,
+                y: 0,
+                width,
+                height: 1,
+                pixels: vec![color; usize::from(width) * 4],
+            })
+        };
+        let mut tiles = vec![tile(0, side, 1), tile(side, side, 2), tile(2 * side, 1, 3)];
+        let frame = |sequence, tiles: &[Arc<rustterm::rdp::RdpTile>]| {
+            Arc::new(RdpFrame {
+                sequence,
+                published_at: std::time::Instant::now(),
+                width: tiles.iter().map(|tile| tile.width).sum(),
+                height: 1,
+                bits_per_pixel: 32,
+                tiles: tiles.to_vec(),
+                remote_windows: Vec::new(),
+                acknowledgement: None,
+                hide_local_pointer: true,
+            })
+        };
+        // A two-pixel-wide cursor crosses the boundary. Its top row lies outside the desktop.
+        let key = OverlayBackground::new(true, (i32::from(side) - 1, -1), (2, 2));
+        let mut cursor = CursorOverlay::default();
+        cursor.frame(frame(1, &tiles));
+        cursor.prepared = Some(key);
+        tiles[2] = tile(2 * side, 1, 4);
+        cursor.frame(frame(2, &tiles));
+        assert_eq!(cursor.prepared, Some(key), "only the far edge changed");
+        // The cursor touches each neighboring tile by just one pixel. A window
+        // repaint inside either tile can leave both of those pixels unchanged.
+        for (index, outside_byte) in [(0, 0), (1, 4)] {
+            let old = &tiles[index];
+            let mut pixels = old.pixels.clone();
+            pixels[outside_byte] ^= 255;
+            tiles[index] = Arc::new(rustterm::rdp::RdpTile { pixels, ..**old });
+        }
+        cursor.frame(frame(3, &tiles));
+        assert_eq!(
+            cursor.prepared,
+            Some(key),
+            "visible cursor pixels still match"
+        );
+        tiles[1] = tile(side, side, 5);
+        cursor.frame(frame(4, &tiles));
+        assert_eq!(cursor.prepared, None, "cursor straddles the tile boundary");
+        cursor.prepared = Some(key);
+        cursor.frame(frame(5, &tiles[..2]));
+        assert_eq!(cursor.prepared, None, "desktop geometry changed");
+    }
+
+    #[test]
+    fn only_xor_overlays_depend_on_pointer_motion() {
+        let alpha = OverlayBackground::new(false, (4, 5), (16, 16));
+        let xor = OverlayBackground::new(true, (4, 5), (16, 16));
+        for position in [(10, 20), (40, 50)] {
+            assert_eq!(OverlayBackground::new(false, position, (16, 16)), alpha);
+            assert_ne!(OverlayBackground::new(true, position, (16, 16)), xor);
         }
         let mut cursor = CursorOverlay::default();
         let mut state = PointerState {
@@ -328,6 +432,41 @@ mod tests {
     }
 
     #[test]
+    fn inconsistent_cursor_tiles_invalidate_the_overlay_and_use_the_missing_pixel_color() {
+        let frame = |x, width, height, bytes| RdpFrame {
+            width: 2,
+            height: 2,
+            bits_per_pixel: 32,
+            tiles: vec![Arc::new(rustterm::rdp::RdpTile {
+                x,
+                y: 0,
+                width,
+                height,
+                pixels: vec![37; bytes],
+            })],
+            remote_windows: Vec::new(),
+            sequence: 0,
+            published_at: std::time::Instant::now(),
+            acknowledgement: None,
+            hide_local_pointer: true,
+        };
+        let valid = frame(0, 2, 2, 16);
+        let region = Bounds::new(point(0, 0), size(1, 1));
+        for bad in [
+            frame(1, 2, 2, 16),
+            frame(0, 1, 2, 8),
+            frame(0, 2, 1, 8),
+            frame(0, 2, 2, 1),
+        ] {
+            assert!(background_changed(region, &bad, &valid));
+            assert!(background_changed(region, &valid, &bad));
+            assert!(background_changed(region, &bad, &bad));
+            assert_eq!(background(&bad, 0, 0), [0, 0, 0, 255]);
+        }
+        assert_eq!(background(&valid, 0, 0), [37; 4]);
+    }
+
+    #[test]
     fn cursor_hotspot_tracks_desktop_edges_during_zoom_and_pan() {
         for scale in [0.5, 1.0, 2.0] {
             let desktop = Bounds::new(
@@ -337,7 +476,8 @@ mod tests {
             let hotspot = (7, 9);
             for position in [(0, 0), (1919, 1079)] {
                 let origin = (position.0 - hotspot.0, position.1 - hotspot.1);
-                let bounds = cursor_bounds(desktop, (1920, 1080), origin, (32, 32));
+                let (bounds, visible) =
+                    cursor_bounds(desktop, desktop, (1920, 1080), origin, (32, 32)).unwrap();
                 assert_eq!(
                     bounds.left() + px(hotspot.0 as f32 * scale),
                     desktop.left() + px(position.0 as f32 * scale)
@@ -346,10 +486,11 @@ mod tests {
                     bounds.top() + px(hotspot.1 as f32 * scale),
                     desktop.top() + px(position.1 as f32 * scale)
                 );
-                let visible = bounds.intersect(&desktop);
                 assert!(!visible.is_empty());
                 assert!(visible.left() >= desktop.left() && visible.right() <= desktop.right());
                 assert!(visible.top() >= desktop.top() && visible.bottom() <= desktop.bottom());
+                let far_edge = Bounds::new(point(bounds.right(), bounds.top()), bounds.size);
+                assert!(cursor_bounds(desktop, far_edge, (1920, 1080), origin, (32, 32)).is_none());
             }
         }
     }
