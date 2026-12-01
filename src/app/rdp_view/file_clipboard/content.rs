@@ -1,9 +1,14 @@
-use super::{CONTENT_MIME_TYPES, MAX_CONTENT_BYTES, ReadError};
+#[cfg(any(not(windows), test))]
+use super::CONTENT_MIME_TYPES;
+use super::{MAX_CONTENT_BYTES, ReadError};
 use image::{DynamicImage, ImageDecoder, ImageEncoder, RgbaImage};
 use rustrdp::ClipboardContent;
-use std::{io::Cursor, sync::Arc};
+use std::io::Cursor;
+#[cfg(any(not(windows), test))]
+use std::sync::Arc;
 
 const MAX_PIXELS: u64 = 8 * 1024 * 1024;
+#[cfg(any(not(windows), test))]
 pub(crate) type MimeData = Vec<(&'static str, Arc<[u8]>)>;
 
 pub(crate) fn from_png(bytes: Vec<u8>) -> Result<ClipboardContent, ReadError> {
@@ -35,6 +40,7 @@ fn image_content(image: &RgbaImage, png: Vec<u8>) -> Result<ClipboardContent, Re
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn from_mime(formats: Vec<(&str, Vec<u8>)>) -> Result<ClipboardContent, ReadError> {
     let mut content = ClipboardContent::default();
     for (mime, bytes) in formats {
@@ -58,6 +64,7 @@ pub(crate) fn from_mime(formats: Vec<(&str, Vec<u8>)>) -> Result<ClipboardConten
     Ok(content)
 }
 
+#[cfg(any(not(windows), test))]
 pub(crate) fn to_mime(content: &ClipboardContent) -> Result<MimeData, ReadError> {
     if content.len() > MAX_CONTENT_BYTES {
         return Err(ReadError::TooLarge);
@@ -97,6 +104,7 @@ pub(crate) fn to_mime(content: &ClipboardContent) -> Result<MimeData, ReadError>
     Ok(formats)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn utf8(bytes: Vec<u8>) -> Result<String, ReadError> {
     let text = String::from_utf8(bytes).map_err(|_| ReadError::Invalid)?;
     if text.contains('\0') {

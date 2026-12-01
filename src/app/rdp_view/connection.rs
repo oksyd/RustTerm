@@ -238,7 +238,7 @@ impl RdpView {
                 self.state = State::Connecting;
             }
             RdpEvent::Connected => {
-                self.retry_allowed = false;
+                self.reconnect_policy = ReconnectPolicy::Manual;
                 self.state = State::Connected;
                 self.error = None;
                 self.request_resize(cx);
@@ -247,7 +247,7 @@ impl RdpView {
                 self.close_application_windows(cx);
                 self.content_publication = None;
                 self.performance.flush(&self.window_state, self.index);
-                self.retry_allowed = false;
+                self.reconnect_policy = ReconnectPolicy::Manual;
                 self.incoming_files = None;
                 self.file_export_snapshot = None;
                 self.release_control(cx);
@@ -260,12 +260,7 @@ impl RdpView {
                 self.close_application_windows(cx);
                 self.content_publication = None;
                 self.performance.flush(&self.window_state, self.index);
-                self.retry_allowed = matches!(
-                    error,
-                    rustterm::rdp::RdpError::Connection
-                        | rustterm::rdp::RdpError::Network { .. }
-                        | rustterm::rdp::RdpError::Timeout
-                );
+                self.reconnect_policy = ReconnectPolicy::after(&error);
                 self.incoming_files = None;
                 self.file_export_snapshot = None;
                 self.record_error(&error);
@@ -595,6 +590,35 @@ fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_reconnect_requests_a_fresh_password_after_a_rejected_logon() {
+        use rustterm::{config::CredentialRef, rdp::RdpError};
+        use sspi::credssp::NStatusCode;
+        let saved = RdpConfig {
+            credential: Some(CredentialRef::new()),
+            ..RdpConfig::default()
+        };
+        let changed = RdpConfig {
+            credential: Some(CredentialRef::new()),
+            ..saved.clone()
+        };
+        for status in [NStatusCode::LOGON_FAILURE, NStatusCode::WRONG_PASSWORD] {
+            let retry = ReconnectPolicy::after(&RdpError::CredSspStatus(status));
+            assert!(retry.prompts_for_password(&saved, &saved));
+            assert!(!retry.prompts_for_password(&saved, &changed));
+        }
+        for error in [
+            RdpError::AuthorizationDenied,
+            RdpError::CredSspStatus(NStatusCode::ACCOUNT_LOCKED_OUT),
+        ] {
+            assert_eq!(ReconnectPolicy::after(&error), ReconnectPolicy::Manual);
+        }
+        assert_eq!(
+            ReconnectPolicy::after(&RdpError::Timeout),
+            ReconnectPolicy::Automatic
+        );
+    }
 
     #[test]
     fn initial_handshake_uses_the_available_pane_and_keeps_saved_preferences() {

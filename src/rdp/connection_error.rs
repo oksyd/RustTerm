@@ -128,6 +128,17 @@ impl RdpError {
     }
 }
 
+impl From<sspi::Error> for RdpError {
+    fn from(error: sspi::Error) -> Self {
+        // CredSSP attaches the peer's TSRequest.errorCode to its SSPI error.
+        // The free-form description can carry authentication data.
+        match error.nstatus {
+            Some(status) => Self::CredSspStatus(status),
+            None => Self::CredSspClient(error.error_type),
+        }
+    }
+}
+
 // MS-RDPBCGR 2.2.1.2.2 and 2.2.5.1.1 use separate code namespaces.
 // In particular, 5 means NLA required in negotiation and session takeover in
 // Set Error Info. Never infer the namespace from the numeric value alone.
@@ -158,6 +169,24 @@ pub(super) fn disconnect_message(code: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credssp_errors_preserve_public_status_without_exposing_sspi_descriptions() {
+        let private = "sensitive-token";
+        let local = RdpError::from(sspi::Error::new(sspi::ErrorKind::MessageAltered, private));
+        assert!(local.to_string().contains("MessageAltered"));
+        assert_eq!(local.server_code(), None);
+        let remote = RdpError::from(sspi::Error::new_with_nstatus(
+            sspi::ErrorKind::InvalidToken,
+            private,
+            sspi::credssp::NStatusCode(0xc123_4567),
+        ));
+        assert_eq!(remote.server_code(), Some(0xc123_4567));
+        assert!(remote.to_string().contains("0xc1234567"));
+        for error in [local, remote] {
+            assert!(!format!("{error:?} {error}").contains(private));
+        }
+    }
 
     #[test]
     fn identical_server_codes_have_distinct_protocol_meanings() {

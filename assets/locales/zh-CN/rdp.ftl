@@ -185,6 +185,9 @@ rdp-pause-microphone = 暂停麦克风
 rdp-play-remote-audio-on-this-computer = 在本机播放远程声音
 
 rdp-rdp-authentication-failed = RDP 身份验证失败
+rdp-credssp-server-error = RDP 服务器返回了 CredSSP 身份验证错误
+rdp-credssp-client-error = RDP 客户端未能完成 CredSSP 身份验证
+rdp-authorization-denied = 服务器拒绝了此账户的远程桌面访问权限
 
 rdp-rdp-certificate-fingerprint-must-contain-exactly-64-hexadecimal-characters = RDP 证书指纹必须恰好包含 64 个十六进制字符
 

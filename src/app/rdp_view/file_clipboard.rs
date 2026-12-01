@@ -10,10 +10,12 @@ mod windows;
 pub(super) use content::from_mime;
 
 pub(super) enum SelectionData {
+    #[cfg(target_os = "linux")]
     Files(Vec<PathBuf>),
     Content(rustrdp::ClipboardContent),
 }
 
+#[cfg(any(not(windows), test))]
 pub(super) const CONTENT_MIME_TYPES: [&str; 7] = [
     "text/html",
     "text/rtf",
@@ -25,21 +27,21 @@ pub(super) const CONTENT_MIME_TYPES: [&str; 7] = [
 ];
 const MAX_CONTENT_BYTES: usize = rustterm::rdp::MAX_CLIPBOARD_CONTENT_BYTES;
 
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
+#[cfg(any(target_os = "linux", test))]
+use std::{collections::HashSet, path::PathBuf};
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) const MIME_TYPES: [&str; 2] = ["x-special/gnome-copied-files", "text/uri-list"];
 const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILES: usize = rustrdp::MAX_CLIPBOARD_FILES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadError {
+    #[cfg(not(windows))]
     Unavailable,
     Failed,
     TimedOut,
@@ -47,13 +49,16 @@ pub(super) enum ReadError {
     Changed,
     TooLarge,
     Invalid,
+    #[cfg(any(target_os = "linux", test))]
     Nonlocal,
+    #[cfg(any(target_os = "linux", test))]
     Cut,
 }
 
 impl ReadError {
     pub(super) fn message(self) -> &'static str {
         match self {
+            #[cfg(not(windows))]
             Self::Unavailable => i18n_key::RDP_FILE_CLIPBOARD_IS_UNAVAILABLE_USE_SEND_FILES_INSTEAD,
             Self::Failed => i18n_key::RDP_COULD_NOT_READ_FILES_FROM_THE_LOCAL_CLIPBOARD,
             Self::TimedOut => i18n_key::RDP_READING_THE_LOCAL_FILE_CLIPBOARD_TIMED_OUT,
@@ -63,7 +68,9 @@ impl ReadError {
             }
             Self::TooLarge => i18n_key::RDP_THE_CLIPBOARD_FILE_LIST_IS_TOO_LARGE_SELECT_FEWER_FILES,
             Self::Invalid => i18n_key::RDP_THE_CLIPBOARD_CONTAINS_AN_INVALID_FILE_LIST,
+            #[cfg(any(target_os = "linux", test))]
             Self::Nonlocal => i18n_key::RDP_ONLY_LOCAL_FILES_CAN_BE_PASTED_INTO_THE_REMOTE_DESKTOP,
+            #[cfg(any(target_os = "linux", test))]
             Self::Cut => i18n_key::RDP_USE_COPY_INSTEAD_OF_CUT_TO_SEND_FILES_TO_THE,
         }
     }
@@ -117,6 +124,7 @@ pub(super) fn read(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn parse(mime: &str, bytes: &[u8]) -> Result<Vec<PathBuf>, ReadError> {
     if bytes.len() > MAX_LIST_BYTES {
         return Err(ReadError::TooLarge);
@@ -152,6 +160,7 @@ pub(super) fn parse(mime: &str, bytes: &[u8]) -> Result<Vec<PathBuf>, ReadError>
     Ok(paths)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn local_uri(uri: &str) -> Result<PathBuf, ReadError> {
     let (scheme, tail) = uri.split_once(':').ok_or(ReadError::Invalid)?;
     if !scheme.eq_ignore_ascii_case("file") {
@@ -198,6 +207,7 @@ fn local_uri(uri: &str) -> Result<PathBuf, ReadError> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn hex(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),

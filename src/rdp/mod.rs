@@ -90,6 +90,12 @@ pub enum RdpError {
     NlaRequired,
     #[error("{}", crate::i18n::tr(i18n_key::RDP_RDP_AUTHENTICATION_FAILED))]
     Authentication,
+    #[error("{message}: {0}", message = crate::i18n::tr(i18n_key::RDP_CREDSSP_SERVER_ERROR))]
+    CredSspStatus(sspi::credssp::NStatusCode),
+    #[error("{message}: {0:?}", message = crate::i18n::tr(i18n_key::RDP_CREDSSP_CLIENT_ERROR))]
+    CredSspClient(sspi::ErrorKind),
+    #[error("{message} (0x00000005)", message = crate::i18n::tr(i18n_key::RDP_AUTHORIZATION_DENIED))]
+    AuthorizationDenied,
     #[error("{message}: {0}", message = crate::i18n::tr(i18n_key::RDP_RDP_RETURNED_AN_INVALID_OR_UNSUPPORTED_PROTOCOL_MESSAGE))]
     Protocol(&'static str),
     #[error("{message}: {0}", message = crate::i18n::tr(i18n_key::RDP_THIS_RDP_CAPABILITY_IS_NOT_SUPPORTED_YET))]
@@ -180,6 +186,9 @@ impl RdpError {
             Self::CertificateRejected => "rdp-error-certificate-rejected",
             Self::NlaRequired => "rdp-error-nla-required",
             Self::Authentication => "rdp-error-authentication",
+            Self::CredSspStatus(_) => "rdp-error-credssp-status",
+            Self::CredSspClient(_) => "rdp-error-credssp-client",
+            Self::AuthorizationDenied => "rdp-error-authorization-denied",
             Self::Protocol(_) => "rdp-error-protocol",
             Self::Unsupported(_) => "rdp-error-unsupported",
             Self::Server(_) => "rdp-error-server",
@@ -207,6 +216,8 @@ impl RdpError {
         match self {
             Self::ServerNegotiation { .. } => Some("rdp-neg-failure"),
             Self::ServerDisconnect { .. } => Some("set-error-info"),
+            Self::CredSspStatus(status) => status.name(),
+            Self::AuthorizationDenied => Some("early-user-authorization"),
             Self::Network { stage, .. } => Some(stage.code()),
             Self::Protocol(context) | Self::Unsupported(context) | Self::Limit(context) => {
                 Some(context)
@@ -220,6 +231,10 @@ impl RdpError {
             Self::Server(code)
             | Self::ServerNegotiation { code }
             | Self::ServerDisconnect { code } => Some(*code),
+            Self::CredSspStatus(status) => Some(status.0),
+            Self::AuthorizationDenied => {
+                Some(sspi::credssp::EarlyUserAuthResult::AccessDenied as u32)
+            }
             _ => None,
         }
     }

@@ -185,6 +185,9 @@ rdp-pause-microphone = Pause microphone
 rdp-play-remote-audio-on-this-computer = Play remote audio on this computer
 
 rdp-rdp-authentication-failed = RDP authentication failed
+rdp-credssp-server-error = The RDP server reported a CredSSP authentication error
+rdp-credssp-client-error = The RDP client could not complete CredSSP authentication
+rdp-authorization-denied = The server denied this account permission to open a remote desktop session
 
 rdp-rdp-certificate-fingerprint-must-contain-exactly-64-hexadecimal-characters = RDP certificate fingerprint must contain exactly 64 hexadecimal characters
 

@@ -355,7 +355,7 @@ impl Workspace {
             .child(body);
         if let Some(error) = &self.error {
             card = card.child(
-                ui::feedback(error.render(), true)
+                ui::feedback(ui::copyable_error(error.render()), true)
                     .id("modal-error")
                     .max_h(px(96.))
                     .when(preferences, |error| error.mx_4().mb_2())
@@ -370,8 +370,14 @@ impl Workspace {
         };
         let running = test.filter(|test| test.is_running()).map(|t| t.scope);
         if let Some(test) = test {
+            let text = test.message();
+            let message = if test.failed() {
+                ui::copyable_error(text).into_any_element()
+            } else {
+                text.into_any_element()
+            };
             card = card.child(
-                ui::feedback(test.message(), false)
+                ui::feedback(message, false)
                     .id("profile-test-result")
                     .mx_4()
                     .mb_2()

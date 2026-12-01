@@ -1,5 +1,4 @@
 use super::CaptureStatus;
-use super::release_gesture::PhysicalReleaseGesture;
 use anyhow::{Context as _, Result, bail};
 use gpui::Window;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -22,6 +21,9 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1 as manager,
     zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor,
 };
+
+mod physical_gesture;
+use physical_gesture::PhysicalReleaseGesture;
 
 // A compositor may ask the user to approve the request. Do not leave the RDP
 // click waiting indefinitely when that request is ignored or never answered.

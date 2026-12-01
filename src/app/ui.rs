@@ -549,29 +549,54 @@ pub fn connection_address(
                 .text_color(rgb(colors().text))
                 .child(address),
         )
-        .child(CopyAddress {
-            address: copy_address,
+        .child(CopyText {
+            text: copy_address,
+            label: i18n_key::WORKSPACE_COPY_CONNECTION_ADDRESS,
+            copied_label: i18n_key::COMMON_ADDRESS_COPIED,
         })
 }
 
-#[derive(IntoElement)]
-struct CopyAddress {
-    address: String,
+pub fn copy_error_button(text: String) -> impl IntoElement {
+    CopyText {
+        text,
+        label: i18n_key::COMMON_COPY_ERROR,
+        copied_label: i18n_key::COMMON_ERROR_COPIED,
+    }
 }
 
-#[derive(Default)]
-struct CopyAddressState {
-    address: String,
+pub fn copyable_error(text: String) -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(6.))
+        .child(div().min_w_0().whitespace_normal().child(text.clone()))
+        .child(copy_error_button(text))
+}
+
+#[derive(Clone, PartialEq, Eq, IntoElement)]
+struct CopyText {
+    text: String,
+    label: &'static str,
+    copied_label: &'static str,
+}
+
+struct CopyTextState {
+    content: CopyText,
     copied: bool,
     reset: Option<Task<()>>,
 }
 
-impl RenderOnce for CopyAddress {
+impl RenderOnce for CopyText {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_state(cx, |_, _| CopyAddressState::default());
+        let state = window.use_keyed_state(self.label, cx, |_, _| CopyTextState {
+            content: self.clone(),
+            copied: false,
+            reset: None,
+        });
         state.update(cx, |state, cx| {
-            if state.address != self.address {
-                state.address = self.address;
+            if state.content != self {
+                state.content = self;
                 state.copied = false;
                 state.reset = None;
                 cx.notify();
@@ -581,15 +606,15 @@ impl RenderOnce for CopyAddress {
     }
 }
 
-impl gpui::Render for CopyAddressState {
+impl gpui::Render for CopyTextState {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         icon_button(
-            "copy-connection-address",
+            self.content.label,
             if self.copied { Icon::Check } else { Icon::Copy },
             if self.copied {
-                i18n_key::COMMON_ADDRESS_COPIED
+                self.content.copied_label
             } else {
-                i18n_key::WORKSPACE_COPY_CONNECTION_ADDRESS
+                self.content.label
             },
         )
         .tab_index(0)
@@ -600,7 +625,7 @@ impl gpui::Render for CopyAddressState {
             cx.stop_propagation();
         })
         .on_click(cx.listener(|this, _, _, cx| {
-            crate::app::clipboard::write(cx, ClipboardItem::new_string(this.address.clone()));
+            crate::app::clipboard::write(cx, ClipboardItem::new_string(this.content.text.clone()));
             this.copied = true;
             this.reset = Some(cx.spawn(async move |this, cx| {
                 Timer::after(Duration::from_secs(2)).await;

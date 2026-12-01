@@ -385,18 +385,18 @@ impl RdpView {
     pub fn render_status(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         use super::clipboard::Feedback;
 
-        let feedback = self
+        let copy_error = self
             .error
             .as_ref()
             .filter(|_| self.state == State::Connected)
-            .map(|error| (error.render(), ui::colors().danger, true))
+            .map(Message::render)
             .or_else(|| match &self.clipboard.feedback {
-                Some(Feedback::Rejected(_)) => self
-                    .clipboard
-                    .feedback_text()
-                    .map(|text| (text, ui::colors().danger, true)),
+                Some(Feedback::Rejected(_)) => self.clipboard.feedback_text(),
                 _ => None,
-            })
+            });
+        let feedback = copy_error
+            .as_ref()
+            .map(|text| (text.clone(), ui::colors().danger, true))
             .or_else(|| {
                 self.notice
                     .map(|notice| (tr(notice).to_owned(), ui::colors().muted, true))
@@ -496,6 +496,9 @@ impl RdpView {
                     .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
                     .child(text),
             )
+            .when_some(copy_error, |context, text| {
+                context.child(ui::copy_error_button(text))
+            })
             .when(dismissible, |context| {
                 context.child(
                     ui::icon_button(
@@ -732,7 +735,7 @@ impl RdpView {
                         .max_w(px(520.))
                         .text_size(px(12.))
                         .text_color(rgb(ui::colors().danger))
-                        .child(error.render()),
+                        .child(ui::copyable_error(error.render())),
                 )
             })
             .when(!self.is_running(), |d| {

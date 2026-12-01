@@ -69,6 +69,8 @@ common-connecting-progress = Connecting…
 common-continue = Continue
 
 common-copy = Copy
+common-copy-error = Copy error message
+common-error-copied = Error message copied
 
 common-could-not-create-window-error = Could not create window: { $error }
 

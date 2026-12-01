@@ -54,6 +54,10 @@ impl ProfileTest {
         matches!(self.status, TestStatus::Running)
     }
 
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.status, TestStatus::Failed(_))
+    }
+
     pub(crate) fn color(&self) -> u32 {
         match self.status {
             TestStatus::Running => ui::colors().muted,

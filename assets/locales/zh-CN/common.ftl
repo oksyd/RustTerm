@@ -61,6 +61,8 @@ common-connecting-progress = 正在连接…
 common-continue = 继续
 
 common-copy = 复制
+common-copy-error = 复制错误信息
+common-error-copied = 错误信息已复制
 
 common-could-not-create-window-error = 窗口创建失败：{ $error }
 

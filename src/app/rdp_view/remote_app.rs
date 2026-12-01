@@ -373,7 +373,7 @@ impl RdpView {
                 panel.child(
                     div()
                         .text_color(rgb(ui::colors().danger))
-                        .child(error.to_string()),
+                        .child(ui::copyable_error(error.render())),
                 )
             })
             .when_some(self.notice, |panel, notice| panel.child(tr(notice)))

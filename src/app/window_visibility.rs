@@ -22,6 +22,7 @@ impl State {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn set_visible(&self, visible: bool) {
         if self.visible.swap(visible, Ordering::AcqRel) != visible {
             self.changes.send_replace(visible);

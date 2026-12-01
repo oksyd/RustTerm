@@ -683,11 +683,11 @@ impl RdpView {
                         return;
                     }
                     this.file_clipboard_read = None;
-                    if matches!(
-                        result,
-                        Ok(None) | Err(file_clipboard::ReadError::Unavailable)
-                    ) && this.read_clipboard(cx) != local
-                    {
+                    let check_local_text = matches!(result, Ok(None));
+                    #[cfg(not(windows))]
+                    let check_local_text = check_local_text
+                        || matches!(result, Err(file_clipboard::ReadError::Unavailable));
+                    if check_local_text && this.read_clipboard(cx) != local {
                         this.clipboard.feedback = Some(Feedback::Message(
                             file_clipboard::ReadError::Changed.message(),
                         ));
@@ -696,6 +696,7 @@ impl RdpView {
                         return;
                     }
                     match result {
+                        #[cfg(target_os = "linux")]
                         Ok(Some(file_clipboard::SelectionData::Files(paths))) => {
                             this.publish_files(revision, paths, paste, false, cx)
                         }
@@ -704,6 +705,7 @@ impl RdpView {
                         }
                         Ok(None) => this.finish_text_paste(revision, local, paste, force_local, cx),
                         // A missing Xwayland bridge must not disable ordinary text paste.
+                        #[cfg(not(windows))]
                         Err(file_clipboard::ReadError::Unavailable)
                             if matches!(local, Ok(Some(_))) =>
                         {

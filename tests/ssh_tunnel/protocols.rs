@@ -161,7 +161,7 @@ async fn mysql_packet(stream: &mut tokio::net::TcpStream, sequence: u8, body: &[
 }
 
 #[tokio::test]
-async fn rdp_certificate_retry_keeps_the_original_target_and_ssh_route() {
+async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_credssp_status() {
     tokio::time::timeout(Duration::from_secs(10), async {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let cert =
@@ -191,7 +191,20 @@ async fn rdp_certificate_retry_keeps_the_original_target_and_ssh_route() {
                     .write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 2, 0, 0, 0])
                     .await
                     .unwrap();
-                assert_eq!(tls.accept(stream).await.is_ok(), trusted);
+                let accepted = tls.accept(stream).await;
+                assert_eq!(accepted.is_ok(), trusted);
+                if let Ok(mut secured) = accepted {
+                    let mut first_request = [0; 1024];
+                    assert!(secured.read(&mut first_request).await.unwrap() > 0);
+                    let rejection = sspi::credssp::TsRequest {
+                        error_code: Some(sspi::credssp::NStatusCode::LOGON_FAILURE),
+                        ..Default::default()
+                    };
+                    let mut reply = Vec::new();
+                    rejection.encode_ts_request(&mut reply).unwrap();
+                    secured.write_all(&reply).await.unwrap();
+                    secured.shutdown().await.unwrap();
+                }
             }
         });
         let mut handle = RdpClient::connect_with_ssh(
@@ -229,7 +242,12 @@ async fn rdp_certificate_retry_keeps_the_original_target_and_ssh_route() {
                     assert!(!save);
                     accepted = true;
                 }
-                RdpEvent::Failed(_) => break, // Fixture stops after TLS, before NLA.
+                RdpEvent::Failed(error) => {
+                    assert_eq!(error.server_code(), Some(0xc000_006d), "{error:?}");
+                    assert!(error.to_string().contains("0xc000006d"));
+                    assert_eq!(error.diagnostic_code(), "rdp-error-credssp-status");
+                    break;
+                }
                 _ => {}
             }
         }

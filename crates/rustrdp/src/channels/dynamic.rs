@@ -153,24 +153,11 @@ impl DynamicChannels {
         if !matches!(command, 2 | 3) {
             return Err(Error::Unsupported("dynamic channel command"));
         }
-        let index = self
-            .channels
-            .iter()
-            .position(|channel| channel.id == id)
-            .ok_or(Error::Invalid("unknown dynamic channel ID"))?;
-        if self.channels[index].incoming != origin {
-            return Err(Error::Invalid("dynamic channel transport mismatch"));
-        }
-        if origin == Some(TransportProtocol::Lossy) && self.channels[index].fragment.is_some() {
-            return Err(Error::Invalid(
-                "fragment migration to lossy dynamic channel",
-            ));
-        }
-        let kind = self.channels[index].kind;
-        let maximum = match kind {
-            Kind::Display => 64 * 1024,
-            Kind::Audio => 256 * 1024 + 1,
-            Kind::Graphics => self.limits.max_channel_message,
+        let channel = self.channels.iter_mut().find(|channel| channel.id == id);
+        let maximum = match channel.as_ref().map(|channel| channel.kind) {
+            Some(Kind::Display) => 64 * 1024,
+            Some(Kind::Audio) => 256 * 1024 + 1,
+            Some(Kind::Graphics) | None => self.limits.max_channel_message,
         }
         .min(self.limits.max_channel_message);
         let first = if command == 2 {
@@ -178,28 +165,37 @@ impl DynamicChannels {
         } else {
             None
         };
-        let Some(message) = reassemble(
-            &mut self.channels[index].fragment,
-            first,
-            reader.remaining(),
-            maximum,
-        )?
-        else {
+        let data = reader.remaining();
+        if first.unwrap_or(data.len()) > maximum {
+            return Err(Error::Limit("dynamic channel message"));
+        }
+        if first.is_some_and(|length| data.is_empty() || length < data.len()) {
+            return Err(Error::Invalid("dynamic channel first fragment"));
+        }
+        // Some servers send DATA for optional listeners even after CREATE was
+        // declined. With no recipient there is nothing to buffer or acknowledge.
+        let Some(channel) = channel else {
             return Ok(Vec::new());
         };
-        match kind {
+        if channel.incoming != origin {
+            return Err(Error::Invalid("dynamic channel transport mismatch"));
+        }
+        if origin == Some(TransportProtocol::Lossy) && channel.fragment.is_some() {
+            return Err(Error::Invalid(
+                "fragment migration to lossy dynamic channel",
+            ));
+        }
+        let Some(message) = reassemble(&mut channel.fragment, first, data)? else {
+            return Ok(Vec::new());
+        };
+        match channel.kind {
             Kind::Display => wrap_for(
                 id,
                 self.display.receive(&message)?,
                 maximum,
-                self.outgoing(id),
+                channel.outgoing,
             ),
-            Kind::Audio => wrap_for(
-                id,
-                self.audio.receive(&message)?,
-                maximum,
-                self.outgoing(id),
-            ),
+            Kind::Audio => wrap_for(id, self.audio.receive(&message)?, maximum, channel.outgoing),
             Kind::Graphics => {
                 #[cfg(feature = "graphics")]
                 {
@@ -453,13 +449,9 @@ fn reassemble<'a>(
     fragment: &mut Option<Fragment>,
     first: Option<usize>,
     data: &'a [u8],
-    maximum: usize,
 ) -> Result<Option<Cow<'a, [u8]>>> {
     if let Some(length) = first {
-        if length > maximum {
-            return Err(Error::Limit("dynamic channel message"));
-        }
-        if fragment.is_some() || data.is_empty() || length < data.len() {
+        if fragment.is_some() {
             return Err(Error::Invalid("dynamic channel first fragment"));
         }
         if length == data.len() {
@@ -481,9 +473,6 @@ fn reassemble<'a>(
         } else {
             None
         });
-    }
-    if data.len() > maximum {
-        return Err(Error::Limit("dynamic channel message"));
     }
     Ok(Some(Cow::Borrowed(data)))
 }
@@ -610,6 +599,43 @@ mod tests {
         packet.extend_from_slice(&1u16.to_le_bytes());
         packet.extend_from_slice(&id.to_le_bytes());
         packet
+    }
+
+    #[test]
+    fn data_for_a_declined_or_closed_listener_does_not_interrupt_an_open_channel() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        create(&mut channels, 7);
+        let mut geometry = header_with_id(1, 300);
+        geometry.extend_from_slice(b"Microsoft::Windows::RDS::Geometry::v08.01\0");
+        let declined = channels.receive(&geometry).unwrap();
+        assert!(matches!(declined.as_slice(), [Action::Send(reply)]
+            if reply.ends_with(&CHANNEL_NOT_FOUND.to_le_bytes())));
+
+        let display_caps = caps(7);
+        let mut first = vec![0x20, 7, 20];
+        first.extend_from_slice(&display_caps[2..6]);
+        assert!(channels.receive(&first).unwrap().is_empty());
+        for packet in [&[0x21, 0x2c, 1, 4, 10, 11][..], &[0x31, 0x2c, 1, 12, 13]] {
+            assert!(channels.receive(packet).unwrap().is_empty());
+        }
+        let mut last = header_with_id(3, 7);
+        last.extend_from_slice(&display_caps[6..]);
+        assert!(matches!(
+            channels.receive(&last).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DisplayReady)]
+        ));
+
+        assert!(matches!(channels.receive(&[0x40, 7]).unwrap().as_slice(),
+            [Action::Send(reply)] if reply == &[0x40, 7]));
+        assert!(channels.receive(&display_caps).unwrap().is_empty());
+        let mut reopen = header_with_id(1, 300);
+        reopen.extend_from_slice(DISPLAY_NAME);
+        assert!(matches!(channels.receive(&reopen).unwrap().as_slice(),
+            [Action::Send(reply)] if reply.ends_with(&0u32.to_le_bytes())));
+        assert!(matches!(
+            channels.receive(&caps(300)).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DisplayReady)]
+        ));
     }
 
     #[test]
@@ -763,7 +789,14 @@ mod tests {
                 .receive(&[0x28, 7, 0xff, 0xff, 0xff, 0x7f, 0])
                 .is_err()
         );
-        assert!(display.receive(&[0x30, 8, 0]).is_err());
+        assert!(display.receive(&[0x30, 8, 0]).unwrap().is_empty());
+        assert!(display.receive(&[0x24, 8, 1]).is_err()); // truncated two-byte total length
+        assert!(display.receive(&[0x20, 8, 1, 9, 9]).is_err());
+        assert!(
+            display
+                .receive(&[0x28, 8, 0xff, 0xff, 0xff, 0x7f, 0])
+                .is_err()
+        );
         assert!(display.receive(&[0x40, 8]).unwrap().is_empty());
     }
 
@@ -795,9 +828,7 @@ mod tests {
     fn complete_dynamic_messages_use_the_received_bytes_until_dispatch() {
         let payload = b"dynamic payload";
         for first in [None, Some(payload.len())] {
-            let message = reassemble(&mut None, first, payload, 1600)
-                .unwrap()
-                .unwrap();
+            let message = reassemble(&mut None, first, payload).unwrap().unwrap();
             assert_eq!(message.as_ref(), payload);
             assert_eq!(message.as_ptr(), payload.as_ptr());
         }

@@ -54,6 +54,33 @@ enum State {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectPolicy {
+    Manual,
+    Automatic,
+    ReenterPassword,
+}
+
+impl ReconnectPolicy {
+    fn after(error: &rustterm::rdp::RdpError) -> Self {
+        use rustterm::rdp::RdpError;
+        use sspi::credssp::NStatusCode;
+        match error {
+            RdpError::Connection | RdpError::Network { .. } | RdpError::Timeout => Self::Automatic,
+            RdpError::CredSspStatus(NStatusCode::LOGON_FAILURE | NStatusCode::WRONG_PASSWORD) => {
+                Self::ReenterPassword
+            }
+            _ => Self::Manual,
+        }
+    }
+
+    fn prompts_for_password(self, previous: &RdpConfig, next: &RdpConfig) -> bool {
+        self == Self::ReenterPassword
+            && previous.credential == next.credential
+            && previous.same_auth_identity(next)
+    }
+}
+
 struct FileClipboardRead {
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
@@ -141,7 +168,7 @@ pub struct RdpView {
     content_publication: Option<remote_files::ContentPublication>,
     audio_muted: bool,
     microphone_enabled: bool,
-    retry_allowed: bool,
+    reconnect_policy: ReconnectPolicy,
     control: control::KeyboardControl,
     capture_task: Option<Task<()>>,
     release_gesture: super::input_capture::release_gesture::ReleaseGesture,
@@ -357,7 +384,7 @@ impl RdpView {
             content_publication: None,
             audio_muted,
             microphone_enabled: launch.config.audio_input,
-            retry_allowed: false,
+            reconnect_policy: ReconnectPolicy::Manual,
             control: control::KeyboardControl::Released,
             capture_task: None,
             release_gesture: super::input_capture::release_gesture::ReleaseGesture::default(),
@@ -407,7 +434,12 @@ impl RdpView {
     }
 
     pub fn may_auto_reconnect(&self) -> bool {
-        self.retry_allowed && !self.closed
+        self.reconnect_policy == ReconnectPolicy::Automatic && !self.closed
+    }
+
+    pub fn prompts_for_password(&self, target: &RdpConfig) -> bool {
+        self.reconnect_policy
+            .prompts_for_password(&self.config, target)
     }
 
     pub fn is_running(&self) -> bool {
@@ -730,7 +762,7 @@ impl RdpView {
         self.content_publication = None;
         self.invalidate_frame_acknowledgements();
         self.performance.flush(&self.window_state, self.index);
-        self.retry_allowed = false;
+        self.reconnect_policy = ReconnectPolicy::Manual;
         self.menu_open = false;
         self.drop_control();
         if let Some(sender) = self.sender.take() {

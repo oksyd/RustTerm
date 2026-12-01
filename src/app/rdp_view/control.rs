@@ -134,22 +134,18 @@ impl RdpView {
             self.release_control(cx);
             return false;
         }
-        let (status, released, keys_held) = match &mut self.control {
-            KeyboardControl::Pending(capture) | KeyboardControl::Active(capture) => (
-                capture.poll_status(),
-                capture.take_release_request(),
-                capture.has_held_keys(),
-            ),
+        let (previous, capture) = match &mut self.control {
+            KeyboardControl::Pending(capture) => (CaptureStatus::Pending, capture),
+            KeyboardControl::Active(capture) => (CaptureStatus::Active, capture),
             _ => return false,
         };
-        if released {
+        let status = capture.poll_status();
+        if capture.take_release_request() {
             self.release_control(cx);
             return false;
         }
-        match status {
-            CaptureStatus::Active
-                if !keys_held && matches!(self.control, KeyboardControl::Pending(_)) =>
-            {
+        match (previous, status) {
+            (CaptureStatus::Pending, CaptureStatus::Active) if !capture.has_held_keys() => {
                 self.control = match std::mem::replace(&mut self.control, KeyboardControl::Released)
                 {
                     KeyboardControl::Pending(capture) => KeyboardControl::Active(capture),
@@ -158,10 +154,9 @@ impl RdpView {
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             }
-            CaptureStatus::Denied => {
-                let active = self.system_keys_captured();
+            (_, CaptureStatus::Denied) => {
                 self.drop_control();
-                if active {
+                if previous == CaptureStatus::Active {
                     self.notice = Some(
                         i18n_key::RDP_THE_DESKTOP_RELEASED_KEYBOARD_CONTROL_CLICK_THE_REMOTE_DESKTOP_TO,
                     );

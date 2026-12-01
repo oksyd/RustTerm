@@ -138,7 +138,7 @@ jobs:
           choco install nasm --no-progress --yes
           if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
           $env:PATH = "${env:ProgramFiles}\NASM;$env:PATH"
-          cargo clippy --locked --lib --bins -p rustterm -p rustrdp
+          cargo clippy --locked --lib --bins -p rustterm -p rustrdp -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Rust safety checks failed' }
           cargo clippy --manifest-path crates/cstp/Cargo.toml --target-dir target --locked --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'CSTP safety checks failed' }
@@ -146,24 +146,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'RDP protocol tests failed' }
           cargo test --manifest-path crates/cstp/Cargo.toml --target-dir target --locked
           if ($LASTEXITCODE -ne 0) { throw 'CSTP protocol tests failed' }
-          cargo test --locked --bin rustterm -- app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: windows_wheel
-          if ($LASTEXITCODE -ne 0) { throw 'RDP clipboard or wheel tests failed' }
-          cargo test --locked --lib update::
-          if ($LASTEXITCODE -ne 0) { throw 'Update tests failed' }
-          cargo test --locked --lib config::credential_process::tests
-          if ($LASTEXITCODE -ne 0) { throw 'Credential worker tests failed' }
-          cargo test --locked --lib connection_probe::
-          if ($LASTEXITCODE -ne 0) { throw 'Connection probe tests failed' }
-          cargo test --locked --lib i18n::
-          if ($LASTEXITCODE -ne 0) { throw 'Localization tests failed' }
-          cargo test --locked --lib database::
-          if ($LASTEXITCODE -ne 0) { throw 'Database tests failed' }
-          cargo test --locked --bin rustterm app::database_view::
-          if ($LASTEXITCODE -ne 0) { throw 'Database UI tests failed' }
-          cargo test --locked --test ssh_tunnel
-          if ($LASTEXITCODE -ne 0) { throw 'SSH tunnel tests failed' }
-          cargo test --locked --test database
-          if ($LASTEXITCODE -ne 0) { throw 'SQL driver tests failed' }
+          cargo test --locked --bin rustterm -- app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: windows_wheel app::database_view::
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop UI tests failed' }
+          cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database::
+          if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }
+          cargo test --locked --test ssh_tunnel --test database
+          if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed' }
           python tools/release/artifacts.py package-windows --release --output dist
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
       - if: inputs.upload-artifacts

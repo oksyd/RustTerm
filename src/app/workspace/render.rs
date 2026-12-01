@@ -423,7 +423,7 @@ impl gpui::Render for Workspace {
                     .py_2()
                     .bg(rgb(ui::colors().danger_bg))
                     .text_color(rgb(ui::colors().danger))
-                    .child(error.render())
+                    .child(ui::copyable_error(error.render()))
                     .child(
                         canvas(
                             move |bounds, _, cx| {

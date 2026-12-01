@@ -372,17 +372,26 @@ impl Workspace {
                 cx,
             )
         });
-        let mut references = vec![(profile_reference(&profile), field.clone())];
+        let reenter_password = matches!(
+            (&profile.connection, reconnect.and_then(|id| self.panes.get(&id))),
+            (Connection::Rdp(target), Some(crate::app::pane::Pane::Rdp(view)))
+                if view.read(cx).prompts_for_password(target)
+        );
+        let mut references = vec![(
+            profile_reference(&profile).filter(|_| !reenter_password),
+            field.clone(),
+        )];
         if let Some(tunnel) = &tunnel {
             references.push((profile_reference(&tunnel.profile), tunnel.secret.clone()));
         }
         self.remember_popup_focus(window, cx);
         let sentinel_secret = matches!(&profile.connection, Connection::Redis(config) if config.topology == rustterm::config::RedisTopology::Sentinel)
             .then(|| cx.new(|cx| TextInput::new(i18n_key::REDIS_SENTINEL_PASSWORD_THIS_SESSION_ONLY, true, cx)));
-        let auto_connect = can_connect_with_saved_credentials(
-            &profile,
-            tunnel.as_ref().map(|tunnel| &tunnel.profile),
-        );
+        let auto_connect = !reenter_password
+            && can_connect_with_saved_credentials(
+                &profile,
+                tunnel.as_ref().map(|tunnel| &tunnel.profile),
+            );
         self.modal = Some(Modal::Auth {
             profile: Box::new(profile),
             reconnect: retry,

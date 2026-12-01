@@ -973,7 +973,7 @@ impl Workspace {
             card = card.child(
                 div()
                     .text_color(rgb(ui::colors().danger))
-                    .child(error.render()),
+                    .child(ui::copyable_error(error.render())),
             );
         }
         div()

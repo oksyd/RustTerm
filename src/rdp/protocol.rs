@@ -573,14 +573,12 @@ async fn nla(
     key: Vec<u8>,
 ) -> Result<()> {
     use sspi::{
-        credssp::{
-            ClientMode, ClientState, CredSspClient, CredSspMode, EarlyUserAuthResult, TsRequest,
-        },
+        credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest},
         generator::GeneratorState,
     };
     let identity = sspi::AuthIdentity {
         username: sspi::Username::new(&config.username, config.domain.as_deref())
-            .map_err(|_| RdpError::Authentication)?,
+            .map_err(sspi::Error::from)?,
         password: password.expose().to_owned().into(),
     };
     let mut client = CredSspClient::new(
@@ -589,50 +587,83 @@ async fn nla(
         CredSspMode::WithCredentials,
         ClientMode::Ntlm(sspi::ntlm::NtlmConfig::default()),
         format!("TERMSRV/{}", config.host),
-    )
-    .map_err(|_| RdpError::Authentication)?;
+    )?;
     let mut request = TsRequest::default();
     loop {
         let result = {
             let mut generator = client.process(request);
             match generator.start() {
-                GeneratorState::Completed(result) => {
-                    result.map_err(|_| RdpError::Authentication)?
-                }
+                GeneratorState::Completed(result) => result?,
                 // NTLM has no outbound KDC/HTTP request. Never follow server-provided endpoints.
-                GeneratorState::Suspended(_) => return Err(RdpError::Authentication),
+                GeneratorState::Suspended(_) => {
+                    return Err(RdpError::Unsupported("CredSSP outbound request"));
+                }
             }
         };
         let (reply, finished) = match result {
             ClientState::ReplyNeeded(reply) => (reply, false),
             ClientState::FinalMessage(reply) => (reply, true),
         };
-        let mut buffer = Zeroizing::new(vec![
-            0;
-            usize::from(
-                reply.buffer_len().map_err(|_| RdpError::Authentication)?
-            )
-        ]);
+        let mut buffer = Zeroizing::new(vec![0; usize::from(reply.buffer_len()?)]);
         reply
             .encode_ts_request(buffer.as_mut_slice())
-            .map_err(|_| RdpError::Authentication)?;
+            .map_err(|_| RdpError::Protocol("CredSSP TSRequest encoding"))?;
         framed.write(&buffer).await?;
         if finished {
             break;
         }
         let bytes = Zeroizing::new(framed.read_credssp().await?);
-        request = TsRequest::from_buffer(&bytes).map_err(|_| RdpError::Authentication)?;
+        request = decode_credssp_reply(&bytes)?;
     }
     if protocol == SecurityProtocol::HybridEx {
         let bytes = framed.read_early_auth().await?;
-        if !matches!(
-            EarlyUserAuthResult::from_buffer(bytes.as_slice()),
-            Ok(EarlyUserAuthResult::Success)
-        ) {
-            return Err(RdpError::Authentication);
-        }
+        check_early_authorization(&bytes)?;
     }
     Ok(())
+}
+
+fn decode_credssp_reply(bytes: &[u8]) -> Result<sspi::credssp::TsRequest> {
+    let reply = sspi::credssp::TsRequest::from_buffer(bytes).map_err(|_| {
+        der_credssp_error(bytes)
+            .map(|code| RdpError::CredSspStatus(sspi::credssp::NStatusCode(code)))
+            .unwrap_or(RdpError::Protocol("CredSSP TSRequest"))
+    })?;
+    reply.check_error()?;
+    Ok(reply)
+}
+
+// SSPI 0.23 accepts a four-octet NTSTATUS but cannot read the five-octet
+// positive DER INTEGER used for the same value when its high bit is set.
+fn der_credssp_error(bytes: &[u8]) -> Option<u32> {
+    use x509_cert::der::{
+        Decode, Reader, TagMode, TagNumber,
+        asn1::{AnyRef, OctetStringRef},
+    };
+
+    AnyRef::from_der(bytes)
+        .ok()?
+        .sequence(|fields| {
+            let version = fields.context_specific::<u32>(TagNumber::N0, TagMode::Explicit)?;
+            let code = fields.context_specific::<u32>(TagNumber::N4, TagMode::Explicit)?;
+            if !fields.is_finished() {
+                let nonce = fields
+                    .context_specific::<OctetStringRef<'_>>(TagNumber::N5, TagMode::Explicit)?;
+                if !nonce.is_some_and(|nonce| nonce.as_bytes().len() == 32) {
+                    return Ok(None);
+                }
+            }
+            Ok(code.filter(|&code| code != 0 && version.is_some_and(|v| v >= 3)))
+        })
+        .ok()?
+}
+
+fn check_early_authorization(bytes: &[u8]) -> Result<()> {
+    use sspi::credssp::EarlyUserAuthResult;
+    match EarlyUserAuthResult::from_buffer(bytes) {
+        Ok(EarlyUserAuthResult::Success) => Ok(()),
+        Ok(EarlyUserAuthResult::AccessDenied) => Err(RdpError::AuthorizationDenied),
+        Err(_) => Err(RdpError::Protocol("Early User Authorization Result")),
+    }
 }
 
 pub(super) fn encode_input<T: Default>(
@@ -709,6 +740,36 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credssp_reply_preserves_signed_and_unsigned_ntstatus_representations() {
+        for bytes in [
+            &[0x30, 13, 0xa0, 3, 2, 1, 6, 0xa4, 6, 2, 4, 0xc0, 0, 0, 0x6d][..],
+            &[
+                0x30, 14, 0xa0, 3, 2, 1, 6, 0xa4, 7, 2, 5, 0, 0xc0, 0, 0, 0x6d,
+            ],
+        ] {
+            let error = decode_credssp_reply(bytes).unwrap_err();
+            assert_eq!(error.server_code(), Some(0xc000_006d), "{error:?}");
+            assert!(error.to_string().contains("STATUS_LOGON_FAILURE"));
+        }
+        assert_eq!(
+            decode_credssp_reply(&[0x30, 2, 5, 0]).unwrap_err(),
+            RdpError::Protocol("CredSSP TSRequest")
+        );
+    }
+
+    #[test]
+    fn early_authorization_distinguishes_denied_access_from_a_malformed_result() {
+        assert!(check_early_authorization(&0u32.to_le_bytes()).is_ok());
+        let denied = check_early_authorization(&5u32.to_le_bytes()).unwrap_err();
+        assert_eq!(denied.server_code(), Some(5));
+        assert_eq!(denied.diagnostic_code(), "rdp-error-authorization-denied");
+        assert_eq!(
+            check_early_authorization(&42u32.to_le_bytes()),
+            Err(RdpError::Protocol("Early User Authorization Result"))
+        );
+    }
 
     #[tokio::test]
     async fn full_receipt_queue_rejects_work_without_panicking_or_sending() {
