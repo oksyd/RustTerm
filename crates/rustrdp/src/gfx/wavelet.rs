@@ -49,14 +49,18 @@ impl<'a> Bits<'a> {
         tests::SOURCE_BYTE_READS.update(|n| n + 1);
         self.data[self.position / 8]
     }
-    pub fn read(&mut self, count: u32) -> Result<u32> {
-        if count > 31 || count as usize > self.data.len() * 8 - self.position {
+    pub fn read(&mut self, mut count: u32) -> Result<u32> {
+        if count > 31 || count as usize > self.remaining() {
             return Err(Error::Truncated);
         }
         let mut value = 0;
-        for _ in 0..count {
-            value = (value << 1) | u32::from((self.current_byte() >> (7 - self.position % 8)) & 1);
-            self.position += 1;
+        while count != 0 {
+            let offset = (self.position % 8) as u32;
+            let take = count.min(8 - offset);
+            let bits = (self.current_byte() << offset) >> (8 - take);
+            value = (value << take) | u32::from(bits);
+            self.position += take as usize;
+            count -= take;
         }
         Ok(value)
     }

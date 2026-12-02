@@ -11,7 +11,7 @@ use super::{
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent,
-    PromptLevel, Subscription, Task, Timer, Window,
+    Subscription, Task, Timer, Window,
 };
 use rustterm::{
     config::{ElasticsearchConfig, Secret, Settings},
@@ -501,19 +501,11 @@ impl ElasticsearchView {
                         }
                     }
                 };
-                let detail = rustterm::trf!(
-                    msg::ES_TUNNEL_FINGERPRINT,
-                    host = challenge.host,
-                    port = challenge.port,
-                    algorithm = challenge.algorithm,
-                    fingerprint = challenge.fingerprint
-                );
                 let response = cx.update(|window, cx| {
-                    window.prompt(
-                        PromptLevel::Warning,
-                        tr(msg::REDIS_VERIFY_THE_SSH_TUNNEL_HOST_KEY),
-                        Some(&detail),
-                        &[tr(msg::COMMON_CANCEL), tr(msg::TERMINAL_TRUST_AND_SAVE)],
+                    ui::prompt::confirm_ssh_host(
+                        &challenge,
+                        ui::prompt::SshHostContext::Elasticsearch,
+                        window,
                         cx,
                     )
                 });
@@ -523,7 +515,7 @@ impl ElasticsearchView {
                 // The native prompt owns its permit until answered, even if this pane closes.
                 let this = this.clone();
                 cx.spawn(async move |cx| {
-                    let trusted = response.await == Ok(1);
+                    let trusted = response.await;
                     let current = this
                         .update(cx, |this, cx| {
                             this.waiting_host_key = false;

@@ -429,12 +429,7 @@ impl WriterSender {
                 {
                     return Ok(());
                 }
-                // Register before checking capacity so a concurrent completion
-                // cannot be missed between releasing the lock and waiting.
-                let available = self.shared.available.notified();
-                tokio::pin!(available);
-                available.as_mut().enable();
-                {
+                let available = {
                     let mut queue = self
                         .shared
                         .queue
@@ -478,7 +473,10 @@ impl WriterSender {
                         self.shared.ready.notify_one();
                         return Ok(());
                     }
-                }
+                    // Create the future under the queue lock. notify_waiters
+                    // reaches it even if capacity returns before its first poll.
+                    self.shared.available.notified()
+                };
                 available.await;
             }
         })
@@ -734,11 +732,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitting_and_replacing_hover_skip_the_capacity_waiter() {
+        use futures_util::FutureExt;
+
+        let session = super::super::input_worker::test_session();
+        session.resume_input();
+        let input = session.input_controller();
+        let (client, mut peer) = tokio::io::duplex(64);
+        let writer = Writer::with_limits(Framed::new(client), Duration::from_secs(1), 64, 1);
+        let sender = writer.sender();
+        let mut expected = Vec::new();
+        for x in [5, 9] {
+            let (batch, hover) = input
+                .encode_with_hover(rustrdp::Input::Pointer { x, y: 10 })
+                .unwrap()
+                .unwrap();
+            expected.clone_from(&batch.packets[0]);
+            // A registered waiter would consume this permit even if enqueue
+            // succeeds immediately. The writer normally broadcasts capacity.
+            writer.shared.available.notify_one();
+            sender.enqueue_input(batch, hover).await.unwrap();
+            assert!(writer.shared.available.notified().now_or_never().is_some());
+        }
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(1), peer.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
     async fn queued_paste_is_cancellable_and_receipts_follow_transport_flush() {
         let (client, mut server) = tokio::io::duplex(8);
-        let writer = Writer::new(
+        let writer = Writer::with_limits(
             Framed::new(tokio::io::BufWriter::with_capacity(128, client)),
             Duration::from_secs(1),
+            15,
+            1,
         );
         let cancel = CancellationToken::new();
         let (cancel_tx, cancel_rx) = oneshot::channel();

@@ -6,7 +6,7 @@ use crate::{
 use std::{borrow::Cow, collections::BTreeSet};
 
 use super::{
-    Action, ChannelEvent, Fragment,
+    Action, ChannelEvent, Fragment, LayoutRequest,
     audio_input::{AudioInput, CaptureEvent},
     display::DisplayControl,
 };
@@ -14,10 +14,13 @@ use super::{
 const DISPLAY_NAME: &[u8] = b"Microsoft::Windows::RDS::DisplayControl\0";
 const GRAPHICS_NAME: &[u8] = b"Microsoft::Windows::RDS::Graphics\0";
 const MAX_DVC_PDU: usize = 1600;
+// MS-RDPEDYC 2.2.3 requires DATA_FIRST above this payload size for every ID width.
+const MAX_STANDALONE_DATA: usize = 1590;
 const CHANNEL_NOT_FOUND: u32 = 0x8007_0490;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Echo,
     Display,
     Audio,
     Graphics,
@@ -157,7 +160,7 @@ impl DynamicChannels {
         let maximum = match channel.as_ref().map(|channel| channel.kind) {
             Some(Kind::Display) => 64 * 1024,
             Some(Kind::Audio) => 256 * 1024 + 1,
-            Some(Kind::Graphics) | None => self.limits.max_channel_message,
+            Some(Kind::Echo | Kind::Graphics) | None => self.limits.max_channel_message,
         }
         .min(self.limits.max_channel_message);
         let first = if command == 2 {
@@ -189,6 +192,13 @@ impl DynamicChannels {
             return Ok(Vec::new());
         };
         match channel.kind {
+            // MS-RDPEECO 3.2.5: reply once with the complete request bytes.
+            Kind::Echo => wrap_for(
+                id,
+                vec![Action::Send(message.into_owned())],
+                maximum,
+                channel.outgoing,
+            ),
             Kind::Display => wrap_for(
                 id,
                 self.display.receive(&message)?,
@@ -228,13 +238,14 @@ impl DynamicChannels {
             return Err(Error::Invalid("dynamic channel name"));
         }
         let kind = match name {
+            b"ECHO\0" => Some(Kind::Echo),
             DISPLAY_NAME if self.display_enabled => Some(Kind::Display),
             b"AUDIO_INPUT\0" if self.audio_enabled => Some(Kind::Audio),
             GRAPHICS_NAME if self.graphics_enabled => Some(Kind::Graphics),
             _ => None,
         }
         .filter(|kind| self.channel_id(*kind).is_none())
-        // These listeners exchange stateful, potentially fragmented messages.
+        // These listeners can send fragmented messages.
         // Declining CREATE still requires a response on its original transport.
         .filter(|_| origin != Some(TransportProtocol::Lossy));
         let mut response = header_with_id(1, id);
@@ -251,6 +262,7 @@ impl DynamicChannels {
                 outgoing: origin.or(self.default_transport),
             });
             match kind {
+                Kind::Echo => {}
                 Kind::Display => self.display.closed(),
                 Kind::Audio => self.audio.close(),
                 Kind::Graphics => {
@@ -269,6 +281,7 @@ impl DynamicChannels {
         let channel = self.channels.swap_remove(index);
         let mut actions = vec![control(header_with_id(4, id), channel.outgoing)];
         match channel.kind {
+            Kind::Echo => {}
             Kind::Display => self.display.closed(),
             Kind::Audio => {
                 self.audio.close();
@@ -375,8 +388,11 @@ impl DynamicChannels {
         let actions = self.display.resize(width, height)?;
         self.wrap_display(actions)
     }
-    pub(super) fn layout(&mut self, monitors: Vec<Monitor>) -> Result<Vec<Action>> {
-        let actions = self.display.layout(monitors)?;
+    pub(super) fn cancel_viewport(&mut self) {
+        self.display.cancel_viewport();
+    }
+    pub(super) fn layout(&mut self, request: LayoutRequest) -> Result<Vec<Action>> {
+        let actions = self.display.layout(request)?;
         self.wrap_display(actions)
     }
     fn wrap_display(&self, actions: Vec<Action>) -> Result<Vec<Action>> {
@@ -538,7 +554,7 @@ fn wrap_for(
                     return Err(Error::Limit("fragmented lossy dynamic channel message"));
                 }
                 let mut payloads = Vec::new();
-                if bytes.len() <= capacity {
+                if bytes.len() <= capacity.min(MAX_STANDALONE_DATA) {
                     let mut packet = continuation;
                     packet.extend(bytes);
                     payloads.push(packet);
@@ -546,7 +562,7 @@ fn wrap_for(
                     let mut first = header_with_id(2, id);
                     first[0] |= 2 << 2;
                     first.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    let initial = limit - first.len();
+                    let initial = bytes.len().min(limit - first.len());
                     first.extend_from_slice(&bytes[..initial]);
                     payloads.push(first);
                     for chunk in bytes[initial..].chunks(capacity) {
@@ -586,8 +602,12 @@ mod tests {
     }
 
     fn caps(id: u32) -> Vec<u8> {
+        display_caps(id, 3840, 2160)
+    }
+
+    fn display_caps(id: u32, factor_a: u32, factor_b: u32) -> Vec<u8> {
         let mut caps = header_with_id(3, id);
-        for value in [5_u32, 20, 1, 3840, 2160] {
+        for value in [5_u32, 20, 1, factor_a, factor_b] {
             caps.extend_from_slice(&value.to_le_bytes());
         }
         caps
@@ -599,6 +619,93 @@ mod tests {
         packet.extend_from_slice(&1u16.to_le_bytes());
         packet.extend_from_slice(&id.to_le_bytes());
         packet
+    }
+
+    #[test]
+    fn echo_replies_on_the_open_channel_only_after_receiving_a_complete_request() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        channels.receive(&[0x50, 0, 1, 0]).unwrap();
+        let open = b"\x11\x2c\x01ECHO\0";
+        assert!(matches!(channels.receive(open).unwrap().as_slice(),
+            [Action::Send(reply)] if reply == &[0x11, 0x2c, 1, 0, 0, 0, 0]));
+
+        // MS-RDPEECO section 4.1, split across two dynamic-channel PDUs.
+        assert!(
+            channels
+                .receive(b"\x21\x2c\x01\x0cHello ")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            matches!(channels.receive(b"\x31\x2c\x01world!").unwrap().as_slice(),
+            [Action::Send(reply)] if reply == b"\x31\x2c\x01Hello world!")
+        );
+        for request in [&[0x31, 0x2c, 1, 0, 0xff, 0x80, 0][..], &[0x31, 0x2c, 1]] {
+            assert!(matches!(channels.receive(request).unwrap().as_slice(),
+                [Action::Send(reply)] if reply == request));
+        }
+        channels.receive(&[0x41, 0x2c, 1]).unwrap();
+        assert!(channels.receive(&[0x31, 0x2c, 1, 5]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fragmented_echo_uses_the_negotiated_return_transport() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        channels.receive(&[0x50, 0, 1, 0]).unwrap();
+        channels.receive(b"\x10\x03ECHO\0").unwrap();
+        let udp = TransportProtocol::Reliable;
+        channels.tunnel_ready(udp, true).unwrap();
+        channels.receive(&sync(3, udp)).unwrap();
+        let mut first = vec![0x24, 3, 0x40, 6]; // 1600 payload bytes.
+        first.extend_from_slice(&[0xa5; 1400]);
+        assert!(channels.receive_tunnel(udp, &first).unwrap().is_empty());
+        let mut last = vec![0x30, 3];
+        last.extend_from_slice(&[0x5a; 200]);
+        let response = channels.receive_tunnel(udp, &last).unwrap();
+        let [Action::Event(ChannelEvent::SendTunnel { protocol, payloads })] = response.as_slice()
+        else {
+            panic!("expected one reply on the migrated channel");
+        };
+        assert_eq!(*protocol, udp);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(&payloads[0][..6], &[0x28, 3, 0x40, 6, 0, 0]);
+        assert_eq!(&payloads[1][..2], &[0x30, 3]);
+        assert_eq!(
+            [&payloads[0][6..], &payloads[1][2..]].concat(),
+            [&first[4..], &last[2..]].concat()
+        );
+    }
+
+    #[test]
+    fn a_1591_byte_message_starts_with_data_first_for_every_channel_id_width() {
+        for id in [7, 300, 70_000] {
+            let mut channels = DynamicChannels::new(Limits::default());
+            channels.receive(&[0x50, 0, 1, 0]).unwrap();
+            let mut open = header_with_id(1, id);
+            open.extend_from_slice(b"ECHO\0");
+            channels.receive(&open).unwrap();
+            for length in [1590u16, 1591] {
+                let mut request = header_with_id(2, id);
+                request[0] |= 1 << 2;
+                request.extend_from_slice(&length.to_le_bytes());
+                request.resize(request.len() + usize::from(length), 0xac);
+                let actions = channels.receive(&request).unwrap();
+                let [Action::Send(reply)] = actions.as_slice() else {
+                    panic!("expected one PDU");
+                };
+                let mut data = Reader::new(reply);
+                let header = data.u8().unwrap();
+                assert_eq!(header >> 4, if length == 1590 { 3 } else { 2 });
+                assert_eq!(variable(&mut data, header & 3).unwrap(), id);
+                if length > 1590 {
+                    assert_eq!(
+                        variable(&mut data, (header >> 2) & 3).unwrap(),
+                        u32::from(length)
+                    );
+                }
+                assert_eq!(data.remaining(), vec![0xac; usize::from(length)]);
+            }
+        }
     }
 
     #[test]
@@ -762,10 +869,10 @@ mod tests {
         };
         assert_eq!(&layout[50..54], &150u32.to_le_bytes());
         display
-            .layout(vec![Monitor {
+            .layout(LayoutRequest::explicit(vec![Monitor {
                 scale: 200,
                 ..Monitor::primary(1280, 720)
-            }])
+            }]))
             .unwrap();
         let actions = display.resize(1920, 1080).unwrap();
         let Action::Send(layout) = &actions[0] else {
@@ -805,10 +912,7 @@ mod tests {
         let mut display = DynamicChannels::new(Limits::default());
         display.resize(1920, 1080).unwrap();
         create(&mut display, 7);
-        let mut caps = header_with_id(3, 7);
-        for value in [5_u32, 20, 1, 1280, 720] {
-            caps.extend_from_slice(&value.to_le_bytes());
-        }
+        let caps = display_caps(7, 1280, 720);
         let actions = display.receive(&caps).unwrap();
         assert!(matches!(
             actions[0],
@@ -822,6 +926,106 @@ mod tests {
         ));
         assert_eq!(actions.len(), 2);
         assert_eq!(display.resize(1280, 720).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_the_latest_unfulfilled_viewport_follows_new_display_capabilities() {
+        let mut display = DynamicChannels::new(Limits::default());
+        create(&mut display, 7);
+        let low = display_caps(7, 1280, 720);
+        display.receive(&low).unwrap();
+        let limit = Some(Error::Limit("server display area"));
+        for width in [2560, 1920] {
+            assert_eq!(
+                display
+                    .layout(LayoutRequest::viewport(width, 1080, 150))
+                    .err(),
+                limit
+            );
+        }
+        let update = display.receive(&caps(7)).unwrap();
+        let [
+            Action::Event(ChannelEvent::DisplayReady),
+            Action::Send(layout),
+        ] = update.as_slice()
+        else {
+            panic!("expected the latest viewport on the newly capable channel");
+        };
+        assert_eq!(&layout[30..34], &1920u32.to_le_bytes());
+        assert_eq!(&layout[50..54], &150u32.to_le_bytes());
+        display.receive(&low).unwrap();
+        assert_eq!(
+            display
+                .layout(LayoutRequest::viewport(1920, 1080, 150))
+                .err(),
+            limit
+        );
+        assert!(matches!(
+            display
+                .layout(LayoutRequest::viewport(1024, 768, 100))
+                .unwrap()
+                .as_slice(),
+            [Action::Send(_)]
+        ));
+        assert!(matches!(
+            display.receive(&caps(7)).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DisplayReady)]
+        ));
+        display.receive(&low).unwrap();
+        assert_eq!(
+            display
+                .layout(LayoutRequest::viewport(1920, 1080, 150))
+                .err(),
+            limit
+        );
+        display.cancel_viewport();
+        assert!(matches!(
+            display.receive(&caps(7)).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DisplayReady)]
+        ));
+    }
+
+    #[test]
+    fn rejected_viewport_scale_does_not_change_subsequent_explicit_resize() {
+        let mut display = DynamicChannels::new(Limits::default());
+        create(&mut display, 7);
+        let low = display_caps(7, 1280, 720);
+        display.receive(&low).unwrap();
+        assert_eq!(
+            display
+                .layout(LayoutRequest::viewport(1920, 1080, 150))
+                .err(),
+            Some(Error::Limit("server display area"))
+        );
+        display.cancel_viewport();
+        let actions = display.resize(1280, 720).unwrap();
+        let [Action::Send(layout)] = actions.as_slice() else {
+            panic!("expected a monitor layout");
+        };
+        assert_eq!(&layout[50..54], &100u32.to_le_bytes());
+    }
+
+    #[test]
+    fn cancelling_a_viewport_preserves_initial_monitor_validation() {
+        for width in [1280, 1281] {
+            let mut display = DynamicChannels::new(Limits::default());
+            display.configure(&[Monitor::primary(width, 720)], 100, false, true, false);
+            display.cancel_viewport();
+            create(&mut display, 7);
+            let actions = display.receive(&caps(7)).unwrap();
+            assert!(matches!(
+                actions[0],
+                Action::Event(ChannelEvent::DisplayReady)
+            ));
+            if width == 1280 {
+                assert!(matches!(actions[1], Action::Send(_)));
+            } else {
+                assert!(matches!(
+                    actions[1],
+                    Action::Event(ChannelEvent::RequestRejected(Error::Invalid(_)))
+                ));
+            }
+        }
     }
 
     #[test]
@@ -863,7 +1067,7 @@ mod tests {
         display.receive(&audio).unwrap();
         assert_eq!(display.receive(&[0x30, 2, 1, 2, 0, 0, 0]).unwrap().len(), 1);
         display
-            .layout(vec![
+            .layout(LayoutRequest::explicit(vec![
                 Monitor::primary(1280, 720),
                 Monitor {
                     left: 1280,
@@ -873,7 +1077,7 @@ mod tests {
                     primary: false,
                     scale: 100,
                 },
-            ])
+            ]))
             .unwrap();
         let mut caps = vec![0x30, 1];
         for value in [5u32, 20, 2, 4096, 2160] {

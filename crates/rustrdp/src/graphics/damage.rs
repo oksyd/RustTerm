@@ -63,16 +63,25 @@ impl DamageRegions {
         if rect.area() == 0 {
             return;
         }
-        self.0.retain(|&previous| {
-            // Merge when the bounding box covers no more pixels than two copies.
-            let bounds = previous.union(rect);
-            if bounds.area() - previous.area() <= rect.area() {
+        loop {
+            let mut kept = false;
+            let mut revisit = false;
+            self.0.retain(|&previous| {
+                // Merge when the bounding box covers no more pixels than two copies.
+                let bounds = previous.union(rect);
+                if bounds.area() - previous.area() > rect.area() {
+                    kept = true;
+                    return true;
+                }
+                // A larger box can now absorb a rectangle we already passed.
+                revisit |= kept && bounds != rect;
                 rect = bounds;
                 false
-            } else {
-                true
+            });
+            if !revisit {
+                break;
             }
-        });
+        }
         if self.0.len() < Self::MAX_RECTS {
             self.0.push(rect);
             return;

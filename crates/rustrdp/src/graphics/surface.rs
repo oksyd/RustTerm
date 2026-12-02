@@ -1,6 +1,6 @@
 use crate::{Error, Limits, Result, wire::Reader};
 
-use super::{Graphics, SurfaceCallback, bitmap, nscodec};
+use super::{Graphics, OpenFrame, SurfaceCallback, bitmap, nscodec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameMarker {
@@ -27,12 +27,12 @@ impl Graphics {
         for command in &commands {
             match command {
                 Command::Marker(FrameMarker::Begin(id)) => {
-                    if frame.replace(*id).is_some() {
+                    if frame.replace(OpenFrame::Surface(*id)).is_some() {
                         return Err(Error::Invalid("overlapping graphics frames"));
                     }
                 }
                 Command::Marker(FrameMarker::End(id)) => {
-                    if frame.take() != Some(*id) {
+                    if frame.take() != Some(OpenFrame::Surface(*id)) {
                         return Err(Error::Invalid("graphics frame identifier"));
                     }
                 }
@@ -45,7 +45,7 @@ impl Graphics {
                 Command::Bits(image) => changed |= self.apply_bitmaps([image]),
                 Command::Marker(marker) => {
                     match marker {
-                        FrameMarker::Begin(id) => self.frame = Some(id),
+                        FrameMarker::Begin(id) => self.frame = Some(OpenFrame::Surface(id)),
                         FrameMarker::End(_) => self.frame = None,
                     }
                     if let Some(callback) = on_marker.as_deref_mut() {
@@ -140,7 +140,8 @@ fn decode(data: &[u8], limits: Limits, supported: u32, nscodec: bool) -> Result<
                     depth,
                 }
             }
-            1 if nscodec && depth == 32 => {
+            // MS-RDPNSC 3.1.8 permits RGB24 and ARGB32 images in a 32-bpp session.
+            1 if nscodec && matches!(depth, 24 | 32) => {
                 let planes = nscodec::Planes::parse(data, width, height)?;
                 // Narrow, padded RLE planes can exceed the bitmap's share of
                 // the update budget. Retain packed pixels in that case.
@@ -189,6 +190,34 @@ mod tests {
         data.extend_from_slice(&action.to_le_bytes());
         data.extend_from_slice(&id.to_le_bytes());
         data
+    }
+
+    #[test]
+    fn nscodec_surface_accepts_24_bit_rgb_and_paints_opaque_pixels() {
+        let mut wire: Vec<_> = [2u32, 2, 2, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        wire.extend([1, 0, 0, 0, 40, 80, 2, 3, 1, 4]);
+        let expected = [73, 84, 79, 255, 37, 41, 41, 255];
+        for (kind, capability) in [(1, 0x02), (6, 0x40)] {
+            let mut packet = bits(kind, 0, 0, 1, 2, &wire);
+            packet[10] = 24;
+            packet[13] = 1;
+            let mut graphics = Graphics::new(1, 2, Limits::default()).unwrap();
+            assert!(
+                graphics
+                    .surface_update(&packet, capability, true, &mut None)
+                    .unwrap()
+            );
+            assert_eq!(graphics.pixels(), expected);
+            packet[10] = 16;
+            assert_eq!(
+                graphics.surface_update(&packet, capability, true, &mut None),
+                Err(Error::Invalid("NSCodec color depth"))
+            );
+            assert_eq!(graphics.pixels(), expected);
+        }
     }
 
     #[test]

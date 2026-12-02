@@ -25,7 +25,6 @@ pub(super) struct Tile<'a> {
 struct Pass {
     signs: [Vec<i8>; 3],
     positions: [Quant; 3],
-    contexts: BTreeSet<u32>,
 }
 
 struct StoredTile {
@@ -48,11 +47,13 @@ impl StoredTile {
     }
 
     fn bytes(&self) -> usize {
-        TILE_BYTES
-            + self
-                .pass
-                .as_ref()
-                .map_or(0, |pass| PASS_BYTES + pass.contexts.len() * 64)
+        TILE_BYTES + usize::from(self.pass.is_some()) * PASS_BYTES
+    }
+
+    fn discard_pass(&mut self, bytes: &mut usize) {
+        if self.pass.take().is_some() {
+            *bytes -= PASS_BYTES;
+        }
     }
 }
 
@@ -70,26 +71,22 @@ struct Surface {
 
 impl Surface {
     fn delete_context(&mut self, context: u32, bytes: &mut usize) {
-        if self.contexts.remove(&context) {
-            *bytes -= 64;
+        if !self.contexts.remove(&context) {
+            return;
         }
-        self.tile_contexts.retain(|_, contexts| {
+        *bytes -= 64;
+        self.tile_contexts.retain(|position, contexts| {
             if contexts.remove(&context) {
                 *bytes -= TILE_CONTEXT_BYTES;
             }
+            // MS-RDPEGFX 3.3.1.2: release refinement state with the last owner.
+            if contexts.is_empty()
+                && let Some(tile) = self.tiles.get_mut(position)
+            {
+                tile.discard_pass(bytes);
+            }
             !contexts.is_empty()
         });
-        for tile in self.tiles.values_mut() {
-            if let Some(pass) = &mut tile.pass {
-                if pass.contexts.remove(&context) {
-                    *bytes -= 64;
-                }
-                if pass.contexts.is_empty() {
-                    tile.pass = None;
-                    *bytes -= PASS_BYTES;
-                }
-            }
-        }
     }
 
     fn tile_context_bytes(&self) -> usize {
@@ -230,20 +227,6 @@ impl Decoder {
                 .entry(position)
                 .or_default()
                 .insert(context);
-        }
-        self.link_tile_contexts(surface, position)
-    }
-
-    fn link_tile_contexts(&mut self, surface: &mut Surface, position: Position) -> Result<()> {
-        if let Some(pass) = surface
-            .tiles
-            .get_mut(&position)
-            .and_then(|tile| tile.pass.as_mut())
-            && let Some(contexts) = surface.tile_contexts.get(&position)
-        {
-            let missing = contexts.difference(&pass.contexts).count();
-            self.reserve(missing * 64)?;
-            pass.contexts.extend(contexts);
         }
         Ok(())
     }
@@ -434,7 +417,8 @@ impl Decoder {
                     positions[component][band] += extra[component][band];
                 }
             }
-            let needs_render = if kind == 0xccc7 {
+            let mut new_pass = false;
+            let decoded = if kind == 0xccc7 {
                 // Registering a bitmap context does not initialize a tile. Both
                 // its coefficients and progressive state must already exist;
                 // never substitute a blank tile or reuse a deleted pass.
@@ -459,7 +443,7 @@ impl Decoder {
                         return Err(Error::Invalid("progressive bit position"));
                     }
                 }
-                upgrade(tile, &mut block, positions)?
+                upgrade(tile, &mut block, positions)
             } else {
                 let tile = match surface.tiles.entry(position) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -485,8 +469,8 @@ impl Decoder {
                     tile.pass = Some(Pass {
                         signs: std::array::from_fn(|_| vec![0; 4096]),
                         positions,
-                        contexts: BTreeSet::new(),
                     });
+                    new_pass = true;
                 }
                 self.intermediate.resize(4096, 0);
                 first(
@@ -496,14 +480,22 @@ impl Decoder {
                     difference,
                     extrapolate,
                     &mut self.intermediate,
-                )?
+                )
             };
-            block.finish()?;
-            self.associate_tile(surface, position, context)?;
+            let decoded = decoded.and_then(|changed| {
+                block.finish()?;
+                self.associate_tile(surface, position, context)?;
+                Ok(changed)
+            });
             let tile = surface
                 .tiles
                 .get_mut(&position)
                 .ok_or(Error::Invalid("progressive tile state"))?;
+            let needs_render = decoded.inspect_err(|_| {
+                if new_pass {
+                    tile.discard_pass(&mut self.bytes);
+                }
+            })?;
             tile.frame = self.frame;
             if needs_render {
                 tile.render(&mut self.components, &mut self.intermediate);

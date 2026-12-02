@@ -439,6 +439,7 @@ async fn tunnel_waits_for_trust_then_authenticates_and_forwards_without_pty() {
     assert_eq!(question.port, fixture.port);
     assert_eq!(question.algorithm, "ssh-ed25519");
     assert!(question.fingerprint.starts_with("SHA256:"));
+    assert!(question.previous.is_empty());
     tokio::time::sleep(Duration::from_millis(1150)).await;
     assert_eq!(fixture.events.authentications.load(Ordering::SeqCst), 0);
     assert!(!connect.is_finished());
@@ -497,18 +498,76 @@ async fn tunnel_rejection_changed_key_and_cancel_never_authenticate() {
     let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     fixture.trust(&path, &other);
     let (trust, mut prompts) = mpsc::channel(1);
-    let result = RedisClient::connect_via_ssh(
+    let connect = tokio::spawn(RedisClient::connect_via_ssh(
         fixture.redis(),
         None,
         fixture.ssh(&path, SshAuth::Password("ssh-secret".into())),
         trust,
-    )
-    .await;
-    assert!(matches!(result, Err(RedisError::SshHostKeyChanged)));
-    assert!(prompts.try_recv().is_err());
+    ));
+    let question = challenge(&mut prompts).await;
+    assert_eq!(question.port, fixture.port);
+    assert_eq!(question.previous.len(), 1);
+    assert_eq!(
+        question.previous[0].fingerprint,
+        other
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string()
+    );
+    assert_eq!(
+        question.fingerprint,
+        fixture
+            .host_key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string()
+    );
+    assert_eq!(fixture.events.authentications.load(Ordering::SeqCst), 0);
+    question.reply.send(false).unwrap();
+    assert!(matches!(
+        connect.await.unwrap(),
+        Err(RedisError::SshHostKeyRejected)
+    ));
     disconnected(&fixture.events).await;
     assert_eq!(fixture.events.authentications.load(Ordering::SeqCst), 0);
     assert!(fixture.events.destinations.lock().unwrap().is_empty());
+    assert_eq!(
+        KnownHosts::load(&path).unwrap().entries()[0].keys[0].public_key,
+        other.public_key().to_openssh().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn tunnel_reviews_the_current_record_again_if_trust_was_removed_during_review() {
+    let fixture = Fixture::new(None, false).await;
+    let directory = private_directory();
+    let path = directory.path().join("hosts.toml");
+    let old = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    fixture.trust(&path, &old);
+    let (trust, mut prompts) = mpsc::channel(1);
+    let connect = tokio::spawn(RedisClient::connect_via_ssh(
+        fixture.redis(),
+        Some(Secret::new("redis-secret".into())),
+        fixture.ssh(&path, SshAuth::Password("ssh-secret".into())),
+        trust,
+    ));
+    let original = challenge(&mut prompts).await;
+    assert_eq!(original.previous.len(), 1);
+    assert!(KnownHosts::remove_and_save(&path, "127.0.0.1", fixture.port).unwrap());
+    original.reply.send(true).unwrap();
+    let current = challenge(&mut prompts).await;
+    assert!(current.previous.is_empty());
+    assert_eq!(current.fingerprint, original.fingerprint);
+    assert_eq!(fixture.events.authentications.load(Ordering::SeqCst), 0);
+    assert!(KnownHosts::load(&path).unwrap().entries().is_empty());
+    current.reply.send(true).unwrap();
+    let client = tokio::time::timeout(Duration::from_secs(3), connect)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.events.authentications.load(Ordering::SeqCst), 1);
+    client.close();
 }
 
 #[tokio::test]

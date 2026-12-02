@@ -179,7 +179,13 @@ async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_creds
         ));
         let fixture = Fixture::new(None, false).await;
         let directory = private_directory();
-        let listener = target(&fixture, "desktop.internal.invalid", 3389).await;
+        let desktop_port = 3390;
+        let listener = target(
+            &fixture,
+            "desktop.internal.invalid",
+            u32::from(desktop_port),
+        )
+        .await;
         let server = tokio::spawn(async move {
             for trusted in [false, true] {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -210,6 +216,7 @@ async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_creds
         let mut handle = RdpClient::connect_with_ssh(
             RdpConfig {
                 host: "desktop.internal.invalid".into(),
+                port: desktop_port,
                 username: "operator".into(),
                 ssh_profile: Some(Uuid::new_v4()),
                 ..Default::default()
@@ -231,7 +238,10 @@ async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_creds
                     ..
                 } => {
                     assert!(!challenged);
-                    assert_eq!((host.as_str(), port), ("desktop.internal.invalid", 3389));
+                    assert_eq!(
+                        (host.as_str(), port),
+                        ("desktop.internal.invalid", desktop_port)
+                    );
                     assert_eq!(previous_fingerprint, None);
                     challenged = true;
                     reply
@@ -245,7 +255,7 @@ async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_creds
                 RdpEvent::Failed(error) => {
                     assert_eq!(error.server_code(), Some(0xc000_006d), "{error:?}");
                     assert!(error.to_string().contains("0xc000006d"));
-                    assert_eq!(error.diagnostic_code(), "rdp-error-credssp-status");
+                    assert_eq!(error.diagnostic_code(), "rdp-error-credssp-negotiation");
                     break;
                 }
                 _ => {}
@@ -256,8 +266,8 @@ async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_creds
         assert_eq!(
             *fixture.events.destinations.lock().unwrap(),
             [
-                ("desktop.internal.invalid".into(), 3389),
-                ("desktop.internal.invalid".into(), 3389)
+                ("desktop.internal.invalid".into(), u32::from(desktop_port)),
+                ("desktop.internal.invalid".into(), u32::from(desktop_port))
             ]
         );
         handle.close();

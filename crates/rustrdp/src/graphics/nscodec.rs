@@ -5,6 +5,8 @@ use crate::{Error, Result, wire::Reader};
 #[cfg(test)]
 thread_local! {
     pub(super) static CONVERTED_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHROMA_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LITERAL_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // MS-RDPNSC 2.2.2 and 3.1.8.4. The caller validates the bitmap against its
@@ -14,7 +16,7 @@ pub(crate) struct Planes<'a> {
     height: usize,
     luma_stride: usize,
     chroma_stride: usize,
-    chroma_shift: usize,
+    subsampled: bool,
     loss: u8,
     luma: Cow<'a, [u8]>,
     orange: Cow<'a, [u8]>,
@@ -95,7 +97,7 @@ impl<'a> Planes<'a> {
             height,
             luma_stride,
             chroma_stride,
-            chroma_shift: usize::from(subsampled),
+            subsampled,
             loss,
             luma,
             orange,
@@ -137,22 +139,32 @@ impl<'a> Planes<'a> {
     pub(crate) fn write_row(&self, y: usize, targets: &mut [[u8; 4]]) {
         #[cfg(test)]
         CONVERTED_PIXELS.update(|count| count + targets.len());
-        let chroma_row = (y >> self.chroma_shift) * self.chroma_stride;
+        if self.subsampled {
+            self.convert_row::<2>(y, targets);
+        } else {
+            self.convert_row::<1>(y, targets);
+        }
+    }
+
+    fn convert_row<const GROUP: usize>(&self, y: usize, targets: &mut [[u8; 4]]) {
+        let chroma_row = y / GROUP * self.chroma_stride;
+        let luma = &self.luma[y * self.luma_stride..];
+        let alpha = self.alpha.as_ref().map(|plane| &plane[y * self.width..]);
         let recover = |value: u8| i16::from(value.wrapping_shl(u32::from(self.loss - 1)) as i8);
-        for (x, target) in targets.iter_mut().enumerate() {
-            let luma = i16::from(self.luma[y * self.luma_stride + x]);
-            let chroma = chroma_row + (x >> self.chroma_shift);
-            let co = recover(self.orange[chroma]);
-            let cg = recover(self.green[chroma]);
-            // NSCodec uses the normal inverse YCoCg transform, unlike the
-            // legacy planar codec's R/B compatibility interchange.
-            target[0] = (luma - co - cg).clamp(0, 255) as u8;
-            target[1] = (luma + cg).clamp(0, 255) as u8;
-            target[2] = (luma + co - cg).clamp(0, 255) as u8;
-            target[3] = self
-                .alpha
-                .as_ref()
-                .map_or(255, |plane| plane[y * self.width + x]);
+        for (column, group) in targets.chunks_mut(GROUP).enumerate() {
+            #[cfg(test)]
+            CHROMA_SAMPLES.update(|count| count + 1);
+            let co = recover(self.orange[chroma_row + column]);
+            let cg = recover(self.green[chroma_row + column]);
+            // MS-RDPNSC 3.1.8.4: each subsampled pair shares its inverse
+            // YCoCg chroma contribution; luma and alpha remain per pixel.
+            let offsets = [-co - cg, cg, co - cg];
+            for (i, target) in group.iter_mut().enumerate() {
+                let x = column * GROUP + i;
+                let y_value = i16::from(luma[x]);
+                let [b, g, r] = offsets.map(|offset| (y_value + offset).clamp(0, 255) as u8);
+                *target = [b, g, r, alpha.map_or(255, |plane| plane[x])];
+            }
         }
     }
 }
@@ -164,35 +176,48 @@ fn plane(data: &[u8], size: usize) -> Result<Cow<'_, [u8]>> {
     if size <= 4 || data.len() >= size {
         return Err(Error::Invalid("NSCodec plane length"));
     }
-    let mut input = Reader::new(data);
+    // MS-RDPNSC 3.1.8.1: the last four values are always unencoded,
+    // even when they match the literal immediately before them.
+    let (segments, tail) = data.split_last_chunk::<4>().ok_or(Error::Truncated)?;
+    let mut input = Reader::new(segments);
     let mut decoded = Vec::new();
     decoded
         .try_reserve_exact(size)
         .map_err(|_| Error::Limit("NSCodec plane allocation"))?;
     let prefix = size - 4;
-    while decoded.len() < prefix {
-        let value = input.u8()?;
-        let remaining = prefix - decoded.len();
-        // The final prefix byte is a literal even if the raw tail starts with
-        // the same value. Runs must never consume those final four pixels.
-        if remaining > 1 && input.remaining().first() == Some(&value) {
-            input.skip(1)?;
-            let factor = input.u8()?;
-            let count = if factor == 255 {
-                input.u32_le()? as usize
-            } else {
-                usize::from(factor) + 2
-            };
-            if count < 2 || count > remaining {
-                return Err(Error::Invalid("NSCodec RLE run length"));
+    while !input.is_empty() {
+        let bytes = input.remaining();
+        let literals = bytes
+            .array_windows::<2>()
+            .position(|[a, b]| a == b)
+            .unwrap_or(bytes.len());
+        if literals != 0 {
+            if literals > prefix - decoded.len() {
+                return Err(Error::Invalid("NSCodec plane length"));
             }
-            decoded.resize(decoded.len() + count, value);
-        } else {
-            decoded.push(value);
+            #[cfg(test)]
+            LITERAL_WRITES.update(|writes| writes + 1);
+            decoded.extend_from_slice(input.take(literals)?);
+            if input.is_empty() {
+                break;
+            }
         }
+        let value = input.take(2)?[0];
+        let factor = input.u8()?;
+        let count = if factor == 255 {
+            input.u32_le()? as usize
+        } else {
+            usize::from(factor) + 2
+        };
+        if count < 2 || count > prefix - decoded.len() {
+            return Err(Error::Invalid("NSCodec RLE run length"));
+        }
+        decoded.resize(decoded.len() + count, value);
     }
-    decoded.extend_from_slice(input.take(4)?);
-    input.finish()?;
+    if decoded.len() != prefix {
+        return Err(Error::Truncated);
+    }
+    decoded.extend_from_slice(tail);
     Ok(Cow::Owned(decoded))
 }
 
@@ -289,6 +314,38 @@ mod tests {
     }
 
     #[test]
+    fn clipped_rows_recover_only_the_chroma_samples_their_pixels_use() {
+        let luma = [10, 20, 30, 40, 50, 99, 99, 99];
+        let alpha = [1, 2, 3, 4, 5];
+        let expected = [
+            [9, 12, 7, 1],
+            [19, 22, 17, 2],
+            [33, 25, 37, 3],
+            [43, 35, 47, 4],
+            [48, 48, 56, 5],
+        ];
+        for (sub, y, co, cg) in [
+            (
+                0,
+                &luma[..5],
+                &[255, 255, 2, 2, 4][..],
+                &[2, 2, 251, 251, 254][..],
+            ),
+            (1, &luma[..], &[255, 2, 4, 99][..], &[2, 251, 254, 99][..]),
+        ] {
+            let wire = bitmap([y, co, cg, &alpha], 1, sub);
+            let planes = Planes::parse(&wire, 5, 1).unwrap();
+            for visible in [0usize, 1, 2, 3, 4, 5] {
+                let mut pixels = [[0; 4]; 5];
+                CHROMA_SAMPLES.set(0);
+                planes.write_row(0, &mut pixels[..visible]);
+                assert_eq!(pixels[..visible], expected[..visible]);
+                assert_eq!(CHROMA_SAMPLES.get(), visible.div_ceil(1 << sub));
+            }
+        }
+    }
+
+    #[test]
     fn rle_literals_short_and_long_runs_preserve_the_raw_tail() {
         assert_eq!(
             plane(&[7, 7, 2, 8, 8, 9, 10, 11], 9).unwrap().as_ref(),
@@ -306,6 +363,28 @@ mod tests {
             plane(&[42, 42, 254, 1, 2, 3, 4], 260).unwrap().as_ref(),
             expected
         );
+    }
+
+    #[test]
+    fn mixed_luma_plane_copies_literal_spans_around_short_and_long_runs() {
+        let mut encoded: Vec<u8> = (0..32).collect();
+        encoded.extend([80, 80, 10]);
+        encoded.extend(32..64);
+        encoded.extend([90, 90, 255, 0, 1, 0, 0]);
+        encoded.extend([9, 9, 9, 7, 7]); // Last literal matches the start of the raw tail.
+
+        let mut luma: Vec<u8> = (0..32).collect();
+        luma.extend([80; 12]);
+        luma.extend(32..64);
+        luma.extend([90; 256]);
+        luma.extend([9, 9, 9, 7, 7]);
+        let chroma = vec![0; luma.len()];
+        let stream = bitmap([&encoded, &chroma, &chroma, &[]], 1, 0);
+        LITERAL_WRITES.set(0);
+        let pixels = decode(&stream, luma.len(), 1).unwrap();
+        let expected: Vec<_> = luma.into_iter().map(|v| [v, v, v, 255]).collect();
+        assert_eq!(pixels, expected.as_flattened());
+        assert_eq!(LITERAL_WRITES.get(), 3);
     }
 
     #[test]

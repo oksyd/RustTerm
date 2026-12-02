@@ -7,6 +7,8 @@ mod concurrent;
 pub(crate) use concurrent::SessionInput;
 pub use concurrent::{EncodedInput, InputController, InputGeneration};
 
+const MAX_PACKET_EVENTS: usize = u8::MAX as usize;
+
 /// Logical button independent of the client's native window system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MouseButton {
@@ -116,7 +118,11 @@ impl InputState {
         self.position
     }
 
-    pub fn keep_awake(&self, position: (u16, u16), info: &ConnectionInfo) -> Result<Vec<Vec<u8>>> {
+    pub fn keep_awake(
+        &mut self,
+        position: (u16, u16),
+        info: &ConnectionInfo,
+    ) -> Result<Vec<Vec<u8>>> {
         // Never turn a held button/modifier into a drag or application gesture.
         if !self.keys.is_empty() || !self.buttons.is_empty() {
             return Ok(Vec::new());
@@ -144,26 +150,41 @@ impl InputState {
             x,
             y,
         });
-        Ok(vec![packet(&events, info)?])
+        let movement = packet(&events, info)?;
+        self.wheel_positioned = false;
+        Ok(vec![movement])
     }
 
     pub fn encode(&mut self, input: Input, info: &ConnectionInfo) -> Result<Vec<Vec<u8>>> {
-        self.encode_with_motion(input, info, &[])
+        self.encode_with_motion(&input, info, &[])
     }
 
     fn encode_with_motion(
         &mut self,
-        input: Input,
+        input: &Input,
+        info: &ConnectionInfo,
+        preceding: &[(u16, u16)],
+    ) -> Result<Vec<Vec<u8>>> {
+        let packets = self.encode_packets(input, info, preceding)?;
+        // An ordered absolute move already establishes the position for the next
+        // rotation. Keys and buttons can trigger a server-side pointer warp.
+        if !packets.is_empty() {
+            self.wheel_positioned = matches!(input, Input::Pointer { .. } | Input::Wheel { .. });
+        }
+        Ok(packets)
+    }
+
+    fn encode_packets(
+        &mut self,
+        input: &Input,
         info: &ConnectionInfo,
         preceding: &[(u16, u16)],
     ) -> Result<Vec<Vec<u8>>> {
         if info.width == 0 || info.height == 0 {
             return Err(Error::Invalid("input dimensions"));
         }
-        let wheel_positioned = std::mem::take(&mut self.wheel_positioned);
-        let is_wheel = matches!(input, Input::Wheel { .. });
         let mut events = Vec::new();
-        match input {
+        match *input {
             Input::Key { scancode, pressed } => {
                 if !matches!(scancode >> 8, 0 | 0xe0 | 0xe1) {
                     return Err(Error::Invalid("keyboard scan code"));
@@ -176,23 +197,7 @@ impl InputState {
                 };
                 events.push(key(scancode, action));
             }
-            Input::Unicode(text) => {
-                if !info.unicode_input {
-                    return Err(Error::Unsupported("Unicode input"));
-                }
-                if text.len() > 4096 {
-                    return Err(Error::Limit("input text"));
-                }
-                for character in text.chars() {
-                    let mut buffer = [0; 2];
-                    let units = character.encode_utf16(&mut buffer);
-                    for released in [false, true] {
-                        for &code in units.iter() {
-                            events.push(Event::Unicode { code, released });
-                        }
-                    }
-                }
-            }
+            Input::Unicode(ref text) => return unicode_packets(text, info),
             Input::Paste => self.paste(&mut events),
             Input::Pointer { x, y } => {
                 if preceding.is_empty() {
@@ -222,9 +227,9 @@ impl InputState {
                     self.buttons.remove(&button)
                 };
                 // Button events carry their own coordinates (MS-RDPBCGR
-                // 2.2.8.1.1.3.1.1.3/.4). Only inject a move for a new pixel
-                // or when a redundant button transition amounts to a move.
-                if previous != self.position || !changed {
+                // 2.2.8.1.1.3.1.1.3/.4). A repeated button state at a new
+                // pixel is still a move.
+                if previous != self.position {
                     events.push(movement);
                 }
                 if changed {
@@ -244,7 +249,7 @@ impl InputState {
                 // coordinates. An ordered MOVE establishes the pointer position.
                 let previous = self.position;
                 let movement = self.move_to(x, y, info);
-                if !wheel_positioned || self.position != previous || delta == 0 {
+                if !self.wheel_positioned || self.position != previous || delta == 0 {
                     events.push(movement);
                 }
                 let mut remaining = i32::from(delta);
@@ -280,12 +285,10 @@ impl InputState {
                 );
             }
         }
-        let packets = events
-            .chunks(255)
+        events
+            .chunks(MAX_PACKET_EVENTS)
             .map(|events| packet(events, info))
-            .collect::<Result<_>>()?;
-        self.wheel_positioned = is_wheel;
-        Ok(packets)
+            .collect()
     }
 
     fn move_to(&mut self, x: u16, y: u16, info: &ConnectionInfo) -> Event {
@@ -326,6 +329,34 @@ impl InputState {
             }
         }
     }
+}
+
+fn unicode_packets(text: &str, info: &ConnectionInfo) -> Result<Vec<Vec<u8>>> {
+    if !info.unicode_input {
+        return Err(Error::Unsupported("Unicode input"));
+    }
+    if text.len() > 4096 {
+        return Err(Error::Limit("input text"));
+    }
+    let mut events = Vec::with_capacity((text.len() * 2).min(MAX_PACKET_EVENTS));
+    let mut packets = Vec::new();
+    for character in text.chars() {
+        let mut buffer = [0; 2];
+        let units = character.encode_utf16(&mut buffer);
+        // Reactivation can revoke unwritten PDUs. Finish each character's UTF-16
+        // key-down and key-up events within the same PDU.
+        if events.len() + units.len() * 2 > MAX_PACKET_EVENTS {
+            packets.push(packet(&events, info)?);
+            events.clear();
+        }
+        for released in [false, true] {
+            events.extend(units.iter().map(|&code| Event::Unicode { code, released }));
+        }
+    }
+    if !events.is_empty() {
+        packets.push(packet(&events, info)?);
+    }
+    Ok(packets)
 }
 
 fn key(scancode: u16, action: KeyAction) -> Event {
@@ -454,6 +485,77 @@ fn slow_path(events: &[Event], info: &ConnectionInfo) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static RELEASE_CANDIDATE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn dragging_and_scrolling_preserve_reactivation_releases_without_revisiting_held_input() {
+        for fast in [true, false] {
+            let info = info(fast);
+            let controller = SessionInput::new(&info);
+            controller.resume(&info);
+            for scancode in [0x1d, 0x2a] {
+                controller
+                    .encode(Input::Key {
+                        scancode,
+                        pressed: true,
+                    })
+                    .unwrap();
+            }
+            controller
+                .encode_local(
+                    Input::MouseButton {
+                        button: MouseButton::Left,
+                        pressed: true,
+                        x: 1,
+                        y: 1,
+                    },
+                    &info,
+                )
+                .unwrap();
+            RELEASE_CANDIDATE_VISITS.set(0);
+            let (drag, hover) = controller
+                .encode_pointer_motion(&[(2, 3)], (4, 5))
+                .unwrap()
+                .unwrap();
+            assert!(!hover);
+            assert_eq!(decode_activity(&drag.packets[0], fast), [(2, 3), (4, 5)]);
+            let wheel = controller
+                .encode_local(
+                    Input::Wheel {
+                        horizontal: false,
+                        delta: 120,
+                        x: 4,
+                        y: 5,
+                    },
+                    &info,
+                )
+                .unwrap();
+            assert!(!wheel.is_empty());
+            let visits = RELEASE_CANDIDATE_VISITS.get();
+
+            // The release packet might still be queued when its generation is revoked.
+            controller.encode(Input::ReleaseAll).unwrap();
+            controller.suspend();
+            assert!(!drag.generation.is_valid());
+            let recovered = controller.release_after_activation(&info).unwrap();
+            assert_eq!(
+                recovered,
+                [packet(
+                    &[
+                        key(0x1d, KeyAction::Release),
+                        key(0x2a, KeyAction::Release),
+                        mouse_button(MouseButton::Left, false, (4, 5)),
+                    ],
+                    &info
+                )
+                .unwrap()]
+            );
+            assert_eq!(visits, 0);
+        }
+    }
     fn info(fastpath_input: bool) -> ConnectionInfo {
         ConnectionInfo {
             user_id: 1001,
@@ -674,6 +776,85 @@ mod tests {
     }
 
     #[test]
+    fn stationary_mouse_input_preserves_wire_events_without_scheduling_cursor_motion() {
+        for fast in [true, false] {
+            let info = info(fast);
+            let controller = SessionInput::new(&info);
+            controller.resume(&info);
+            let button = |pressed, x, y| Input::MouseButton {
+                button: MouseButton::Left,
+                pressed,
+                x,
+                y,
+            };
+            let send = |input| controller.encode(input).unwrap().unwrap();
+            let moved = send(button(true, 3, 4));
+            assert!(moved.pointer_changed);
+            assert_eq!(controller.take_pointer(), Some((3, 4)));
+            let wheel = || Input::Wheel {
+                horizontal: false,
+                delta: 30,
+                x: 3,
+                y: 4,
+            };
+            for input in [wheel(), wheel(), button(false, 3, 4)] {
+                let stationary = send(input);
+                assert!(!stationary.packets.is_empty());
+                assert!(!stationary.pointer_changed);
+                assert_eq!(controller.take_pointer(), None);
+            }
+            let repeated = send(button(false, 3, 4));
+            assert!(repeated.packets.is_empty());
+            let moved = send(button(false, 7, 8));
+            let movement = Event::Mouse {
+                extended: false,
+                flags: 0x0800,
+                x: 7,
+                y: 8,
+            };
+            assert_eq!(moved.packets, [packet(&[movement], &info).unwrap()]);
+            assert!(moved.pointer_changed);
+            controller.server_position((9, 10));
+            assert_eq!(controller.take_pointer(), None);
+            let moved_back = send(button(true, 7, 8));
+            assert!(moved_back.pointer_changed);
+            assert_eq!(controller.take_pointer(), Some((7, 8)));
+            assert!(send(Input::Pointer { x: 20, y: 30 }).pointer_changed);
+            let returned = send(Input::Pointer { x: 7, y: 8 });
+            assert!(!returned.packets.is_empty());
+            assert!(!returned.pointer_changed);
+            assert_eq!(controller.take_pointer(), None);
+        }
+    }
+
+    #[test]
+    fn pending_motion_reconciles_with_the_display_across_resize_and_reactivation() {
+        let info = info(true);
+        let controller = SessionInput::new(&info);
+        controller.resume(&info);
+        let point = |x, y| controller.encode(Input::Pointer { x, y }).unwrap().unwrap();
+        assert!(point(5, 5).pointer_changed);
+        assert_eq!(controller.take_pointer(), Some((5, 5)));
+        assert!(point(9, 6).pointer_changed);
+        controller.resize(4, 5);
+        assert_eq!(controller.take_pointer(), None);
+        assert!(!point(9, 6).pointer_changed);
+
+        assert!(point(1, 2).pointer_changed);
+        controller.suspend();
+        let resized = ConnectionInfo {
+            width: 4,
+            height: 5,
+            ..info
+        };
+        controller.release_after_activation(&resized).unwrap();
+        controller.resume(&resized);
+        assert_eq!(controller.take_pointer(), None);
+        assert!(point(1, 2).pointer_changed);
+        assert_eq!(controller.take_pointer(), Some((1, 2)));
+    }
+
+    #[test]
     fn button_transitions_at_the_last_pointer_pixel_do_not_inject_another_move() {
         for fast in [true, false] {
             let info = info(fast);
@@ -719,7 +900,7 @@ mod tests {
     #[test]
     fn keep_awake_encodes_real_motion_and_restore_in_one_packet_for_both_input_paths() {
         for fast in [true, false] {
-            let state = InputState::default();
+            let mut state = InputState::default();
             for (width, height, origin, expected) in [
                 (320, 200, (10, 20), [(11, 20), (10, 20)]),
                 (320, 200, (319, 199), [(318, 199), (319, 199)]),
@@ -931,6 +1112,33 @@ mod tests {
         );
     }
     #[test]
+    fn a_revoked_input_generation_can_only_interrupt_text_between_characters() {
+        for fast in [false, true] {
+            let info = info(fast);
+            for prefix in ["a".repeat(126), "a".repeat(127)] {
+                let session = SessionInput::new(&info);
+                session.resume(&info);
+                let batch = session
+                    .encode(Input::Unicode(format!("{prefix}😀中")))
+                    .unwrap()
+                    .unwrap();
+                let [first, next] = batch.packets.as_slice() else {
+                    panic!("expected two input packets");
+                };
+                let encode = |text| {
+                    InputState::default()
+                        .encode(Input::Unicode(text), &info)
+                        .unwrap()
+                };
+                // The writer can finish the first PDU, then discard the next on reactivation.
+                session.suspend();
+                assert!(!batch.generation.is_valid());
+                assert_eq!(first, &encode(prefix)[0]);
+                assert_eq!(next, &encode("😀中".into())[0]);
+            }
+        }
+    }
+    #[test]
     fn blur_releases_extended_keys_and_buttons_once() {
         let mut state = InputState::default();
         let info = info(true);
@@ -1021,7 +1229,9 @@ mod tests {
             scroll(false, 3, 4, true);
             scroll(false, 3, 4, false);
             controller.encode(Input::Pointer { x: 8, y: 9 }).unwrap();
-            scroll(true, 8, 9, true);
+            scroll(true, 8, 9, false);
+            controller.encode(Input::Pointer { x: 9, y: 10 }).unwrap();
+            scroll(false, 8, 9, true);
             controller.server_position((8, 9));
             scroll(true, 8, 9, true);
             controller.keep_awake((0, 0), &info).unwrap();
@@ -1032,6 +1242,68 @@ mod tests {
             controller.release_after_activation(&info).unwrap();
             controller.resume(&info);
             scroll(false, 8, 9, true);
+        }
+    }
+
+    #[test]
+    fn discarded_input_preserves_the_position_for_stationary_vertical_scroll() {
+        for fast in [true, false] {
+            let info = ConnectionInfo {
+                horizontal_wheel: false,
+                ..info(fast)
+            };
+            let controller = SessionInput::new(&info);
+            controller.resume(&info);
+            let wheel = |horizontal| Input::Wheel {
+                horizontal,
+                delta: 30,
+                x: 3,
+                y: 4,
+            };
+            let rotation_only = [packet(
+                &[Event::Mouse {
+                    extended: false,
+                    flags: 0x021e,
+                    x: 0,
+                    y: 0,
+                }],
+                &info,
+            )
+            .unwrap()];
+            let vertical = || controller.encode(wheel(false)).unwrap().unwrap().packets;
+            let positioned = vertical();
+            assert!(matches!(
+                controller.encode(wheel(true)),
+                Err(Error::Unsupported(_))
+            ));
+            assert_eq!(vertical(), rotation_only);
+            for ignored in [
+                Input::ReleaseAll,
+                Input::Unicode(String::new()),
+                Input::Key {
+                    scancode: 0x1d,
+                    pressed: false,
+                },
+            ] {
+                assert!(
+                    controller
+                        .encode(ignored)
+                        .unwrap()
+                        .unwrap()
+                        .packets
+                        .is_empty()
+                );
+                assert_eq!(vertical(), rotation_only);
+            }
+            controller
+                .encode(Input::Key {
+                    scancode: 0x1d,
+                    pressed: true,
+                })
+                .unwrap();
+            assert_eq!(vertical(), positioned);
+            assert!(controller.keep_awake((3, 4), &info).unwrap().is_empty());
+            assert_eq!(vertical(), rotation_only);
         }
     }
 

@@ -40,6 +40,48 @@ fn microsoft_remotefx_tile_matches_the_decoded_reference() {
 }
 
 #[test]
+fn declared_block_lengths_keep_the_next_message_and_tile_payload_aligned() {
+    let encoded = include_bytes!("../fixtures/rfx.bin");
+    let mut messages = Reader::new(encoded);
+    let mut extended = Vec::new();
+    while !messages.is_empty() {
+        let kind = messages.u16_le().unwrap();
+        let length = messages.u32_le().unwrap();
+        extended.extend_from_slice(&kind.to_le_bytes());
+        extended.extend_from_slice(&(length + 3).to_le_bytes());
+        extended.extend_from_slice(messages.take(length as usize - 6).unwrap());
+        extended.extend_from_slice(&[0xc0, 0xcc, 0xff]);
+    }
+
+    let decode = |stream: &[u8]| {
+        let mut pixels = Vec::new();
+        Decoder::new().decode(stream, |_, _, tile, _| {
+            pixels.extend_from_slice(tile);
+            Ok(())
+        })?;
+        Ok::<_, Error>(pixels)
+    };
+    let expected = decode(encoded).unwrap();
+    assert_eq!(expected.len(), 64 * 64 * 4);
+    assert_eq!(decode(&extended).unwrap(), expected);
+
+    // A short SYNC block cannot borrow a missing version byte from its successor.
+    let mut truncated = encoded.to_vec();
+    truncated[2..6].copy_from_slice(&11u32.to_le_bytes());
+    assert_eq!(decode(&truncated), Err(Error::Truncated));
+
+    // The sample has one tileset at byte 84 and its single tile at byte 111.
+    // Neither an undersized tilesDataSize nor an oversized YLen can use a
+    // byte past its own payload, even with space left in the enclosing block.
+    let mut short_tiles = encoded.to_vec();
+    short_tiles[84 + 18..84 + 22].copy_from_slice(&2850u32.to_le_bytes());
+    assert_eq!(decode(&short_tiles), Err(Error::Truncated));
+    let mut long_y = encoded.to_vec();
+    long_y[111 + 13..111 + 15].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert_eq!(decode(&long_y), Err(Error::Truncated));
+}
+
+#[test]
 fn tileset_entropy_decodes_the_sample_when_the_context_names_the_other_algorithm() {
     let encoded = include_bytes!("../fixtures/rfx.bin");
     let mut expected = Vec::new();

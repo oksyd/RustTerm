@@ -88,9 +88,18 @@ pub enum FailureKind {
     Protocol,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostKeyFingerprint {
+    pub algorithm: String,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionState {
     Connecting,
     WaitingHostKey {
+        review_id: uuid::Uuid,
+        previous: Vec<HostKeyFingerprint>,
+        is_jump: bool,
         host: String,
         port: u16,
         algorithm: String,
@@ -213,7 +222,10 @@ pub enum Command {
         bytes: usize,
     },
     Focus(bool),
-    TrustHostKey(bool),
+    TrustHostKey {
+        review_id: uuid::Uuid,
+        accept: bool,
+    },
 }
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SendError {
@@ -460,16 +472,15 @@ impl Session {
         if let Command::Resize { columns, rows } = command {
             return self.resize(columns, rows).map(|_| ());
         }
-        if let Command::TrustHostKey(accept) = command {
-            return self
+        if let Command::TrustHostKey { review_id, accept } = command {
+            let (_, reply) = self
                 .shared
                 .trust
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .ok_or(SendError::NoHostKeyPrompt)?
-                .send(accept)
-                .map_err(|_| SendError::NoHostKeyPrompt);
+                .take_if(|(pending, _)| *pending == review_id)
+                .ok_or(SendError::NoHostKeyPrompt)?;
+            return reply.send(accept).map_err(|_| SendError::NoHostKeyPrompt);
         }
         let input = matches!(
             command,

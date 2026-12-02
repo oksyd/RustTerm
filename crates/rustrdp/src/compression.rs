@@ -62,6 +62,8 @@ pub struct BulkDecoder {
     #[cfg(test)]
     match_copies: usize,
     #[cfg(test)]
+    literal_writes: usize,
+    #[cfg(test)]
     pub(crate) owned_packets: usize,
 }
 
@@ -83,6 +85,8 @@ impl BulkDecoder {
             failed: false,
             #[cfg(test)]
             match_copies: 0,
+            #[cfg(test)]
+            literal_writes: 0,
             #[cfg(test)]
             owned_packets: 0,
         }
@@ -174,11 +178,18 @@ impl BulkDecoder {
         // padding, never a zero literal and never a new match instruction.
         while bits.remaining() >= 8 {
             if bits.read(1)? == 0 {
-                let literal = bits.read(7)? as u8;
-                self.append(literal, start, size)?;
+                if bits.position % 8 == 1 {
+                    // This literal began on a byte boundary. Stop scanning at the
+                    // first byte that would exceed either output limit.
+                    let room =
+                        (size - self.position).min(self.max_output - (self.position - start));
+                    self.append(bits.aligned_low_literals(room + 1), start, size)?;
+                } else {
+                    self.append(&[bits.read(7)? as u8], start, size)?;
+                }
             } else if bits.read(1)? == 0 {
                 let literal = 0x80 | bits.read(7)? as u8;
-                self.append(literal, start, size)?;
+                self.append(&[literal], start, size)?;
             } else {
                 let offset = copy_offset(&mut bits, algorithm)?;
                 let length = match_length(&mut bits, algorithm.length_bits())?;
@@ -217,10 +228,15 @@ impl BulkDecoder {
         }
     }
 
-    fn append(&mut self, byte: u8, start: usize, size: usize) -> Result<()> {
-        self.reserve_output(1, start, size)?;
-        self.history[self.position] = byte;
-        self.position += 1;
+    fn append(&mut self, literals: &[u8], start: usize, size: usize) -> Result<()> {
+        self.reserve_output(literals.len(), start, size)?;
+        let end = self.position + literals.len();
+        self.history[self.position..end].copy_from_slice(literals);
+        self.position = end;
+        #[cfg(test)]
+        {
+            self.literal_writes += 1;
+        }
         Ok(())
     }
 
@@ -295,6 +311,20 @@ impl<'a> Bits<'a> {
 
     fn remaining(&self) -> usize {
         self.length - self.position
+    }
+
+    // The caller consumed the leading zero of a byte-aligned literal. In
+    // both MPPC packages each following byte below 0x80 is another literal.
+    fn aligned_low_literals(&mut self, limit: usize) -> &'a [u8] {
+        let start = self.position / 8;
+        let bytes = &self.bytes[start..];
+        let end = bytes.len().min(limit);
+        let count = bytes[1..end]
+            .iter()
+            .position(|byte| !byte.is_ascii())
+            .map_or(end, |offset| 1 + offset);
+        self.position = (start + count) * 8;
+        &bytes[..count]
     }
 
     fn read(&mut self, mut count: usize) -> Result<usize> {
@@ -390,6 +420,26 @@ mod tests {
             BulkDecoder::new(32).decode(0x60, &data).unwrap().as_ref(),
             b"XcdcdcdYZ"
         );
+    }
+
+    #[test]
+    fn aligned_literal_runs_copy_together_and_remain_available_to_the_next_packet() {
+        for (flags, prefix) in [(0x20, "1111"), (0x21, "11111")] {
+            let mut decoder = BulkDecoder::new(517);
+            let literals: Vec<u8> = (0..=127).cycle().take(512).collect();
+            let mut packet = literals.clone();
+            // A nine-bit 0xe7, an unaligned eight-bit 0x56 and a three-byte match.
+            packet.extend(wire(&format!("10110011101010110{prefix}0000110")));
+            let mut expected = literals;
+            expected.extend([0xe7, 0x56, 127, 0xe7, 0x56]);
+            assert_eq!(decoder.decode_borrowed(flags, &packet).unwrap(), expected);
+            let copy_last_three = wire(&format!("{prefix}0000110"));
+            assert_eq!(
+                decoder.decode_borrowed(flags, &copy_last_three).unwrap(),
+                [127, 0xe7, 0x56]
+            );
+            assert_eq!(decoder.literal_writes, 3);
+        }
     }
 
     #[test]
@@ -489,6 +539,14 @@ mod tests {
 
     #[test]
     fn output_and_history_limits_are_checked_before_writes() {
+        for flags in [0x60, 0x61] {
+            let mut decoder = BulkDecoder::new(3);
+            assert_eq!(
+                decoder.decode_borrowed(flags, b"abcd"),
+                Err(Error::Limit("bulk output"))
+            );
+            assert!(decoder.decode_borrowed(flags, b"a").is_err());
+        }
         let mut decoder = BulkDecoder::new(2);
         assert_eq!(
             decoder.decode(0x61, &[0xf8, 0]).unwrap_err(),

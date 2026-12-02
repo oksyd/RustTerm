@@ -124,7 +124,7 @@ fn session() -> Session {
     assert_eq!(&responses[1][..4], &[0x30, 7, 0x12, 0]);
 
     let mut caps = Vec::new();
-    for value in [0x000a_0701u32, 4, 0xc2] {
+    for value in [0x000a_0701u32, 4, 0x82] {
         caps.extend(value.to_le_bytes());
     }
     session
@@ -347,7 +347,7 @@ fn copied_graphics_output_acknowledges_only_completed_frames_before_presentation
 }
 
 #[test]
-fn closing_graphics_channel_invalidates_pending_presentation_receipts() {
+fn closing_graphics_channel_discards_its_open_frame_and_pending_receipts() {
     let mut session = session();
     let events = session
         .process(&graphics_packet(frame(1, [3, 4, 5, 0])))
@@ -361,6 +361,62 @@ fn closing_graphics_channel_invalidates_pending_presentation_receipts() {
             _ => None,
         })
         .unwrap();
+    let [start, _, _]: [_; 3] = frame(2, [0; 4]).try_into().unwrap();
+    session.process(&graphics_packet([start])).unwrap();
+    assert!(session.graphics_frame_in_progress());
     session.process(&channel_packet(&[0x40, 7])).unwrap();
+    assert!(!session.graphics_frame_in_progress());
+    assert_eq!(&session.graphics().pixels()[..4], &[3, 4, 5, 255]);
     assert!(session.acknowledge_frame(&receipt).unwrap().is_empty());
+}
+
+#[test]
+fn closing_graphics_channel_preserves_surface_frames_on_the_main_connection() {
+    use crate::session::tests::{fast, surface_marker};
+
+    let mut session = session();
+    session.info.surface_commands = 0x52;
+    session.info.frame_acknowledgements = true;
+    session.frame_acknowledgements.reset(true);
+    let markers = [
+        surface_marker(0, 7),
+        surface_marker(1, 7),
+        surface_marker(0, 8),
+    ]
+    .concat();
+    let mut receipts = Vec::new();
+    session
+        .process_with_frames(&fast(&[(4, &markers)]), |frame| {
+            receipts.push(frame.acknowledgement.unwrap());
+        })
+        .unwrap();
+    session.process(&channel_packet(&[0x40, 7])).unwrap();
+    assert!(session.is_active());
+    let info = session.info();
+    let expected = [7u32, 8].map(|id| {
+        Event::Send(
+            wire::share_data(
+                info.user_id,
+                info.io_channel_id,
+                info.share_id,
+                0x38,
+                &id.to_le_bytes(),
+            )
+            .unwrap(),
+        )
+    });
+    assert_eq!(
+        session.acknowledge_frame(&receipts[0]).unwrap(),
+        expected[..1]
+    );
+    session
+        .process_with_frames(&fast(&[(4, &surface_marker(1, 8))]), |frame| {
+            receipts.push(frame.acknowledgement.unwrap());
+        })
+        .unwrap();
+    assert_eq!(receipts[1].frame_id(), 8);
+    assert_eq!(
+        session.acknowledge_frame(&receipts[1]).unwrap(),
+        expected[1..]
+    );
 }

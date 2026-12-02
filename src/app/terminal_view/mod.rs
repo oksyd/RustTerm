@@ -57,7 +57,7 @@ pub struct TerminalView {
     observed_insert_ready: bool,
     observed_directory: Option<(rustterm::config::Uuid, String)>,
     sftp_follow_override: Option<bool>,
-    trust_prompt: bool,
+    trust_prompt: Option<rustterm::config::Uuid>,
     zmodem_prompt: Option<(rustterm::config::Uuid, u64)>,
     zmodem: Option<ZmodemStatus>,
     window_state: WindowState,

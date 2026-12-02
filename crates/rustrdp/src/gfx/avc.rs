@@ -21,7 +21,7 @@ pub(super) struct Avc {
 struct Stream<'a> {
     regions: Vec<Rect>,
     bytes: &'a [u8],
-    deduplicate_macroblocks: bool,
+    shared_blocks: Option<Rect>,
 }
 
 enum View {
@@ -38,7 +38,8 @@ impl<'a> Stream<'a> {
         }
         let mut regions = Vec::with_capacity(count);
         let mut pixel_work = 0u64;
-        let mut macroblock_work = 0u64;
+        let mut macroblock_count = 0u64;
+        let mut coverage = None;
         // Limit repeated painting to four coded pictures' worth of work.
         // Auxiliary masks can share a macroblock without sharing a single pixel.
         let work_limit = u64::from(width).div_ceil(16) * u64::from(height).div_ceil(16) * 256 * 4;
@@ -48,9 +49,18 @@ impl<'a> Stream<'a> {
                 continue;
             }
             pixel_work += match view {
-                View::Main => covered_pixels(rect, 2),
+                View::Main => {
+                    let samples = block_bounds(rect, 2);
+                    (samples.width() * samples.height()) as u64 * 4
+                }
                 View::Auxiliary => {
-                    macroblock_work += covered_pixels(rect, 16);
+                    let blocks = block_bounds(rect, 16);
+                    macroblock_count += (blocks.width() * blocks.height()) as u64;
+                    let bounds = coverage.get_or_insert(blocks);
+                    bounds.left = bounds.left.min(blocks.left);
+                    bounds.top = bounds.top.min(blocks.top);
+                    bounds.right = bounds.right.max(blocks.right);
+                    bounds.bottom = bounds.bottom.max(blocks.bottom);
                     u64::from(rect.right - rect.left) * u64::from(rect.bottom - rect.top)
                 }
             };
@@ -63,15 +73,20 @@ impl<'a> Stream<'a> {
         Ok(Self {
             regions,
             bytes: input.remaining(),
-            deduplicate_macroblocks: macroblock_work > work_limit,
+            // Track a dense cluster when at least half of its block visits repeat.
+            shared_blocks: coverage
+                .filter(|bounds| macroblock_count >= 2 * (bounds.width() * bounds.height()) as u64),
         })
     }
 }
 
-fn covered_pixels(rect: Rect, block: u64) -> u64 {
-    let columns = u64::from(rect.right).div_ceil(block) - u64::from(rect.left) / block;
-    let rows = u64::from(rect.bottom).div_ceil(block) - u64::from(rect.top) / block;
-    columns * rows * block * block
+fn block_bounds(rect: Rect, size: u16) -> Rect {
+    Rect {
+        left: rect.left / size,
+        top: rect.top / size,
+        right: rect.right.div_ceil(size),
+        bottom: rect.bottom.div_ceil(size),
+    }
 }
 
 impl Avc {
@@ -220,18 +235,17 @@ impl Avc {
             }
         }
         let stride = usize::from(width);
-        let block_columns = self.width / 16;
         let mut seen = stream
-            .deduplicate_macroblocks
-            .then(|| vec![false; block_columns * (self.height / 16)]);
+            .shared_blocks
+            .map(|bounds| (bounds, vec![false; bounds.width() * bounds.height()]));
         for &rect in &stream.regions {
             if operation != 0 {
                 let planes = self
                     .planes
                     .as_mut()
                     .ok_or(Error::Invalid("AVC444 reconstruction state"))?;
-                if let Some(seen) = &mut seen {
-                    visit_new_macroblocks(seen, block_columns, rect, |span| {
+                if let Some((bounds, seen)) = &mut seen {
+                    visit_new_macroblocks(seen, *bounds, rect, |span| {
                         combine(planes, self.width, &frame, span, operation)
                     })?;
                 } else {
@@ -255,23 +269,24 @@ impl Avc {
 // each block once from this picture, then paint only the original pixel masks.
 fn visit_new_macroblocks(
     seen: &mut [bool],
-    stride: usize,
+    bounds: Rect,
     rect: Rect,
     mut visit: impl FnMut(Rect) -> Result<()>,
 ) -> Result<()> {
-    let left = usize::from(rect.left) / 16;
-    let right = usize::from(rect.right).div_ceil(16);
-    for y in usize::from(rect.top) / 16..usize::from(rect.bottom).div_ceil(16) {
-        let mut x = left;
-        for run in seen[y * stride + left..y * stride + right].chunk_by_mut(|a, b| a == b) {
+    let blocks = block_bounds(rect, 16);
+    for y in blocks.top..blocks.bottom {
+        let row = usize::from(y - bounds.top) * bounds.width();
+        let start = row + usize::from(blocks.left - bounds.left);
+        let mut x = usize::from(blocks.left);
+        for run in seen[start..start + blocks.width()].chunk_by_mut(|a, b| a == b) {
             let end = x + run.len();
             if !run[0] {
                 run.fill(true);
                 visit(Rect {
                     left: (x * 16) as u16,
-                    top: (y * 16) as u16,
+                    top: y * 16,
                     right: (end * 16).min(usize::from(rect.right)) as u16,
-                    bottom: ((y + 1) * 16).min(usize::from(rect.bottom)) as u16,
+                    bottom: ((usize::from(y) + 1) * 16).min(usize::from(rect.bottom)) as u16,
                 })?;
             }
             x = end;
@@ -297,10 +312,11 @@ fn combine(
     }
     let (ys, us, vs) = frame.strides();
     let (luma, u, v) = (frame.y(), frame.u(), frame.v());
-    let left = usize::from(rect.left) / 16 * 16;
-    let top = usize::from(rect.top) / 16 * 16;
-    let right = usize::from(rect.right).div_ceil(16) * 16;
-    let bottom = usize::from(rect.bottom).div_ceil(16) * 16;
+    let blocks = block_bounds(rect, 16);
+    let left = usize::from(blocks.left) * 16;
+    let top = usize::from(blocks.top) * 16;
+    let right = usize::from(blocks.right) * 16;
+    let bottom = usize::from(blocks.bottom) * 16;
     #[cfg(test)]
     tests::AUXILIARY_MACROBLOCKS.update(|count| count + (right - left) * (bottom - top) / 256);
     for y in top..bottom {
@@ -343,8 +359,12 @@ fn paint_reconstructed<const REVERSE_CHROMA: bool>(
         for x in usize::from(rect.left)..usize::from(rect.right) {
             let offset = y * stride + x;
             let chroma = |plane: &[u8]| {
+                if !REVERSE_CHROMA {
+                    // A main view alone uses one retained sample per 2x2 block.
+                    return plane[(y & !1) * stride + (x & !1)];
+                }
                 let sample = plane[offset];
-                if REVERSE_CHROMA && x % 2 == 0 && y % 2 == 0 {
+                if x % 2 == 0 && y % 2 == 0 {
                     let reversed = 4 * i32::from(sample)
                         - i32::from(plane[offset + 1])
                         - i32::from(plane[offset + stride])
@@ -378,20 +398,18 @@ fn copy_main_view(planes: &mut [Vec<u8>; 3], stride: usize, frame: &impl YUVSour
         luma[to..to + rect.width()].copy_from_slice(&source[from..from + rect.width()]);
     }
 
-    // MS-RDPEGFX 3.3.8.3.2/.3: keep the last main view for subsequent
-    // auxiliary updates. Each 4:2:0 chroma sample supplies a 2x2 block.
+    // MS-RDPEGFX 3.3.8.3.2/.3: the main view supplies the even row/even
+    // column sample. The auxiliary view supplies the other three positions.
     let columns = left / 2..usize::from(rect.right).div_ceil(2);
-    let expanded = columns.start * 2..columns.end * 2;
     for (target, source, source_stride) in [(u, frame.u(), us), (v, frame.v(), vs)] {
         for y in top / 2..bottom.div_ceil(2) {
             let from = y * source_stride + columns.start;
             let samples = &source[from..from + columns.len()];
-            let (upper, lower) = target[2 * y * stride..].split_at_mut(stride);
-            let upper = &mut upper[expanded.clone()];
-            for (pair, &sample) in upper.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
-                *pair = [sample; 2];
+            let start = 2 * y * stride + 2 * columns.start;
+            let row = &mut target[start..start + 2 * samples.len()];
+            for (pixel, &sample) in row.iter_mut().step_by(2).zip(samples) {
+                *pixel = sample;
             }
-            lower[expanded.clone()].copy_from_slice(upper);
         }
     }
 }
@@ -401,11 +419,31 @@ fn paint_420(frame: &impl YUVSource, rect: Rect, pixels: &mut [u8], stride: usiz
     let (luma, u, v) = (frame.y(), frame.u(), frame.v());
     let (left, right) = (usize::from(rect.left), usize::from(rect.right));
     let (top, bottom) = (usize::from(rect.top), usize::from(rect.bottom));
+    let samples = left / 2..right.div_ceil(2);
+    let uniform = |samples: &[u8]| {
+        let (&first, rest) = samples.split_first()?;
+        rest.iter().all(|&value| value == first).then_some(first)
+    };
     // A 4:2:0 sample supplies one 2x2 block. At odd rectangle edges only
     // the pixels covered by the region mask belong to this update.
     for cy in top / 2..bottom.div_ceil(2) {
         let rows = top.max(2 * cy)..bottom.min(2 * cy + 2);
-        for cx in left / 2..right.div_ceil(2) {
+        // Constant chroma across a scanline still allows independent luma
+        // for every pixel, for example the text and background of a window.
+        if let Some(u) = uniform(&u[cy * us + samples.start..cy * us + samples.end])
+            && let Some(v) = uniform(&v[cy * vs + samples.start..cy * vs + samples.end])
+        {
+            let chroma = chroma_offsets(u, v);
+            for y in rows {
+                let destination = &mut pixels[(y * stride + left) * 4..(y * stride + right) * 4];
+                let source = &luma[y * ys + left..y * ys + right];
+                for (pixel, &value) in destination.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+                    pixel[..3].copy_from_slice(&to_bgr(value, chroma));
+                }
+            }
+            continue;
+        }
+        for cx in samples.clone() {
             let chroma = chroma_offsets(u[cy * us + cx], v[cy * vs + cx]);
             let columns = left.max(2 * cx)..right.min(2 * cx + 2);
             for y in rows.clone() {

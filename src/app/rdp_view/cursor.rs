@@ -1,6 +1,6 @@
 //! Local cursor composition, independent of desktop decoding and publication.
 use super::*;
-use gpui::{ContentMask, point, size};
+use gpui::{ContentMask, DevicePixels, point, size};
 use rustrdp::graphics::{Pointer, PointerState};
 use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
 
@@ -28,7 +28,8 @@ pub(super) struct CursorOverlay {
 }
 
 impl CursorOverlay {
-    pub fn update(&mut self, state: Option<PointerState>) {
+    /// Apply the server state and report whether the desktop needs a repaint.
+    pub fn update(&mut self, state: Option<PointerState>) -> bool {
         if state.is_none()
             || state.as_ref().map(|s| s.position_revision)
                 != self.state.as_ref().map(|s| s.position_revision)
@@ -36,10 +37,14 @@ impl CursorOverlay {
             self.position = state.as_ref().map(|s| s.position);
             self.local_position = false;
         }
-        if state.as_ref().map(|s| &s.image) != self.state.as_ref().map(|s| &s.image) {
+        let image = state.as_ref().map(|s| &s.image);
+        let shape_changed = image != self.state.as_ref().map(|s| &s.image);
+        if shape_changed {
             self.prepared = None;
         }
+        let repaint = shape_changed || !matches!(image, Some(Pointer::Hidden));
         self.state = state;
+        repaint
     }
 
     pub fn needs_local_move(&self, position: (u16, u16)) -> bool {
@@ -69,6 +74,18 @@ impl CursorOverlay {
         }
     }
 
+    pub fn needs_native_sync(&self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.native
+                .needs_sync(local_shape(self.state.as_ref(), self.local_position).is_some())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            false
+        }
+    }
+
     pub fn suspend_native(&mut self) {
         #[cfg(any(target_os = "linux", windows))]
         self.native.reset();
@@ -85,10 +102,7 @@ impl CursorOverlay {
         let before = self.native_active();
         #[cfg(any(target_os = "linux", windows))]
         {
-            let shape = self.state.as_ref().and_then(|state| match &state.image {
-                Pointer::Custom(shape) if self.local_position => Some(shape),
-                _ => None,
-            });
+            let shape = local_shape(self.state.as_ref(), self.local_position);
             let scale = desktop
                 .zip(self.frame.as_ref())
                 .map(|(desktop, frame)| {
@@ -162,12 +176,13 @@ impl CursorOverlay {
             i32::from(position.0) - i32::from(hotspot.0),
             i32::from(position.1) - i32::from(hotspot.1),
         );
-        let Some((bounds, clipped)) = cursor_bounds(
+        let Some((padded, clipped)) = cursor_bounds(
             desktop,
             visible,
             (frame.width, frame.height),
             origin,
             (width, height),
+            window.scale_factor(),
         ) else {
             return PaintStats::default();
         };
@@ -177,22 +192,10 @@ impl CursorOverlay {
             // Repainting a captured background here would warp a moving rectangle
             // around the cursor. Leave unchanged pixels transparent; only XOR
             // pixels need colors from the desktop snapshot below the pointer.
-            let pixels = shape.render_overlay(|x, y| {
+            let pixels = shape.overlay_pixels(|x, y| {
                 background(frame, origin.0 + i32::from(x), origin.1 + i32::from(y))
             });
-            let tile = rustterm::rdp::RdpTile {
-                x: 0,
-                y: 0,
-                width,
-                height,
-                pixels,
-            };
-            let Ok(buffer) = super::render::tile_buffer(&tile) else {
-                return PaintStats {
-                    errors: 1,
-                    ..PaintStats::default()
-                };
-            };
+            let buffer = cursor_buffer((width, height), pixels);
             let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
             super::render::retire_images(window, self.image.replace(image).into_iter().collect());
             self.uploaded = false;
@@ -201,7 +204,6 @@ impl CursorOverlay {
         let Some(image) = &self.image else {
             return PaintStats::default();
         };
-        let padded = super::render::padded_tile_bounds(bounds, size(width, height));
         let painted = window.with_content_mask(Some(ContentMask { bounds: clipped }), |window| {
             window.paint_image(padded, Default::default(), image.clone(), 0, false)
         });
@@ -223,6 +225,43 @@ impl CursorOverlay {
     }
 }
 
+// Compose straight into the atlas image. Copy the gutter from the finished
+// edges so even an XOR corner samples the underlying desktop only once.
+fn cursor_buffer(
+    (width, height): (u16, u16),
+    mut pixels: impl Iterator<Item = [u8; 4]>,
+) -> image::RgbaImage {
+    let mut image = image::RgbaImage::new(u32::from(width) + 2, u32::from(height) + 2);
+    let stride = usize::from(width) + 2;
+    let output = image.as_chunks_mut::<4>().0;
+    for row in output
+        .chunks_exact_mut(stride)
+        .skip(1)
+        .take(usize::from(height))
+    {
+        for (destination, pixel) in row[1..stride - 1].iter_mut().zip(pixels.by_ref()) {
+            *destination = pixel;
+        }
+        row[0] = row[1];
+        row[stride - 1] = row[stride - 2];
+    }
+    output.copy_within(stride..2 * stride, 0);
+    let bottom = output.len() - stride;
+    output.copy_within(bottom - stride..bottom, bottom);
+    image
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn local_shape(
+    state: Option<&PointerState>,
+    local_position: bool,
+) -> Option<&Arc<rustrdp::graphics::PointerShape>> {
+    match &state?.image {
+        Pointer::Custom(shape) if local_position => Some(shape),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayBackground {
     Independent,
@@ -236,13 +275,29 @@ impl OverlayBackground {
         }
         // The same AND/XOR mask over the same background gives the same
         // sprite. Only its placement changes, including when tiles differ.
-        let (Self::Desktop(old), Self::Desktop(new)) = (self, next) else {
+        let (Self::Desktop(previous), Self::Desktop(next)) = (self, next) else {
             return false;
         };
-        old.size == new.size
-            && background_rows(frame, old)
-                .zip(background_rows(frame, new))
-                .is_some_and(|(old, new)| old.eq(new))
+        let old = visible_background(previous, frame);
+        let new = visible_background(next, frame);
+        // The sampler returns the same black outside every edge. If those pixels
+        // occupy the same part of the mask, only compare the on-screen samples.
+        if previous.size != next.size || old - previous.origin != new - next.origin {
+            return false;
+        }
+        tile_spans(old.top(), new.top(), old.size.height).all(|(y, height)| {
+            tile_spans(old.left(), new.left(), old.size.width).all(|(x, width)| {
+                let rows = |origin: Point<i32>| {
+                    background_rows(
+                        frame,
+                        Bounds::new(origin + point(x, y), size(width, height)),
+                    )
+                };
+                rows(old.origin)
+                    .zip(rows(new.origin))
+                    .is_some_and(|(a, b)| a.eq(b))
+            })
+        })
     }
 
     fn new(origin: (i32, i32), samples: Option<(Range<u16>, Range<u16>)>) -> Self {
@@ -263,8 +318,30 @@ impl OverlayBackground {
     }
 }
 
-// Hotspots at a desktop edge and cursors straddling tiles use the regular
-// clipped pixel sampler. Contiguous tile rows can be compared without copying.
+// Split at tile boundaries of either cursor position. Each pair can then be
+// compared directly, even if the two positions cross tiles at different offsets.
+fn tile_spans(a: i32, b: i32, length: i32) -> impl Iterator<Item = (i32, i32)> {
+    let side = i32::from(RDP_TILE_SIZE);
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        if offset >= length {
+            return None;
+        }
+        let remaining = |origin: i32| side - (origin + offset).rem_euclid(side);
+        let width = (length - offset).min(remaining(a)).min(remaining(b));
+        let start = offset;
+        offset += width;
+        Some((start, width))
+    })
+}
+
+fn visible_background(region: Bounds<i32>, frame: &RdpFrame) -> Bounds<i32> {
+    region.intersect(&Bounds::new(
+        point(0, 0),
+        size(i32::from(frame.width), i32::from(frame.height)),
+    ))
+}
+
 fn background_rows(frame: &RdpFrame, region: Bounds<i32>) -> Option<impl Iterator<Item = &[u8]>> {
     let x = u16::try_from(region.left()).ok()?;
     let y = u16::try_from(region.top()).ok()?;
@@ -293,11 +370,7 @@ fn background_changed(region: Bounds<i32>, previous: &RdpFrame, next: &RdpFrame)
     if (previous.width, previous.height) != (next.width, next.height) {
         return true;
     }
-    let desktop = Bounds::new(
-        point(0, 0),
-        size(i32::from(next.width), i32::from(next.height)),
-    );
-    let region = region.intersect(&desktop);
+    let region = visible_background(region, next);
     if region.is_empty() {
         return false;
     }
@@ -336,18 +409,37 @@ fn cursor_bounds(
     frame: (u16, u16),
     origin: (i32, i32),
     dimensions: (u16, u16),
+    device_scale: f32,
 ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
-    let sx = desktop.size.width / f32::from(frame.0);
-    let sy = desktop.size.height / f32::from(frame.1);
-    let bounds = Bounds::new(
-        point(
-            desktop.left() + sx * origin.0 as f32,
-            desktop.top() + sy * origin.1 as f32,
-        ),
-        size(sx * f32::from(dimensions.0), sy * f32::from(dimensions.1)),
-    );
+    let shape = size(dimensions.0, dimensions.1);
+    let physical = desktop.to_device_pixels(device_scale);
+    let pixels = |n: u16| DevicePixels(i32::from(n));
+    let (bounds, padded) = if physical.size == size(frame.0, frame.1).map(pixels) {
+        // At 1:1 a remote hotspot advances by exactly one device pixel. Snap
+        // the desktop origin once, then place the complete cursor in that grid.
+        let bounds = Bounds::new(
+            physical.origin + point(DevicePixels(origin.0), DevicePixels(origin.1)),
+            shape.map(pixels),
+        )
+        .to_pixels(device_scale);
+        (
+            bounds,
+            super::render::desktop_tile_image_bounds(bounds, shape, device_scale),
+        )
+    } else {
+        let sx = desktop.size.width / f32::from(frame.0);
+        let sy = desktop.size.height / f32::from(frame.1);
+        let bounds = Bounds::new(
+            point(
+                desktop.left() + sx * origin.0 as f32,
+                desktop.top() + sy * origin.1 as f32,
+            ),
+            size(sx * f32::from(dimensions.0), sy * f32::from(dimensions.1)),
+        );
+        (bounds, super::render::padded_tile_bounds(bounds, shape))
+    };
     let clipped = bounds.intersect(&visible);
-    (!clipped.is_empty()).then_some((bounds, clipped))
+    (!clipped.is_empty()).then_some((padded, clipped))
 }
 
 fn background(frame: &RdpFrame, x: i32, y: i32) -> [u8; 4] {
@@ -380,6 +472,69 @@ fn background_tile(frame: &RdpFrame, col: u16, row: u16) -> Option<&Arc<RdpTile>
 mod tests {
     use super::*;
     use gpui::px;
+
+    #[test]
+    fn software_cursor_gutter_repeats_composited_pixels_without_resampling() {
+        for (width, height) in [(1u16, 1u16), (1, 4), (3, 1), (3, 2)] {
+            let source = (0..height)
+                .flat_map(|y| (0..width).map(move |x| [x as u8, y as u8, 240, (x + y) as u8]));
+            let mut sampled = 0;
+            let image = cursor_buffer((width, height), source.inspect(|_| sampled += 1));
+            assert_eq!(sampled, usize::from(width) * usize::from(height));
+            assert_eq!(
+                image.dimensions(),
+                (u32::from(width) + 2, u32::from(height) + 2)
+            );
+            for (x, y, actual) in image.enumerate_pixels() {
+                let x = (x.saturating_sub(1) as u16).min(width - 1) as u8;
+                let y = (y.saturating_sub(1) as u16).min(height - 1) as u8;
+                assert_eq!(actual.0, [x, y, 240, x + y]);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_pointer_tracks_server_positions_without_repainting_the_desktop() {
+        let mut cursor = CursorOverlay::default();
+        let state = |image, x: u16| {
+            Some(PointerState {
+                image,
+                position: (x, 5),
+                position_revision: u64::from(x),
+            })
+        };
+        assert!(cursor.update(state(Pointer::Hidden, 0)));
+        for x in 1..=64 {
+            cursor.move_to((x + 1, 7));
+            assert!(!cursor.update(state(Pointer::Hidden, x)));
+            assert_eq!(cursor.position, Some((x, 5)));
+            assert!(cursor.needs_local_move((x, 5)));
+        }
+        assert!(cursor.update(state(Pointer::Default, 64)));
+        assert_eq!(cursor.hides_platform_cursor(), Some(false));
+        assert_eq!(cursor.position, Some((64, 5)));
+        assert!(cursor.update(state(Pointer::Hidden, 64)));
+        assert!(cursor.update(None));
+        assert_eq!(cursor.position, None);
+    }
+
+    #[test]
+    fn moving_a_system_pointer_requires_no_native_cursor_callback() {
+        let mut cursor = CursorOverlay::default();
+        for image in [None, Some(Pointer::Default), Some(Pointer::Hidden), None] {
+            let hide_local = image.as_ref().map(|p| matches!(p, Pointer::Hidden));
+            cursor.update(image.map(|image| PointerState {
+                position: (1, 2),
+                position_revision: 0,
+                image,
+            }));
+            assert_eq!(cursor.hides_platform_cursor(), hide_local);
+            for x in 1..=32 {
+                assert!(!cursor.move_to((x, 4)));
+                assert!(!cursor.needs_native_sync());
+            }
+        }
+    }
 
     #[test]
     fn xor_overlay_reuses_its_image_across_unrelated_desktop_updates() {
@@ -481,29 +636,24 @@ mod tests {
     #[test]
     fn moving_xor_cursor_reuses_the_uploaded_image_over_matching_backgrounds() {
         let side = RDP_TILE_SIZE;
-        let pixels = |count: usize| [19, 33, 47, 255].repeat(count);
-        let mut edge = pixels(6);
-        // Only the last pixel of the bottom row differs.
-        edge[20..24].copy_from_slice(&[33, 19, 47, 255]);
-        let frame = RdpFrame {
+        let tile = |x, y, width, height| {
+            Arc::new(RdpTile {
+                x,
+                y,
+                width,
+                height,
+                pixels: [19, 33, 47, 255].repeat(usize::from(width) * usize::from(height)),
+            })
+        };
+        let mut frame = RdpFrame {
             width: side + 3,
-            height: 2,
+            height: side + 3,
             bits_per_pixel: 32,
             tiles: vec![
-                Arc::new(RdpTile {
-                    x: 0,
-                    y: 0,
-                    width: side,
-                    height: 2,
-                    pixels: pixels(usize::from(side) * 2),
-                }),
-                Arc::new(RdpTile {
-                    x: side,
-                    y: 0,
-                    width: 3,
-                    height: 2,
-                    pixels: edge,
-                }),
+                tile(0, 0, side, side),
+                tile(side, 0, 3, side),
+                tile(0, side, side, 3),
+                tile(side, side, 3, 3),
             ],
             remote_windows: vec![],
             sequence: 1,
@@ -511,10 +661,29 @@ mod tests {
             acknowledgement: None,
             hide_local_pointer: true,
         };
-        let cursor = |x| OverlayBackground::new((x, 0), Some((0..2, 0..2)));
-        let initial = cursor(1);
-        let flat = cursor(i32::from(side));
-        let textured = cursor(i32::from(side) + 1);
+        let cursor = |x, y| OverlayBackground::new((x, y), Some((0..2, 0..2)));
+        let edge = i32::from(side);
+        // Slide a partially clipped mask along each edge and across a tile boundary.
+        for (x, y, dx, dy) in [
+            (edge - 63, -1, 1, 0),
+            (edge - 63, edge + 2, 1, 0),
+            (-1, edge - 63, 0, 1),
+            (edge + 2, edge - 63, 0, 1),
+        ] {
+            for step in 0..64 {
+                let (x, y) = (x + step * dx, y + step * dy);
+                assert!(
+                    cursor(x, y).reusable_at(cursor(x + dx, y + dy), &frame),
+                    "unchanged XOR pixels at ({x},{y})"
+                );
+            }
+        }
+        // Only the last pixel in the bottom-right tile differs.
+        Arc::make_mut(&mut frame.tiles[3]).pixels[32] ^= 255;
+        assert!(!cursor(edge, edge + 2).reusable_at(cursor(edge + 1, edge + 2), &frame));
+        let initial = cursor(1, 1);
+        let flat = cursor(edge, edge);
+        let textured = cursor(edge + 1, edge + 1);
         assert!(
             initial.reusable_at(flat, &frame),
             "move across matching pixels"
@@ -524,8 +693,19 @@ mod tests {
             "inverse cursor must sample the new background"
         );
         assert!(
-            !initial.reusable_at(cursor(-1), &frame),
+            !initial.reusable_at(cursor(-1, 0), &frame),
             "clipped cursor has a different background"
+        );
+        let spanning = cursor(edge - 1, edge - 1);
+        assert!(
+            initial.reusable_at(spanning, &frame),
+            "cursor spans four tiles"
+        );
+        assert!(spanning.reusable_at(cursor(edge, edge - 1), &frame));
+        Arc::make_mut(&mut frame.tiles[3]).pixels[0] ^= 255;
+        assert!(
+            !initial.reusable_at(spanning, &frame),
+            "last segment differs"
         );
     }
 
@@ -575,20 +755,67 @@ mod tests {
             for position in [(0, 0), (1919, 1079)] {
                 let origin = (position.0 - hotspot.0, position.1 - hotspot.1);
                 let (bounds, visible) =
-                    cursor_bounds(desktop, desktop, (1920, 1080), origin, (32, 32)).unwrap();
+                    cursor_bounds(desktop, desktop, (1920, 1080), origin, (32, 32), 1.).unwrap();
+                let sprite_origin = if scale == 1. {
+                    bounds.origin.map(|p| p.floor())
+                } else {
+                    bounds.origin
+                };
                 assert_eq!(
-                    bounds.left() + px(hotspot.0 as f32 * scale),
+                    sprite_origin.x + px((hotspot.0 + 1) as f32 * scale),
                     desktop.left() + px(position.0 as f32 * scale)
                 );
                 assert_eq!(
-                    bounds.top() + px(hotspot.1 as f32 * scale),
+                    sprite_origin.y + px((hotspot.1 + 1) as f32 * scale),
                     desktop.top() + px(position.1 as f32 * scale)
                 );
                 assert!(!visible.is_empty());
                 assert!(visible.left() >= desktop.left() && visible.right() <= desktop.right());
                 assert!(visible.top() >= desktop.top() && visible.bottom() <= desktop.bottom());
                 let far_edge = Bounds::new(point(bounds.right(), bounds.top()), bounds.size);
-                assert!(cursor_bounds(desktop, far_edge, (1920, 1080), origin, (32, 32)).is_none());
+                assert!(
+                    cursor_bounds(desktop, far_edge, (1920, 1080), origin, (32, 32), 1.).is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_to_one_cursor_keeps_texels_and_hotspot_aligned_while_moving_at_fractional_dpi() {
+        let frame = (1024, 1024);
+        let shape = (32, 20);
+        for dpi in [1., 1.25, 1.5, 1.75] {
+            let viewport = Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1024. / dpi), px(1024. / dpi)),
+            );
+            let desktop =
+                super::super::render::desktop_bounds(viewport, frame, Zoom::Actual, (0., 0.), dpi);
+            for (hx, hy) in [(0, 0), (7, 9), (31, 19)] {
+                for pos in (0..40).chain(1014..1024) {
+                    let (x, y) = (pos - hx, pos - hy);
+                    let (image, clip) =
+                        cursor_bounds(desktop, viewport, frame, (x, y), shape, dpi).unwrap();
+                    // GPUI floors sprite origins and ceils sprite sizes before drawing.
+                    let drawn = image
+                        .scale(dpi)
+                        .map_origin(|p| p.floor())
+                        .map_size(|s| s.ceil());
+                    let expected = Bounds::new(
+                        point(px((x - 1) as f32), px((y - 1) as f32)),
+                        size(px(34.), px(22.)),
+                    );
+                    assert_eq!(
+                        drawn,
+                        expected.scale(1.),
+                        "DPI {dpi}, hotspot {hx},{hy}, position {pos}"
+                    );
+                    let mask = Bounds::from_corners(
+                        point(px(x.max(0) as f32), px(y.max(0) as f32)),
+                        point(px((x + 32).min(1024) as f32), px((y + 20).min(1024) as f32)),
+                    );
+                    assert_eq!(clip.scale(dpi).map(|v| v.round()), mask.scale(1.));
+                }
             }
         }
     }

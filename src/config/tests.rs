@@ -452,6 +452,71 @@ fn stale_host_management_confirmation_cannot_remove_new_trust() {
 }
 
 #[test]
+fn reviewed_host_key_changes_require_the_same_record_and_preserve_other_keys() {
+    let directory = private_directory();
+    let path = directory.path().join("hosts.toml");
+    let host = "example.invalid";
+    let ed = |public_key: &str| HostKey {
+        algorithm: "ssh-ed25519".into(),
+        public_key: public_key.into(),
+    };
+    let original = [ed(ED25519_A)];
+    let replacement = ed(ED25519_B);
+    let rsa = HostKey {
+        algorithm: "ssh-rsa".into(),
+        public_key: RSA_PUBLIC.into(),
+    };
+    KnownHosts::trust_and_save(&path, host, 2222, "ssh-ed25519", ED25519_A).unwrap();
+    let approve = |keys: &[HostKey], candidate: &HostKey| {
+        KnownHosts::replace_if_unchanged_and_save(&path, "EXAMPLE.invalid.", 22, keys, candidate)
+            .unwrap()
+    };
+    assert!(approve(&[], &original[0]));
+    assert!(approve(&[], &original[0]));
+    assert!(!approve(&[], &replacement));
+    assert!(approve(&original, &rsa));
+    assert!(!approve(&original, &replacement));
+    let reloaded = KnownHosts::load(&path).unwrap();
+    let reviewed = reloaded
+        .entries()
+        .iter()
+        .find(|record| record.port == 22)
+        .unwrap()
+        .keys
+        .clone();
+    assert_eq!(reviewed, [ed(ED25519_A), rsa.clone()]);
+    assert!(approve(&reviewed, &replacement));
+    assert!(approve(&reviewed, &replacement));
+
+    let reloaded = KnownHosts::load(&path).unwrap();
+    assert_eq!(
+        reloaded.check(host, 22, "ssh-ed25519", ED25519_B),
+        HostKeyStatus::Trusted
+    );
+    assert_eq!(
+        reloaded.check(host, 22, "ssh-rsa", RSA_PUBLIC),
+        HostKeyStatus::Trusted
+    );
+    assert_eq!(
+        reloaded.check(host, 2222, "ssh-ed25519", ED25519_A),
+        HostKeyStatus::Trusted
+    );
+    assert!(matches!(
+        reloaded.check(host, 22, "ssh-ed25519", ED25519_A),
+        HostKeyStatus::Changed { .. }
+    ));
+
+    KnownHosts::remove_and_save(&path, host, 22).unwrap();
+    assert!(!approve(&reviewed, &replacement));
+    assert_eq!(
+        KnownHosts::load(&path)
+            .unwrap()
+            .check(host, 22, "ssh-ed25519", ED25519_B),
+        HostKeyStatus::Unknown
+    );
+}
+
+#[test]
 fn migration_backs_up_valid_legacy_config() {
     let directory = private_directory();
     let path = directory.path().join("config.toml");

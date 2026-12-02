@@ -101,10 +101,12 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             RdpCommand::Resize { width, height } => self.session.resize(width & !1, height),
             RdpCommand::SetDesktopLayout(layout) => {
                 let (width, height) = layout.size;
-                self.session.monitor_layout(vec![rustrdp::Monitor {
-                    scale: layout.desktop_scale,
-                    ..rustrdp::Monitor::primary(width, height)
-                }])
+                self.session
+                    .set_viewport(width, height, layout.desktop_scale)
+            }
+            RdpCommand::CancelDesktopLayout => {
+                self.session.cancel_viewport();
+                return Ok(Step::Skip);
             }
             RdpCommand::Clipboard { revision, action } => {
                 return self.clipboard_command(revision, action, paste).await;

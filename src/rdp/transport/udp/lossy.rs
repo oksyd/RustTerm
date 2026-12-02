@@ -249,8 +249,7 @@ async fn drive(
         tokio::select! {
             count = socket.recv(&mut network) => {
                 let count = count.map_err(|_| RdpError::Connection)?;
-                if udp.receive(&network[..count], started.elapsed().as_millis() as u64).is_err() { continue; }
-
+                let _ = udp.receive_mut(&mut network[..count], started.elapsed().as_millis() as u64);
             }
             data = outgoing.recv(), if created => {
                 let Some(data) = data else { return Ok(()); };

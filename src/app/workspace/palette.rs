@@ -884,7 +884,8 @@ impl Workspace {
                         .profiles
                         .get(*index)
                         .filter(|profile| profile.id == *id)?;
-                    self.profile_open_action(profile).hint(&profile.connection)
+                    self.profile_open_action(profile, cx)
+                        .hint(&profile.connection)
                 } else {
                     item.history_record()
                         .map(|record| tr(record.hint()).to_owned())

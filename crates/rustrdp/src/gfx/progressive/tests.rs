@@ -201,6 +201,8 @@ fn new_bitmap_context_refines_shared_tiles_and_survives_context_deletion() {
 fn shared_tile_regions_keep_refinement_alive_after_the_original_context_is_deleted() {
     for tile_first in [false, true] {
         let mut decoder = Decoder::new(64 * 64 * 4);
+        // One tile, one refinement state and two distinct codec contexts.
+        decoder.max_bytes = TILE_BYTES + PASS_BYTES + 2 * (64 + TILE_CONTEXT_BYTES);
         decoder.begin_frame();
         let tile = initial(0xccc6, false, 0, &[0; 4]);
         let (first_tiles, second_tiles) = if tile_first {
@@ -236,6 +238,36 @@ fn shared_tile_regions_keep_refinement_alive_after_the_original_context_is_delet
         decoder.delete_surface(1);
         assert_eq!(decoder.bytes, 0);
     }
+}
+
+#[test]
+fn a_pending_tile_owner_cannot_refine_an_incomplete_first_pass() {
+    let mut decoder = Decoder::new(64 * 64 * 4);
+    let rect = [0, 0, 64, 64];
+    decoder
+        .decode_bitmap(1, 10, 64, 64, &packet(&[], rect, 6, Some(1)))
+        .unwrap();
+    let incomplete = packet(&[initial(0xccc6, false, 0, &[])], rect, 6, Some(1));
+    assert!(decoder.decode_bitmap(1, 20, 64, 64, &incomplete).is_err());
+    let upgrade = packet(&[refinement([&[0; 8]; 3])], rect, 6, None);
+    assert!(matches!(
+        decoder.decode_bitmap(1, 10, 64, 64, &upgrade),
+        Err(Error::Invalid("progressive upgrade without tile state"))
+    ));
+    let first = packet(&[initial(0xccc6, false, 0, &[0; 4])], rect, 6, Some(1));
+    decoder.decode_bitmap(1, 20, 64, 64, &first).unwrap();
+    decoder.delete_context(1, 20);
+    let tiles = decoder.decode_bitmap(1, 10, 64, 64, &upgrade).unwrap();
+    assert!(
+        tiles[0]
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [128, 128, 128, 255])
+    );
+    decoder.delete_surface(1);
+    assert_eq!(decoder.bytes, 0);
 }
 
 #[test]
@@ -366,14 +398,7 @@ fn deleted_contexts_are_not_resurrected_and_tile_links_are_bounded() {
                 ),
             )
             .unwrap();
-        assert_eq!(
-            decoder.surfaces[&1].tiles[&(0, 0)]
-                .pass
-                .as_ref()
-                .unwrap()
-                .contexts,
-            BTreeSet::from([20])
-        );
+        assert!(decoder.surfaces[&1].tiles[&(0, 0)].pass.is_some());
         decoder.end_frame();
         assert_eq!(
             decoder.surfaces[&1].tile_contexts[&(0, 0)],
@@ -694,14 +719,11 @@ fn invalid_upgrade_state_quantization_and_region_bounds_are_rejected() {
             Err(Error::Invalid("progressive bit position"))
         ));
         assert!(!decoder.surfaces[&1].contexts.contains(&20));
-        assert!(
-            !decoder.surfaces[&1].tiles[&(0, 0)]
-                .pass
-                .as_ref()
-                .unwrap()
-                .contexts
-                .contains(&20)
+        assert_eq!(
+            decoder.surfaces[&1].tile_contexts[&(0, 0)],
+            BTreeSet::from([10])
         );
+        assert!(decoder.surfaces[&1].tiles[&(0, 0)].pass.is_some());
         assert_eq!(decoder.bytes, original_bytes);
     }
     assert!(decoder.decode_bitmap(1, 10, 64, 64, &larger).is_err());

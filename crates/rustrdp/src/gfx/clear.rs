@@ -5,6 +5,9 @@ use crate::{Error, Result, wire::Reader};
 
 type Pixel = [u8; 4];
 type Column = Box<[Pixel]>;
+const GLYPH_SLOTS: usize = 4_000;
+const BAR_SLOTS: usize = 0x8000;
+const SHORT_BAR_SLOTS: usize = 0x4000;
 
 // MS-RDPEGFX 2.2.4.1 and 3.3.1.9-13. Caches and the sequence number belong to
 // the graphics connection, not to an individual offscreen surface.
@@ -21,9 +24,9 @@ impl Decoder {
     pub fn new() -> Self {
         Self {
             sequence: 0,
-            glyphs: vec![None; 4000],
-            bars: vec![None; 32768],
-            short_bars: vec![None; 16384],
+            glyphs: Vec::new(),
+            bars: Vec::new(),
+            short_bars: Vec::new(),
             next_bar: 0,
             next_short: 0,
         }
@@ -46,7 +49,7 @@ impl Decoder {
         }
         let glyph = if flags & 1 != 0 {
             let index = usize::from(input.u16_le()?);
-            if index >= self.glyphs.len() || count > 1024 {
+            if index >= GLYPH_SLOTS || count > 1024 {
                 return Err(Error::Invalid("ClearCodec glyph index or size"));
             }
             Some(index)
@@ -61,7 +64,8 @@ impl Decoder {
         let pixels: Cow<'_, [u8]> = if flags & 2 != 0 {
             input.finish()?;
             let stored = glyph
-                .and_then(|i| self.glyphs[i].as_deref())
+                .and_then(|i| self.glyphs.get(i))
+                .and_then(Option::as_deref)
                 .filter(|pixels| pixels.len() == size)
                 .ok_or(Error::Invalid("ClearCodec glyph cache miss"))?;
             Cow::Borrowed(stored)
@@ -83,7 +87,12 @@ impl Decoder {
             };
             decode_subcodecs(subcodecs, &mut pixels, width, height)?;
             if let Some(index) = glyph {
-                Cow::Borrowed(self.glyphs[index].insert(pixels.into_boxed_slice()))
+                Cow::Borrowed(store(
+                    &mut self.glyphs,
+                    index,
+                    pixels.into_boxed_slice(),
+                    GLYPH_SLOTS,
+                )?)
             } else {
                 Cow::Owned(pixels)
             }
@@ -123,8 +132,10 @@ impl Decoder {
                     let (on, short) = if header & 0x4000 != 0 {
                         let index = usize::from(header & 0x3fff);
                         let on = usize::from(input.u8()?);
-                        let column = self.short_bars[index]
-                            .as_deref()
+                        let column = self
+                            .short_bars
+                            .get(index)
+                            .and_then(Option::as_deref)
                             .ok_or(Error::Invalid("ClearCodec short bar cache miss"))?;
                         (on, column)
                     } else {
@@ -138,8 +149,13 @@ impl Decoder {
                             column.push(pixel(&mut input)?);
                         }
                         let index = self.next_short;
-                        self.next_short = (index + 1) % self.short_bars.len();
-                        let column = self.short_bars[index].insert(column.into_boxed_slice());
+                        let column = store(
+                            &mut self.short_bars,
+                            index,
+                            column.into_boxed_slice(),
+                            SHORT_BAR_SLOTS,
+                        )?;
+                        self.next_short = (index + 1) % SHORT_BAR_SLOTS;
                         (on, &**column)
                     };
                     if on > length || short.len() > length - on {
@@ -148,12 +164,14 @@ impl Decoder {
                     let mut column = vec![background; length];
                     column[on..on + short.len()].copy_from_slice(short);
                     let index = self.next_bar;
-                    self.bars[index] = Some(column.into_boxed_slice());
-                    self.next_bar = (index + 1) % self.bars.len();
+                    store(&mut self.bars, index, column.into_boxed_slice(), BAR_SLOTS)?;
+                    self.next_bar = (index + 1) % BAR_SLOTS;
                     index
                 };
-                let column = self.bars[index]
-                    .as_deref()
+                let column = self
+                    .bars
+                    .get(index)
+                    .and_then(Option::as_deref)
                     .filter(|c| c.len() == length)
                     .ok_or(Error::Invalid("ClearCodec bar cache miss or height"))?;
                 for (y, color) in column.iter().enumerate() {
@@ -166,6 +184,18 @@ impl Decoder {
     }
 }
 
+// The protocol fixes the address space. Unwritten slots are cache misses.
+fn store<T>(slots: &mut Vec<Option<T>>, index: usize, value: T, limit: usize) -> Result<&T> {
+    if index >= slots.len() {
+        let size = (index + 1).next_power_of_two().min(limit);
+        slots
+            .try_reserve_exact(size - slots.len())
+            .map_err(|_| Error::Limit("ClearCodec cache allocation"))?;
+        slots.resize_with(size, || None);
+    }
+    Ok(slots[index].insert(value))
+}
+
 fn pixel(input: &mut Reader<'_>) -> Result<Pixel> {
     let bytes = input.take(3)?;
     Ok([bytes[0], bytes[1], bytes[2], 255])
@@ -176,6 +206,8 @@ fn pixel_buffer(pixel_count: usize) -> Result<Vec<Pixel>> {
     pixels
         .try_reserve_exact(pixel_count)
         .map_err(|_| Error::Limit("ClearCodec bitmap allocation"))?;
+    #[cfg(test)]
+    tests::BITMAP_ALLOCATIONS.update(|count| count + 1);
     Ok(pixels)
 }
 
@@ -214,19 +246,26 @@ fn decode_subcodecs(data: &[u8], pixels: &mut Vec<u8>, width: usize, height: usi
         if pixels.is_empty() && !full {
             *pixels = decode_residual(&[], width * height)?;
         }
-        let bitmap = match codec {
+        match codec {
             0 => {
                 if data.len() != w * h * 3 {
                     return Err(Error::Invalid("ClearCodec raw subcodec size"));
                 }
-                let mut bitmap = pixel_buffer(w * h)?;
-                bitmap.extend(
-                    data.as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|&[b, g, r]| [b, g, r, 255]),
-                );
-                bitmap.into_flattened()
+                let raw = data.as_chunks::<3>().0;
+                let opaque = |&[b, g, r]: &[u8; 3]| [b, g, r, 255];
+                if pixels.is_empty() {
+                    let mut bitmap = pixel_buffer(w * h)?;
+                    bitmap.extend(raw.iter().map(opaque));
+                    *pixels = bitmap.into_flattened();
+                } else {
+                    let target = pixels.as_chunks_mut::<4>().0;
+                    for (row, source) in raw.chunks_exact(w).enumerate() {
+                        let start = (y + row) * width + x;
+                        for (pixel, color) in target[start..start + w].iter_mut().zip(source) {
+                            *pixel = opaque(color);
+                        }
+                    }
+                }
             }
             1 => {
                 let planes = crate::graphics::nscodec::Planes::parse(data, w, h)?;
@@ -238,24 +277,55 @@ fn decode_subcodecs(data: &[u8], pixels: &mut Vec<u8>, width: usize, height: usi
                     let start = (y + row) * width + x;
                     planes.write_row(row, &mut pixels.as_chunks_mut::<4>().0[start..start + w]);
                 }
-                continue;
             }
-            2 => decode_rlex(data, w * h)?,
+            2 => {
+                if pixels.is_empty() {
+                    *pixels = decode_rlex(data, w * h)?;
+                } else {
+                    let mut target = pixels
+                        .as_chunks_mut::<4>()
+                        .0
+                        .chunks_exact_mut(width)
+                        .skip(y)
+                        .take(h)
+                        .flat_map(|row| &mut row[x..x + w]);
+                    rlex_segments(data, w * h, |run, suite| {
+                        for pixel in target.by_ref().take(run) {
+                            *pixel = suite[0];
+                        }
+                        for (&color, pixel) in suite.iter().zip(&mut target) {
+                            *pixel = color;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
             _ => return Err(Error::Invalid("ClearCodec subcodec identifier")),
-        };
-        if full {
-            *pixels = bitmap;
-            continue;
-        }
-        for (row, source) in bitmap.chunks_exact(w * 4).enumerate() {
-            let offset = ((y + row) * width + x) * 4;
-            pixels[offset..offset + source.len()].copy_from_slice(source);
         }
     }
     Ok(())
 }
 
 fn decode_rlex(data: &[u8], count: usize) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    rlex_segments(data, count, |run, suite| {
+        if output.is_empty() {
+            output = pixel_buffer(count)?;
+        }
+        output.resize(output.len() + run, suite[0]);
+        output.extend_from_slice(suite);
+        Ok(())
+    })?;
+    Ok(output.into_flattened())
+}
+
+// MS-RDPEGFX 2.2.4.1.1.3.1.1.2: each segment repeats its first color
+// and then emits its palette suite in order, including the first color.
+fn rlex_segments(
+    data: &[u8],
+    mut remaining: usize,
+    mut write: impl FnMut(usize, &[Pixel]) -> Result<()>,
+) -> Result<()> {
     let mut input = Reader::new(data);
     let colors = input.u8()?;
     if colors == 0 || colors > 127 {
@@ -266,7 +336,6 @@ fn decode_rlex(data: &[u8], count: usize) -> Result<Vec<u8>> {
     let palette = (0..colors)
         .map(|_| pixel(&mut input))
         .collect::<Result<Vec<_>>>()?;
-    let mut output = pixel_buffer(count)?;
     while !input.is_empty() {
         let header = u16::from(input.u8()?);
         let stop = usize::from(header & mask);
@@ -276,17 +345,17 @@ fn decode_rlex(data: &[u8], count: usize) -> Result<Vec<u8>> {
         }
         let start = stop - depth;
         let run = run_length(&mut input)?;
-        let remaining = count - output.len();
         if run > remaining || depth + 1 > remaining - run {
             return Err(Error::Invalid("ClearCodec RLEX run length"));
         }
-        output.resize(output.len() + run, palette[start]);
-        output.extend_from_slice(&palette[start..=stop]);
+        let suite = &palette[start..=stop];
+        write(run, suite)?;
+        remaining -= run + suite.len();
     }
-    if output.len() != count {
+    if remaining != 0 {
         return Err(Error::Invalid("ClearCodec RLEX output size"));
     }
-    Ok(output.into_flattened())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -295,6 +364,7 @@ mod tests {
 
     thread_local! {
         pub(super) static BACKGROUND_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static BITMAP_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn composite(
@@ -402,6 +472,81 @@ mod tests {
     }
 
     #[test]
+    fn raw_subrectangles_share_the_composite_buffer_and_cache_the_final_pixels() {
+        // Two rows at (1, 0), followed by a second rectangle overlapping its last pixel.
+        let overlays = [
+            1, 0, 0, 0, 2, 0, 2, 0, 12, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 2, 0, 1,
+            0, 2, 0, 1, 0, 6, 0, 0, 0, 0, 13, 14, 15, 16, 17, 18,
+        ];
+        let mut decoder = Decoder::new();
+        let packet = composite(1, 0, 8, &[32, 48, 64, 12], &[], &overlays);
+        let background = [32, 48, 64, 255];
+        let expected = [
+            background,
+            [1, 2, 3, 255],
+            [4, 5, 6, 255],
+            background,
+            background,
+            [7, 8, 9, 255],
+            [13, 14, 15, 255],
+            [16, 17, 18, 255],
+            background,
+            background,
+            background,
+            background,
+        ];
+        BITMAP_ALLOCATIONS.set(0);
+        for data in [packet.as_slice(), &[3, 1, 8, 0]] {
+            let bitmap = decoder.decode(data, 4, 3).unwrap();
+            assert_eq!(bitmap.as_ref(), expected.as_flattened());
+            assert_eq!(BITMAP_ALLOCATIONS.get(), 1);
+        }
+        // A malformed second overlay must not replace the glyph or advance its sequence.
+        let truncated = composite(1, 2, 8, &[], &[], &overlays[..overlays.len() - 1]);
+        assert!(decoder.decode(&truncated, 4, 3).is_err());
+        assert_eq!(
+            decoder.decode(&[3, 2, 8, 0], 4, 3).unwrap().as_ref(),
+            expected.as_flattened()
+        );
+    }
+
+    #[test]
+    fn rlex_subrectangle_writes_cross_row_runs_and_suites_into_the_composite() {
+        let mut decoder = Decoder::new();
+        let residual = [1, 2, 3, 25];
+        let mut sub = [
+            1, 0, 1, 0, 3, 0, 3, 0, 14, 0, 0, 0, 2, // 3x3 RLEX at (1, 1)
+            3, 10, 11, 12, 20, 21, 22, 30, 31, 32, // palette
+            10, 2, 5, 2,
+        ];
+        let a = [10, 11, 12, 255];
+        let b = [20, 21, 22, 255];
+        let c = [30, 31, 32, 255];
+        let mut expected = [[1, 2, 3, 255]; 25];
+        expected[6..9].copy_from_slice(&[a, a, a]);
+        expected[11..14].copy_from_slice(&[b, c, a]);
+        expected[16..19].copy_from_slice(&[a, a, b]);
+        BITMAP_ALLOCATIONS.set(0);
+        let packet = composite(1, 0, 12, &residual, &[], &sub);
+        assert_eq!(
+            decoder.decode(&packet, 5, 5).unwrap().as_ref(),
+            expected.as_flattened()
+        );
+        assert_eq!(BITMAP_ALLOCATIONS.get(), 1);
+        // A short final run must not replace the previously cached glyph.
+        sub[26] = 1;
+        assert!(
+            decoder
+                .decode(&composite(1, 1, 12, &[], &[], &sub), 5, 5)
+                .is_err()
+        );
+        assert_eq!(
+            decoder.decode(&[3, 1, 12, 0], 5, 5).unwrap().as_ref(),
+            expected.as_flattened()
+        );
+    }
+
+    #[test]
     fn glyphs_survive_cursor_reset_and_sequence_wrap() {
         let mut decoder = Decoder::new();
         decoder.sequence = 255;
@@ -417,6 +562,39 @@ mod tests {
         assert_eq!(hit.as_ptr(), address);
         assert!(decoder.decode(&[3, 1, 17, 0], 3, 1).is_err());
         assert!(decoder.decode(&[3, 2, 17, 0], 2, 1).is_err());
+    }
+
+    #[test]
+    fn uncached_images_and_glyph_hits_do_not_allocate_bar_tables() {
+        let mut decoder = Decoder::new();
+        let color = [9, 8, 7, 255];
+        let residual = [9, 8, 7, 1];
+        assert_eq!(
+            decoder
+                .decode(&composite(0, 0, 0, &residual, &[], &[]), 1, 1)
+                .unwrap()
+                .as_ref(),
+            color
+        );
+        assert_eq!(
+            (
+                decoder.glyphs.capacity(),
+                decoder.short_bars.capacity(),
+                decoder.bars.capacity()
+            ),
+            (0, 0, 0)
+        );
+        // A reference to an empty slot is a cache miss and must not allocate it.
+        let hit = |seq| [3, seq, 0x9f, 0x0f]; // Slot 3999.
+        assert!(decoder.decode(&hit(1), 1, 1).is_err());
+        assert_eq!(decoder.glyphs.capacity(), 0);
+        let packet = composite(1, 1, 3999, &residual, &[], &[]);
+        assert_eq!(decoder.decode(&packet, 1, 1).unwrap().as_ref(), color);
+        assert_eq!(decoder.decode(&hit(2), 1, 1).unwrap().as_ref(), color);
+        assert_eq!(
+            (decoder.short_bars.capacity(), decoder.bars.capacity()),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -451,6 +629,24 @@ mod tests {
                 .decode(&composite(0, 2, 0, &[], &wrong_height, &[]), 1, 2)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn bar_caches_wrap_at_their_wire_limits_and_keep_previous_entries() {
+        let mut decoder = Decoder::new();
+        decoder.next_bar = BAR_SLOTS - 1;
+        decoder.next_short = SHORT_BAR_SLOTS - 1;
+        // Six single-pixel columns: two new bars across the wrap, then both
+        // the full and the short references to the last and first slots.
+        let bands = [
+            0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 0, 1, 4, 5, 6, 0xff, 0xff, 0, 0x80,
+            0xff, 0x7f, 0, 0, 0x40, 0,
+        ];
+        let pixels = decoder
+            .decode(&composite(0, 0, 0, &[], &bands, &[]), 6, 1)
+            .unwrap();
+        assert_eq!(pixels.as_ref(), [1, 2, 3, 255, 4, 5, 6, 255].repeat(3));
+        assert_eq!((decoder.next_bar, decoder.next_short), (3, 1));
     }
 
     #[test]

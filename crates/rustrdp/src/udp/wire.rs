@@ -203,6 +203,20 @@ pub(super) fn legacy(bytes: &[u8], sent: u64, received: u64, coded: u64) -> Resu
 }
 
 pub(super) fn modern(bytes: &[u8], sent: u64, received: u64, coded: u64) -> Result<Packet> {
+    let (kind, length) = modern_prefix(bytes)?;
+    let mut data = bytes[1..].to_vec();
+    data[6] = bytes[0];
+    modern_layout(&data[..length], kind, sent, received, coded)
+}
+
+pub(super) fn modern_mut(bytes: &mut [u8], sent: u64, received: u64, coded: u64) -> Result<Packet> {
+    let (kind, length) = modern_prefix(bytes)?;
+    // MS-RDPEUDP2 3.1.1.1.5: the prefix occupies the eighth byte on the wire.
+    bytes.swap(0, 7);
+    modern_layout(&bytes[1..=length], kind, sent, received, coded)
+}
+
+fn modern_prefix(bytes: &[u8]) -> Result<(u8, usize)> {
     if bytes.len() < 8 {
         return Err(Error::Truncated);
     }
@@ -214,13 +228,17 @@ pub(super) fn modern(bytes: &[u8], sent: u64, received: u64, coded: u64) -> Resu
     if !matches!(kind, 0 | 8) {
         return Err(Error::Invalid("UDP2 packet type"));
     }
-    let mut data = bytes[1..].to_vec();
-    data[6] = bytes[0];
     let short = usize::from(prefix >> 5);
-    if (1..7).contains(&short) {
-        data.truncate(short);
-    }
-    let mut reader = Reader::new(&data);
+    let length = if (1..7).contains(&short) {
+        short
+    } else {
+        bytes.len() - 1
+    };
+    Ok((kind, length))
+}
+
+fn modern_layout(data: &[u8], kind: u8, sent: u64, received: u64, coded: u64) -> Result<Packet> {
+    let mut reader = Reader::new(data);
     let header = reader.le16()?;
     let flags = header & 0x0fff;
     // Windows uses 0x200 (NOACK) on DATA packets without an ACK payload.

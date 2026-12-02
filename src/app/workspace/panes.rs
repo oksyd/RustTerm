@@ -135,7 +135,7 @@ impl Workspace {
         self.files.insert(pane_id, files);
         cx.notify();
     }
-    pub(super) fn profile_open_action(&self, profile: &Profile) -> ProfileOpen {
+    pub(super) fn profile_open_action(&self, profile: &Profile, cx: &App) -> ProfileOpen {
         ProfileOpen::resolve(
             profile,
             std::iter::once(self.focused)
@@ -146,7 +146,11 @@ impl Workspace {
                         .flat_map(|tab| tab.layout.leaves()),
                 )
                 .chain(self.tabs.iter().flat_map(|tab| tab.layout.leaves()))
-                .filter_map(|id| self.pane_profiles.get(&id).map(|profile| (id, profile))),
+                .filter_map(|id| {
+                    let opened = self.pane_profiles.get(&id)?;
+                    let running = matches!(self.panes.get(&id)?, Pane::Rdp(view) if view.read(cx).is_running());
+                    Some((id, opened, running))
+                }),
         )
     }
 
@@ -164,12 +168,20 @@ impl Workspace {
         {
             return;
         }
-        if let ProfileOpen::Focus(id) = self.profile_open_action(&profile) {
-            self.remember_opened_connection(profile.id, cx);
-            self.sidebar_overlay_requested = false;
-            self.focus_pane(id, window, cx);
-        } else {
-            self.connect_profile(profile, None, window, cx);
+        self.sidebar_overlay_requested = false;
+        match self.profile_open_action(&profile, cx) {
+            ProfileOpen::Focus(id) => {
+                self.remember_opened_connection(profile.id, cx);
+                self.focus_pane(id, window, cx);
+            }
+            ProfileOpen::Reconnect(id) => {
+                self.focus_pane(id, window, cx);
+                self.reset_reconnect(id);
+                self.open_profile(profile, Some(id), window, cx);
+            }
+            ProfileOpen::New | ProfileOpen::AnotherSsh(_) => {
+                self.connect_profile(profile, None, window, cx);
+            }
         }
     }
 
@@ -905,16 +917,38 @@ pub(super) enum ProfileOpen {
     New,
     AnotherSsh(usize),
     Focus(usize),
+    Reconnect(usize),
 }
 
 impl ProfileOpen {
     fn resolve<'a>(
         profile: &Profile,
-        panes: impl IntoIterator<Item = (usize, &'a Profile)>,
+        panes: impl IntoIterator<Item = (usize, &'a Profile, bool)>,
     ) -> Self {
-        let mut matching = panes
+        let matching = panes
             .into_iter()
-            .filter_map(|(id, opened)| (opened.id == profile.id).then_some(id));
+            .filter(|(_, opened, _)| opened.id == profile.id);
+        if let Connection::Rdp(target) = &profile.connection {
+            let mut same_target = None;
+            let mut old_target = None;
+            for (id, opened, running) in matching {
+                let Connection::Rdp(previous) = &opened.connection else {
+                    continue;
+                };
+                if previous.same_auth_identity(target) {
+                    if running {
+                        return Self::Focus(id);
+                    }
+                    same_target.get_or_insert(id);
+                } else if !running {
+                    old_target.get_or_insert(id);
+                }
+            }
+            return same_target
+                .or(old_target)
+                .map_or(Self::New, Self::Reconnect);
+        }
+        let mut matching = matching.map(|(id, _, _)| id);
         let Some(first) = matching.next() else {
             return Self::New;
         };
@@ -931,6 +965,7 @@ impl ProfileOpen {
     pub(super) fn hint(self, connection: &Connection) -> Option<String> {
         match self {
             Self::New => None,
+            Self::Reconnect(_) => Some(tr(i18n_key::COMMON_RECONNECT).to_owned()),
             Self::AnotherSsh(count) => Some(rustterm::trf!(
                 i18n_key::WORKSPACE_QUICK_OPEN_ANOTHER_SSH,
                 count = count
@@ -983,7 +1018,12 @@ mod tests {
     fn quick_open_explains_the_same_action_that_enter_will_perform() {
         let ssh = Profile::ssh("shared", Default::default());
         let rdp = Profile::rdp("shared", Default::default());
-        let panes = [(4, &ssh), (4, &ssh), (8, &ssh), (9, &rdp)];
+        let panes = [
+            (4, &ssh, true),
+            (4, &ssh, true),
+            (8, &ssh, true),
+            (9, &rdp, true),
+        ];
         let ssh_action = ProfileOpen::resolve(&ssh, panes);
         assert_eq!(ssh_action, ProfileOpen::AnotherSsh(2));
         assert_eq!(
@@ -1003,11 +1043,57 @@ mod tests {
     }
 
     #[test]
+    fn reopening_a_desktop_retries_failed_panes_and_preserves_live_targets() {
+        let login = Profile::rdp(
+            "Ubuntu",
+            rustterm::config::RdpConfig {
+                username: "login".into(),
+                ..Default::default()
+            },
+        );
+        let other = Profile::rdp("Ubuntu", Default::default());
+        for (port, username) in [(3390, "login"), (3389, "sharing")] {
+            let mut target = login.clone();
+            let Connection::Rdp(config) = &mut target.connection else {
+                panic!("expected RDP")
+            };
+            config.port = port;
+            config.username = username.into();
+            let retry = ProfileOpen::resolve(&target, [(4, &other, true), (5, &login, false)]);
+            assert_eq!(retry, ProfileOpen::Reconnect(5));
+            assert_eq!(
+                retry.hint(&target.connection).as_deref(),
+                Some(tr(i18n_key::COMMON_RECONNECT))
+            );
+            assert_eq!(
+                ProfileOpen::resolve(&target, [(5, &target, false)]),
+                ProfileOpen::Reconnect(5)
+            );
+            assert_eq!(
+                ProfileOpen::resolve(&target, [(5, &login, true)]),
+                ProfileOpen::New
+            );
+            assert_eq!(
+                ProfileOpen::resolve(&target, [(5, &login, false), (6, &target, true)]),
+                ProfileOpen::Focus(6)
+            );
+            assert_eq!(
+                ProfileOpen::resolve(&target, [(5, &login, true), (6, &target, false)]),
+                ProfileOpen::Reconnect(6)
+            );
+            assert_eq!(
+                ProfileOpen::resolve(&target, [(5, &login, false), (6, &target, false)]),
+                ProfileOpen::Reconnect(6)
+            );
+        }
+    }
+
+    #[test]
     fn opening_an_ssh_profile_always_creates_another_session() {
         let profile = Profile::ssh("SSH", Default::default());
         assert_eq!(ProfileOpen::resolve(&profile, []), ProfileOpen::New);
         assert_eq!(
-            ProfileOpen::resolve(&profile, [(3, &profile), (7, &profile)]),
+            ProfileOpen::resolve(&profile, [(3, &profile, true), (7, &profile, true)]),
             ProfileOpen::AnotherSsh(2)
         );
     }
@@ -1033,19 +1119,22 @@ mod tests {
                 profile.name
             );
             assert_eq!(
-                ProfileOpen::resolve(&profile, [(1, &other)]),
+                ProfileOpen::resolve(&profile, [(1, &other, true)]),
                 ProfileOpen::New,
                 "{}",
                 profile.name
             );
             assert_eq!(
-                ProfileOpen::resolve(&profile, [(1, &other), (7, &profile), (3, &profile)]),
+                ProfileOpen::resolve(
+                    &profile,
+                    [(1, &other, true), (7, &profile, true), (3, &profile, true)]
+                ),
                 ProfileOpen::Focus(7),
                 "{}",
                 profile.name
             );
             assert_eq!(
-                ProfileOpen::resolve(&profile, [(3, &profile), (7, &profile)]),
+                ProfileOpen::resolve(&profile, [(3, &profile, true), (7, &profile, true)]),
                 ProfileOpen::Focus(3),
                 "{}",
                 profile.name

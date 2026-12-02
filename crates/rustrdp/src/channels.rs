@@ -12,6 +12,7 @@ use crate::{
     Channel, ClientConfig, ClipboardContent, ClipboardFile, ClipboardFileRequest, Error, Limits,
     Result,
 };
+pub(crate) use display::LayoutRequest;
 
 use audio::{Audio, AudioEvent, AudioToken};
 use clipboard::Clipboard;
@@ -330,10 +331,13 @@ impl Channels {
         self.events(id, actions)
     }
 
-    pub fn monitor_layout(&mut self, monitors: Vec<crate::Monitor>) -> Result<Vec<ChannelEvent>> {
+    pub fn monitor_layout(&mut self, request: LayoutRequest) -> Result<Vec<ChannelEvent>> {
         let id = self.channel_id(Kind::Dynamic)?;
-        let actions = self.dynamic.layout(monitors)?;
+        let actions = self.dynamic.layout(request)?;
         self.events(id, actions)
+    }
+    pub fn cancel_viewport(&mut self) {
+        self.dynamic.cancel_viewport();
     }
     pub fn confirm_capture(
         &mut self,

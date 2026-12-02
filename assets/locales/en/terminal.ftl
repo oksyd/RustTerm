@@ -160,6 +160,14 @@ terminal-host-host-port-algorithm-algorithm-sha-256-fingerprint-fingerprint-veri
     Verify through a trusted channel before saving.
 
 terminal-host-key-changed = Host key changed
+terminal-ssh-host-identity-changed = SSH host key changed for { $endpoint }
+terminal-ssh-jump-host-identity-changed = SSH jump host key changed for { $endpoint }
+terminal-ssh-review-host-key = Review fingerprints…
+terminal-ssh-previous-host-key = Saved host keys
+terminal-ssh-presented-host-key = Key presented now
+terminal-ssh-verify-changed-host-key = A reinstall can change the host key. Check the new fingerprint on the server console or with your administrator. Cancel if you cannot confirm a match.
+terminal-ssh-replace-and-continue = Replace and connect
+terminal-ssh-trust-and-connect = Trust and connect
 
 terminal-host-key-rejected = Host key rejected
 

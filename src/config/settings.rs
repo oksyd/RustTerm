@@ -99,6 +99,9 @@ pub struct Settings {
     pub auto_reconnect: bool,
     pub status_bar_monitoring: bool,
     pub check_updates: bool,
+    // Profiles saved before automatic ZIP downloads only opted into update checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_download_portable_updates: bool,
     pub update_proxy: String,
     pub language: crate::i18n::Language,
     pub app_theme: AppTheme,
@@ -139,6 +142,7 @@ impl Default for Settings {
             auto_reconnect: true,
             status_bar_monitoring: true,
             check_updates: true,
+            auto_download_portable_updates: cfg!(all(windows, target_arch = "x86_64")),
             update_proxy: String::new(),
             #[cfg(windows)]
             font_family: "Consolas".into(),

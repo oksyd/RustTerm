@@ -329,7 +329,6 @@ async fn drive(
             continue;
         }
         let deadline = started + Duration::from_millis(connection.next_deadline());
-        let front = received.front().map_or(&[][..], |bytes| bytes.as_ref());
         tokio::select! {
             // Incoming ACKs govern outbound data even when TLS is not reading.
             // Undelivered source packets occupy the protocol receive window.
@@ -338,20 +337,17 @@ async fn drive(
                 let now = started.elapsed().as_millis() as u64;
                 // Malformed datagrams cannot be authenticated by UDP. Ignore them
                 // without refreshing state beyond what the decoder accepted.
-                let _ = connection.receive(&network[..count], now);
+                let _ = connection.receive_mut(&mut network[..count], now);
             }
             result = reader.read(&mut outgoing), if pending_send.is_none() && connection.is_established() => {
                 let count = result?;
                 if count == 0 { connection.close(); return Ok(()); }
                 pending_send = Some(outgoing[..count].to_vec());
             }
-            result = writer.write(front), if !front.is_empty() => {
-                let count = result?;
-                if count == 0 { return Err(io::ErrorKind::WriteZero.into()); }
-                buffered -= count;
-                let front = received.front_mut().ok_or_else(|| io::Error::other("UDP receive queue"))?;
-                front.advance(count);
-                if front.is_empty() { received.pop_front(); }
+            result = write_received(&mut writer, &mut received), if !received.is_empty() => {
+                buffered -= result?;
+                #[cfg(test)]
+                tests::STREAM_WRITES.update(|writes| writes + 1);
             }
             _ = sleep_until(deadline) => {
                 // poll_transmit advances the protocol deadlines at the top of the loop.
@@ -360,11 +356,53 @@ async fn drive(
     }
 }
 
+async fn write_received(
+    writer: &mut (impl AsyncWrite + Unpin),
+    received: &mut VecDeque<Bytes>,
+) -> io::Result<usize> {
+    // TLS consumes an ordered byte stream. After a gap closes, hand it already
+    // available source packets together, without waiting for another datagram.
+    let written = if received.len() == 1 {
+        writer.write(&received[0]).await?
+    } else {
+        let mut slices = [io::IoSlice::new(&[]); 16];
+        let count = received.len().min(slices.len());
+        for (slot, bytes) in slices.iter_mut().zip(received.iter()) {
+            *slot = io::IoSlice::new(bytes);
+        }
+        writer.write_vectored(&slices[..count]).await?
+    };
+    if written == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    let mut left = written;
+    while left > 0 {
+        let front = received
+            .front_mut()
+            .ok_or_else(|| io::Error::other("UDP receive queue"))?;
+        let consumed = left.min(front.len());
+        front.advance(consumed);
+        left -= consumed;
+        if front.is_empty() {
+            received.pop_front();
+        }
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    async fn reliable_pair(pipe_capacity: usize, version: u16) -> (ReliableStream, UdpSocket) {
+    thread_local! {
+        pub(super) static STREAM_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    async fn reliable_pair(
+        pipe_capacity: usize,
+        version: u16,
+        receive_capacity: usize,
+    ) -> (ReliableStream, UdpSocket) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(peer.local_addr().unwrap()).await.unwrap();
@@ -387,7 +425,9 @@ mod tests {
         ack.extend(version.to_be_bytes());
         connection.receive(&ack, 0).unwrap();
         let driver = tokio::spawn(async move {
-            drive(socket, pipe, connection, ready, 65536).await.unwrap();
+            drive(socket, pipe, connection, ready, receive_capacity)
+                .await
+                .unwrap();
         });
         connected.await.unwrap();
         (ReliableStream { stream, driver }, peer)
@@ -415,7 +455,7 @@ mod tests {
     async fn immediately_deliverable_data_uses_one_ack_with_the_available_window() {
         timeout(Duration::from_secs(2), async {
             for version in [2, 0x0101] {
-                let (mut app, peer) = reliable_pair(4096, version).await;
+                let (mut app, peer) = reliable_pair(4096, version, 65536).await;
                 let mut packet = [0; 2048];
                 if version == 2 {
                     peer.recv(&mut packet).await.unwrap(); // final handshake ACK
@@ -453,7 +493,7 @@ mod tests {
     #[tokio::test]
     async fn stalled_reader_does_not_block_peer_window_updates_or_reverse_traffic() {
         timeout(Duration::from_secs(2), async {
-            let (mut app, peer) = reliable_pair(1, 2).await;
+            let (mut app, peer) = reliable_pair(1, 2, 65536).await;
             // Two bytes fill the application pipe and leave a byte pending.
             peer.send(&source_packet(101, b"AB")).await.unwrap();
             wait_for_ack(&peer, 101).await;
@@ -480,7 +520,7 @@ mod tests {
     #[tokio::test]
     async fn reordered_burst_larger_than_the_staging_buffer_is_delivered_in_order() {
         timeout(Duration::from_secs(2), async {
-            let (mut app, peer) = reliable_pair(2048, 2).await;
+            let (mut app, peer) = reliable_pair(2048, 2, 65536).await;
             // Hold back the first of 65 KiB so the engine releases it all at once.
             for sequence in 102..=165 {
                 peer.send(&source_packet(sequence, &[sequence as u8; 1024]))
@@ -497,6 +537,31 @@ mod tests {
         })
         .await
         .expect("all reordered bytes must reach the TLS stream");
+    }
+
+    #[tokio::test]
+    async fn a_reordered_burst_fills_the_tls_pipe_across_source_packet_boundaries() {
+        timeout(Duration::from_secs(2), async {
+            let pipe_capacity = 2500;
+            let (mut app, peer) = reliable_pair(pipe_capacity, 2, RECEIVE_CAPACITY).await;
+            // Hold one packet back. Completing the gap releases sixteen at once.
+            for sequence in 102..=116 {
+                peer.send(&source_packet(sequence, &[sequence as u8; 1024]))
+                    .await
+                    .unwrap();
+                wait_for_ack(&peer, sequence).await;
+            }
+            STREAM_WRITES.set(0);
+            peer.send(&source_packet(101, &[101; 1024])).await.unwrap();
+            let mut bytes = [0; 16 * 1024];
+            app.read_exact(&mut bytes).await.unwrap();
+            for (sequence, chunk) in (101..=116).zip(bytes.as_chunks::<1024>().0) {
+                assert_eq!(chunk, &[sequence; 1024]);
+            }
+            assert_eq!(STREAM_WRITES.get(), bytes.len().div_ceil(pipe_capacity));
+        })
+        .await
+        .expect("the TLS stream must drain the whole burst");
     }
 
     #[tokio::test]

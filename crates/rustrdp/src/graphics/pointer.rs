@@ -4,6 +4,7 @@ use std::ops::Range;
 use super::{PointerKind, bitmap};
 
 /// A validated, cached RDP cursor with its original alpha and AND/XOR semantics.
+#[derive(PartialEq, Eq)]
 pub struct Shape {
     pub(super) hotspot_x: u16,
     pub(super) hotspot_y: u16,
@@ -15,6 +16,7 @@ pub struct Shape {
     monochrome: bool,
 }
 
+#[derive(PartialEq, Eq)]
 struct Pixel {
     color: [u8; 4],
     and: bool,
@@ -211,16 +213,24 @@ impl Shape {
         })
     }
 
-    /// Render a top-down, straight-alpha BGRA overlay. Only pixels whose AND/XOR
-    /// masks combine with the desktop call `sample`, with cursor-relative coordinates.
-    pub fn render_overlay(&self, mut sample: impl FnMut(u16, u16) -> [u8; 4]) -> Vec<u8> {
-        let mut pixels = Vec::with_capacity(self.pixels.len() * 4);
-        for (i, pixel) in self.pixels.iter().enumerate() {
-            pixels.extend_from_slice(&pixel.overlay(self.alpha, || {
+    /// Yield straight-alpha BGRA pixels in top-down row order. Only pixels whose
+    /// AND/XOR masks combine with the desktop sample it, in cursor-relative coordinates.
+    pub fn overlay_pixels(
+        &self,
+        mut sample: impl FnMut(u16, u16) -> [u8; 4],
+    ) -> impl ExactSizeIterator<Item = [u8; 4]> {
+        self.pixels.iter().enumerate().map(move |(i, pixel)| {
+            pixel.overlay(self.alpha, || {
                 sample((i % self.width) as u16, (i / self.width) as u16)
-            }));
-        }
-        pixels
+            })
+        })
+    }
+
+    /// Render the pixels from [`Self::overlay_pixels`] into a packed BGRA buffer.
+    pub fn render_overlay(&self, sample: impl FnMut(u16, u16) -> [u8; 4]) -> Vec<u8> {
+        self.overlay_pixels(sample)
+            .collect::<Vec<_>>()
+            .into_flattened()
     }
 
     /// Convert a cursor-sized, top-down BGRA background into a straight-alpha overlay.
@@ -404,6 +414,21 @@ mod tests {
             pixels,
             [1, 2, 3, 255, 0x0f, 0, 0xd5, 255, 0, 0, 0, 0, 7, 8, 9, 255]
         );
+    }
+
+    #[test]
+    fn overlay_samples_the_desktop_as_the_destination_consumes_pixels() {
+        let shape = decoded_pixel(false, true, [0xff, 0x0f, 0x80, 255]);
+        let samples = std::cell::Cell::new(0);
+        let mut overlay = shape.overlay_pixels(|x, y| {
+            assert_eq!((x, y), (0, 0));
+            samples.set(samples.get() + 1);
+            [0xf0, 0x0f, 0x55, 255]
+        });
+        assert_eq!(samples.get(), 0);
+        assert_eq!(overlay.next(), Some([0x0f, 0, 0xd5, 255]));
+        assert_eq!(overlay.next(), None);
+        assert_eq!(samples.get(), 1);
     }
 
     #[test]

@@ -49,9 +49,6 @@ pub(super) fn decode(
                     right: (left + 64).min(usize::from(rect.right)) as u16,
                     bottom: (top + 64).min(usize::from(rect.bottom)) as u16,
                 };
-                if regions.is_empty() {
-                    put_tile(surface, tile, left, top, pixels, copy_rgb)?;
-                }
                 for region in regions {
                     let region = Rect {
                         left: rect.left.saturating_add(region.left),
@@ -110,10 +107,7 @@ pub(super) fn decode(
                 }
             }
             // Alpha leaves desktop RGB intact (MS-RDPEGFX 3.3.5.1).
-            // At presentation only previously overwritten pixels need restoring.
-            if let Some(mapping) = &mut surface.mapping {
-                mapping.pending = true;
-            }
+            surface.refresh_mapping();
         }
         _ => return Err(Error::Unsupported("graphics bitmap codec")),
     }
@@ -138,7 +132,7 @@ pub(super) fn put_tile(
     left: usize,
     top: usize,
     pixels: &[u8],
-    copy_row: impl Fn(&mut [u8], &[u8]),
+    copy_pixels: impl Fn(&mut [u8], &[u8]),
 ) -> Result<()> {
     if usize::from(rect.left) < left
         || usize::from(rect.top) < top
@@ -150,7 +144,7 @@ pub(super) fn put_tile(
     }
     if rect.width() > 0 && rect.height() > 0 {
         let source = ((usize::from(rect.top) - top) * 64 + usize::from(rect.left) - left) * 4;
-        surface.put_with(rect, &pixels[source..], 64, copy_row);
+        surface.put_with(rect, &pixels[source..], 64, copy_pixels);
     }
     Ok(())
 }

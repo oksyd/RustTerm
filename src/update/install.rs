@@ -123,13 +123,39 @@ impl Installation {
 
     #[cfg(windows)]
     pub fn restart_portable(&self, config_dir: Option<&Path>) -> Result<()> {
+        let args = config_dir.map_or_else(Vec::new, |path| {
+            vec![
+                std::ffi::OsString::from("--config-dir"),
+                path.as_os_str().to_owned(),
+            ]
+        });
+        self.handoff_portable(Some(&args))
+    }
+
+    /// Apply a prepared update after normal shutdown. The next launch opens the new version.
+    #[cfg(windows)]
+    pub fn apply_portable_on_exit(&self) -> Result<()> {
+        self.handoff_portable(None)
+    }
+
+    #[cfg(windows)]
+    fn handoff_portable(&self, restart_args: Option<&[std::ffi::OsString]>) -> Result<()> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let prepared = pending
-            .as_ref()
-            .context("No verified update is ready to install")?;
-        super::windows::launch(prepared, config_dir)?;
+        let Some(prepared) = pending.take() else {
+            ensure!(
+                restart_args.is_none(),
+                "No verified update is ready to install"
+            );
+            return Ok(());
+        };
+        if let Err(error) =
+            super::windows::launch_directory(prepared.directory.path(), restart_args)
+        {
+            *pending = Some(prepared);
+            return Err(error);
+        }
         // The helper has opened a handle to this process and now owns cleanup.
-        pending.take().unwrap().handoff();
+        prepared.handoff();
         Ok(())
     }
 

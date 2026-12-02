@@ -82,7 +82,7 @@ pub(super) struct Graphics<'a> {
     display_updates: watch::Receiver<bool>,
     clock: FrameClock,
     snapshot: FrameSnapshot,
-    completed: Option<RdpFrame>,
+    completed: Option<CompletedFrame>,
     acknowledgement: Option<rustrdp::FrameToken>,
     sequence: &'a mut u64,
     frames: watch::Sender<Option<Arc<RdpFrame>>>,
@@ -181,13 +181,15 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             .and_then(|device| device.completions.try_recv().ok())
         {
             Incoming::Drive(Some(completed))
+        } else if !self.initial_outputs.is_empty() {
+            // Queue ACKs for frames copied during activation before a buffered
+            // tunnel frame can generate a newer ACK on the same graphics channel.
+            Incoming::Outputs(self.initial_outputs.drain(..).collect())
         } else if let Some((protocol, packet)) = self.startup_tunnels.pop_front() {
             Incoming::Pdu {
                 packet,
                 tunnel: Some(protocol),
             }
-        } else if !self.initial_outputs.is_empty() {
-            Incoming::Outputs(self.initial_outputs.drain(..).collect())
         } else if self.config.remote_app.is_none()
             && let Some(packet) = self.session.set_display_updates(allow_updates)?
         {

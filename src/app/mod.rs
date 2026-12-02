@@ -36,13 +36,32 @@ use gpui::{
 use rustterm::config::{AppPaths, ConfigLock, Connection, LocalConfig, Profile};
 use rustterm::i18n::{set_language, tr};
 use rustterm::trf;
+use rustterm::update::Installation;
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateAction {
+    ApplyPortable,
+    Restart,
+}
+
+impl UpdateAction {
+    fn on_close(portable: bool, restart_requested: bool) -> Option<Self> {
+        if restart_requested {
+            Some(Self::Restart)
+        } else {
+            portable.then_some(Self::ApplyPortable)
+        }
+    }
+}
+
+type ExitUpdate = Rc<RefCell<Option<(UpdateAction, Installation)>>>;
 
 pub struct Startup {
     profile: Profile,
     panes: usize,
     restore: bool,
-    restart: Rc<RefCell<Option<rustterm::update::Installation>>>,
+    exit_update: ExitUpdate,
 }
 
 struct Options {
@@ -205,12 +224,12 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
         }
         profile
     };
-    let restart = Rc::new(RefCell::new(None::<rustterm::update::Installation>));
+    let exit_update = ExitUpdate::default();
     let startup = Startup {
         profile: initial,
         panes: options.panes,
         restore,
-        restart: restart.clone(),
+        exit_update: exit_update.clone(),
     };
     let logs = paths.logs();
     diagnostics::record(&logs, "application-start", 0);
@@ -275,7 +294,12 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
             error = error
         ));
     }
-    if let Some(installation) = restart.borrow_mut().take() {
+    if let Some((action, installation)) = exit_update.take() {
+        if action == UpdateAction::ApplyPortable {
+            #[cfg(windows)]
+            installation.apply_portable_on_exit()?;
+            return Ok(());
+        }
         #[cfg(windows)]
         if installation.is_portable() {
             return installation.restart_portable(restart_directory.as_deref());
@@ -299,6 +323,23 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portable_updates_are_applied_on_quit_and_relaunch_only_on_request() {
+        assert_eq!(
+            UpdateAction::on_close(true, false),
+            Some(UpdateAction::ApplyPortable)
+        );
+        assert_eq!(
+            UpdateAction::on_close(true, true),
+            Some(UpdateAction::Restart)
+        );
+        assert_eq!(UpdateAction::on_close(false, false), None);
+        assert_eq!(
+            UpdateAction::on_close(false, true),
+            Some(UpdateAction::Restart)
+        );
+    }
+
     #[test]
     fn rejects_invalid_options() {
         for args in [

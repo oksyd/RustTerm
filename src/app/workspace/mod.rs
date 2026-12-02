@@ -31,7 +31,7 @@ use crate::app::interaction::WindowState;
 use crate::app::layout::{Axis, DockPanel, PaneNode};
 use crate::app::pane::{Pane, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
-use crate::app::{Startup, diagnostics};
+use crate::app::{ExitUpdate, Startup, UpdateAction, diagnostics};
 use gpui::prelude::*;
 use gpui::{Bounds, Context, Entity, FocusHandle, Pixels, PromptLevel, Subscription, Window};
 use menus::Menu;
@@ -198,10 +198,9 @@ pub struct Workspace {
     recovery: recovery::Recovery,
     palette: palette::Palette,
     updates: Entity<crate::app::updates::Updates>,
-    _updates_subscription: Subscription,
+    updates_subscription: Subscription,
     modal_action_subscription: Option<Subscription>,
-    restart_requested: bool,
-    restart: std::rc::Rc<std::cell::RefCell<Option<rustterm::update::Installation>>>,
+    exit_update: ExitUpdate,
 }
 impl Workspace {
     pub fn new(
@@ -270,10 +269,9 @@ impl Workspace {
         let updates_subscription = cx.observe(&updates, |_, _, cx| cx.notify());
         let mut this = Self {
             updates,
-            _updates_subscription: updates_subscription,
+            updates_subscription,
             modal_action_subscription: None,
-            restart_requested: false,
-            restart: startup.restart.clone(),
+            exit_update: startup.exit_update.clone(),
             config,
             path: paths.config.clone(),
             paths,
@@ -377,15 +375,9 @@ impl Workspace {
         id
     }
     fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.updates.read(cx).prepare_exit() {
-            if self.lock_screen.locked {
-                self.lock_screen.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
-            } else {
-                self.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
-            }
-            cx.notify();
-            return false;
-        }
+        self.confirm_exit(false, window, cx)
+    }
+    fn confirm_exit(&mut self, restart: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.lock_screen.locked {
             return self.close_locked(window, cx);
         }
@@ -425,7 +417,6 @@ impl Workspace {
             {
                 let _ = this.update(cx, |this, _| {
                     this.confirming_close = false;
-                    this.restart_requested = false;
                 });
                 return;
             }
@@ -433,7 +424,6 @@ impl Workspace {
                 .update(cx, |this, cx| {
                     if !permit.is_valid() {
                         this.confirming_close = false;
-                        this.restart_requested = false;
                         cx.notify();
                         return false;
                     }
@@ -510,7 +500,6 @@ impl Workspace {
                 if !confirmed || !permit.is_valid() {
                     let _ = this.update(cx, |this, cx| {
                         this.confirming_close = false;
-                        this.restart_requested = false;
                         this.closing = false;
                         cx.notify();
                     });
@@ -520,13 +509,9 @@ impl Workspace {
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     if permit.is_valid() {
-                        if this.restart_requested {
-                            *this.restart.borrow_mut() = this.updates.read(cx).installation.clone();
-                        }
-                        window.remove_window();
+                        this.finish_exit(restart, window, cx);
                     } else {
                         this.confirming_close = false;
-                        this.restart_requested = false;
                         this.closing = false;
                         cx.notify();
                     }
@@ -535,5 +520,41 @@ impl Workspace {
         })
         .detach();
         false
+    }
+
+    fn finish_exit(&mut self, restart: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.try_finish_exit(restart, window, cx) {
+            return true;
+        }
+        // The install may have started while we were confirming or saving.
+        // Resume this confirmed exit when the updater reports completion.
+        self.confirming_close = true;
+        if self.lock_screen.locked {
+            self.lock_screen.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
+        } else {
+            self.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
+        }
+        self.updates_subscription =
+            cx.observe_in(&self.updates, window, move |this, _, window, cx| {
+                if !this.try_finish_exit(restart, window, cx) {
+                    cx.notify();
+                }
+            });
+        cx.notify();
+        false
+    }
+
+    fn try_finish_exit(&self, restart: bool, window: &mut Window, cx: &Context<Self>) -> bool {
+        let updates = self.updates.read(cx);
+        if !updates.prepare_exit() {
+            return false;
+        }
+        if let Some(installation) = &updates.installation
+            && let Some(action) = UpdateAction::on_close(installation.is_portable(), restart)
+        {
+            *self.exit_update.borrow_mut() = Some((action, installation.clone()));
+        }
+        window.remove_window();
+        true
     }
 }

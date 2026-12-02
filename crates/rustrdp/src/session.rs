@@ -2,7 +2,7 @@
 use crate::{
     AudioEvent, AudioToken, ClientConfig, ClipboardContent, ClipboardFile, ClipboardFileRequest,
     ConnectionInfo, Error, Input, Result,
-    channels::{ChannelEvent, Channels},
+    channels::{ChannelEvent, Channels, LayoutRequest},
     compression::{BulkCompression, BulkDecoder},
     connection::{self, ActivationFinalizer},
     graphics::{Damage, FrameMarker, Graphics, PointerKind},
@@ -776,7 +776,22 @@ impl Session {
 
     /// Request a validated multi-monitor topology, retaining it until server capabilities arrive.
     pub fn monitor_layout(&mut self, monitors: Vec<crate::Monitor>) -> Result<Vec<Event>> {
-        self.channel_operation(|channels| channels.monitor_layout(monitors))
+        self.channel_operation(|channels| {
+            channels.monitor_layout(LayoutRequest::explicit(monitors))
+        })
+    }
+
+    /// Follow the current single-monitor viewport. A server limit is reported
+    /// once for this request. A later capability update can satisfy it unless
+    /// a newer layout has already replaced it.
+    pub fn set_viewport(&mut self, width: u16, height: u16, scale: u32) -> Result<Vec<Event>> {
+        self.channel_operation(|channels| {
+            channels.monitor_layout(LayoutRequest::viewport(width, height, scale))
+        })
+    }
+    /// Withdraw a pending viewport when local display sizing switches to a fixed mode.
+    pub fn cancel_viewport(&mut self) {
+        self.channels.cancel_viewport();
     }
     /// Report whether the requested local microphone stream could be opened.
     pub fn confirm_capture(&mut self, generation: u64, available: bool) -> Result<Vec<Event>> {
@@ -881,9 +896,8 @@ impl Session {
                 #[cfg(feature = "graphics")]
                 ChannelEvent::GraphicsClosed => {
                     self.gfx = None;
-                    self.graphics.cancel_frame();
-                    self.frame_acknowledgements
-                        .reset(self.info.frame_acknowledgements);
+                    self.graphics.close_graphics_channel();
+                    self.frame_acknowledgements.close_graphics_channel();
                 }
             }
         }
@@ -1744,7 +1758,7 @@ mod tests {
         );
     }
 
-    fn fast(updates: &[(u8, &[u8])]) -> Vec<u8> {
+    pub(super) fn fast(updates: &[(u8, &[u8])]) -> Vec<u8> {
         let mut packet = vec![0, 0];
         for (header, data) in updates {
             packet.push(*header);
@@ -1755,7 +1769,7 @@ mod tests {
         packet
     }
 
-    fn surface_marker(action: u16, id: u32) -> Vec<u8> {
+    pub(super) fn surface_marker(action: u16, id: u32) -> Vec<u8> {
         let mut data = 4u16.to_le_bytes().to_vec();
         data.extend_from_slice(&action.to_le_bytes());
         data.extend_from_slice(&id.to_le_bytes());

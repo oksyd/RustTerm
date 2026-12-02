@@ -1,6 +1,6 @@
 //! RDP 8.0 bulk decompression, MS-RDPEGFX 2.2.5 and 3.1.9.1.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::VecDeque};
 
 use crate::{Error, Result, wire::Reader};
 
@@ -8,17 +8,13 @@ const HISTORY_BYTES: usize = 2_500_000;
 const SEGMENT_BYTES: usize = 65_535;
 
 pub(super) struct Decoder {
-    history: Vec<u8>,
-    cursor: usize,
-    available: usize,
+    history: VecDeque<u8>,
 }
 
 impl Decoder {
     pub(super) fn new() -> Self {
         Self {
-            history: Vec::new(),
-            cursor: 0,
-            available: 0,
+            history: VecDeque::new(),
         }
     }
 
@@ -51,7 +47,7 @@ impl Decoder {
         };
         // Commit only complete messages. Current-message matches read directly
         // from output; earlier messages remain in the persistent ring.
-        self.remember(&output);
+        self.remember(&output)?;
         Ok(output)
     }
 
@@ -70,32 +66,36 @@ impl Decoder {
                 return Ok(());
             }
             let output = output.to_mut();
-            grow(output, bytes.len(), ceiling, limit)?;
+            grow(output, bytes.len(), ceiling, limit, 0)?;
             output.extend_from_slice(bytes);
             return Ok(());
         }
         let mut bits = Bits::new(bytes)?;
         let output = output.to_mut();
+        // Literal-heavy segments produce roughly their encoded size. Use only
+        // bytes already received, and reserve only when a valid token needs space.
+        let hint = output.len().saturating_add(bits.data.len()).min(ceiling);
+        let reserve = |output: &mut Vec<u8>, count| grow(output, count, ceiling, limit, hint);
         while bits.position != bits.end {
             match bits.token()? {
                 Token::Literal(value) => {
-                    grow(output, 1, ceiling, limit)?;
+                    reserve(output, 1)?;
                     output.push(value);
                 }
                 Token::Distance(0) => {
                     let count = bits.read(15)? as usize;
                     let raw = bits.aligned_bytes(count)?;
-                    grow(output, count, ceiling, limit)?;
+                    reserve(output, count)?;
                     output.extend_from_slice(raw);
                 }
                 Token::Distance(distance) => {
                     let length = bits.length()?;
                     if distance > HISTORY_BYTES
-                        || distance > self.available.saturating_add(output.len())
+                        || distance > self.history.len().saturating_add(output.len())
                     {
                         return Err(Error::Invalid("ZGFX match distance"));
                     }
-                    grow(output, length, ceiling, limit)?;
+                    reserve(output, length)?;
                     self.copy_match(output, distance, length);
                 }
             }
@@ -106,15 +106,15 @@ impl Decoder {
     fn copy_match(&self, output: &mut Vec<u8>, distance: usize, mut length: usize) {
         if distance > output.len() {
             let previous = distance - output.len();
-            let mut start = (self.cursor + HISTORY_BYTES - previous) % HISTORY_BYTES;
-            let mut count = previous.min(length);
+            let start = self.history.len() - previous;
+            let count = previous.min(length);
+            let end = start + count;
+            let (front, back) = self.history.as_slices();
+            output.extend_from_slice(&front[start.min(front.len())..end.min(front.len())]);
+            output.extend_from_slice(
+                &back[start.saturating_sub(front.len())..end.saturating_sub(front.len())],
+            );
             length -= count;
-            while count != 0 {
-                let copied = count.min(HISTORY_BYTES - start);
-                output.extend_from_slice(&self.history[start..start + copied]);
-                count -= copied;
-                start = 0;
-            }
         }
         if length != 0 {
             let start = output.len() - distance;
@@ -128,27 +128,19 @@ impl Decoder {
         }
     }
 
-    fn remember(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if self.history.is_empty() {
-            self.history.resize(HISTORY_BYTES, 0);
-        }
-        self.available = self
-            .available
-            .saturating_add(bytes.len())
-            .min(HISTORY_BYTES);
-        if bytes.len() >= HISTORY_BYTES {
+    fn remember(&mut self, bytes: &[u8]) -> Result<()> {
+        let bytes = &bytes[bytes.len().saturating_sub(HISTORY_BYTES)..];
+        let combined = self.history.len() + bytes.len();
+        let retained = combined.min(HISTORY_BYTES);
+        if retained > self.history.capacity() {
+            let capacity = retained.max(self.history.capacity() * 2).min(HISTORY_BYTES);
             self.history
-                .copy_from_slice(&bytes[bytes.len() - HISTORY_BYTES..]);
-            self.cursor = 0;
-        } else {
-            let first = bytes.len().min(HISTORY_BYTES - self.cursor);
-            self.history[self.cursor..self.cursor + first].copy_from_slice(&bytes[..first]);
-            self.history[..bytes.len() - first].copy_from_slice(&bytes[first..]);
-            self.cursor = (self.cursor + bytes.len()) % HISTORY_BYTES;
+                .try_reserve_exact(capacity - self.history.len())
+                .map_err(|_| Error::Limit("ZGFX history allocation"))?;
         }
+        self.history.drain(..combined - retained);
+        self.history.extend(bytes);
+        Ok(())
     }
 }
 
@@ -157,6 +149,7 @@ fn grow(
     additional: usize,
     segment_end: usize,
     message_limit: usize,
+    hint: usize,
 ) -> Result<()> {
     let required = output
         .len()
@@ -169,6 +162,7 @@ fn grow(
         // The segment limit bounds decoded bytes. Capacity can serve later
         // segments in the same message without reallocating at each boundary.
         let capacity = required
+            .max(hint)
             .max(output.capacity().saturating_mul(2))
             .min(message_limit);
         output

@@ -25,6 +25,58 @@ pub(super) const DESKTOP_MOUSE_BUTTONS: &[(MouseButton, RdpMouseButton)] = &[
         RdpMouseButton::Forward,
     ),
 ];
+
+#[derive(Debug, PartialEq, Eq)]
+enum EndShortcut {
+    Send,
+    Consume,
+}
+
+fn end_shortcut(
+    event: &KeyDownEvent,
+    end_consumed: &mut bool,
+    pressed_keys: &BTreeSet<u16>,
+) -> Option<EndShortcut> {
+    let key = &event.keystroke;
+    if key.key != "end" {
+        return None;
+    }
+    // RDS maps Ctrl+Alt+End to one secure-attention action. Once triggered,
+    // repeats still belong to that action even if Ctrl or Alt is released first.
+    if *end_consumed {
+        return Some(EndShortcut::Consume);
+    }
+    if key.modifiers != (Modifiers::control() | Modifiers::alt())
+        || alt_gr_text(key).is_some()
+        || event.is_held
+        || pressed_keys.contains(&0xe04f)
+    {
+        return None;
+    }
+    *end_consumed = true;
+    Some(EndShortcut::Send)
+}
+
+fn release_end_shortcut(key: &str, end_consumed: &mut bool) -> bool {
+    key == "end" && std::mem::take(end_consumed)
+}
+
+fn secure_attention_keys(held: &BTreeSet<u16>) -> impl Iterator<Item = (u16, bool)> + use<> {
+    let control = !held.contains(&0x1d) && !held.contains(&0xe01d);
+    let alt = !held.contains(&0x38) && !held.contains(&0xe038);
+    let release_delete = !held.contains(&0xe053);
+    [
+        (0x1d, true, control),
+        (0x38, true, alt),
+        (0xe053, true, true),
+        (0xe053, false, release_delete),
+        (0x38, false, alt),
+        (0x1d, false, control),
+    ]
+    .into_iter()
+    .filter_map(|(key, pressed, send)| send.then_some((key, pressed)))
+}
+
 type ModifierState = (u16, fn(Modifiers) -> bool);
 const MODIFIERS: [ModifierState; 4] = [
     (0x1d, |m| m.control),
@@ -172,6 +224,7 @@ impl RdpView {
             }
         }
         self.pressed_keys.clear();
+        self.consumed_end = false;
         self.pressed_buttons.clear();
         self.wheel_remainder = (0., 0.);
         self.preedit.clear();
@@ -193,6 +246,14 @@ impl RdpView {
             }
         }
         true
+    }
+
+    pub(super) fn send_secure_attention(&mut self, cx: &mut Context<Self>) {
+        for (scancode, pressed) in secure_attention_keys(&self.pressed_keys) {
+            if !self.send(RdpCommand::Key { scancode, pressed }, cx) {
+                break;
+            }
+        }
     }
 
     pub(super) fn modifiers_changed(
@@ -336,6 +397,14 @@ impl RdpView {
         if mods.platform && !self.system_keys_captured() {
             return;
         }
+        if let Some(shortcut) = end_shortcut(event, &mut self.consumed_end, &self.pressed_keys) {
+            if shortcut == EndShortcut::Send && self.sync_modifiers(mods, cx) {
+                self.send_secure_attention(cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if let Some(force_local) = paste {
             self.start_clipboard_action(true, force_local, window, cx);
             window.prevent_default();
@@ -410,7 +479,9 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(scancode) = scancode(&event.keystroke.key)
+        if release_end_shortcut(&event.keystroke.key, &mut self.consumed_end) {
+            cx.stop_propagation();
+        } else if let Some(scancode) = scancode(&event.keystroke.key)
             && self.pressed_keys.remove(&scancode)
         {
             self.send(
@@ -1351,7 +1422,9 @@ pub(super) fn key_scancode(key: &Keystroke, physical: Modifiers) -> Option<(u16,
             let character = text.as_bytes()[0];
             let shifted =
                 character.is_ascii_uppercase() || b"~!@#$%^&*()_+{}|:\"<>?".contains(&character);
-            character != b' ' && shifted != modifiers.shift
+            // GPUI names keypad operators (e.g. "add"); their symbols do
+            // not require the Shift combination used on the main keyboard.
+            key.key.len() == 1 && character != b' ' && shifted != modifiers.shift
         })
     {
         return None;
@@ -1415,6 +1488,8 @@ fn scancode(key: &str) -> Option<u16> {
         "," | "<" => 0x33,
         "." | ">" => 0x34,
         "/" | "?" => 0x35,
+        "divide" => 0xe035,
+        "multiply" => 0x37,
         "alt" => 0x38,
         "space" | " " => 0x39,
         "capslock" => 0x3a,
@@ -1430,8 +1505,22 @@ fn scancode(key: &str) -> Option<u16> {
         "f10" => 0x44,
         "numlock" => 0x45,
         "scrolllock" => 0x46,
+        "subtract" => 0x4a,
+        "add" => 0x4e,
         "f11" => 0x57,
         "f12" => 0x58,
+        "f13" => 0x64,
+        "f14" => 0x65,
+        "f15" => 0x66,
+        "f16" => 0x67,
+        "f17" => 0x68,
+        "f18" => 0x69,
+        "f19" => 0x6a,
+        "f20" => 0x6b,
+        "f21" => 0x6c,
+        "f22" => 0x6d,
+        "f23" => 0x6e,
+        "f24" => 0x76,
         "home" => 0xe047,
         "up" => 0xe048,
         "pageup" => 0xe049,
@@ -1445,6 +1534,8 @@ fn scancode(key: &str) -> Option<u16> {
         "printscreen" => 0xe037,
         "super" | "cmd" => 0xe05b,
         "menu" => 0xe05d,
+        "forward" => 0xe069,
+        "back" => 0xe06a,
         _ => return None,
     })
 }
@@ -1463,6 +1554,90 @@ fn is_x11() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_security_shortcut_triggers_once_and_keeps_ordinary_end_input() {
+        let ctrl_alt = Modifiers::control() | Modifiers::alt();
+        let down = |key: &str, modifiers, is_held| KeyDownEvent {
+            keystroke: Keystroke {
+                key: key.into(),
+                key_char: None,
+                modifiers,
+            },
+            is_held,
+        };
+        let mut consumed = false;
+        let held = BTreeSet::new();
+        assert_eq!(
+            end_shortcut(&down("end", ctrl_alt, false), &mut consumed, &held),
+            Some(EndShortcut::Send)
+        );
+        for (mods, repeat) in [
+            (ctrl_alt, true),
+            (Modifiers::default(), true),
+            (Modifiers::default(), false),
+        ] {
+            assert_eq!(
+                end_shortcut(&down("end", mods, repeat), &mut consumed, &held),
+                Some(EndShortcut::Consume)
+            );
+        }
+        assert!(!release_end_shortcut("control", &mut consumed));
+        assert!(!release_end_shortcut("alt", &mut consumed));
+        assert!(release_end_shortcut("end", &mut consumed));
+        assert!(!release_end_shortcut("end", &mut consumed));
+        for (key, mods) in [
+            ("end", Modifiers::default()),
+            ("end", ctrl_alt | Modifiers::shift()),
+            ("end", ctrl_alt | Modifiers::super_key()),
+            ("1", ctrl_alt),
+            ("delete", ctrl_alt),
+        ] {
+            assert_eq!(
+                end_shortcut(&down(key, mods, false), &mut consumed, &held),
+                None
+            );
+        }
+        let mut text = down("end", ctrl_alt, false);
+        text.keystroke.key_char = Some("@".into());
+        assert_eq!(end_shortcut(&text, &mut consumed, &held), None);
+        let end_held = BTreeSet::from([0xe04f]);
+        for repeat in [true, false] {
+            assert_eq!(
+                end_shortcut(&down("end", ctrl_alt, repeat), &mut consumed, &end_held),
+                None
+            );
+        }
+        assert_eq!(
+            end_shortcut(&down("end", ctrl_alt, false), &mut consumed, &held),
+            Some(EndShortcut::Send)
+        );
+    }
+
+    #[test]
+    fn menu_and_keyboard_send_the_security_sequence_without_releasing_physical_keys() {
+        assert_eq!(
+            secure_attention_keys(&BTreeSet::new()).collect::<Vec<_>>(),
+            [
+                (0x1d, true),
+                (0x38, true),
+                (0xe053, true),
+                (0xe053, false),
+                (0x38, false),
+                (0x1d, false)
+            ],
+        );
+        for modifiers in [[0x1d, 0x38], [0xe01d, 0xe038]] {
+            assert_eq!(
+                secure_attention_keys(&BTreeSet::from(modifiers)).collect::<Vec<_>>(),
+                [(0xe053, true), (0xe053, false)],
+            );
+        }
+        assert_eq!(
+            secure_attention_keys(&BTreeSet::from([0x1d, 0xe053])).collect::<Vec<_>>(),
+            [(0x38, true), (0xe053, true), (0x38, false)],
+        );
+    }
 
     #[test]
     fn desktop_listens_for_both_navigation_buttons() {
@@ -1749,6 +1924,69 @@ mod tests {
     }
 
     #[test]
+    fn extended_function_and_navigation_keys_reach_the_remote_keyboard() {
+        let plain = Modifiers::default();
+        for (name, code) in [
+            ("f13", 0x64),
+            ("f14", 0x65),
+            ("f15", 0x66),
+            ("f16", 0x67),
+            ("f17", 0x68),
+            ("f18", 0x69),
+            ("f19", 0x6a),
+            ("f20", 0x6b),
+            ("f21", 0x6c),
+            ("f22", 0x6d),
+            ("f23", 0x6e),
+            ("f24", 0x76),
+            ("back", 0xe06a),
+            ("forward", 0xe069),
+        ] {
+            for modifiers in [plain, Modifiers::control() | Modifiers::shift()] {
+                let key = Keystroke {
+                    key: name.into(),
+                    key_char: None,
+                    modifiers,
+                };
+                assert_eq!(
+                    key_scancode(&key, modifiers),
+                    Some((code, modifiers)),
+                    "{name}"
+                );
+                assert_eq!(scancode(&key.key), Some(code));
+            }
+        }
+    }
+
+    #[test]
+    fn named_keypad_operators_reach_the_remote_keyboard_without_a_synthetic_shift() {
+        for (name, text, code) in [
+            ("divide", "/", 0xe035),
+            ("multiply", "*", 0x37),
+            ("subtract", "-", 0x4a),
+            ("add", "+", 0x4e),
+        ] {
+            for modifiers in [
+                Modifiers::default(),
+                Modifiers::shift(),
+                Modifiers::control(),
+            ] {
+                let key = Keystroke {
+                    key: name.into(),
+                    key_char: Some(text.into()),
+                    modifiers,
+                };
+                assert_eq!(
+                    key_scancode(&key, modifiers),
+                    Some((code, modifiers)),
+                    "{name}"
+                );
+                assert_eq!(scancode(&key.key), Some(code));
+            }
+        }
+    }
+
+    #[test]
     fn english_typing_reaches_remote_ime_as_keys_including_candidate_selection() {
         let plain = Modifiers::default();
         for (key, text, code) in [
@@ -1824,6 +2062,7 @@ mod tests {
             ("n", "你"),
             ("q", "ๆ"),
             ("eacute", "é"),
+            ("multiply", "×"),
             ("a", "A"),
             ("a", "abc"),
             ("!", "!"),

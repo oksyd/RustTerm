@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use rustrdp::graphics::Damage;
 use tokio::time::Instant;
@@ -8,6 +11,7 @@ use super::{RDP_TILE_SIZE, RdpError, RdpFrame, RdpTile, Result};
 #[cfg(test)]
 thread_local! {
     static COMPARED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COPIED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TILE_INTERSECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -48,7 +52,9 @@ impl FrameClock {
         // A local software-pointer redraw must not consume the server frame's
         // rate allowance. GPUI still coalesces publications at display refresh.
         if !self.graphics_pending {
-            self.deadline = Some(self.next_graphics.map_or(now, |next| now.max(next)));
+            // A late frame is due immediately but still occupies its scheduled
+            // slot. After an idle gap, published() starts a fresh interval.
+            self.deadline = Some(self.next_graphics.unwrap_or(now));
             self.graphics_pending = true;
         }
     }
@@ -89,8 +95,21 @@ pub(super) struct FrameSnapshot {
     hide_local_pointer: bool,
     separate_pointer: bool,
     tiles: Vec<Arc<RdpTile>>,
-    copied: Vec<bool>,
+    published: Weak<RdpFrame>,
+    copied: Vec<Option<CopyExtent>>,
     audit: Option<SnapshotAudit>,
+}
+
+/// The working snapshot already owns the pixels at END. The protocol decoder
+/// writes to a separate framebuffer until the next capture or publication.
+pub(super) struct CompletedFrame {
+    pub acknowledgement: Option<rustrdp::FrameToken>,
+}
+
+#[derive(Clone, Copy)]
+enum CopyExtent {
+    Region,
+    Tile,
 }
 
 #[derive(Default)]
@@ -121,45 +140,68 @@ impl FrameSnapshot {
         self.audit.as_mut().map(std::mem::take)
     }
 
+    pub fn record_publication(&mut self, frame: &Arc<RdpFrame>) {
+        if self.separate_pointer {
+            self.published = Arc::downgrade(frame);
+        }
+    }
+
+    /// Only coalesced updates can restore a previously published set of tiles.
+    pub fn restored_output(&self, receipt: Option<&rustrdp::FrameToken>) -> bool {
+        receipt.is_none_or(|token| !token.requires_presentation())
+            && self.published.upgrade().is_some_and(|frame| {
+                self.size == (frame.width, frame.height)
+                    && self.bits_per_pixel == frame.bits_per_pixel
+                    && self.hide_local_pointer == frame.hide_local_pointer
+                    && self.tiles.len() == frame.tiles.len()
+                    && self
+                        .tiles
+                        .iter()
+                        .zip(&frame.tiles)
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
+            })
+    }
+
     pub fn invalidate(&mut self) {
         self.size = (0, 0);
         self.tiles.clear();
         self.copied.clear();
+        self.published = Weak::new();
     }
 
     pub fn capture(
         &mut self,
         session: &mut rustrdp::Session,
-        completed: Option<RdpFrame>,
-        skip_identical_damage: bool,
+        completed: Option<CompletedFrame>,
+        skip_unchanged_output: bool,
     ) -> Result<Option<RdpFrame>> {
         let graphics = session.graphics();
         let bits_per_pixel = session.info().color_depth();
         let metadata_changed = self.update_metadata(graphics, bits_per_pixel);
         let has_damage = !graphics.damage_regions().is_empty();
-        let mut frame = match completed {
+        let acknowledgement = match completed {
             // END already captured these pixels. Later pointer visibility and
             // RemoteApp window orders can change without desktop damage.
-            Some(mut frame) if !has_damage => {
-                frame.hide_local_pointer = self.hide_local_pointer;
-                frame.bits_per_pixel = self.bits_per_pixel;
-                frame
-            }
+            Some(frame) if !has_damage => frame.acknowledgement,
             completed => {
                 let changed = self.update_graphics(graphics)?;
-                if skip_identical_damage
-                    && has_damage
-                    && completed.is_none()
-                    && !metadata_changed
-                    && !changed
+                if skip_unchanged_output
+                    && match completed {
+                        Some(frame) => self.restored_output(frame.acknowledgement.as_ref()),
+                        None if has_damage => !metadata_changed && !changed,
+                        // A display tick can outlive an order that produced no damage.
+                        // Only skip it if this snapshot is already on the display channel.
+                        None => self.restored_output(None),
+                    }
                 {
                     session.take_graphics_damage();
                     return Ok(None);
                 }
-                self.frame(None)
+                None
             }
         };
         session.take_graphics_damage();
+        let mut frame = self.frame(acknowledgement);
         frame.remote_windows = session.remote_windows();
         Ok(Some(frame))
     }
@@ -167,7 +209,7 @@ impl FrameSnapshot {
     pub fn capture_completed(
         &mut self,
         completed: rustrdp::GraphicsFrame<'_>,
-    ) -> Result<Option<RdpFrame>> {
+    ) -> Result<Option<CompletedFrame>> {
         let graphics = completed.graphics;
         let metadata_changed = self.update_metadata(graphics, completed.bits_per_pixel);
         let pixels_changed = (completed.damage.is_some()
@@ -182,7 +224,9 @@ impl FrameSnapshot {
         {
             return Ok(None);
         }
-        Ok(Some(self.frame(completed.acknowledgement)))
+        Ok(Some(CompletedFrame {
+            acknowledgement: completed.acknowledgement,
+        }))
     }
 
     fn update_metadata(&mut self, graphics: &rustrdp::graphics::Graphics, depth: u16) -> bool {
@@ -205,7 +249,7 @@ impl FrameSnapshot {
         )
     }
 
-    fn frame(&self, acknowledgement: Option<rustrdp::FrameToken>) -> RdpFrame {
+    pub fn frame(&self, acknowledgement: Option<rustrdp::FrameToken>) -> RdpFrame {
         RdpFrame {
             remote_windows: Vec::new(),
             sequence: 0,
@@ -251,7 +295,7 @@ impl FrameSnapshot {
                 }
             }
             self.size = (width, height);
-            self.copied.resize(self.tiles.len(), false);
+            self.copied.resize(self.tiles.len(), None);
             return Ok(true);
         }
         if let Some(audit) = &mut self.audit {
@@ -264,7 +308,10 @@ impl FrameSnapshot {
                     continue;
                 }
                 audit.checked_tiles = audit.checked_tiles.saturating_add(1);
-                if !tile.matches_pixels(width, pixels, tile.bounds()) {
+                if tile
+                    .first_changed_row(width, pixels, tile.bounds())
+                    .is_some()
+                {
                     audit.mismatched_tiles = audit.mismatched_tiles.saturating_add(1);
                 }
             }
@@ -272,7 +319,11 @@ impl FrameSnapshot {
         if damage.is_empty() {
             return Ok(false);
         }
-        self.copied.fill(false);
+        self.copied.fill(None);
+        let published = self
+            .published
+            .upgrade()
+            .filter(|frame| (frame.width, frame.height) == self.size);
         let columns = usize::from(width.div_ceil(RDP_TILE_SIZE));
         let mut updated = false;
         for &region in damage {
@@ -285,13 +336,20 @@ impl FrameSnapshot {
             for y in region.y / RDP_TILE_SIZE..bottom.div_ceil(RDP_TILE_SIZE) {
                 for x in tile_columns.clone() {
                     let index = usize::from(y) * columns + usize::from(x);
-                    let tile = &mut self.tiles[index];
-                    if !self.copied[index]
-                        && let Some(replacement) = tile.capture_change(width, pixels, region)
-                    {
-                        // A replacement includes every change to this tile in this snapshot.
-                        *tile = Arc::new(replacement);
-                        self.copied[index] = true;
+                    let copied = &mut self.copied[index];
+                    if matches!(copied, Some(CopyExtent::Tile)) {
+                        continue;
+                    }
+                    // The first changed region checks the whole tile for a return
+                    // to its published pixels. Later regions only need a patch.
+                    let displayed = published.as_ref().filter(|_| copied.is_none());
+                    if let Some(extent) = self.tiles[index].capture_change(
+                        width,
+                        pixels,
+                        region,
+                        displayed.map(|frame| &frame.tiles[index]),
+                    ) {
+                        *copied = Some(extent);
                         updated = true;
                     }
                 }
@@ -302,12 +360,45 @@ impl FrameSnapshot {
 }
 
 impl RdpTile {
-    fn capture_change(&self, width: u16, pixels: &[u8], region: Damage) -> Option<Self> {
+    fn capture_change(
+        self: &mut Arc<Self>,
+        width: u16,
+        pixels: &[u8],
+        region: Damage,
+        published: Option<&Arc<Self>>,
+    ) -> Option<CopyExtent> {
         let clip = self.intersection(region)?;
-        (!self.matches_pixels(width, pixels, clip)).then(|| Self {
-            pixels: self.read_pixels(width, pixels),
-            ..*self
-        })
+        let changed_row = self.first_changed_row(width, pixels, clip)?;
+        // Several completed frames can share one local publication interval. If
+        // they restore a tile, retain its displayed texture and pixel buffer.
+        if let Some(published) = published
+            && !Arc::ptr_eq(self, published)
+            // This row differs from the working snapshot. Check it first so a
+            // new local change can rule out restoring the tile without scanning it.
+            && published.first_changed_row(width, pixels, changed_row).is_none()
+            && published.first_changed_row(width, pixels, self.bounds()).is_none()
+        {
+            *self = Arc::clone(published);
+        } else if let Some(tile) = Arc::get_mut(self) {
+            // The comparison already verified every row above the first difference.
+            tile.write_region(
+                width,
+                pixels,
+                Damage {
+                    height: clip.height - (changed_row.y - clip.y),
+                    ..changed_row
+                },
+            );
+            if clip != tile.bounds() {
+                return Some(CopyExtent::Region);
+            }
+        } else {
+            *self = Arc::new(Self {
+                pixels: self.read_pixels(width, pixels),
+                ..**self
+            });
+        }
+        Some(CopyExtent::Tile)
     }
 
     fn bounds(&self) -> Damage {
@@ -334,7 +425,12 @@ impl RdpTile {
         })
     }
 
-    fn matches_pixels(&self, desktop_width: u16, pixels: &[u8], region: Damage) -> bool {
+    fn first_changed_row(
+        &self,
+        desktop_width: u16,
+        pixels: &[u8],
+        region: Damage,
+    ) -> Option<Damage> {
         let local = Damage {
             x: region.x - self.x,
             y: region.y - self.y,
@@ -342,10 +438,15 @@ impl RdpTile {
         };
         region_rows(pixels, desktop_width, region)
             .zip(region_rows(&self.pixels, self.width, local))
-            .all(|(source, previous)| {
+            .position(|(source, previous)| {
                 #[cfg(test)]
                 COMPARED_BYTES.set(COMPARED_BYTES.get() + source.len());
-                source == previous
+                source != previous
+            })
+            .map(|row| Damage {
+                y: region.y + row as u16,
+                height: 1,
+                ..region
             })
     }
 
@@ -354,7 +455,20 @@ impl RdpTile {
         for row in region_rows(pixels, desktop_width, self.bounds()) {
             copied.extend_from_slice(row);
         }
+        #[cfg(test)]
+        COPIED_BYTES.update(|n| n + copied.len());
         copied
+    }
+
+    fn write_region(&mut self, desktop_width: u16, pixels: &[u8], region: Damage) {
+        let stride = usize::from(self.width) * 4;
+        let start = usize::from(region.y - self.y) * stride + usize::from(region.x - self.x) * 4;
+        let dest = self.pixels[start..].chunks_mut(stride);
+        for (source, target) in region_rows(pixels, desktop_width, region).zip(dest) {
+            target[..source.len()].copy_from_slice(source);
+            #[cfg(test)]
+            COPIED_BYTES.update(|n| n + source.len());
+        }
     }
 }
 
@@ -503,6 +617,37 @@ mod tests {
     }
 
     #[test]
+    fn one_late_server_frame_does_not_delay_the_next_on_time_frame() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new(INTERVAL, start);
+        clock.graphics_dirty(start);
+        clock.published(start);
+
+        let late = start + INTERVAL + Duration::from_millis(8);
+        clock.graphics_dirty(late);
+        assert!(clock.is_due(late));
+        clock.published(late);
+
+        for tick in 2..5 {
+            let on_time = start + INTERVAL * tick;
+            clock.graphics_dirty(on_time);
+            assert!(
+                clock.is_due(on_time),
+                "an on-time frame inherited an earlier delay"
+            );
+            clock.published(on_time);
+        }
+
+        clock.suspend();
+        let after_idle = start + INTERVAL * 20;
+        clock.graphics_dirty(after_idle);
+        assert!(clock.is_due(after_idle));
+        clock.published(after_idle);
+        clock.graphics_dirty(after_idle);
+        assert_eq!(clock.deadline(), Some(after_idle + INTERVAL));
+    }
+
+    #[test]
     fn late_processing_drops_missed_ticks_without_a_publication_burst() {
         let start = Instant::now();
         let mut clock = FrameClock::new(INTERVAL, start);
@@ -565,6 +710,141 @@ mod tests {
             edge.pixels,
             [&pixels[stride - 4..stride], &pixels[stride * 2 - 4..]].concat()
         );
+    }
+
+    #[test]
+    fn pending_tile_copies_only_later_damage_and_leaves_the_displayed_frame_intact() {
+        let width = RDP_TILE_SIZE + 3;
+        let mut pixels = vec![0; usize::from(width) * 3 * 4];
+        let mut snapshot = FrameSnapshot::default();
+        snapshot.update(width, 3, &pixels, &[]).unwrap();
+        let displayed = snapshot.frame(None);
+        let first = Damage {
+            x: RDP_TILE_SIZE,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let last = Damage {
+            x: width - 1,
+            y: 2,
+            ..first
+        };
+        pixels[usize::from(first.x) * 4] = 42;
+        snapshot.update(width, 3, &pixels, &[first]).unwrap();
+
+        pixels[usize::from(first.x) * 4] = 70;
+        pixels[usize::from(2 * width + last.x) * 4] = 90;
+        COPIED_BYTES.set(0);
+        assert!(snapshot.update(width, 3, &pixels, &[first, last]).unwrap());
+        let latest = snapshot.frame(None);
+        assert!(Arc::ptr_eq(&displayed.tiles[0], &latest.tiles[0]));
+        assert_eq!(&displayed.tiles[1].pixels, &[0; 36]);
+        assert_eq!(latest.tiles[1].pixels[0], 70);
+        assert_eq!(latest.tiles[1].pixels[32], 90);
+        assert_eq!(COPIED_BYTES.get(), 8);
+    }
+
+    #[test]
+    fn coalesced_sparse_changes_rule_out_the_displayed_tile_at_the_changed_row() {
+        let side = RDP_TILE_SIZE;
+        let mut pixels = vec![0; usize::from(side).pow(2) * 4];
+        let mut snapshot = FrameSnapshot::default().with_separate_pointer(true);
+        snapshot.update(side, side, &pixels, &[]).unwrap();
+        let displayed = Arc::new(snapshot.frame(None));
+        snapshot.record_publication(&displayed);
+        let right = Damage {
+            x: side - 1,
+            y: side - 1,
+            width: 1,
+            height: 1,
+        };
+        let left = Damage {
+            x: right.x - 1,
+            ..right
+        };
+        let end = pixels.len();
+        pixels[end - 8] = 1;
+        snapshot.update(side, side, &pixels, &[left]).unwrap();
+        pixels[end - 4] = 2;
+        COMPARED_BYTES.set(0);
+        snapshot.update(side, side, &pixels, &[right]).unwrap();
+        assert_eq!(
+            &snapshot.tiles[0].pixels[end - 8..],
+            &[1, 0, 0, 0, 2, 0, 0, 0]
+        );
+        assert_eq!(COMPARED_BYTES.get(), 8);
+        // A damage rectangle may start on a row that was repainted identically.
+        pixels[end - 4] = 3;
+        COMPARED_BYTES.set(0);
+        let strip = Damage {
+            y: right.y - 1,
+            height: 2,
+            ..right
+        };
+        snapshot.update(side, side, &pixels, &[strip]).unwrap();
+        assert_eq!(COMPARED_BYTES.get(), 12);
+
+        // Restoring one pixel still leaves the previous change on screen.
+        pixels[end - 4] = 0;
+        snapshot.update(side, side, &pixels, &[right]).unwrap();
+        assert_eq!(snapshot.tiles[0].pixels[end - 8], 1);
+        pixels[end - 8] = 0;
+        snapshot.update(side, side, &pixels, &[left]).unwrap();
+        assert!(Arc::ptr_eq(&snapshot.tiles[0], &displayed.tiles[0]));
+    }
+
+    #[test]
+    fn pending_desktop_tile_skips_unchanged_rows_before_the_first_difference() {
+        let side = RDP_TILE_SIZE;
+        let tile = Damage {
+            x: 0,
+            y: 0,
+            width: side,
+            height: side,
+        };
+        let mut pixels = vec![0; usize::from(side).pow(2) * 4];
+        let mut snapshot = FrameSnapshot::default().with_separate_pointer(true);
+        snapshot.update(side, side, &pixels, &[]).unwrap();
+        let displayed = Arc::new(snapshot.frame(None));
+        snapshot.record_publication(&displayed);
+
+        pixels[0] = 11;
+        snapshot.update(side, side, &pixels, &[tile]).unwrap();
+        let last = pixels.len() - 4;
+        pixels[last] = 99;
+        COPIED_BYTES.set(0);
+        assert!(snapshot.update(side, side, &pixels, &[tile]).unwrap());
+        assert_eq!(snapshot.tiles[0].pixels, pixels);
+        assert_eq!(displayed.tiles[0].pixels[0], 0);
+        assert_eq!(displayed.tiles[0].pixels[last], 0);
+        assert_eq!(COPIED_BYTES.get(), usize::from(side) * 4);
+
+        // With a partial-width rectangle the following rows and a disjoint
+        // update in the same tile must both reach the snapshot.
+        let corner = Damage {
+            x: side - 3,
+            y: side - 5,
+            width: 3,
+            height: 5,
+        };
+        pixels[last - usize::from(side) * 4] = 100;
+        pixels[last] = 101;
+        pixels[4] = 12;
+        let other = Damage {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        COPIED_BYTES.set(0);
+        assert!(
+            snapshot
+                .update(side, side, &pixels, &[corner, other])
+                .unwrap()
+        );
+        assert_eq!(snapshot.tiles[0].pixels, pixels);
+        assert_eq!(COPIED_BYTES.get(), 2 * 3 * 4 + 4);
     }
 
     #[test]
@@ -743,6 +1023,7 @@ mod tests {
                     acknowledgement: None,
                 })
                 .unwrap()
+                .map(|completed| snapshot.frame(completed.acknowledgement))
         };
         let frame = capture(&session).expect("updated desktop color depth");
         assert_eq!(frame.bits_per_pixel, changed_depth);

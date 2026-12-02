@@ -82,6 +82,13 @@ struct PresentedSurface {
     overwritten: DamageRegions,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenFrame {
+    Surface(u32),
+    #[cfg(feature = "graphics")]
+    Pipeline(u32),
+}
+
 /// A top-down, packed BGRA desktop, with optional software pointer composition.
 ///
 /// Obtain this read-only view from [`crate::Session::graphics`]. Its dimensions
@@ -94,13 +101,15 @@ pub struct Graphics {
     limits: Limits,
     pixels: Vec<u8>,
     damage: DamageRegions,
-    frame: Option<u32>,
+    frame: Option<OpenFrame>,
     palette: [[u8; 4]; 256],
     indices: Option<Vec<u16>>,
     #[cfg(feature = "graphics")]
     presented_surfaces: Vec<PresentedSurface>,
     #[cfg(all(test, feature = "graphics"))]
     pub(crate) composed_pixels: usize,
+    #[cfg(all(test, feature = "graphics"))]
+    pub(crate) composed_spans: usize,
     pointer: Pointer,
     pointer_x: u16,
     pointer_y: u16,
@@ -113,11 +122,13 @@ pub struct Graphics {
 
 impl Graphics {
     pub(crate) fn new(width: u16, height: u16, limits: Limits) -> Result<Self> {
+        let mut pixels = Vec::new();
+        reset_framebuffer(&mut pixels, width, height, limits)?;
         Ok(Self {
             width,
             height,
             limits,
-            pixels: framebuffer(width, height, limits)?,
+            pixels,
             damage: DamageRegions::desktop(width, height),
             frame: None,
             palette: [[0, 0, 0, 255]; 256],
@@ -126,6 +137,8 @@ impl Graphics {
             presented_surfaces: Vec::new(),
             #[cfg(all(test, feature = "graphics"))]
             composed_pixels: 0,
+            #[cfg(all(test, feature = "graphics"))]
+            composed_spans: 0,
             pointer: Pointer::Default,
             pointer_x: 0,
             pointer_y: 0,
@@ -138,10 +151,9 @@ impl Graphics {
     }
 
     pub(crate) fn resize(&mut self, width: u16, height: u16) -> Result<()> {
-        let pixels = framebuffer(width, height, self.limits)?;
+        reset_framebuffer(&mut self.pixels, width, height, self.limits)?;
         self.width = width;
         self.height = height;
-        self.pixels = pixels;
         self.frame = None;
         self.damage = DamageRegions::desktop(width, height);
         self.indices = None;
@@ -232,17 +244,25 @@ impl Graphics {
     }
 
     #[cfg(feature = "graphics")]
+    pub(crate) fn close_graphics_channel(&mut self) {
+        if matches!(self.frame, Some(OpenFrame::Pipeline(_))) {
+            self.frame = None;
+        }
+        self.presented_surfaces.clear();
+    }
+
+    #[cfg(feature = "graphics")]
     pub(crate) fn begin_frame(&mut self, id: u32) -> Result<()> {
         if self.frame.is_some() {
             return Err(Error::Invalid("overlapping graphics frames"));
         }
-        self.frame = Some(id);
+        self.frame = Some(OpenFrame::Pipeline(id));
         Ok(())
     }
 
     #[cfg(feature = "graphics")]
     pub(crate) fn end_frame(&mut self, id: u32) -> Result<()> {
-        if self.frame != Some(id) {
+        if self.frame != Some(OpenFrame::Pipeline(id)) {
             return Err(Error::Invalid("graphics frame identifier"));
         }
         self.frame = None;
@@ -341,32 +361,32 @@ impl Graphics {
         }
         self.restore_pointer();
         let desktop_width = usize::from(self.width);
+        let surface_width = bounds.width();
         for rect in regions {
             let x = origin.0 + usize::from(rect.left);
             let y = origin.1 + usize::from(rect.top);
             let width = rect.width();
             let height = rect.height();
-            #[cfg(test)]
-            {
-                self.composed_pixels += width * height;
-            }
-            for row in 0..height {
-                let source =
-                    (usize::from(rect.top) + row) * bounds.width() + usize::from(rect.left);
-                let destination = (y + row) * desktop_width + x;
-                self.pixels[destination * 4..(destination + width) * 4]
-                    .copy_from_slice(&pixels[source * 4..(source + width) * 4]);
-                // Output surfaces are composited onto an opaque desktop. Alpha is
-                // retained in the pipeline surface/cache for subsequent operations.
-                for alpha in self.pixels[destination * 4..(destination + width) * 4]
-                    .iter_mut()
-                    .skip(3)
-                    .step_by(4)
+            // Consecutive scanlines are contiguous in both buffers only at full width.
+            let (spans, span_len) = if width == surface_width && width == desktop_width {
+                (1, width * height)
+            } else {
+                (height, width)
+            };
+            for row in 0..spans {
+                #[cfg(test)]
                 {
-                    *alpha = 255;
+                    self.composed_spans += 1;
+                    self.composed_pixels += span_len;
                 }
+                let source = (usize::from(rect.top) + row) * surface_width + usize::from(rect.left);
+                let destination = (y + row) * desktop_width + x;
+                copy_opaque_pixels(
+                    &mut self.pixels.as_chunks_mut::<4>().0[destination..destination + span_len],
+                    &pixels.as_chunks::<4>().0[source..source + span_len],
+                );
                 if let Some(indices) = &mut self.indices {
-                    indices[destination..destination + width].fill(256);
+                    indices[destination..destination + span_len].fill(256);
                 }
             }
             let area = Damage {
@@ -564,32 +584,35 @@ impl Graphics {
             }
             PointerKind::Color | PointerKind::New | PointerKind::Large => {
                 let (index, shape) = Shape::decode(kind, data, self.limits, &self.palette)?;
-                let previous_size = self
-                    .pointer_cache
-                    .get(&index)
-                    .map_or(0, |shape| shape.bytes());
-                let cache_bytes = (self.pointer_cache_bytes - previous_size)
-                    .checked_add(shape.bytes())
-                    .filter(|size| *size <= self.limits.max_bitmap_bytes)
-                    .ok_or(Error::Limit("pointer cache allocation"))?;
-                let shape = Arc::new(shape);
-                self.pointer_cache.insert(index, Arc::clone(&shape));
-                self.pointer_cache_bytes = cache_bytes;
-                Pointer::Custom(shape)
+                Pointer::Custom(self.cache_pointer(index, shape)?)
             }
         };
-        let unchanged = match (&self.pointer, &pointer) {
-            (Pointer::Default, Pointer::Default) | (Pointer::Hidden, Pointer::Hidden) => true,
-            (Pointer::Custom(current), Pointer::Custom(next)) => Arc::ptr_eq(current, next),
-            _ => false,
-        };
-        if unchanged {
+        if self.pointer == pointer {
             return Ok(false);
         }
         self.restore_pointer();
         self.pointer = pointer;
         self.draw_pointer();
         Ok(self.pointer_composition)
+    }
+
+    fn cache_pointer(&mut self, index: u16, shape: Shape) -> Result<Arc<Shape>> {
+        let previous = self.pointer_cache.get(&index);
+        // Compare decoded shapes so indexed colors reflect the current palette.
+        if let Some(cached) = previous
+            && **cached == shape
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let previous_size = previous.map_or(0, |shape| shape.bytes());
+        let cache_bytes = (self.pointer_cache_bytes - previous_size)
+            .checked_add(shape.bytes())
+            .filter(|size| *size <= self.limits.max_bitmap_bytes)
+            .ok_or(Error::Limit("pointer cache allocation"))?;
+        let shape = Arc::new(shape);
+        self.pointer_cache.insert(index, Arc::clone(&shape));
+        self.pointer_cache_bytes = cache_bytes;
+        Ok(shape)
     }
 
     pub(crate) fn move_pointer(&mut self, x: u16, y: u16) -> Result<bool> {
@@ -664,24 +687,35 @@ impl Graphics {
     }
 }
 
-fn framebuffer(width: u16, height: u16, limits: Limits) -> Result<Vec<u8>> {
-    let bytes = limits.frame_bytes(width, height)?;
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(bytes)
-        .map_err(|_| Error::Limit("framebuffer allocation"))?;
-    pixels.resize(bytes, 0);
-    for alpha in pixels.iter_mut().skip(3).step_by(4) {
-        *alpha = 255;
+// The displayed desktop is opaque; leave the pipeline's source alpha intact.
+fn copy_opaque_pixels(target: &mut [[u8; 4]], source: &[[u8; 4]]) {
+    for (pixel, &bgra) in target.iter_mut().zip(source) {
+        *pixel = (u32::from_le_bytes(bgra) | 0xff00_0000).to_le_bytes();
     }
-    Ok(pixels)
+}
+
+fn reset_framebuffer(pixels: &mut Vec<u8>, width: u16, height: u16, limits: Limits) -> Result<()> {
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    let bytes = limits.frame_bytes(width, height)?;
+    if pixels.len() == bytes {
+        pixels.as_chunks_mut::<4>().0.fill(BLACK);
+    } else {
+        let count = bytes / 4;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Limit("framebuffer allocation"))?;
+        buffer.resize(count, BLACK);
+        *pixels = buffer.into_flattened();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn bitmap(
+    pub(super) fn bitmap(
         left: u16,
         top: u16,
         width: u16,
@@ -726,6 +760,48 @@ mod tests {
         update.extend_from_slice(xor);
         update.extend_from_slice(and);
         update
+    }
+
+    #[test]
+    fn resetting_equal_pixel_counts_reuses_storage_and_clears_the_desktop() {
+        let limits = Limits {
+            max_width: 4,
+            ..Limits::default()
+        };
+        let mut graphics = Graphics::new(4, 2, limits).unwrap();
+        let buffer = graphics.pixels().as_ptr();
+        for (width, height) in [(4, 2), (2, 4)] {
+            graphics.take_damage();
+            graphics
+                .bitmap_update(&bitmap(1, 1, 1, 1, 24, 0, &[5, 9, 20, 0]))
+                .unwrap();
+            graphics.resize(width, height).unwrap();
+            assert_eq!(graphics.pixels().as_ptr(), buffer);
+            assert_eq!((graphics.width(), graphics.height()), (width, height));
+            assert!(
+                graphics
+                    .pixels()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [0, 0, 0, 255])
+            );
+            assert_eq!(
+                graphics.take_damage(),
+                Some(Damage {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height
+                })
+            );
+        }
+        graphics
+            .bitmap_update(&bitmap(0, 0, 1, 1, 24, 0, &[5, 9, 20, 0]))
+            .unwrap();
+        assert!(graphics.resize(8, 1).is_err());
+        assert_eq!((graphics.width(), graphics.height()), (2, 4));
+        assert_eq!(&graphics.pixels()[..4], &[5, 9, 20, 255]);
     }
 
     #[test]
@@ -1122,6 +1198,67 @@ mod tests {
         assert_eq!(graphics.pixels(), &[254, 253, 252, 255]);
         graphics.move_pointer(2, 0).unwrap();
         assert_eq!(graphics.pixels(), &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn repeated_pointer_definitions_keep_the_displayed_cursor_and_can_reselect_it() {
+        let xor = [1, 2, 3, 4, 5, 6];
+        let definition = color_pointer(0, 2, &xor, &[0, 0]);
+        for compose in [true, false] {
+            let mut graphics = Graphics::new(3, 1, Limits::default()).unwrap();
+            graphics.set_pointer_composition(compose);
+            graphics.move_pointer(1, 0).unwrap();
+            graphics
+                .pointer_update(PointerKind::Color, &definition)
+                .unwrap();
+            let selected = graphics.pointer();
+            let pixels = graphics.pixels().to_vec();
+            graphics.take_damage();
+            assert!(
+                !graphics
+                    .pointer_update(PointerKind::Color, &definition)
+                    .unwrap()
+            );
+            assert!(graphics.pointer() == selected);
+            assert_eq!(graphics.take_damage(), None);
+            assert_eq!(graphics.pixels(), pixels);
+
+            graphics.pointer_update(PointerKind::Hidden, &[]).unwrap();
+            graphics
+                .pointer_update(PointerKind::Color, &definition)
+                .unwrap();
+            assert!(graphics.pointer() == selected);
+            assert_eq!(graphics.pixels(), pixels);
+
+            let shifted = color_pointer(1, 2, &xor, &[0, 0]);
+            graphics
+                .pointer_update(PointerKind::Color, &shifted)
+                .unwrap();
+            assert!(graphics.pointer() != selected);
+            if compose {
+                assert_eq!(&graphics.pixels()[..8], &[1, 2, 3, 255, 4, 5, 6, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn redefining_an_indexed_cursor_uses_the_current_palette() {
+        let mut graphics = Graphics::new(1, 1, Limits::default()).unwrap();
+        let mut definition = 8u16.to_le_bytes().to_vec();
+        definition.extend(color_pointer(0, 1, &[1, 0], &[0, 0]));
+        graphics
+            .pointer_update(PointerKind::New, &definition)
+            .unwrap();
+        let first = graphics.pointer();
+        assert_eq!(graphics.pixels(), &[0, 0, 0, 255]);
+        graphics
+            .palette_update(&[2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 1, 2, 3])
+            .unwrap();
+        graphics
+            .pointer_update(PointerKind::New, &definition)
+            .unwrap();
+        assert!(graphics.pointer() != first);
+        assert_eq!(graphics.pixels(), &[3, 2, 1, 255]);
     }
 
     #[test]

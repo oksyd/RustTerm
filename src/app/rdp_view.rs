@@ -114,6 +114,43 @@ pub struct DesktopPreview {
     size: (u16, u16),
 }
 
+#[derive(Clone, Copy)]
+enum LastResize {
+    Settled,
+    Requested((u16, u16)),
+    Cancelled,
+}
+
+impl LastResize {
+    fn sent(&mut self, requested: (u16, u16), displayed: (u16, u16)) {
+        // A scale-only update need not change framebuffer dimensions. When
+        // reversing a pending resize, its intermediate size can still arrive.
+        *self = if requested != displayed || matches!(self, Self::Requested(_)) {
+            Self::Requested(requested)
+        } else {
+            Self::Settled
+        };
+    }
+
+    fn observed(&mut self, size: (u16, u16)) {
+        if matches!(*self, Self::Requested(target) if target == size) {
+            *self = Self::Settled;
+        }
+    }
+
+    fn current(self, size: (u16, u16), desktop_scale: u32) -> Option<RdpDesktopLayout> {
+        let size = match self {
+            Self::Settled => size,
+            Self::Requested(size) => size,
+            Self::Cancelled => return None,
+        };
+        Some(RdpDesktopLayout {
+            size,
+            desktop_scale,
+        })
+    }
+}
+
 pub struct RdpView {
     index: usize,
     title: String,
@@ -145,7 +182,7 @@ pub struct RdpView {
     device_scale: f32,
     bounds: Option<Bounds<Pixels>>,
     layout_size: (f32, f32),
-    last_resize: Option<(u16, u16)>,
+    last_resize: LastResize,
     zoom: Zoom,
     pan: (f32, f32),
     restore_pan: Option<(u16, u16)>,
@@ -175,6 +212,7 @@ pub struct RdpView {
     physical_modifiers: Modifiers,
     physical_buttons: Vec<RdpMouseButton>,
     pressed_keys: BTreeSet<u16>,
+    consumed_end: bool,
     pressed_buttons: Vec<RdpMouseButton>,
     wheel_remainder: (f32, f32),
     preedit: String,
@@ -348,7 +386,7 @@ impl RdpView {
             cursor: cursor::CursorOverlay::default(),
             bounds: None,
             layout_size: (0., 0.),
-            last_resize: None,
+            last_resize: LastResize::Settled,
             zoom: launch
                 .view
                 .map(|view| view.mode)
@@ -390,6 +428,7 @@ impl RdpView {
             physical_modifiers: window.modifiers(),
             physical_buttons: Vec::new(),
             pressed_keys: BTreeSet::new(),
+            consumed_end: false,
             pressed_buttons: Vec::new(),
             wheel_remainder: (0., 0.),
             preedit: String::new(),
@@ -839,10 +878,9 @@ impl RdpView {
         {
             return;
         }
-        let current = RdpDesktopLayout {
-            size: self.last_resize.unwrap_or(self.desktop_size),
-            desktop_scale: self.desktop_scale,
-        };
+        let current = self
+            .last_resize
+            .current(self.desktop_size, self.desktop_scale);
         let Some(requested) = resize_request(
             self.connection_layout(),
             self.device_scale,
@@ -862,7 +900,7 @@ impl RdpView {
                     && this.state == State::Connected
                     && this.send(RdpCommand::SetDesktopLayout(requested), cx)
                 {
-                    this.last_resize = Some(requested.size);
+                    this.last_resize.sent(requested.size, this.desktop_size);
                     this.desktop_scale = requested.desktop_scale;
                     this.window_state.record_values(
                         "rdp-resize-requested",
@@ -908,20 +946,21 @@ fn resize_request(
     layout: (f32, f32),
     device_scale: f32,
     configured_scale: Option<u32>,
-    current: RdpDesktopLayout,
+    current: Option<RdpDesktopLayout>,
 ) -> Option<RdpDesktopLayout> {
     let next = RdpDesktopLayout {
         size: resize_dimensions(layout, device_scale)?,
         desktop_scale: resolved_desktop_scale(configured_scale, device_scale),
     };
-    (next != current).then_some(next)
+    (Some(next) != current).then_some(next)
 }
 
 fn resize_dimensions((width, height): (f32, f32), device_scale: f32) -> Option<(u16, u16)> {
     let height = height - ui::PANE_HEADER_HEIGHT;
     (width > 0. && height > 0. && width.is_finite() && height.is_finite()).then(|| {
         let min_scale = (320. / width).max(200. / height);
-        let max_scale = (3840. / width).min(2160. / height);
+        let (max_width, max_height) = RdpConfig::max_monitor_size(height > width);
+        let max_scale = (f32::from(max_width) / width).min(f32::from(max_height) / height);
         let scale = device_scale.max(min_scale).min(max_scale);
         // Only extreme aspect ratios cannot fit both minimums at the same scale.
         (
@@ -963,6 +1002,52 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_layout_follows_server_size_changes_after_the_requested_size_is_displayed() {
+        let mut last = LastResize::Settled;
+        let viewport = (1280., 720. + ui::PANE_HEADER_HEIGHT);
+        let requested = RdpDesktopLayout {
+            size: (1280, 720),
+            desktop_scale: 100,
+        };
+        last.sent(requested.size, (800, 600));
+        for (received, next) in [
+            ((800, 600), None),
+            ((1024, 768), None),
+            (requested.size, None),
+            ((800, 600), Some(requested)),
+        ] {
+            last.observed(received);
+            assert_eq!(
+                resize_request(viewport, 1., None, last.current(received, 100)),
+                next,
+                "received {received:?}"
+            );
+            if let Some(request) = next {
+                last.sent(request.size, received);
+            }
+        }
+        assert_eq!(
+            resize_request(viewport, 1., None, last.current((800, 600), 100)),
+            None
+        );
+    }
+
+    #[test]
+    fn changing_only_dpi_and_reversing_an_in_flight_resize_track_the_displayed_size() {
+        let small = (800, 600);
+        let large = (1280, 720);
+        let mut last = LastResize::Settled;
+        last.sent(small, small);
+        assert_eq!(last.current(large, 150).unwrap().size, large);
+        last.sent(large, small);
+        last.sent(small, small);
+        last.observed(large);
+        assert_eq!(last.current(large, 150).unwrap().size, small);
+        last.observed(small);
+        assert_eq!(last.current(large, 150).unwrap().size, large);
+    }
+
+    #[test]
     fn moving_to_a_different_dpi_monitor_updates_the_layout_at_the_same_pixel_size() {
         let current = RdpDesktopLayout {
             size: (1920, 1080),
@@ -973,9 +1058,21 @@ mod tests {
             desktop_scale: 150,
             ..current
         };
-        assert_eq!(resize_request(viewport, 1.5, None, current), Some(expected));
-        assert_eq!(resize_request(viewport, 1.5, None, expected), None);
-        assert_eq!(resize_request(viewport, 1.5, Some(100), current), None);
+        assert_eq!(
+            resize_request(viewport, 1.5, None, Some(current)),
+            Some(expected)
+        );
+        assert_eq!(resize_request(viewport, 1.5, None, Some(expected)), None);
+        assert_eq!(
+            resize_request(viewport, 1.5, Some(100), Some(current)),
+            None
+        );
+        let after_cancellation =
+            LastResize::Cancelled.current(expected.size, expected.desktop_scale);
+        assert_eq!(
+            resize_request(viewport, 1.5, None, after_cancellation),
+            Some(expected)
+        );
     }
 
     #[test]

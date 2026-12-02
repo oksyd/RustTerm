@@ -3,7 +3,7 @@ mod worker;
 
 use super::downloads::{Completed as DownloadCompleted, Downloads, Next as DownloadNext};
 use super::file_transfer::{Completed as FileCompleted, Transfers};
-use super::frames::{FrameClock, FrameSnapshot};
+use super::frames::{CompletedFrame, FrameClock, FrameSnapshot};
 use super::{
     tls,
     transport::{
@@ -613,7 +613,7 @@ async fn nla(
             break;
         }
         let bytes = Zeroizing::new(framed.read_credssp().await?);
-        request = decode_credssp_reply(&bytes)?;
+        request = decode_credssp_reply(&bytes, &reply)?;
     }
     if protocol == SecurityProtocol::HybridEx {
         let bytes = framed.read_early_auth().await?;
@@ -622,14 +622,27 @@ async fn nla(
     Ok(())
 }
 
-fn decode_credssp_reply(bytes: &[u8]) -> Result<sspi::credssp::TsRequest> {
-    let reply = sspi::credssp::TsRequest::from_buffer(bytes).map_err(|_| {
-        der_credssp_error(bytes)
-            .map(|code| RdpError::CredSspStatus(sspi::credssp::NStatusCode(code)))
-            .unwrap_or(RdpError::Protocol("CredSSP TSRequest"))
-    })?;
-    reply.check_error()?;
-    Ok(reply)
+fn decode_credssp_reply(
+    bytes: &[u8],
+    sent: &sspi::credssp::TsRequest,
+) -> Result<sspi::credssp::TsRequest> {
+    use sspi::credssp::{NStatusCode, TsRequest};
+    let status = match TsRequest::from_buffer(bytes) {
+        Ok(reply) => match reply.error_code {
+            Some(code) if code != NStatusCode::SUCCESS => code,
+            _ => return Ok(reply),
+        },
+        Err(_) => {
+            NStatusCode(der_credssp_error(bytes).ok_or(RdpError::Protocol("CredSSP TSRequest"))?)
+        }
+    };
+    // MS-CSSP 3.1.5: with NTLM, pubKeyAuth accompanies the client's
+    // AUTHENTICATE_MESSAGE. Earlier rejections precede password verification.
+    Err(if sent.pub_key_auth.is_some() {
+        RdpError::CredSspStatus(status)
+    } else {
+        RdpError::CredSspNegotiation(status)
+    })
 }
 
 // SSPI 0.23 accepts a four-octet NTSTATUS but cannot read the five-octet
@@ -726,6 +739,7 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
         RdpCommand::PasteRemote => Input::Paste,
         RdpCommand::Resize { .. }
         | RdpCommand::SetDesktopLayout(_)
+        | RdpCommand::CancelDesktopLayout
         | RdpCommand::Clipboard { .. }
         | RdpCommand::SetAudioMuted(_)
         | RdpCommand::SetMicrophoneEnabled(_)
@@ -746,18 +760,36 @@ mod tests {
 
     #[test]
     fn credssp_reply_preserves_signed_and_unsigned_ntstatus_representations() {
+        use sspi::credssp::{NStatusCode, TsRequest};
+        let negotiate = TsRequest::default();
+        let authenticate = TsRequest {
+            pub_key_auth: Some(vec![1]),
+            ..Default::default()
+        };
         for bytes in [
             &[0x30, 13, 0xa0, 3, 2, 1, 6, 0xa4, 6, 2, 4, 0xc0, 0, 0, 0x6d][..],
             &[
                 0x30, 14, 0xa0, 3, 2, 1, 6, 0xa4, 7, 2, 5, 0, 0xc0, 0, 0, 0x6d,
             ],
         ] {
-            let error = decode_credssp_reply(bytes).unwrap_err();
-            assert_eq!(error.server_code(), Some(0xc000_006d), "{error:?}");
-            assert!(error.to_string().contains("STATUS_LOGON_FAILURE"));
+            for (sent, expected) in [
+                (
+                    &negotiate,
+                    RdpError::CredSspNegotiation(NStatusCode::LOGON_FAILURE),
+                ),
+                (
+                    &authenticate,
+                    RdpError::CredSspStatus(NStatusCode::LOGON_FAILURE),
+                ),
+            ] {
+                let error = decode_credssp_reply(bytes, sent).unwrap_err();
+                assert_eq!(error, expected);
+                assert_eq!(error.server_code(), Some(0xc000_006d));
+                assert!(error.to_string().contains("STATUS_LOGON_FAILURE"));
+            }
         }
         assert_eq!(
-            decode_credssp_reply(&[0x30, 2, 5, 0]).unwrap_err(),
+            decode_credssp_reply(&[0x30, 2, 5, 0], &negotiate).unwrap_err(),
             RdpError::Protocol("CredSSP TSRequest")
         );
     }

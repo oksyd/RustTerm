@@ -210,7 +210,7 @@ fn neighboring_main_view_does_not_replace_luma_needed_by_later_auxiliary_view() 
 }
 
 #[test]
-fn main_view_spanning_four_macroblocks_reads_each_plane_once() {
+fn main_view_keeps_each_chroma_sample_once_across_macroblock_boundaries() {
     let frame = PlanarFixture::new();
     let stride = 36;
     let mut planes = [
@@ -233,14 +233,16 @@ fn main_view_spanning_four_macroblocks_reads_each_plane_once() {
             } else {
                 254
             };
-            let (u, v) = if (14..20).contains(&x) && (14..20).contains(&y) {
-                (
-                    frame.planes[1][(y / 2) * 24 + x / 2],
-                    frame.planes[2][(y / 2) * 28 + x / 2],
-                )
-            } else {
-                (254, 254)
-            };
+            // Auxiliary pictures supply the other three positions in each 2x2 block.
+            let (u, v) =
+                if (14..20).contains(&x) && (14..20).contains(&y) && x % 2 == 0 && y % 2 == 0 {
+                    (
+                        frame.planes[1][(y / 2) * 24 + x / 2],
+                        frame.planes[2][(y / 2) * 28 + x / 2],
+                    )
+                } else {
+                    (254, 254)
+                };
             assert_eq!(
                 (planes[0][pixel], planes[1][pixel], planes[2][pixel]),
                 (y_value, u, v)
@@ -289,6 +291,41 @@ fn avc420_uses_each_planes_stride_and_keeps_pixels_outside_the_region() {
         }
     }
     assert_eq!(frame.views.map(Cell::into_inner), [1, 1, 1]);
+}
+
+#[test]
+fn uniform_chroma_scanlines_in_desktop_updates_share_their_color_transform() {
+    let mut frame = PlanarFixture::new();
+    let rect = Rect {
+        left: 3,
+        top: 1,
+        right: 29,
+        bottom: 11,
+    };
+    // Padding and samples outside the mask differ. Only visible samples matter.
+    for y in 0..6 {
+        frame.planes[1][y * 24 + 1..y * 24 + 15].fill(if y % 2 == 0 { 128 } else { 90 });
+        frame.planes[2][y * 28 + 1..y * 28 + 15].fill(if y % 2 == 0 { 128 } else { 200 });
+    }
+    // V-only variation on one line and U-only variation on another.
+    frame.planes[2][2 * 28 + 7] = 170;
+    frame.planes[1][3 * 24 + 8] = 100;
+    let mut expected = vec![[73; 4]; 32 * 12];
+    for y in 1..11 {
+        for x in 3..29 {
+            let offsets = chroma_offsets(
+                frame.planes[1][y / 2 * 24 + x / 2],
+                frame.planes[2][y / 2 * 28 + x / 2],
+            );
+            expected[y * 32 + x][..3]
+                .copy_from_slice(&to_bgr(frame.planes[0][y * 40 + x], offsets));
+        }
+    }
+    let mut actual = vec![[73; 4]; 32 * 12];
+    CHROMA_CONVERSIONS.set(0);
+    paint_420(&frame, rect, actual.as_flattened_mut(), 32);
+    assert_eq!(actual, expected);
+    assert_eq!(CHROMA_CONVERSIONS.get(), 4 + 2 * 14);
 }
 
 #[test]
@@ -482,7 +519,7 @@ fn avc420_decodes_a_real_idr_masks_damage_and_rejects_oversized_sps() {
             assert_eq!(pixel[3], 0xa5);
         }
     }
-    assert_eq!(CHROMA_CONVERSIONS.get(), 12 * 13);
+    assert_eq!(CHROMA_CONVERSIONS.get(), 13);
 }
 
 #[test]
@@ -588,7 +625,12 @@ fn fragmented_auxiliary_updates_reconstruct_shared_macroblocks_once_with_exact_m
         &stream(&auxiliary, bounds()),
     ]
     .concat();
-    let masked = masked_stream(&auxiliary, &strips);
+    let localized = [17, 20, 29].map(|x| Rect {
+        left: x,
+        right: x + 1,
+        top: 17,
+        bottom: 31,
+    });
     for codec in [14, 15] {
         let mut reference = Avc::new(32, 32, Limits::default()).unwrap();
         let mut before = vec![0xa5; 32 * 32 * 4];
@@ -598,38 +640,46 @@ fn fragmented_auxiliary_updates_reconstruct_shared_macroblocks_once_with_exact_m
         let previous_planes = reference.planes.clone().unwrap();
         let mut after = before.clone();
         reference.decode(codec, &full, &mut after, 32, 32).unwrap();
-        for paired in [false, true] {
-            let mut decoder = Avc::new(32, 32, Limits::default()).unwrap();
-            let mut pixels = vec![0xa5; 32 * 32 * 4];
-            let mut wire = if paired {
-                [(main.len() as u32).to_le_bytes().as_slice(), &main].concat()
-            } else {
-                decoder
-                    .decode(codec, &main_only, &mut pixels, 32, 32)
-                    .unwrap();
-                (2u32 << 30).to_le_bytes().to_vec()
-            };
-            wire.extend(&masked);
-            AUXILIARY_MACROBLOCKS.set(0);
-            let damage = decoder.decode(codec, &wire, &mut pixels, 32, 32).unwrap();
-            assert_eq!(&damage[usize::from(paired)..], &strips);
-            assert_eq!(AUXILIARY_MACROBLOCKS.get(), 2);
-            for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
-                let (x, y) = (i % 32, i / 32);
-                let painted =
-                    (1..31).contains(&y) && strips.iter().any(|r| x == usize::from(r.left));
-                let expected = if painted { &after } else { &before };
-                assert_eq!(pixel, &expected[i * 4..i * 4 + 4]);
-                for component in 0..3 {
-                    let expected = if x < 16 {
+        for (strips, blocks) in [(localized.as_slice(), 1), (strips.as_slice(), 2)] {
+            let masked = masked_stream(&auxiliary, strips);
+            for paired in [false, true] {
+                let mut decoder = Avc::new(32, 32, Limits::default()).unwrap();
+                let mut pixels = vec![0xa5; 32 * 32 * 4];
+                let mut wire = if paired {
+                    [(main.len() as u32).to_le_bytes().as_slice(), &main].concat()
+                } else {
+                    decoder
+                        .decode(codec, &main_only, &mut pixels, 32, 32)
+                        .unwrap();
+                    (2u32 << 30).to_le_bytes().to_vec()
+                };
+                wire.extend(&masked);
+                AUXILIARY_MACROBLOCKS.set(0);
+                let damage = decoder.decode(codec, &wire, &mut pixels, 32, 32).unwrap();
+                assert_eq!(&damage[usize::from(paired)..], strips);
+                assert_eq!(AUXILIARY_MACROBLOCKS.get(), blocks);
+                for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    let (x, y) = (i % 32, i / 32);
+                    let painted = strips.iter().any(|r| {
+                        x == usize::from(r.left)
+                            && (usize::from(r.top)..usize::from(r.bottom)).contains(&y)
+                    });
+                    let expected = if painted { &after } else { &before };
+                    assert_eq!(pixel, &expected[i * 4..i * 4 + 4]);
+                    let same_block = strips.iter().any(|r| {
+                        x / 16 == usize::from(r.left) / 16
+                            && (usize::from(r.top) / 16..usize::from(r.bottom).div_ceil(16))
+                                .contains(&(y / 16))
+                    });
+                    let expected = if same_block {
                         reference.planes.as_ref().unwrap()
                     } else {
                         &previous_planes
                     };
-                    assert_eq!(
-                        decoder.planes.as_ref().unwrap()[component][i],
-                        expected[component][i]
-                    );
+                    for (actual, expected) in decoder.planes.as_ref().unwrap().iter().zip(expected)
+                    {
+                        assert_eq!(actual[i], expected[i]);
+                    }
                 }
             }
         }
@@ -999,7 +1049,7 @@ fn aligned_encoder_canvas_can_exceed_the_surface_macroblock_extent() {
                 .unwrap(),
             [rect]
         );
-        assert_eq!(CHROMA_CONVERSIONS.get(), 9 * 9, "codec {codec}");
+        assert_eq!(CHROMA_CONVERSIONS.get(), 9, "codec {codec}");
         for y in 0..19 {
             for x in 0..18 {
                 let pixel = &pixels[(y * 18 + x) * 4..(y * 18 + x + 1) * 4];

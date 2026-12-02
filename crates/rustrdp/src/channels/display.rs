@@ -1,11 +1,50 @@
 use super::{Action, ChannelEvent};
 use crate::{Error, Limits, Monitor, Result, wire::Reader};
 
+pub(crate) struct LayoutRequest {
+    monitors: Vec<Monitor>,
+    on_rejection: OnRejection,
+}
+
+#[derive(Clone, Copy)]
+enum OnRejection {
+    Discard,
+    RetainAndNotify,
+    Retain,
+}
+
+impl LayoutRequest {
+    pub(crate) fn explicit(monitors: Vec<Monitor>) -> Self {
+        Self {
+            monitors,
+            on_rejection: OnRejection::Discard,
+        }
+    }
+
+    pub(crate) fn viewport(width: u16, height: u16, scale: u32) -> Self {
+        Self {
+            monitors: vec![Monitor {
+                scale,
+                ..Monitor::primary(width, height)
+            }],
+            on_rejection: OnRejection::RetainAndNotify,
+        }
+    }
+
+    fn primary_scale(&self) -> Result<u32> {
+        self.monitors
+            .iter()
+            .find(|monitor| monitor.primary)
+            .map(|monitor| monitor.scale)
+            .ok_or(Error::Invalid("monitor layout has no primary"))
+    }
+}
+
 pub(super) struct DisplayControl {
     limits: Limits,
     max_area: Option<u128>,
     max_monitors: u32,
-    pending_layout: Option<Vec<Monitor>>,
+    pending_layout: Option<LayoutRequest>,
     desktop_scale: u32,
 }
 
@@ -20,27 +59,32 @@ impl DisplayControl {
         }
     }
     pub(super) fn configure(&mut self, monitors: &[Monitor], desktop_scale: u32) {
-        self.pending_layout = (!monitors.is_empty()).then(|| monitors.to_vec());
+        self.pending_layout =
+            (!monitors.is_empty()).then(|| LayoutRequest::explicit(monitors.to_vec()));
         self.desktop_scale = desktop_scale;
     }
     pub(super) fn closed(&mut self) {
         self.max_area = None;
         self.max_monitors = 0;
     }
+
+    pub(super) fn cancel_viewport(&mut self) {
+        self.pending_layout
+            .take_if(|request| !matches!(request.on_rejection, OnRejection::Discard));
+    }
     pub(super) fn resize(&mut self, width: u16, height: u16) -> Result<Vec<Action>> {
-        self.layout(vec![Monitor {
+        self.layout(LayoutRequest::explicit(vec![Monitor {
             scale: self.desktop_scale,
             ..Monitor::primary(width, height)
-        }])
+        }]))
     }
-    pub(super) fn layout(&mut self, monitors: Vec<Monitor>) -> Result<Vec<Action>> {
-        self.check_layout(&monitors)?;
-        self.desktop_scale = monitors
-            .iter()
-            .find(|monitor| monitor.primary)
-            .ok_or(Error::Invalid("monitor layout has no primary"))?
-            .scale;
-        self.pending_layout = Some(monitors);
+    pub(super) fn layout(&mut self, request: LayoutRequest) -> Result<Vec<Action>> {
+        crate::monitor::validate(&request.monitors, self.limits)?;
+        if matches!(request.on_rejection, OnRejection::Discard) {
+            self.check_server_limits(&request.monitors)?;
+            self.desktop_scale = request.primary_scale()?;
+        }
+        self.pending_layout = Some(request);
         self.send_layout()
     }
     pub(super) fn receive(&mut self, data: &[u8]) -> Result<Vec<Action>> {
@@ -63,18 +107,14 @@ impl DisplayControl {
         self.max_monitors = monitors;
         self.max_area = Some(u128::from(monitors) * u128::from(factor_a) * u128::from(factor_b));
         let mut actions = vec![Action::Event(ChannelEvent::DisplayReady)];
-        if let Some(monitors) = &self.pending_layout
-            && let Err(error) = self.check_layout(monitors)
-        {
-            self.pending_layout = None;
-            actions.push(Action::Event(ChannelEvent::RequestRejected(error)));
+        match self.send_layout() {
+            Ok(update) => actions.extend(update),
+            Err(error) => actions.push(Action::Event(ChannelEvent::RequestRejected(error))),
         }
-        actions.extend(self.send_layout()?);
         Ok(actions)
     }
 
-    fn check_layout(&self, monitors: &[Monitor]) -> Result<()> {
-        crate::monitor::validate(monitors, self.limits)?;
+    fn check_server_limits(&self, monitors: &[Monitor]) -> Result<()> {
         if self.max_monitors != 0 && monitors.len() as u32 > self.max_monitors {
             return Err(Error::Limit("server monitor count"));
         }
@@ -88,10 +128,30 @@ impl DisplayControl {
         Ok(())
     }
     fn send_layout(&mut self) -> Result<Vec<Action>> {
-        let (Some(_), Some(monitors)) = (self.max_area, &self.pending_layout) else {
+        if self.max_area.is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(mut request) = self.pending_layout.take() else {
             return Ok(Vec::new());
         };
-        self.check_layout(monitors)?;
+        // Initial monitor definitions are staged by configure() before CAPS.
+        crate::monitor::validate(&request.monitors, self.limits)?;
+        if let Err(error) = self.check_server_limits(&request.monitors) {
+            let on_rejection = request.on_rejection;
+            if !matches!(on_rejection, OnRejection::Discard) {
+                request.on_rejection = OnRejection::Retain;
+                self.pending_layout = Some(request);
+            }
+            return if matches!(on_rejection, OnRejection::Retain) {
+                Ok(Vec::new())
+            } else {
+                Err(error)
+            };
+        }
+        if !matches!(request.on_rejection, OnRejection::Discard) {
+            self.desktop_scale = request.primary_scale()?;
+        }
+        let monitors = &request.monitors;
         let mut data = Vec::new();
         for value in [
             2,
@@ -117,7 +177,6 @@ impl DisplayControl {
                 data.extend_from_slice(&value.to_le_bytes());
             }
         }
-        self.pending_layout = None;
         Ok(vec![Action::Send(data)])
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::interaction::PromptPermit;
+use crate::app::ui::prompt::{SshHostContext, confirm_ssh_host};
 use gpui::Timer;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::session::HostKeyChallenge;
@@ -137,23 +138,10 @@ impl RedisView {
         }
         let (finished, done) = oneshot::channel();
         self.native_pending = true;
-        let detail = rustterm::trf!(
-            i18n_key::CONNECTIONS_SSH_FINGERPRINT_REDIS_TUNNEL,
-            host = challenge.host,
-            port = challenge.port,
-            algorithm = challenge.algorithm,
-            fingerprint = challenge.fingerprint,
-            target = self.config.host,
-            target_port = self.config.port,
-        );
-        let response = window.prompt(
-            PromptLevel::Warning,
-            tr(i18n_key::REDIS_VERIFY_THE_SSH_TUNNEL_HOST_KEY),
-            Some(&detail),
-            &[
-                tr(i18n_key::COMMON_CANCEL),
-                tr(i18n_key::TERMINAL_TRUST_AND_SAVE),
-            ],
+        let response = confirm_ssh_host(
+            &challenge,
+            SshHostContext::Redis(&self.config.host, self.config.port),
+            window,
             cx,
         );
         // GPUI's native prompt has no programmatic dismiss API. Keep its permit
@@ -161,7 +149,7 @@ impl RedisView {
         // The generation check below prevents a late answer from trusting a new
         // or already cancelled connection.
         cx.spawn_in(window, async move |this, cx| {
-            let trusted = response.await == Ok(1);
+            let trusted = response.await;
             let current = this
                 .update(cx, |this, cx| {
                     this.native_pending = false;

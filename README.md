@@ -53,9 +53,9 @@ For installation without `sudo`, extract the `.tar.gz` and run `./install.sh` (P
 
 An X11 or Wayland desktop, a working graphics driver, and system font libraries are required. Saving passwords requires a Secret Service; ZMODEM additionally requires `lrzsz`.
 
-**Windows:** extract the portable `.zip` and launch `rustterm.exe`. Windows packages are preview builds; runtime validation is pending. RDP audio, file/folder redirection, and exclusive keyboard capture currently require Linux.
+**Windows portable ZIP.** Extract the complete archive to a writable folder and launch `rustterm.exe`. Fresh configurations automatically download and verify new stable releases. RustTerm installs a ready update when you quit. Choose **Restart RustTerm** in **Settings → Updates** to install and reopen immediately. If upgrading from a check-only release, use its in-app updater once, then enable **Automatically download Windows updates**. Your connections and user files are preserved.
 
-Manage update checks and an optional HTTP proxy in **Settings → Updates**. Windows portable releases support in-app updates when the complete ZIP is extracted to a writable folder: download and verify the update, then restart RustTerm to apply it. The updater preserves user files and restores the previous version if replacement fails.
+Windows packages are preview builds. Full desktop runtime validation is pending. RDP audio, file/folder redirection, and exclusive keyboard capture currently require Linux. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
 
 ## User files
 

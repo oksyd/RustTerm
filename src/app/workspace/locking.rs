@@ -175,8 +175,7 @@ impl Workspace {
         for pane in self.panes.values() {
             pane.close(cx);
         }
-        window.remove_window();
-        true
+        self.finish_exit(false, window, cx)
     }
     pub(super) fn initialize_lock(
         &mut self,

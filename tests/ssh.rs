@@ -578,19 +578,28 @@ async fn first_host_requires_confirmation_before_password_and_preserves_exit_tai
     )
     .unwrap();
     until(|| matches!(session.state(), SessionState::WaitingHostKey { .. })).await;
-    if let SessionState::WaitingHostKey {
+    let SessionState::WaitingHostKey {
+        review_id,
         algorithm,
         fingerprint,
+        previous,
         ..
     } = session.state()
-    {
-        assert_eq!(algorithm, "ssh-ed25519");
-        assert!(fingerprint.starts_with("SHA256:"));
-    }
+    else {
+        panic!("expected first-use host key review")
+    };
+    assert_eq!(algorithm, "ssh-ed25519");
+    assert!(fingerprint.starts_with("SHA256:"));
+    assert!(previous.is_empty());
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(server.handler.authentications.load(Ordering::SeqCst), 0);
     assert!(!path.exists());
-    session.send(Command::TrustHostKey(true)).unwrap();
+    session
+        .send(Command::TrustHostKey {
+            review_id,
+            accept: true,
+        })
+        .unwrap();
     until(|| session.state() == SessionState::Connected).await;
     assert!(path.exists());
     session
@@ -610,7 +619,7 @@ async fn first_host_requires_confirmation_before_password_and_preserves_exit_tai
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn changed_host_key_is_rejected_without_sending_credentials() {
+async fn changed_host_key_waits_for_review_before_authentication() {
     let server = Fixture::new(None).await;
     let directory = private_directory();
     let path = directory.path().join("hosts.toml");
@@ -632,18 +641,64 @@ async fn changed_host_key_is_rejected_without_sending_credentials() {
         100,
     )
     .unwrap();
-    until(|| {
-        matches!(
-            session.state(),
-            SessionState::Failed {
-                kind: FailureKind::HostKeyMismatch,
-                ..
-            }
-        )
-    })
-    .await;
+    until(|| !matches!(session.state(), SessionState::Connecting)).await;
+    let SessionState::WaitingHostKey {
+        review_id,
+        previous,
+        is_jump,
+        port,
+        fingerprint,
+        ..
+    } = session.state()
+    else {
+        panic!(
+            "expected changed host key review, got {:?}",
+            session.state()
+        );
+    };
+    assert_eq!(port, server.port);
+    assert!(!is_jump);
+    assert_eq!(previous.len(), 1);
+    assert_eq!(previous[0].algorithm, "ssh-ed25519");
+    assert_eq!(
+        previous[0].fingerprint,
+        different
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string()
+    );
+    assert_eq!(
+        fingerprint,
+        server
+            .host_key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string()
+    );
+    assert!(
+        session
+            .send(Command::TrustHostKey {
+                review_id: rustterm::config::Uuid::new_v4(),
+                accept: true
+            })
+            .is_err()
+    );
+    assert_eq!(
+        KnownHosts::load(&path).unwrap().entries()[0].keys,
+        hosts.entries()[0].keys
+    );
     assert_eq!(server.handler.authentications.load(Ordering::SeqCst), 0);
-    assert!(session.send(Command::TrustHostKey(true)).is_err());
+    session
+        .send(Command::TrustHostKey {
+            review_id,
+            accept: true,
+        })
+        .unwrap();
+    until(|| session.state() == SessionState::Connected).await;
+    assert_eq!(
+        KnownHosts::load(&path).unwrap().entries()[0].keys[0].public_key,
+        server.host_key.public_key().to_openssh().unwrap()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -664,7 +719,15 @@ async fn rejection_and_cancellation_never_send_authentication() {
             session.disconnect();
             until(|| matches!(session.state(), SessionState::Disconnected { .. })).await;
         } else {
-            session.send(Command::TrustHostKey(false)).unwrap();
+            let SessionState::WaitingHostKey { review_id, .. } = session.state() else {
+                panic!("expected pending review")
+            };
+            session
+                .send(Command::TrustHostKey {
+                    review_id,
+                    accept: false,
+                })
+                .unwrap();
             until(|| {
                 matches!(
                     session.state(),
@@ -1191,13 +1254,18 @@ async fn multiple_jump_hosts_authenticate_each_hop_and_reach_target_shell() {
             key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
         )
         .unwrap();
-        for server in [&first, &second, &target] {
+        let old_jump_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        for (server, trusted_key) in [
+            (&first, &first.host_key),
+            (&second, &old_jump_key),
+            (&target, &target.host_key),
+        ] {
             KnownHosts::trust_and_save(
                 &hosts,
                 "127.0.0.1",
                 server.port,
                 "ssh-ed25519",
-                &server.host_key.public_key().to_openssh().unwrap(),
+                &trusted_key.public_key().to_openssh().unwrap(),
             )
             .unwrap();
         }
@@ -1213,6 +1281,34 @@ async fn multiple_jump_hosts_authenticate_each_hop_and_reach_target_shell() {
             })
             .collect();
         let session = Session::spawn_ssh(options, 80, 24, 100).unwrap();
+        until(|| matches!(session.state(), SessionState::WaitingHostKey { .. })).await;
+        let SessionState::WaitingHostKey {
+            review_id,
+            previous,
+            is_jump,
+            port,
+            ..
+        } = session.state()
+        else {
+            panic!("expected review for the second jump host")
+        };
+        assert!(is_jump);
+        assert_eq!(port, second.port);
+        assert_eq!(
+            previous[0].fingerprint,
+            old_jump_key
+                .public_key()
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string()
+        );
+        assert_eq!(second.handler.authentications.load(Ordering::SeqCst), 0);
+        assert_eq!(target.handler.authentications.load(Ordering::SeqCst), 0);
+        session
+            .send(Command::TrustHostKey {
+                review_id,
+                accept: true,
+            })
+            .unwrap();
         until(|| session.state() == SessionState::Connected).await;
         assert!(text(&session).await.contains("READY"));
         assert_eq!(first.handler.authentications.load(Ordering::SeqCst), 1);

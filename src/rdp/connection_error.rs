@@ -139,6 +139,14 @@ impl From<sspi::Error> for RdpError {
     }
 }
 
+pub(super) fn credssp_message(status: sspi::credssp::NStatusCode) -> &'static str {
+    use sspi::credssp::NStatusCode;
+    tr(match status {
+        NStatusCode::LOGON_FAILURE | NStatusCode::WRONG_PASSWORD => key::RDP_CREDENTIALS_REJECTED,
+        _ => key::RDP_CREDSSP_SERVER_ERROR,
+    })
+}
+
 // MS-RDPBCGR 2.2.1.2.2 and 2.2.5.1.1 use separate code namespaces.
 // In particular, 5 means NLA required in negotiation and session takeover in
 // Set Error Info. Never infer the namespace from the numeric value alone.

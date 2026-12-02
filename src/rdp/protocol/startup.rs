@@ -19,7 +19,7 @@ pub(super) struct Ready<S = TlsStream<NetworkStream>> {
     pub startup_audio: Vec<rustrdp::AudioEvent>,
     pub startup_files: Vec<Event>,
     pub frame_snapshot: FrameSnapshot,
-    pub completed_frame: Option<RdpFrame>,
+    pub completed_frame: Option<CompletedFrame>,
 }
 struct Handshake<'a> {
     framed: Stream,
@@ -37,7 +37,7 @@ struct Handshake<'a> {
     startup_audio: Vec<rustrdp::AudioEvent>,
     startup_files: Vec<Event>,
     frame_snapshot: FrameSnapshot,
-    completed_frame: Option<RdpFrame>,
+    completed_frame: Option<CompletedFrame>,
 }
 enum Advance {
     Pending,

@@ -23,6 +23,20 @@ fn compressed(bits: &str) -> Vec<u8> {
 }
 
 #[test]
+fn short_graphics_messages_only_allocate_history_for_received_output() {
+    let mut decoder = Decoder::new();
+    let raw = [0xe0, 4, b'A', b'B', b'C'];
+    assert_eq!(decoder.decode(&raw, 3).unwrap().as_ref(), b"ABC");
+    let repeated = compressed("10001 00011 0");
+    assert_eq!(decoder.decode(&repeated, 3).unwrap().as_ref(), b"ABC");
+    assert!(
+        decoder.history.capacity() < SEGMENT_BYTES,
+        "two three-byte updates reserved {} bytes of history",
+        decoder.history.capacity()
+    );
+}
+
+#[test]
 fn single_raw_segment_is_read_in_place_and_retained_for_later_matches() {
     let mut decoder = Decoder::new();
     let mut packet = vec![0xe0, 4];
@@ -82,6 +96,32 @@ fn microsoft_compression_examples_decode_without_external_codecs() {
             .unwrap()
             .as_ref(),
         sentence
+    );
+}
+
+#[test]
+fn literal_updates_size_the_output_from_received_segment_data() {
+    let mut decoder = Decoder::new();
+    let mut packet = compressed(&"0 01000001 0 01000010 0 01000011".repeat(342));
+    let expected = b"ABC".repeat(342);
+    for _ in 0..2 {
+        OUTPUT_GROWTHS.set(0);
+        assert_eq!(
+            decoder.decode(&packet, SEGMENT_BYTES).unwrap().as_ref(),
+            expected
+        );
+        assert_eq!(OUTPUT_GROWTHS.get(), 1);
+    }
+    // A truncated literal after valid output must not extend committed history.
+    packet.pop();
+    packet.push(7);
+    assert!(decoder.decode(&packet, SEGMENT_BYTES).is_err());
+    assert_eq!(
+        decoder
+            .decode(&compressed("10001 00011 0"), 3)
+            .unwrap()
+            .as_ref(),
+        b"ABC"
     );
 }
 
@@ -209,12 +249,33 @@ fn overlapping_matches_can_cross_message_boundaries() {
 #[test]
 fn history_wrap_and_the_largest_defined_distance_preserve_order() {
     let mut decoder = Decoder::new();
-    let mut history = vec![0; HISTORY_BYTES];
-    history[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
-    decoder.remember(&history);
+    decoder.decode(&[0xe0, 4, 77], 1).unwrap();
+    // A multipart update replaces the entire earlier history and its own first two bytes.
+    let mut history = vec![0; HISTORY_BYTES + 2];
+    history[..7].copy_from_slice(&[98, 99, 1, 2, 3, 4, 5]);
+    let mut packet = vec![0xe1];
+    packet.extend((history.len().div_ceil(SEGMENT_BYTES) as u16).to_le_bytes());
+    packet.extend((history.len() as u32).to_le_bytes());
+    for segment in history.chunks(SEGMENT_BYTES) {
+        packet.extend(((segment.len() + 1) as u32).to_le_bytes());
+        packet.push(4);
+        packet.extend_from_slice(segment);
+    }
+    assert_eq!(
+        decoder.decode(&packet, history.len()).unwrap().as_ref(),
+        history
+    );
     decoder.decode(&[0xe0, 4, 90, 91], 2).unwrap();
     let farthest = compressed(&format!("10111101 {:021b} 0", HISTORY_BYTES - 2_414_240));
     assert_eq!(decoder.decode(&farthest, 3).unwrap().as_ref(), [3, 4, 5]);
+    // Read the last byte before the wrap and the first two bytes after it.
+    assert_eq!(
+        decoder
+            .decode(&compressed("10001 00110 0"), 3)
+            .unwrap()
+            .as_ref(),
+        [0, 90, 91]
+    );
     let outside = compressed(&format!(
         "10111101 {:021b} 0",
         HISTORY_BYTES - 2_414_240 + 1

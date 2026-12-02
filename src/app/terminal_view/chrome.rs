@@ -364,20 +364,18 @@ impl TerminalView {
     }
 
     pub(super) fn recovery_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.is_ssh() {
-            return None;
-        }
         let state = self.runs.last().map(Session::state);
         let progress = self.retry_progress;
-        if !ssh_recovery_visible(state.as_ref(), progress, self.error.is_some()) {
+        if !ssh_recovery_visible(self.kind, state.as_ref(), progress, self.error.is_some()) {
             return None;
         }
+        let review = host_key_changed(state.as_ref());
         let plain = self.refused_shell_run();
         let message = if plain.is_some() {
             tr(i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED).to_owned()
         } else {
             state
-                .filter(|state| !state.is_running())
+                .filter(|state| !state.is_running() || review)
                 .map(state_label)
                 .or_else(|| self.error.as_ref().map(|error| error.render()))
                 .unwrap_or_default()
@@ -407,6 +405,26 @@ impl TerminalView {
                     .child(message.clone())
                     .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(message.clone())).into()),
             );
+        if review {
+            return Some(
+                bar.child(
+                    ui::text_button_enabled(
+                        ("ssh-review-host", self.index),
+                        i18n_key::TERMINAL_SSH_REVIEW_HOST_KEY,
+                        ui::ButtonStyle::Neutral,
+                        enabled,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(state) = this.runs.last().map(Session::state)
+                            && host_key_changed(Some(&state))
+                        {
+                            this.prompt_host_key(state, window, cx);
+                        }
+                    })),
+                )
+                .into_any_element(),
+            );
+        }
         if let Some(progress) = progress {
             bar = bar.child(div().flex_shrink_0().child(progress.label()));
         }
@@ -790,11 +808,22 @@ pub(super) fn pane_button(
         .text_size(px(10.))
 }
 
+fn host_key_changed(state: Option<&SessionState>) -> bool {
+    matches!(state, Some(SessionState::WaitingHostKey { previous, .. }) if !previous.is_empty())
+}
+
 fn ssh_recovery_visible(
+    kind: TerminalKind,
     state: Option<&SessionState>,
     progress: Option<RetryProgress>,
     startup_error: bool,
 ) -> bool {
+    if host_key_changed(state) {
+        return true;
+    }
+    if kind != TerminalKind::Ssh {
+        return false;
+    }
     match state {
         Some(SessionState::Connected | SessionState::Closing) => false,
         Some(state) => {
@@ -808,29 +837,77 @@ fn ssh_recovery_visible(
 mod recovery_tests {
     use super::*;
     #[test]
+    fn changed_host_has_a_review_action_even_on_the_first_connection_attempt() {
+        let mut state = SessionState::WaitingHostKey {
+            review_id: rustterm::config::Uuid::new_v4(),
+            host: "jump.example".into(),
+            port: 2222,
+            is_jump: true,
+            previous: vec![],
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:offered".into(),
+        };
+        assert!(!ssh_recovery_visible(
+            TerminalKind::Ssh,
+            Some(&state),
+            None,
+            false
+        ));
+        if let SessionState::WaitingHostKey { previous, .. } = &mut state {
+            previous.push(rustterm::session::HostKeyFingerprint {
+                algorithm: "ssh-rsa".into(),
+                fingerprint: "SHA256:saved".into(),
+            });
+        }
+        assert!(ssh_recovery_visible(
+            TerminalKind::Ssh,
+            Some(&state),
+            None,
+            false
+        ));
+        assert!(ssh_recovery_visible(
+            TerminalKind::Telnet,
+            Some(&state),
+            None,
+            false
+        ));
+        assert!(!ssh_recovery_visible(
+            TerminalKind::Telnet,
+            Some(&SessionState::Disconnected { exit_code: None }),
+            None,
+            false
+        ));
+        assert!(state_label(state).contains("jump.example:2222"));
+    }
+
+    #[test]
     fn ssh_recovery_is_visible_after_exit_and_during_retry_but_clears_on_success() {
         let retry = Some(RetryProgress::Connecting { attempt: 2 });
         assert!(!ssh_recovery_visible(
+            TerminalKind::Ssh,
             Some(&SessionState::Connecting),
             None,
             false
         ));
         assert!(ssh_recovery_visible(
+            TerminalKind::Ssh,
             Some(&SessionState::Connecting),
             retry,
             false
         ));
         assert!(!ssh_recovery_visible(
+            TerminalKind::Ssh,
             Some(&SessionState::Connected),
             retry,
             false
         ));
         assert!(ssh_recovery_visible(
+            TerminalKind::Ssh,
             Some(&SessionState::Disconnected { exit_code: Some(0) }),
             None,
             false
         ));
-        assert!(ssh_recovery_visible(None, None, true));
-        assert!(!ssh_recovery_visible(None, None, false));
+        assert!(ssh_recovery_visible(TerminalKind::Ssh, None, None, true));
+        assert!(!ssh_recovery_visible(TerminalKind::Ssh, None, None, false));
     }
 }

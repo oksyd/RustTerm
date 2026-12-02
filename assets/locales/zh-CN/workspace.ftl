@@ -1,6 +1,6 @@
 workspace-1-connection-open = 已打开 1 个连接
 
-workspace-a-changed-host-key-blocks-authentication-verify-the-server-change = 密钥变化会阻止认证。只在核实服务器变更后删除旧记录，再重新连接核对新指纹。
+workspace-a-changed-host-key-blocks-authentication-verify-the-server-change = 主机密钥变更时，可在连接中核对已保存的指纹和本次收到的指纹，确认后再登录。
 
 workspace-a-tab-can-contain-up-to-16-panes-open-a = 单标签最多 16 个分屏；请新建标签。
 
@@ -122,7 +122,7 @@ workspace-delete-group = 删除分组
 
 workspace-delete-group-confirmation = 删除分组？
 
-workspace-delete-profile-and-credentials = 删除配置和凭证
+workspace-delete-profile-and-credentials = 删除配置及已保存的登录凭据
 
 workspace-delete-profile-name = 删除配置“{ $name }”？
 
@@ -375,7 +375,8 @@ workspace-running = 运行中
 
 workspace-running-sessions = 运行会话
 
-workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that = 正在运行的实例不受影响。可同时删除其不再被引用的凭证。
+workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that = 已打开的会话会继续运行。可同时删除仅供此配置使用的登录凭据。
+workspace-delete-ssh-profile-detail = { workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that }SSH 主机信任按主机和端口单独保存。
 
 workspace-rustterm-version-linux-desktop-terminal = RustTerm { $version } · Linux 桌面终端
 

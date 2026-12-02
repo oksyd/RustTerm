@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use super::{Input, InputState};
+use super::{Input, InputState, MAX_PACKET_EVENTS};
 use crate::{ConnectionInfo, Result};
 
 /// Identifies input encoded for one active desktop generation.
@@ -48,8 +48,41 @@ struct State {
     release_pending: bool,
     info: ConnectionInfo,
     generation: Option<InputGeneration>,
+    graphics_position: (u16, u16),
     pointer_changed: bool,
     closed: bool,
+}
+
+impl State {
+    fn record_input(&mut self, input: &Input) -> bool {
+        let pointer_input = matches!(
+            input,
+            Input::Pointer { .. } | Input::MouseButton { .. } | Input::Wheel { .. }
+        );
+        let moved = pointer_input && self.input.position() != self.graphics_position;
+        if pointer_input {
+            self.pointer_changed = moved;
+        }
+        match *input {
+            Input::Key {
+                scancode,
+                pressed: true,
+            } => {
+                self.release_candidates.keys.insert(scancode);
+            }
+            Input::MouseButton {
+                button,
+                pressed: true,
+                ..
+            } => {
+                self.release_candidates.buttons.insert(button);
+            }
+            _ => return moved,
+        }
+        #[cfg(test)]
+        super::tests::RELEASE_CANDIDATE_VISITS.update(|n| n + 1);
+        moved
+    }
 }
 
 /// A small, independently locked input encoder sharing the session's key and
@@ -89,7 +122,7 @@ impl InputController {
         preceding: &[(u16, u16)],
         latest: (u16, u16),
     ) -> Result<Option<(EncodedInput, bool)>> {
-        if preceding.len() >= usize::from(u8::MAX) {
+        if preceding.len() >= MAX_PACKET_EVENTS {
             return Err(crate::Error::Limit("input event count"));
         }
         let (x, y) = latest;
@@ -105,7 +138,6 @@ impl InputController {
         let Some(generation) = state.generation.clone() else {
             return Ok(None);
         };
-        let pointer_changed = moves_pointer(&input);
         let is_hover = matches!(input, Input::Pointer { .. })
             && state.input.keys.is_empty()
             && state.input.buttons.is_empty();
@@ -115,9 +147,8 @@ impl InputController {
             ..
         } = &mut *state;
         let retained = if is_hover { &[][..] } else { preceding };
-        let packets = encoder.encode_with_motion(input, info, retained)?;
-        Self::record_release_candidates(&mut state);
-        state.pointer_changed |= pointer_changed;
+        let packets = encoder.encode_with_motion(&input, info, retained)?;
+        let pointer_changed = state.record_input(&input);
         Ok(Some((
             EncodedInput {
                 packets,
@@ -143,10 +174,10 @@ impl InputController {
         // or clearing held keys/buttons.
         state.info.width = width;
         state.info.height = height;
-        let (x, y) = state.input.position();
-        let position = (x.min(width - 1), y.min(height - 1));
-        state.pointer_changed |= position != (x, y);
-        state.input.position = position;
+        let clamp = |(x, y): (u16, u16)| (x.min(width - 1), y.min(height - 1));
+        state.input.position = clamp(state.input.position());
+        state.graphics_position = clamp(state.graphics_position);
+        state.pointer_changed &= state.input.position() != state.graphics_position;
         state.input.wheel_positioned = false;
     }
 
@@ -189,17 +220,6 @@ impl InputController {
         Ok(packets)
     }
 
-    fn record_release_candidates(state: &mut State) {
-        state
-            .release_candidates
-            .keys
-            .extend(state.input.keys.iter().copied());
-        state
-            .release_candidates
-            .buttons
-            .extend(state.input.buttons.iter().copied());
-    }
-
     pub(crate) fn close(&self) {
         let mut state = self.state();
         Self::invalidate(&mut state);
@@ -209,21 +229,23 @@ impl InputController {
 
     pub(crate) fn encode_local(&self, input: Input, info: &ConnectionInfo) -> Result<Vec<Vec<u8>>> {
         let mut state = self.state();
-        let pointer_changed = moves_pointer(&input);
-        let packets = state.input.encode(input, info)?;
-        Self::record_release_candidates(&mut state);
-        state.pointer_changed |= pointer_changed;
+        let packets = state.input.encode_with_motion(&input, info, &[])?;
+        state.record_input(&input);
         Ok(packets)
     }
 
     pub(crate) fn take_pointer(&self) -> Option<(u16, u16)> {
         let mut state = self.state();
-        std::mem::take(&mut state.pointer_changed).then(|| state.input.position())
+        std::mem::take(&mut state.pointer_changed).then(|| {
+            state.graphics_position = state.input.position();
+            state.graphics_position
+        })
     }
 
     pub(crate) fn server_position(&self, (x, y): (u16, u16)) {
         let mut state = self.state();
         state.input.position = (x.min(state.info.width - 1), y.min(state.info.height - 1));
+        state.graphics_position = state.input.position();
         state.input.wheel_positioned = false;
         state.pointer_changed = false;
     }
@@ -238,17 +260,8 @@ impl InputController {
         position: (u16, u16),
         info: &ConnectionInfo,
     ) -> Result<Vec<Vec<u8>>> {
-        let mut state = self.state();
-        state.input.wheel_positioned = false;
-        state.input.keep_awake(position, info)
+        self.state().input.keep_awake(position, info)
     }
-}
-
-fn moves_pointer(input: &Input) -> bool {
-    matches!(
-        input,
-        Input::Pointer { .. } | Input::MouseButton { .. } | Input::Wheel { .. }
-    )
 }
 
 pub(crate) struct SessionInput(InputController);
@@ -261,6 +274,7 @@ impl SessionInput {
             release_pending: false,
             info: info.clone(),
             generation: None,
+            graphics_position: (0, 0),
             pointer_changed: false,
             closed: false,
         }))))

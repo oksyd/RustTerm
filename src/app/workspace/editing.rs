@@ -73,8 +73,7 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                this.request_exit(window, cx);
-                this.restart_requested = this.confirming_close;
+                this.confirm_exit(true, window, cx);
             },
         ));
         self.modal = Some(Modal::Settings(form));
@@ -727,7 +726,11 @@ impl Workspace {
         let response = window.prompt(
             PromptLevel::Warning,
             &rustterm::trf!(i18n_key::WORKSPACE_DELETE_PROFILE_NAME, name = profile.name),
-            Some(tr(i18n_key::WORKSPACE_RUNNING_SESSIONS_ARE_UNAFFECTED_YOU_CAN_ALSO_REMOVE_CREDENTIALS_THAT)),
+            Some(tr(if matches!(profile.connection, Connection::Ssh(_)) {
+                i18n_key::WORKSPACE_DELETE_SSH_PROFILE_DETAIL
+            } else {
+                i18n_key::WORKSPACE_RUNNING_SESSIONS_ARE_UNAFFECTED_YOU_CAN_ALSO_REMOVE_CREDENTIALS_THAT
+            })),
             &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::WORKSPACE_DELETE_PROFILE_ONLY), tr(i18n_key::WORKSPACE_DELETE_PROFILE_AND_CREDENTIALS)],
             cx,
         );

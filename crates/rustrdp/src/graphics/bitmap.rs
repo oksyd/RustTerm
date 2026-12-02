@@ -12,6 +12,10 @@ pub(super) struct Bitmap<'a> {
 }
 
 pub(super) enum Pixels<'a> {
+    Solid {
+        value: u32,
+        depth: u16,
+    },
     Raw {
         data: &'a [u8],
         stride: usize,
@@ -145,10 +149,7 @@ impl<'a> Encoded<'a> {
                 self.height,
             )?))
         } else {
-            Pixels::Interleaved {
-                data: rle::decode(self.data, self.width, self.height, self.depth)?,
-                depth: self.depth,
-            }
+            rle::decode(self.data, self.width, self.height, self.depth)?
         };
         Ok(Bitmap {
             left: self.left,
@@ -165,7 +166,9 @@ impl Bitmap<'_> {
     pub(super) fn indexed(&self) -> bool {
         matches!(
             self.pixels,
-            Pixels::Raw { depth: 8, .. } | Pixels::Interleaved { depth: 8, .. }
+            Pixels::Raw { depth: 8, .. }
+                | Pixels::Solid { depth: 8, .. }
+                | Pixels::Interleaved { depth: 8, .. }
         )
     }
 
@@ -183,6 +186,14 @@ impl Bitmap<'_> {
             indices.fill(256);
         }
         match &self.pixels {
+            Pixels::Solid { value, depth } => {
+                pixels.fill(color(*value, *depth, palette));
+                if *depth == 8
+                    && let Some(indices) = indices
+                {
+                    indices.fill(*value as u16);
+                }
+            }
             Pixels::Planar(planes) => planes.write_bitmap_row(y, pixels),
             Pixels::NsCodec(planes) => planes.write_bitmap_row(y, pixels),
             Pixels::Bgra(data) => {
@@ -208,12 +219,7 @@ impl Bitmap<'_> {
                 let start = data.len() - (y + 1) * stride;
                 let row = &data[start..start + stride];
                 match depth {
-                    32 => {
-                        for (pixel, &[b, g, r, _]) in pixels.iter_mut().zip(row.as_chunks::<4>().0)
-                        {
-                            *pixel = [b, g, r, 255];
-                        }
-                    }
+                    32 => super::copy_opaque_pixels(pixels, row.as_chunks::<4>().0),
                     24 => {
                         for (pixel, &[b, g, r]) in pixels.iter_mut().zip(row.as_chunks::<3>().0) {
                             *pixel = [b, g, r, 255];
@@ -289,7 +295,72 @@ pub(super) fn color(value: u32, depth: u16, palette: &[[u8; 4]; 256]) -> [u8; 4]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graphics::Graphics;
+    use crate::graphics::{Graphics, tests::bitmap};
+
+    #[test]
+    fn complete_interleaved_runs_fill_only_visible_pixels_without_expanding_the_rectangle() {
+        for depth in [8u16, 15, 16, 24] {
+            for (width, header, value) in [
+                (4u16, &[0x68][..], 1u32),
+                (16, &[0x60, 0], 1),
+                (256, &[0xf3, 0, 2], 1),
+                (256, &[0xf0, 0, 2], 0),
+            ] {
+                let mut data = header.to_vec();
+                if value != 0 {
+                    data.extend_from_slice(&value.to_le_bytes()[..usize::from(depth.div_ceil(8))]);
+                }
+                let packet = bitmap(1, 0, width, 2, depth, 0x401, &data);
+                let mut graphics = Graphics::new(2, 2, Limits::default()).unwrap();
+                graphics.bitmap_update(&packet).unwrap();
+                let painted = color(value, depth, &graphics.palette);
+                assert_eq!(
+                    graphics.pixels().as_chunks::<4>().0,
+                    [[0, 0, 0, 255], painted].repeat(2)
+                );
+                if depth == 8 {
+                    let mut palette = [2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                    palette[8 + value as usize * 3] = 123;
+                    assert!(graphics.palette_update(&palette).unwrap());
+                    assert_eq!(
+                        graphics.pixels().as_chunks::<4>().0,
+                        [[0, 0, 0, 255], [0, 0, 123, 255]].repeat(2)
+                    );
+                }
+                let images = update(&packet, Limits::default()).unwrap();
+                assert!(
+                    matches!(images[0].pixels, Pixels::Solid { value: v, depth: d } if v == value && d == depth)
+                );
+                data.push(0xfe);
+                let malformed = bitmap(1, 0, width, 2, depth, 0x401, &data);
+                assert!(graphics.bitmap_update(&malformed).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn complete_interleaved_literal_paints_borrowed_packed_rows_bottom_up() {
+        // At 24 bpp these three-pixel rows have nine bytes and no padding.
+        let mut data = vec![0x86];
+        data.extend(1..=18);
+        let packet = bitmap(0, 0, 3, 2, 24, 0x401, &data);
+        let mut graphics = Graphics::new(2, 2, Limits::default()).unwrap();
+        graphics.bitmap_update(&packet).unwrap();
+        assert_eq!(
+            graphics.pixels().as_chunks::<4>().0,
+            [
+                [10, 11, 12, 255],
+                [13, 14, 15, 255],
+                [1, 2, 3, 255],
+                [4, 5, 6, 255],
+            ]
+        );
+        let images = update(&packet, Limits::default()).unwrap();
+        assert!(
+            matches!(images[0].pixels, Pixels::Raw { data: rows, stride: 9, depth: 24 }
+            if std::ptr::eq(rows.as_ptr(), packet[packet.len() - 18..].as_ptr()))
+        );
+    }
 
     #[test]
     fn clipped_planar_bitmap_combines_only_pixels_painted_on_the_desktop() {

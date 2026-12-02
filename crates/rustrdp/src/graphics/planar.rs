@@ -5,6 +5,7 @@ use crate::{Error, Result, wire::Reader};
 #[cfg(test)]
 thread_local! {
     pub(super) static COMBINED_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHROMA_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DELTA_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(feature = "graphics")]
     static EXPANDED_PLANE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -107,36 +108,55 @@ impl<'a> Planes<'a> {
     fn write_row(&self, y: usize, pixels: &mut [[u8; 4]], copy_alpha: bool) {
         #[cfg(test)]
         COMBINED_PIXELS.update(|count| count + pixels.len());
-        for (x, pixel) in pixels.iter_mut().enumerate() {
-            let source = y * self.width + x;
-            let color = if self.loss == 0 {
-                [
+        if self.subsampled {
+            self.write_ycocg_row::<2>(y, pixels, copy_alpha);
+        } else if self.loss != 0 {
+            self.write_ycocg_row::<1>(y, pixels, copy_alpha);
+        } else {
+            for (x, pixel) in pixels.iter_mut().enumerate() {
+                let source = y * self.width + x;
+                let color = [
                     self.blue_or_cg[source],
                     self.green_or_co[source],
                     self.red_or_luma[source],
-                ]
-            } else {
-                let chroma = if self.subsampled {
-                    (y / 2) * self.chroma_width + x / 2
-                } else {
-                    source
-                };
-                ycocg(
-                    self.red_or_luma[source],
-                    self.green_or_co[chroma],
-                    self.blue_or_cg[chroma],
-                    self.loss,
-                )
-            };
-            pixel[..3].copy_from_slice(&color);
-            if copy_alpha {
-                pixel[3] = self.alpha.as_ref().map_or(255, |plane| plane[source]);
+                ];
+                self.store_pixel(source, color, pixel, copy_alpha);
             }
+        }
+    }
+
+    fn write_ycocg_row<const GROUP: usize>(
+        &self,
+        y: usize,
+        pixels: &mut [[u8; 4]],
+        copy_alpha: bool,
+    ) {
+        let chroma_row = (y / GROUP) * self.chroma_width;
+        // MS-RDPEGDI 3.1.9.1.3: a subsampled chroma pair covers a 2x2 block.
+        for (column, group) in pixels.chunks_mut(GROUP).enumerate() {
+            let chroma = chroma_row + column;
+            let offsets =
+                chroma_offsets(self.green_or_co[chroma], self.blue_or_cg[chroma], self.loss);
+            for (i, pixel) in group.iter_mut().enumerate() {
+                let source = y * self.width + column * GROUP + i;
+                let luma = i16::from(self.red_or_luma[source]);
+                let color = offsets.map(|offset| (luma + offset).clamp(0, 255) as u8);
+                self.store_pixel(source, color, pixel, copy_alpha);
+            }
+        }
+    }
+
+    fn store_pixel(&self, source: usize, color: [u8; 3], pixel: &mut [u8; 4], copy_alpha: bool) {
+        pixel[..3].copy_from_slice(&color);
+        if copy_alpha {
+            pixel[3] = self.alpha.as_ref().map_or(255, |plane| plane[source]);
         }
     }
 }
 
-fn ycocg(luma: u8, co: u8, cg: u8, loss: u8) -> [u8; 3] {
+fn chroma_offsets(co: u8, cg: u8, loss: u8) -> [i16; 3] {
+    #[cfg(test)]
+    CHROMA_SAMPLES.update(|count| count + 1);
     // Recover the two's-complement nine-bit chroma before the inverse matrix.
     // CLL >= 1 makes both values even, so division by two is exact.
     let recover = |value: u8| {
@@ -149,10 +169,9 @@ fn ycocg(luma: u8, co: u8, cg: u8, loss: u8) -> [u8; 3] {
     };
     let co = recover(co);
     let cg = recover(cg);
-    let y = i16::from(luma);
     // Apply the Microsoft R/B interchange required for RDP bitmap YCoCg
     // by MS-RDPEGDI 3.1.9.1.2, then store the corrected color as BGR.
-    [y + co - cg, y + cg, y - co - cg].map(|value| value.clamp(0, 255) as u8)
+    [co - cg, cg, -co - cg]
 }
 
 fn plane<'a>(
@@ -381,6 +400,37 @@ mod tests {
     }
 
     #[test]
+    fn subsampled_bitmap_recovers_chroma_once_per_visible_pair() {
+        use crate::{Limits, graphics::Graphics};
+
+        // Five columns and three bottom-up scanlines, clipped to the top-left 3x2.
+        let mut packet: Vec<_> = [1u16, 1, 0, 0, 4, 2, 5, 3, 32, 0x401, 43]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        packet.push(0x09);
+        packet.extend(1..=15); // alpha
+        packet.extend(50..65); // luma
+        packet.extend([1, 255, 0, 253, 4, 0]); // Co
+        packet.extend([254, 3, 0, 2, 255, 0]); // Cg
+        let mut graphics = Graphics::new(3, 2, Limits::default()).unwrap();
+        CHROMA_SAMPLES.set(0);
+        graphics.bitmap_update(&packet).unwrap();
+        assert_eq!(
+            graphics.pixels().as_chunks::<4>().0,
+            [
+                [55, 62, 61, 11],
+                [56, 63, 62, 12],
+                [67, 61, 59, 13],
+                [58, 53, 56, 6],
+                [59, 54, 57, 7],
+                [53, 60, 55, 8],
+            ],
+        );
+        assert_eq!(CHROMA_SAMPLES.get(), 4);
+    }
+
+    #[test]
     fn odd_chroma_planes_expand_before_bottom_up_conversion() {
         let raw = [
             0x29, 10, 20, 30, 40, 50, 60, 70, 80, 90, // 3x3 luma, bottom up
@@ -397,6 +447,28 @@ mod tests {
             0x20, 0, 0, 0x20, 0, 0,
         ];
         assert_eq!(decode(&rle, 3, 3).unwrap(), expected);
+        #[cfg(feature = "graphics")]
+        for data in [&raw[..], &rle[..]] {
+            let mut surface = [[19u8; 12]; 3];
+            CHROMA_SAMPLES.set(0);
+            decode_to_surface(data, 3, 3, surface.iter_mut().map(|row| row.as_mut_slice()))
+                .unwrap();
+            for (row, bitmap_row) in surface
+                .iter()
+                .zip(expected.as_chunks::<12>().0.iter().rev())
+            {
+                for (pixel, bitmap_pixel) in row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(bitmap_row.as_chunks::<4>().0)
+                {
+                    assert_eq!(&pixel[..3], &bitmap_pixel[..3]);
+                    assert_eq!(pixel[3], 19);
+                }
+            }
+            assert_eq!(CHROMA_SAMPLES.get(), 6);
+        }
         assert!(decode(&raw[..raw.len() - 1], 3, 3).is_err());
         assert!(decode(&rle[..rle.len() - 1], 3, 3).is_err());
     }

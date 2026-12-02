@@ -199,7 +199,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'RDP protocol tests failed' }
           cargo test --manifest-path crates/cstp/Cargo.toml --target-dir target --locked
           if ($LASTEXITCODE -ne 0) { throw 'CSTP protocol tests failed' }
-          cargo test --locked --bin rustterm -- app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: monochrome_ windows_wheel app::database_view::
+          cargo test --locked --bin rustterm -- app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: monochrome_ windows_wheel app::database_view:: app::updates:: portable_updates_are_applied_on_quit
           if ($LASTEXITCODE -ne 0) { throw 'Desktop UI tests failed' }
           cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database::
           if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }
@@ -207,6 +207,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed' }
           python tools/release/artifacts.py package-windows --release --output dist
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
+          $env:RUSTTERM_TEST_WINDOWS_ZIP = (Get-Item dist/rustterm-*-windows-x86_64.zip).FullName
+          cargo test --locked --lib update::portable::tests::packaged_helper_updates_on_exit_without_relaunching -- --ignored --exact
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows update failed' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}

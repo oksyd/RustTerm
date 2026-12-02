@@ -110,6 +110,7 @@ struct SettingsDraft {
     auto_reconnect: bool,
     status_bar_monitoring: bool,
     check_updates: bool,
+    auto_download_portable_updates: bool,
 }
 
 struct LockFields {
@@ -208,6 +209,7 @@ impl SettingsForm {
             auto_reconnect: settings.auto_reconnect,
             status_bar_monitoring: settings.status_bar_monitoring,
             check_updates: settings.check_updates,
+            auto_download_portable_updates: settings.auto_download_portable_updates,
         };
         let configured = lock.password_hash.is_some();
         let mut form = Self {
@@ -289,6 +291,7 @@ impl SettingsForm {
                 auto_reconnect: self.values.auto_reconnect,
                 status_bar_monitoring: self.values.status_bar_monitoring,
                 check_updates: self.values.check_updates,
+                auto_download_portable_updates: self.values.auto_download_portable_updates,
             }
             || self.lock_is_dirty(cx)
     }

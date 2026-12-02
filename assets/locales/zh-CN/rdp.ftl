@@ -52,7 +52,7 @@ rdp-prevent-idle-help = 空闲 30 秒后轻移远端鼠标并立即归位，防�
 
 rdp-connection-information = 连接信息
 
-rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。控制期间，快捷键交给 Windows。Ctrl+V 粘贴剪贴板或选中的文件；Ctrl+Shift+V 强制使用本机剪贴板。
+rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。Ctrl+Alt+End 打开远程 Windows 安全屏幕。Ctrl+V 粘贴剪贴板或选中的文件，Ctrl+Shift+V 强制使用本机剪贴板。
 
 rdp-control-release-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+左 Alt 返回本机。右 Alt（AltGr）仍用于输入字符。
 
@@ -186,6 +186,8 @@ rdp-play-remote-audio-on-this-computer = 在本机播放远程声音
 
 rdp-rdp-authentication-failed = RDP 身份验证失败
 rdp-credssp-server-error = RDP 服务器返回了 CredSSP 身份验证错误
+rdp-credssp-negotiation-rejected = RDP 服务器在验证密码前拒绝了 NTLM 协商
+rdp-credentials-rejected = RDP 登录失败。请核对该端口对应的远程桌面服务的用户名、域和密码
 rdp-credssp-client-error = RDP 客户端未能完成 CredSSP 身份验证
 rdp-authorization-denied = 服务器拒绝了此账户的远程桌面访问权限
 
@@ -215,7 +217,7 @@ rdp-rdp-port-must-be-between-1-and-65535 = RDP 端口必须在 1 到 65535 之�
 
 rdp-rdp-requires-network-level-authentication-nla = RDP 要求网络级别身份验证（NLA）
 
-rdp-rdp-resolution-must-be-320-3840-pixels-wide-and-200 = RDP 分辨率宽度须为 320–3840 像素，高度须为 200–2160 像素，总像素数不得超过 8294400
+rdp-rdp-resolution-must-be-320-3840-pixels-wide-and-200 = RDP 分辨率至少为 320 × 200 像素，最大为 3840 × 2160，竖屏桌面最大为 2160 × 3840。
 
 rdp-rdp-returned-an-invalid-or-unsupported-protocol-message = RDP 返回了无效或不支持的协议消息
 
@@ -375,7 +377,7 @@ rdp-trust-once = 仅信任本次
 
 rdp-trusted-certificate-sha-256 = 已信任证书 SHA-256
 
-rdp-use-1-4-rdp-monitors-each-320-3840-by-200 = 可使用 1–4 台远程显示器，每台为 320–3840 × 200–2160 像素，多屏宽度须为偶数且总宽度不超过 8192 像素
+rdp-use-1-4-rdp-monitors-each-320-3840-by-200 = 可使用 1–4 台显示器，每台至少为 320 × 200 像素，最大为 3840 × 2160，竖屏桌面最大为 2160 × 3840。多屏时，每台宽度须为偶数，总宽度不得超过 8192 像素。
 
 rdp-use-copy-instead-of-cut-to-send-files-to-the = 发送文件到远程桌面时请使用“复制”，而非“剪切”
 

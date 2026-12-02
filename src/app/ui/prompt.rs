@@ -1,37 +1,66 @@
 //! One themed renderer for every existing window.prompt call on every platform.
+mod ssh;
+pub use ssh::{SshHostContext, changed_ssh_host_title, confirm_ssh_host, review_ssh_host_key};
+
 use super::{ButtonStyle, colors, metrics, scrollable};
 use gpui::{
-    App, AppContext, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PromptButton,
-    PromptHandle, PromptLevel, PromptResponse, Render, RenderablePromptHandle, ScrollHandle,
-    Window, div, prelude::*, px, rgb, rgba,
+    App, AppContext, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
+    PromptButton, PromptLevel, PromptResponse, Render, ScrollHandle, Window, div, prelude::*, px,
+    rgb, rgba,
 };
 use rustterm::i18n::{messages as key, tr};
 
 pub fn install(cx: &mut App) {
-    cx.set_prompt_builder(build);
+    install_with_fields(Vec::new(), cx);
 }
 
-fn build(
-    level: PromptLevel,
-    message: &str,
-    detail: Option<&str>,
-    actions: &[PromptButton],
-    handle: PromptHandle,
+#[derive(Clone)]
+struct CopyField {
+    label: String,
+    value: String,
+}
+
+fn install_with_fields(fields: Vec<CopyField>, cx: &mut App) {
+    cx.set_prompt_builder(move |level, message, detail, actions, handle, window, cx| {
+        let cancel = cancel_index(actions);
+        let prompt = cx.new(|cx| Dialog {
+            level,
+            message: message.into(),
+            detail: detail.map(str::to_owned),
+            actions: actions.to_vec(),
+            selected: fields.len() + cancel.unwrap_or(0),
+            fields: fields.clone(),
+            copied: None,
+            cancel,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+        });
+        handle.with_view(prompt, window, cx)
+    });
+}
+
+fn confirm_with_fields(
+    title: &str,
+    detail: &str,
+    fields: Vec<CopyField>,
+    confirm: &'static str,
     window: &mut Window,
     cx: &mut App,
-) -> RenderablePromptHandle {
-    let cancel = cancel_index(actions);
-    let prompt = cx.new(|cx| Dialog {
-        level,
-        message: message.into(),
-        detail: detail.map(str::to_owned),
-        actions: actions.to_vec(),
-        selected: cancel.unwrap_or(0),
-        cancel,
-        focus: cx.focus_handle(),
-        scroll: ScrollHandle::new(),
-    });
-    handle.with_view(prompt, window, cx)
+) -> impl Future<Output = bool> + use<> {
+    // GPUI constructs the view synchronously. Only this prompt owns the fingerprint rows.
+    install_with_fields(fields, cx);
+    let answer = window.prompt(
+        PromptLevel::Critical,
+        title,
+        Some(detail),
+        &[
+            PromptButton::cancel(tr(key::COMMON_CANCEL)),
+            PromptButton::new(tr(confirm)),
+        ],
+        cx,
+    );
+    install(cx);
+    async move { answer.await == Ok(1) }
 }
 
 fn cancel_index(actions: &[PromptButton]) -> Option<usize> {
@@ -66,6 +95,8 @@ struct Dialog {
     level: PromptLevel,
     message: String,
     detail: Option<String>,
+    fields: Vec<CopyField>,
+    copied: Option<usize>,
     actions: Vec<PromptButton>,
     selected: usize,
     cancel: Option<usize>,
@@ -74,11 +105,21 @@ struct Dialog {
 }
 
 impl Dialog {
+    fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(field) = self.fields.get(index) {
+            crate::app::clipboard::write(cx, ClipboardItem::new_string(field.value.clone()));
+            self.copied = Some(index);
+            cx.notify();
+        } else {
+            cx.emit(PromptResponse(index - self.fields.len()));
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // No keystroke from a confirmation can reach a terminal beneath it.
         window.prevent_default();
         cx.stop_propagation();
-        let count = self.actions.len();
+        let count = self.fields.len() + self.actions.len();
         if count == 0 {
             return;
         }
@@ -88,7 +129,7 @@ impl Dialog {
                     cx.emit(PromptResponse(index));
                 }
             }
-            "enter" | "return" | "space" => cx.emit(PromptResponse(self.selected)),
+            "enter" | "return" | "space" => self.choose(self.selected, cx),
             "left" | "up" | "tab"
                 if event.keystroke.key != "tab" || event.keystroke.modifiers.shift =>
             {
@@ -124,7 +165,7 @@ impl Render for Dialog {
         } else {
             64.
         };
-        let body = div()
+        let mut body = div()
             .id("prompt-body")
             .min_w_0()
             .min_h_0()
@@ -155,6 +196,56 @@ impl Render for Dialog {
                         .child(detail),
                 )
             });
+        for (index, field) in self.fields.iter().enumerate() {
+            body = body.child(
+                div()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_color(rgb(colors().muted))
+                                    .child(field.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .font_family(super::MONOSPACE_FONT)
+                                    .text_size(px(12.))
+                                    .child(field.value.clone()),
+                            ),
+                    )
+                    .child(
+                        super::icon_button(
+                            ("prompt-copy", index),
+                            if self.copied == Some(index) {
+                                super::Icon::Check
+                            } else {
+                                super::Icon::Copy
+                            },
+                            key::COMMON_COPY,
+                        )
+                        .when(self.selected == index, |button| {
+                            button.border_1().border_color(rgb(colors().accent))
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                this.choose(index, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
         let mut actions = div()
             .flex()
             .gap(px(metrics::GAP))
@@ -191,7 +282,7 @@ impl Render for Dialog {
                     .justify_center()
                     .cursor_pointer()
                     .border_1()
-                    .border_color(if self.selected == index {
+                    .border_color(if self.selected == self.fields.len() + index {
                         rgb(colors().accent)
                     } else {
                         rgba(0)

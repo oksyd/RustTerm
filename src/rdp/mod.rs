@@ -90,7 +90,9 @@ pub enum RdpError {
     NlaRequired,
     #[error("{}", crate::i18n::tr(i18n_key::RDP_RDP_AUTHENTICATION_FAILED))]
     Authentication,
-    #[error("{message}: {0}", message = crate::i18n::tr(i18n_key::RDP_CREDSSP_SERVER_ERROR))]
+    #[error("{message}: {0}", message = crate::i18n::tr(i18n_key::RDP_CREDSSP_NEGOTIATION_REJECTED))]
+    CredSspNegotiation(sspi::credssp::NStatusCode),
+    #[error("{message}: {0}", message = connection_error::credssp_message(*.0))]
     CredSspStatus(sspi::credssp::NStatusCode),
     #[error("{message}: {0:?}", message = crate::i18n::tr(i18n_key::RDP_CREDSSP_CLIENT_ERROR))]
     CredSspClient(sspi::ErrorKind),
@@ -186,6 +188,7 @@ impl RdpError {
             Self::CertificateRejected => "rdp-error-certificate-rejected",
             Self::NlaRequired => "rdp-error-nla-required",
             Self::Authentication => "rdp-error-authentication",
+            Self::CredSspNegotiation(_) => "rdp-error-credssp-negotiation",
             Self::CredSspStatus(_) => "rdp-error-credssp-status",
             Self::CredSspClient(_) => "rdp-error-credssp-client",
             Self::AuthorizationDenied => "rdp-error-authorization-denied",
@@ -216,7 +219,7 @@ impl RdpError {
         match self {
             Self::ServerNegotiation { .. } => Some("rdp-neg-failure"),
             Self::ServerDisconnect { .. } => Some("set-error-info"),
-            Self::CredSspStatus(status) => status.name(),
+            Self::CredSspNegotiation(status) | Self::CredSspStatus(status) => status.name(),
             Self::AuthorizationDenied => Some("early-user-authorization"),
             Self::Network { stage, .. } => Some(stage.code()),
             Self::Protocol(context) | Self::Unsupported(context) | Self::Limit(context) => {
@@ -231,7 +234,7 @@ impl RdpError {
             Self::Server(code)
             | Self::ServerNegotiation { code }
             | Self::ServerDisconnect { code } => Some(*code),
-            Self::CredSspStatus(status) => Some(status.0),
+            Self::CredSspNegotiation(status) | Self::CredSspStatus(status) => Some(status.0),
             Self::AuthorizationDenied => {
                 Some(sspi::credssp::EarlyUserAuthResult::AccessDenied as u32)
             }
@@ -475,6 +478,7 @@ pub enum RdpCommand {
         height: u16,
     },
     SetDesktopLayout(RdpDesktopLayout),
+    CancelDesktopLayout,
     Clipboard {
         revision: u64,
         action: RdpClipboardAction,

@@ -121,10 +121,10 @@ impl RdpView {
                             if this.closed {
                                 return false;
                             }
-                            this.cursor.update(state);
+                            let repaint = this.cursor.update(state);
                             this.hide_local_pointer =
                                 this.cursor.hides_platform_cursor().unwrap_or(false);
-                            if this.surface_visible() {
+                            if repaint && this.surface_visible() {
                                 cx.notify();
                             }
                             true
@@ -152,9 +152,13 @@ impl RdpView {
                             return false;
                         }
                         let mut activity = false;
+                        let mut metadata_changed = false;
                         if let Some((size, depth)) = desktop {
+                            metadata_changed = this.desktop_size != size
+                                || this.negotiated_color_depth != Some(depth);
                             if this.desktop_size != size {
                                 this.desktop_size = size;
+                                this.last_resize.observed(size);
                                 this.window_state.record_values(
                                     "rdp-desktop-resized",
                                     [this.index as u64, u64::from(size.0), u64::from(size.1)],
@@ -166,7 +170,11 @@ impl RdpView {
                         }
                         this.refresh_application_frames(cx);
                         if this.surface_visible() {
-                            cx.notify();
+                            if this.frames.as_ref().is_some_and(|frames| {
+                                render::frame_needs_redraw(frames, metadata_changed)
+                            }) {
+                                cx.notify();
+                            }
                         } else if !this.unread {
                             this.set_unread(true);
                             activity = true;
@@ -227,7 +235,7 @@ impl RdpView {
                 self.close_application_windows(cx);
                 self.applications = remote_app::Applications::default();
                 self.resize_task = None;
-                self.last_resize = None;
+                self.last_resize = LastResize::Settled;
                 self.cancel_file_clipboard_read();
                 self.content_publication = None;
                 self.incoming_files = None;
@@ -317,29 +325,16 @@ impl RdpView {
                         }
                         Timer::after(Duration::from_millis(100)).await;
                     };
-                    let detail = rustterm::trf!(
-                        i18n_key::CONNECTIONS_SSH_FINGERPRINT_TUNNEL,
-                        host = challenge.host,
-                        port = challenge.port,
-                        algorithm = challenge.algorithm,
-                        fingerprint = challenge.fingerprint,
-                        target = target,
-                        target_port = target_port
-                    );
                     let response = cx.update(|window, cx| {
-                        window.prompt(
-                            PromptLevel::Warning,
-                            tr(i18n_key::REDIS_VERIFY_THE_SSH_TUNNEL_HOST_KEY),
-                            Some(&detail),
-                            &[
-                                tr(i18n_key::COMMON_CANCEL),
-                                tr(i18n_key::TERMINAL_TRUST_AND_SAVE),
-                            ],
+                        ui::prompt::confirm_ssh_host(
+                            &challenge,
+                            ui::prompt::SshHostContext::Rdp(&target, target_port),
+                            window,
                             cx,
                         )
                     });
                     let trusted = match response {
-                        Ok(response) => response.await == Ok(1),
+                        Ok(response) => response.await,
                         Err(_) => false,
                     };
                     let current = this
@@ -609,6 +604,7 @@ mod tests {
             assert!(!retry.prompts_for_password(&saved, &changed));
         }
         for error in [
+            RdpError::CredSspNegotiation(NStatusCode::LOGON_FAILURE),
             RdpError::AuthorizationDenied,
             RdpError::CredSspStatus(NStatusCode::ACCOUNT_LOCKED_OUT),
         ] {
@@ -639,16 +635,19 @@ mod tests {
         };
         for (width, height, device_scale, expected) in [
             (2560., 720., 2., (3840, 1080)),
-            (720., 1600., 2., (972, 2160)),
+            (2160., 3840., 1., (2160, 3840)),
+            (1080., 1920., 2., (2160, 3840)),
+            (720., 1600., 2., (1440, 3200)),
+            (1440., 3200., 2., (1728, 3840)),
             (200., 150., 1., (320, 240)),
         ] {
             let pane = (width, height + ui::PANE_HEADER_HEIGHT);
             let initial = connection_config(&saved, pane, device_scale);
             assert_eq!((initial.width, initial.height), expected);
-            let layout = resize_request(pane, device_scale, None, current).unwrap();
+            let layout = resize_request(pane, device_scale, None, Some(current)).unwrap();
             assert_eq!(layout.size, expected);
             assert_eq!(Some(layout.desktop_scale), initial.desktop_scale);
-            assert_eq!(resize_request(pane, device_scale, None, layout), None);
+            assert_eq!(resize_request(pane, device_scale, None, Some(layout)), None);
         }
     }
 

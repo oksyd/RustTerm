@@ -152,6 +152,14 @@ terminal-host-host-port-algorithm-algorithm-sha-256-fingerprint-fingerprint-veri
     请通过可信渠道核对后保存。
 
 terminal-host-key-changed = 主机密钥变化
+terminal-ssh-host-identity-changed = SSH 主机 { $endpoint } 的密钥已变更
+terminal-ssh-jump-host-identity-changed = SSH 跳板机 { $endpoint } 的密钥已变更
+terminal-ssh-review-host-key = 核对主机指纹…
+terminal-ssh-previous-host-key = 已保存的主机密钥
+terminal-ssh-presented-host-key = 本次连接收到的密钥
+terminal-ssh-verify-changed-host-key = 重装系统可能会改变主机密钥。请通过服务器控制台或向管理员核对新指纹。指纹不符或无法核实时，请取消连接。
+terminal-ssh-replace-and-continue = 替换并继续连接
+terminal-ssh-trust-and-connect = 信任并继续连接
 
 terminal-host-key-rejected = 主机密钥被拒绝
 

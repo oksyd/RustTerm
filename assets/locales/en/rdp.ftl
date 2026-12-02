@@ -52,7 +52,7 @@ rdp-prevent-idle-help = After 30 seconds without input, briefly move the remote 
 
 rdp-connection-information = Connection information
 
-rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. While controlling, shortcuts go to Windows. Ctrl+V pastes the clipboard or selected files; Ctrl+Shift+V forces the local clipboard.
+rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. Ctrl+Alt+End opens the remote Windows security screen. Ctrl+V pastes the clipboard or selected files. Ctrl+Shift+V forces the local clipboard.
 
 rdp-control-release-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. Use the left Alt key; AltGr remains available for typing.
 
@@ -186,6 +186,8 @@ rdp-play-remote-audio-on-this-computer = Play remote audio on this computer
 
 rdp-rdp-authentication-failed = RDP authentication failed
 rdp-credssp-server-error = The RDP server reported a CredSSP authentication error
+rdp-credssp-negotiation-rejected = The RDP server rejected NTLM negotiation before password verification
+rdp-credentials-rejected = RDP sign-in failed. Check the username, domain and password for the remote desktop service on this port
 rdp-credssp-client-error = The RDP client could not complete CredSSP authentication
 rdp-authorization-denied = The server denied this account permission to open a remote desktop session
 
@@ -215,7 +217,7 @@ rdp-rdp-port-must-be-between-1-and-65535 = RDP port must be between 1 and 65535
 
 rdp-rdp-requires-network-level-authentication-nla = RDP requires Network Level Authentication (NLA)
 
-rdp-rdp-resolution-must-be-320-3840-pixels-wide-and-200 = RDP resolution must be 320–3840 pixels wide and 200–2160 pixels high, with at most 8294400 pixels
+rdp-rdp-resolution-must-be-320-3840-pixels-wide-and-200 = RDP resolution must be at least 320 × 200 pixels. The maximum is 3840 × 2160, or 2160 × 3840 for a portrait desktop.
 
 rdp-rdp-returned-an-invalid-or-unsupported-protocol-message = RDP returned an invalid or unsupported protocol message
 
@@ -387,7 +389,7 @@ rdp-trust-once = Trust once
 
 rdp-trusted-certificate-sha-256 = Trusted certificate SHA-256
 
-rdp-use-1-4-rdp-monitors-each-320-3840-by-200 = Use 1–4 RDP monitors, each 320–3840 by 200–2160 pixels, with a combined width of at most 8192 pixels
+rdp-use-1-4-rdp-monitors-each-320-3840-by-200 = Use 1–4 monitors of at least 320 × 200 pixels each. The maximum is 3840 × 2160, or 2160 × 3840 for a portrait desktop. Multiple monitors require even widths and a combined width of at most 8192 pixels.
 
 rdp-use-copy-instead-of-cut-to-send-files-to-the = Use Copy instead of Cut to send files to the remote desktop
 

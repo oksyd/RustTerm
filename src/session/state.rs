@@ -1,7 +1,8 @@
 use crate::i18n::messages as i18n_key;
 
 use super::{
-    FailureKind, ForwardController, ResourceClient, SessionState, SftpClient, ZmodemStatus,
+    FailureKind, ForwardController, HostKeyFingerprint, ResourceClient, SessionState, SftpClient,
+    ZmodemStatus,
 };
 use crate::terminal::{ShellCommand, Snapshot, Terminal};
 use std::{
@@ -33,6 +34,9 @@ fn input_loss_notice() -> &'static str {
 pub(super) enum LifecycleEvent {
     Connecting,
     WaitingHostKey {
+        review_id: uuid::Uuid,
+        previous: Vec<HostKeyFingerprint>,
+        is_jump: bool,
         host: String,
         port: u16,
         algorithm: String,
@@ -100,12 +104,18 @@ impl Lifecycle {
                 self.state = SessionState::WaitingAuthentication
             }
             LifecycleEvent::WaitingHostKey {
+                review_id,
+                previous,
+                is_jump,
                 host,
                 port,
                 algorithm,
                 fingerprint,
             } => {
                 self.state = SessionState::WaitingHostKey {
+                    review_id,
+                    previous,
+                    is_jump,
                     host,
                     port,
                     algorithm,
@@ -179,7 +189,7 @@ pub(super) struct Shared {
     pub(super) snapshot_notify: Notify,
     pub(super) actor_stop: CancellationToken,
     pub(super) io_stop: CancellationToken,
-    pub(super) trust: Mutex<Option<oneshot::Sender<bool>>>,
+    pub(super) trust: Mutex<Option<(uuid::Uuid, oneshot::Sender<bool>)>>,
     pub(super) sftp: Mutex<Option<SftpClient>>,
     pub(super) resources: Mutex<Option<ResourceClient>>,
     pub(super) docker: Mutex<Option<crate::docker::DockerClient>>,
@@ -398,6 +408,9 @@ mod tests {
         shared.io_stop.cancel();
         shared.transition(LifecycleEvent::Disconnected { exit_code: None });
         assert!(!shared.transition(LifecycleEvent::WaitingHostKey {
+            review_id: uuid::Uuid::new_v4(),
+            previous: Vec::new(),
+            is_jump: false,
             host: "example.test".into(),
             port: 22,
             algorithm: "ssh-ed25519".into(),

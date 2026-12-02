@@ -213,7 +213,7 @@ fn interrupted_replacement_recovers_and_tampered_staging_never_changes_installat
 }
 
 #[test]
-fn preparation_is_exclusive_and_closing_without_restart_removes_staging() {
+fn abandoning_preparation_removes_staging_and_releases_the_lock() {
     let (_root, prepared) = prepared();
     let path = prepared.directory.path().to_path_buf();
     let prefix = path.parent().unwrap().to_path_buf();
@@ -289,4 +289,85 @@ fn failed_post_install_rollback_remains_recoverable() {
     drop(locked);
     apply(directory).unwrap();
     validate_installation(prefix, "99.0.0").unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "uses the release ZIP produced by the Windows packaging job"]
+fn packaged_helper_updates_on_exit_without_relaunching() -> Result<()> {
+    use std::{
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+    };
+
+    let archive =
+        PathBuf::from(std::env::var_os("RUSTTERM_TEST_WINDOWS_ZIP").context("Missing test ZIP")?);
+    let mut current = release();
+    current.version = CURRENT_VERSION.to_owned();
+    current.archive.name = format!("rustterm-{CURRENT_VERSION}-windows-x86_64.zip");
+    let root = tempfile::tempdir()?;
+    let prefix = unpack(&archive, root.path(), &current)?;
+    let user_file = prefix.join("my connections.txt");
+    fs::write(&user_file, b"keep")?;
+    let next = root.path().join("next");
+    // This PE fixture can be installed but cannot be launched. A spurious restart
+    // would fail, roll back the transaction and fail the checks below.
+    write_payload(&next, "99.0.0");
+    let prepared = prepare(
+        &prefix,
+        &next,
+        "99.0.0",
+        validate_installation(&prefix, CURRENT_VERSION)?,
+    )?;
+    let stage = prepared.directory.path().to_owned();
+    prepared.handoff();
+
+    // Keep the installed image running and locked with an idle credential worker.
+    // Its stdin stays open and no credentials or requests are sent to it.
+    let mut parent = Command::new(prefix.join(BINARY))
+        .arg("--credential-worker")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut helper = Command::new(stage.join("helper.exe"))
+        .arg("--apply-portable-update")
+        .arg(&stage)
+        .arg(parent.id().to_string())
+        .arg("--no-restart")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let (ready, handshake) = mpsc::channel();
+    let mut stdout = helper.stdout.take().context("Missing helper stdout")?;
+    thread::spawn(move || {
+        let mut bytes = [0; 6];
+        let _ = ready.send(stdout.read_exact(&mut bytes).map(|()| bytes));
+    });
+    let result = (|| -> Result<()> {
+        ensure!(
+            handshake.recv_timeout(Duration::from_secs(30))?? == *b"ready\n",
+            "Invalid helper handshake"
+        );
+        ensure!(parent.try_wait()?.is_none() && !stage.join("applying").exists());
+        drop(parent.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = helper.try_wait()? {
+                ensure!(status.success(), "Update helper exited with {status}");
+                break;
+            }
+            ensure!(Instant::now() < deadline, "Update helper did not exit");
+            thread::sleep(Duration::from_millis(50));
+        }
+        ensure!(stage.join("complete").is_file());
+        validate_installation(&prefix, "99.0.0")?;
+        ensure!(fs::read(&user_file)? == b"keep");
+        Ok(())
+    })();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    let _ = parent.kill();
+    let _ = parent.wait();
+    result
 }

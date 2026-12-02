@@ -48,6 +48,16 @@ fn surface_frames(frames: &[(u8, Option<u8>)]) -> tokio_util::bytes::Bytes {
     packet.into()
 }
 
+fn unframed_bitmap(blue: u8) -> tokio_util::bytes::Bytes {
+    // One unmarked TS_FP_UPDATE_BITMAP with a 1x1, bottom-up 24-bit bitmap.
+    let mut packet = vec![0, 31, 1, 26, 0];
+    for field in [1u16, 1, 0, 0, 0, 0, 1, 1, 24, 0, 4] {
+        packet.extend(field.to_le_bytes());
+    }
+    packet.extend([blue, 0, 0, 0]);
+    packet.into()
+}
+
 fn surface_session(acknowledge: bool) -> rustrdp::Session {
     let (recording, _) = surface_recording(acknowledge);
     crate::rdp::input_worker::session_from_fixture(&recording).0
@@ -200,7 +210,7 @@ fn distant_gfx_updates_only_compare_touched_tiles_at_end_and_between_frames() {
             },
         )
         .unwrap();
-    let framed = framed.unwrap();
+    let framed = snapshot.frame(framed.unwrap().acknowledgement);
     let finished = snapshot
         .capture(&mut session, None, false)
         .unwrap()
@@ -278,6 +288,14 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
         for packet in &finalization {
             ready.session.process(packet).unwrap();
         }
+        // While TCP activation finishes, the handshake can queue the next
+        // graphics frame's START on an already authenticated sideband.
+        let mut next_frame = vec![0x30, 7, 0xe0, 4];
+        next_frame.extend(gfx_pdu(11, &[0, 0, 0, 0, 2, 0, 0, 0]));
+        let tunnel = rustrdp::multitransport::TransportProtocol::Reliable;
+        let pending =
+            tokio_util::bytes::Bytes::from(rustrdp::multitransport::data_pdu(&next_frame).unwrap());
+        ready.startup_tunnels.push_back((tunnel, pending.clone()));
         let (_source, mut commands) = commands::channel(16, 65536);
         let (events, _received) = mpsc::channel(16);
         let (frames, displayed) = watch::channel(None);
@@ -292,7 +310,12 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
             redirection: redirection(pointer),
         };
         let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
-        let outgoing: Vec<_> = worker.initial_outputs.drain(..).collect();
+        let mut budget = InteractionBudget::new();
+        let Some(Incoming::Outputs(outgoing)) = worker.next(&mut budget).await.unwrap() else {
+            panic!(
+                "the already copied startup frame must be acknowledged before decoding the tunnel backlog"
+            );
+        };
         assert!(
             matches!(&outgoing[..], [Event::Send(packet)] if packet.ends_with(&expected_ack(1, 1))),
             "missing startup GFX ACK (GFX first: {gfx_first})"
@@ -306,6 +329,11 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
                 .unwrap()
                 .ends_with(&expected_ack(1, 1))
         );
+        assert!(matches!(
+            worker.next(&mut budget).await.unwrap(),
+            Some(Incoming::Pdu { packet, tunnel: Some(protocol) })
+                if packet == pending && protocol == tunnel
+        ));
         // Hold the previous desktop's display deadline well past reactivation.
         // A complete frame for the new desktop must still reach the frontend.
         let now = Instant::now();
@@ -576,6 +604,50 @@ async fn surface_end_exposes_due_pixels_before_the_next_frame_and_ack_waits_for_
             assert!(
                 matches!(&events[..], [Event::Send(bytes)] if bytes.ends_with(&[0x38,0,0,0,4,0,0,0]))
             );
+            // Even when the next GFX frame restores the displayed desktop, its
+            // presentation receipt must still carry the earlier Surface END.
+            worker
+                .process_packet(surface_frames(&[(5, Some(99))]), None)
+                .await
+                .unwrap();
+            let Step::Outputs(events) = worker
+                .process_packet(
+                    gfx_packet([
+                        gfx_pdu(11, &[0, 0, 0, 0, 6, 0, 0, 0]),
+                        gfx_pdu(4, &[1, 0, 55, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0]),
+                        gfx_pdu(12, &[6, 0, 0, 0]),
+                    ]),
+                    None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected graphics output");
+            };
+            let ack = gfx_pdu(13, &[0, 0, 0, 0, 6, 0, 0, 0, 2, 0, 0, 0]);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::Send(bytes) if bytes.ends_with(&ack)))
+            );
+            assert!(worker.graphics.clock.deadline().is_some());
+            worker.publish_frame().await.unwrap();
+            let restored = displayed.borrow().clone().unwrap();
+            assert_eq!(restored.sequence, repeated.sequence + 1);
+            assert!(Arc::ptr_eq(&restored.tiles[0], &repeated.tiles[0]));
+            let receipt = restored.acknowledgement.clone().unwrap();
+            assert!(receipt.requires_presentation());
+            assert_eq!(receipt.frame_id(), 6);
+            let Step::Outputs(events) = worker
+                .dispatch(Incoming::Presented(Some(receipt)), None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected surface presentation feedback");
+            };
+            assert!(
+                matches!(&events[..], [Event::Send(bytes)] if bytes.ends_with(&[0x38,0,0,0,5,0,0,0]))
+            );
         } else {
             assert!(Arc::ptr_eq(&repeated, &mixed));
         }
@@ -660,6 +732,106 @@ async fn graphics_ack_is_independent_of_a_reader_of_the_current_pointer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_surface_frame_only_uses_a_display_slot_when_presentation_is_required() {
+    for acknowledge in [false, true] {
+        let (socket, _peer) = tokio::io::duplex(4096);
+        let (_source, mut commands) = commands::channel(16, 65536);
+        let (events, _received) = mpsc::channel(16);
+        let (frames, displayed) = watch::channel(None);
+        let (_, mut presented) = watch::channel(None);
+        let mut sequence = 0;
+        let frontend = Frontend {
+            events: &events,
+            frames,
+            presented: &mut presented,
+            frame_sequence: &mut sequence,
+            redirection: redirection(watch::channel(None).0),
+        };
+        let mut worker = Worker::start(
+            ready(surface_session(acknowledge), socket),
+            &mut commands,
+            frontend,
+        )
+        .await
+        .unwrap();
+        let interval = Duration::from_secs(600);
+        worker.graphics.clock = FrameClock::new(interval, Instant::now());
+        worker
+            .process_packet(surface_frames(&[(1, Some(42)), (2, Some(99))]), None)
+            .await
+            .unwrap();
+        let first = displayed.borrow().clone().unwrap();
+        assert_eq!(first.tiles[0].pixels[0], 42);
+        // The next slot is due just as the server restores the displayed
+        // pixel, followed by a new color in the same Fast-Path packet.
+        worker.graphics.clock = FrameClock::new(interval, Instant::now());
+        let Step::Outputs(outputs) = worker
+            .process_packet(surface_frames(&[(3, Some(42)), (4, Some(77))]), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected graphics output")
+        };
+        worker.output(outputs, None, None, true).await.unwrap();
+        let current = displayed.borrow().clone().unwrap();
+        assert_eq!(
+            current.tiles[0].pixels[0],
+            if acknowledge { 42 } else { 77 }
+        );
+        assert_eq!(current.sequence, first.sequence + 1);
+        assert_eq!(
+            current
+                .acknowledgement
+                .as_ref()
+                .map(|token| token.frame_id()),
+            acknowledge.then_some(3)
+        );
+        assert_eq!(worker.graphics.completed.is_some(), acknowledge);
+        if let Some(receipt) = current.acknowledgement.clone() {
+            let Step::Outputs(acks) = worker
+                .dispatch(Incoming::Presented(Some(receipt)), None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected presentation acknowledgements")
+            };
+            assert_eq!(acks.len(), 3);
+            for (id, ack) in (1..=3).zip(&acks) {
+                assert!(
+                    matches!(ack, Event::Send(bytes) if bytes.ends_with(&[0x38,0,0,0,id,0,0,0]))
+                );
+            }
+        } else {
+            worker
+                .process_packet(surface_frames(&[(5, Some(99))]), None)
+                .await
+                .unwrap();
+            let Step::Outputs(outputs) = worker
+                .process_packet(unframed_bitmap(77), None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected bitmap output")
+            };
+            worker.output(outputs, None, None, true).await.unwrap();
+            worker.publish_frame().await.unwrap();
+            assert!(Arc::ptr_eq(&current, displayed.borrow().as_ref().unwrap()));
+        }
+        // While the next frame is open, only an earlier completed frame can be displayed.
+        worker
+            .process_packet(vec![0, 13, 4, 8, 0, 4, 0, 0, 0, 6, 0, 0, 0].into(), None)
+            .await
+            .unwrap();
+        assert!(worker.session.graphics_frame_in_progress());
+        worker.publish_frame().await.unwrap();
+        let open = displayed.borrow().clone().unwrap();
+        assert_eq!(open.tiles[0].pixels[0], 77);
+        assert_eq!(open.sequence, current.sequence + u64::from(acknowledge));
+        worker.input_worker.finish(&mut commands).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn identical_unframed_bitmaps_do_not_publish_or_delay_the_next_changed_frame() {
     let (socket, _peer) = tokio::io::duplex(4096);
     let (_source, mut commands) = commands::channel(16, 65536);
@@ -686,13 +858,10 @@ async fn identical_unframed_bitmaps_do_not_publish_or_delay_the_next_changed_fra
     worker.publish_frame().await.unwrap();
     let mut previous_deadline = None;
     for (index, (blue, expected_sequence)) in [(42, 2), (42, 2), (99, 3)].into_iter().enumerate() {
-        // One unmarked TS_FP_UPDATE_BITMAP with a 1x1, bottom-up 24-bit bitmap.
-        let mut packet = vec![0, 31, 1, 26, 0];
-        for field in [1u16, 1, 0, 0, 0, 0, 1, 1, 24, 0, 4] {
-            packet.extend(field.to_le_bytes());
-        }
-        packet.extend([blue, 0, 0, 0]);
-        let Step::Outputs(outputs) = worker.process_packet(packet.into(), None).await.unwrap()
+        let Step::Outputs(outputs) = worker
+            .process_packet(unframed_bitmap(blue), None)
+            .await
+            .unwrap()
         else {
             panic!("expected bitmap output");
         };
@@ -856,8 +1025,8 @@ async fn empty_graphics_frames_acknowledge_without_republishing_or_replacing_vis
     assert_eq!(next.sequence, frame.sequence + 1);
     assert_eq!(next.tiles[0].pixels[..4], [71, 0, 0, 255]);
     assert_eq!(next.acknowledgement.as_ref().unwrap().frame_id(), 7);
-    // A repeated fill reports damage for the entire surface but the displayed
-    // image is already current. END still needs its own GFX acknowledgement.
+    // A repeated fill leaves the displayed pixels current. END still needs its
+    // own GFX acknowledgement.
     let Step::Outputs(outputs) = worker
         .process_packet(gfx_packet([start(8), fill(71), end(8)]), None)
         .await
@@ -898,6 +1067,146 @@ async fn empty_graphics_frames_acknowledge_without_republishing_or_replacing_vis
     let changed = displayed.borrow().clone().unwrap();
     assert_eq!(changed.sequence, next.sequence + 1);
     assert_eq!(changed.tiles[0].pixels[..4], [91, 0, 0, 255]);
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coalesced_gfx_frames_that_restore_the_displayed_desktop_keep_the_next_slot_free() {
+    let (socket, _peer) = tokio::io::duplex(65536);
+    let (_sender, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, displayed) = watch::channel(None);
+    let (_, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let width = crate::rdp::RDP_TILE_SIZE + 1;
+    let mut worker = Worker::start(
+        ready(gfx_session(width, 1), socket),
+        &mut commands,
+        frontend,
+    )
+    .await
+    .unwrap();
+    worker.graphics.clock = FrameClock::new(Duration::from_secs(600), Instant::now());
+    let start = |id| gfx_pdu(11, &[0, 0, 0, 0, id, 0, 0, 0]);
+    let end = |id| gfx_pdu(12, &[id, 0, 0, 0]);
+    let fill = |x: u8, blue| gfx_pdu(4, &[1, 0, blue, 0, 0, 0, 1, 0, x, 0, 0, 0, x + 1, 0, 1, 0]);
+    let Step::Outputs(mut outputs) = worker
+        .process_packet(
+            gfx_packet([start(1), fill(0, 42), end(1), start(2), fill(0, 99), end(2)]),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected graphics output");
+    };
+    let next_slot = worker.graphics.clock.deadline().unwrap();
+    let Step::Outputs(restored) = worker
+        .process_packet(gfx_packet([start(3), fill(0, 42), end(3)]), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected graphics output");
+    };
+    outputs.extend(restored);
+    for id in 1..=3 {
+        let ack = gfx_pdu(13, &[0, 0, 0, 0, id, 0, 0, 0, id, 0, 0, 0]);
+        assert!(
+            outputs
+                .iter()
+                .any(|out| matches!(out, Event::Send(bytes) if bytes.ends_with(&ack)))
+        );
+    }
+    let first = displayed.borrow().clone().unwrap();
+    assert_eq!(first.acknowledgement.as_ref().unwrap().frame_id(), 1);
+    assert_eq!(first.tiles[0].pixels[..8], [42, 0, 0, 255, 0, 0, 0, 255]);
+    worker.output(outputs, None, None, true).await.unwrap();
+    assert!(Arc::ptr_eq(displayed.borrow().as_ref().unwrap(), &first));
+    assert!(worker.graphics.completed.is_none());
+    assert!(worker.graphics.clock.deadline().is_none());
+
+    // Only the published frame and the working snapshot need the unchanged tile.
+    let retained = Arc::strong_count(&first.tiles[1]);
+    // The last order restores one pixel but a different pixel was also changed.
+    worker
+        .process_packet(
+            gfx_packet([
+                start(4),
+                fill(0, 99),
+                fill(1, 77),
+                end(4),
+                start(5),
+                fill(0, 42),
+                end(5),
+            ]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(worker.graphics.clock.deadline(), Some(next_slot));
+    assert_eq!(Arc::strong_count(&first.tiles[1]), retained);
+    worker.publish_frame().await.unwrap();
+    let changed = displayed.borrow().clone().unwrap();
+    assert_eq!(changed.acknowledgement.as_ref().unwrap().frame_id(), 5);
+    assert_eq!(changed.sequence, first.sequence + 1);
+    assert!(!Arc::ptr_eq(&changed.tiles[0], &first.tiles[0]));
+    assert_eq!(changed.tiles[0].pixels[..8], [42, 0, 0, 255, 77, 0, 0, 255]);
+
+    // An unframed order can also restore a completed but unpublished GFX frame.
+    let Step::Outputs(outputs) = worker
+        .process_packet(
+            gfx_packet([start(6), fill(1, 123), end(6), fill(1, 77)]),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected graphics output");
+    };
+    worker.output(outputs, None, None, true).await.unwrap();
+    worker.publish_frame().await.unwrap();
+    assert!(Arc::ptr_eq(displayed.borrow().as_ref().unwrap(), &changed));
+    assert!(worker.graphics.clock.deadline().is_none());
+
+    // A slot can become due during decoding. The restoring END must leave it
+    // available for a different image later in the same transport message.
+    worker
+        .process_packet(gfx_packet([start(7), fill(0, 99), end(7)]), None)
+        .await
+        .unwrap();
+    assert!(worker.graphics.completed.is_some());
+    let earlier = Instant::now() - Duration::from_secs(2);
+    worker.graphics.clock = FrameClock::new(Duration::from_secs(1), earlier);
+    worker.graphics.clock.graphics_dirty(earlier);
+    worker.graphics.clock.published(earlier);
+    worker.graphics.clock.graphics_dirty(Instant::now());
+    assert!(worker.graphics.clock.is_due(Instant::now()));
+    worker
+        .process_packet(
+            gfx_packet([
+                start(8),
+                fill(0, 42),
+                end(8),
+                start(9),
+                fill(0, 111),
+                end(9),
+            ]),
+            None,
+        )
+        .await
+        .unwrap();
+    let latest = displayed.borrow().clone().unwrap();
+    assert_eq!(latest.sequence, changed.sequence + 1);
+    assert_eq!(latest.acknowledgement.as_ref().unwrap().frame_id(), 9);
+    assert_eq!(latest.tiles[0].pixels[..4], [111, 0, 0, 255]);
+    assert!(worker.graphics.completed.is_none());
     worker.input_worker.finish(&mut commands).await.unwrap();
 }
 
@@ -1013,13 +1322,37 @@ async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions(
     assert!(
         matches!(worker.command(command, None).await.unwrap(), Step::Outputs(packets) if packets.is_empty())
     );
-    let mut caps = vec![0x30, 8];
+    let mut limited = vec![0x30, 8];
+    for field in [5_u32, 20, 1, 1280, 720] {
+        limited.extend(field.to_le_bytes());
+    }
+    assert!(matches!(
+        worker
+            .session
+            .process(&dynamic_packet(&limited))
+            .unwrap()
+            .as_slice(),
+        [Event::RequestRejected(rustrdp::Error::Limit(
+            "server display area"
+        ))]
+    ));
+    assert!(
+        worker
+            .session
+            .process(&dynamic_packet(&limited))
+            .unwrap()
+            .is_empty()
+    );
+    worker.session.process(&dynamic_packet(&[0x40, 8])).unwrap();
+    create[1] = 9;
+    worker.session.process(&dynamic_packet(&create)).unwrap();
+    let mut caps = vec![0x30, 9];
     for field in [5_u32, 20, 1, 3840, 2160] {
         caps.extend(field.to_le_bytes());
     }
     let events = worker.session.process(&dynamic_packet(&caps)).unwrap();
     // MS-RDPEDISP 2.2.2.2, including the complete primary monitor definition.
-    let mut expected = vec![0x30, 8];
+    let mut expected = vec![0x30, 9];
     for field in [2_u32, 56, 40, 1, 1, 0, 0, 1920, 1080, 0, 0, 0, 150, 100] {
         expected.extend(field.to_le_bytes());
     }
@@ -1027,6 +1360,13 @@ async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions(
         events
             .iter()
             .any(|event| matches!(event, Event::Send(packet) if packet.ends_with(&expected)))
+    );
+    assert!(
+        worker
+            .session
+            .process(&dynamic_packet(&caps))
+            .unwrap()
+            .is_empty()
     );
     worker.input_worker.finish(&mut commands).await.unwrap();
 }

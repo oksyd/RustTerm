@@ -137,9 +137,7 @@ impl RdpView {
             scale = format!("{scale:.0}")
         );
         if self.zoom == Zoom::Dynamic
-            && self
-                .last_resize
-                .is_some_and(|size| size != self.desktop_size)
+            && matches!(self.last_resize, LastResize::Requested(size) if size != self.desktop_size)
         {
             text.push('\n');
             text.push_str(tr(i18n_key::RDP_DISPLAY_WAITING));
@@ -252,15 +250,25 @@ impl RdpView {
         self.close_menu(window, cx);
         match action {
             Action::Dynamic | Action::Fit | Action::Actual => {
-                self.zoom = match action {
+                if self.zoom == Zoom::Dynamic
+                    && !matches!(action, Action::Dynamic)
+                    && self.state == State::Connected
+                    && !self.send(RdpCommand::CancelDesktopLayout, cx)
+                {
+                    return;
+                }
+                let zoom = match action {
                     Action::Dynamic => Zoom::Dynamic,
                     Action::Fit => Zoom::Fit,
                     _ => Zoom::Actual,
                 };
+                if self.zoom != zoom {
+                    self.last_resize = LastResize::Cancelled;
+                }
+                self.zoom = zoom;
                 self.pan = (0., 0.);
                 self.restore_pan = None;
                 self.display_changed(cx);
-                self.last_resize = None;
                 self.request_resize(cx);
             }
             Action::SendClipboard => self.send_clipboard(window, cx),
@@ -275,22 +283,7 @@ impl RdpView {
                     self.microphone_enabled = enabled;
                 }
             }
-            Action::SecureAttention => {
-                // The complete chord leaves no modifiers held. The mailbox
-                // guarantees ReleaseAll if any part encounters backpressure.
-                for (scancode, pressed) in [
-                    (0x1d, true),
-                    (0x38, true),
-                    (0xe053, true),
-                    (0xe053, false),
-                    (0x38, false),
-                    (0x1d, false),
-                ] {
-                    if !self.send(RdpCommand::Key { scancode, pressed }, cx) {
-                        break;
-                    }
-                }
-            }
+            Action::SecureAttention => self.send_secure_attention(cx),
             Action::ConnectionInfo => return,
             Action::KeyboardHelp => {
                 self.notice = Some(i18n_key::RDP_CONTROL_CLIPBOARD_HELP);

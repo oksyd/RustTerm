@@ -1,10 +1,10 @@
 use super::*;
 use gpui::{
-    AnyElement, ContentMask, CursorStyle, ElementInputHandler, HitboxBehavior, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, canvas, div, point, px, rgb, size,
+    AnyElement, ContentMask, CursorStyle, DevicePixels, ElementInputHandler, HitboxBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, canvas, div, point, px, rgb, size,
 };
 use rustterm::i18n::messages as i18n_key;
-use rustterm::rdp::RdpTile;
+use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
 use std::{sync::Weak, time::Instant};
 use ui::{ButtonStyle, Icon};
 
@@ -87,6 +87,49 @@ impl TileImage {
 }
 
 impl DesktopImages {
+    fn visible_tiles(
+        &mut self,
+        desktop: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+        dimensions: (u16, u16),
+        device_scale: f32,
+    ) -> impl Iterator<Item = &mut TileImage> {
+        let span = |clip: Range<Pixels>, origin: Pixels, length: Pixels, pixels: u16| {
+            if clip.is_empty() {
+                return 0..0;
+            }
+            if clip.start <= origin && clip.end >= origin + length {
+                return 0..usize::from(pixels.div_ceil(RDP_TILE_SIZE));
+            }
+            // tile_bounds snaps edges to device pixels. Include one physical
+            // pixel on either side; prepare_visible applies the exact clip.
+            let margin = px(1. / device_scale);
+            let tile = |position: Pixels| {
+                f32::from(position - origin) / f32::from(length) * f32::from(pixels)
+                    / f32::from(RDP_TILE_SIZE)
+            };
+            tile(clip.start - margin).floor() as usize..tile(clip.end + margin).ceil() as usize
+        };
+        let columns = span(
+            visible.left()..visible.right(),
+            desktop.left(),
+            desktop.size.width,
+            dimensions.0,
+        );
+        let rows = span(
+            visible.top()..visible.bottom(),
+            desktop.top(),
+            desktop.size.height,
+            dimensions.1,
+        );
+        let stride = usize::from(dimensions.0.div_ceil(RDP_TILE_SIZE)).max(1);
+        self.tiles
+            .chunks_mut(stride)
+            .take(rows.end)
+            .skip(rows.start)
+            .flat_map(move |row| row.iter_mut().take(columns.end).skip(columns.start))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.tiles.is_empty()
     }
@@ -360,6 +403,9 @@ impl Render for RdpView {
 
 impl RdpView {
     pub(super) fn defer_native_cursor(&self, window: &Window, cx: &mut Context<Self>) {
+        if !self.cursor.needs_native_sync() {
+            return;
+        }
         cx.defer_in(window, |this, window, cx| {
             let desktop = (this.remote_input_enabled()
                 && !this.toolbar_hovered
@@ -594,7 +640,10 @@ impl RdpView {
         let mut errors = 0;
         let mut painted_tiles = 0;
         window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
-            for tile in &mut self.images.tiles {
+            for tile in self
+                .images
+                .visible_tiles(desktop, visible, self.image_size, device_scale)
+            {
                 let region = tile.region;
                 let bounds = tile_bounds(region, desktop, self.image_size, device_scale);
                 let image = match tile.prepare_visible(bounds, visible, &mut prepared) {
@@ -821,6 +870,15 @@ impl RdpView {
     }
 }
 
+pub(super) fn frame_needs_redraw(
+    frames: &watch::Receiver<Option<Arc<RdpFrame>>>,
+    metadata_changed: bool,
+) -> bool {
+    // A local paint can consume a publication before the independent frame
+    // watcher runs. Leave any newer publication unread until render takes it.
+    metadata_changed || frames.borrow().has_changed()
+}
+
 fn frame_to_prepare(frames: &mut watch::Receiver<Option<Arc<RdpFrame>>>) -> Option<Arc<RdpFrame>> {
     let latest = frames.borrow_and_update();
     if latest.has_changed() {
@@ -857,25 +915,79 @@ pub(super) fn desktop_bounds(
     pan: (f32, f32),
     device_scale: f32,
 ) -> Bounds<Pixels> {
+    let device_scale = device_scale.max(0.1);
+    desktop_device_bounds(viewport, desktop, zoom, pan, device_scale).to_pixels(device_scale)
+}
+
+fn desktop_device_bounds(
+    viewport: Bounds<Pixels>,
+    desktop: (u16, u16),
+    zoom: Zoom,
+    pan: (f32, f32),
+    device_scale: f32,
+) -> Bounds<DevicePixels> {
+    match zoom {
+        Zoom::Actual => actual_desktop_bounds(viewport, desktop, pan, device_scale),
+        Zoom::Fit | Zoom::Dynamic => fitted_desktop_bounds(viewport, desktop, device_scale),
+    }
+}
+
+fn fitted_desktop_bounds(
+    viewport: Bounds<Pixels>,
+    desktop: (u16, u16),
+    device_scale: f32,
+) -> Bounds<DevicePixels> {
     let vw = f32::from(viewport.size.width).max(1.);
     let vh = f32::from(viewport.size.height).max(1.);
     let width = f32::from(desktop.0).max(1.);
     let height = f32::from(desktop.1).max(1.);
-    let scale = match zoom {
-        Zoom::Fit | Zoom::Dynamic => (vw / width).min(vh / height),
-        Zoom::Actual => 1. / device_scale.max(0.1),
-    };
+    let scale = (vw / width).min(vh / height);
     let rendered = (width * scale, height * scale);
-    let offset = match zoom {
-        Zoom::Fit | Zoom::Dynamic => ((vw - rendered.0) / 2., (vh - rendered.1) / 2.),
-        Zoom::Actual => (
-            ((vw - rendered.0) / 2.).max(0.) - (pan.0 * scale).clamp(0., (rendered.0 - vw).max(0.)),
-            ((vh - rendered.1) / 2.).max(0.) - (pan.1 * scale).clamp(0., (rendered.1 - vh).max(0.)),
-        ),
+    let origin = viewport.origin + point(px((vw - rendered.0) / 2.), px((vh - rendered.1) / 2.));
+    // The letterbox and the desktop meet at one physical pixel edge for
+    // rendering, cursor placement and hit testing, including after a resize.
+    let snap =
+        |p: Point<Pixels>| p.map(|v| DevicePixels((f32::from(v) * device_scale).round() as i32));
+    Bounds::from_corners(
+        snap(origin),
+        snap(origin + point(px(rendered.0), px(rendered.1))),
+    )
+}
+
+// In 1:1 mode each remote pixel occupies exactly one device pixel. Compute
+// the integer origin once in device space for both painting and hit-testing.
+fn actual_desktop_bounds(
+    viewport: Bounds<Pixels>,
+    desktop: (u16, u16),
+    pan: (f32, f32),
+    device_scale: f32,
+) -> Bounds<DevicePixels> {
+    let dimensions = size(desktop.0, desktop.1).map(|n| DevicePixels(i32::from(n.max(1))));
+    let origin = |start: Pixels, extent: Pixels, count: DevicePixels, pan: f32| {
+        let spare = f32::from(extent).max(1.) * device_scale - count.0 as f32;
+        let offset = if spare >= 0. {
+            spare / 2.
+        } else {
+            -pan.clamp(0., -spare)
+        };
+        DevicePixels((f32::from(start) * device_scale + offset).round() as i32)
     };
     Bounds::new(
-        viewport.origin + point(px(offset.0), px(offset.1)),
-        size(px(rendered.0), px(rendered.1)),
+        point(
+            origin(
+                viewport.left(),
+                viewport.size.width,
+                dimensions.width,
+                pan.0,
+            ),
+            origin(
+                viewport.top(),
+                viewport.size.height,
+                dimensions.height,
+                pan.1,
+            ),
+        ),
+        dimensions,
     )
 }
 
@@ -951,7 +1063,7 @@ pub(super) fn padded_tile_bounds(
     Bounds::from_corners(core.origin - gutter, core.bottom_right() + gutter)
 }
 
-fn desktop_tile_image_bounds(
+pub(super) fn desktop_tile_image_bounds(
     core: Bounds<Pixels>,
     dimensions: gpui::Size<u16>,
     device_scale: f32,
@@ -990,6 +1102,7 @@ fn map_desktop_position(
 ) -> Option<(u16, u16)> {
     // GPUI represents a native pixel n as n / scale. Recover that integer
     // when the conversion round-trips, retaining genuine subpixel input.
+    let device_scale = device_scale.max(0.1);
     let physical = |logical: Pixels| {
         let scaled = logical * device_scale;
         let nearest = scaled.round();
@@ -999,9 +1112,32 @@ fn map_desktop_position(
             scaled
         }
     };
-    let viewport = Bounds::new(viewport.origin.map(physical), viewport.size.map(physical));
-    let image = desktop_bounds(viewport, dimensions, zoom, pan, 1.);
-    map_position(position.map(physical), viewport, image, dimensions, clamp)
+    let physical_viewport = Bounds::new(viewport.origin.map(physical), viewport.size.map(physical));
+    let image = desktop_device_bounds(viewport, dimensions, zoom, pan, device_scale).to_pixels(1.);
+    let position = position.map(physical);
+    let (x, y) = map_position(position, physical_viewport, image, dimensions, clamp)?;
+    // Native pointer coordinates can be whole device pixels. When fitting a larger
+    // desktop, its first and last addressable device pixels must reach both edges.
+    let edge = |p: Pixels, start: Pixels, length: Pixels, count: u16, mapped: u16| {
+        if length >= px(f32::from(count)) {
+            return mapped;
+        }
+        let first = start.ceil();
+        let last = (start + length).ceil() - px(1.);
+        if first >= last {
+            mapped
+        } else if p <= first {
+            0
+        } else if p >= last {
+            count - 1
+        } else {
+            mapped
+        }
+    };
+    Some((
+        edge(position.x, image.left(), image.size.width, dimensions.0, x),
+        edge(position.y, image.top(), image.size.height, dimensions.1, y),
+    ))
 }
 
 pub(super) fn map_position(
@@ -1054,7 +1190,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_repaints_reuse_the_prepared_snapshot_and_pick_up_the_latest_publication() {
+    fn desktop_repaints_visit_only_tiles_near_the_visible_pixels() {
+        let dimensions = (8192_u16, 4096_u16);
+        let mut images = DesktopImages::default();
+        for y in (0..dimensions.1).step_by(usize::from(RDP_TILE_SIZE)) {
+            for x in (0..dimensions.0).step_by(usize::from(RDP_TILE_SIZE)) {
+                images.tiles.push(TileImage {
+                    source: Weak::new(),
+                    region: Bounds::new(
+                        point(x, y),
+                        size(
+                            RDP_TILE_SIZE.min(dimensions.0 - x),
+                            RDP_TILE_SIZE.min(dimensions.1 - y),
+                        ),
+                    ),
+                    sprite: TileSprite::Ready(TilePaint::Solid(rgb(0))),
+                    uploaded: false,
+                });
+            }
+        }
+
+        for (zoom, scale, origin, extent, pan) in [
+            (Zoom::Actual, 1., (0., 0.), (510., 510.), (510., 510.)),
+            (
+                Zoom::Actual,
+                1.25,
+                (3.2, 11.1),
+                (814.7, 323.5),
+                (509.75, 1020.2),
+            ),
+            (
+                Zoom::Actual,
+                1.5,
+                (9.25, 2.8),
+                (19.5, 6.75),
+                (8162.75, 4085.75),
+            ),
+            (Zoom::Actual, 1.75, (0.8, 0.3), (1.1, 1.1), (509.5, 509.5)),
+            (Zoom::Fit, 1.25, (13.7, 8.3), (821., 623.), (0., 0.)),
+            (Zoom::Dynamic, 1.5, (5.3, 2.1), (1489., 716.), (0., 0.)),
+        ] {
+            let viewport = Bounds::new(
+                point(px(origin.0), px(origin.1)),
+                size(px(extent.0), px(extent.1)),
+            );
+            let desktop = desktop_bounds(viewport, dimensions, zoom, pan, scale);
+            let visible = desktop.intersect(&viewport);
+            let intersects = |tile: &TileImage| {
+                let bounds = tile_bounds(tile.region, desktop, dimensions, scale);
+                !bounds.is_empty() && bounds.intersects(&visible)
+            };
+            let expected: Vec<_> = images
+                .tiles
+                .iter()
+                .filter(|tile| intersects(tile))
+                .map(|tile| tile.region)
+                .collect();
+            let mut visited = 0;
+            let painted: Vec<_> = images
+                .visible_tiles(desktop, visible, dimensions, scale)
+                .inspect(|_| visited += 1)
+                .filter(|tile| intersects(tile))
+                .map(|tile| tile.region)
+                .collect();
+            assert!(!expected.is_empty());
+            assert_eq!(painted, expected);
+            if zoom == Zoom::Actual {
+                assert!(visited <= 9, "visited {visited} tiles for a small viewport");
+            } else {
+                assert_eq!(painted.len(), images.tiles.len());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_repaints_reuse_the_prepared_snapshot_and_pick_up_the_latest_publication() {
         let frame = |sequence| {
             Arc::new(RdpFrame {
                 sequence,
@@ -1069,8 +1279,11 @@ mod tests {
             })
         };
         let (sender, mut frames) = watch::channel(None);
+        let mut notifications = frames.clone();
         assert!(frame_to_prepare(&mut frames).is_none());
         sender.send_replace(Some(frame(1)));
+        notifications.changed().await.unwrap();
+        assert!(frame_needs_redraw(&frames, false));
         assert_eq!(frame_to_prepare(&mut frames).unwrap().sequence, 1);
         assert!(
             frame_to_prepare(&mut frames).is_none(),
@@ -1078,8 +1291,17 @@ mod tests {
         );
         sender.send_replace(Some(frame(2)));
         sender.send_replace(Some(frame(3)));
-        drop(sender);
         assert_eq!(frame_to_prepare(&mut frames).unwrap().sequence, 3);
+        notifications.changed().await.unwrap();
+        assert!(
+            !frame_needs_redraw(&frames, false),
+            "a cursor repaint already consumed the pending desktop publication"
+        );
+        assert!(frame_needs_redraw(&frames, true));
+        sender.send_replace(Some(frame(4)));
+        drop(sender);
+        assert!(frame_needs_redraw(&frames, false));
+        assert_eq!(frame_to_prepare(&mut frames).unwrap().sequence, 4);
         assert!(
             frame_to_prepare(&mut frames).is_none(),
             "retained desktop repaint"
@@ -1180,6 +1402,62 @@ mod tests {
     }
 
     #[test]
+    fn actual_pixel_hits_follow_painted_pixels_after_fractional_panning_or_centering() {
+        for dpi in [1., 1.2, 1.25, 1.5, 1.6, 1.75, 2.] {
+            let logical = |physical: f32| px(physical / dpi);
+            let viewport = Bounds::new(
+                point(logical(2.), logical(1.)),
+                size(logical(64.), logical(48.)),
+            );
+            for (dimensions, pan) in [
+                ((80, 60), (0.75, 0.75)),
+                ((80, 60), (1.5, 1.5)),
+                ((80, 60), (12.5, 10.25)),
+                ((80, 60), (30., 30.)),
+                ((31, 23), (0., 0.)),
+            ] {
+                let desktop = desktop_bounds(viewport, dimensions, Zoom::Actual, pan, dpi);
+                let painted = tile_bounds(
+                    Bounds::new(Point::default(), size(dimensions.0, dimensions.1)),
+                    desktop,
+                    dimensions,
+                    dpi,
+                )
+                .to_device_pixels(dpi);
+                assert_eq!(
+                    painted.size,
+                    size(dimensions.0, dimensions.1).map(|s| gpui::DevicePixels(i32::from(s)))
+                );
+                for x in 2..66 {
+                    for y in 1..49 {
+                        let remote = (x - painted.left().0, y - painted.top().0);
+                        let expected = ((0..i32::from(dimensions.0)).contains(&remote.0)
+                            && (0..i32::from(dimensions.1)).contains(&remote.1))
+                        .then_some((remote.0 as u16, remote.1 as u16));
+                        for fraction in [0., 0.75] {
+                            let mouse =
+                                point(logical(x as f32 + fraction), logical(y as f32 + fraction));
+                            assert_eq!(
+                                map_desktop_position(
+                                    mouse,
+                                    viewport,
+                                    dimensions,
+                                    Zoom::Actual,
+                                    pan,
+                                    dpi,
+                                    false
+                                ),
+                                expected,
+                                "DPI {dpi}, pan {pan:?}, screen ({x}, {y}) + {fraction}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn one_to_one_drag_delivers_each_native_pixel_at_fractional_monitor_dpi() {
         for dpi in [1., 1.2, 1.25, 1.5, 1.6, 1.75, 2.] {
             let logical = |physical: f32| px(physical / dpi);
@@ -1210,6 +1488,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fitted_pointer_hits_the_first_and_last_painted_pixel_but_never_the_letterbox() {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let logical = |pixel: i32| px(pixel as f32 / dpi);
+            for extent in [721, 722] {
+                for (dimensions, (w, h)) in [
+                    ((1920, 1080), (1281, extent)),
+                    ((1080, 1920), (extent, 1281)),
+                ] {
+                    let viewport =
+                        Bounds::new(point(logical(7), logical(13)), size(logical(w), logical(h)));
+                    for zoom in [Zoom::Fit, Zoom::Dynamic] {
+                        let desktop = desktop_bounds(viewport, dimensions, zoom, (0., 0.), dpi);
+                        let painted = tile_bounds(
+                            Bounds::new(Point::default(), size(dimensions.0, dimensions.1)),
+                            desktop,
+                            dimensions,
+                            dpi,
+                        );
+                        let physical = |v: Pixels| (f32::from(v) * dpi).round() as i32;
+                        let (left, top) = (physical(painted.left()), physical(painted.top()));
+                        let (right, bottom) =
+                            (physical(painted.right()), physical(painted.bottom()));
+                        for (x, y, expected) in [
+                            (left, top, Some((0, 0))),
+                            (
+                                right - 1,
+                                bottom - 1,
+                                Some((dimensions.0 - 1, dimensions.1 - 1)),
+                            ),
+                            (left - 1, top, None),
+                            (left, top - 1, None),
+                            (right, bottom - 1, None),
+                            (right - 1, bottom, None),
+                        ] {
+                            assert_eq!(
+                                map_desktop_position(
+                                    point(logical(x), logical(y)),
+                                    viewport,
+                                    dimensions,
+                                    zoom,
+                                    (0., 0.),
+                                    dpi,
+                                    false
+                                ),
+                                expected,
+                                "DPI {dpi}, desktop {dimensions:?}, pane {w}×{h}, point {x},{y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_native_pointer_positions_reach_the_desktop_edges() {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let logical = |p: f32| px(p / dpi);
+            // A physical 1280×720 image centered in 723 rows occupies y=12..732.
+            let viewport = Bounds::new(
+                point(logical(6.), logical(10.)),
+                size(logical(1280.), logical(723.)),
+            );
+            for zoom in [Zoom::Fit, Zoom::Dynamic] {
+                let sample = |x, y, drag| {
+                    map_desktop_position(
+                        point(logical(x), logical(y)),
+                        viewport,
+                        (3840, 2160),
+                        zoom,
+                        (0., 0.),
+                        dpi,
+                        drag,
+                    )
+                };
+                assert_eq!(sample(1285., 731., false), Some((3839, 2159)));
+                assert_eq!(sample(6., 12., false), Some((0, 0)));
+                assert_eq!(sample(646., 372., false), Some((1920, 1080)));
+                assert_eq!(sample(1286., 732., false), None);
+                assert_eq!(sample(1286., 732., true), Some((3839, 2159)));
+            }
+        }
+        let one_pixel = Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.)));
+        assert_eq!(
+            map_desktop_position(
+                one_pixel.origin,
+                one_pixel,
+                (3, 3),
+                Zoom::Fit,
+                (0., 0.),
+                1.,
+                false
+            ),
+            Some((0, 0))
+        );
     }
 
     #[test]
@@ -1611,10 +1987,33 @@ mod tests {
         let viewport = Bounds::new(point(px(10.), px(20.)), size(px(320.), px(180.)));
         let dimensions = (1920, 1080);
         let pan = (200., 150.);
+        // The horizontal clip ends at device x=412.5. The origin is painted
+        // at -188, so device x=412 hits remote x=600 just before the edge.
+        let dpi = 1.25;
+        let desktop = desktop_bounds(viewport, dimensions, Zoom::Actual, pan, dpi);
+        let tile = tile_bounds(
+            Bounds::new(point(0, 0), size(512, 512)),
+            desktop,
+            dimensions,
+            dpi,
+        );
+        assert_eq!(tile.to_device_pixels(dpi).left(), DevicePixels(-188));
+        assert_eq!(
+            map_desktop_position(
+                point(px(412. / dpi), px(249. / dpi)),
+                viewport,
+                dimensions,
+                Zoom::Actual,
+                pan,
+                dpi,
+                false
+            ),
+            Some((600, 374))
+        );
         for (position, expected) in [
             (point(px(-90.), px(-50.)), (200, 150)),
-            (viewport.bottom_right(), (599, 374)),
-            (point(px(830.), px(650.)), (599, 374)),
+            (viewport.bottom_right(), (600, 374)),
+            (point(px(830.), px(650.)), (600, 374)),
         ] {
             assert_eq!(
                 map_desktop_position(
@@ -1652,7 +2051,7 @@ mod tests {
                 1.25,
                 true
             ),
-            Some((600, 375))
+            Some((601, 375))
         );
     }
 

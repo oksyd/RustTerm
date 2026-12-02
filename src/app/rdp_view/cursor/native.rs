@@ -183,6 +183,11 @@ impl Cursor {
         self.active
     }
 
+    pub fn needs_sync(&self, has_local_shape: bool) -> bool {
+        // An initialized backend still handles hover, seat events and cleanup.
+        self.backend.is_some() || (!self.attempted && has_local_shape)
+    }
+
     pub fn reset(&mut self) {
         self.active = false;
         self.prepared = None;
@@ -267,6 +272,16 @@ impl Cursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_local_shape_can_start_an_untried_cursor_backend() {
+        let mut cursor = Cursor::default();
+        assert!(!cursor.needs_sync(false));
+        assert!(cursor.needs_sync(true));
+        cursor.attempted = true; // Initialization failed or the platform is unsupported.
+        assert!(!cursor.needs_sync(true));
+        assert!(!cursor.needs_sync(false));
+    }
 
     #[test]
     fn monochrome_cursor_scales_bits_and_pads_each_mask_row() {

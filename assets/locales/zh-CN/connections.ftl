@@ -525,7 +525,7 @@ connections-the-forwarding-connection-does-not-trust-host-port-algorithm-fingerp
 
 connections-the-global-history-budget-must-be-at-least-the-per = 全局历史预算不能低于单分屏历史预算。
 
-connections-the-host-already-has-a-different-trust-record-replace-it = 主机已有不同信任记录，必须通过独立信任管理操作更换
+connections-the-host-already-has-a-different-trust-record-replace-it = 主机已有另一把已保存的密钥。请打开连接，核对主机指纹。
 
 connections-the-host-key-algorithm-cannot-contain-whitespace = 主机密钥算法不能含空白
 
@@ -541,7 +541,7 @@ connections-the-hostname-did-not-resolve-to-an-address = 主机地址没有解�
 
 connections-the-hostname-is-empty-too-long-or-contains-whitespace-or = 主机名为空、超长或含空白/控制字符
 
-connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authentication = 主机 { $host }:{ $port } 的密钥已变化（{ $algorithm } { $fingerprint }），已阻止认证；请独立核实并管理信任记录
+connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authentication = SSH 主机 { $host }:{ $port } 的密钥已变更（{ $algorithm } { $fingerprint }）。请重新连接终端并核对指纹，再使用转发。
 
 connections-the-local-file-shrank-during-upload = 上传期间本地文件缩短
 

@@ -17,15 +17,9 @@ use windows_sys::Win32::{
 };
 
 const HELPER: &str = "--apply-portable-update";
+const NO_RESTART: &str = "--no-restart";
 
-pub(super) fn launch(prepared: &portable::Prepared, config_dir: Option<&Path>) -> Result<()> {
-    let args = config_dir.map_or_else(Vec::new, |path| {
-        vec![OsString::from("--config-dir"), path.as_os_str().to_owned()]
-    });
-    launch_directory(prepared.directory.path(), &args)
-}
-
-fn launch_directory(directory: &Path, args: &[OsString]) -> Result<()> {
+pub(super) fn launch_directory(directory: &Path, restart_args: Option<&[OsString]>) -> Result<()> {
     let directory = directory.canonicalize()?;
     let helper = directory.join("helper.exe");
     let plan = portable::plan(&directory)?;
@@ -38,12 +32,17 @@ fn launch_directory(directory: &Path, args: &[OsString]) -> Result<()> {
         .truncate(true)
         .write(true)
         .open(directory.join("helper.log"))?;
-    let mut child = Command::new(&helper)
+    let mut command = Command::new(&helper);
+    command
         .arg(HELPER)
         .arg(&directory)
-        .arg(std::process::id().to_string())
-        .arg("--")
-        .args(args)
+        .arg(std::process::id().to_string());
+    if let Some(args) = restart_args {
+        command.arg("--").args(args);
+    } else {
+        command.arg(NO_RESTART);
+    }
+    let mut child = command
         .current_dir(directory.parent().context("No installation directory")?)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -104,11 +103,15 @@ pub fn run_update_helper() -> Result<bool> {
         .to_str()
         .context("Invalid parent process")?
         .parse()?;
-    ensure!(
-        args.next().as_deref() == Some(std::ffi::OsStr::new("--")),
-        "Invalid update helper arguments"
-    );
-    let args: Vec<_> = args.collect();
+    let restart_args = match args
+        .next()
+        .and_then(|arg| arg.into_string().ok())
+        .as_deref()
+    {
+        Some("--") => Some(args.collect::<Vec<_>>()),
+        Some(NO_RESTART) if args.next().is_none() => None,
+        _ => bail!("Invalid update helper arguments"),
+    };
     ensure!(
         std::env::current_exe()?.canonicalize()? == directory.join("helper.exe"),
         "Update helper must run from its staging directory"
@@ -130,7 +133,9 @@ pub fn run_update_helper() -> Result<bool> {
     let result = (|| -> Result<()> {
         let _lock = portable::lock(prefix)?;
         portable::apply(&directory)?;
-        if let Err(error) = restart(prefix, &args) {
+        if let Some(args) = &restart_args
+            && let Err(error) = restart(prefix, args)
+        {
             portable::undo(&directory).context(
                 "The new version could not start and rollback failed; backups were preserved",
             )?;
@@ -141,8 +146,10 @@ pub fn run_update_helper() -> Result<bool> {
     if let Err(error) = result {
         eprintln!("{error:#}");
         show_error(&error);
-        if portable::validate_installation(prefix, CURRENT_VERSION).is_ok() {
-            let _ = restart(prefix, &args);
+        if let Some(args) = &restart_args
+            && portable::validate_installation(prefix, CURRENT_VERSION).is_ok()
+        {
+            let _ = restart(prefix, args);
         }
         return Err(error);
     }
@@ -206,7 +213,8 @@ pub fn recover_interrupted_update() -> Result<bool> {
     for directory in update_directories()? {
         if directory.join("applying").try_exists()? && !directory.join("complete").try_exists()? {
             let _lock = portable::lock(directory.parent().context("No installation directory")?)?;
-            launch_directory(&directory, &std::env::args_os().skip(1).collect::<Vec<_>>())?;
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            launch_directory(&directory, Some(&args))?;
             return Ok(true);
         }
     }

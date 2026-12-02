@@ -7,6 +7,7 @@ use crate::app::{
     text_input::{InputEvent, TextInput},
     ui,
 };
+use futures_util::FutureExt;
 use gpui::{Context, PromptLevel, ScrollHandle, Timer, Window, prelude::*, px};
 use rustterm::config::Settings;
 use rustterm::i18n::messages as i18n_key;
@@ -236,7 +237,7 @@ impl TerminalView {
             observed_insert_ready: false,
             observed_directory: None,
             sftp_follow_override: None,
-            trust_prompt: false,
+            trust_prompt: None,
             zmodem_prompt: None,
             zmodem: None,
             window_state,
@@ -578,7 +579,7 @@ impl TerminalView {
             self.viewed_run = self.runs.len().saturating_sub(1);
             self.paste_preview = None;
             self.generation += 1;
-            self.trust_prompt = false;
+            self.trust_prompt = None;
             self.show_final_alternate = false;
             self.reset_search(cx);
             self.snapshot = self.runs.get(self.viewed_run).map(Session::snapshot);
@@ -750,7 +751,7 @@ impl TerminalView {
         self.resize_receipt = None;
         self.error = None;
         self.search_open = false;
-        self.trust_prompt = false;
+        self.trust_prompt = None;
         self.apply_history_budget();
         self.watch_snapshot(cx);
         self.watch_command_completions(cx);
@@ -767,7 +768,7 @@ impl TerminalView {
         self.show_final_alternate = false;
         self.paste_preview = None;
         self.generation += 1;
-        self.trust_prompt = false;
+        self.trust_prompt = None;
         self.viewed_run = run.min(self.runs.len().saturating_sub(1));
         self.search_open = false;
         for (i, session) in self.runs.iter().enumerate() {
@@ -807,6 +808,99 @@ impl TerminalView {
             session.close();
         }
         cx.notify();
+    }
+
+    pub(super) fn prompt_host_key(
+        &mut self,
+        state: SessionState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.visible
+            || !self.window_state.visibility.is_visible()
+            || !window.is_window_active()
+            || self.chrome_blocked(cx)
+        {
+            return;
+        }
+        let Some(session) = self.runs.last() else {
+            return;
+        };
+        let SessionState::WaitingHostKey {
+            review_id,
+            previous,
+            is_jump,
+            host,
+            port,
+            algorithm,
+            fingerprint,
+        } = state
+        else {
+            return;
+        };
+        if self.trust_prompt == Some(review_id) {
+            return;
+        }
+        let Some(permit) = self.window_state.prompts.acquire() else {
+            return;
+        };
+        let session_id = session.id();
+        if self.viewed_run + 1 < self.runs.len() {
+            self.choose_run(self.runs.len() - 1, window, cx);
+        }
+        if !previous.is_empty() {
+            cx.emit(PaneEvent::Focused(self.index));
+            self.focus.focus(window);
+        }
+        let generation = self.generation;
+        self.trust_prompt = Some(review_id);
+        let answer = if previous.is_empty() {
+            let detail = rustterm::trf!(
+                i18n_key::TERMINAL_HOST_HOST_PORT_ALGORITHM_ALGORITHM_SHA_256_FINGERPRINT_FINGERPRINT_VERIFY,
+                host = host, port = port, algorithm = algorithm, fingerprint = fingerprint
+            );
+            window
+                .prompt(
+                    PromptLevel::Warning,
+                    tr(i18n_key::TERMINAL_FIRST_CONNECTION_VERIFY_THE_HOST_KEY),
+                    Some(&detail),
+                    &[
+                        tr(i18n_key::COMMON_CANCEL),
+                        tr(i18n_key::TERMINAL_TRUST_AND_SAVE),
+                    ],
+                    cx,
+                )
+                .map(|answer| answer == Ok(1))
+                .left_future()
+        } else {
+            ui::prompt::review_ssh_host_key(
+                (&host, port),
+                is_jump,
+                &previous,
+                &algorithm,
+                &fingerprint,
+                window,
+                cx,
+            )
+            .right_future()
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let confirmed = answer.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let accept = confirmed
+                    && permit.is_valid()
+                    && this.visible
+                    && this.window_state.visibility.is_visible()
+                    && window.is_window_active()
+                    && this.generation == generation;
+                if let Some(run) = this.runs.iter().find(|run| run.id() == session_id) {
+                    let _ = run.send(Command::TrustHostKey { review_id, accept });
+                }
+                drop(permit);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn observe_output(&mut self, cx: &mut Context<Self>) {
@@ -917,35 +1011,16 @@ impl TerminalView {
             cx.emit(PaneEvent::Activity);
         }
         if let SessionState::WaitingHostKey {
-            host,
-            port,
-            algorithm,
-            fingerprint,
-        } = session_state
-            && !self.trust_prompt
+            review_id,
+            previous,
+            ..
+        } = &session_state
+            && previous.is_empty()
+            && self.trust_prompt != Some(*review_id)
             && surface_visible
-            && window.is_window_active()
             && self.focus.is_focused(window)
-            && !self.composing()
-            && let Some(permit) = self.window_state.prompts.acquire()
         {
-            self.trust_prompt = true;
-            let session_id = self.runs[self.viewed_run].id();
-            let response=window.prompt(PromptLevel::Warning,tr(i18n_key::TERMINAL_FIRST_CONNECTION_VERIFY_THE_HOST_KEY),Some(&rustterm::trf!(i18n_key::TERMINAL_HOST_HOST_PORT_ALGORITHM_ALGORITHM_SHA_256_FINGERPRINT_FINGERPRINT_VERIFY, host = host, port = port, algorithm = algorithm, fingerprint = fingerprint)),&[tr(i18n_key::COMMON_CANCEL),tr(i18n_key::TERMINAL_TRUST_AND_SAVE)],cx);
-            cx.spawn_in(window, async move |this, cx| {
-                let trusted = response.await == Ok(1);
-                let _ = this.update(cx, |this, cx| {
-                    let trusted = trusted && permit.is_valid();
-                    drop(permit);
-                    if let Some(session) = this.runs.iter().find(|s| s.id() == session_id)
-                        && matches!(session.state(), SessionState::WaitingHostKey { .. })
-                    {
-                        let _ = session.send(Command::TrustHostKey(trusted));
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+            self.prompt_host_key(session_state, window, cx);
         }
         let distance = self.selection_scroll_distance();
         let direction = self
@@ -1156,6 +1231,13 @@ fn failure_label(kind: FailureKind) -> &'static str {
 pub(super) fn state_label(state: SessionState) -> String {
     match state {
         SessionState::Connecting => tr(i18n_key::COMMON_CONNECTING).into(),
+        SessionState::WaitingHostKey {
+            previous,
+            host,
+            port,
+            is_jump,
+            ..
+        } if !previous.is_empty() => ui::prompt::changed_ssh_host_title(&host, port, is_jump),
         SessionState::WaitingHostKey { .. } => {
             tr(i18n_key::TERMINAL_WAITING_FOR_HOST_CONFIRMATION).into()
         }

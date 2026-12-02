@@ -95,6 +95,24 @@ impl SettingsForm {
                     cx.notify();
                 })),
             )
+            .when(
+                cfg!(all(windows, target_arch = "x86_64")) && self.values.check_updates,
+                |body| {
+                    body.child(
+                        toggle(
+                            "auto-download-portable-updates",
+                            i18n_key::UPDATES_AUTO_DOWNLOAD_PORTABLE,
+                            Some(i18n_key::UPDATES_AUTO_DOWNLOAD_PORTABLE_HELP),
+                            self.values.auto_download_portable_updates,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.values.auto_download_portable_updates =
+                                !this.values.auto_download_portable_updates;
+                            cx.notify();
+                        })),
+                    )
+                },
+            )
             .child(section_heading(i18n_key::UPDATES_PROXY))
             .child(self.fields.field(i18n_key::UPDATES_PROXY).clone())
             .child(hint(i18n_key::UPDATES_PROXY_HELP))
@@ -119,13 +137,17 @@ impl SettingsForm {
                     .is_some_and(update::Installation::is_debian),
                 |body| body.child(hint(i18n_key::UPDATES_DEBIAN_HELP)),
             )
-            .when(updates.installation.is_none(), |body| {
-                body.child(hint(if cfg!(windows) {
-                    i18n_key::UPDATES_WINDOWS_PORTABLE
-                } else {
-                    i18n_key::UPDATES_UNMANAGED
-                }))
-            })
+            .when(
+                updates.installation.is_none()
+                    && matches!(updates.status, Status::Current | Status::Available),
+                |body| {
+                    body.child(hint(if cfg!(windows) {
+                        i18n_key::UPDATES_WINDOWS_PORTABLE
+                    } else {
+                        i18n_key::UPDATES_UNMANAGED
+                    }))
+                },
+            )
             .when(installed, |body| {
                 body.child(hint(if self.is_dirty(cx) {
                     i18n_key::UPDATES_SAVE_BEFORE_RESTART

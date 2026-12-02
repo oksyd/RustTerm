@@ -161,6 +161,11 @@ impl RdpConfig {
         self.remote_app.is_none() && self.dynamic_resolution && self.monitor_count == 1
     }
 
+    /// Per-monitor pixel limits for a landscape or portrait desktop viewport.
+    pub const fn max_monitor_size(portrait: bool) -> (u16, u16) {
+        if portrait { (2160, 3840) } else { (3840, 2160) }
+    }
+
     pub fn same_server(&self, other: &Self) -> bool {
         super::CstpGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
             && self.host == other.host
@@ -232,8 +237,12 @@ impl RdpConfig {
         } else {
             self.monitor_count
         };
-        if !(320..=3840).contains(&self.width)
-            || !(200..=2160).contains(&self.height)
+        let (max_width, max_height) =
+            Self::max_monitor_size(self.remote_app.is_none() && self.height > self.width);
+        let valid_width = (320..=max_width).contains(&self.width);
+        let valid_height = (200..=max_height).contains(&self.height);
+        if !valid_width
+            || !valid_height
             || !(1..=4).contains(&self.monitor_count)
             || (monitor_count > 1 && !self.width.is_multiple_of(2))
             || u32::from(self.width) * u32::from(monitor_count) > 8192
@@ -242,9 +251,9 @@ impl RdpConfig {
         {
             return Err(
                 invalid(i18n_key::RDP_USE_1_4_RDP_MONITORS_EACH_320_3840_BY_200).at_field(
-                    if !(320..=3840).contains(&self.width) {
+                    if !valid_width {
                         i18n_key::RDP_DESKTOP_WIDTH_PIXELS
-                    } else if !(200..=2160).contains(&self.height) {
+                    } else if !valid_height {
                         i18n_key::RDP_DESKTOP_HEIGHT_PIXELS
                     } else if !(1..=4).contains(&self.monitor_count) {
                         i18n_key::RDP_REMOTE_MONITORS_1_4
@@ -537,6 +546,7 @@ mod tests {
                 ..valid.clone()
             },
             RdpConfig {
+                width: 3000,
                 height: 2161,
                 ..valid.clone()
             },
@@ -571,6 +581,36 @@ mod tests {
         }
         .validate()
         .unwrap();
+    }
+
+    #[test]
+    fn portrait_desktops_accept_rotated_4k_within_the_existing_monitor_budget() {
+        let single = RdpConfig {
+            username: "operator".into(),
+            width: 2160,
+            height: 3840,
+            dynamic_resolution: false,
+            ..Default::default()
+        };
+        single.validate().unwrap();
+        RdpConfig {
+            monitor_count: 3,
+            ..single.clone()
+        }
+        .validate()
+        .unwrap();
+        for (width, height, monitor_count) in [(2162, 3840, 1), (2160, 3841, 1), (2160, 3840, 4)] {
+            assert!(
+                RdpConfig {
+                    width,
+                    height,
+                    monitor_count,
+                    ..single.clone()
+                }
+                .validate()
+                .is_err()
+            );
+        }
     }
     #[test]
     fn remote_app_profiles_round_trip_without_changing_authentication_identity() {

@@ -4,9 +4,20 @@ use crate::i18n::messages as i18n_key;
 
 use super::{ConfigError, Result, invalid, storage, validate_text};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, net::IpAddr, path::Path, sync::Mutex};
+use std::{
+    collections::HashSet,
+    net::IpAddr,
+    path::Path,
+    sync::{Mutex, MutexGuard},
+};
 
 static TRUST_WRITE: Mutex<()> = Mutex::new(());
+
+fn lock_trust_writer() -> Result<MutexGuard<'static, ()>> {
+    TRUST_WRITE.lock().map_err(|_| {
+        invalid(i18n_key::CONNECTIONS_THE_HOST_TRUST_WRITER_FAILED_RESTART_THE_APPLICATION)
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,19 +93,38 @@ impl KnownHosts {
         algorithm: &str,
         key: &str,
     ) -> Result<()> {
-        let _guard = TRUST_WRITE.lock().map_err(|_| {
-            invalid(i18n_key::CONNECTIONS_THE_HOST_TRUST_WRITER_FAILED_RESTART_THE_APPLICATION)
-        })?;
+        let _guard = lock_trust_writer()?;
         let path = path.as_ref();
         let mut hosts = Self::load(path)?;
         hosts.trust(host, port, algorithm, key)?;
         hosts.save(path)
     }
 
+    /// Apply the key the user reviewed to this endpoint. If another session already
+    /// saved the same key, succeed without writing. A stale review returns false.
+    pub fn replace_if_unchanged_and_save(
+        path: impl AsRef<Path>,
+        host: &str,
+        port: u16,
+        expected_keys: &[HostKey],
+        presented: &HostKey,
+    ) -> Result<bool> {
+        let _guard = lock_trust_writer()?;
+        let path = path.as_ref();
+        let mut hosts = Self::load(path)?;
+        match hosts.check(host, port, &presented.algorithm, &presented.public_key) {
+            HostKeyStatus::Trusted => return Ok(true),
+            HostKeyStatus::Unknown if expected_keys.is_empty() => {}
+            HostKeyStatus::Changed { trusted } if trusted == expected_keys => {}
+            _ => return Ok(false),
+        }
+        hosts.trust_explicit(host, port, &presented.algorithm, &presented.public_key)?;
+        hosts.save(path)?;
+        Ok(true)
+    }
+
     pub fn remove_and_save(path: impl AsRef<Path>, host: &str, port: u16) -> Result<bool> {
-        let _guard = TRUST_WRITE.lock().map_err(|_| {
-            invalid(i18n_key::CONNECTIONS_THE_HOST_TRUST_WRITER_FAILED_RESTART_THE_APPLICATION)
-        })?;
+        let _guard = lock_trust_writer()?;
         let path = path.as_ref();
         let mut hosts = Self::load(path)?;
         let removed = hosts.remove(host, port)?;
@@ -110,9 +140,7 @@ impl KnownHosts {
         port: u16,
         expected_keys: &[HostKey],
     ) -> Result<bool> {
-        let _guard = TRUST_WRITE.lock().map_err(|_| {
-            invalid(i18n_key::CONNECTIONS_THE_HOST_TRUST_WRITER_FAILED_RESTART_THE_APPLICATION)
-        })?;
+        let _guard = lock_trust_writer()?;
         let host = normalize_host(host)?;
         let path = path.as_ref();
         let mut hosts = Self::load(path)?;

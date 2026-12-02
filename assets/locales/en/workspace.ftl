@@ -1,6 +1,6 @@
 workspace-1-connection-open = 1 connection open
 
-workspace-a-changed-host-key-blocks-authentication-verify-the-server-change = A changed host key blocks authentication. Verify the server change before deleting the old record, then reconnect and check the new fingerprint.
+workspace-a-changed-host-key-blocks-authentication-verify-the-server-change = If a host key changes, open the connection to review its saved and current fingerprints before signing in.
 
 workspace-a-tab-can-contain-up-to-16-panes-open-a = A tab can contain up to 16 panes. Open a new tab to add more.
 
@@ -130,7 +130,7 @@ workspace-delete-group = Delete group
 
 workspace-delete-group-confirmation = Delete group?
 
-workspace-delete-profile-and-credentials = Delete profile and credentials
+workspace-delete-profile-and-credentials = Delete profile and saved login credentials
 
 workspace-delete-profile-name = Delete profile “{ $name }”?
 
@@ -415,7 +415,8 @@ workspace-running = Running
 
 workspace-running-sessions = Running sessions
 
-workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that = Running sessions are unaffected. You can also remove credentials that are no longer referenced.
+workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that = Running sessions stay open. You can also delete saved login credentials used only by this profile.
+workspace-delete-ssh-profile-detail = { workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that } SSH host trust is stored separately by host and port.
 
 workspace-rustterm-version-linux-desktop-terminal = RustTerm { $version } · Linux desktop terminal
 

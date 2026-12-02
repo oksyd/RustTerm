@@ -5,6 +5,42 @@ thread_local! {
 }
 
 #[test]
+fn fixed_width_fields_read_each_packed_byte_once() {
+    let bytes = [0xd4, 0x63, 0xac, 0x79, 0x9b];
+    for start in 0..8 {
+        for width in 0..=31 {
+            let mut reader = Bits::new(&bytes);
+            reader.read(start).unwrap();
+            let expected = (start..start + width).fold(0u32, |value, bit| {
+                (value << 1) | u32::from((bytes[(bit / 8) as usize] >> (7 - bit % 8)) & 1)
+            });
+            SOURCE_BYTE_READS.set(0);
+            assert_eq!(
+                reader.read(width),
+                Ok(expected),
+                "offset {start}, width {width}"
+            );
+            assert_eq!(reader.remaining(), 40 - (start + width) as usize);
+            let bytes_touched = if width == 0 {
+                0
+            } else {
+                (start + width).div_ceil(8)
+            };
+            assert_eq!(
+                SOURCE_BYTE_READS.get(),
+                bytes_touched as usize,
+                "offset {start}, width {width}"
+            );
+        }
+    }
+    let mut reader = Bits::new(&bytes[..1]);
+    reader.read(6).unwrap();
+    assert_eq!(reader.read(3), Err(Error::Truncated));
+    assert_eq!(reader.read(2), Ok(0));
+    assert_eq!(reader.read(0), Ok(0));
+}
+
+#[test]
 fn long_rice_quotients_are_decoded_from_the_packed_tile_bytes() {
     // Initial run of zero zeros, positive sign, 255 one bits and a zero
     // terminator, followed by a zero remainder at the initial Rice parameter.

@@ -525,7 +525,7 @@ connections-the-forwarding-connection-does-not-trust-host-port-algorithm-fingerp
 
 connections-the-global-history-budget-must-be-at-least-the-per = The global history budget must be at least the per-pane budget.
 
-connections-the-host-already-has-a-different-trust-record-replace-it = The host already has a different trust record; replace it through host trust management
+connections-the-host-already-has-a-different-trust-record-replace-it = This host already has a different saved key. Open the connection to review the fingerprints.
 
 connections-the-host-key-algorithm-cannot-contain-whitespace = The host key algorithm cannot contain whitespace
 
@@ -541,7 +541,7 @@ connections-the-hostname-did-not-resolve-to-an-address = The hostname did not re
 
 connections-the-hostname-is-empty-too-long-or-contains-whitespace-or = The hostname is empty, too long, or contains whitespace or control characters
 
-connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authentication = The key for { $host }:{ $port } has changed ({ $algorithm } { $fingerprint }); authentication was blocked. Verify it independently and review host trust records
+connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authentication = The SSH key for { $host }:{ $port } has changed ({ $algorithm } { $fingerprint }). Reconnect the terminal to review the fingerprints before forwarding.
 
 connections-the-local-file-shrank-during-upload = The local file shrank during upload
 

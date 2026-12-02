@@ -11,6 +11,9 @@ use crate::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
 use wire::{MTU, WINDOW};
 
+// MS-RDPEUDP2 3.1.1.2.3 permits a fixed reordering distance.
+const UDP2_REORDER_DISTANCE: u64 = 3;
+
 /// Delivery semantics requested by the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -94,6 +97,7 @@ pub struct Connection {
     mtu: usize,
     next_source: u64,
     next_coded: u64,
+    highest_acked_coded: u64,
     receive_next: u64,
     receive_highest: u64,
     code_floor: u64,
@@ -140,6 +144,7 @@ impl Connection {
             mtu: MTU,
             next_source: initial + 1,
             next_coded: initial + 1,
+            highest_acked_coded: initial,
             receive_next: 0,
             receive_highest: 0,
             code_floor: 0,
@@ -230,9 +235,28 @@ impl Connection {
     /// Invalid wire headers do not reset the idle timer. FEC recovery errors can
     /// occur after valid headers have already updated the connection state.
     pub fn receive(&mut self, bytes: &[u8], now_ms: u64) -> Result<()> {
+        self.receive_with(bytes, now_ms, wire::modern)
+    }
+
+    /// Processes a socket buffer, unwrapping the UDP2 packet prefix in place.
+    /// The buffer can be reused as soon as this call returns.
+    ///
+    /// # Errors
+    /// Returns the same decoding, negotiation and recovery errors as [`Self::receive`].
+    pub fn receive_mut(&mut self, bytes: &mut [u8], now_ms: u64) -> Result<()> {
+        self.receive_with(bytes, now_ms, wire::modern_mut)
+    }
+
+    fn receive_with<B: AsRef<[u8]>>(
+        &mut self,
+        datagram: B,
+        now_ms: u64,
+        decode_udp2: impl FnOnce(B, u64, u64, u64) -> Result<wire::Packet>,
+    ) -> Result<()> {
         if self.closed {
             return Err(Error::Invalid("closed UDP connection"));
         }
+        let bytes = datagram.as_ref();
         let looks_like_syn = bytes.len() >= 16
             && u16::from_be_bytes([bytes[6], bytes[7]]) & (wire::SYN | wire::ACK)
                 == wire::SYN | wire::ACK;
@@ -285,8 +309,8 @@ impl Connection {
         }
         let modern = self.version == Some(Version::V3);
         let packet = if modern {
-            wire::modern(
-                bytes,
+            decode_udp2(
+                datagram,
                 self.next_coded - 1,
                 self.receive_next,
                 self.code_highest,
@@ -442,11 +466,19 @@ impl Connection {
             self.last_send = now_ms;
             return Some(packet);
         }
-        self.version?;
+        let version = self.version?;
         let retransmit = self.inflight.iter().find_map(|(source, packet)| {
-            (packet.later_acked >= 3
-                || now_ms.saturating_sub(packet.last_sent) >= self.rto(packet.retries))
-            .then_some(*source)
+            // MS-RDPEUDP2 3.1.1.2.3 measures reordering in coded packet numbers.
+            // A retransmission keeps its channel number but has a new coded number.
+            let reordered = if version == Version::V3 {
+                packet.coded.is_some_and(|coded| {
+                    self.highest_acked_coded.saturating_sub(coded) >= UDP2_REORDER_DISTANCE
+                })
+            } else {
+                packet.later_acked >= 3
+            };
+            (reordered || now_ms.saturating_sub(packet.last_sent) >= self.rto(packet.retries))
+                .then_some(*source)
         });
         if let Some(source) = retransmit {
             if self.config.mode == Mode::Lossy {
@@ -471,7 +503,7 @@ impl Connection {
         {
             let source = self.next_source;
             self.next_source += 1;
-            if self.version == Some(Version::V3) && self.next_source as u16 == 0 {
+            if version == Version::V3 && self.next_source as u16 == 0 {
                 self.next_source += 1;
             }
             self.inflight.insert(
@@ -486,7 +518,7 @@ impl Connection {
                 },
             );
             let packet = self.source_packet(source, &bytes, now_ms);
-            if self.version != Some(Version::V3) && self.config.mode == Mode::Lossy {
+            if version != Version::V3 && self.config.mode == Mode::Lossy {
                 let mut parity = self.legacy_header(wire::DATA | wire::FEC | wire::AOA);
                 self.append_aoa(&mut parity);
                 self.next_coded += 1;
@@ -502,7 +534,7 @@ impl Connection {
         if self.ack_pending || now_ms.saturating_sub(self.last_send) >= 8000 {
             self.ack_pending = false;
             self.last_send = now_ms;
-            let packet = if self.version == Some(Version::V3) {
+            let packet = if version == Version::V3 {
                 wire::wrap_modern(&self.modern_header(None, now_ms))
             } else {
                 let mut packet = self.legacy_header(wire::AOA);
@@ -611,6 +643,17 @@ impl Connection {
         } else {
             self.next_source - 1
         };
+        if modern
+            && let Some(latest) = packet
+                .acknowledgements
+                .iter()
+                .map(|&(_, last)| last)
+                .chain(packet.cumulative)
+                .filter(|&seq| seq <= maximum)
+                .max()
+        {
+            self.highest_acked_coded = self.highest_acked_coded.max(latest);
+        }
         let acknowledged = |sequence: u64| {
             packet
                 .cumulative
@@ -632,7 +675,7 @@ impl Connection {
                 done.then_some(*source)
             })
             .collect();
-        let newest = completed.iter().copied().max();
+        self.ack_pending |= self.peer_window == 0 && !completed.is_empty();
         for source in completed {
             if let Some(sent) = self.inflight.remove(&source) {
                 // MS-RDPEUDP 2.2.2.1 excludes ACKDELAYED from network RTT samples.
@@ -649,15 +692,12 @@ impl Connection {
                     }
                 }
                 self.congestion_window = self.congestion_window.min(WINDOW);
-                for (older, pending) in &mut self.inflight {
-                    if *older < source {
+                if !modern {
+                    for (_, pending) in self.inflight.range_mut(..source) {
                         pending.later_acked += 1;
                     }
                 }
             }
-        }
-        if newest.is_some() {
-            self.ack_pending |= self.peer_window == 0;
         }
     }
 
@@ -873,6 +913,21 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_buffer_unwraps_udp2_data_in_place_and_excludes_short_packet_padding() {
+        let mut connection = established(Version::V3);
+        // DATA + NOACK. The prefix displaces the first byte of the DataBody.
+        let mut packet = [b'x', 4, 2, 17, 0, 1, 0, 0xe0, b'y', b'z'];
+        connection.receive_mut(&mut packet, 20).unwrap();
+        assert_eq!(connection.poll_event(), Some(Event::Data(b"xyz".to_vec())));
+        assert_eq!(&packet[7..], b"xyz");
+
+        // A six-byte DATA layout has no body. The transport's padding is not data.
+        let mut short = [0xa5, 4, 2, 18, 0, 2, 0, 0xc0];
+        connection.receive_mut(&mut short, 21).unwrap();
+        assert_eq!(connection.poll_event(), Some(Event::Data(Vec::new())));
+    }
 
     fn established(version: Version) -> Connection {
         established_after(version, 10)
@@ -1232,6 +1287,54 @@ mod tests {
         assert_eq!(first.source, again.source);
         assert_eq!(again.coded, first.coded + 1);
         assert_eq!(again.bytes, b"hello");
+    }
+
+    #[test]
+    fn udp2_ack_of_earlier_datagrams_does_not_retransmit_the_new_attempt() {
+        let mut connection = established(Version::V3);
+        for n in 0..4 {
+            connection.send(&[n]).unwrap();
+            connection.poll_transmit(20 + u64::from(n)).unwrap(); // coded 43..46
+        }
+        let retry = connection.poll_transmit(120).unwrap();
+        let data = wire::modern(&retry, 47, 1, 47).unwrap().source.unwrap();
+        assert_eq!((data.source, data.coded), (1, 47));
+        let ack = wire::wrap_modern(&[1, 0x80, 46, 0, 0, 0, 0, 0, 0]);
+        connection.receive(&ack, 121).unwrap();
+        assert!(connection.poll_transmit(121).is_none());
+        let ack = wire::wrap_modern(&[1, 0x80, 47, 0, 0, 0, 0, 0, 0]);
+        connection.receive(&ack, 122).unwrap();
+        assert!(connection.inflight.is_empty());
+    }
+
+    #[test]
+    fn udp2_selective_ack_recovers_a_coded_gap_before_timeout_across_wrap() {
+        let mut connection = established(Version::V3);
+        connection.next_coded = 0xfffe;
+        for n in 0..4 {
+            connection.send(&[n]).unwrap();
+            connection.poll_transmit(20).unwrap();
+        }
+        // Neither an unsent number nor one immediately past the gap warrants a retry.
+        for coded in [2u16, 0xffff] {
+            let [low, high] = coded.to_le_bytes();
+            let ack = wire::wrap_modern(&[8, 0x80, low, high, 1, 1]);
+            connection.receive(&ack, 21).unwrap();
+            assert!(connection.poll_transmit(21).is_none());
+        }
+        // Packet 0x10001 is three coded numbers past the first packet.
+        let ack = wire::wrap_modern(&[8, 0x80, 1, 0, 1, 1]);
+        connection.receive(&ack, 22).unwrap();
+        let retry = connection
+            .poll_transmit(22)
+            .expect("coded gap triggers recovery");
+        let data = wire::modern(&retry, 0x10002, 1, 0x10002)
+            .unwrap()
+            .source
+            .unwrap();
+        assert_eq!((data.source, data.coded, data.bytes), (1, 0x10002, vec![0]));
+        connection.receive(&ack, 23).unwrap();
+        assert!(connection.poll_transmit(23).is_none());
     }
 
     #[test]

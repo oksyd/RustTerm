@@ -9,10 +9,10 @@ use super::{
     broker::{self, TcpRequest},
     forwarding::ForwardController,
 };
-use crate::config::{HostKeyStatus, KnownHosts};
+use crate::config::{HostKey, HostKeyStatus, KnownHosts};
 #[cfg(test)]
 use crate::session::SessionState;
-use crate::session::{FailureKind, state::Shared};
+use crate::session::{FailureKind, HostKeyFingerprint, state::Shared};
 use anyhow::{Context as _, Result};
 use russh::{
     client,
@@ -39,6 +39,8 @@ use zeroize::Zeroizing;
 /// Approve only after independently verifying the fingerprint. Dropping the
 /// reply rejects this connection; no authentication precedes a true reply.
 pub struct HostKeyChallenge {
+    pub previous: Vec<HostKeyFingerprint>,
+    pub is_jump: bool,
     pub host: String,
     pub port: u16,
     pub algorithm: String,
@@ -99,52 +101,9 @@ impl Verification {
         }
         *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind, message));
     }
-    async fn confirm(&self, host: &str, port: u16, algorithm: &str, fingerprint: String) -> bool {
-        let (reply, answer) = oneshot::channel();
-        self.waiting.store(true, Ordering::Release);
-        let accepted = match &self.ui {
-            Ui::Terminal(shared) => {
-                *shared.trust.lock().unwrap_or_else(|e| e.into_inner()) = Some(reply);
-                if shared.transition(LifecycleEvent::WaitingHostKey {
-                    host: host.into(),
-                    port,
-                    algorithm: algorithm.into(),
-                    fingerprint,
-                }) {
-                    tokio::select! { biased; _ = self.stop.cancelled() => false, accepted = answer => accepted.unwrap_or(false) }
-                } else {
-                    false
-                }
-            }
-            Ui::Tunnel { trust, .. } => {
-                let challenge = HostKeyChallenge {
-                    host: host.into(),
-                    port,
-                    algorithm: algorithm.into(),
-                    fingerprint,
-                    reply,
-                };
-                let delivered = tokio::select! { biased; _ = self.stop.cancelled() => false, sent = trust.send(challenge) => sent.is_ok() };
-                if delivered {
-                    tokio::select! { biased; _ = self.stop.cancelled() => false, accepted = answer => accepted.unwrap_or(false) }
-                } else {
-                    false
-                }
-            }
-            Ui::Forwarding { .. } => false,
-        };
-        self.waiting.store(false, Ordering::Release);
-        if let Ui::Terminal(shared) = &self.ui {
-            shared
-                .trust
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-        }
-        accepted && !self.stop.is_cancelled()
-    }
 }
 pub(super) struct HostVerifier {
+    is_jump: bool,
     host: String,
     port: u16,
     path: PathBuf,
@@ -152,6 +111,142 @@ pub(super) struct HostVerifier {
     _parents: Vec<client::Handle<HostVerifier>>,
     forwarding: Option<ForwardController>,
 }
+impl HostVerifier {
+    async fn verify_pin(&self, presented: &HostKey, fingerprint: String) -> Result<bool> {
+        let state = &self.verification;
+        let port = self.port;
+        loop {
+            let (path, host, key) = (self.path.clone(), self.host.clone(), presented.clone());
+            let status = tokio::task::spawn_blocking(move || {
+                KnownHosts::load(&path)
+                    .map(|known| known.check(&host, port, &key.algorithm, &key.public_key))
+            })
+            .await??;
+            if state.stop.is_cancelled() {
+                return Ok(false);
+            }
+            let trusted = match status {
+                HostKeyStatus::Trusted => return Ok(true),
+                HostKeyStatus::Changed { trusted } => trusted,
+                HostKeyStatus::Unknown => Vec::new(),
+            };
+            if matches!(&state.ui, Ui::Forwarding { .. }) {
+                self.reject_unverified_forward(
+                    &presented.algorithm,
+                    &fingerprint,
+                    !trusted.is_empty(),
+                );
+                return Ok(false);
+            }
+            let previous = trusted
+                .iter()
+                .map(|key| {
+                    Ok(HostKeyFingerprint {
+                        algorithm: key.algorithm.clone(),
+                        fingerprint: key.fingerprint()?,
+                    })
+                })
+                .collect::<crate::config::Result<Vec<_>>>()?;
+            if !self
+                .confirm(&presented.algorithm, fingerprint.clone(), previous)
+                .await
+            {
+                if !state.stop.is_cancelled() {
+                    state.fail(
+                        FailureKind::HostKeyRejected,
+                        crate::i18n::tr(i18n_key::CONNECTIONS_THE_HOST_KEY_WAS_REJECTED),
+                    );
+                }
+                return Ok(false);
+            }
+            let (path, host, key) = (self.path.clone(), self.host.clone(), presented.clone());
+            let saved = tokio::task::spawn_blocking(move || {
+                KnownHosts::replace_if_unchanged_and_save(&path, &host, port, &trusted, &key)
+            })
+            .await??;
+            if state.stop.is_cancelled() {
+                return Ok(false);
+            }
+            if saved {
+                return Ok(match &state.ui {
+                    Ui::Terminal(shared) => shared.transition(LifecycleEvent::Connecting),
+                    Ui::Tunnel { .. } | Ui::Forwarding { .. } => true,
+                });
+            }
+            // The record changed during review. Only a new decision can replace it.
+        }
+    }
+
+    fn reject_unverified_forward(&self, algorithm: &str, fingerprint: &str, changed: bool) {
+        let (kind, message) = if changed {
+            (FailureKind::HostKeyMismatch, crate::trf!(
+                i18n_key::CONNECTIONS_THE_KEY_FOR_HOST_PORT_HAS_CHANGED_ALGORITHM_FINGERPRINT_AUTHENTICATION,
+                host = self.host, port = self.port, algorithm = algorithm, fingerprint = fingerprint
+            ))
+        } else {
+            (FailureKind::HostKeyRejected, crate::trf!(
+                i18n_key::CONNECTIONS_THE_FORWARDING_CONNECTION_DOES_NOT_TRUST_HOST_PORT_ALGORITHM_FINGERPRINT,
+                host = self.host, port = self.port, algorithm = algorithm, fingerprint = fingerprint
+            ))
+        };
+        self.verification.fail(kind, message);
+    }
+
+    async fn confirm(
+        &self,
+        algorithm: &str,
+        fingerprint: String,
+        previous: Vec<HostKeyFingerprint>,
+    ) -> bool {
+        let state = &self.verification;
+        let (reply, answer) = oneshot::channel();
+        state.waiting.store(true, Ordering::Release);
+        let delivered = match &state.ui {
+            Ui::Terminal(shared) => {
+                let review_id = uuid::Uuid::new_v4();
+                *shared.trust.lock().unwrap_or_else(|e| e.into_inner()) = Some((review_id, reply));
+                shared.transition(LifecycleEvent::WaitingHostKey {
+                    review_id,
+                    previous,
+                    is_jump: self.is_jump,
+                    host: self.host.clone(),
+                    port: self.port,
+                    algorithm: algorithm.into(),
+                    fingerprint,
+                })
+            }
+            Ui::Tunnel { trust, .. } => {
+                let challenge = HostKeyChallenge {
+                    previous,
+                    is_jump: self.is_jump,
+                    host: self.host.clone(),
+                    port: self.port,
+                    algorithm: algorithm.into(),
+                    fingerprint,
+                    reply,
+                };
+                tokio::select! { biased; _ = state.stop.cancelled() => false, sent = trust.send(challenge) => sent.is_ok() }
+            }
+            Ui::Forwarding { .. } => false,
+        };
+        let accepted = delivered
+            && tokio::select! {
+                biased;
+                _ = state.stop.cancelled() => false,
+                accepted = answer => accepted.unwrap_or(false),
+            };
+        state.waiting.store(false, Ordering::Release);
+        if let Ui::Terminal(shared) = &state.ui {
+            shared
+                .trust
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
+        accepted && !state.stop.is_cancelled()
+    }
+}
+
 impl client::Handler for HostVerifier {
     type Error = anyhow::Error;
     async fn kex_done(
@@ -197,79 +292,20 @@ impl client::Handler for HostVerifier {
             return Ok(false);
         }
         let key = server_key.public_key();
-        let algorithm = key.algorithm().to_string();
-        let encoded = key.to_openssh()?;
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let (path, host, port, check_algorithm, check_key) = (
-            self.path.clone(),
-            self.host.clone(),
-            self.port,
-            algorithm.clone(),
-            encoded.clone(),
-        );
-        let status = tokio::task::spawn_blocking(move || {
-            KnownHosts::load(&path)
-                .map(|known| known.check(&host, port, &check_algorithm, &check_key))
-        })
-        .await?;
-        if state.stop.is_cancelled() {
-            return Ok(false);
-        }
-        match status {
-            Err(error) => {
-                state.fail(FailureKind::KnownHosts, error.to_string());
-                return Ok(false);
-            }
-            Ok(HostKeyStatus::Trusted) => return Ok(true),
-            Ok(HostKeyStatus::Changed { .. }) => {
-                state.fail(FailureKind::HostKeyMismatch, crate::trf!(i18n_key::CONNECTIONS_THE_KEY_FOR_HOST_PORT_HAS_CHANGED_ALGORITHM_FINGERPRINT_AUTHENTICATION, host = self.host, port = self.port, algorithm = algorithm, fingerprint = fingerprint));
-                return Ok(false);
-            }
-            Ok(HostKeyStatus::Unknown) => {}
-        }
-        if matches!(&state.ui, Ui::Forwarding { .. }) {
-            // The primary connection already verified this chain. An auxiliary
-            // connection must never acquire new trust or change terminal state.
-            state.fail(
-                FailureKind::HostKeyRejected,
-                crate::trf!(
-                    i18n_key::CONNECTIONS_THE_FORWARDING_CONNECTION_DOES_NOT_TRUST_HOST_PORT_ALGORITHM_FINGERPRINT,
-                    host = self.host,
-                    port = self.port,
-                    algorithm = algorithm,
-                    fingerprint = fingerprint
-                ),
-            );
-            return Ok(false);
-        }
-        if !state
-            .confirm(&self.host, self.port, &algorithm, fingerprint)
+        let presented = HostKey {
+            algorithm: key.algorithm().to_string(),
+            public_key: key.to_openssh()?,
+        };
+        match self
+            .verify_pin(&presented, key.fingerprint(HashAlg::Sha256).to_string())
             .await
         {
-            if !state.stop.is_cancelled() {
-                state.fail(
-                    FailureKind::HostKeyRejected,
-                    crate::i18n::tr(i18n_key::CONNECTIONS_THE_HOST_KEY_WAS_REJECTED),
-                );
+            Ok(verified) => Ok(verified),
+            Err(error) => {
+                state.fail(FailureKind::KnownHosts, error.to_string());
+                Ok(false)
             }
-            return Ok(false);
         }
-        let (path, host) = (self.path.clone(), self.host.clone());
-        let saved = tokio::task::spawn_blocking(move || {
-            KnownHosts::trust_and_save(&path, &host, port, &algorithm, &encoded)
-        })
-        .await?;
-        if state.stop.is_cancelled() {
-            return Ok(false);
-        }
-        if let Err(error) = saved {
-            state.fail(FailureKind::KnownHosts, error.to_string());
-            return Ok(false);
-        }
-        Ok(match &state.ui {
-            Ui::Terminal(shared) => shared.transition(LifecycleEvent::Connecting),
-            Ui::Tunnel { .. } | Ui::Forwarding { .. } => true,
-        })
     }
 
     async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<()> {
@@ -392,8 +428,18 @@ pub(super) async fn connect_authenticated(
             // Only the destination server's identification belongs in the result.
             *server_identification = Arc::new(OnceLock::new());
         }
-        parents
-            .push(connect_one(hop_options, hop_ui, stop.clone(), stream, Vec::new(), None).await?);
+        parents.push(
+            connect_one(
+                hop_options,
+                hop_ui,
+                stop.clone(),
+                stream,
+                Vec::new(),
+                None,
+                true,
+            )
+            .await?,
+        );
     }
     let stream = if let Some(parent) = parents.last() {
         let channel = stage(
@@ -418,7 +464,7 @@ pub(super) async fn connect_authenticated(
         Ui::Forwarding { controller, .. } => Some(controller.clone()),
         _ => None,
     };
-    let handle = connect_one(options, ui, stop, stream, parents, forwarding).await?;
+    let handle = connect_one(options, ui, stop, stream, parents, forwarding, false).await?;
     guard.disarm();
     Ok(handle)
 }
@@ -433,6 +479,7 @@ async fn connect_one(
     stream: Option<Box<dyn SshStream>>,
     parents: Vec<client::Handle<HostVerifier>>,
     forwarding: Option<ForwardController>,
+    is_jump: bool,
 ) -> SshResult<client::Handle<HostVerifier>> {
     let guard = stop.clone().drop_guard();
     let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
@@ -490,6 +537,7 @@ async fn connect_one(
         failure: Mutex::new(None),
     });
     let verifier = HostVerifier {
+        is_jump,
         host: options.host.clone(),
         port: options.port,
         path: options.known_hosts_path.clone(),
@@ -1163,6 +1211,7 @@ mod tests {
 
     fn terminal_verifier(shared: &Arc<Shared>) -> HostVerifier {
         HostVerifier {
+            is_jump: false,
             host: "example.test".into(),
             port: 22,
             path: PathBuf::new(),

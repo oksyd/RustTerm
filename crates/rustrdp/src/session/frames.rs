@@ -64,6 +64,14 @@ pub(super) enum Acknowledgement {
     },
 }
 
+impl Acknowledgement {
+    fn waits_for_presentation(self) -> bool {
+        #[cfg(all(test, feature = "graphics"))]
+        tests::PRESENTATION_CHECKS.update(|checks| checks + 1);
+        self == Self::Legacy
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Consumed<'a> {
     Presented(&'a FrameToken),
@@ -75,6 +83,7 @@ pub(super) struct Acknowledgements {
     session: Option<Arc<()>>,
     enabled: bool,
     next_sequence: u64,
+    latest_surface_sequence: u64,
     pending: VecDeque<(u64, u32, Acknowledgement)>,
 }
 
@@ -84,6 +93,7 @@ impl Acknowledgements {
             session: None,
             enabled,
             next_sequence: 0,
+            latest_surface_sequence: 0,
             pending: VecDeque::new(),
         }
     }
@@ -93,6 +103,12 @@ impl Acknowledgements {
         // Keep receipt order across activations. Clearing pending invalidates
         // old receipts without making late callbacks appear newer than a reset.
         self.pending.clear();
+    }
+
+    #[cfg(feature = "graphics")]
+    pub fn close_graphics_channel(&mut self) {
+        self.pending
+            .retain(|&(_, _, kind)| kind.waits_for_presentation());
     }
 
     pub fn complete(&mut self, frame_id: u32) -> Result<Option<FrameToken>> {
@@ -118,14 +134,20 @@ impl Acknowledgements {
             .ok_or(Error::Limit("graphics frame sequence"))?;
         self.pending.push_back((sequence, frame_id, kind));
         self.next_sequence = sequence;
+        if kind.waits_for_presentation() {
+            self.latest_surface_sequence = sequence;
+        }
+        // Presenting a Surface frame retires all earlier receipts, whereas
+        // copying GFX output leaves every Surface receipt pending.
+        let requires_presentation = self
+            .pending
+            .front()
+            .is_some_and(|&(oldest, _, _)| oldest <= self.latest_surface_sequence);
         Ok(FrameToken {
             session: Arc::clone(session),
             sequence,
             frame_id,
-            requires_presentation: self
-                .pending
-                .iter()
-                .any(|entry| entry.2 == Acknowledgement::Legacy),
+            requires_presentation,
         })
     }
 
@@ -167,7 +189,7 @@ impl Acknowledgements {
         // Tokens are opaque and session-bound; sequence order survives resets,
         // so stale activation tokens cannot release any newer pending receipt.
         let Some(position) = self.pending.iter().rposition(|&(sequence, _, kind)| {
-            sequence <= through && (presented || kind != Acknowledgement::Legacy)
+            sequence <= through && (presented || !kind.waits_for_presentation())
         }) else {
             return Ok(Vec::new());
         };
@@ -175,12 +197,12 @@ impl Acknowledgements {
         // encoding failure must leave the pending receipt sequence retryable.
         let mut events = Vec::new();
         for &(_, id, kind) in self.pending.iter().take(position + 1) {
-            if presented || kind != Acknowledgement::Legacy {
+            if presented || !kind.waits_for_presentation() {
                 events.extend(encode(id, kind)?);
             }
         }
         self.pending.retain(|&(sequence, _, kind)| {
-            sequence > through || (!presented && kind == Acknowledgement::Legacy)
+            sequence > through || (!presented && kind.waits_for_presentation())
         });
         Ok(events)
     }
@@ -189,6 +211,72 @@ impl Acknowledgements {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "graphics")]
+    thread_local! {
+        pub(super) static PRESENTATION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn pipeline_frame_burst_checks_presentation_once_per_receipt() {
+        let mut receipts = Acknowledgements::new(true);
+        PRESENTATION_CHECKS.set(0);
+        for id in 1..=64 {
+            assert!(
+                !receipts
+                    .complete_graphics(id, id)
+                    .unwrap()
+                    .requires_presentation()
+            );
+        }
+        assert!(
+            PRESENTATION_CHECKS.get() <= 64,
+            "{} checks",
+            PRESENTATION_CHECKS.get()
+        );
+        let mut encoded = Vec::new();
+        receipts
+            .acknowledge_with(Consumed::AllCopied, |id, kind| {
+                assert_eq!(kind, Acknowledgement::Graphics { total: id });
+                encoded.push(id);
+                Ok(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(encoded, (1..=64).collect::<Vec<_>>());
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn presentation_requirement_follows_the_last_pending_surface_frame() {
+        let mut receipts = Acknowledgements::new(true);
+        let first = receipts.complete(10).unwrap().unwrap();
+        let last = receipts.complete(10).unwrap().unwrap();
+        let gfx = receipts.complete_graphics(10, 1).unwrap();
+        assert!(gfx.requires_presentation());
+        assert_eq!(ids(receipts.acknowledge(&first, &info()).unwrap()), [10]);
+        assert!(
+            receipts
+                .complete_graphics(11, 2)
+                .unwrap()
+                .requires_presentation()
+        );
+        assert_eq!(ids(receipts.acknowledge(&last, &info()).unwrap()), [10]);
+        assert!(
+            !receipts
+                .complete_graphics(12, 3)
+                .unwrap()
+                .requires_presentation()
+        );
+        receipts.complete(13).unwrap();
+        receipts.reset(true);
+        assert!(
+            !receipts
+                .complete_graphics(13, 1)
+                .unwrap()
+                .requires_presentation()
+        );
+    }
 
     #[cfg(feature = "graphics")]
     #[test]

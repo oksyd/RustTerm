@@ -20,12 +20,35 @@ pub enum Status {
     Ready,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutomaticUpdates {
+    Disabled,
+    Check,
+    DownloadPortable,
+}
+
+impl AutomaticUpdates {
+    fn from_settings(settings: &Settings) -> Self {
+        if !settings.check_updates {
+            Self::Disabled
+        } else if settings.auto_download_portable_updates {
+            Self::DownloadPortable
+        } else {
+            Self::Check
+        }
+    }
+
+    fn should_download(self, portable: bool, control: &UpdateControl) -> bool {
+        self == Self::DownloadPortable && portable && !control.is_cancelled()
+    }
+}
+
 pub struct Updates {
     pub status: Status,
     pub error: Option<Message>,
     pub release: Option<Release>,
     pub installation: Option<Installation>,
-    automatic: bool,
+    automatic: AutomaticUpdates,
     proxy: String,
     cancel: Arc<UpdateControl>,
     _schedule: Task<()>,
@@ -39,10 +62,7 @@ impl Updates {
             loop {
                 if this
                     .update(cx, |this, cx| {
-                        if this.automatic
-                            && !this.busy()
-                            && !matches!(this.status, Status::Installed | Status::Ready)
-                        {
+                        if this.automatic != AutomaticUpdates::Disabled {
                             this.check(this.proxy.clone(), cx);
                         }
                     })
@@ -57,8 +77,8 @@ impl Updates {
             status: Status::Idle,
             error: None,
             release: None,
-            installation: Installation::current().ok(),
-            automatic: settings.check_updates,
+            installation: None,
+            automatic: AutomaticUpdates::from_settings(settings),
             proxy: settings.update_proxy.clone(),
             cancel: Arc::new(UpdateControl::default()),
             _schedule: schedule,
@@ -67,11 +87,11 @@ impl Updates {
     }
 
     pub fn configure(&mut self, settings: &Settings, cx: &mut Context<Self>) {
-        let changed =
-            (!self.automatic && settings.check_updates) || self.proxy != settings.update_proxy;
-        self.automatic = settings.check_updates;
+        let automatic = AutomaticUpdates::from_settings(settings);
+        let changed = automatic != self.automatic || self.proxy != settings.update_proxy;
+        self.automatic = automatic;
         self.proxy.clone_from(&settings.update_proxy);
-        if changed && self.automatic {
+        if changed && automatic != AutomaticUpdates::Disabled {
             self.check(self.proxy.clone(), cx);
         }
         cx.notify();
@@ -91,7 +111,7 @@ impl Updates {
             && self.cancel.can_cancel()
     }
     pub fn prepare_exit(&self) -> bool {
-        !self.updating() || self.cancel.cancel()
+        !self.busy() || self.cancel.cancel()
     }
     pub fn attention(&self) -> bool {
         self.release.is_some() || self.updating()
@@ -139,13 +159,16 @@ impl Updates {
         self.status = Status::Checking;
         self.error = None;
         self.release = None;
-        let installation = self.installation.clone();
-        let worker = cx
-            .background_executor()
-            .spawn(async move { update::check(&proxy, installation.as_ref()) });
+        self.cancel = Arc::new(UpdateControl::default());
+        let worker = cx.background_executor().spawn(async move {
+            let installation = Installation::current().ok();
+            let result = update::check(&proxy, installation.as_ref());
+            (installation, proxy, result)
+        });
         self.operation = Some(cx.spawn(async move |this, cx| {
-            let result = worker.await;
+            let (installation, proxy, result) = worker.await;
             let _ = this.update(cx, |this, cx| {
+                this.installation = installation;
                 match result {
                     Ok(release) => {
                         this.status = if release.is_some() {
@@ -154,6 +177,17 @@ impl Updates {
                             Status::Current
                         };
                         this.release = release;
+                        if this.release.is_some()
+                            && this.automatic.should_download(
+                                this.installation
+                                    .as_ref()
+                                    .is_some_and(Installation::is_portable),
+                                &this.cancel,
+                            )
+                        {
+                            this.install(proxy, cx);
+                            return;
+                        }
                     }
                     Err(error) => {
                         this.status = Status::Idle;
@@ -229,5 +263,52 @@ impl Updates {
 impl Drop for Updates {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_portable_download_preference_round_trips_without_opting_in_old_profiles() {
+        let saved: Settings =
+            toml::from_str("check_updates = true\nauto_download_portable_updates = true").unwrap();
+        assert!(
+            toml::to_string(&saved)
+                .unwrap()
+                .contains("auto_download_portable_updates = true")
+        );
+        let old: Settings = toml::from_str("check_updates = true").unwrap();
+        assert!(
+            !toml::to_string(&old)
+                .unwrap()
+                .contains("auto_download_portable_updates")
+        );
+    }
+
+    #[test]
+    fn automatic_download_requires_consent_and_a_portable_installation() {
+        let control = UpdateControl::default();
+        let mut settings = Settings::default();
+        assert_eq!(
+            AutomaticUpdates::from_settings(&settings).should_download(true, &control),
+            cfg!(all(windows, target_arch = "x86_64"))
+        );
+        for (check, download, portable, expected) in [
+            (true, true, true, true),
+            (true, true, false, false),
+            (true, false, true, false),
+            (false, true, true, false),
+        ] {
+            settings.check_updates = check;
+            settings.auto_download_portable_updates = download;
+            assert_eq!(
+                AutomaticUpdates::from_settings(&settings).should_download(portable, &control),
+                expected
+            );
+        }
+        assert!(control.cancel());
+        assert!(!AutomaticUpdates::DownloadPortable.should_download(true, &control));
     }
 }

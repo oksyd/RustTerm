@@ -8,6 +8,7 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Decoder {
     headers: u8,
+    channel_bounds: Option<Rect>,
     components: [Vec<i32>; 3],
     intermediate: Vec<i32>,
     pixels: Vec<u8>,
@@ -30,6 +31,8 @@ impl Decoder {
         let mut regions_remaining = 0u16;
         let mut work = 0usize;
         while !stream.is_empty() {
+            // MS-RDPRFX 3.1.8.3.1: blockLen locates the next message. Decode
+            // its required fields within that boundary and skip any trailing bytes.
             let (kind, mut body) = wavelet::block(&mut stream)?;
             if matches!(kind, 0xccc3..=0xccc7)
                 && (body.u8()? != 1 || body.u8()? != if kind == 0xccc3 { 255 } else { 0 })
@@ -54,10 +57,22 @@ impl Decoder {
                     if count == 0 {
                         return Err(Error::Invalid("RemoteFX channels"));
                     }
-                    for _ in 0..count {
-                        body.u8()?;
-                        if body.u16_le()? == 0 || body.u16_le()? == 0 {
+                    for index in 0..count {
+                        let channel = body.u8()?;
+                        let width = body.u16_le()?;
+                        let height = body.u16_le()?;
+                        if width == 0 || height == 0 {
                             return Err(Error::Invalid("RemoteFX dimensions"));
+                        }
+                        // MS-RDPRFX 3.1.8.3.1 specifies one channel (ID 0).
+                        // Keep accepting extra descriptors and prefer the frame's ID.
+                        if index == 0 || channel == 0 {
+                            self.channel_bounds = Some(Rect {
+                                left: 0,
+                                top: 0,
+                                right: width,
+                                bottom: height,
+                            });
                         }
                     }
                     self.headers |= 4;
@@ -141,8 +156,13 @@ impl Decoder {
                         quants.push(wavelet::quant(&mut body)?);
                     }
                     let mut encoded = Reader::new(body.take(length)?);
-                    let rectangles = region.as_deref().ok_or(Error::Invalid("RemoteFX region"))?;
-                    work = work.saturating_add(usize::from(tiles) * rectangles.len().max(1));
+                    let rectangles = match region.as_deref() {
+                        // MS-RDPRFX 2.2.2.3.3 specifies the whole channel frame.
+                        Some([]) => self.channel_bounds.as_slice(),
+                        Some(rectangles) => rectangles,
+                        None => return Err(Error::Invalid("RemoteFX region")),
+                    };
+                    work = work.saturating_add(usize::from(tiles) * rectangles.len());
                     if work > 1 << 20 {
                         return Err(Error::Limit("RemoteFX region visits"));
                     }
@@ -194,7 +214,6 @@ impl Decoder {
                 }
                 _ => return Err(Error::Unsupported("RemoteFX block type")),
             }
-            body.finish()?;
         }
         if in_frame {
             return Err(Error::Truncated);
