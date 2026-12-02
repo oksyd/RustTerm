@@ -1055,7 +1055,7 @@ impl Session {
                     // pointer updates. Large pointers use fast-path code 12.
                     _ => return Ok(false),
                 };
-                self.graphics.pointer_update(kind, reader.remaining())
+                server_pointer(&mut self.graphics, &self.input, kind, reader.remaining())
             }
             47 => {
                 let code = reader.u32_le()?;
@@ -1135,6 +1135,7 @@ impl Session {
             .min(self.config.limits.max_bitmap_bytes);
         let mut output = FastPathOutput {
             graphics: &mut self.graphics,
+            input: &self.input,
             info: &self.info,
             frame_acknowledgements: &mut self.frame_acknowledgements,
             windows: self
@@ -1226,6 +1227,7 @@ fn window_orders(
 // Keep the output state independent of the MPPC history borrowed by an update.
 struct FastPathOutput<'a> {
     graphics: &'a mut Graphics,
+    input: &'a SessionInput,
     info: &'a ConnectionInfo,
     frame_acknowledgements: &'a mut Acknowledgements,
     windows: Option<&'a mut crate::remote_app::Windows>,
@@ -1289,8 +1291,23 @@ impl FastPathOutput<'_> {
             12 => PointerKind::Large,
             _ => return Err(Error::Invalid("fast-path update code")),
         };
-        self.graphics.pointer_update(pointer, data)
+        server_pointer(self.graphics, self.input, pointer, data)
     }
+}
+
+fn server_pointer(
+    graphics: &mut Graphics,
+    input: &SessionInput,
+    kind: PointerKind,
+    data: &[u8],
+) -> Result<bool> {
+    let changed = graphics.pointer_update(kind, data)?;
+    if kind == PointerKind::Position {
+        // MS-RDPBCGR 2.2.9.1.1.4.2: this position supersedes earlier
+        // local motion, including a redraw still waiting on the writer.
+        input.server_position(graphics.pointer_position());
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -2157,10 +2174,45 @@ mod tests {
     }
 
     #[test]
+    fn a_server_position_supersedes_older_encoded_motion_waiting_for_the_writer() {
+        for packet in [
+            fast(&[(8, &[0, 0, 1, 0])]),
+            slow(27, &[3, 0, 0, 0, 0, 0, 1, 0]),
+        ] {
+            let mut session = session();
+            session.set_pointer_composition(false);
+            session.resume_input();
+            let encoder = session.input_controller();
+            let pending = encoder
+                .encode(Input::MouseButton {
+                    button: crate::MouseButton::Left,
+                    pressed: true,
+                    x: 1,
+                    y: 0,
+                })
+                .unwrap()
+                .unwrap();
+            assert!(!pending.packets.is_empty());
+            session.process(&packet).unwrap();
+            session.sync_input_pointer().unwrap();
+            assert_eq!(session.graphics().pointer().position, (0, 1));
+
+            let release = encoder.encode(Input::ReleaseAll).unwrap().unwrap();
+            assert!(release.packets[0].ends_with(&[0x20, 0, 0x10, 0, 0, 1, 0]));
+
+            encoder
+                .encode(Input::Pointer { x: 1, y: 0 })
+                .unwrap()
+                .unwrap();
+            session.sync_input_pointer().unwrap();
+            assert_eq!(session.graphics().pointer().position, (1, 0));
+        }
+    }
+
+    #[test]
     fn keep_awake_uses_server_pointer_position_without_redrawing_the_frame() {
         let mut session = session();
         session.process(&fast(&[(8, &[1, 0, 1, 0])])).unwrap();
-        assert_eq!(session.input.position(), (0, 0));
         let pixels = session.graphics().pixels().to_vec();
         let events = session.keep_awake().unwrap();
         let [Event::Send(packet)] = events.as_slice() else {

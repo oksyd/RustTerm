@@ -11,6 +11,7 @@ pub(super) const CN: u16 = 32;
 pub(super) const CWR: u16 = 64;
 pub(super) const AOA: u16 = 256;
 pub(super) const LOSSY: u16 = 512;
+const ACK_DELAYED: u16 = 0x0400;
 pub(super) const SYNEX: u16 = 4096;
 
 pub(super) struct SynAck {
@@ -113,7 +114,9 @@ pub(super) struct Packet {
     pub reset: Option<u64>,
     pub source: Option<Source>,
     pub parity: Option<Parity>,
-    pub congestion: bool,
+    pub congestion: Option<u64>,
+    pub congestion_reduced: bool,
+    pub delayed_ack: bool,
     pub dummy: bool,
 }
 
@@ -192,7 +195,9 @@ pub(super) fn legacy(bytes: &[u8], sent: u64, received: u64, coded: u64) -> Resu
         reset,
         source,
         parity,
-        congestion: flags & CN != 0,
+        congestion: (flags & CN != 0).then_some(ack),
+        congestion_reduced: flags & CWR != 0,
+        delayed_ack: flags & ACK_DELAYED != 0,
         dummy: false,
     })
 }
@@ -296,7 +301,9 @@ pub(super) fn modern(bytes: &[u8], sent: u64, received: u64, coded: u64) -> Resu
         reset,
         source,
         parity: None,
-        congestion: false,
+        congestion: None,
+        congestion_reduced: false,
+        delayed_ack: false,
         dummy: kind == 8,
     })
 }

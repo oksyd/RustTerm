@@ -2,6 +2,7 @@ use super::*;
 
 thread_local! {
     pub(super) static SNAPSHOT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static COPY_SPANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn message(pdus: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
@@ -126,8 +127,25 @@ fn wire_color_bitmaps_keep_separately_received_alpha_for_raw_clear_and_remotefx(
     let clear_colors = [31, 92, 19, 255].repeat(4096);
     let rfx = include_bytes!("fixtures/rfx.bin");
     let reference = include_bytes!("fixtures/rfx.bgra");
-    gfx.receive(&message([update(12, &alpha)]), &mut output, |_, _| Ok(()))
-        .unwrap();
+    output.take_damage();
+    let before = output.composed_pixels;
+    let frame = |id: u32| message([start(id), update(12, &alpha), pdu(12, &id.to_le_bytes())]);
+    gfx.receive(&frame(1), &mut output, |_, _| Ok(())).unwrap();
+    assert_eq!(gfx.decoded_frames, 1);
+    assert_eq!(output.composed_pixels - before, 0);
+    assert!(output.damage_regions().is_empty());
+
+    // A classic bitmap update overwrites one pixel of the mapped surface.
+    let mut bitmap: Vec<_> = [1u16, 1, 4, 0, 4, 0, 1, 1, 32, 0, 4]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    bitmap.extend([77, 88, 99, 255]);
+    output.bitmap_update(&bitmap).unwrap();
+    assert_eq!(&output.pixels()[16..20], &[77, 88, 99, 255]);
+    gfx.receive(&frame(2), &mut output, |_, _| Ok(())).unwrap();
+    assert_eq!(&output.pixels()[16..20], &[0, 0, 0, 255]);
+    assert_eq!(output.composed_pixels - before, 1);
     for (codec, data, colors) in [
         (0, raw.as_slice(), raw.as_slice()),
         (8, clear.as_slice(), clear_colors.as_slice()),
@@ -508,6 +526,96 @@ fn sparse_frame_composes_only_the_two_updated_corners() {
 }
 
 #[test]
+fn repeated_output_mapping_copies_only_unsynchronized_pixels() {
+    let (mut gfx, mut output) = setup_desktop(64, 32);
+    let map = pdu(15, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    output.take_damage();
+    let initial = output.composed_pixels;
+    gfx.receive(&message([map.clone()]), &mut output, |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(output.composed_pixels - initial, 0);
+    assert!(output.damage_regions().is_empty());
+
+    let color = [11, 22, 33, 255];
+    gfx.receive(
+        &message([
+            start(1),
+            fill_rects(1, color, &[[63, 31, 64, 32]]),
+            map.clone(),
+            pdu(12, &1u32.to_le_bytes()),
+        ]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(output.composed_pixels - initial, 1);
+    assert!(output.pixels().ends_with(&color));
+
+    // A second surface covers the corner. Mapping the first one again must
+    // restore its contents even without any new drawing orders on it.
+    gfx.receive(
+        &message([
+            pdu(9, &[2, 0, 1, 0, 1, 0, 0x20]),
+            pdu(15, &[2, 0, 0, 0, 63, 0, 0, 0, 31, 0, 0, 0]),
+        ]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert!(output.pixels().ends_with(&[0, 0, 0, 255]));
+    let before_restore = output.composed_pixels;
+    gfx.receive(&message([map]), &mut output, |_, _| Ok(()))
+        .unwrap();
+    assert!(output.pixels().ends_with(&color));
+    assert_eq!(output.composed_pixels - before_restore, 1);
+}
+
+#[test]
+fn mapping_back_onscreen_shows_changes_made_while_offscreen() {
+    let (mut gfx, mut output) = setup();
+    let map_at = |x: u32| {
+        let mut body = vec![1, 0, 0, 0];
+        body.extend(x.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        message([pdu(15, &body)])
+    };
+    let color = [9, 18, 27, 255];
+    gfx.receive(&map_at(2), &mut output, |_, _| Ok(())).unwrap();
+    gfx.receive(&message([fill(color)]), &mut output, |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(output.pixels(), [0, 0, 0, 255].repeat(4));
+    gfx.receive(&map_at(0), &mut output, |_, _| Ok(())).unwrap();
+    assert_eq!(output.pixels(), color.repeat(4));
+}
+
+#[test]
+fn a_distant_fill_keeps_an_already_fragmented_frame_sparse() {
+    let (mut gfx, mut output) = setup_desktop(320, 200);
+    let before = output.composed_pixels;
+    let color = [31, 57, 89, 255];
+    let mut rects: Vec<_> = (0..32).map(|i| [0, 2 * i, 1, 2 * i + 1]).collect();
+    rects.push([319, 199, 320, 200]);
+    gfx.receive(
+        &message([
+            start(1),
+            fill_rects(1, color, &rects),
+            pdu(12, &1u32.to_le_bytes()),
+        ]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    for (index, pixel) in output.pixels().as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (index % 320, index / 320);
+        let painted = (x == 0 && y < 64 && y.is_multiple_of(2)) || (x, y) == (319, 199);
+        assert_eq!(*pixel, if painted { color } else { [0, 0, 0, 255] });
+    }
+    // With 32 slots, joining two neighbors in the left column adds one pixel.
+    let copied = output.composed_pixels - before;
+    assert!(copied <= 34, "copied {copied} pixels for 33 changed pixels");
+}
+
+#[test]
 fn fragmented_updates_keep_both_columns_without_filling_the_gap() {
     let (mut gfx, mut output) = setup_desktop(320, 200);
     let rects: Vec<_> = (0..64)
@@ -557,6 +665,7 @@ fn updating_an_overlapped_surface_restores_its_complete_mapped_image() {
     gfx.receive(&packet, &mut output, |_, _| Ok(())).unwrap();
     assert_eq!(output.pixels(), [first, second, second, first].concat());
     let edit = [70, 80, 90, 255];
+    let before = output.composed_pixels;
     gfx.receive(
         &message([
             start(3),
@@ -568,6 +677,71 @@ fn updating_an_overlapped_surface_restores_its_complete_mapped_image() {
     )
     .unwrap();
     assert_eq!(output.pixels(), [edit, first, first, first].concat());
+    assert_eq!(output.composed_pixels - before, 3);
+
+    // A repeated display layout at the same resolution must not bring the
+    // older pixels from surface 2 back to the front.
+    output.take_damage();
+    let before_reset = output.composed_pixels;
+    let mut layouts = Vec::new();
+    gfx.receive(&message([reset(4, 1)]), &mut output, |event, _| {
+        if let FrameEvent::Reset { width, height } = event {
+            layouts.push((width, height));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(layouts, [(4, 1)]);
+    assert_eq!(output.pixels(), [edit, first, first, first].concat());
+    assert_eq!(output.composed_pixels, before_reset);
+    assert!(output.damage_regions().is_empty());
+
+    // Surface 2 starts at desktop x=1. Restoring it again needs both of
+    // its local pixels, including the one at local x=0.
+    gfx.receive(
+        &message([pdu(15, &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(output.pixels(), [edit, second, second, first].concat());
+}
+
+#[test]
+fn bitmap_updates_repaint_only_the_pixels_overwritten_on_the_mapped_surface() {
+    let (mut gfx, mut output) = setup_desktop(12, 1);
+    let background = [11, 22, 33, 255];
+    let edit = [40, 50, 60, 255];
+    gfx.receive(
+        &message([fill_rects(1, background, &[[0, 0, 12, 1]])]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let classic_pixel = [77, 88, 99, 255];
+    for x in [1u16, 10] {
+        let mut bitmap: Vec<_> = [1, 1, x, 0, x, 0, 1, 1, 32, 0, 4]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bitmap.extend(classic_pixel);
+        output.bitmap_update(&bitmap).unwrap();
+        assert_eq!(
+            output.pixels().as_chunks::<4>().0[usize::from(x)],
+            classic_pixel
+        );
+    }
+    let before = output.composed_pixels;
+    gfx.receive(
+        &message([fill_rects(1, edit, &[[5, 0, 6, 1]])]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let mut expected = [background; 12];
+    expected[5] = edit;
+    assert_eq!(output.pixels(), expected.as_flattened());
+    assert_eq!(output.composed_pixels - before, 3);
 }
 
 #[test]
@@ -577,6 +751,7 @@ fn frame_callbacks_observe_each_complete_frame_in_a_coalesced_message() {
     let packet = message([
         start(7),
         fill([1, 2, 3, 0]),
+        pdu(0x1234, &[0xaa, 0xbb]),
         pdu(12, &7u32.to_le_bytes()),
         start(8),
         fill([4, 5, 6, 0]),
@@ -605,6 +780,34 @@ fn frame_callbacks_observe_each_complete_frame_in_a_coalesced_message() {
 }
 
 #[test]
+fn unknown_commands_leave_negotiation_and_framing_checks_intact() {
+    let limits = Limits::default();
+    let mut gfx = Gfx::new(limits, true, BitmapCacheSize::Small);
+    let mut output = Graphics::new(2, 2, limits).unwrap();
+    let unknown = pdu(0x1234, &[0xaa, 0xbb]);
+    assert!(
+        !gfx.receive(&message([unknown.clone()]), &mut output, |_, _| Ok(()))
+            .unwrap()
+    );
+    assert_eq!(
+        gfx.receive(&message([start(7)]), &mut output, |_, _| Ok(())),
+        Err(Error::Invalid("graphics before capabilities"))
+    );
+
+    let (mut gfx, mut output) = setup();
+    let mut truncated = unknown;
+    truncated.pop();
+    assert_eq!(
+        gfx.receive(&message([truncated]), &mut output, |_, _| Ok(())),
+        Err(Error::Truncated)
+    );
+    assert_eq!(
+        gfx.receive(&message([pdu(0x17, &[0; 20])]), &mut output, |_, _| Ok(())),
+        Err(Error::Unsupported("graphics PDU type"))
+    );
+}
+
+#[test]
 fn reset_preserves_surface_and_cache_lifetimes() {
     let (mut gfx, mut output) = setup();
     let mut cache = vec![1, 0];
@@ -627,6 +830,13 @@ fn reset_preserves_surface_and_cache_lifetimes() {
     assert_eq!(&output.pixels()[..4], &[3, 4, 5, 255]);
     assert_eq!(gfx.cache.len(), 1);
     assert_eq!(gfx.surfaces.len(), 1);
+
+    // Share reactivation can replace the desktop before the next GFX reset.
+    output.resize(3, 3).unwrap();
+    assert_eq!(&output.pixels()[..4], &[0, 0, 0, 255]);
+    gfx.receive(&message([reset(3, 3)]), &mut output, |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(&output.pixels()[..4], &[3, 4, 5, 255]);
 }
 
 #[test]
@@ -731,6 +941,49 @@ fn overlapping_surface_copies_preserve_pixels_in_each_direction() {
                 })
             );
         }
+    }
+}
+
+#[test]
+fn full_width_scroll_moves_one_span_and_preserves_the_overlapping_source() {
+    const WIDTH: u16 = 4;
+    const HEIGHT: u16 = 128;
+    let (mut gfx, mut output) = setup_desktop(WIDTH, HEIGHT);
+    let original: Vec<_> = (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).flat_map(move |x| [x as u8, y as u8, 0, 255]))
+        .collect();
+    let mut bitmap = vec![1, 0, 0, 0, 0x20];
+    bitmap.extend([0, 0, WIDTH, HEIGHT].into_iter().flat_map(u16::to_le_bytes));
+    bitmap.extend((original.len() as u32).to_le_bytes());
+    bitmap.extend(&original);
+    for (top, dest_y) in [(0, 1), (1, 0)] {
+        gfx.receive(&message([pdu(1, &bitmap)]), &mut output, |_, _| Ok(()))
+            .unwrap();
+        output.take_damage();
+        let body: Vec<_> = [1, 1, 0, top, WIDTH, top + HEIGHT - 1, 1, 0, dest_y]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        COPY_SPANS.set(0);
+        gfx.receive(&message([pdu(5, &body)]), &mut output, |_, _| Ok(()))
+            .unwrap();
+        let stride = usize::from(WIDTH) * 4;
+        let source = usize::from(top) * stride;
+        let dest = usize::from(dest_y) * stride;
+        let len = usize::from(HEIGHT - 1) * stride;
+        let mut expected = original.clone();
+        expected[dest..dest + len].copy_from_slice(&original[source..source + len]);
+        assert_eq!(output.pixels(), expected);
+        assert_eq!(
+            output.take_damage(),
+            Some(Damage {
+                x: 0,
+                y: dest_y,
+                width: WIDTH,
+                height: HEIGHT - 1,
+            })
+        );
+        assert_eq!(COPY_SPANS.get(), 1);
     }
 }
 

@@ -43,6 +43,32 @@ pub(super) fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     (r.left < r.right && r.top < r.bottom).then_some(r)
 }
 
+enum TileUpdate<'a> {
+    Unchanged(&'a mut Arc<RdpTile>),
+    Changed(&'a mut [u8]),
+}
+
+impl TileUpdate<'_> {
+    fn copy_row(self, offset: usize, row: &[u8]) -> Self {
+        let span = offset..offset + row.len();
+        let previous: &[u8] = match &self {
+            Self::Unchanged(tile) => &tile.pixels,
+            Self::Changed(pixels) => pixels,
+        };
+        if &previous[span.clone()] == row {
+            return self;
+        }
+        let pixels = match self {
+            // Detach the painter's Weak reference once per changed tile.
+            // With a single owner the pixel allocation stays in place.
+            Self::Unchanged(tile) => &mut Arc::make_mut(tile).pixels[..],
+            Self::Changed(pixels) => pixels,
+        };
+        pixels[span].copy_from_slice(row);
+        Self::Changed(pixels)
+    }
+}
+
 impl Surface {
     /// Returns whether the dimensions or visible pixels of this window changed.
     pub fn update(&mut self, window: &RemoteWindow, frame: &RdpFrame) -> bool {
@@ -101,7 +127,8 @@ impl Surface {
                 right: region.left + i32::from(destination.x) + i32::from(destination.width),
                 bottom: region.top + i32::from(destination.y) + i32::from(destination.height),
             };
-            let mut pixels = None;
+            let stride = usize::from(destination.width) * 4;
+            let mut update = TileUpdate::Unchanged(destination);
             for (source_index, source) in frame.tiles.iter().enumerate() {
                 if unchanged_geometry
                     && self.last_sources.get(source_index).is_some_and(|previous| {
@@ -128,27 +155,13 @@ impl Surface {
                         let src = ((y - source_bounds.top) as usize * usize::from(source.width)
                             + (copy.left - source_bounds.left) as usize)
                             * 4;
-                        let dst = ((y - bounds.top) as usize * usize::from(destination.width)
-                            + (copy.left - bounds.left) as usize)
-                            * 4;
-                        if destination.pixels[dst..dst + bytes] != source.pixels[src..src + bytes] {
-                            pixels.get_or_insert_with(|| destination.pixels.clone())
-                                [dst..dst + bytes]
-                                .copy_from_slice(&source.pixels[src..src + bytes]);
-                        }
+                        let dst = (y - bounds.top) as usize * stride
+                            + (copy.left - bounds.left) as usize * 4;
+                        update = update.copy_row(dst, &source.pixels[src..src + bytes]);
                     }
                 }
             }
-            if let Some(pixels) = pixels {
-                changed = true;
-                *destination = Arc::new(RdpTile {
-                    x: destination.x,
-                    y: destination.y,
-                    width: destination.width,
-                    height: destination.height,
-                    pixels,
-                });
-            }
+            changed |= matches!(update, TileUpdate::Changed(_));
         }
         self.last_sources = frame.tiles.iter().map(Arc::downgrade).collect();
         changed
@@ -218,6 +231,34 @@ mod tests {
         remote.size = (1, 2);
         assert!(surface.update(&remote, &changed));
         assert_eq!(surface.size, (1, 2));
+    }
+
+    #[test]
+    fn updating_one_visible_pixel_reuses_private_storage_and_preserves_shared_snapshots() {
+        let mut surface = Surface::default();
+        let remote = window();
+        assert!(surface.update(&remote, &frame(1, 7)));
+        let gpu_source = Arc::downgrade(&surface.tiles[0]);
+        let allocation = surface.tiles[0].pixels.as_ptr();
+        assert!(!surface.update(&remote, &frame(2, 7)));
+        assert!(Arc::ptr_eq(
+            &gpu_source.upgrade().unwrap(),
+            &surface.tiles[0]
+        ));
+        let mut next = frame(3, 7);
+        let first_window_pixel = (usize::from(next.width) + 1) * 4;
+        Arc::get_mut(&mut next.tiles[0]).unwrap().pixels[first_window_pixel] = 9;
+        assert!(surface.update(&remote, &next));
+        assert!(gpu_source.upgrade().is_none());
+        let mut expected = [7; 16];
+        expected[0] = 9;
+        assert_eq!(surface.tiles[0].pixels, expected);
+        assert_eq!(surface.tiles[0].pixels.as_ptr(), allocation);
+
+        let retained = surface.tiles[0].clone();
+        assert!(surface.update(&remote, &frame(4, 8)));
+        assert_eq!(retained.pixels[0], 9);
+        assert_eq!(surface.tiles[0].pixels, [8; 16]);
     }
 
     #[test]

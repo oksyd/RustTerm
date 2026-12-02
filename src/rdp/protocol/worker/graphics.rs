@@ -16,14 +16,18 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
     pub(super) async fn publish_frame(&mut self) -> Result<Step> {
         let started = Instant::now();
         let frame = if !self.session.graphics_frame_in_progress() {
-            let skip_identical_damage = self.graphics.separate_pointer
+            let receipt = self.graphics.acknowledgement.as_ref();
+            let skip_identical_damage = self.graphics.snapshot.separate_pointer()
                 && self
                     .graphics
                     .frames
                     .borrow()
                     .as_ref()
                     .is_some_and(|visible| {
-                        visible.acknowledgement == self.graphics.acknowledgement
+                        // A GFX-only receipt is satisfied at output copy. Its new
+                        // ID alone must not spend a display slot on identical pixels.
+                        receipt.is_some_and(|token| !token.requires_presentation())
+                            || visible.acknowledgement.as_ref() == receipt
                     });
             let frame = self.graphics.snapshot.capture(
                 &mut self.session,
@@ -147,7 +151,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             if let Some(error) = snapshot_error {
                 return Err(error);
             }
-            if self.graphics.separate_pointer {
+            if self.graphics.snapshot.separate_pointer() {
                 let current = self.session.graphics().pointer();
                 // Desktop-only traffic can compare under a shared read lock while
                 // the frontend reads its cursor. Only a cursor update needs a write.

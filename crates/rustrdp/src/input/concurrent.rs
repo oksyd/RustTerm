@@ -147,6 +147,7 @@ impl InputController {
         let position = (x.min(width - 1), y.min(height - 1));
         state.pointer_changed |= position != (x, y);
         state.input.position = position;
+        state.input.wheel_positioned = false;
     }
 
     fn invalidate(state: &mut State) {
@@ -220,6 +221,13 @@ impl InputController {
         std::mem::take(&mut state.pointer_changed).then(|| state.input.position())
     }
 
+    pub(crate) fn server_position(&self, (x, y): (u16, u16)) {
+        let mut state = self.state();
+        state.input.position = (x.min(state.info.width - 1), y.min(state.info.height - 1));
+        state.input.wheel_positioned = false;
+        state.pointer_changed = false;
+    }
+
     #[cfg(test)]
     pub(crate) fn position(&self) -> (u16, u16) {
         self.state().input.position()
@@ -230,7 +238,9 @@ impl InputController {
         position: (u16, u16),
         info: &ConnectionInfo,
     ) -> Result<Vec<Vec<u8>>> {
-        self.state().input.keep_awake(position, info)
+        let mut state = self.state();
+        state.input.wheel_positioned = false;
+        state.input.keep_awake(position, info)
     }
 }
 

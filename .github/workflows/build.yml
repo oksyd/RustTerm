@@ -7,13 +7,25 @@ on:
         description: Commit to build
         required: true
         type: string
-      upload-artifacts:
-        description: Upload packages for the release draft
+      save-cache:
+        description: Save the shared build cache on the default branch
         default: false
         type: boolean
+    outputs:
+      artifact-run-id:
+        description: Run containing both desktop packages
+        value: ${{ jobs.source.outputs.run-id || github.run_id }}
+      artifact-ids:
+        description: Artifact IDs when reusing a previous build
+        value: ${{ jobs.source.outputs.artifact-ids }}
 
 permissions:
   contents: read
+
+# Serialize the lookup and build together, including concurrent branch and tag pushes.
+concurrency:
+  group: desktop-packages-${{ inputs.commit }}
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,7 +33,64 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
+  source:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run-id: ${{ steps.packages.outputs.run-id }}
+      artifact-ids: ${{ steps.packages.outputs.artifact-ids }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Look for tested packages for this commit
+        id: packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BUILD_COMMIT: ${{ inputs.commit }}
+        run: |
+          api() { timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/$1"; }
+          version=$(cargo metadata --offline --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "rustterm") | .version') || exit 0
+          runs=$(api "runs?head_sha=$BUILD_COMMIT&per_page=100" | jq -r --arg version "$version" '
+            .workflow_runs[]
+            | select(.head_sha == env.BUILD_COMMIT and .head_repository.full_name == env.GITHUB_REPOSITORY
+                     and .id != (env.GITHUB_RUN_ID | tonumber))
+            | select((.status == "completed" and .conclusion == "success") or .status == "in_progress")
+            | (if .path == ".github/workflows/build-cache.yml" and .head_branch == env.DEFAULT_BRANCH
+                  and (.event == "push" or .event == "workflow_dispatch") then "warm"
+               elif .path == ".github/workflows/release.yml" and .head_branch == $version
+                  and .event == "push" then "build"
+               else empty end) as $caller
+            | [.id, .status, $caller] | @tsv') || exit 0
+
+          while read -r run status caller; do
+            [[ -n "$run" ]] || continue
+            if [[ "$status" == in_progress ]]; then
+              # A release can still be creating its draft after both packages are ready.
+              api "runs/$run/jobs?per_page=100" | jq -e --arg caller "$caller" '
+                [.jobs[] | select(.status == "completed" and .conclusion == "success") | .name]
+                | index("\($caller) / Package linux-x86_64") != null
+                  and index("\($caller) / Package windows-x86_64") != null
+              ' >/dev/null || continue
+            fi
+            ids=$(api "runs/$run/artifacts?per_page=100" | jq -er '
+              INDEX(.artifacts[] | select(.expired == false); .name)
+              | [.["release-linux-x86_64"].id, .["release-windows-x86_64"].id]
+              | select(all(.[]; type == "number")) | join(",")') || continue
+            printf 'run-id=%s\nartifact-ids=%s\n' "$run" "$ids" >> "$GITHUB_OUTPUT"
+            break
+          done <<< "$runs"
+
   build:
+    needs: source
+    if: needs.source.outputs.run-id == ''
+    name: Package ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,11 +124,11 @@ jobs:
           rustup override set "$RUST_VERSION"
       # Keep registry sources with target so their modification times survive
       # restoration. Cache the compiled Rust and native-code dependencies too.
-      - name: Cache Rust sources and build outputs
+      - name: Restore Rust sources and build outputs
         id: rust-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &rust-cache-paths |
             ~/.cargo/registry
             ~/.cargo/git
             target
@@ -98,27 +167,11 @@ jobs:
           cargo test --manifest-path crates/cstp/Cargo.toml --target-dir target --locked
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --no-default-features
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --all-features
-          cargo test --locked --lib rdp::
-          cargo test --locked --bin rustterm app::rdp_view::
-          cargo test --locked --lib update::
-          cargo test --locked --lib config::
-          cargo test --locked --lib connection_probe::
-          cargo test --locked --lib i18n::
-          cargo test --locked --test startup
-          cargo test --locked --lib terminal::
-          cargo test --locked --lib session::actor::
-          cargo test --locked --bin rustterm app::terminal_view::
-          cargo test --locked --bin rustterm app::workspace::palette::shortcut_tests
-          cargo test --locked --lib session::local::
-          cargo test --locked --lib session::ssh::
-          cargo test --locked --bin rustterm app::workspace::ports::
-          cargo test --locked --test ssh
-          cargo test --locked --test ssh_tunnel
-          cargo test --locked --lib database::
-          cargo test --locked --bin rustterm app::database_view::
-          cargo test --locked --test database
-          cargo test --locked --lib docker::
-          cargo test --locked --test docker
+          cargo test --locked --lib -- rdp:: update:: config:: connection_probe:: i18n:: terminal:: \
+            session::actor:: session::local:: session::ssh:: database:: docker::
+          cargo test --locked --bin rustterm -- app::rdp_view:: app::terminal_view:: \
+            app::workspace::palette::shortcut_tests app::workspace::ports:: app::database_view::
+          cargo test --locked --test startup --test ssh --test ssh_tunnel --test database --test docker
           python3 -m unittest discover -s src/update/installer -p test_install.py
           tools/release/package-linux.sh --release
           python3 tools/release/artifacts.py binary-version target/release/rustterm
@@ -146,7 +199,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'RDP protocol tests failed' }
           cargo test --manifest-path crates/cstp/Cargo.toml --target-dir target --locked
           if ($LASTEXITCODE -ne 0) { throw 'CSTP protocol tests failed' }
-          cargo test --locked --bin rustterm -- app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: windows_wheel app::database_view::
+          cargo test --locked --bin rustterm -- app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: monochrome_ windows_wheel app::database_view::
           if ($LASTEXITCODE -ne 0) { throw 'Desktop UI tests failed' }
           cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database::
           if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }
@@ -154,8 +207,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed' }
           python tools/release/artifacts.py package-windows --release --output dist
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
-      - if: inputs.upload-artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}
           path: |
@@ -164,5 +216,12 @@ jobs:
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
+          overwrite: true
           compression-level: 0
           retention-days: 7
+      - name: Save Rust sources and build outputs
+        if: inputs.save-cache && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *rust-cache-paths
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}

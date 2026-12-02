@@ -27,6 +27,10 @@ jobs:
     # Different tags cannot read one another's caches. All of them can read
     # caches written by a push/dispatch on the repository's default branch.
     if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/build.yml
     with:
       commit: ${{ github.sha }}
+      save-cache: true

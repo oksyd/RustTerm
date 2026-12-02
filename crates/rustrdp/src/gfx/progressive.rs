@@ -43,9 +43,8 @@ impl StoredTile {
         for (values, reference) in components.iter_mut().zip(&self.current) {
             values.clear();
             values.extend(reference.iter().map(|value| value >> 1));
-            wavelet::inverse(values, self.extrapolate, intermediate);
         }
-        wavelet::colors(components, &mut self.pixels);
+        wavelet::render_tile(components, self.extrapolate, intermediate, &mut self.pixels);
     }
 
     fn bytes(&self) -> usize {
@@ -435,7 +434,7 @@ impl Decoder {
                     positions[component][band] += extra[component][band];
                 }
             }
-            if kind == 0xccc7 {
+            let needs_render = if kind == 0xccc7 {
                 // Registering a bitmap context does not initialize a tile. Both
                 // its coefficients and progressive state must already exist;
                 // never substitute a blank tile or reuse a deleted pass.
@@ -460,7 +459,7 @@ impl Decoder {
                         return Err(Error::Invalid("progressive bit position"));
                     }
                 }
-                upgrade(tile, &mut block, positions)?;
+                upgrade(tile, &mut block, positions)?
             } else {
                 let tile = match surface.tiles.entry(position) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -497,8 +496,8 @@ impl Decoder {
                     difference,
                     extrapolate,
                     &mut self.intermediate,
-                )?;
-            }
+                )?
+            };
             block.finish()?;
             self.associate_tile(surface, position, context)?;
             let tile = surface
@@ -506,7 +505,9 @@ impl Decoder {
                 .get_mut(&position)
                 .ok_or(Error::Invalid("progressive tile state"))?;
             tile.frame = self.frame;
-            tile.render(&mut self.components, &mut self.intermediate);
+            if needs_render {
+                tile.render(&mut self.components, &mut self.intermediate);
+            }
             changed.insert(position);
         }
         payload.finish()?;
@@ -540,15 +541,26 @@ fn first(
     difference: bool,
     extrapolate: bool,
     values: &mut [i32],
-) -> Result<()> {
+) -> Result<bool> {
     let lengths = [input.u16_le()?, input.u16_le()?, input.u16_le()?];
     let tail = input.u16_le()?;
     let pass = tile
         .pass
         .as_mut()
         .ok_or(Error::Invalid("progressive first pass state"))?;
+    // A first pass always replaces the signs, including when a difference
+    // contains no change to the reference coefficients (MS-RDPEGFX 3.3.8.2.1).
+    let mut changed = !difference;
     for (component, length) in lengths.into_iter().enumerate() {
         wavelet::rlgr(input.take(usize::from(length))?, false, values)?;
+        if values.iter().all(|&value| value == 0) {
+            pass.signs[component].fill(0);
+            if !difference {
+                tile.current[component].fill(0);
+            }
+            continue;
+        }
+        changed = true;
         for (sign, value) in pass.signs[component].iter_mut().zip(values.iter()) {
             *sign = value.signum() as i8;
         }
@@ -573,10 +585,10 @@ fn first(
     input.skip(usize::from(tail))?;
     pass.positions = positions;
     tile.extrapolate = extrapolate;
-    Ok(())
+    Ok(changed)
 }
 
-fn upgrade(tile: &mut StoredTile, input: &mut Reader<'_>, positions: [Quant; 3]) -> Result<()> {
+fn upgrade(tile: &mut StoredTile, input: &mut Reader<'_>, positions: [Quant; 3]) -> Result<bool> {
     let lengths = [
         (input.u16_le()?, input.u16_le()?),
         (input.u16_le()?, input.u16_le()?),
@@ -586,6 +598,7 @@ fn upgrade(tile: &mut StoredTile, input: &mut Reader<'_>, positions: [Quant; 3])
         .pass
         .as_mut()
         .ok_or(Error::Invalid("progressive upgrade without coefficients"))?;
+    let mut changed = false;
     for (component, (srl_length, raw_length)) in lengths.into_iter().enumerate() {
         let mut srl = Srl::new(input.take(usize::from(srl_length))?);
         let mut raw = Bits::new(input.take(usize::from(raw_length))?);
@@ -607,9 +620,12 @@ fn upgrade(tile: &mut StoredTile, input: &mut Reader<'_>, positions: [Quant; 3])
                     *sign = value.signum() as i8;
                     value
                 };
-                tile.current[component][offset] = tile.current[component][offset]
-                    .checked_add(scaled(value, next)?)
-                    .ok_or(Error::Invalid("progressive upgrade overflow"))?;
+                if value != 0 {
+                    changed = true;
+                    tile.current[component][offset] = tile.current[component][offset]
+                        .checked_add(scaled(value, next)?)
+                        .ok_or(Error::Invalid("progressive upgrade overflow"))?;
+                }
             }
         }
         if raw.remaining() > 7 || srl.bits.remaining() > 15 {
@@ -617,7 +633,7 @@ fn upgrade(tile: &mut StoredTile, input: &mut Reader<'_>, positions: [Quant; 3])
         }
     }
     pass.positions = positions;
-    Ok(())
+    Ok(changed)
 }
 
 struct Srl<'a> {

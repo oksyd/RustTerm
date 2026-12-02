@@ -1,5 +1,38 @@
 use super::*;
 
+thread_local! {
+    pub(super) static SOURCE_BYTE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn long_rice_quotients_are_decoded_from_the_packed_tile_bytes() {
+    // Initial run of zero zeros, positive sign, 255 one bits and a zero
+    // terminator, followed by a zero remainder at the initial Rice parameter.
+    let mut data = [0xff; 33];
+    data[0] = 0x9f;
+    data[32] = 0xc0;
+    for pair_mode in [false, true] {
+        let mut coefficients = [0];
+        SOURCE_BYTE_READS.set(0);
+        rlgr(&data, pair_mode, &mut coefficients).unwrap();
+        assert_eq!(coefficients, [511]);
+        assert!(
+            SOURCE_BYTE_READS.get() <= data.len() + 4,
+            "{} byte reads for a {}-byte coefficient",
+            SOURCE_BYTE_READS.get(),
+            data.len()
+        );
+    }
+    data[32] = 0xff;
+    assert_eq!(rlgr(&data, false, &mut [0]), Err(Error::Truncated));
+    let mut excessive = vec![0xff; 8193];
+    excessive[0] = 0x9f;
+    assert_eq!(
+        rlgr(&excessive, false, &mut [0]),
+        Err(Error::Invalid("RemoteFX Rice code"))
+    );
+}
+
 #[test]
 fn both_entropy_modes_overwrite_implicit_zero_runs_in_reused_coefficients() {
     let mut coefficients = vec![12345; 4096];
@@ -91,7 +124,10 @@ fn flat_components_reconstruct_exactly_without_lifting_scratch() {
             let mut coefficients = vec![0; 4096];
             coefficients[ll..].fill(level);
             let mut scratch = Vec::new();
-            inverse(&mut coefficients, reduced, &mut scratch);
+            assert_eq!(
+                inverse(&mut coefficients, reduced, &mut scratch),
+                Some(level)
+            );
             assert!(coefficients.iter().all(|&pixel| pixel == level));
             assert_eq!(scratch.capacity(), 0);
         }
@@ -99,7 +135,7 @@ fn flat_components_reconstruct_exactly_without_lifting_scratch() {
         for index in [ll - 1, 4095] {
             let mut coefficients = vec![0; 4096];
             coefficients[index] = 64;
-            inverse(&mut coefficients, reduced, &mut Vec::new());
+            assert_eq!(inverse(&mut coefficients, reduced, &mut Vec::new()), None);
             assert!(coefficients.windows(2).any(|pair| pair[0] != pair[1]));
         }
     }
@@ -111,10 +147,13 @@ fn inverse_constant_tiles_and_full_range_color() {
         let mut coefficients = vec![0; 4096];
         let (start, count) = bands(reduced)[9];
         coefficients[start..start + count].fill(-4096);
-        inverse(&mut coefficients, reduced, &mut Vec::new());
-        assert!(coefficients.iter().all(|value| *value == -4096));
         let mut pixels = Vec::new();
-        colors(&[coefficients, vec![0; 4096], vec![0; 4096]], &mut pixels);
+        render_tile(
+            &mut [coefficients, vec![0; 4096], vec![0; 4096]],
+            reduced,
+            &mut Vec::new(),
+            &mut pixels,
+        );
         assert!(
             pixels
                 .as_chunks::<4>()

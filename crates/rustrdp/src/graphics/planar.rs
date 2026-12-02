@@ -5,6 +5,7 @@ use crate::{Error, Result, wire::Reader};
 #[cfg(test)]
 thread_local! {
     pub(super) static COMBINED_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DELTA_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(feature = "graphics")]
     static EXPANDED_PLANE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -170,11 +171,26 @@ fn plane<'a>(
     EXPANDED_PLANE_BYTES.update(|bytes| bytes + count);
     let mut plane = Vec::with_capacity(count);
     rle_segments(input, width, height, |y, raw, last, run| {
-        for &byte in raw {
-            append(&mut plane, width, y, byte);
+        if y == 0 {
+            plane.extend_from_slice(raw);
+            plane.resize(plane.len() + run, last);
+            return;
         }
-        for _ in 0..run {
-            append(&mut plane, width, y, last);
+        for &byte in raw {
+            plane.push(plane[plane.len() - width].wrapping_add(delta(byte)));
+        }
+        if run > 0 {
+            // MS-RDPEGDI 3.1.9.2: a repeated delta refers to the matching
+            // columns of the preceding scanline, including zero-delta runs.
+            let start = plane.len();
+            let above = start - width;
+            plane.extend_from_within(above..above + run);
+            if last != 0 {
+                let delta = delta(last);
+                for value in &mut plane[start..] {
+                    *value = value.wrapping_add(delta);
+                }
+            }
         }
     })?;
     Ok(Cow::Owned(plane))
@@ -211,18 +227,14 @@ fn rle_segments(
     Ok(())
 }
 
-fn append(plane: &mut Vec<u8>, width: usize, row: usize, encoded: u8) {
-    let value = if row == 0 {
-        encoded
+fn delta(encoded: u8) -> u8 {
+    #[cfg(test)]
+    DELTA_DECODES.update(|count| count + 1);
+    if encoded & 1 == 0 {
+        encoded >> 1
     } else {
-        let delta = if encoded & 1 == 0 {
-            encoded >> 1
-        } else {
-            (encoded >> 1).wrapping_add(1).wrapping_neg()
-        };
-        plane[plane.len() - width].wrapping_add(delta)
-    };
-    plane.push(value);
+        (encoded >> 1).wrapping_add(1).wrapping_neg()
+    }
 }
 
 #[cfg(test)]
@@ -290,13 +302,45 @@ mod tests {
 
     #[test]
     fn rle_delta_and_extended_runs() {
-        let mut input = Reader::new(&[0x13, 255, 0x40, 1, 125, 245, 194]);
+        // The three scanlines of MS-RDPEGDI 3.1.9.2.1, including signed wraparound.
+        let mut input = Reader::new(&[
+            0x13, 0xff, 0x20, 0xfe, 0xfd, 0x60, 0x01, 0x7d, 0xf5, 0xc2, 0x9a, 0x38, 0x60, 0x01,
+            0x67, 0x8b, 0xa3, 0x78, 0xaf,
+        ]);
         assert_eq!(
-            plane(&mut input, 4, 2, true).unwrap().as_ref(),
-            [255, 255, 255, 255, 254, 192, 132, 96]
+            plane(&mut input, 6, 3, true).unwrap().as_ref(),
+            [
+                255, 255, 255, 255, 254, 253, 254, 192, 132, 96, 75, 25, 253, 140, 62, 14, 135, 193
+            ]
         );
         let mut input = Reader::new(&[0x10, 42, 0x01]);
         assert_eq!(plane(&mut input, 17, 1, true).unwrap().as_ref(), [42; 17]);
+    }
+
+    #[test]
+    fn repeated_deltas_apply_to_distinct_columns_without_decoding_each_pixel() {
+        let first: Vec<u8> = (0..47).map(|x| (x * 17) as u8).collect();
+        let mut wire = Vec::new();
+        for literals in first.chunks(15) {
+            wire.push((literals.len() as u8) << 4);
+            wire.extend(literals);
+        }
+        wire.extend([0xf2, 0x10, 2, 0xe2, 0x10, 3, 0xe2]);
+        // A 47-pixel zero run copies the previous row. The following rows
+        // each have one literal delta and a 46-pixel continuation of it.
+        let expected: Vec<u8> = [0, 0, 1, 255]
+            .into_iter()
+            .flat_map(|offset| first.iter().map(move |&value| value.wrapping_add(offset)))
+            .collect();
+        DELTA_DECODES.set(0);
+        let mut reader = Reader::new(&wire);
+        assert_eq!(plane(&mut reader, 47, 4, true).unwrap().as_ref(), expected);
+        reader.finish().unwrap();
+        let decodes = DELTA_DECODES.get();
+        assert!(
+            decodes <= 4,
+            "{decodes} delta decodes for two literal deltas and their runs"
+        );
     }
 
     #[test]

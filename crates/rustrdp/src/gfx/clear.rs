@@ -73,16 +73,14 @@ impl Decoder {
             let bands = input.take(bands_size)?;
             let subcodecs = input.take(subcodecs_size)?;
             input.finish()?;
-            let mut pixels = Vec::new();
-            pixels
-                .try_reserve_exact(size)
-                .map_err(|_| Error::Limit("ClearCodec bitmap allocation"))?;
-            pixels.resize(size, 0);
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
-            decode_residual(residual, &mut pixels)?;
-            self.decode_bands(bands, &mut pixels, width, height)?;
+            let mut pixels = if residual.is_empty() && bands.is_empty() && !subcodecs.is_empty() {
+                // A full-sized subcodec can supply the entire composite bitmap.
+                Vec::new()
+            } else {
+                let mut base = decode_residual(residual, count)?;
+                self.decode_bands(bands, &mut base, width, height)?;
+                base
+            };
             decode_subcodecs(subcodecs, &mut pixels, width, height)?;
             if let Some(index) = glyph {
                 Cow::Borrowed(self.glyphs[index].insert(pixels.into_boxed_slice()))
@@ -173,24 +171,33 @@ fn pixel(input: &mut Reader<'_>) -> Result<Pixel> {
     Ok([bytes[0], bytes[1], bytes[2], 255])
 }
 
-fn decode_residual(data: &[u8], pixels: &mut [u8]) -> Result<()> {
+fn pixel_buffer(pixel_count: usize) -> Result<Vec<Pixel>> {
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(pixel_count)
+        .map_err(|_| Error::Limit("ClearCodec bitmap allocation"))?;
+    Ok(pixels)
+}
+
+fn decode_residual(data: &[u8], pixel_count: usize) -> Result<Vec<u8>> {
     let mut input = Reader::new(data);
-    let mut offset = 0;
+    let mut pixels = pixel_buffer(pixel_count)?;
     while !input.is_empty() {
         let color = pixel(&mut input)?;
         let count = run_length(&mut input)?;
-        if count == 0 || count > (pixels.len() - offset) / 4 {
+        if count == 0 || count > pixel_count - pixels.len() {
             return Err(Error::Invalid("ClearCodec residual run length"));
         }
-        for out in pixels[offset..offset + count * 4].as_chunks_mut::<4>().0 {
-            out.copy_from_slice(&color);
-        }
-        offset += count * 4;
+        pixels.resize(pixels.len() + count, color);
     }
-    Ok(())
+    // MS-RDPEGFX 2.2.4.1.1.1 allows the residual layer to end before the bitmap.
+    #[cfg(test)]
+    tests::BACKGROUND_PIXELS.update(|total| total + pixel_count - pixels.len());
+    pixels.resize(pixel_count, [0, 0, 0, 255]);
+    Ok(pixels.into_flattened())
 }
 
-fn decode_subcodecs(data: &[u8], pixels: &mut [u8], width: usize, height: usize) -> Result<()> {
+fn decode_subcodecs(data: &[u8], pixels: &mut Vec<u8>, width: usize, height: usize) -> Result<()> {
     let mut input = Reader::new(data);
     while !input.is_empty() {
         let x = usize::from(input.u16_le()?);
@@ -203,19 +210,30 @@ fn decode_subcodecs(data: &[u8], pixels: &mut [u8], width: usize, height: usize)
             return Err(Error::Invalid("ClearCodec subcodec bounds"));
         }
         let data = input.take(size)?;
+        let full = w == width && h == height;
+        if pixels.is_empty() && !full {
+            *pixels = decode_residual(&[], width * height)?;
+        }
         let bitmap = match codec {
             0 => {
                 if data.len() != w * h * 3 {
                     return Err(Error::Invalid("ClearCodec raw subcodec size"));
                 }
-                data.as_chunks::<3>()
-                    .0
-                    .iter()
-                    .flat_map(|p| [p[0], p[1], p[2], 255])
-                    .collect()
+                let mut bitmap = pixel_buffer(w * h)?;
+                bitmap.extend(
+                    data.as_chunks::<3>()
+                        .0
+                        .iter()
+                        .map(|&[b, g, r]| [b, g, r, 255]),
+                );
+                bitmap.into_flattened()
             }
             1 => {
                 let planes = crate::graphics::nscodec::Planes::parse(data, w, h)?;
+                if pixels.is_empty() {
+                    *pixels = pixel_buffer(w * h)?.into_flattened();
+                    pixels.resize(w * h * 4, 0);
+                }
                 for row in 0..h {
                     let start = (y + row) * width + x;
                     planes.write_row(row, &mut pixels.as_chunks_mut::<4>().0[start..start + w]);
@@ -225,6 +243,10 @@ fn decode_subcodecs(data: &[u8], pixels: &mut [u8], width: usize, height: usize)
             2 => decode_rlex(data, w * h)?,
             _ => return Err(Error::Invalid("ClearCodec subcodec identifier")),
         };
+        if full {
+            *pixels = bitmap;
+            continue;
+        }
         for (row, source) in bitmap.chunks_exact(w * 4).enumerate() {
             let offset = ((y + row) * width + x) * 4;
             pixels[offset..offset + source.len()].copy_from_slice(source);
@@ -244,8 +266,7 @@ fn decode_rlex(data: &[u8], count: usize) -> Result<Vec<u8>> {
     let palette = (0..colors)
         .map(|_| pixel(&mut input))
         .collect::<Result<Vec<_>>>()?;
-    let size = count * 4;
-    let mut output = Vec::with_capacity(size);
+    let mut output = pixel_buffer(count)?;
     while !input.is_empty() {
         let header = u16::from(input.u8()?);
         let stop = usize::from(header & mask);
@@ -255,26 +276,26 @@ fn decode_rlex(data: &[u8], count: usize) -> Result<Vec<u8>> {
         }
         let start = stop - depth;
         let run = run_length(&mut input)?;
-        let remaining = count - output.len() / 4;
+        let remaining = count - output.len();
         if run > remaining || depth + 1 > remaining - run {
             return Err(Error::Invalid("ClearCodec RLEX run length"));
         }
-        for _ in 0..run {
-            output.extend_from_slice(&palette[start]);
-        }
-        for color in &palette[start..=stop] {
-            output.extend_from_slice(color);
-        }
+        output.resize(output.len() + run, palette[start]);
+        output.extend_from_slice(&palette[start..=stop]);
     }
-    if output.len() != size {
+    if output.len() != count {
         return Err(Error::Invalid("ClearCodec RLEX output size"));
     }
-    Ok(output)
+    Ok(output.into_flattened())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static BACKGROUND_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn composite(
         flags: u8,
@@ -298,6 +319,30 @@ mod tests {
     }
 
     #[test]
+    fn residual_pixels_need_no_background_pass_even_across_scanlines() {
+        let mut decoder = Decoder::new();
+        for (sequence, last_run) in [(0, 7), (1, 3), (2, 0)] {
+            let mut residual = vec![3, 5, 9, 5];
+            if last_run != 0 {
+                residual.extend([2, 4, 8, last_run]);
+            }
+            // The top subcodec layer covers the last pixel of the middle row.
+            let sub = [3, 0, 1, 0, 1, 0, 1, 0, 3, 0, 0, 0, 0, 11, 13, 17];
+            let mut expected = vec![[3, 5, 9, 255]; 5];
+            expected.resize(5 + usize::from(last_run), [2, 4, 8, 255]);
+            expected.resize(12, [0, 0, 0, 255]);
+            expected[7] = [11, 13, 17, 255];
+            BACKGROUND_PIXELS.set(0);
+            let packet = composite(0, sequence, 0, &residual, &[], &sub);
+            assert_eq!(
+                decoder.decode(&packet, 4, 3).unwrap().as_ref(),
+                expected.as_flattened()
+            );
+            assert_eq!(BACKGROUND_PIXELS.get(), 7 - usize::from(last_run));
+        }
+    }
+
+    #[test]
     fn microsoft_rlex_example_has_the_documented_pixels_and_size() {
         // MS-RDPEGFX 4.1.1.2, captured packet (sequence 13), not our encoder.
         let wire: Vec<u8> = "
@@ -316,6 +361,7 @@ mod tests {
         .collect();
         let mut decoder = Decoder::new();
         decoder.sequence = 13;
+        BACKGROUND_PIXELS.set(0);
         let pixels = decoder.decode(&wire, 78, 17).unwrap();
         assert_eq!(pixels.len(), 78 * 17 * 4);
         assert!(pixels[..20].iter().all(|&v| v == 255));
@@ -323,6 +369,36 @@ mod tests {
         assert!(pixels[24..83 * 4].iter().all(|&v| v == 255));
         assert_eq!(&pixels[83 * 4..84 * 4], &[0, 0, 0, 255]);
         assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        assert_eq!(BACKGROUND_PIXELS.get(), 0);
+    }
+
+    #[test]
+    fn subcodec_only_bitmaps_keep_their_origin_and_cached_colors() {
+        let mut decoder = Decoder::new();
+        let raw = [0, 0, 0, 0, 2, 0, 1, 0, 6, 0, 0, 0, 0, 9, 8, 7, 6, 5, 4];
+        let patch = [1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 0, 0, 0, 3, 2, 1];
+        let expected = [9, 8, 7, 255, 6, 5, 4, 255];
+        for packet in [composite(1, 0, 17, &[], &[], &raw), vec![3, 1, 17, 0]] {
+            assert_eq!(decoder.decode(&packet, 2, 1).unwrap().as_ref(), expected);
+        }
+        let packet = composite(0, 2, 0, &[], &[], &[raw.as_slice(), &patch].concat());
+        assert_eq!(
+            decoder.decode(&packet, 2, 2).unwrap().as_ref(),
+            [&expected[..], &[0, 0, 0, 255, 3, 2, 1, 255]].concat()
+        );
+
+        let wire = include_bytes!("../graphics/fixtures/nscodec.bin");
+        let mut ns = vec![0, 0, 0, 0, 15, 0, 10, 0];
+        ns.extend((wire.len() as u32).to_le_bytes());
+        ns.push(1);
+        ns.extend(wire);
+        assert_eq!(
+            decoder
+                .decode(&composite(0, 3, 0, &[], &[], &ns), 15, 10)
+                .unwrap()
+                .as_ref(),
+            include_bytes!("../graphics/fixtures/nscodec.bgra")
+        );
     }
 
     #[test]

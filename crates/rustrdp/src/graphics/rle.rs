@@ -66,19 +66,18 @@ pub(super) fn decode(data: &[u8], width: usize, height: usize, bpp: u16) -> Resu
                 if previous_background {
                     pixels.push(predecessor(&pixels, width) ^ foreground);
                 }
-                append_background(
+                append_predicted_run(
                     &mut pixels,
                     width,
                     length - usize::from(previous_background),
+                    0,
                 );
             }
             1 | 12 | 0xf1 | 0xf6 => {
                 if matches!(code, 12 | 0xf6) {
                     foreground = pixel(&mut input, bytes)?;
                 }
-                for _ in 0..length {
-                    pixels.push(predecessor(&pixels, width) ^ foreground);
-                }
+                append_predicted_run(&mut pixels, width, length, foreground);
             }
             2 | 13 | 0xf2 | 0xf7 | 0xf9 | 0xfa => {
                 if matches!(code, 13 | 0xf7) {
@@ -131,14 +130,19 @@ pub(super) fn decode(data: &[u8], width: usize, height: usize, bpp: u16) -> Resu
     Ok(pixels)
 }
 
-fn append_background(pixels: &mut Vec<u32>, width: usize, length: usize) {
+fn append_predicted_run(pixels: &mut Vec<u32>, width: usize, length: usize, xor: u32) {
     let end = pixels.len() + length;
     if pixels.len() < width {
-        pixels.resize(end.min(width), 0);
+        pixels.resize(end.min(width), xor);
     }
-    // The last scanline-width of pixels is the repeating unit, including
-    // when the order starts mid-scanline. Each append doubles the available run.
     let source = pixels.len().saturating_sub(width);
+    // Applying the same XOR twice restores the original scanline. Seed the
+    // alternating scanline once; both runs can then copy their repeating unit.
+    if xor != 0 {
+        for _ in 0..width.min(end - pixels.len()) {
+            pixels.push(predecessor(pixels, width) ^ xor);
+        }
+    }
     while pixels.len() < end {
         let count = (end - pixels.len()).min(pixels.len() - source);
         pixels.extend_from_within(source..source + count);
@@ -191,6 +195,29 @@ mod tests {
         assert_eq!(
             decode(&[0x01, 0x03, 0x04], 4, 2, 8).unwrap(),
             [0, 255, 0, 0, 0, 255, 0, 0]
+        );
+    }
+
+    #[test]
+    fn foreground_runs_repeat_two_scanlines_after_xor_prediction() {
+        // One literal into the second scanline, switch to a new foreground
+        // across 30 more scanlines, then keep that foreground for the last pixel.
+        let stream = [0x85, 1, 2, 3, 4, 77, 0xf6, 122, 0, 15, 0x21];
+        let mut expected = vec![1, 2, 3, 4];
+        expected.extend([77, 13, 12, 11, 66, 2, 3, 4].repeat(15));
+        expected.extend([77, 13, 12, 11]);
+        PIXEL_PREDICTIONS.set(0);
+        assert_eq!(decode(&stream, 4, 32, 8).unwrap(), expected);
+        assert!(
+            PIXEL_PREDICTIONS.get() <= 5,
+            "the long run needs at most one scanline of XOR predictions"
+        );
+
+        // Start a new foreground partway through the first scanline; the
+        // missing predecessor is zero for just the rest of that scanline.
+        assert_eq!(
+            decode(&[0x81, 100, 0xc8, 7], 3, 3, 8).unwrap(),
+            [100, 7, 7, 99, 0, 0, 100, 7, 7]
         );
     }
 

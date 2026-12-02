@@ -4,6 +4,11 @@ use crate::{Error, Result, wire::Reader};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CHROMA_TERMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) type Quant = [u8; 10];
 pub(super) const QUANT_ORDER: [usize; 10] = [8, 7, 9, 5, 4, 6, 2, 1, 3, 0];
 
@@ -39,14 +44,18 @@ impl<'a> Bits<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, position: 0 }
     }
+    fn current_byte(&self) -> u8 {
+        #[cfg(test)]
+        tests::SOURCE_BYTE_READS.update(|n| n + 1);
+        self.data[self.position / 8]
+    }
     pub fn read(&mut self, count: u32) -> Result<u32> {
         if count > 31 || count as usize > self.data.len() * 8 - self.position {
             return Err(Error::Truncated);
         }
         let mut value = 0;
         for _ in 0..count {
-            value = (value << 1)
-                | u32::from((self.data[self.position / 8] >> (7 - self.position % 8)) & 1);
+            value = (value << 1) | u32::from((self.current_byte() >> (7 - self.position % 8)) & 1);
             self.position += 1;
         }
         Ok(value)
@@ -54,17 +63,29 @@ impl<'a> Bits<'a> {
     pub fn remaining(&self) -> usize {
         self.data.len() * 8 - self.position
     }
+
+    fn rice_quotient(&mut self) -> Result<u32> {
+        let mut quotient = 0;
+        while self.remaining() != 0 {
+            let offset = self.position % 8;
+            let ones = (self.current_byte() << offset).leading_ones();
+            quotient += ones;
+            if quotient > 65535 {
+                return Err(Error::Invalid("RemoteFX Rice code"));
+            }
+            self.position += ones as usize;
+            if (ones as usize) < 8 - offset {
+                self.position += 1; // Consume the zero terminating the unary code.
+                return Ok(quotient);
+            }
+        }
+        Err(Error::Truncated)
+    }
 }
 
 fn rice(bits: &mut Bits<'_>, parameter: &mut u32) -> Result<u32> {
     let k = *parameter >> 3;
-    let mut quotient = 0u32;
-    while bits.read(1)? == 1 {
-        quotient += 1;
-        if quotient > 65535 {
-            return Err(Error::Invalid("RemoteFX Rice code"));
-        }
-    }
+    let quotient = bits.rice_quotient()?;
     let value = (quotient << k) | bits.read(k)?;
     *parameter = if quotient == 0 {
         parameter.saturating_sub(2)
@@ -232,7 +253,12 @@ fn synthesize(low: &[i32], high: &[i32], reduced: bool, output: &mut [i32]) {
     }
 }
 
-pub(super) fn inverse(values: &mut [i32], extrapolate: bool, intermediate: &mut Vec<i32>) {
+// Return the level if the inverse transform identified a constant plane.
+pub(super) fn inverse(
+    values: &mut [i32],
+    extrapolate: bool,
+    intermediate: &mut Vec<i32>,
+) -> Option<i32> {
     let (details, ll3) = values.split_at_mut(bands(extrapolate)[9].0);
     let level = ll3[0];
     // With zero detail bands each lifting stage repeats a constant LL3 exactly.
@@ -240,7 +266,7 @@ pub(super) fn inverse(values: &mut [i32], extrapolate: bool, intermediate: &mut 
         if level != 0 {
             details.fill(level);
         }
-        return;
+        return Some(level);
     }
     let stages = if extrapolate {
         [(3807, 9, 8), (3007, 17, 16), (0, 33, 31)]
@@ -275,6 +301,7 @@ pub(super) fn inverse(values: &mut [i32], extrapolate: bool, intermediate: &mut 
             &mut values[start..start + size * size],
         );
     }
+    None
 }
 
 // Apply the vertical lifting steps across contiguous rows. Each lane has the
@@ -324,21 +351,50 @@ fn synthesize_vertical(input: &[i32], low: usize, high: usize, reduced: bool, ou
     }
 }
 
-pub(super) fn colors(components: &[Vec<i32>; 3], pixels: &mut Vec<u8>) {
+pub(super) fn render_tile(
+    components: &mut [Vec<i32>; 3],
+    extrapolate: bool,
+    intermediate: &mut Vec<i32>,
+    pixels: &mut Vec<u8>,
+) {
+    let levels = components
+        .each_mut()
+        .map(|values| inverse(values, extrapolate, intermediate));
     pixels.resize(4096 * 4, 0);
-    for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let y = (i64::from(components[0][index]) + 4096) * 65536;
-        let cb = i64::from(components[1][index]);
-        let cr = i64::from(components[2][index]);
-        for (target, value) in
-            pixel
-                .iter_mut()
-                .zip([y + 116130 * cb, y - 22554 * cb - 46802 * cr, y + 91916 * cr])
-        {
-            *target = (value >> 21).clamp(0, 255) as u8;
+    let (pixels, _) = pixels.as_chunks_mut::<4>();
+    let [luma, cb, cr] = components;
+    if let [level, Some(cb), Some(cr)] = levels {
+        let offsets = chroma_offsets(cb, cr);
+        if let Some(y) = level {
+            pixels.fill(opaque_bgra(y, offsets));
+        } else {
+            for (pixel, &y) in pixels.iter_mut().zip(luma.iter()) {
+                *pixel = opaque_bgra(y, offsets);
+            }
         }
-        pixel[3] = 255;
+        return;
     }
+    for (((pixel, &y), &cb), &cr) in pixels
+        .iter_mut()
+        .zip(luma.iter())
+        .zip(cb.iter())
+        .zip(cr.iter())
+    {
+        *pixel = opaque_bgra(y, chroma_offsets(cb, cr));
+    }
+}
+
+fn chroma_offsets(cb: i32, cr: i32) -> [i64; 3] {
+    #[cfg(test)]
+    CHROMA_TERMS.update(|count| count + 1);
+    let (cb, cr) = (i64::from(cb), i64::from(cr));
+    [116130 * cb, -22554 * cb - 46802 * cr, 91916 * cr]
+}
+
+fn opaque_bgra(y: i32, offsets: [i64; 3]) -> [u8; 4] {
+    let y = (i64::from(y) + 4096) * 65536;
+    let [b, g, r] = offsets.map(|offset| ((y + offset) >> 21).clamp(0, 255) as u8);
+    [b, g, r, 255]
 }
 
 pub(super) fn block<'a>(reader: &mut Reader<'a>) -> Result<(u16, Reader<'a>)> {

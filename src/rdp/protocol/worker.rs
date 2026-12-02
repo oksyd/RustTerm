@@ -88,7 +88,6 @@ pub(super) struct Graphics<'a> {
     frames: watch::Sender<Option<Arc<RdpFrame>>>,
     pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
     presentation: Arc<Mutex<Option<rustrdp::FrameToken>>>,
-    separate_pointer: bool,
 }
 pub(super) struct Clipboard {
     revision: u64,
@@ -220,7 +219,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             interaction_budget.reset();
             tokio::select! {
                 error = self.input_worker.failures.recv() => return error.map_or(Ok(None), Err),
-                changed = self.input_worker.activity.changed() => {
+                changed = self.input_worker.activity.changed(), if !self.graphics.snapshot.separate_pointer() => {
                     if changed.is_err() { return self.input_worker.failures.try_recv().map_or(Ok(None), Err); }
                     Incoming::InputActivity
                 },
@@ -264,6 +263,15 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         incoming: Incoming,
         command_revision: Option<u64>,
     ) -> Result<Step> {
+        // The desktop frontend already moved its cursor. Consume pending motion
+        // before a server update can reposition it, or idle prevention needs it.
+        if self.graphics.snapshot.separate_pointer()
+            && matches!(incoming, Incoming::Pdu { .. } | Incoming::DesktopActivity)
+            && self.input_worker.activity.has_changed().unwrap_or(false)
+        {
+            self.input_worker.activity.mark_unchanged();
+            self.session.sync_input_pointer()?;
+        }
         let outputs = match incoming {
             Incoming::VisibilityChanged => return Ok(Step::Skip),
             Incoming::InputActivity => {

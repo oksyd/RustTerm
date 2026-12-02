@@ -100,6 +100,46 @@ fn image(shape: &PointerShape, geometry: Geometry) -> Option<Image> {
     ))
 }
 
+#[cfg(any(windows, test))]
+fn monochrome_bitmap(size: (u16, u16), geometry: Geometry, masks: &[(bool, bool)]) -> Vec<u8> {
+    let (width, height) = (geometry.width as usize, geometry.height as usize);
+    let (source_width, source_height) = (usize::from(size.0), usize::from(size.1));
+    // Win32 ICONINFO uses WORD-aligned rows, AND above XOR, both MSB first.
+    let stride = width.div_ceil(16) * 2;
+    let mut bitmap = vec![0; stride * height * 2];
+    let (and_plane, xor_plane) = bitmap.split_at_mut(stride * height);
+    for y in 0..height {
+        let source_y = (2 * y + 1) * source_height / (2 * height);
+        for x in 0..width {
+            // Boolean cursor operations must stay discrete even at fractional DPI.
+            let source_x = (2 * x + 1) * source_width / (2 * width);
+            let (and, xor) = masks[source_y * source_width + source_x];
+            let offset = y * stride + x / 8;
+            and_plane[offset] |= u8::from(and) << (7 - x % 8);
+            xor_plane[offset] |= u8::from(xor) << (7 - x % 8);
+        }
+    }
+    bitmap
+}
+
+fn prepare(
+    backend: &mut Backend,
+    shape: &PointerShape,
+    geometry: Geometry,
+) -> anyhow::Result<bool> {
+    #[cfg(windows)]
+    if shape.requires_background()
+        && let Some(masks) = shape.monochrome_masks()
+    {
+        let bitmap = monochrome_bitmap(shape.size(), geometry, &masks.collect::<Vec<_>>());
+        return backend.prepare_monochrome(geometry, &bitmap);
+    }
+    match image(shape, geometry) {
+        Some(image) => backend.prepare(&image),
+        None => Ok(false),
+    }
+}
+
 fn prepare_image(mut buffer: image::RgbaImage, geometry: Geometry) -> Image {
     // Resize in premultiplied space so transparent edges cannot bleed color.
     // Wayland consumes this directly; Win32 converts back when uploading.
@@ -181,17 +221,13 @@ impl Cursor {
                 let hovered = window.is_window_hovered()
                     && bounds.is_some_and(|bounds| bounds.contains(&window.mouse_position()));
                 let desired = shape.and_then(|shape| {
-                    (!shape.requires_background())
-                        .then(|| {
-                            Geometry::new(
-                                shape.size(),
-                                shape.hotspot(),
-                                scale,
-                                window.scale_factor(),
-                            )
-                        })
-                        .flatten()
-                        .map(|geometry| (shape, geometry))
+                    (!shape.requires_background()
+                        || (cfg!(windows) && shape.monochrome_masks().is_some()))
+                    .then(|| {
+                        Geometry::new(shape.size(), shape.hotspot(), scale, window.scale_factor())
+                    })
+                    .flatten()
+                    .map(|geometry| (shape, geometry))
                 });
                 if let Some((shape, geometry)) = desired {
                     if !self
@@ -201,14 +237,10 @@ impl Cursor {
                             Arc::ptr_eq(previous, shape) && *previous_geometry == geometry
                         })
                     {
-                        if let Some(image) = image(shape, geometry) {
-                            if !backend.prepare(&image)? {
-                                return Ok(false);
-                            }
-                            self.prepared = Some((shape.clone(), geometry));
-                        } else {
+                        if !prepare(backend, shape, geometry)? {
                             return Ok(false);
                         }
+                        self.prepared = Some((shape.clone(), geometry));
                     }
                     backend.show(hovered)
                 } else {
@@ -235,6 +267,26 @@ impl Cursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monochrome_cursor_scales_bits_and_pads_each_mask_row() {
+        let masks = [
+            (false, false),
+            (false, true),
+            (true, true),
+            (true, false),
+            (true, true),
+            (false, true),
+        ];
+        let geometry = Geometry::scaled((3, 2), (2, 1), (1., 1.), 2., false).unwrap();
+        assert_eq!(geometry.hotspot, (4, 2));
+        assert_eq!(
+            monochrome_bitmap((3, 2), geometry, &masks),
+            [
+                0x0c, 0, 0x0c, 0, 0xf0, 0, 0xf0, 0, 0x3c, 0, 0x3c, 0, 0x3c, 0, 0x3c, 0,
+            ]
+        );
+    }
 
     #[test]
     fn scaled_cursor_buffers_and_hotspots_use_wayland_coordinate_spaces() {

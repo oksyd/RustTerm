@@ -1,5 +1,5 @@
 //! A window-scoped native cursor. Windows moves it without repainting GPUI.
-use super::Image;
+use super::{Geometry, Image};
 use anyhow::{Result, bail, ensure};
 use gpui::{Bounds, Pixels, Window, point, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -78,6 +78,17 @@ impl Cursor {
 
     pub fn prepare(&mut self, image: &Image) -> Result<bool> {
         let next = NativeImage::new(image)?;
+        self.replace(next);
+        Ok(true)
+    }
+
+    pub fn prepare_monochrome(&mut self, geometry: Geometry, bitmap: &[u8]) -> Result<bool> {
+        let next = NativeImage::monochrome(geometry, bitmap)?;
+        self.replace(next);
+        Ok(true)
+    }
+
+    fn replace(&self, next: NativeImage) {
         let handle = next.0;
         let previous = self.state.image.replace(Some(next));
         // Switch before freeing the old image; never destroy an in-use cursor.
@@ -87,7 +98,6 @@ impl Cursor {
         {
             unsafe { SetCursor(handle) };
         }
-        Ok(true)
     }
 
     pub fn set_bounds(&mut self, bounds: Option<Bounds<Pixels>>, device_scale: f32) {
@@ -334,12 +344,41 @@ impl NativeImage {
             )
         });
         ensure!(!mask.0.is_null(), "could not create cursor mask");
+        Self::from_bitmaps(image.hotspot, mask.0, color.0)
+    }
+
+    fn monochrome(geometry: Geometry, bitmap: &[u8]) -> Result<Self> {
+        ensure!(
+            (1..=1024).contains(&geometry.width)
+                && (1..=1024).contains(&geometry.height)
+                && geometry.scale == 1
+                && (0..geometry.width as i32).contains(&geometry.hotspot.0)
+                && (0..geometry.height as i32).contains(&geometry.hotspot.1)
+                && bitmap.len()
+                    == (geometry.width as usize).div_ceil(16) * 2 * geometry.height as usize * 2,
+            "invalid monochrome cursor bitmap"
+        );
+        // SAFETY: both planes are present in a single double-height 1bpp DDB.
+        let mask = Bitmap(unsafe {
+            CreateBitmap(
+                geometry.width as i32,
+                geometry.height as i32 * 2,
+                1,
+                1,
+                bitmap.as_ptr().cast(),
+            )
+        });
+        ensure!(!mask.0.is_null(), "could not create monochrome cursor mask");
+        Self::from_bitmaps(geometry.hotspot, mask.0, ptr::null_mut())
+    }
+
+    fn from_bitmaps(hotspot: (i32, i32), mask: HBITMAP, color: HBITMAP) -> Result<Self> {
         let info = ICONINFO {
             fIcon: 0,
-            xHotspot: image.hotspot.0 as u32,
-            yHotspot: image.hotspot.1 as u32,
-            hbmMask: mask.0,
-            hbmColor: color.0,
+            xHotspot: hotspot.0 as u32,
+            yHotspot: hotspot.1 as u32,
+            hbmMask: mask,
+            hbmColor: color,
         };
         // SAFETY: CreateIconIndirect copies both owned bitmaps before returning.
         let handle = unsafe { CreateIconIndirect(&info) };

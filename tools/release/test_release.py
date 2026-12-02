@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+from itertools import takewhile
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -560,6 +562,118 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual([call.args[:2] for call in github.call_args_list], [('release', 'create')])
             self.assertEqual(lookup.call_count, 6)
             self.assertEqual(sleep.call_count, 4)
+
+
+@unittest.skipUnless(os.name == 'posix' and all(shutil.which(tool) for tool in ('bash', 'jq', 'timeout')),
+                     'The Ubuntu package lookup uses Bash, jq and timeout')
+class PackageReuseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        workflow = (artifacts.ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8')
+        step = next(block for block in workflow.split('\n      - ') if '\n        id: packages\n' in block)
+        _, marker, body = step.partition('\n        run: |\n')
+        if not marker:
+            raise AssertionError('The packages step must contain an inline shell command')
+        lines = takewhile(lambda line: not line.strip() or line.startswith('          '), body.splitlines(True))
+        cls.script = textwrap.dedent(''.join(lines))
+
+    def setUp(self):
+        self.run = {
+            'id': 42, 'path': '.github/workflows/build-cache.yml', 'event': 'push',
+            'head_repository': {'full_name': 'owner/repo'}, 'head_branch': 'main',
+            'head_sha': COMMIT, 'status': 'completed', 'conclusion': 'success',
+        }
+        self.runs = [self.run]
+        self.packages = {
+            42: [{'id': 18, 'name': 'release-windows-x86_64', 'expired': False},
+                 {'id': 21, 'name': 'verified-release', 'expired': False},
+                 {'id': 15, 'name': 'release-linux-x86_64', 'expired': False}]
+        }
+        self.jobs = {}
+
+    def find(self, api_failure=''):
+        runs = 'repos/owner/repo/actions/runs'
+        responses = {runs: {'workflow_runs': self.runs}}
+        for resource, entries in [('artifacts', self.packages), ('jobs', self.jobs)]:
+            for run, values in entries.items():
+                responses[f'{runs}/{run}/{resource}'] = {resource: values}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'outputs'
+            output.touch()
+            cli = Path(directory) / 'gh'
+            cli.write_text(r'''#!/usr/bin/env bash
+[[ $1 == api ]] || exit 1
+case "$API_FAILURE" in
+    unavailable) exit 1 ;;
+    malformed) echo '{'; exit 0 ;;
+esac
+jq -ce --arg path "${2%%\?*}" '.[$path]' <<< "$API_RESPONSES"
+''')
+            cli.chmod(0o755)
+            cargo = 'cargo() { echo "$CARGO_METADATA"; }\n'
+            env = dict(PATH=os.pathsep.join((directory, os.environ['PATH'])),
+                       GITHUB_REPOSITORY='owner/repo', DEFAULT_BRANCH='main',
+                       BUILD_COMMIT=COMMIT, GITHUB_RUN_ID='99',
+                       CARGO_METADATA=json.dumps({'packages': [{'name': 'rustterm', 'version': VERSION}]}),
+                       GITHUB_OUTPUT=str(output), API_RESPONSES=json.dumps(responses), API_FAILURE=api_failure)
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', cargo + self.script],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+            return (int(values['run-id']), values['artifact-ids']) if values else None
+
+    def test_complete_main_build_and_tag_build_supply_the_exact_artifact_ids(self):
+        for workflow, branch, event in [
+            ('build-cache.yml', 'main', 'push'), ('build-cache.yml', 'main', 'workflow_dispatch'),
+            ('release.yml', VERSION, 'push'),
+        ]:
+            with self.subTest(workflow=workflow, event=event):
+                self.run.update(path=f'.github/workflows/{workflow}', head_branch=branch, event=event)
+                self.assertEqual(self.find(), (42, '15,18'))
+
+    def test_unrelated_or_unsuccessful_runs_cannot_supply_packages(self):
+        for change in [
+            {'id': 99}, {'head_repository': {'full_name': 'other/repo'}}, {'head_sha': 'b' * 40},
+            {'path': '.github/workflows/other.yml'}, {'head_branch': 'feature'}, {'event': 'pull_request'},
+            {'path': '.github/workflows/release.yml', 'head_branch': VERSION, 'event': 'workflow_dispatch'},
+            {'path': '.github/workflows/release.yml', 'head_branch': '1.2.2'},
+            {'conclusion': 'failure'}, {'conclusion': 'cancelled'},
+        ]:
+            with self.subTest(change=change):
+                self.runs = [dict(self.run, **change)]
+                self.packages[99] = self.packages[42]
+                self.assertIsNone(self.find())
+
+    def test_another_run_can_supply_a_missing_or_expired_package_pair(self):
+        self.runs.append(dict(self.run, id=41))
+        self.packages[41] = [dict(item, id=item['id'] + 100) for item in self.packages[42]]
+        windows, extra, linux = self.packages[42]
+        for incomplete in [[linux, extra], [linux, dict(windows, expired=True)]]:
+            with self.subTest(incomplete=incomplete):
+                self.packages[42] = incomplete
+                self.assertEqual(self.find(), (41, '115,118'))
+
+    def test_active_run_requires_both_of_its_platform_jobs_to_have_succeeded(self):
+        self.run.update(status='in_progress', conclusion=None)
+        for workflow, branch, caller in [('build-cache.yml', 'main', 'warm'), ('release.yml', VERSION, 'build')]:
+            with self.subTest(workflow=workflow):
+                self.run.update(path=f'.github/workflows/{workflow}', head_branch=branch)
+                linux, windows = [
+                    {'name': f'{caller} / Package {platform}', 'status': 'completed', 'conclusion': 'success'}
+                    for platform in artifacts.PLATFORMS
+                ]
+                self.jobs[42] = [linux, windows]
+                self.assertEqual(self.find(), (42, '15,18'))
+                for incomplete in [[dict(linux, name=linux['name'] + ' extra'), windows],
+                                   [linux], [linux, dict(windows, conclusion='failure')],
+                                   [linux, dict(windows, status='in_progress', conclusion=None)]]:
+                    self.jobs[42] = incomplete
+                    self.assertIsNone(self.find())
+
+    def test_lookup_failure_leaves_release_free_to_build(self):
+        for failure in ['unavailable', 'malformed']:
+            with self.subTest(failure=failure):
+                self.assertIsNone(self.find(api_failure=failure))
 
 
 if __name__ == '__main__':

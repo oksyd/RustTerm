@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn flat_chroma_is_converted_once_for_solid_and_textured_tiles() {
+    for extrapolate in [false, true] {
+        let ll = wavelet::bands(extrapolate)[9].0;
+        let mut tile = StoredTile {
+            current: std::array::from_fn(|_| vec![0; 4096]),
+            pixels: Vec::new(),
+            pass: None,
+            extrapolate,
+            frame: 1,
+        };
+        // Q6 reference coefficients. Constant LL3 with zero detail bands
+        // yields Cb = 1024 and Cr = -512 in the Q5 color transform.
+        tile.current[1][ll..].fill(2048);
+        tile.current[2][ll..].fill(-1024);
+        let mut components = Default::default();
+        let mut scratch = Vec::new();
+        for detail in [0, 2048] {
+            tile.current[0][0] = detail;
+            wavelet::CHROMA_TERMS.set(0);
+            tile.render(&mut components, &mut scratch);
+            let mut luma = vec![0; 4096];
+            luma[0] = detail >> 1;
+            let _ = wavelet::inverse(&mut luma, extrapolate, &mut scratch);
+            for (&y, pixel) in luma.iter().zip(tile.pixels.as_chunks::<4>().0) {
+                let y = (i64::from(y) + 4096) * 65536;
+                let channel = |value: i64| (value >> 21).clamp(0, 255) as u8;
+                assert_eq!(
+                    *pixel,
+                    [
+                        channel(y + 116130 * 1024),
+                        channel(y - 22554 * 1024 + 46802 * 512),
+                        channel(y - 91916 * 512),
+                        255,
+                    ]
+                );
+            }
+            assert_eq!(wavelet::CHROMA_TERMS.get(), 1);
+        }
+    }
+}
+
+#[test]
 fn decoded_bitmap_exposes_cached_tile_pixels_and_its_current_mask() {
     let mut decoder = Decoder::new(64 * 64 * 4);
     decoder.begin_frame();
@@ -69,6 +111,54 @@ fn signed_upgrades_and_difference_tiles_match_freerdp() {
         }
     }
     streams.finish().unwrap();
+}
+
+#[test]
+fn zero_difference_and_refinement_repaint_their_masks_from_the_unchanged_tile() {
+    let mut decoder = Decoder::new(64 * 64 * 4);
+    let original = decoder
+        .decode_bitmap(
+            1,
+            10,
+            64,
+            64,
+            include_bytes!("../fixtures/progressive-standard.bin"),
+        )
+        .unwrap()[0]
+        .pixels
+        .to_vec();
+    let mut color_work = Vec::new();
+    for (tile, quality, x) in [
+        (initial(0xccc6, true, 0, &[0; 4]), 2, 7),
+        (refinement_at([&[0; 8]; 3], 0), 1, 23),
+    ] {
+        let bitmap = packet(&[tile], [x, 1, 1, 4], 6, Some(quality));
+        wavelet::CHROMA_TERMS.set(0);
+        let tiles = decoder.decode_bitmap(1, 10, 64, 64, &bitmap).unwrap();
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].pixels, original);
+        assert_eq!(
+            tiles[0].update_rectangles,
+            &[Rect {
+                left: x,
+                top: 1,
+                right: x + 1,
+                bottom: 5
+            }]
+        );
+        color_work.push(wavelet::CHROMA_TERMS.get());
+    }
+    // The zero passes still establish new signs and bit positions. A subsequent
+    // refinement of luma uses that state and must produce new pixels.
+    let bitmap = packet(
+        &[refinement([&[255; 8], &[0; 8], &[0; 8]])],
+        [0, 0, 64, 64],
+        6,
+        None,
+    );
+    let tiles = decoder.decode_bitmap(1, 10, 64, 64, &bitmap).unwrap();
+    assert_ne!(tiles[0].pixels, original);
+    assert_eq!(color_work, [0, 0]);
 }
 
 #[test]
@@ -534,7 +624,7 @@ fn later_progressive_bitmap_does_not_overwrite_an_intervening_repaint() {
         width: 64,
         height: 64,
         pixels: vec![0; 64 * 64 * 4],
-        origin: None,
+        mapping: None,
         damage: Default::default(),
         codecs: Default::default(),
     };

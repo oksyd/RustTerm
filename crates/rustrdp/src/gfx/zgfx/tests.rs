@@ -1,5 +1,9 @@
 use super::*;
 
+thread_local! {
+    pub(super) static OUTPUT_GROWTHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn compressed(bits: &str) -> Vec<u8> {
     let bits: Vec<_> = bits
         .bytes()
@@ -79,6 +83,57 @@ fn microsoft_compression_examples_decode_without_external_codecs() {
             .as_ref(),
         sentence
     );
+}
+
+#[test]
+fn large_multipart_updates_grow_in_batches_and_retain_segment_boundaries() {
+    const SEGMENTS: u16 = 16;
+    let expected = usize::from(SEGMENTS) * SEGMENT_BYTES;
+    let mut packet = vec![0xe1];
+    packet.extend(SEGMENTS.to_le_bytes());
+    packet.extend((expected as u32).to_le_bytes());
+    for i in 0..SEGMENTS {
+        packet.extend(((SEGMENT_BYTES + 1) as u32).to_le_bytes());
+        packet.push(4);
+        packet.resize(packet.len() + SEGMENT_BYTES, i as u8);
+    }
+    let mut decoder = Decoder::new();
+    OUTPUT_GROWTHS.set(0);
+    let output = decoder.decode(&packet, expected).unwrap();
+    let growths = OUTPUT_GROWTHS.get();
+    assert_eq!(output.len(), expected);
+    for (i, segment) in output.as_chunks::<SEGMENT_BYTES>().0.iter().enumerate() {
+        assert!(segment.iter().all(|&byte| byte == i as u8));
+    }
+    // Read the last byte of the penultimate segment and the first two of the last.
+    let reference = compressed(&format!("1011100 {:018b} 0", SEGMENT_BYTES + 1 - 54944));
+    assert_eq!(
+        decoder.decode(&reference, 3).unwrap().as_ref(),
+        [14, 15, 15]
+    );
+    assert!(
+        growths <= 5,
+        "{growths} buffer growths for {SEGMENTS} segments"
+    );
+}
+
+#[test]
+fn spare_multipart_capacity_does_not_raise_the_segment_expansion_limit() {
+    let mut packet = vec![0xe1, 4, 0];
+    let expected = 3 * SEGMENT_BYTES + 2;
+    packet.extend((expected as u32).to_le_bytes());
+    // A one-byte segment grows the buffer enough to hold the entire last segment.
+    for length in [SEGMENT_BYTES, SEGMENT_BYTES, 1, SEGMENT_BYTES + 1] {
+        packet.extend(((length + 1) as u32).to_le_bytes());
+        packet.push(4);
+        packet.resize(packet.len() + length, 7);
+    }
+    let mut decoder = Decoder::new();
+    assert!(matches!(
+        decoder.decode(&packet, expected),
+        Err(Error::Limit(_))
+    ));
+    assert!(decoder.history.is_empty());
 }
 
 #[test]

@@ -8,7 +8,6 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Decoder {
     headers: u8,
-    pair_mode: bool,
     components: [Vec<i32>; 3],
     intermediate: Vec<i32>,
     pixels: Vec<u8>,
@@ -75,11 +74,6 @@ impl Decoder {
                     {
                         return Err(Error::Unsupported("RemoteFX transform"));
                     }
-                    self.pair_mode = match (properties >> 9) & 15 {
-                        1 => false,
-                        4 => true,
-                        _ => return Err(Error::Unsupported("RemoteFX entropy codec")),
-                    };
                     self.headers |= 8;
                 }
                 0xccc4 => {
@@ -123,9 +117,14 @@ impl Decoder {
                     }
                     body.u16_le()?;
                     let properties = body.u16_le()?;
-                    let entropy = if self.pair_mode { 4 } else { 1 };
-                    if (properties >> 10) & 15 != entropy
-                        || (properties >> 4) & 3 != 1
+                    // MS-RDPRFX 2.2.2.2.4 directs the decoder to use the
+                    // entropy method of this tileset, including in video mode.
+                    let pair_mode = match (properties >> 10) & 15 {
+                        1 => false,
+                        4 => true,
+                        _ => return Err(Error::Unsupported("RemoteFX entropy codec")),
+                    };
+                    if (properties >> 4) & 3 != 1
                         || (properties >> 6) & 15 != 1
                         || (properties >> 14) & 3 != 1
                     {
@@ -169,15 +168,19 @@ impl Decoder {
                             coefficients.resize(4096, 0);
                             wavelet::rlgr(
                                 tile_data.take(usize::from(length))?,
-                                self.pair_mode,
+                                pair_mode,
                                 coefficients,
                             )?;
                             wavelet::differential(coefficients, false)?;
                             wavelet::dequantize(coefficients, quant, false)?;
-                            wavelet::inverse(coefficients, false, &mut self.intermediate);
                         }
                         tile_data.finish()?;
-                        wavelet::colors(&self.components, &mut self.pixels);
+                        wavelet::render_tile(
+                            &mut self.components,
+                            false,
+                            &mut self.intermediate,
+                            &mut self.pixels,
+                        );
                         tile(x, y, &self.pixels, rectangles)?;
                     }
                     encoded.finish()?;

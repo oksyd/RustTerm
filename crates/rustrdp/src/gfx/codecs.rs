@@ -109,7 +109,11 @@ pub(super) fn decode(
                     pixel[3] = value;
                 }
             }
-            surface.dirty(rect);
+            // Alpha leaves desktop RGB intact (MS-RDPEGFX 3.3.5.1).
+            // At presentation only previously overwritten pixels need restoring.
+            if let Some(mapping) = &mut surface.mapping {
+                mapping.pending = true;
+            }
         }
         _ => return Err(Error::Unsupported("graphics bitmap codec")),
     }

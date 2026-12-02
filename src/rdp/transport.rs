@@ -166,6 +166,22 @@ async fn read_chunk<S: AsyncRead + Unpin>(
 }
 
 impl<S: AsyncWrite + Unpin> Framed<S> {
+    pub async fn write_packets(&mut self, packets: Vec<Vec<u8>>) -> Result<()> {
+        let mut packets = packets.into_iter();
+        let Some(mut batch) = packets.next() else {
+            return Ok(());
+        };
+        for packet in packets {
+            if batch.len().saturating_add(packet.len()) > MAX_PDU {
+                self.write(&batch).await?;
+                batch = packet;
+            } else {
+                batch.extend_from_slice(&packet);
+            }
+        }
+        self.write(&batch).await
+    }
+
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
         if data.len() > MAX_PDU {
             return Err(RdpError::Limit("outgoing transport packet"));
@@ -569,6 +585,86 @@ mod tests {
         vec![
             3, 0, 0, 15, 2, 0xf0, 0x80, 0x64, 0, 0, high, low, 0x70, 1, sequence,
         ]
+    }
+
+    #[tokio::test]
+    async fn activation_writes_one_ordered_batch_before_waiting_for_the_server() {
+        use std::{
+            io,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        #[derive(Default)]
+        struct Transport {
+            bytes: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+        impl AsyncWrite for Transport {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.bytes.extend_from_slice(data);
+                self.writes += 1;
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flushes += 1;
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut connector =
+            rustrdp::Connector::new(Default::default(), rustrdp::SecurityProtocol::Hybrid).unwrap();
+        connector.start().unwrap();
+        let mut server =
+            Framed::new(&include_bytes!("../../crates/rustrdp/examples/fixtures/server.rdp")[..]);
+        let mut framed = Framed::new(Transport::default());
+        loop {
+            let output = connector
+                .advance(&server.read_pdu().await.unwrap())
+                .unwrap();
+            let count = output.packets.len();
+            let expected = output.packets.concat();
+            let transport = framed.get_ref();
+            let (offset, writes, flushes) =
+                (transport.bytes.len(), transport.writes, transport.flushes);
+            framed.write_packets(output.packets).await.unwrap();
+            let transport = framed.get_ref();
+            assert_eq!(&transport.bytes[offset..], expected);
+            // Confirm Active, Synchronize, both Control PDUs and Font List.
+            if count == 5 {
+                assert_eq!(
+                    (transport.writes - writes, transport.flushes - flushes),
+                    (1, 1)
+                );
+                break;
+            }
+            if count == 0 {
+                assert_eq!(transport.flushes, flushes);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_batches_preserve_the_limit_on_individual_packets() {
+        let mut framed = Framed::new(Vec::new());
+        framed
+            .write_packets(vec![vec![7; MAX_PDU], vec![9]])
+            .await
+            .unwrap();
+        assert_eq!(framed.get_ref().len(), MAX_PDU + 1);
+        assert_eq!(framed.get_ref()[MAX_PDU - 1..], [7, 9]);
+        assert!(matches!(
+            framed.write_packets(vec![vec![0; MAX_PDU + 1]]).await,
+            Err(RdpError::Limit("outgoing transport packet"))
+        ));
     }
 
     #[tokio::test]

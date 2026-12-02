@@ -182,8 +182,9 @@ pub(super) async fn connect(
     drop(handoff);
     framed.set_stage(ConnectionStage::SessionSetup);
     let startup_tunnel_limit = client_config.limits.max_channel_message;
+    let separate_pointer = config.remote_app.is_none();
     let connector = Connector::from_negotiation(client_config, negotiation)?
-        .with_pointer_composition(config.remote_app.is_some())
+        .with_pointer_composition(!separate_pointer)
         .with_standard_graphics_cache();
     let handshake = Handshake {
         framed,
@@ -199,7 +200,8 @@ pub(super) async fn connect(
         startup_files: Vec::new(),
         frame_snapshot: FrameSnapshot::with_audit(
             std::env::var_os("RUSTTERM_RDP_AUDIT_DAMAGE").is_some_and(|v| v == "1"),
-        ),
+        )
+        .with_separate_pointer(separate_pointer),
         completed_frame: None,
     };
     tokio::time::timeout_at(deadline, handshake.activate(config))
@@ -242,9 +244,7 @@ impl Handshake<'_> {
                 Advance::Redirect(handoff) => return Ok(Started::Redirect(handoff)),
                 Advance::Output(output) => output,
             };
-            for packet in output.packets {
-                self.framed.write(&packet).await?;
-            }
+            self.framed.write_packets(output.packets).await?;
             for event in output.events {
                 self.event(event).await?;
             }
@@ -379,9 +379,7 @@ impl Handshake<'_> {
                 .await
                 .map_err(|error| error.at_stage(ConnectionStage::Multitransport))?,
             Event::MultitransportSynchronized { packets } => {
-                for packet in packets {
-                    self.framed.write(&packet).await?;
-                }
+                self.framed.write_packets(packets).await?;
             }
             Event::Deactivated => {
                 self.completed_frame = None;

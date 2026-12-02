@@ -73,15 +73,28 @@ impl DamageRegions {
                 true
             }
         });
-        if self.0.len() == Self::MAX_RECTS
-            && let Some(nearest) = self
-                .0
-                .iter_mut()
-                .min_by_key(|previous| previous.union(rect).area() - previous.area())
-        {
-            *nearest = nearest.union(rect);
-        } else {
+        if self.0.len() < Self::MAX_RECTS {
             self.0.push(rect);
+            return;
+        }
+
+        // A distant update need not expand an existing rectangle across the
+        // desktop. Neighboring drawing orders may free a slot more cheaply.
+        // Checking both sets of candidates keeps the search linear.
+        let with_new = self.0.iter().enumerate().map(|(i, &a)| (i, None, a, rect));
+        let neighbors = self
+            .0
+            .array_windows::<2>()
+            .enumerate()
+            .map(|(i, &[a, b])| (i, Some(i + 1), a, b));
+        if let Some((index, freed, a, b)) = with_new
+            .chain(neighbors)
+            .min_by_key(|&(_, _, a, b)| (a.union(b).area() - a.area()).saturating_sub(b.area()))
+        {
+            self.0[index] = a.union(b);
+            if let Some(freed) = freed {
+                self.0[freed] = rect;
+            }
         }
     }
 }

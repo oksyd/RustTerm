@@ -108,7 +108,7 @@ fn ready(
         last_rejection: None,
         startup_audio: Vec::new(),
         startup_files: Vec::new(),
-        frame_snapshot: FrameSnapshot::with_audit(true),
+        frame_snapshot: FrameSnapshot::with_audit(true).with_separate_pointer(true),
         completed_frame: None,
     }
 }
@@ -724,7 +724,7 @@ async fn empty_graphics_frames_acknowledge_without_republishing_or_replacing_vis
     let (events, _received) = mpsc::channel(16);
     let (frames, displayed) = watch::channel(None);
     let (_presented_sender, mut presented) = watch::channel(None);
-    let (pointer, _) = watch::channel(None);
+    let (pointer, mut cursor) = watch::channel(None);
     let mut sequence = 0;
     let frontend = Frontend {
         events: &events,
@@ -741,6 +741,26 @@ async fn empty_graphics_frames_acknowledge_without_republishing_or_replacing_vis
     let interval = Duration::from_secs(600);
     worker.graphics.clock = FrameClock::new(interval, Instant::now());
     worker.publish_frame().await.unwrap();
+    let initial = displayed.borrow().clone().unwrap();
+    let hidden = initial.hide_local_pointer;
+    cursor.borrow_and_update();
+    let code = if hidden { 6 } else { 5 };
+    let Step::Outputs(outputs) = worker
+        .process_packet(vec![0, 5, code, 0, 0].into(), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected pointer output");
+    };
+    worker.output(outputs, None, None, true).await.unwrap();
+    assert!(cursor.has_changed().unwrap());
+    assert_eq!(
+        matches!(
+            cursor.borrow().as_ref().unwrap().image,
+            rustrdp::graphics::Pointer::Default
+        ),
+        hidden
+    );
     let start = |id: u8| gfx_pdu(11, &[0, 0, 0, 0, id, 0, 0, 0]);
     let end = |id: u8| gfx_pdu(12, &[id, 0, 0, 0]);
     let fill = |blue: u8| gfx_pdu(4, &[1, 0, blue, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0]);
@@ -759,11 +779,19 @@ async fn empty_graphics_frames_acknowledge_without_republishing_or_replacing_vis
                 .iter()
                 .any(|out| matches!(out, Event::Send(packet) if packet.ends_with(&ack)))
         );
-        if id == 2 {
+        if id == 1 {
+            // The independent pointer was delivered. Empty END must leave the
+            // next presentation slot available for frame 2's changed pixels.
+            assert_eq!(
+                displayed.borrow().as_ref().unwrap().sequence,
+                initial.sequence
+            );
+        } else if id == 2 {
             // The decoder reached END and started another frame in this same
             // message. The completed pixels are already available to the UI.
             let visible = displayed.borrow().clone().unwrap();
             assert_eq!(visible.tiles[0].pixels[..4], [42, 0, 0, 255]);
+            assert_eq!(visible.hide_local_pointer, !hidden);
             assert_eq!(visible.acknowledgement.as_ref().unwrap().frame_id(), 2);
         }
         worker.output(outputs, None, None, true).await.unwrap();
@@ -849,6 +877,27 @@ async fn empty_graphics_frames_acknowledge_without_republishing_or_replacing_vis
         "identical pixels scheduled a repaint"
     );
     assert!(Arc::ptr_eq(displayed.borrow().as_ref().unwrap(), &next));
+
+    // Frame 8 was acknowledged without replacing frame 7 on screen. An
+    // unframed drawing order with the same pixels must leave the next slot free.
+    worker.graphics.clock = FrameClock::new(interval, Instant::now());
+    let Step::Outputs(outputs) = worker
+        .process_packet(gfx_packet([fill(71)]), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected unframed graphics output");
+    };
+    worker.output(outputs, None, None, true).await.unwrap();
+    worker.publish_frame().await.unwrap();
+    assert!(Arc::ptr_eq(displayed.borrow().as_ref().unwrap(), &next));
+    worker
+        .process_packet(gfx_packet([start(9), fill(91), end(9)]), None)
+        .await
+        .unwrap();
+    let changed = displayed.borrow().clone().unwrap();
+    assert_eq!(changed.sequence, next.sequence + 1);
+    assert_eq!(changed.tiles[0].pixels[..4], [91, 0, 0, 255]);
     worker.input_worker.finish(&mut commands).await.unwrap();
 }
 
@@ -1083,4 +1132,84 @@ async fn runtime_preserves_early_pixels_input_and_fragmented_server_disconnect()
         .await
         .unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_input_reaches_the_wire_without_waking_the_graphics_worker() {
+    use futures_util::FutureExt;
+
+    let mut session = crate::rdp::input_worker::test_session();
+    session.set_pointer_composition(false);
+    let (socket, peer) = tokio::io::duplex(4096);
+    let mut peer = Framed::new(peer);
+    let mut ready = ready(session, socket);
+    ready.config.prevent_idle = true;
+    let (sender, mut commands) = commands::channel(8, 4096);
+    let (events, _received) = mpsc::channel(8);
+    let (frames, _displayed) = watch::channel(None);
+    let (_presented, mut presented) = watch::channel(None);
+    let (pointer, _cursor) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(pointer),
+    };
+    let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
+    worker.graphics.clock.suspend();
+    worker.session.set_display_updates(true).unwrap();
+    let mut budget = InteractionBudget::new();
+    let mut reference = crate::rdp::input_worker::test_session();
+    let mut activity = worker.input_worker.activity.clone();
+    for x in [10, 11, 12] {
+        sender
+            .try_send(
+                QueuedCommand::new(RdpCommand::Pointer { x, y: 20 }, None),
+                None,
+            )
+            .unwrap();
+        let wire = timeout(Duration::from_secs(2), peer.read_pdu())
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = reference.input(Input::Pointer { x, y: 20 }).unwrap();
+        assert!(matches!(&expected[0], Event::Send(packet) if packet[..] == wire[..]));
+        timeout(Duration::from_secs(2), activity.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            worker.next(&mut budget).now_or_never().is_none(),
+            "local motion woke the graphics worker"
+        );
+        if x == 11 {
+            // A shape-only update keeps the position of the latest local move.
+            worker
+                .dispatch(
+                    Incoming::Pdu {
+                        packet: vec![0, 5, 6, 0, 0].into(),
+                        tunnel: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(worker.session.graphics().pointer().position, (11, 20));
+        }
+    }
+    // An existing idle timer can expire before observing the newer local motion.
+    worker.desktop_activity =
+        crate::rdp::keepalive::DesktopActivity::new(true, Instant::now() - Duration::from_secs(31));
+    assert!(matches!(
+        worker
+            .dispatch(Incoming::DesktopActivity, None)
+            .await
+            .unwrap(),
+        Step::Skip
+    ));
+    assert!(worker.desktop_activity.deadline().unwrap() > Instant::now());
+    assert_eq!(worker.session.graphics().pointer().position, (12, 20));
+    worker.input_worker.finish(&mut commands).await.unwrap();
 }

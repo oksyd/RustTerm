@@ -21,29 +21,39 @@ pub(super) struct Avc {
 struct Stream<'a> {
     regions: Vec<Rect>,
     bytes: &'a [u8],
+    deduplicate_macroblocks: bool,
+}
+
+enum View {
+    Main,
+    Auxiliary,
 }
 
 impl<'a> Stream<'a> {
-    fn parse(data: &'a [u8], width: u16, height: u16) -> Result<Self> {
+    fn parse(data: &'a [u8], width: u16, height: u16, view: View) -> Result<Self> {
         let mut input = Reader::new(data);
         let count = input.u32_le()? as usize;
         if count > input.remaining_len() / 10 {
             return Err(Error::Truncated);
         }
         let mut regions = Vec::with_capacity(count);
-        let mut pixel_work = 0usize;
-        let work_limit =
-            usize::from(width).div_ceil(16) * usize::from(height).div_ceil(16) * 256 * 4;
+        let mut pixel_work = 0u64;
+        let mut macroblock_work = 0u64;
+        // Limit repeated painting to four coded pictures' worth of work.
+        // Auxiliary masks can share a macroblock without sharing a single pixel.
+        let work_limit = u64::from(width).div_ceil(16) * u64::from(height).div_ceil(16) * 256 * 4;
         for _ in 0..count {
             let rect = Rect::read(&mut input)?.checked(width, height)?;
             if rect.width() == 0 || rect.height() == 0 {
                 continue;
             }
-            // Reconstruction visits complete macroblocks. Bound overlapping
-            // region amplification as well as the decoded picture allocation.
-            let columns = usize::from(rect.right).div_ceil(16) - usize::from(rect.left) / 16;
-            let rows = usize::from(rect.bottom).div_ceil(16) - usize::from(rect.top) / 16;
-            pixel_work = pixel_work.saturating_add(columns * rows * 256);
+            pixel_work += match view {
+                View::Main => covered_pixels(rect, 2),
+                View::Auxiliary => {
+                    macroblock_work += covered_pixels(rect, 16);
+                    u64::from(rect.right - rect.left) * u64::from(rect.bottom - rect.top)
+                }
+            };
             if pixel_work > work_limit {
                 return Err(Error::Limit("H.264 region reconstruction"));
             }
@@ -53,8 +63,15 @@ impl<'a> Stream<'a> {
         Ok(Self {
             regions,
             bytes: input.remaining(),
+            deduplicate_macroblocks: macroblock_work > work_limit,
         })
     }
+}
+
+fn covered_pixels(rect: Rect, block: u64) -> u64 {
+    let columns = u64::from(rect.right).div_ceil(block) - u64::from(rect.left) / block;
+    let rows = u64::from(rect.bottom).div_ceil(block) - u64::from(rect.top) / block;
+    columns * rows * block * block
 }
 
 impl Avc {
@@ -91,7 +108,7 @@ impl Avc {
         height: u16,
     ) -> Result<Vec<Rect>> {
         if codec == 11 {
-            let stream = Stream::parse(data, width, height)?;
+            let stream = Stream::parse(data, width, height, View::Main)?;
             return self.process(stream, 0, pixels, width, false);
         }
         let mut input = Reader::new(data);
@@ -106,9 +123,19 @@ impl Avc {
         } else {
             input.remaining()
         };
-        let first = Stream::parse(first, width, height)?;
+        let view = if operation == 2 {
+            View::Auxiliary
+        } else {
+            View::Main
+        };
+        let first = Stream::parse(first, width, height, view)?;
         let auxiliary = if operation == 0 {
-            Some(Stream::parse(input.remaining(), width, height)?)
+            Some(Stream::parse(
+                input.remaining(),
+                width,
+                height,
+                View::Auxiliary,
+            )?)
         } else {
             None
         };
@@ -193,13 +220,23 @@ impl Avc {
             }
         }
         let stride = usize::from(width);
+        let block_columns = self.width / 16;
+        let mut seen = stream
+            .deduplicate_macroblocks
+            .then(|| vec![false; block_columns * (self.height / 16)]);
         for &rect in &stream.regions {
             if operation != 0 {
                 let planes = self
                     .planes
                     .as_mut()
                     .ok_or(Error::Invalid("AVC444 reconstruction state"))?;
-                combine(planes, self.width, &frame, rect, operation)?;
+                if let Some(seen) = &mut seen {
+                    visit_new_macroblocks(seen, block_columns, rect, |span| {
+                        combine(planes, self.width, &frame, span, operation)
+                    })?;
+                } else {
+                    combine(planes, self.width, &frame, rect, operation)?;
+                }
                 if operation >= 2 {
                     paint_reconstructed::<true>(planes, self.width, rect, pixels, stride);
                     continue;
@@ -212,6 +249,35 @@ impl Avc {
         }
         Ok(stream.regions)
     }
+}
+
+// Several disjoint pixel masks can cover the same auxiliary macroblocks. Unpack
+// each block once from this picture, then paint only the original pixel masks.
+fn visit_new_macroblocks(
+    seen: &mut [bool],
+    stride: usize,
+    rect: Rect,
+    mut visit: impl FnMut(Rect) -> Result<()>,
+) -> Result<()> {
+    let left = usize::from(rect.left) / 16;
+    let right = usize::from(rect.right).div_ceil(16);
+    for y in usize::from(rect.top) / 16..usize::from(rect.bottom).div_ceil(16) {
+        let mut x = left;
+        for run in seen[y * stride + left..y * stride + right].chunk_by_mut(|a, b| a == b) {
+            let end = x + run.len();
+            if !run[0] {
+                run.fill(true);
+                visit(Rect {
+                    left: (x * 16) as u16,
+                    top: (y * 16) as u16,
+                    right: (end * 16).min(usize::from(rect.right)) as u16,
+                    bottom: ((y + 1) * 16).min(usize::from(rect.bottom)) as u16,
+                })?;
+            }
+            x = end;
+        }
+    }
+    Ok(())
 }
 
 fn combine(
@@ -235,6 +301,8 @@ fn combine(
     let top = usize::from(rect.top) / 16 * 16;
     let right = usize::from(rect.right).div_ceil(16) * 16;
     let bottom = usize::from(rect.bottom).div_ceil(16) * 16;
+    #[cfg(test)]
+    tests::AUXILIARY_MACROBLOCKS.update(|count| count + (right - left) * (bottom - top) / 256);
     for y in top..bottom {
         if operation == 2 && y % 2 == 1 {
             // AVC444 v1 packs full U and V rows in successive eight-line bands.

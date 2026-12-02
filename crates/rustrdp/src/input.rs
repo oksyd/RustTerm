@@ -83,12 +83,21 @@ pub(crate) struct InputState {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<MouseButton>,
     position: (u16, u16),
+    wheel_positioned: bool,
+}
+
+#[derive(Clone, Copy)]
+enum KeyAction {
+    Press,
+    Repeat,
+    Release,
 }
 
 enum Event {
     Key {
         code: u8,
-        flags: u8,
+        extended: u8,
+        action: KeyAction,
     },
     Unicode {
         code: u16,
@@ -151,18 +160,21 @@ impl InputState {
         if info.width == 0 || info.height == 0 {
             return Err(Error::Invalid("input dimensions"));
         }
+        let wheel_positioned = std::mem::take(&mut self.wheel_positioned);
+        let is_wheel = matches!(input, Input::Wheel { .. });
         let mut events = Vec::new();
         match input {
             Input::Key { scancode, pressed } => {
                 if !matches!(scancode >> 8, 0 | 0xe0 | 0xe1) {
                     return Err(Error::Invalid("keyboard scan code"));
                 }
-                if pressed {
-                    self.keys.insert(scancode);
-                } else if !self.keys.remove(&scancode) {
-                    return Ok(Vec::new());
-                }
-                events.push(key(scancode, pressed));
+                let action = match pressed {
+                    true if self.keys.insert(scancode) => KeyAction::Press,
+                    true => KeyAction::Repeat,
+                    false if self.keys.remove(&scancode) => KeyAction::Release,
+                    false => return Ok(Vec::new()),
+                };
+                events.push(key(scancode, action));
             }
             Input::Unicode(text) => {
                 if !info.unicode_input {
@@ -228,7 +240,13 @@ impl InputState {
                 if horizontal && !info.horizontal_wheel {
                     return Err(Error::Unsupported("horizontal mouse wheel"));
                 }
-                events.push(self.move_to(x, y, info));
+                // MS-RDPBCGR 2.2.8.1.1.3.1.1.3: servers SHOULD ignore wheel
+                // coordinates. An ordered MOVE establishes the pointer position.
+                let previous = self.position;
+                let movement = self.move_to(x, y, info);
+                if !wheel_positioned || self.position != previous || delta == 0 {
+                    events.push(movement);
+                }
                 let mut remaining = i32::from(delta);
                 while remaining != 0 {
                     // Two WHEEL_DELTA detents fit in the signed 9-bit field.
@@ -253,7 +271,7 @@ impl InputState {
                 events.extend(
                     std::mem::take(&mut self.keys)
                         .into_iter()
-                        .map(|code| key(code, false)),
+                        .map(|code| key(code, KeyAction::Release)),
                 );
                 events.extend(
                     std::mem::take(&mut self.buttons)
@@ -262,10 +280,12 @@ impl InputState {
                 );
             }
         }
-        events
+        let packets = events
             .chunks(255)
             .map(|events| packet(events, info))
-            .collect()
+            .collect::<Result<_>>()?;
+        self.wheel_positioned = is_wheel;
+        Ok(packets)
     }
 
     fn move_to(&mut self, x: u16, y: u16, info: &ConnectionInfo) -> Event {
@@ -279,34 +299,36 @@ impl InputState {
     }
 
     fn paste(&self, events: &mut Vec<Event>) {
+        use KeyAction::{Press, Release, Repeat};
         const INCOMPATIBLE: [u16; 6] = [0x2a, 0x36, 0x38, 0xe038, 0xe05b, 0xe05c];
         for scancode in INCOMPATIBLE {
             if self.keys.contains(&scancode) {
-                events.push(key(scancode, false));
+                events.push(key(scancode, Release));
             }
         }
         let control_held = self.keys.contains(&0x1d) || self.keys.contains(&0xe01d);
         if !control_held {
-            events.push(key(0x1d, true));
+            events.push(key(0x1d, Press));
         }
         // If V is physically held, this is one repeat, not a release/repress
         // cycle whose restoration would generate an additional character.
-        events.push(key(0x2f, true));
-        if !self.keys.contains(&0x2f) {
-            events.push(key(0x2f, false));
+        if self.keys.contains(&0x2f) {
+            events.push(key(0x2f, Repeat));
+        } else {
+            events.extend([key(0x2f, Press), key(0x2f, Release)]);
         }
         if !control_held {
-            events.push(key(0x1d, false));
+            events.push(key(0x1d, Release));
         }
         for scancode in INCOMPATIBLE {
             if self.keys.contains(&scancode) {
-                events.push(key(scancode, true));
+                events.push(key(scancode, Press));
             }
         }
     }
 }
 
-fn key(scancode: u16, pressed: bool) -> Event {
+fn key(scancode: u16, action: KeyAction) -> Event {
     let extended = match scancode >> 8 {
         0xe0 => 2,
         0xe1 => 4,
@@ -314,7 +336,8 @@ fn key(scancode: u16, pressed: bool) -> Event {
     };
     Event::Key {
         code: scancode as u8,
-        flags: extended | u8::from(!pressed),
+        extended,
+        action,
     }
 }
 
@@ -362,7 +385,14 @@ fn fast_path(events: &[Event]) -> Result<Vec<u8>> {
     }
     for event in events {
         match *event {
-            Event::Key { code, flags } => packet.extend_from_slice(&[flags, code]),
+            Event::Key {
+                code,
+                extended,
+                action,
+            } => {
+                let release = u8::from(matches!(action, KeyAction::Release));
+                packet.extend_from_slice(&[extended | release, code]);
+            }
             Event::Unicode { code, released } => {
                 packet.push(0x80 | u8::from(released));
                 packet.extend_from_slice(&code.to_le_bytes());
@@ -390,11 +420,18 @@ fn slow_path(events: &[Event], info: &ConnectionInfo) -> Result<Vec<u8>> {
     body.extend_from_slice(&[0, 0]);
     for event in events {
         let (kind, flags, first, second) = match *event {
-            Event::Key { code, flags } => (
+            Event::Key {
+                code,
+                extended,
+                action,
+            } => (
                 4_u16,
-                (u16::from(flags & 1) << 15)
-                    | (u16::from(flags & 2) << 7)
-                    | (u16::from(flags & 4) << 7),
+                (u16::from(extended) << 7)
+                    | match action {
+                        KeyAction::Press => 0,
+                        KeyAction::Repeat => 0x4000,
+                        KeyAction::Release => 0xc000,
+                    },
                 u16::from(code),
                 0,
             ),
@@ -477,7 +514,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn slow_path_scancodes_report_the_previous_key_state_for_repeats_and_releases() {
+        let info = info(false);
+        let controller = SessionInput::new(&info);
+        controller.resume(&info);
+        let send = |input| {
+            let packets = controller.encode(input).unwrap().unwrap().packets;
+            decode_scancodes(&packets, false)
+                .into_iter()
+                .map(|(_, flags)| flags)
+                .collect::<Vec<_>>()
+        };
+        let arrow = |pressed| Input::Key {
+            scancode: 0xe04d,
+            pressed,
+        };
+        assert_eq!(send(arrow(true)), [0x0100]);
+        assert_eq!(send(arrow(true)), [0x4100]);
+        assert_eq!(send(arrow(false)), [0xc100]);
+        assert!(send(arrow(false)).is_empty());
+        assert_eq!(send(arrow(true)), [0x0100]);
+        assert_eq!(send(Input::ReleaseAll), [0xc100]);
+
+        let held_v = Input::Key {
+            scancode: 0x2f,
+            pressed: true,
+        };
+        assert_eq!(send(held_v), [0]);
+        assert_eq!(send(Input::Paste), [0, 0x4000, 0xc000]);
+        assert_eq!(send(Input::ReleaseAll), [0xc000]);
+    }
+
     fn decode_keys(packets: &[Vec<u8>], fast: bool) -> Vec<(u16, bool)> {
+        let release = if fast { 1 } else { 0x8000 };
+        decode_scancodes(packets, fast)
+            .into_iter()
+            .map(|(code, flags)| (code, flags & release == 0))
+            .collect()
+    }
+
+    fn decode_scancodes(packets: &[Vec<u8>], fast: bool) -> Vec<(u16, u16)> {
         let mut keys = Vec::new();
         for packet in packets {
             if fast {
@@ -501,7 +578,7 @@ mod tests {
                     } else {
                         0
                     };
-                    keys.push((prefix | code, flags & 1 == 0));
+                    keys.push((prefix | code, u16::from(flags)));
                 }
                 reader.finish().unwrap();
             } else {
@@ -524,7 +601,7 @@ mod tests {
                     } else {
                         0
                     };
-                    keys.push((prefix | code, flags & 0x8000 == 0));
+                    keys.push((prefix | code, flags));
                 }
                 reader.finish().unwrap();
             }
@@ -817,7 +894,7 @@ mod tests {
             (17, &[0, 122, 17]),
             (18, &[0, 0x80, 130, 18]),
         ] {
-            let packets = state
+            let packets = InputState::default()
                 .encode(
                     Input::Wheel {
                         horizontal: false,
@@ -904,6 +981,101 @@ mod tests {
             total += count;
         }
         assert_eq!(total, 8192);
+    }
+
+    #[test]
+    fn stationary_scroll_sends_only_rotation_until_the_pointer_needs_positioning() {
+        for fast in [true, false] {
+            let info = info(fast);
+            let controller = SessionInput::new(&info);
+            controller.resume(&info);
+            let scroll = |horizontal, x, y, needs_move| {
+                let batch = controller
+                    .encode(Input::Wheel {
+                        horizontal,
+                        delta: 30,
+                        x,
+                        y,
+                    })
+                    .unwrap()
+                    .unwrap();
+                let mut expected = Vec::new();
+                if needs_move {
+                    expected.push(Event::Mouse {
+                        extended: false,
+                        flags: 0x0800,
+                        x,
+                        y,
+                    });
+                }
+                expected.push(Event::Mouse {
+                    extended: false,
+                    flags: (if horizontal { 0x0400 } else { 0x0200 }) | 30,
+                    x: 0,
+                    y: 0,
+                });
+                assert_eq!(batch.packets, [packet(&expected, &info).unwrap()]);
+            };
+            scroll(false, 0, 0, true);
+            scroll(true, 0, 0, false);
+            scroll(false, 3, 4, true);
+            scroll(false, 3, 4, false);
+            controller.encode(Input::Pointer { x: 8, y: 9 }).unwrap();
+            scroll(true, 8, 9, true);
+            controller.server_position((8, 9));
+            scroll(true, 8, 9, true);
+            controller.keep_awake((0, 0), &info).unwrap();
+            scroll(true, 8, 9, true);
+            controller.resize(200, 160);
+            scroll(false, 8, 9, true);
+            controller.suspend();
+            controller.release_after_activation(&info).unwrap();
+            controller.resume(&info);
+            scroll(false, 8, 9, true);
+        }
+    }
+
+    #[test]
+    fn horizontal_wheel_encodes_signed_detents_and_sub_detents_on_both_paths() {
+        for fast in [true, false] {
+            let info = info(fast);
+            let mut state = InputState::default();
+            let wheel = |delta| Input::Wheel {
+                horizontal: true,
+                delta,
+                x: 0,
+                y: 0,
+            };
+            // Establish the cursor position before the stationary rotations.
+            state.encode(wheel(120), &info).unwrap();
+            // MS-RDPBCGR 2.2.8.1.1.3.1.1.3 and 2.2.8.1.2.2.3.
+            for (delta, [low, high]) in [
+                (-120, [0x88, 0x05]),
+                (120, [0x78, 0x04]),
+                (-30, [0xe2, 0x05]),
+                (30, [0x1e, 0x04]),
+            ] {
+                let packets = state.encode(wheel(delta), &info).unwrap();
+                let [packet] = packets.as_slice() else {
+                    panic!("expected one mouse input PDU");
+                };
+                if fast {
+                    assert_eq!(packet, &[4, 9, 0x20, low, high, 0, 0, 0, 0]);
+                } else {
+                    let mut mcs = wire::Reader::new(wire::x224_payload(packet).unwrap());
+                    assert_eq!(mcs.u8().unwrap(), 0x64);
+                    mcs.skip(5).unwrap();
+                    let length = wire::per_length(&mut mcs).unwrap();
+                    let share = mcs.take(length).unwrap();
+                    assert_eq!(share[14], 0x1c); // PDUTYPE2_INPUT
+                    assert_eq!(
+                        &share[18..],
+                        &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0x80, low, high, 0, 0, 0, 0]
+                    );
+                    mcs.finish().unwrap();
+                }
+            }
+        }
     }
 
     #[test]

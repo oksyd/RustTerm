@@ -7,6 +7,7 @@ use std::cell::Cell;
 
 thread_local! {
     pub(super) static CHROMA_CONVERSIONS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static AUXILIARY_MACROBLOCKS: Cell<usize> = const { Cell::new(0) };
 }
 
 struct PlanarFixture {
@@ -72,11 +73,19 @@ fn bounds() -> Rect {
 }
 
 fn stream(encoded: &[u8], rect: Rect) -> Vec<u8> {
-    let mut bytes = 1u32.to_le_bytes().to_vec();
-    for edge in [rect.left, rect.top, rect.right, rect.bottom] {
-        bytes.extend(edge.to_le_bytes());
+    masked_stream(encoded, &[rect])
+}
+
+fn masked_stream(encoded: &[u8], rects: &[Rect]) -> Vec<u8> {
+    let mut bytes = (rects.len() as u32).to_le_bytes().to_vec();
+    for rect in rects {
+        for edge in [rect.left, rect.top, rect.right, rect.bottom] {
+            bytes.extend(edge.to_le_bytes());
+        }
     }
-    bytes.extend([0, 100]);
+    for _ in rects {
+        bytes.extend([0, 100]);
+    }
     bytes.extend(encoded);
     bytes
 }
@@ -474,6 +483,157 @@ fn avc420_decodes_a_real_idr_masks_damage_and_rejects_oversized_sps() {
         }
     }
     assert_eq!(CHROMA_CONVERSIONS.get(), 12 * 13);
+}
+
+#[test]
+fn fragmented_main_view_masks_use_their_chroma_samples_and_preserve_the_gaps() {
+    let samples = (0..32 * 32 * 3 / 2)
+        .map(|i| ((i * 13 + i / 32 * 7) % 251) as u8)
+        .collect();
+    let encoded = Encoder::new()
+        .unwrap()
+        .encode(&YUVBuffer::from_vec(samples, 32, 32))
+        .unwrap()
+        .to_vec();
+    let strips: Vec<Rect> = (0..9)
+        .map(|i| Rect {
+            left: 1 + 3 * i,
+            right: 2 + 3 * i,
+            top: 1,
+            bottom: 31,
+        })
+        .collect();
+    let fragmented = masked_stream(&encoded, &strips);
+    let mut expected = vec![0xa5; 32 * 32 * 4];
+    Avc::new(32, 32, Limits::default())
+        .unwrap()
+        .decode(11, &stream(&encoded, bounds()), &mut expected, 32, 32)
+        .unwrap();
+    let headers = stream(&parameter_sets(&encoded), bounds());
+    for (codec, paired) in [
+        (11, false),
+        (14, false),
+        (15, false),
+        (14, true),
+        (15, true),
+    ] {
+        let mut wire = match (codec, paired) {
+            (11, _) => Vec::new(),
+            (_, true) => (fragmented.len() as u32).to_le_bytes().to_vec(),
+            (_, false) => (1u32 << 30).to_le_bytes().to_vec(),
+        };
+        wire.extend(&fragmented);
+        if paired {
+            wire.extend(&headers);
+        }
+        let mut pixels = vec![0xa5; 32 * 32 * 4];
+        let mut decoder = Avc::new(32, 32, Limits::default()).unwrap();
+        let updated = decoder.decode(codec, &wire, &mut pixels, 32, 32).unwrap();
+        assert_eq!(updated, strips);
+        for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % 32, i / 32);
+            let inside = (1..31).contains(&y) && x <= 25 && x % 3 == 1;
+            assert_eq!(
+                pixel,
+                if inside {
+                    &expected[i * 4..i * 4 + 4]
+                } else {
+                    &[0xa5; 4]
+                }
+            );
+        }
+    }
+
+    // Five full masks still exceed the four-picture processing budget.
+    let mut decoder = Avc::new(32, 32, Limits::default()).unwrap();
+    let mut pixels = vec![0; 32 * 32 * 4];
+    let full = masked_stream(&encoded, &[bounds(); 5]);
+    let mut chroma = (2u32 << 30).to_le_bytes().to_vec();
+    chroma.extend(&full);
+    let main = stream(&encoded, bounds());
+    let mut paired = (main.len() as u32).to_le_bytes().to_vec();
+    paired.extend(main);
+    paired.extend(&full);
+    for (codec, wire) in [(11, full), (14, chroma), (15, paired)] {
+        assert_eq!(
+            decoder.decode(codec, &wire, &mut pixels, 32, 32),
+            Err(Error::Limit("H.264 region reconstruction"))
+        );
+    }
+}
+
+#[test]
+fn fragmented_auxiliary_updates_reconstruct_shared_macroblocks_once_with_exact_masks() {
+    let mut encoder = Encoder::new().unwrap();
+    let mut encode = |seed| {
+        let samples = (0..32 * 32 * 3 / 2)
+            .map(|i| ((i * 7 + i / 32 * 19 + seed) % 251) as u8)
+            .collect();
+        encoder
+            .encode(&YUVBuffer::from_vec(samples, 32, 32))
+            .unwrap()
+            .to_vec()
+    };
+    let main = stream(&encode(17), bounds());
+    let main_only = [(1u32 << 30).to_le_bytes().as_slice(), &main].concat();
+    let auxiliary = encode(81);
+    let strips = [0, 1, 3, 4, 6, 8, 10, 12, 14].map(|x| Rect {
+        left: x,
+        right: x + 1,
+        top: 1,
+        bottom: 31,
+    });
+    let full = [
+        (2u32 << 30).to_le_bytes().as_slice(),
+        &stream(&auxiliary, bounds()),
+    ]
+    .concat();
+    let masked = masked_stream(&auxiliary, &strips);
+    for codec in [14, 15] {
+        let mut reference = Avc::new(32, 32, Limits::default()).unwrap();
+        let mut before = vec![0xa5; 32 * 32 * 4];
+        reference
+            .decode(codec, &main_only, &mut before, 32, 32)
+            .unwrap();
+        let previous_planes = reference.planes.clone().unwrap();
+        let mut after = before.clone();
+        reference.decode(codec, &full, &mut after, 32, 32).unwrap();
+        for paired in [false, true] {
+            let mut decoder = Avc::new(32, 32, Limits::default()).unwrap();
+            let mut pixels = vec![0xa5; 32 * 32 * 4];
+            let mut wire = if paired {
+                [(main.len() as u32).to_le_bytes().as_slice(), &main].concat()
+            } else {
+                decoder
+                    .decode(codec, &main_only, &mut pixels, 32, 32)
+                    .unwrap();
+                (2u32 << 30).to_le_bytes().to_vec()
+            };
+            wire.extend(&masked);
+            AUXILIARY_MACROBLOCKS.set(0);
+            let damage = decoder.decode(codec, &wire, &mut pixels, 32, 32).unwrap();
+            assert_eq!(&damage[usize::from(paired)..], &strips);
+            assert_eq!(AUXILIARY_MACROBLOCKS.get(), 2);
+            for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i % 32, i / 32);
+                let painted =
+                    (1..31).contains(&y) && strips.iter().any(|r| x == usize::from(r.left));
+                let expected = if painted { &after } else { &before };
+                assert_eq!(pixel, &expected[i * 4..i * 4 + 4]);
+                for component in 0..3 {
+                    let expected = if x < 16 {
+                        reference.planes.as_ref().unwrap()
+                    } else {
+                        &previous_planes
+                    };
+                    assert_eq!(
+                        decoder.planes.as_ref().unwrap()[component][i],
+                        expected[component][i]
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

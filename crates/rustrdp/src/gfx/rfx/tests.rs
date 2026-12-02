@@ -40,7 +40,39 @@ fn microsoft_remotefx_tile_matches_the_decoded_reference() {
 }
 
 #[test]
-fn data_before_headers_and_inconsistent_tileset_codec_are_rejected() {
+fn tileset_entropy_decodes_the_sample_when_the_context_names_the_other_algorithm() {
+    let encoded = include_bytes!("../fixtures/rfx.bin");
+    let mut expected = Vec::new();
+    Decoder::new()
+        .decode(encoded, |_, _, pixels, _| {
+            expected.extend_from_slice(pixels);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(expected.len(), 64 * 64 * 4);
+    // Keep the published RLGR3 tileset and its payload intact. Only change
+    // TS_RFX_CONTEXT::properties.et to the other supported value (RLGR1).
+    let (headers, frame) = encoded.split_at(47);
+    let mut headers = headers.to_vec();
+    assert_eq!(&headers[23..25], &[0x28, 0xa8]);
+    headers[24] = 0xa2;
+    let mut decoder = Decoder::new();
+    decoder
+        .decode(&headers, |_, _, _, _| panic!("unexpected tile"))
+        .unwrap();
+    let mut count = 0;
+    decoder
+        .decode(frame, |_, _, pixels, _| {
+            count += 1;
+            assert_eq!(pixels, expected.as_slice());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn data_before_headers_and_unsupported_tileset_codec_are_rejected() {
     let encoded = include_bytes!("../fixtures/rfx.bin");
     assert!(
         Decoder::new()
@@ -52,10 +84,9 @@ fn data_before_headers_and_inconsistent_tileset_codec_are_rejected() {
         .windows(4)
         .position(|bytes| bytes == [0x51, 0x50, 1, 64])
         .unwrap();
-    invalid[position + 1] = 0x44;
-    assert!(
-        Decoder::new()
-            .decode(&invalid, |_, _, _, _| Ok(()))
-            .is_err()
+    invalid[position + 1] = 0x48; // Undefined tileset entropy method 2.
+    assert_eq!(
+        Decoder::new().decode(&invalid, |_, _, _, _| Ok(())),
+        Err(Error::Unsupported("RemoteFX entropy codec")),
     );
 }

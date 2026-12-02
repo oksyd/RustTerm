@@ -8,7 +8,13 @@ use rustterm::rdp::RdpTile;
 use std::{sync::Weak, time::Instant};
 use ui::{ButtonStyle, Icon};
 
-pub(super) struct TileImage {
+#[derive(Default)]
+pub(super) struct DesktopImages {
+    sequence: Option<u64>,
+    tiles: Vec<TileImage>,
+}
+
+struct TileImage {
     source: Weak<RdpTile>,
     region: Bounds<u16>,
     sprite: TileSprite,
@@ -80,30 +86,55 @@ impl TileImage {
     }
 }
 
-fn update_tiles(
-    images: &mut Vec<TileImage>,
-    tiles: &[Arc<RdpTile>],
-    retired: &mut Vec<Arc<RenderImage>>,
-) -> Result<(), rustterm::rdp::RdpError> {
-    if tiles.len() < images.len() {
-        retired.extend(
-            images
-                .drain(tiles.len()..)
-                .filter_map(TileImage::into_image),
-        );
+impl DesktopImages {
+    pub(super) fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
     }
-    for (index, tile) in tiles.iter().enumerate() {
-        if let Some(current) = images.get_mut(index) {
-            if std::ptr::eq(current.source.as_ptr(), Arc::as_ptr(tile)) {
-                continue;
-            }
-            let previous = std::mem::replace(current, TileImage::new(tile)?);
-            retired.extend(previous.into_image());
-        } else {
-            images.push(TileImage::new(tile)?);
+
+    fn update(
+        &mut self,
+        sequence: u64,
+        tiles: &[Arc<RdpTile>],
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) -> Result<(), rustterm::rdp::RdpError> {
+        let skipped = self
+            .sequence
+            .is_some_and(|previous| sequence.wrapping_sub(previous) > 1);
+        if tiles.len() < self.tiles.len() {
+            retired.extend(
+                self.tiles
+                    .drain(tiles.len()..)
+                    .filter_map(TileImage::into_image),
+            );
         }
+        for (index, tile) in tiles.iter().enumerate() {
+            if let Some(current) = self.tiles.get_mut(index) {
+                if std::ptr::eq(current.source.as_ptr(), Arc::as_ptr(tile)) {
+                    continue;
+                }
+                // An intermediate frame can change a tile and the newest one
+                // restore it before paint. Keep the prepared sprite in that case.
+                if skipped
+                    && matches!(current.sprite, TileSprite::Ready(TilePaint::Image(_)))
+                    && current.region.origin == point(tile.x, tile.y)
+                    && current.region.size == size(tile.width, tile.height)
+                    && current
+                        .source
+                        .upgrade()
+                        .is_some_and(|old| old.pixels == tile.pixels)
+                {
+                    current.source = Arc::downgrade(tile);
+                    continue;
+                }
+                let previous = std::mem::replace(current, TileImage::new(tile)?);
+                retired.extend(previous.into_image());
+            } else {
+                self.tiles.push(TileImage::new(tile)?);
+            }
+        }
+        self.sequence = Some(sequence);
+        Ok(())
     }
-    Ok(())
 }
 
 impl Render for RdpView {
@@ -188,10 +219,10 @@ impl Render for RdpView {
             .bg(rgb(0x151619))
             .cursor(CursorStyle::Arrow);
         if self.config.remote_app.is_none() && self.surface_visible() {
-            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            for &(local, button) in input::DESKTOP_MOUSE_BUTTONS {
                 body = body
                     .on_mouse_down(
-                        button,
+                        local,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             if !this.contains_desktop(event.position) {
                                 this.release_control(cx);
@@ -209,13 +240,13 @@ impl Render for RdpView {
                         }),
                     )
                     .on_mouse_up(
-                        button,
+                        local,
                         cx.listener(move |this, event: &MouseUpEvent, _, cx| {
                             this.mouse_button(button, false, event.position, event.modifiers, cx);
                         }),
                     )
                     .on_mouse_up_out(
-                        button,
+                        local,
                         cx.listener(move |this, event: &MouseUpEvent, _, cx| {
                             this.mouse_button(button, false, event.position, event.modifiers, cx);
                         }),
@@ -297,7 +328,7 @@ impl Render for RdpView {
                 .text_color(rgb(ui::colors().text))
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .child(self.preedit.clone());
-            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            for &(button, _) in input::DESKTOP_MOUSE_BUTTONS {
                 composition = composition
                     .on_mouse_down(button, |_, _, cx| cx.stop_propagation())
                     .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
@@ -563,7 +594,7 @@ impl RdpView {
         let mut errors = 0;
         let mut painted_tiles = 0;
         window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
-            for tile in &mut self.images {
+            for tile in &mut self.images.tiles {
                 let region = tile.region;
                 let bounds = tile_bounds(region, desktop, self.image_size, device_scale);
                 let image = match tile.prepare_visible(bounds, visible, &mut prepared) {
@@ -581,7 +612,7 @@ impl RdpView {
                 };
                 // The image includes a repeated edge pixel for linear sampling;
                 // only its core is visible, bounded by shared physical edges.
-                let image_bounds = padded_tile_bounds(bounds, region.size);
+                let image_bounds = desktop_tile_image_bounds(bounds, region.size, device_scale);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     match window.paint_image(image_bounds, Default::default(), image, 0, false) {
                         Ok(()) => {
@@ -647,7 +678,10 @@ impl RdpView {
         };
         let started = Instant::now();
         let mut retired = Vec::new();
-        if let Err(error) = update_tiles(&mut self.images, &frame.tiles, &mut retired) {
+        if let Err(error) = self
+            .images
+            .update(frame.sequence, &frame.tiles, &mut retired)
+        {
             self.window_state.record_with_context(
                 error.diagnostic_code(),
                 error.diagnostic_context(),
@@ -674,9 +708,9 @@ impl RdpView {
 
     pub(super) fn clear_images(&mut self, window: &mut Window) {
         self.cursor.clear(window);
-        let retired = self
-            .images
-            .drain(..)
+        let retired = std::mem::take(&mut self.images)
+            .tiles
+            .into_iter()
             .filter_map(TileImage::into_image)
             .collect();
         retire_images(window, retired);
@@ -775,14 +809,15 @@ impl RdpView {
         // The frame watcher and rendering consume independent revisions. Hit
         // testing must use the displayed frame, just like painting and the
         // cursor, rather than a desktop size reported before/after that frame.
-        let desktop = desktop_bounds(
+        map_desktop_position(
+            point,
             viewport,
             self.image_size,
             self.zoom,
             self.pan,
             self.device_scale,
-        );
-        map_position(point, viewport, desktop, self.image_size, clamp)
+            clamp,
+        )
     }
 }
 
@@ -805,9 +840,8 @@ pub(super) fn retire_images(window: &Window, images: Vec<Arc<RenderImage>>) {
         return;
     }
     window.on_next_frame(move |window, _| {
-        // Callbacks run before the platform decides whether to draw. Force an
-        // intervening submission even if the window otherwise became idle.
-        window.refresh();
+        // GPUI presents a pending draw after these callbacks even when the
+        // window is clean. The following callback runs after that submission.
         window.on_next_frame(move |window, _| {
             for image in images {
                 let _ = window.drop_image(image);
@@ -917,6 +951,59 @@ pub(super) fn padded_tile_bounds(
     Bounds::from_corners(core.origin - gutter, core.bottom_right() + gutter)
 }
 
+fn desktop_tile_image_bounds(
+    core: Bounds<Pixels>,
+    dimensions: gpui::Size<u16>,
+    device_scale: f32,
+) -> Bounds<Pixels> {
+    // Tile edges already lie on the physical pixel grid. Compute the texture
+    // gutter there too: a logical-pixel subtraction at 125% DPI can move a
+    // nominally 1:1 texture left by a pixel when paint_image floors its origin.
+    let axis = |origin: Pixels, length: Pixels, texels: u16| {
+        let start = (f32::from(origin) * device_scale).round();
+        let pixels = (f32::from(length) * device_scale).round();
+        // GPUI snaps sprite bounds to device pixels. Use the same integer
+        // gutter on both edges to keep the texture centered when scaled.
+        let gutter = (pixels / f32::from(texels)).round();
+        let start = start - gutter;
+        let extent = pixels + 2. * gutter;
+        // Return logical units on the safe side of GPUI's floor/ceil so the
+        // round trip through the monitor scale preserves both physical values.
+        (
+            px((start / device_scale).next_up()),
+            px((extent / device_scale).next_down()),
+        )
+    };
+    let (x, width) = axis(core.left(), core.size.width, dimensions.width);
+    let (y, height) = axis(core.top(), core.size.height, dimensions.height);
+    Bounds::new(point(x, y), size(width, height))
+}
+
+fn map_desktop_position(
+    position: Point<Pixels>,
+    viewport: Bounds<Pixels>,
+    dimensions: (u16, u16),
+    zoom: Zoom,
+    pan: (f32, f32),
+    device_scale: f32,
+    clamp: bool,
+) -> Option<(u16, u16)> {
+    // GPUI represents a native pixel n as n / scale. Recover that integer
+    // when the conversion round-trips, retaining genuine subpixel input.
+    let physical = |logical: Pixels| {
+        let scaled = logical * device_scale;
+        let nearest = scaled.round();
+        if nearest / device_scale == logical {
+            nearest
+        } else {
+            scaled
+        }
+    };
+    let viewport = Bounds::new(viewport.origin.map(physical), viewport.size.map(physical));
+    let image = desktop_bounds(viewport, dimensions, zoom, pan, 1.);
+    map_position(position.map(physical), viewport, image, dimensions, clamp)
+}
+
 pub(super) fn map_position(
     position: Point<Pixels>,
     viewport: Bounds<Pixels>,
@@ -1000,16 +1087,88 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_desktop_frame_that_reverts_pixels_keeps_the_displayed_texture() {
+        let frame = |sequence, value| {
+            Arc::new(RdpFrame {
+                sequence,
+                published_at: Instant::now(),
+                width: 2,
+                height: 1,
+                bits_per_pixel: 32,
+                tiles: vec![Arc::new(RdpTile {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    pixels: vec![0, 0, 0, 255, value, 2, 3, 255],
+                })],
+                remote_windows: Vec::new(),
+                acknowledgement: None,
+                hide_local_pointer: false,
+            })
+        };
+        let (publications, mut frames) = watch::channel(None);
+        let mut images = DesktopImages::default();
+        let mut retired = Vec::new();
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(2.), px(1.)));
+        let prepare = |image: &mut TileImage| {
+            let Some(TilePaint::Image(paint)) = image
+                .prepare_visible(bounds, bounds, &mut Default::default())
+                .unwrap()
+            else {
+                panic!("expected desktop texture");
+            };
+            paint
+        };
+        publications.send_replace(Some(frame(1, 5)));
+        let first = frame_to_prepare(&mut frames).unwrap();
+        images
+            .update(first.sequence, &first.tiles, &mut retired)
+            .unwrap();
+        let displayed = prepare(&mut images.tiles[0]);
+        images.tiles[0].uploaded = true;
+        for (sequence, value) in [(2, 17), (3, 5)] {
+            publications.send_replace(Some(frame(sequence, value)));
+        }
+        let reverted = frame_to_prepare(&mut frames).unwrap();
+        assert_eq!(reverted.sequence, 3);
+        assert!(!Arc::ptr_eq(&first.tiles[0], &reverted.tiles[0]));
+        images
+            .update(reverted.sequence, &reverted.tiles, &mut retired)
+            .unwrap();
+        assert!(Arc::ptr_eq(&displayed, &prepare(&mut images.tiles[0])));
+        assert!(images.tiles[0].uploaded);
+        assert!(std::ptr::eq(
+            images.tiles[0].source.as_ptr(),
+            Arc::as_ptr(&reverted.tiles[0])
+        ));
+        assert!(retired.is_empty());
+        for (sequence, value) in [(4, 9), (5, 21)] {
+            publications.send_replace(Some(frame(sequence, value)));
+        }
+        let changed = frame_to_prepare(&mut frames).unwrap();
+        images
+            .update(changed.sequence, &changed.tiles, &mut retired)
+            .unwrap();
+        assert!(Arc::ptr_eq(&retired[0], &displayed));
+        let updated = prepare(&mut images.tiles[0]);
+        assert!(!images.tiles[0].uploaded);
+        assert!(updated.as_bytes(0).unwrap().ends_with(&[21, 2, 3, 255]));
+    }
+
+    #[test]
     fn actual_pixels_and_pointer_coordinates_agree_at_fractional_display_scales() {
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(400.)));
         for scale in [1., 1.25, 1.5, 2.] {
             let desktop = desktop_bounds(viewport, (1920, 1080), Zoom::Actual, (300., 100.), scale);
             assert!((f32::from(desktop.size.width) * scale - 1920.).abs() < 0.01);
-            let remote = map_position(
+            let remote = map_desktop_position(
                 point(px(100.), px(50.)),
                 viewport,
-                desktop,
                 (1920, 1080),
+                Zoom::Actual,
+                (300., 100.),
+                scale,
                 false,
             )
             .unwrap();
@@ -1017,6 +1176,39 @@ mod tests {
                 remote,
                 ((300. + 100. * scale) as u16, (100. + 50. * scale) as u16)
             );
+        }
+    }
+
+    #[test]
+    fn one_to_one_drag_delivers_each_native_pixel_at_fractional_monitor_dpi() {
+        for dpi in [1., 1.2, 1.25, 1.5, 1.6, 1.75, 2.] {
+            let logical = |physical: f32| px(physical / dpi);
+            let viewport = Bounds::new(
+                point(logical(7.), logical(19.)),
+                size(logical(600.), logical(320.)),
+            );
+            for (zoom, dimensions, (left, top)) in [
+                (Zoom::Actual, (1021, 513), (42, 51)),
+                (Zoom::Dynamic, (600, 320), (0, 0)),
+            ] {
+                let pan = (f32::from(left), f32::from(top));
+                for x in 0..600u16 {
+                    let y = x % 320;
+                    // Win32 reports integer device pixels. Subpixel events inside the
+                    // same pixel must also reach that target without rounding forward.
+                    for fraction in [0., 0.75] {
+                        let mouse = point(
+                            logical(f32::from(7 + x) + fraction),
+                            logical(f32::from(19 + y) + fraction),
+                        );
+                        assert_eq!(
+                            map_desktop_position(mouse, viewport, dimensions, zoom, pan, dpi, true),
+                            Some((left + x, top + y)),
+                            "device scale {dpi}, physical offset ({x}, {y})"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1045,7 +1237,15 @@ mod tests {
                                     * ((f32::from(y) + 0.5) / f32::from(dimensions.1)),
                             );
                         assert_eq!(
-                            map_position(position, viewport, desktop, dimensions, false),
+                            map_desktop_position(
+                                position,
+                                viewport,
+                                dimensions,
+                                zoom,
+                                (0., 0.),
+                                scale,
+                                false
+                            ),
                             Some((x, y))
                         );
                     }
@@ -1111,15 +1311,17 @@ mod tests {
                 pixels: pixel.to_vec(),
             })
         };
-        let mut images = Vec::new();
+        let mut images = DesktopImages::default();
         let mut retired = Vec::new();
         let mut prepared = performance::PreparedTiles::default();
         let bounds = Bounds::new(point(px(2.), px(0.)), size(px(1.), px(1.)));
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(2.), px(1.)));
-        for pixel in [[7, 8, 9, 128], [3, 5, 7, 128]] {
-            update_tiles(&mut images, &[source(pixel)], &mut retired).unwrap();
+        for (sequence, pixel) in [(1, [7, 8, 9, 128]), (2, [3, 5, 7, 128])] {
+            images
+                .update(sequence, &[source(pixel)], &mut retired)
+                .unwrap();
             assert!(
-                images[0]
+                images.tiles[0]
                     .prepare_visible(bounds, viewport, &mut prepared)
                     .unwrap()
                     .is_none()
@@ -1127,14 +1329,14 @@ mod tests {
             assert!(retired.is_empty(), "offscreen update retired a GPU image");
         }
         let viewport = Bounds::new(point(px(1.), px(0.)), size(px(2.), px(1.)));
-        let Some(TilePaint::Image(image)) = images[0]
+        let Some(TilePaint::Image(image)) = images.tiles[0]
             .prepare_visible(bounds, viewport, &mut prepared)
             .unwrap()
         else {
             panic!("expected a translucent sprite");
         };
         assert_eq!(image.as_bytes(0).unwrap(), [3, 5, 7, 128].repeat(9));
-        let Some(TilePaint::Image(repaint)) = images[0]
+        let Some(TilePaint::Image(repaint)) = images.tiles[0]
             .prepare_visible(bounds, viewport, &mut prepared)
             .unwrap()
         else {
@@ -1142,7 +1344,7 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&image, &repaint));
 
-        update_tiles(&mut images, &[], &mut retired).unwrap();
+        images.update(3, &[], &mut retired).unwrap();
         assert_eq!(retired.len(), 1);
         assert!(Arc::ptr_eq(&retired[0], &image));
     }
@@ -1228,9 +1430,83 @@ mod tests {
     }
 
     #[test]
+    fn desktop_tiles_keep_one_to_one_texels_at_fractional_monitor_dpi() {
+        let dimensions = (1021, 97);
+        for dpi in [1., 1.2, 1.25, 1.5, 1.6, 1.75, 2.] {
+            for x in [-513_i32, -82, -3, 0, 3, 7, 58, 82, 131] {
+                let pan = (-x).max(0) as f32;
+                let viewport = Bounds::new(
+                    point(px(x.max(0) as f32 / dpi), px(7. / dpi)),
+                    size(
+                        px((f32::from(dimensions.0) - pan) / dpi),
+                        px(f32::from(dimensions.1) / dpi),
+                    ),
+                );
+                let desktop = desktop_bounds(viewport, dimensions, Zoom::Actual, (pan, 0.), dpi);
+                for (left, width) in [(0, 510), (510, 510), (1020, 1)] {
+                    let region = Bounds::new(point(left, 0), size(width, dimensions.1));
+                    let core = tile_bounds(region, desktop, dimensions, dpi);
+                    // GPUI snaps the image origin and size separately before rasterization.
+                    let rendered = desktop_tile_image_bounds(core, region.size, dpi)
+                        .scale(dpi)
+                        .map_origin(|value| value.floor())
+                        .map_size(|value| value.ceil());
+                    let expected = Bounds::new(
+                        point(px((x + i32::from(left) - 1) as f32), px(6.)),
+                        size(px(f32::from(width) + 2.), px(f32::from(dimensions.1) + 2.)),
+                    )
+                    .scale(1.);
+                    assert_eq!(
+                        rendered, expected,
+                        "DPI {dpi}, desktop origin {x}, tile {left}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_tile_keeps_its_center_pixel_at_the_displayed_center() {
+        let mut tile = RdpTile {
+            x: 0,
+            y: 0,
+            width: 9,
+            height: 9,
+            pixels: [0, 0, 0, 255].repeat(81),
+        };
+        tile.pixels[(4 * 9 + 4) * 4] = 255;
+        let texture = tile_buffer(&tile).unwrap();
+        for dpi in [1., 1.25, 1.5] {
+            for side in [3., 5., 9., 11., 19.] {
+                let viewport = Bounds::new(
+                    point(px(7. / dpi), px(17. / dpi)),
+                    size(px(side / dpi), px(side / dpi)),
+                );
+                let desktop = desktop_bounds(viewport, (9, 9), Zoom::Fit, (0., 0.), dpi);
+                let region = Bounds::new(point(0, 0), size(9, 9));
+                let core = tile_bounds(region, desktop, (9, 9), dpi);
+                let sprite = desktop_tile_image_bounds(core, region.size, dpi)
+                    .scale(dpi)
+                    .map_origin(|p| p.floor())
+                    .map_size(|n| n.ceil());
+                // GPUI linearly samples the padded texture across these device bounds.
+                let source_x = ((px(7. + side / 2.).scale(1.) - sprite.left()) / sprite.size.width)
+                    * texture.width() as f32
+                    - 0.5;
+                let source_y = ((px(17. + side / 2.).scale(1.) - sprite.top())
+                    / sprite.size.height)
+                    * texture.height() as f32
+                    - 0.5;
+                assert_eq!((source_x, source_y), (5., 5.), "DPI {dpi}, side {side}");
+                assert_eq!(texture.get_pixel(source_x as u32, source_y as u32)[0], 255);
+            }
+        }
+    }
+
+    #[test]
     fn padded_images_cover_snapped_tiles_after_gpui_rounding() {
         let dimensions = (1531, 1081);
-        for device_scale in [1., 1.25, 1.5, 2.] {
+        for device_scale in [1., 1.2, 1.25, 1.5, 1.6, 1.75, 2.] {
             for zoom in [0.8 / 510., 0.3, 0.8, 1., 1.25, 2.6] {
                 let desktop = Bounds::new(
                     point(px(0.8), px(0.8)),
@@ -1248,7 +1524,7 @@ mod tests {
                     if core.is_empty() {
                         continue;
                     }
-                    let image = padded_tile_bounds(core, region.size)
+                    let image = desktop_tile_image_bounds(core, region.size, device_scale)
                         .scale(device_scale)
                         .map_origin(|coordinate| coordinate.floor())
                         .map_size(|length| length.ceil());
@@ -1334,24 +1610,48 @@ mod tests {
     fn captured_pointer_stays_on_the_visible_part_of_a_panned_desktop() {
         let viewport = Bounds::new(point(px(10.), px(20.)), size(px(320.), px(180.)));
         let dimensions = (1920, 1080);
-        let image = desktop_bounds(viewport, dimensions, Zoom::Actual, (200., 150.), 1.25);
+        let pan = (200., 150.);
         for (position, expected) in [
             (point(px(-90.), px(-50.)), (200, 150)),
             (viewport.bottom_right(), (599, 374)),
             (point(px(830.), px(650.)), (599, 374)),
         ] {
             assert_eq!(
-                map_position(position, viewport, image, dimensions, true),
+                map_desktop_position(
+                    position,
+                    viewport,
+                    dimensions,
+                    Zoom::Actual,
+                    pan,
+                    1.25,
+                    true
+                ),
                 Some(expected)
             );
             assert_eq!(
-                map_position(position, viewport, image, dimensions, false),
+                map_desktop_position(
+                    position,
+                    viewport,
+                    dimensions,
+                    Zoom::Actual,
+                    pan,
+                    1.25,
+                    false
+                ),
                 None
             );
         }
         let partial = Bounds::new(viewport.origin, size(px(320.5), px(180.5)));
         assert_eq!(
-            map_position(partial.bottom_right(), partial, image, dimensions, true),
+            map_desktop_position(
+                partial.bottom_right(),
+                partial,
+                dimensions,
+                Zoom::Actual,
+                pan,
+                1.25,
+                true
+            ),
             Some((600, 375))
         );
     }

@@ -147,15 +147,19 @@ impl MessageChannel {
                     .checked_sub(measurement.started_ms)
                     .ok_or(Error::Invalid("bandwidth measurement clock"))?
                     .min(u64::from(u32::MAX)) as u32;
-                // Connect-time payloads include their eight-byte header. For
-                // continuous detection, count received bytes after security.
-                let count = measurement.bytes.wrapping_add(bytes.len() as u32);
+                // MS-RDPBCGR 3.2.5.14: only the connect-time stop contributes
+                // its payload and eight-byte header to the measurement.
+                let (response_type, count) = if measurement.continuous {
+                    (0x000b, measurement.bytes)
+                } else {
+                    (0x0003, measurement.bytes.wrapping_add(bytes.len() as u32))
+                };
                 let mut results = elapsed.to_le_bytes().to_vec();
                 results.extend_from_slice(&count.to_le_bytes());
                 self.measurement = None;
                 Ok(Message::Response(response(
                     sequence,
-                    if kind == 0x002b { 3 } else { 11 },
+                    response_type,
                     &results,
                 )))
             }
@@ -243,7 +247,8 @@ mod tests {
         let stop = [0, 16, 0, 0, 6, 0, 6, 0, 41, 4];
         assert_eq!(
             reply(channel.receive_at(&stop, 250).unwrap()),
-            [0, 32, 0, 0, 14, 1, 6, 0, 11, 0, 50, 0, 0, 0, 244, 3, 0, 0]
+            // 1000 data bytes and the six-byte RTT request between start and stop.
+            [0, 32, 0, 0, 14, 1, 6, 0, 11, 0, 50, 0, 0, 0, 238, 3, 0, 0]
         );
         assert!(channel.receive_at(&stop, 260).is_err());
     }
@@ -256,6 +261,11 @@ mod tests {
         channel.epoch -= std::time::Duration::from_millis(50);
         let data = reply(channel.receive(&[0, 16, 0, 0, 6, 0, 2, 0, 41, 4]).unwrap());
         assert!(u32::from_le_bytes(data[10..14].try_into().unwrap()) >= 50);
+        assert_eq!(
+            &data[14..],
+            &[0; 4],
+            "no data arrived between start and stop"
+        );
         let heartbeat = [0, 64, 0, 0, 0, 5, 3, 4];
         assert!(matches!(channel.receive(&heartbeat), Ok(Message::Accepted)));
         for end in 0..heartbeat.len() {

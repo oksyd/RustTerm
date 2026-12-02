@@ -12,6 +12,19 @@ use rustterm::i18n::messages as i18n_key;
 pub(super) mod win32_wheel;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub(super) const DESKTOP_MOUSE_BUTTONS: &[(MouseButton, RdpMouseButton)] = &[
+    (MouseButton::Left, RdpMouseButton::Left),
+    (MouseButton::Right, RdpMouseButton::Right),
+    (MouseButton::Middle, RdpMouseButton::Middle),
+    (
+        MouseButton::Navigate(gpui::NavigationDirection::Back),
+        RdpMouseButton::Back,
+    ),
+    (
+        MouseButton::Navigate(gpui::NavigationDirection::Forward),
+        RdpMouseButton::Forward,
+    ),
+];
 type ModifierState = (u16, fn(Modifiers) -> bool);
 const MODIFIERS: [ModifierState; 4] = [
     (0x1d, |m| m.control),
@@ -419,7 +432,7 @@ impl RdpView {
         }
     }
 
-    pub(super) fn track_pointer_button(&mut self, button: MouseButton, pressed: bool) {
+    pub(super) fn track_pointer_button(&mut self, button: RdpMouseButton, pressed: bool) {
         if pressed {
             if !self.physical_buttons.contains(&button) {
                 self.physical_buttons.push(button);
@@ -432,7 +445,7 @@ impl RdpView {
 
     pub(super) fn mouse_button(
         &mut self,
-        button: MouseButton,
+        button: RdpMouseButton,
         pressed: bool,
         position: Point<Pixels>,
         modifiers: Modifiers,
@@ -442,12 +455,6 @@ impl RdpView {
         if pressed {
             self.interrupt_release_gesture();
         }
-        let button = match button {
-            MouseButton::Left => RdpMouseButton::Left,
-            MouseButton::Right => RdpMouseButton::Right,
-            MouseButton::Middle => RdpMouseButton::Middle,
-            _ => return,
-        };
         if !self.remote_input_enabled() && pressed {
             return;
         }
@@ -479,7 +486,6 @@ impl RdpView {
             },
             cx,
         ) {
-            self.last_pointer = (x, y);
             if self.cursor.move_to((x, y)) {
                 cx.notify();
             }
@@ -500,13 +506,11 @@ impl RdpView {
     pub(super) fn mouse_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if self.remote_input_enabled()
             && let Some((x, y)) = self.remote_position(position, !self.pressed_buttons.is_empty())
-            && self.last_pointer != (x, y)
+            && self.cursor.needs_local_move((x, y))
             && self.send(RdpCommand::Pointer { x, y }, cx)
+            && self.cursor.move_to((x, y))
         {
-            self.last_pointer = (x, y);
-            if self.cursor.move_to((x, y)) {
-                cx.notify();
-            }
+            cx.notify();
         }
     }
 
@@ -1459,6 +1463,21 @@ fn is_x11() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_listens_for_both_navigation_buttons() {
+        for (direction, expected) in [
+            (gpui::NavigationDirection::Back, RdpMouseButton::Back),
+            (gpui::NavigationDirection::Forward, RdpMouseButton::Forward),
+        ] {
+            let local = MouseButton::Navigate(direction);
+            let mut bindings = DESKTOP_MOUSE_BUTTONS
+                .iter()
+                .filter(|(button, _)| *button == local);
+            assert_eq!(bindings.next().map(|&(_, remote)| remote), Some(expected));
+            assert!(bindings.next().is_none());
+        }
+    }
 
     #[test]
     fn desktop_drag_keeps_delivering_edge_positions_until_release() {

@@ -110,7 +110,7 @@ impl FileTransferStatus {
 }
 
 pub struct DesktopPreview {
-    images: Vec<render::TileImage>,
+    images: render::DesktopImages,
     size: (u16, u16),
 }
 
@@ -130,7 +130,7 @@ pub struct RdpView {
     applications: remote_app::Applications,
     sender: Option<RdpSender>,
     frames: Option<watch::Receiver<Option<Arc<RdpFrame>>>>,
-    images: Vec<render::TileImage>,
+    images: render::DesktopImages,
     image_size: (u16, u16),
     stale_desktop: bool,
     image_acknowledgement: Option<rustrdp::FrameToken>,
@@ -173,10 +173,9 @@ pub struct RdpView {
     capture_task: Option<Task<()>>,
     release_gesture: super::input_capture::release_gesture::ReleaseGesture,
     physical_modifiers: Modifiers,
-    physical_buttons: Vec<gpui::MouseButton>,
+    physical_buttons: Vec<RdpMouseButton>,
     pressed_keys: BTreeSet<u16>,
     pressed_buttons: Vec<RdpMouseButton>,
-    last_pointer: (u16, u16),
     wheel_remainder: (f32, f32),
     preedit: String,
     preedit_selection: Range<usize>,
@@ -338,7 +337,7 @@ impl RdpView {
             applications: remote_app::Applications::default(),
             sender: None,
             frames: None,
-            images: Vec::new(),
+            images: render::DesktopImages::default(),
             image_size: (0, 0),
             stale_desktop: false,
             image_acknowledgement: None,
@@ -392,7 +391,6 @@ impl RdpView {
             physical_buttons: Vec::new(),
             pressed_keys: BTreeSet::new(),
             pressed_buttons: Vec::new(),
-            last_pointer: (0, 0),
             wheel_remainder: (0., 0.),
             preedit: String::new(),
             preedit_selection: 0..0,

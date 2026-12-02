@@ -1,4 +1,5 @@
 use crate::{Error, Limits, Result, wire::Reader};
+use std::ops::Range;
 
 use super::{PointerKind, bitmap};
 
@@ -10,7 +11,8 @@ pub struct Shape {
     pub(super) height: usize,
     pixels: Vec<Pixel>,
     alpha: bool,
-    requires_background: bool,
+    background_bounds: Option<(Range<u16>, Range<u16>)>,
+    monochrome: bool,
 }
 
 struct Pixel {
@@ -115,7 +117,8 @@ impl Shape {
             return Err(Error::Invalid("trailing pointer data"));
         }
         let alpha = depth == 32;
-        let mut requires_background = false;
+        let mut background_bounds = None;
+        let mut monochrome = !alpha;
         let mut pixels = Vec::with_capacity(pixel_count);
         for y in 0..height {
             // Monochrome pointers use the T.128 top-down representation.
@@ -146,7 +149,15 @@ impl Shape {
                 };
                 let and = !and.is_empty() && bit(&and[row * and_stride..(row + 1) * and_stride], x);
                 let pixel = Pixel { color, and };
-                requires_background |= and && pixel.uses_mask(alpha) && color[..3] != [0; 3];
+                if and && pixel.uses_mask(alpha) && color[..3] != [0; 3] {
+                    let (x, y) = (x as u16, y as u16);
+                    let (columns, rows) =
+                        background_bounds.get_or_insert_with(|| (x..x + 1, y..y + 1));
+                    columns.start = columns.start.min(x);
+                    columns.end = columns.end.max(x + 1);
+                    rows.end = y + 1;
+                }
+                monochrome &= matches!(color, [0, 0, 0, _] | [255, 255, 255, _]);
                 pixels.push(pixel);
             }
         }
@@ -159,7 +170,8 @@ impl Shape {
                 height,
                 pixels,
                 alpha,
-                requires_background,
+                background_bounds,
+                monochrome,
             },
         ))
     }
@@ -182,7 +194,21 @@ impl Shape {
     /// Ordinary alpha, opaque and transparent pointers can be cached independently
     /// of the desktop contents and pointer position.
     pub fn requires_background(&self) -> bool {
-        self.requires_background
+        self.background_bounds.is_some()
+    }
+
+    /// Cursor-relative columns and rows enclosing all pixels that sample the desktop.
+    pub fn background_bounds(&self) -> Option<(Range<u16>, Range<u16>)> {
+        self.background_bounds.clone()
+    }
+
+    /// Top-down (AND, XOR) bits for a legacy black-and-white mask pointer.
+    pub fn monochrome_masks(&self) -> Option<impl Iterator<Item = (bool, bool)> + '_> {
+        self.monochrome.then(|| {
+            self.pixels
+                .iter()
+                .map(|pixel| (pixel.and, pixel.color[0] == 255))
+        })
     }
 
     /// Render a top-down, straight-alpha BGRA overlay. Only pixels whose AND/XOR
@@ -293,6 +319,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_monochrome_masks_reproduce_all_four_operations() {
+        let mut data = Vec::new();
+        for field in [1u16, 0, 2, 1, 3, 2, 4, 4] {
+            data.extend(field.to_le_bytes());
+        }
+        // Top row black, white, invert; bottom row transparent, invert, white.
+        data.extend([0x60, 0, 0x60, 0, 0x20, 0, 0xc0, 0]);
+        let (_, shape) =
+            Shape::decode(PointerKind::New, &data, Limits::default(), &[[0; 4]; 256]).unwrap();
+        assert!(shape.requires_background());
+        assert_eq!(shape.background_bounds(), Some((1..3, 0..2)));
+        let masks: Vec<_> = shape
+            .monochrome_masks()
+            .expect("native invert cursor")
+            .collect();
+        assert_eq!(
+            masks,
+            [
+                (false, false),
+                (false, true),
+                (true, true),
+                (true, false),
+                (true, true),
+                (false, true)
+            ]
+        );
+        for background in [[14, 32, 81, 255], [201, 6, 42, 255]] {
+            let mut expected = background.repeat(6);
+            shape.composite(&mut expected).unwrap();
+            for ((and, xor), result) in masks.iter().copied().zip(expected.as_chunks::<4>().0) {
+                for channel in 0..3 {
+                    assert_eq!(
+                        result[channel],
+                        (if and { background[channel] } else { 0 }) ^ (if xor { 255 } else { 0 })
+                    );
+                }
+            }
+        }
+        assert!(
+            decoded_pixel(false, true, [127, 0, 0, 255])
+                .monochrome_masks()
+                .is_none()
+        );
+        assert!(
+            decoded_pixel(true, false, [255, 255, 255, 128])
+                .monochrome_masks()
+                .is_none()
+        );
+    }
+
     fn over(pixel: [u8; 4], background: [u8; 4]) -> [u8; 4] {
         let alpha = u32::from(pixel[3]);
         let mut result = background;
@@ -322,6 +399,7 @@ mod tests {
             [0xf0, 0x0f, 0x55, 255]
         });
         assert_eq!(samples, [(1, 0)]);
+        assert_eq!(shape.background_bounds(), Some((1..2, 0..1)));
         assert_eq!(
             pixels,
             [1, 2, 3, 255, 0x0f, 0, 0xd5, 255, 0, 0, 0, 0, 7, 8, 9, 255]
@@ -339,6 +417,7 @@ mod tests {
         ] {
             let shape = decoded_pixel(alpha, and, color);
             assert!(!shape.requires_background());
+            assert_eq!(shape.background_bounds(), None);
             let captured = [10, 30, 50, 255];
             let displayed = [200, 160, 100, 255];
             let mut flattened = captured;

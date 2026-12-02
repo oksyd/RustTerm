@@ -41,8 +41,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         let duration = Duration::from_secs(config.timeout_secs);
         let frame_interval = Duration::from_secs(1) / u32::from(config.max_fps);
         let clipboard_revision = 0;
-        let separate_pointer = config.remote_app.is_none();
-        if separate_pointer {
+        if frame_snapshot.separate_pointer() {
             pointer.send_replace(Some(session.graphics().pointer()));
         }
         framed.set_stage(ConnectionStage::Session);
@@ -147,7 +146,6 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
                 frames,
                 pointer,
                 presentation,
-                separate_pointer,
             },
             clipboard: Clipboard {
                 revision: clipboard_revision,

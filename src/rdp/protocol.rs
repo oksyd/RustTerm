@@ -671,17 +671,20 @@ pub(super) fn encode_input<T: Default>(
     encode: impl FnOnce(Input) -> rustrdp::Result<T>,
 ) -> rustrdp::Result<T> {
     let input = input(command)?;
-    let horizontal_wheel = matches!(
+    let optional_mouse = matches!(
         input,
         Input::Wheel {
             horizontal: true,
             ..
+        } | Input::MouseButton {
+            button: MouseButton::Back | MouseButton::Forward,
+            ..
         }
     );
     match encode(input) {
-        // A touchpad can report both axes in one gesture. When horizontal
-        // wheel support was not negotiated, only its vertical part applies.
-        Err(rustrdp::Error::Unsupported(_)) if horizontal_wheel => Ok(T::default()),
+        // Mouse extensions are negotiated independently. Ignore unsupported
+        // hardware events and keep delivering the rest of the gesture.
+        Err(rustrdp::Error::Unsupported(_)) if optional_mouse => Ok(T::default()),
         result => result,
     }
 }
@@ -814,6 +817,42 @@ mod tests {
             RdpCommand::SetAudioMuted(true),
         ] {
             assert!(matches!(input(command), Err(rustrdp::Error::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn navigation_buttons_follow_the_servers_extended_mouse_capability() {
+        for supported in [true, false] {
+            let mut wire =
+                include_bytes!("../../crates/rustrdp/examples/fixtures/server.rdp").to_vec();
+            let cap = wire
+                .windows(6)
+                .position(|w| w == [13, 0, 88, 0, 0x35, 1])
+                .unwrap();
+            if !supported {
+                wire[cap + 4] &= !4; // INPUT_FLAG_MOUSEX
+            }
+            let (session, _) = crate::rdp::input_worker::session_from_fixture(&wire);
+            assert_eq!(session.info().mouse_extended(), supported);
+            session.resume_input();
+            let encoder = session.input_controller();
+            for (button, flag) in [(RdpMouseButton::Back, 1), (RdpMouseButton::Forward, 2)] {
+                for pressed in [true, false] {
+                    let command = RdpCommand::MouseButton {
+                        button,
+                        pressed,
+                        x: 0,
+                        y: 0,
+                    };
+                    let batch = encode_input(command, |input| encoder.encode(input)).unwrap();
+                    let down = if pressed { 0x80 } else { 0 };
+                    assert_eq!(
+                        batch.map(|batch| batch.packets),
+                        supported.then(|| vec![vec![4, 9, 0x40, flag, down, 0, 0, 0, 0]])
+                    );
+                }
+            }
+            assert!(session.is_active());
         }
     }
 

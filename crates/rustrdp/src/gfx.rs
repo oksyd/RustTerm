@@ -118,9 +118,14 @@ struct Surface {
     width: u16,
     height: u16,
     pixels: Vec<u8>,
-    origin: Option<(usize, usize)>,
+    mapping: Option<OutputMapping>,
     damage: DamageRegions,
     codecs: codecs::Codecs,
+}
+
+struct OutputMapping {
+    origin: (usize, usize),
+    pending: bool,
 }
 
 impl Surface {
@@ -151,17 +156,21 @@ impl Surface {
         let source_start = usize::from(source.top) * stride + usize::from(source.left) * 4;
         let destination_start =
             usize::from(destination.top) * stride + usize::from(destination.left) * 4;
-        let copy_row = |row: usize| {
+        let mut copy = |row: usize, bytes: usize| {
+            #[cfg(test)]
+            tests::COPY_SPANS.set(tests::COPY_SPANS.get() + 1);
             let start = source_start + row * stride;
             self.pixels
-                .copy_within(start..start + row_bytes, destination_start + row * stride);
+                .copy_within(start..start + bytes, destination_start + row * stride);
         };
         let rows = 0..source.height();
         // SRCCOPY must read the original pixels, including when both rectangles overlap.
-        if destination.top > source.top {
-            rows.rev().for_each(copy_row);
+        if row_bytes == stride {
+            copy(0, rows.len() * stride);
+        } else if destination.top > source.top {
+            rows.rev().for_each(|row| copy(row, row_bytes));
         } else {
-            rows.for_each(copy_row);
+            rows.for_each(|row| copy(row, row_bytes));
         }
         self.dirty(destination);
     }
@@ -347,6 +356,11 @@ impl Gfx {
                 return Err(Error::Invalid("graphics PDU header"));
             }
             let mut body = Reader::new(reader.take(length - 8)?);
+            // MS-RDPEGFX 2.2.1.5 and 3.1.5.1: skip unknown command IDs at
+            // their PDU boundary. Defined commands still require negotiation.
+            if !matches!(kind, 0x0001..=0x0013 | 0x0015..=0x0018) {
+                continue;
+            }
             if self.version.is_none() && kind != 0x13 {
                 return Err(Error::Invalid("graphics before capabilities"));
             }
@@ -410,10 +424,19 @@ impl Gfx {
                     }
                     body.skip(monitors as usize * 20)?;
                     body.skip(body.remaining_len())?;
-                    graphics.resize_output(width, height)?;
-                    output_changed = true;
-                    for surface in self.surfaces.values_mut() {
-                        surface.dirty(surface.bounds());
+                    if !self.reset || (width, height) != (graphics.width(), graphics.height()) {
+                        graphics.resize_output(width, height)?;
+                        output_changed = true;
+                    }
+                    // A reset specifies output dimensions, not drawing order. A
+                    // new output buffer (including after share reactivation) has
+                    // no presented mappings; an existing one retains its pixels.
+                    for (&id, surface) in &mut self.surfaces {
+                        if let Some(mapping) = &mut surface.mapping
+                            && !graphics.has_presented_surface(id)
+                        {
+                            mapping.pending = true;
+                        }
                     }
                     self.reset = true;
                     on_frame(FrameEvent::Reset { width, height }, graphics)?;
@@ -563,7 +586,7 @@ impl Gfx {
                             width,
                             height,
                             pixels,
-                            origin: None,
+                            mapping: None,
                             damage: DamageRegions::default(),
                             codecs: codecs::Codecs::default(),
                         },
@@ -611,8 +634,10 @@ impl Gfx {
                         .surfaces
                         .get_mut(&id)
                         .ok_or(Error::Invalid("graphics surface ID"))?;
-                    surface.origin = Some((x, y));
-                    surface.dirty(surface.bounds());
+                    surface.mapping = Some(OutputMapping {
+                        origin: (x, y),
+                        pending: true,
+                    });
                 }
                 17 => {
                     if body.u16_le()? != 0 {
@@ -683,12 +708,15 @@ impl Gfx {
     fn compose(&mut self, graphics: &mut Graphics) -> bool {
         let mut changed = false;
         for (&id, surface) in &mut self.surfaces {
-            if let Some(origin) = surface.origin {
+            if let Some(mapping) = &mut surface.mapping
+                && (std::mem::take(&mut mapping.pending) || !surface.damage.regions().is_empty())
+            {
+                let origin = mapping.origin;
                 changed |= graphics.compose(
                     id,
                     &surface.pixels,
                     surface.bounds(),
-                    surface.damage.regions(),
+                    &mut surface.damage,
                     origin,
                 );
             }

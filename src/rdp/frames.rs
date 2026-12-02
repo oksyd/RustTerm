@@ -87,6 +87,7 @@ pub(super) struct FrameSnapshot {
     size: (u16, u16),
     bits_per_pixel: u16,
     hide_local_pointer: bool,
+    separate_pointer: bool,
     tiles: Vec<Arc<RdpTile>>,
     copied: Vec<bool>,
     audit: Option<SnapshotAudit>,
@@ -100,6 +101,15 @@ pub(super) struct SnapshotAudit {
 }
 
 impl FrameSnapshot {
+    pub fn separate_pointer(&self) -> bool {
+        self.separate_pointer
+    }
+
+    pub fn with_separate_pointer(mut self, enabled: bool) -> Self {
+        self.separate_pointer = enabled;
+        self
+    }
+
     pub fn with_audit(enabled: bool) -> Self {
         Self {
             audit: enabled.then(SnapshotAudit::default),
@@ -177,7 +187,10 @@ impl FrameSnapshot {
 
     fn update_metadata(&mut self, graphics: &rustrdp::graphics::Graphics, depth: u16) -> bool {
         let hide = graphics.hide_local_pointer();
-        let changed = self.bits_per_pixel != depth || self.hide_local_pointer != hide;
+        // Desktop pointer updates reach the UI independently. Keep the latest
+        // value in published frames for consumers attaching before that update.
+        let changed = self.bits_per_pixel != depth
+            || (!self.separate_pointer && self.hide_local_pointer != hide);
         self.bits_per_pixel = depth;
         self.hide_local_pointer = hide;
         changed

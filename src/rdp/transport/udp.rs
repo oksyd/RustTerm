@@ -282,29 +282,15 @@ async fn drive(
                 Err(error) => return Err(io::Error::other(error)),
             }
         }
-        // Bound each turn so a busy graphics stream cannot monopolize the runtime.
-        let mut burst = 0;
-        while burst < 32 {
-            let Some(packet) = connection.poll_transmit(now) else {
-                break;
-            };
-            socket.send(&packet).await?;
-            burst += 1;
-        }
-        let mut released_data = false;
-        // Space for one datagram must still be available when releasing each
-        // event. One arriving packet can make several reordered packets ready.
+        // Stage deliverable bytes before sending their ACK so the peer sees the
+        // available receive window in that same packet. A reordered burst can
+        // release several events; leave room for one datagram before each poll.
         while buffered <= receive_watermark
             && let Some(event) = connection.poll_event()
         {
             match event {
-                Event::Connected => {
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(());
-                    }
-                }
+                Event::Connected => {}
                 Event::Data(data) => {
-                    released_data = true;
                     buffered = buffered
                         .checked_add(data.len())
                         .ok_or_else(|| io::Error::other("UDP receive limit"))?;
@@ -318,19 +304,28 @@ async fn drive(
                 Event::Closed => break,
             }
         }
+        // Bound each turn so a busy graphics stream cannot monopolize the runtime.
+        let mut burst = 0;
+        while burst < 32 {
+            let Some(packet) = connection.poll_transmit(now) else {
+                break;
+            };
+            socket.send(&packet).await?;
+            burst += 1;
+        }
         if connection.is_closed() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "RDP UDP peer closed",
             ));
         }
+        if connection.is_established()
+            && let Some(ready) = ready.take()
+        {
+            let _ = ready.send(());
+        }
         if burst == 32 {
             tokio::task::yield_now().await;
-            continue;
-        }
-        if released_data {
-            // Draining data opens the receive window; publish its ACK before
-            // sleeping, or a peer that saw a zero window cannot resume sending.
             continue;
         }
         let deadline = started + Duration::from_millis(connection.next_deadline());
@@ -369,7 +364,7 @@ async fn drive(
 mod tests {
     use super::*;
 
-    async fn reliable_pair(pipe_capacity: usize) -> (ReliableStream, UdpSocket) {
+    async fn reliable_pair(pipe_capacity: usize, version: u16) -> (ReliableStream, UdpSocket) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(peer.local_addr().unwrap()).await.unwrap();
@@ -380,20 +375,17 @@ mod tests {
             Config {
                 mode: Mode::Reliable,
                 initial_sequence: 10,
-                cookie_hash: None,
+                cookie_hash: Some([7; 32]),
             },
             0,
         );
         connection.poll_transmit(0).unwrap();
-        // Legacy SYN-ACK with a closed outbound window and server ISN 100.
-        connection
-            .receive(
-                &[
-                    0, 0, 0, 10, 0, 0, 0x10, 5, 0, 0, 0, 100, 4, 0xd0, 4, 0xd0, 0, 1, 0, 2,
-                ],
-                0,
-            )
-            .unwrap();
+        // SYN-ACK with a closed outbound window and server ISN 100.
+        let mut ack = vec![
+            0, 0, 0, 10, 0, 0, 0x10, 5, 0, 0, 0, 100, 4, 0xd0, 4, 0xd0, 0, 1,
+        ];
+        ack.extend(version.to_be_bytes());
+        connection.receive(&ack, 0).unwrap();
         let driver = tokio::spawn(async move {
             drive(socket, pipe, connection, ready, 65536).await.unwrap();
         });
@@ -420,9 +412,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn immediately_deliverable_data_uses_one_ack_with_the_available_window() {
+        timeout(Duration::from_secs(2), async {
+            for version in [2, 0x0101] {
+                let (mut app, peer) = reliable_pair(4096, version).await;
+                let mut packet = [0; 2048];
+                if version == 2 {
+                    peer.recv(&mut packet).await.unwrap(); // final handshake ACK
+                }
+                let mut windows = Vec::new();
+                for channel in [1, 2u8] {
+                    let coded = 100 + channel;
+                    let data = if version == 2 {
+                        source_packet(u32::from(coded), &[channel])
+                    } else {
+                        vec![channel, 4, 0x80, coded, 0, channel, 0, 0xe0]
+                    };
+                    peer.send(&data).await.unwrap();
+                    let mut byte = [0];
+                    app.read_exact(&mut byte).await.unwrap();
+                    assert_eq!(byte, [channel]);
+                    peer.recv(&mut packet).await.unwrap();
+                    // A stale second ACK would precede the next source's ACK.
+                    if version == 2 {
+                        assert_eq!(&packet[..4], &u32::from(coded).to_be_bytes());
+                        windows.push(u16::from_be_bytes([packet[4], packet[5]]));
+                    } else {
+                        assert_eq!(packet[1] & 1, 1); // cumulative ACK
+                        assert_eq!(u16::from_le_bytes([packet[3], packet[4]]), u16::from(coded));
+                        windows.push(1u16 << (packet[2] >> 4));
+                    }
+                }
+                assert_eq!(windows, [256, 256]);
+            }
+        })
+        .await
+        .expect("each delivered source must receive its own acknowledgment");
+    }
+
+    #[tokio::test]
     async fn stalled_reader_does_not_block_peer_window_updates_or_reverse_traffic() {
         timeout(Duration::from_secs(2), async {
-            let (mut app, peer) = reliable_pair(1).await;
+            let (mut app, peer) = reliable_pair(1, 2).await;
             // Two bytes fill the application pipe and leave a byte pending.
             peer.send(&source_packet(101, b"AB")).await.unwrap();
             wait_for_ack(&peer, 101).await;
@@ -449,7 +480,7 @@ mod tests {
     #[tokio::test]
     async fn reordered_burst_larger_than_the_staging_buffer_is_delivered_in_order() {
         timeout(Duration::from_secs(2), async {
-            let (mut app, peer) = reliable_pair(2048).await;
+            let (mut app, peer) = reliable_pair(2048, 2).await;
             // Hold back the first of 65 KiB so the engine releases it all at once.
             for sequence in 102..=165 {
                 peer.send(&source_packet(sequence, &[sequence as u8; 1024]))

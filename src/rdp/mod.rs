@@ -275,6 +275,7 @@ pub struct RdpFrame {
 }
 
 /// An immutable desktop region containing packed, top-down BGRA8 pixels.
+#[derive(Clone)]
 pub struct RdpTile {
     pub x: u16,
     pub y: u16,

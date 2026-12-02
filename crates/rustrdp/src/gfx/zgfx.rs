@@ -27,7 +27,7 @@ impl Decoder {
         let output = match reader.u8()? {
             0xe0 => {
                 let mut output = Cow::Borrowed(&[][..]);
-                self.segment(reader.remaining(), &mut output, limit)?;
+                self.segment(reader.remaining(), &mut output, limit.min(SEGMENT_BYTES))?;
                 output
             }
             0xe1 => {
@@ -70,7 +70,7 @@ impl Decoder {
                 return Ok(());
             }
             let output = output.to_mut();
-            grow(output, bytes.len(), ceiling)?;
+            grow(output, bytes.len(), ceiling, limit)?;
             output.extend_from_slice(bytes);
             return Ok(());
         }
@@ -79,13 +79,13 @@ impl Decoder {
         while bits.position != bits.end {
             match bits.token()? {
                 Token::Literal(value) => {
-                    grow(output, 1, ceiling)?;
+                    grow(output, 1, ceiling, limit)?;
                     output.push(value);
                 }
                 Token::Distance(0) => {
                     let count = bits.read(15)? as usize;
                     let raw = bits.aligned_bytes(count)?;
-                    grow(output, count, ceiling)?;
+                    grow(output, count, ceiling, limit)?;
                     output.extend_from_slice(raw);
                 }
                 Token::Distance(distance) => {
@@ -95,7 +95,7 @@ impl Decoder {
                     {
                         return Err(Error::Invalid("ZGFX match distance"));
                     }
-                    grow(output, length, ceiling)?;
+                    grow(output, length, ceiling, limit)?;
                     self.copy_match(output, distance, length);
                 }
             }
@@ -152,17 +152,30 @@ impl Decoder {
     }
 }
 
-fn grow(output: &mut Vec<u8>, additional: usize, limit: usize) -> Result<()> {
+fn grow(
+    output: &mut Vec<u8>,
+    additional: usize,
+    segment_end: usize,
+    message_limit: usize,
+) -> Result<()> {
     let required = output
         .len()
         .checked_add(additional)
         .ok_or(Error::Limit("ZGFX expansion"))?;
-    if required > limit {
+    if required > segment_end {
         return Err(Error::Limit("ZGFX expansion"));
     }
     if required > output.capacity() {
-        let capacity = required.max(output.capacity().saturating_mul(2)).min(limit);
-        output.reserve_exact(capacity - output.len());
+        // The segment limit bounds decoded bytes. Capacity can serve later
+        // segments in the same message without reallocating at each boundary.
+        let capacity = required
+            .max(output.capacity().saturating_mul(2))
+            .min(message_limit);
+        output
+            .try_reserve_exact(capacity - output.len())
+            .map_err(|_| Error::Limit("ZGFX output allocation"))?;
+        #[cfg(test)]
+        tests::OUTPUT_GROWTHS.update(|growths| growths + 1);
     }
     Ok(())
 }

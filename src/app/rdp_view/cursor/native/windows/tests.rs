@@ -1,6 +1,6 @@
 use super::*;
 use windows_sys::Win32::{
-    Graphics::Gdi::{CreateCompatibleDC, DeleteDC, SelectObject},
+    Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GdiFlush, SelectObject},
     UI::{
         Shell::GetWindowSubclass,
         WindowsAndMessaging::{
@@ -99,9 +99,12 @@ fn draw(image: &NativeImage) -> Vec<u8> {
         assert!(!dc.is_null());
         let previous = SelectObject(dc, bitmap.0);
         let drawn = DrawIconEx(dc, 0, 0, image.0, 3, 2, 0, ptr::null_mut(), DI_NORMAL);
+        // Finish GDI drawing before reading the DIB pixels directly.
+        let flushed = GdiFlush();
         SelectObject(dc, previous);
         DeleteDC(dc);
         assert_ne!(drawn, 0);
+        assert_ne!(flushed, 0);
         pixels.to_vec()
     }
 }
@@ -135,6 +138,38 @@ fn native_bitmap_preserves_hotspot_alpha_transparency_and_row_order() {
     let drawn = draw(&NativeImage::new(&transparent).unwrap());
     for pixel in drawn.as_chunks::<4>().0 {
         assert_eq!(&pixel[..3], &[40, 60, 80]);
+    }
+}
+
+#[test]
+fn native_monochrome_inverts_the_actual_destination_and_preserves_hotspot() {
+    let geometry = Geometry::scaled((3, 2), (2, 1), (1., 1.), 1., false).unwrap();
+    let masks = [
+        (false, false),
+        (false, true),
+        (true, true),
+        (true, false),
+        (true, true),
+        (false, true),
+    ];
+    let bitmap = crate::app::rdp_view::cursor::native::monochrome_bitmap((3, 2), geometry, &masks);
+    let native = NativeImage::monochrome(geometry, &bitmap).unwrap();
+    let mut info = ICONINFO::default();
+    assert_ne!(unsafe { GetIconInfo(native.0, &mut info) }, 0);
+    let _mask = Bitmap(info.hbmMask);
+    let color = Bitmap(info.hbmColor);
+    assert!(color.0.is_null());
+    assert_eq!((info.fIcon, info.xHotspot, info.yHotspot), (0, 2, 1));
+    let drawn = draw(&native);
+    for (pixel, expected) in drawn.as_chunks::<4>().0.iter().zip([
+        [0, 0, 0],
+        [255; 3],
+        [215, 195, 175],
+        [40, 60, 80],
+        [215, 195, 175],
+        [255; 3],
+    ]) {
+        assert_eq!(pixel[..3], expected);
     }
 }
 

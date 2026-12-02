@@ -74,6 +74,14 @@ struct Underlay {
     pixels: Vec<u8>,
 }
 
+#[cfg(feature = "graphics")]
+struct PresentedSurface {
+    id: u16,
+    output: crate::gfx::Rect,
+    // Surface-local pixels subsequently overwritten on the desktop.
+    overwritten: DamageRegions,
+}
+
 /// A top-down, packed BGRA desktop, with optional software pointer composition.
 ///
 /// Obtain this read-only view from [`crate::Session::graphics`]. Its dimensions
@@ -90,7 +98,7 @@ pub struct Graphics {
     palette: [[u8; 4]; 256],
     indices: Option<Vec<u16>>,
     #[cfg(feature = "graphics")]
-    synced_surfaces: Vec<(u16, crate::gfx::Rect)>,
+    presented_surfaces: Vec<PresentedSurface>,
     #[cfg(all(test, feature = "graphics"))]
     pub(crate) composed_pixels: usize,
     pointer: Pointer,
@@ -115,7 +123,7 @@ impl Graphics {
             palette: [[0, 0, 0, 255]; 256],
             indices: None,
             #[cfg(feature = "graphics")]
-            synced_surfaces: Vec::new(),
+            presented_surfaces: Vec::new(),
             #[cfg(all(test, feature = "graphics"))]
             composed_pixels: 0,
             pointer: Pointer::Default,
@@ -138,7 +146,7 @@ impl Graphics {
         self.damage = DamageRegions::desktop(width, height);
         self.indices = None;
         #[cfg(feature = "graphics")]
-        self.synced_surfaces.clear();
+        self.presented_surfaces.clear();
         self.underlay.pixels.clear();
         if self.pointer_x >= width || self.pointer_y >= height {
             self.pointer_position_revision = self.pointer_position_revision.wrapping_add(1);
@@ -250,8 +258,31 @@ impl Graphics {
     }
 
     #[cfg(feature = "graphics")]
+    pub(crate) fn has_presented_surface(&self, id: u16) -> bool {
+        self.presented_surfaces
+            .iter()
+            .any(|surface| surface.id == id)
+    }
+
+    #[cfg(feature = "graphics")]
     pub(crate) fn forget_surface(&mut self, id: u16) {
-        self.synced_surfaces.retain(|(other, _)| *other != id);
+        self.presented_surfaces.retain(|surface| surface.id != id);
+    }
+
+    #[cfg(feature = "graphics")]
+    fn record_overwrite(&mut self, area: Damage, source: Option<u16>) {
+        let rect = crate::gfx::Rect::from(area);
+        for surface in &mut self.presented_surfaces {
+            if Some(surface.id) != source
+                && let Some(overlap) = surface.output.intersect(rect)
+            {
+                surface.overwritten.add(Damage {
+                    x: overlap.left - surface.output.left,
+                    y: overlap.top - surface.output.top,
+                    ..Damage::from(overlap)
+                });
+            }
+        }
     }
 
     #[cfg(feature = "graphics")]
@@ -260,13 +291,11 @@ impl Graphics {
         id: u16,
         pixels: &[u8],
         bounds: crate::gfx::Rect,
-        regions: &[Damage],
+        damage: &mut DamageRegions,
         origin: (usize, usize),
     ) -> bool {
-        if regions.is_empty()
-            || origin.0 >= usize::from(self.width)
-            || origin.1 >= usize::from(self.height)
-        {
+        if origin.0 >= usize::from(self.width) || origin.1 >= usize::from(self.height) {
+            self.forget_surface(id);
             return false;
         }
         let (left, top) = (origin.0 as u16, origin.1 as u16);
@@ -281,15 +310,26 @@ impl Graphics {
             right: left + visible.right,
             bottom: top + visible.bottom,
         };
-        // Sparse copying is equivalent to presenting the complete surface only
-        // while its mapping still contains that surface's preceding image.
+        // MS-RDPEGFX 3.3.5.12 requires the complete mapped image at END.
+        // Restore its overwritten pixels along with the new drawing orders.
         let full = Damage::from(bounds);
-        let regions = if self.synced_surfaces.contains(&(id, mapping)) {
-            regions
+        let regions = if let Some(surface) = self
+            .presented_surfaces
+            .iter_mut()
+            .find(|surface| surface.id == id && surface.output == mapping)
+        {
+            for &rect in surface.overwritten.regions() {
+                damage.add(rect);
+            }
+            surface.overwritten.clear();
+            damage.regions()
         } else {
-            self.synced_surfaces
-                .retain(|(other, rect)| *other != id && rect.intersect(mapping).is_none());
-            self.synced_surfaces.push((id, mapping));
+            self.forget_surface(id);
+            self.presented_surfaces.push(PresentedSurface {
+                id,
+                output: mapping,
+                overwritten: DamageRegions::default(),
+            });
             std::slice::from_ref(&full)
         };
         let mut regions = regions
@@ -329,7 +369,13 @@ impl Graphics {
                     indices[destination..destination + width].fill(256);
                 }
             }
-            self.mark_damage(x, y, width, height);
+            let area = Damage {
+                x: x as u16,
+                y: y as u16,
+                ..Damage::from(rect)
+            };
+            self.record_overwrite(area, Some(id));
+            self.damage.add(area);
         }
         self.draw_pointer();
         true
@@ -385,12 +431,18 @@ impl Graphics {
                     &self.palette,
                 );
             }
-            self.mark_damage(image.left, image.top, width, height);
+            let area = Damage {
+                x: image.left as u16,
+                y: image.top as u16,
+                width: width as u16,
+                height: height as u16,
+            };
+            #[cfg(feature = "graphics")]
+            self.record_overwrite(area, None);
+            self.damage.add(area);
             changed = true;
         }
         if changed {
-            #[cfg(feature = "graphics")]
-            self.synced_surfaces.clear();
             self.draw_pointer();
         }
         changed
@@ -411,36 +463,67 @@ impl Graphics {
         if !input.is_empty() {
             return Err(Error::Invalid("trailing palette data"));
         }
-        let mut palette_changed = false;
-        for (target, rgb) in self
+        // Index 256 denotes a direct-color pixel and never changes with the palette.
+        let mut changed_entries = [false; 257];
+        for (i, (target, rgb)) in self
             .palette
             .iter_mut()
             .zip(entries.as_chunks::<3>().0.iter())
+            .enumerate()
         {
             let color = [rgb[2], rgb[1], rgb[0], 255];
-            palette_changed |= *target != color;
+            changed_entries[i] = *target != color;
             *target = color;
         }
-        if !palette_changed || self.indices.is_none() {
+        let Some(indices) = &self.indices else {
+            return Ok(false);
+        };
+        if !changed_entries.contains(&true) {
             return Ok(false);
         }
-        self.restore_pointer();
+        let width = usize::from(self.width);
+        let updated = |&index: &u16| changed_entries[usize::from(index)];
+        let cursor = &self.underlay;
+        let repaint_cursor = !cursor.pixels.is_empty()
+            && (0..cursor.pixels.len() / (4 * cursor.width)).any(|y| {
+                let start = (cursor.top + y) * width + cursor.left;
+                indices[start..start + cursor.width].iter().any(updated)
+            });
+        if repaint_cursor {
+            self.restore_pointer();
+        }
         let mut changed = false;
         if let Some(indices) = &self.indices {
-            for (&index, target) in indices
-                .iter()
-                .zip(self.pixels.as_chunks_mut::<4>().0.iter_mut())
+            for (y, (indices, pixels)) in indices
+                .chunks_exact(width)
+                .zip(self.pixels.as_chunks_mut::<4>().0.chunks_exact_mut(width))
+                .enumerate()
             {
-                if index < 256 && *target != self.palette[usize::from(index)] {
-                    *target = self.palette[usize::from(index)];
+                let mut left = width;
+                let mut end = 0;
+                for (x, &index) in indices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, index)| updated(index))
+                {
+                    pixels[x] = self.palette[usize::from(index)];
+                    left = left.min(x);
+                    end = x + 1;
+                }
+                if end > left {
+                    self.damage.add(Damage {
+                        x: left as u16,
+                        y: y as u16,
+                        width: (end - left) as u16,
+                        height: 1,
+                    });
                     changed = true;
                 }
             }
         }
-        if changed {
-            self.mark_damage(0, 0, usize::from(self.width), usize::from(self.height));
+        if repaint_cursor {
+            self.draw_pointer();
         }
-        self.draw_pointer();
         Ok(changed)
     }
 
@@ -851,6 +934,52 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(graphics.take_damage(), None);
+    }
+
+    #[test]
+    fn palette_updates_redraw_only_visible_indexed_colors_and_their_cursor_underlay() {
+        let mut graphics = Graphics::new(320, 200, Limits::default()).unwrap();
+        graphics
+            .bitmap_update(&bitmap(200, 120, 3, 1, 8, 0, &[1, 2, 1, 0]))
+            .unwrap();
+        graphics
+            .bitmap_update(&bitmap(202, 120, 1, 1, 24, 0, &[9, 8, 7, 0]))
+            .unwrap();
+        graphics
+            .pointer_update(PointerKind::Color, &color_pointer(0, 1, &[255; 4], &[0, 0]))
+            .unwrap();
+        graphics.take_damage();
+
+        // A complete TS_UPDATE_PALETTE_DATA changes only entry 1.
+        let mut update = vec![2, 0, 0, 0, 0, 1, 0, 0];
+        update.resize(8 + 256 * 3, 0);
+        update[11..14].copy_from_slice(&[1, 2, 3]);
+        assert!(graphics.palette_update(&update).unwrap());
+        let spot = Damage {
+            x: 200,
+            y: 120,
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(graphics.take_damage(), Some(spot));
+        let offset = (120 * 320 + 200) * 4;
+        assert_eq!(
+            &graphics.pixels()[offset..offset + 12],
+            &[3, 2, 1, 255, 0, 0, 0, 255, 9, 8, 7, 255]
+        );
+
+        graphics.move_pointer(200, 120).unwrap();
+        graphics.take_damage();
+        update[17] = 10; // Entry 3 is unused.
+        assert!(!graphics.palette_update(&update).unwrap());
+        assert_eq!(graphics.take_damage(), None);
+
+        update[11] = 20;
+        assert!(graphics.palette_update(&update).unwrap());
+        assert_eq!(graphics.take_damage(), Some(spot));
+        assert_eq!(&graphics.pixels()[offset..offset + 4], &[255; 4]);
+        graphics.move_pointer(0, 0).unwrap();
+        assert_eq!(&graphics.pixels()[offset..offset + 4], &[3, 2, 20, 255]);
     }
 
     #[test]

@@ -62,6 +62,29 @@ struct Sent {
     later_acked: usize,
 }
 
+#[derive(Default)]
+struct LossNotification {
+    latest_loss: Option<u64>,
+    acknowledged_loss: Option<u64>,
+    latest_cwr: Option<u64>,
+}
+
+impl LossNotification {
+    fn acknowledge(&mut self, coded: u64) {
+        if Some(coded) > self.latest_cwr {
+            self.latest_cwr = Some(coded);
+            self.acknowledged_loss = self.latest_loss;
+        }
+    }
+}
+
+#[derive(Default)]
+struct CongestionResponse {
+    reduced_at: Option<u64>,
+    cwr_source: Option<u64>,
+    pending: bool,
+}
+
 /// A bounded client-side UDP connection, independent of sockets and runtimes.
 pub struct Connection {
     config: Config,
@@ -99,7 +122,8 @@ pub struct Connection {
     last_receive: u64,
     last_send: u64,
     ack_pending: bool,
-    congestion_pending: bool,
+    congestion_response: CongestionResponse,
+    loss_notification: LossNotification,
     closed: bool,
 }
 
@@ -144,7 +168,8 @@ impl Connection {
             last_receive: now_ms,
             last_send: now_ms,
             ack_pending: false,
-            congestion_pending: false,
+            congestion_response: CongestionResponse::default(),
+            loss_notification: LossNotification::default(),
             closed: false,
         }
     }
@@ -234,6 +259,8 @@ impl Connection {
                     // not the legacy SYN ISN, establishes the peer's coded base.
                     self.code_floor = 1 << 16;
                     self.code_highest = 1 << 16;
+                } else {
+                    self.recovery.insert(u64::from(syn.initial), Vec::new());
                 }
                 self.receive_next = if syn.version == Version::V3 {
                     1
@@ -247,7 +274,6 @@ impl Connection {
                 };
                 self.receive_highest = self.receive_next - 1;
                 self.ack_floor = self.receive_highest;
-                self.recovery.insert(self.receive_highest, Vec::new());
                 self.sample_rtt(now_ms.saturating_sub(self.first_syn).max(1));
                 self.events.push_back(Event::Connected);
             }
@@ -285,8 +311,15 @@ impl Connection {
         self.peer_window = packet.window;
         self.last_receive = now_ms;
         self.acknowledge(&packet, now_ms);
-        if packet.congestion {
-            self.reduce_congestion();
+        if let Some(ack) = packet.congestion
+            && ack < self.next_source
+            && !self.congestion_response.pending
+            && self
+                .congestion_response
+                .cwr_source
+                .is_none_or(|source| ack >= source)
+        {
+            self.reduce_congestion(now_ms);
         }
         if let Some(reset) = packet.reset {
             if modern
@@ -340,6 +373,11 @@ impl Connection {
                 }
                 while self.code_received.len() > WINDOW {
                     self.code_received.pop_first();
+                }
+            } else {
+                self.code_highest = self.code_highest.max(source.coded);
+                if packet.congestion_reduced {
+                    self.loss_notification.acknowledge(source.coded);
                 }
             }
             if !packet.dummy {
@@ -413,7 +451,7 @@ impl Connection {
         if let Some(source) = retransmit {
             if self.config.mode == Mode::Lossy {
                 self.inflight.remove(&source);
-                self.reduce_congestion();
+                self.reduce_congestion(now_ms);
             } else {
                 let packet = self.inflight.get_mut(&source)?;
                 if packet.retries >= 5 {
@@ -424,7 +462,7 @@ impl Connection {
                 packet.later_acked = 0;
                 packet.last_sent = now_ms;
                 let bytes = packet.bytes.clone();
-                self.reduce_congestion();
+                self.reduce_congestion(now_ms);
                 return Some(self.source_packet(source, &bytes, now_ms));
             }
         }
@@ -527,29 +565,43 @@ impl Connection {
     }
 
     fn rto(&self, retries: u8) -> u64 {
-        let minimum = match self.version {
-            Some(Version::V1) => 500,
-            Some(Version::V2) => 300,
-            _ => 100,
-        };
-        let base = self
-            .srtt
-            .unwrap_or(500)
-            .saturating_add(self.variation.saturating_mul(4))
-            .max(minimum);
-        let base = if self.version == Some(Version::V3) {
-            base
+        let rtt = self.srtt.unwrap_or(500);
+        if self.version == Some(Version::V3) {
+            rtt.saturating_add(self.variation.saturating_mul(4))
+                .max(100)
+                .saturating_mul(1 << retries.min(4))
+                .min(8000)
         } else {
-            base.max(self.srtt.unwrap_or(500).saturating_mul(2))
-        };
-        base.saturating_mul(1u64 << retries.min(4)).min(8000)
+            // MS-RDPEUDP 3.1.6.1 and product behavior <10>.
+            let minimum = if self.version == Some(Version::V2) {
+                300
+            } else {
+                500
+            };
+            rtt.saturating_mul(2)
+                .max(minimum)
+                .saturating_mul(1 << retries.min(5))
+                .min(120_000)
+        }
     }
 
-    fn reduce_congestion(&mut self) {
+    fn reduce_congestion(&mut self, now_ms: u64) {
+        if self.version != Some(Version::V3) {
+            // MS-RDPEUDP 3.1.1.8: multiple losses in one RTT cause a single
+            // decrease, signaled by CWR on the next source packet.
+            if self
+                .congestion_response
+                .reduced_at
+                .is_some_and(|last| now_ms.saturating_sub(last) < self.srtt.unwrap_or(1))
+            {
+                return;
+            }
+            self.congestion_response.reduced_at = Some(now_ms);
+            self.congestion_response.pending = true;
+        }
         self.slow_start_threshold = (self.congestion_window / 2).max(2);
         self.congestion_window = self.slow_start_threshold;
         self.congestion_credit = 0;
-        self.congestion_pending = true;
     }
 
     fn acknowledge(&mut self, packet: &wire::Packet, now_ms: u64) {
@@ -583,7 +635,8 @@ impl Connection {
         let newest = completed.iter().copied().max();
         for source in completed {
             if let Some(sent) = self.inflight.remove(&source) {
-                if sent.retries == 0 {
+                // MS-RDPEUDP 2.2.2.1 excludes ACKDELAYED from network RTT samples.
+                if sent.retries == 0 && !packet.delayed_ack {
                     self.sample_rtt(now_ms.saturating_sub(sent.first_sent).max(1));
                 }
                 if self.congestion_window < self.slow_start_threshold {
@@ -617,7 +670,11 @@ impl Connection {
             return;
         }
         self.receive_highest = self.receive_highest.max(source);
-        self.recovery.insert(source, bytes.clone());
+        // MS-RDPEUDP2 uses coded sequence acknowledgments and retransmission.
+        // Only the legacy ACK vector and FEC decoder need source history.
+        if self.version != Some(Version::V3) {
+            self.recovery.insert(source, bytes.clone());
+        }
         self.received.insert(source, bytes);
         let lossy = self.config.mode == Mode::Lossy;
         let at_right_edge = source == self.receive_next.saturating_add(WINDOW as u64 - 1);
@@ -654,15 +711,23 @@ impl Connection {
         WINDOW.saturating_sub(self.received.len() + self.queued_data)
     }
 
-    fn legacy_header(&self, extra: u16) -> Vec<u8> {
+    fn legacy_header(&mut self, extra: u16) -> Vec<u8> {
         let mut runs = Vec::<u8>::new();
+        let mut later_received = 0;
         for offset in 0..WINDOW {
             let Some(sequence) = self.receive_highest.checked_sub(offset as u64) else {
                 break;
             };
             let state = if self.recovery.contains(sequence) {
+                later_received += 1;
                 0
             } else {
+                // MS-RDPEUDP 3.1.1.4.1 counts actual later sources, including
+                // across reordering. A single distant sequence proves no loss.
+                if later_received >= 3 {
+                    self.loss_notification.latest_loss =
+                        self.loss_notification.latest_loss.max(Some(sequence));
+                }
                 0xc0
             };
             if let Some(last) = runs.last_mut()
@@ -681,17 +746,10 @@ impl Connection {
         let mut data = Vec::with_capacity(8 + (runs.len() + 2).next_multiple_of(4));
         data.extend_from_slice(&(self.receive_highest as u32).to_be_bytes());
         data.extend_from_slice(&(self.free_window() as u16).to_be_bytes());
-        let missing = self.receive_highest >= self.receive_next + 3;
+        let notify_loss =
+            self.loss_notification.latest_loss > self.loss_notification.acknowledged_loss;
         data.extend_from_slice(
-            &(wire::ACK
-                | extra
-                | if missing { wire::CN } else { 0 }
-                | if self.congestion_pending {
-                    wire::CWR
-                } else {
-                    0
-                })
-            .to_be_bytes(),
+            &(wire::ACK | extra | if notify_loss { wire::CN } else { 0 }).to_be_bytes(),
         );
         data.extend_from_slice(&(runs.len() as u16).to_be_bytes());
         data.extend_from_slice(&runs);
@@ -792,7 +850,13 @@ impl Connection {
             data.extend_from_slice(bytes);
             wire::wrap_modern(&data)
         } else {
-            let mut data = self.legacy_header(wire::DATA | wire::AOA);
+            let cwr = if std::mem::take(&mut self.congestion_response.pending) {
+                self.congestion_response.cwr_source = Some(source);
+                wire::CWR
+            } else {
+                0
+            };
+            let mut data = self.legacy_header(wire::DATA | wire::AOA | cwr);
             self.append_aoa(&mut data);
             data.extend_from_slice(&(coded as u32).to_be_bytes());
             data.extend_from_slice(&(source as u32).to_be_bytes());
@@ -801,7 +865,6 @@ impl Connection {
         };
         self.ack_pending = false;
         self.code_ack_override = None;
-        self.congestion_pending = false;
         self.last_send = now_ms;
         packet
     }
@@ -812,6 +875,10 @@ mod tests {
     use super::*;
 
     fn established(version: Version) -> Connection {
+        established_after(version, 10)
+    }
+
+    fn established_after(version: Version, rtt_ms: u64) -> Connection {
         let mut connection = Connection::new(
             Config {
                 initial_sequence: 42,
@@ -830,13 +897,13 @@ mod tests {
             0, 0, 0, 42, 1, 0, 0x10, 5, 0, 0, 0, 100, 4, 0xd0, 4, 0xd0, 0, 1,
         ];
         ack.extend_from_slice(&version_bytes);
-        connection.receive(&ack, 10).unwrap();
+        connection.receive(&ack, rtt_ms).unwrap();
         assert_eq!(connection.poll_event(), Some(Event::Connected));
         if version == Version::V3 {
-            assert!(connection.poll_transmit(10).is_none());
+            assert!(connection.poll_transmit(rtt_ms).is_none());
         } else {
             assert_eq!(
-                connection.poll_transmit(10).unwrap(),
+                connection.poll_transmit(rtt_ms).unwrap(),
                 [0, 0, 0, 100, 1, 0, 0, 4, 0, 1, 0, 0]
             );
         }
@@ -861,6 +928,75 @@ mod tests {
             assert_eq!(connection.poll_event(), Some(Event::Data(vec![b'B'])));
             connection.receive(&source(101, b'A'), 22).unwrap();
             assert!(connection.poll_event().is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_congestion_requires_three_distinct_later_sources_and_clears_on_cwr() {
+        for version in [Version::V1, Version::V2] {
+            for mode in [Mode::Reliable, Mode::Lossy] {
+                let mut connection = established(version);
+                connection.config.mode = mode;
+                for (sequence, cwr, signal) in [
+                    (104, false, false),
+                    (104, false, false), // duplicate
+                    (105, false, false),
+                    (106, false, true), // sources 104, 105, 106 prove a loss
+                    (107, true, false), // the sender has already reduced its rate
+                    (109, false, false),
+                    (110, false, false),
+                    (111, false, true), // a new loss at 108
+                    (107, true, true),  // duplicate of the old CWR
+                    (108, false, true), // retain CN until the new CWR arrives
+                    (112, true, false),
+                ] {
+                    let mut data = source(sequence, b'A');
+                    if cwr {
+                        data[7] |= wire::CWR as u8;
+                    }
+                    connection.receive(&data, 20).unwrap();
+                    let ack = connection.poll_transmit(20).unwrap();
+                    assert_eq!(ack[7] & wire::CN as u8 != 0, signal, "source {sequence}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_cwr_prevents_repeated_throttling_for_the_same_congestion() {
+        for version in [Version::V1, Version::V2] {
+            for (feedback, clock, remaining, new_cwr) in
+                [(46, 350, 3, false), (47, 205, 4, false), (47, 350, 2, true)]
+            {
+                let mut connection = established_after(version, 100);
+                for _ in 0..4 {
+                    connection.send(b"warmup").unwrap();
+                    connection.poll_transmit(100).unwrap();
+                }
+                // Four successful sends grow the window to eight. A CN on
+                // that ACK drops it to four slots and requests CWR on source 47.
+                let ack = |source, count: u8| [0, 0, 0, source, 1, 0, 0, 0x24, 0, 1, count - 1, 0];
+                connection.receive(&ack(46, 4), 200).unwrap();
+                for _ in 0..8 {
+                    connection.send(b"data").unwrap();
+                }
+                let cwr = connection.poll_transmit(201).unwrap();
+                assert_ne!(cwr[7] & wire::CWR as u8, 0);
+                // An ACK predating the CWR stays stale even a full RTT later.
+                // A new ACK can reduce the window again only after one RTT.
+                connection.receive(&ack(feedback, 1), clock).unwrap();
+                let mut batch = Vec::new();
+                while let Some(packet) = connection.poll_transmit(clock) {
+                    batch.push(packet);
+                }
+                assert_eq!(batch.len(), remaining);
+                assert_eq!(batch[0][7] & wire::CWR as u8 != 0, new_cwr);
+                assert!(
+                    batch[1..]
+                        .iter()
+                        .all(|packet| packet[7] & wire::CWR as u8 == 0)
+                );
+            }
         }
     }
 
@@ -911,6 +1047,12 @@ mod tests {
             .unwrap();
         assert_eq!(connection.poll_event(), Some(Event::Data(vec![b'A'])));
         assert_eq!(connection.poll_event(), Some(Event::Data(vec![b'B'])));
+        for channel_sequence in [0, 1, 2] {
+            assert!(
+                !connection.recovery.contains(channel_sequence),
+                "UDP2 retained legacy FEC history for {channel_sequence}"
+            );
+        }
     }
 
     #[test]
@@ -1019,6 +1161,62 @@ mod tests {
                 .source
                 .unwrap();
             assert_eq!(source.source, expected);
+        }
+    }
+
+    #[test]
+    fn legacy_retransmits_at_twice_network_rtt_or_the_version_minimum() {
+        for (version, rtt, timeout) in [
+            (Version::V1, 50, 500),
+            (Version::V2, 50, 300),
+            (Version::V1, 300, 600),
+            (Version::V2, 300, 600),
+        ] {
+            let mut connection = established_after(version, rtt);
+            connection.send(b"desktop").unwrap();
+            let first = connection.poll_transmit(rtt).unwrap();
+            let deadline = rtt + timeout;
+            assert_eq!(connection.next_deadline(), deadline);
+            assert!(connection.poll_transmit(deadline - 1).is_none());
+            let retry = connection.poll_transmit(deadline).unwrap();
+            let source = |packet: &[u8]| wire::legacy(packet, 100, 43, 43).unwrap().source.unwrap();
+            let (first, retry) = (source(&first), source(&retry));
+            assert_eq!((retry.source, retry.bytes), (first.source, first.bytes));
+            assert_ne!(retry.coded, first.coded);
+        }
+    }
+
+    #[test]
+    fn delayed_legacy_ack_retires_payload_without_inflating_the_next_loss_timeout() {
+        for version in [Version::V1, Version::V2] {
+            for delayed in [false, true] {
+                let mut connection = established_after(version, 300);
+                connection.send(b"first").unwrap();
+                connection.poll_transmit(300).unwrap();
+                // ACK vector acknowledges source 43. The receiver spent 200 ms
+                // waiting for its delayed ACK timer on an otherwise 300 ms path.
+                let flags = if delayed { 0x04 } else { 0 };
+                connection
+                    .receive(&[0, 0, 0, 43, 1, 0, flags, 4, 0, 1, 0, 0], 800)
+                    .unwrap();
+                assert!(connection.poll_transmit(900).is_none());
+                connection.send(b"next").unwrap();
+                connection.poll_transmit(900).unwrap();
+                if delayed {
+                    assert_eq!(connection.next_deadline(), 1500);
+                    let retry = connection.poll_transmit(1500).unwrap();
+                    assert_eq!(
+                        wire::legacy(&retry, 100, 44, 44)
+                            .unwrap()
+                            .source
+                            .unwrap()
+                            .bytes,
+                        b"next"
+                    );
+                } else {
+                    assert!(connection.next_deadline() > 1500);
+                }
+            }
         }
     }
 

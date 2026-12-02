@@ -85,7 +85,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         // An END callback can already have delivered all changed
                         // pixels. Desktop pointer metadata uses its own watch channel.
                         if self.graphics.completed.is_some()
-                            || !self.graphics.separate_pointer
+                            || !self.graphics.snapshot.separate_pointer()
                             || !self.session.graphics().damage_regions().is_empty()
                         {
                             self.graphics.clock.graphics_dirty(Instant::now());
