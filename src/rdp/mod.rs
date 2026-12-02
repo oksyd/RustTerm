@@ -292,6 +292,8 @@ pub struct RdpTile {
 #[derive(Debug, Default)]
 pub struct RdpPerformance {
     pub interval: std::time::Duration,
+    /// Latest server-reported main-transport average RTT, with its original receipt time.
+    pub network_rtt: Option<(std::time::Instant, std::time::Duration)>,
     pub packets: u64,
     pub fastpath_packets: u64,
     pub wire_bytes: u64,

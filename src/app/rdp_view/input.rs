@@ -32,6 +32,15 @@ enum EndShortcut {
     Consume,
 }
 
+fn toolbar_shortcut(event: &KeyDownEvent, fullscreen: bool, pressed_keys: &BTreeSet<u16>) -> bool {
+    fullscreen
+        && event.keystroke.key == "home"
+        && event.keystroke.modifiers == (Modifiers::control() | Modifiers::alt())
+        && alt_gr_text(&event.keystroke).is_none()
+        && !event.is_held
+        && !pressed_keys.contains(&0xe047)
+}
+
 fn end_shortcut(
     event: &KeyDownEvent,
     end_consumed: &mut bool,
@@ -233,7 +242,7 @@ impl RdpView {
 
     fn sync_modifiers(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) -> bool {
         for (scancode, active) in MODIFIERS {
-            let pressed = active(modifiers) && (scancode != 0xe05b || self.system_keys_captured());
+            let pressed = active(modifiers) && (scancode != 0xe05b || self.system_keys_via_gpui());
             if self.pressed_keys.contains(&scancode) != pressed {
                 if !self.send(RdpCommand::Key { scancode, pressed }, cx) {
                     return false;
@@ -267,7 +276,9 @@ impl RdpView {
         }
         let modifiers = event.modifiers;
         let previous = std::mem::replace(&mut self.physical_modifiers, modifiers);
-        if self.captures_keyboard() && !self.system_keys_captured() {
+        if self.captures_keyboard() && !self.system_keys_via_gpui() {
+            #[cfg(windows)]
+            self.observe_logo_gesture(previous);
             if !self.preedit.is_empty() || !self.physical_buttons.is_empty() {
                 self.release_gesture.interrupt();
             }
@@ -292,7 +303,7 @@ impl RdpView {
                 .into_iter()
                 .flatten()
         {
-            if scancode == 0xe05b && pressed && !self.system_keys_captured() {
+            if scancode == 0xe05b && pressed && !self.system_keys_via_gpui() {
                 continue;
             }
             if !self.send(RdpCommand::Key { scancode, pressed }, cx) {
@@ -336,12 +347,15 @@ impl RdpView {
         if self.menu_key_down(event, window, cx) {
             return;
         }
+        if self.fullscreen && self.toolbar_navigation(event, window, cx) {
+            return;
+        }
         if !self.focus.is_focused(window) {
             return;
         }
         let key = &event.keystroke;
         let mods = key.modifiers;
-        if !is_modifier(&key.key) && !self.system_keys_captured() {
+        if !is_modifier(&key.key) && !self.system_keys_via_gpui() {
             self.release_gesture.interrupt();
         }
         let paste = paste_shortcut(&key.key, mods, self.config.clipboard);
@@ -359,6 +373,20 @@ impl RdpView {
                     self.index,
                 );
             }
+            return;
+        }
+        if toolbar_shortcut(event, self.fullscreen, &self.pressed_keys)
+            && self.surface_visible()
+            && window.is_window_active()
+            && !self.closed
+        {
+            self.toolbar_focus.resume_remote = self.captures_keyboard();
+            self.release_control(cx);
+            self.toolbar_focus
+                .handle(fullscreen::ToolbarButton::Pin)
+                .focus(window);
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         // Local workspace shortcuts are available only after releasing control.
@@ -394,7 +422,7 @@ impl RdpView {
             }
             return;
         }
-        if mods.platform && !self.system_keys_captured() {
+        if mods.platform && !self.system_keys_via_gpui() {
             return;
         }
         if let Some(shortcut) = end_shortcut(event, &mut self.consumed_end, &self.pressed_keys) {
@@ -479,6 +507,21 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key == "escape"
+            && std::mem::take(&mut self.toolbar_focus.escape_pressed)
+            && self.fullscreen
+            && self.toolbar_focus.focused(window).is_some()
+        {
+            let resume = self.toolbar_focus.resume_remote;
+            self.focus.focus(window);
+            if resume {
+                self.request_control(window, cx);
+            }
+            self.hide_fullscreen_bar_later(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if release_end_shortcut(&event.keystroke.key, &mut self.consumed_end) {
             cx.stop_propagation();
         } else if let Some(scancode) = scancode(&event.keystroke.key)
@@ -743,6 +786,8 @@ impl RdpView {
             .spawn(async move { file_clipboard::read(read_cancel, files_enabled) });
         self.clipboard.feedback = Some(Feedback::ReadingFiles);
         let application = self.applications.active;
+        #[cfg(windows)]
+        let native_keys = self.native_key_generation();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = pending.await;
             let _ = cx.update(|window, cx| {
@@ -755,6 +800,15 @@ impl RdpView {
                         || this.applications.active != application
                         || (application.is_none() && !this.focus.is_focused(window))
                     {
+                        return;
+                    }
+                    // Native Win shortcuts can switch the remote destination
+                    // while a slow clipboard owner is still serving the paste.
+                    #[cfg(windows)]
+                    if native_keys != this.native_key_generation() {
+                        this.cancel_file_clipboard_read();
+                        cx.emit(PaneEvent::Activity);
+                        cx.notify();
                         return;
                     }
                     this.file_clipboard_read = None;
@@ -1554,6 +1608,36 @@ fn is_x11() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_fresh_fullscreen_ctrl_alt_home_focuses_the_connection_bar() {
+        let chord = Modifiers::control() | Modifiers::alt();
+        let mut event = KeyDownEvent {
+            keystroke: Keystroke {
+                key: "home".into(),
+                key_char: None,
+                modifiers: chord,
+            },
+            is_held: false,
+        };
+        assert!(toolbar_shortcut(&event, true, &BTreeSet::new()));
+        assert!(!toolbar_shortcut(&event, false, &BTreeSet::new()));
+        assert!(!toolbar_shortcut(&event, true, &BTreeSet::from([0xe047])));
+        event.is_held = true;
+        assert!(!toolbar_shortcut(&event, true, &BTreeSet::new()));
+        event.is_held = false;
+        for mods in [
+            Modifiers::default(),
+            chord | Modifiers::shift(),
+            chord | Modifiers::super_key(),
+        ] {
+            event.keystroke.modifiers = mods;
+            assert!(!toolbar_shortcut(&event, true, &BTreeSet::new()));
+        }
+        event.keystroke.modifiers = chord;
+        event.keystroke.key_char = Some("@".into());
+        assert!(!toolbar_shortcut(&event, true, &BTreeSet::new()));
+    }
 
     #[test]
     fn desktop_security_shortcut_triggers_once_and_keeps_ordinary_end_input() {

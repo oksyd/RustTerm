@@ -1,6 +1,6 @@
 //! Main-transport network detection and heartbeat PDUs (MS-RDPBCGR 2.2.14–16).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{Error, Result, multitransport::NetworkCharacteristics, wire::Reader};
 
@@ -20,6 +20,7 @@ pub(crate) struct MessageChannel {
     epoch: Instant,
     measurement: Option<Measurement>,
     characteristics: NetworkCharacteristics,
+    reported_at: Option<Instant>,
 }
 
 impl Default for MessageChannel {
@@ -28,11 +29,19 @@ impl Default for MessageChannel {
             epoch: Instant::now(),
             measurement: None,
             characteristics: NetworkCharacteristics::default(),
+            reported_at: None,
         }
     }
 }
 
 impl MessageChannel {
+    pub(crate) fn network_rtt(&self) -> Option<(Instant, Duration)> {
+        Some((
+            self.reported_at?,
+            Duration::from_millis(self.characteristics.average_rtt?.into()),
+        ))
+    }
+
     pub(crate) fn receive<'a>(&mut self, bytes: &'a [u8]) -> Result<Message<'a>> {
         self.receive_at(
             bytes,
@@ -174,6 +183,7 @@ impl MessageChannel {
                 characteristics.average_rtt = Some(reader.u32_le()?);
                 reader.finish()?;
                 self.characteristics = characteristics;
+                self.reported_at = Some(Instant::now());
                 self.record_data(bytes.len());
                 Ok(Message::Accepted)
             }
@@ -210,6 +220,7 @@ mod tests {
             reply(channel.receive_at(&request, 123).unwrap()),
             [0, 0x20, 0, 0, 6, 1, 0, 0, 0, 0]
         );
+        assert!(channel.network_rtt().is_none());
         // Connect-time detection uses 0x1001. Uninitialized flagsHi and the
         // obsolete sequence flags must not alter the request interpretation.
         let request = [0x30, 0x10, 0x9d, 0xfe, 6, 0, 0x34, 0x12, 1, 0x10];
@@ -276,6 +287,13 @@ mod tests {
             0, 16, 0, 0, 18, 0, 0, 0, 0xc0, 8, 10, 0, 0, 0, 0, 4, 0, 0, 20, 0, 0, 0,
         ];
         channel.receive(&result).unwrap();
+        let sample = channel.network_rtt().unwrap();
+        assert_eq!(sample.1, Duration::from_millis(20));
+        let mut truncated = result;
+        truncated[18] = 90;
+        assert!(channel.receive(&truncated[..21]).is_err());
+        channel.receive(&heartbeat).unwrap();
+        assert_eq!(channel.network_rtt(), Some(sample));
         assert_eq!(
             channel.characteristics,
             NetworkCharacteristics {

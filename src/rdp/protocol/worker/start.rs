@@ -49,9 +49,16 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         let writer = Writer::new(outgoing, duration);
         let deliveries = Deliveries::new();
         let frame_clock = FrameClock::new(frame_interval, Instant::now());
-        let mut performance = RdpPerformance::default();
+        let mut performance = RdpPerformance {
+            network_rtt: session.network_rtt(),
+            ..Default::default()
+        };
         let performance_started = Instant::now();
-        let performance_deadline = performance_started + Duration::from_secs(5);
+        let performance_deadline = if performance.network_rtt.is_some() {
+            performance_started
+        } else {
+            performance_started + Duration::from_secs(5)
+        };
         let activation_deadline = None;
         let desktop_activity =
             crate::rdp::keepalive::DesktopActivity::new(config.prevent_idle, Instant::now());

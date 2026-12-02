@@ -52,11 +52,15 @@ rdp-prevent-idle-help = After 30 seconds without input, briefly move the remote 
 
 rdp-connection-information = Connection information
 
-rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. Ctrl+Alt+End opens the remote Windows security screen. Ctrl+V pastes the clipboard or selected files. Ctrl+Shift+V forces the local clipboard.
+rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. In full screen, Ctrl+Alt+Home focuses the connection bar. Use Tab to move between buttons and Esc to return to the desktop. Ctrl+Alt+End opens the remote Windows security screen. Ctrl+V pastes the clipboard or selected files. Ctrl+Shift+V forces the local clipboard.
 
 rdp-control-release-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. Use the left Alt key; AltGr remains available for typing.
 
 rdp-controlling-remote-desktop-ctrl-alt-releases = Controlling remote desktop · Ctrl+Alt releases
+
+rdp-windows-logo-control-status = Windows key goes to the remote desktop · Ctrl+Alt releases
+
+rdp-move-connection-bar = Drag to move the connection bar
 
 rdp-copy-from-remote = Copy from remote
 
@@ -487,6 +491,16 @@ rdp-quality-frame-age = Frame publication → CPU paint
 
 rdp-quality-note = How to read these values
 
+rdp-quality-network-rtt = Average RTT · main RDP transport
+
+rdp-quality-desktop-fps = Desktop frames drawn in the last second
+
+rdp-quality-frame-p95 = Frame interval P95 · last 10 s
+
+rdp-quality-frame-max = Longest frame interval · last 10 s
+
+rdp-quality-desktop-explanation = RTT is reported by the server and expires after 30 s. FPS counts new desktop images drawn by the client. A static desktop can show 0 FPS. Frame intervals include pauses between updates. — means no recent sample.
+
 rdp-quality-explanation = Low update rates are normal on a static desktop. Timings are local CPU/queue measurements, not network RTT or GPU presentation latency. — means no samples.
 
 rdp-clipboard-enabled = Enabled for this connection
@@ -500,6 +514,8 @@ rdp-display-actual-short = Display: 100%
 rdp-previous-desktop-read-only = Previous desktop · Read-only
 
 rdp-pin-connection-bar = Pin connection bar
+
+rdp-unpin-connection-bar = Unpin connection bar
 
 rdp-release-keyboard-control = Release keyboard · Ctrl+Alt
 

@@ -199,7 +199,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'RDP protocol tests failed' }
           cargo test --manifest-path crates/cstp/Cargo.toml --target-dir target --locked
           if ($LASTEXITCODE -ne 0) { throw 'CSTP protocol tests failed' }
-          cargo test --locked --bin rustterm -- app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: monochrome_ windows_wheel app::database_view:: app::updates:: portable_updates_are_applied_on_quit
+          cargo test --locked --bin rustterm -- app::input_capture:: app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: app::rdp_view::fullscreen:: app::rdp_view::menu:: monochrome_ windows_wheel windows_logo app::database_view:: app::updates:: app::forms::settings::updates:: portable_updates_are_applied_on_quit
           if ($LASTEXITCODE -ne 0) { throw 'Desktop UI tests failed' }
           cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database::
           if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }

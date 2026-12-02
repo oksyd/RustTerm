@@ -623,7 +623,7 @@ impl Workspace {
                                 let release = {
                                     let view = view.read(cx);
                                     view.captures_keyboard()
-                                        && (covered || !view.contains_desktop(event.position))
+                                        && (covered || !view.keeps_control_on_press(event))
                                 };
                                 if release {
                                     view.update(cx, |view, cx| view.release_control(cx));

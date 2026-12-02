@@ -114,7 +114,8 @@ impl SettingsForm {
                 },
             )
             .child(section_heading(i18n_key::UPDATES_PROXY))
-            .child(self.fields.field(i18n_key::UPDATES_PROXY).clone())
+            // A block supplies the resolved row width to the percentage-sized input.
+            .child(div().child(self.fields.field(i18n_key::UPDATES_PROXY).clone()))
             .child(hint(i18n_key::UPDATES_PROXY_HELP))
             .child(
                 div()
@@ -155,5 +156,61 @@ impl SettingsForm {
                     i18n_key::UPDATES_RESTART_HELP
                 }))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Bounds, ClipboardItem, EntityInputHandler, TestAppContext, point, size};
+
+    #[gpui::test]
+    fn proxy_is_editable_across_the_updates_page(app: &mut TestAppContext) {
+        let (form, cx) = app.add_window_view(|window, cx| {
+            let mut settings = Settings {
+                check_updates: false,
+                ..Settings::default()
+            };
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            settings.check_updates = true;
+            let mut form = SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx);
+            form.select_section(SettingsSection::Updates, window, cx);
+            form
+        });
+        cx.update(|window, _| window.activate_window());
+        for (width, proxy) in [
+            (900., "http://127.0.0.1:7890"),
+            (600., "https://proxy.example:8443"),
+        ] {
+            cx.simulate_resize(size(px(width), px(520.)));
+            cx.run_until_parked();
+            let position = cx.update(|window, cx| {
+                let settings = form.read(cx);
+                let viewport = settings.scroll_handle().bounds();
+                let input = settings.fields.field(i18n_key::UPDATES_PROXY).clone();
+                let caret = input.update(cx, |field, cx| {
+                    field
+                        .bounds_for_range(0..0, Bounds::default(), window, cx)
+                        .unwrap()
+                });
+                point(viewport.right() - px(48.), caret.center().y)
+            });
+            cx.simulate_mouse_move(position, None, Default::default());
+            cx.simulate_click(position, Default::default());
+            cx.simulate_input(proxy);
+            cx.update(|_, cx| {
+                assert_eq!(form.read(cx).settings(cx).unwrap().update_proxy, proxy);
+                cx.write_to_clipboard(ClipboardItem::new_string(proxy.to_owned()));
+            });
+            cx.simulate_keystrokes("ctrl-a backspace ctrl-v");
+            cx.update(|_, cx| assert_eq!(form.read(cx).settings(cx).unwrap().update_proxy, proxy));
+            cx.simulate_keystrokes("ctrl-a backspace");
+            cx.update(|window, cx| {
+                assert!(form.read(cx).settings(cx).unwrap().update_proxy.is_empty());
+                form.update(cx, |form, cx| {
+                    form.select_section(SettingsSection::Updates, window, cx)
+                });
+            });
+        }
     }
 }

@@ -52,11 +52,15 @@ rdp-prevent-idle-help = 空闲 30 秒后轻移远端鼠标并立即归位，防�
 
 rdp-connection-information = 连接信息
 
-rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。Ctrl+Alt+End 打开远程 Windows 安全屏幕。Ctrl+V 粘贴剪贴板或选中的文件，Ctrl+Shift+V 强制使用本机剪贴板。
+rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。全屏时按 Ctrl+Alt+Home 聚焦连接栏，用 Tab 切换按钮，按 Esc 返回桌面。Ctrl+Alt+End 打开远程 Windows 安全屏幕。Ctrl+V 粘贴剪贴板或选中的文件，Ctrl+Shift+V 强制使用本机剪贴板。
 
 rdp-control-release-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+左 Alt 返回本机。右 Alt（AltGr）仍用于输入字符。
 
 rdp-controlling-remote-desktop-ctrl-alt-releases = 正在控制远程桌面 · Ctrl+Alt 释放
+
+rdp-windows-logo-control-status = Win 键发送到远程桌面 · Ctrl+Alt 释放
+
+rdp-move-connection-bar = 左右拖动连接栏
 
 rdp-copy-from-remote = 复制远程内容
 
@@ -475,6 +479,16 @@ rdp-quality-frame-age = 帧发布 → CPU 绘制
 
 rdp-quality-note = 指标说明
 
+rdp-quality-network-rtt = 平均往返延迟 · RDP 主连接
+
+rdp-quality-desktop-fps = 最近 1 秒绘制的桌面帧数
+
+rdp-quality-frame-p95 = 帧间隔 P95 · 最近 10 秒
+
+rdp-quality-frame-max = 最长帧间隔 · 最近 10 秒
+
+rdp-quality-desktop-explanation = RTT 由服务端上报，30 秒后过期。FPS 只统计客户端绘制的新桌面画面，桌面静止时可为 0。帧间隔包含画面更新之间的停顿。— 表示暂无有效样本。
+
 rdp-quality-explanation = 静止桌面的低更新率正常。这些数值是本地 CPU 或队列耗时，不是网络往返或 GPU 呈现延迟。— 表示没有采样。
 
 rdp-clipboard-enabled = 此连接已启用共享剪贴板
@@ -488,6 +502,8 @@ rdp-display-actual-short = 显示：100%
 rdp-previous-desktop-read-only = 上次的远程画面 · 只读
 
 rdp-pin-connection-bar = 固定连接栏
+
+rdp-unpin-connection-bar = 取消固定连接栏
 
 rdp-release-keyboard-control = 释放键盘 · Ctrl+Alt
 

@@ -1201,6 +1201,13 @@ pub(crate) mod tests {
             .unwrap();
         assert!(!activation.packets.is_empty());
         assert!(activation.session.is_none());
+        let result = indication_frame(
+            1002,
+            1006,
+            &[0, 16, 0, 0, 14, 0, 0, 0, 0x40, 8, 3, 0, 0, 0, 27, 0, 0, 0],
+        )
+        .unwrap();
+        assert!(connector.advance(&result).unwrap().packets.is_empty());
         let request = indication_frame(1002, 1006, &[0, 16, 0, 0, 6, 0, 0, 0, 1, 0]).unwrap();
         assert_eq!(
             connector.advance(&request).unwrap().packets,
@@ -1219,6 +1226,8 @@ pub(crate) mod tests {
             session.process(&request).unwrap(),
             [Event::Send(response.clone())]
         );
+        let sample = session.network_rtt().unwrap();
+        assert_eq!(sample.1, std::time::Duration::from_millis(27));
         let deactivate = wire::share_control(1002, 6, &[1, 0, 0, 0, 0, 0]).unwrap();
         session
             .process(&indication_frame(1002, 1003, &deactivate).unwrap())
@@ -1231,6 +1240,7 @@ pub(crate) mod tests {
             .process(&indication_frame(1002, 1003, &demand_active()).unwrap())
             .unwrap();
         assert_eq!(session.process(&request).unwrap(), [Event::Send(response)]);
+        assert_eq!(session.network_rtt(), Some(sample));
     }
 
     #[test]

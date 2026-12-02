@@ -24,6 +24,7 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod cadence;
 mod clipboard;
 mod connection;
 mod control;
@@ -161,6 +162,7 @@ pub struct RdpView {
     menu_focus: FocusHandle,
     menu_open: bool,
     menu_page: menu::Page,
+    menu_anchors: [Option<Bounds<Pixels>>; 2],
     menu_index: usize,
     menu_scroll: gpui::ScrollHandle,
     state: State,
@@ -173,6 +175,9 @@ pub struct RdpView {
     image_acknowledgement: Option<rustrdp::FrameToken>,
     consumed_acknowledgement: Option<rustrdp::FrameToken>,
     performance: performance::Performance,
+    cadence: cadence::Cadence,
+    live_metrics: cadence::Readout,
+    metrics_task: Option<Task<()>>,
     quality: Option<performance::Quality>,
     hide_local_pointer: bool,
     cursor: cursor::CursorOverlay,
@@ -187,6 +192,8 @@ pub struct RdpView {
     pan: (f32, f32),
     restore_pan: Option<(u16, u16)>,
     toolbar_pinned: bool,
+    toolbar_position: fullscreen::ToolbarPosition,
+    toolbar_focus: fullscreen::ToolbarFocus,
     fullscreen: bool,
     toolbar_visible: bool,
     toolbar_hovered: bool,
@@ -253,6 +260,7 @@ impl RdpView {
                 }
             }),
             cx.on_focus(&focus, window, |this: &mut Self, window, cx| {
+                this.toolbar_focus.reset_return();
                 if this.window_state.is_locked() {
                     return;
                 }
@@ -278,7 +286,9 @@ impl RdpView {
                 }
                 this.physical_modifiers = window.modifiers();
                 if !window.is_window_active() {
-                    if this.menu_focus.is_focused(window) {
+                    if this.menu_focus.is_focused(window)
+                        || this.toolbar_focus.focused(window).is_some()
+                    {
                         this.focus.focus(window);
                     }
                     this.menu_open = false;
@@ -326,6 +336,9 @@ impl RdpView {
                         if this.closed {
                             return false;
                         }
+                        if !visible {
+                            this.suspend_metrics();
+                        }
                         this.invalidate_frame_acknowledgements();
                         this.sync_display_updates();
                         // The X11 observer can report restoration after GPUI's
@@ -369,6 +382,7 @@ impl RdpView {
             menu_focus,
             menu_open: false,
             menu_page: menu::Page::Actions,
+            menu_anchors: [None; 2],
             menu_index: 0,
             menu_scroll: gpui::ScrollHandle::new(),
             state: State::Connecting,
@@ -381,6 +395,9 @@ impl RdpView {
             image_acknowledgement: None,
             consumed_acknowledgement: None,
             performance: performance::Performance::default(),
+            cadence: Default::default(),
+            live_metrics: Default::default(),
+            metrics_task: None,
             quality: None,
             hide_local_pointer: false,
             cursor: cursor::CursorOverlay::default(),
@@ -404,6 +421,8 @@ impl RdpView {
             pan: (0., 0.),
             restore_pan: launch.view.map(|view| view.pan),
             toolbar_pinned: launch.view.is_some_and(|view| view.toolbar_pinned),
+            toolbar_position: fullscreen::ToolbarPosition::default(),
+            toolbar_focus: fullscreen::ToolbarFocus::new(cx),
             fullscreen: false,
             toolbar_visible: true,
             toolbar_hovered: false,
@@ -597,6 +616,8 @@ impl RdpView {
                 self.sync_audio_mute(cx);
             }
             if !visible {
+                self.toolbar_focus.reset_return();
+                self.suspend_metrics();
                 self.invalidate_frame_acknowledgements();
                 self.menu_open = false;
                 self.clipboard.cancel_export();
@@ -613,6 +634,8 @@ impl RdpView {
         self.notify_application_lock(locked, cx);
         self.send(RdpCommand::SetLocked(locked), cx);
         if locked {
+            self.toolbar_focus.reset_return();
+            self.suspend_metrics();
             self.invalidate_frame_acknowledgements();
             self.menu_open = false;
             self.release_control(cx);

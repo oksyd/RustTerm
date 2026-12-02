@@ -256,6 +256,11 @@ impl Session {
     pub fn info(&self) -> &ConnectionInfo {
         &self.info
     }
+    /// Receipt time and average RTT last reported by the server for the main
+    /// transport (MS-RDPBCGR 2.2.14.1.5). A probe alone produces no sample.
+    pub fn network_rtt(&self) -> Option<(std::time::Instant, std::time::Duration)> {
+        self.message_channel.network_rtt()
+    }
     /// Snapshot of the currently known RemoteApp windows, synchronized with graphics.
     pub fn remote_windows(&self) -> Vec<crate::remote_app::RemoteWindow> {
         self.remote_windows.snapshot()

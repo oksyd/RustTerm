@@ -15,6 +15,7 @@ pub(super) struct DesktopImages {
 }
 
 struct TileImage {
+    revision: u64,
     source: Weak<RdpTile>,
     region: Bounds<u16>,
     sprite: TileSprite,
@@ -41,9 +42,10 @@ fn opaque_fill(pixels: &[u8]) -> Option<gpui::Rgba> {
 }
 
 impl TileImage {
-    fn new(source: &Arc<RdpTile>) -> Result<Self, rustterm::rdp::RdpError> {
+    fn new(source: &Arc<RdpTile>, revision: u64) -> Result<Self, rustterm::rdp::RdpError> {
         validate_tile(source)?;
         Ok(Self {
+            revision,
             source: Arc::downgrade(source),
             region: Bounds::new(point(source.x, source.y), size(source.width, source.height)),
             sprite: TileSprite::Pending(source.clone()),
@@ -142,7 +144,7 @@ impl DesktopImages {
     ) -> Result<(), rustterm::rdp::RdpError> {
         let skipped = self
             .sequence
-            .is_some_and(|previous| sequence.wrapping_sub(previous) > 1);
+            .is_some_and(|previous| sequence.saturating_sub(previous) > 1);
         if tiles.len() < self.tiles.len() {
             retired.extend(
                 self.tiles
@@ -169,10 +171,10 @@ impl DesktopImages {
                     current.source = Arc::downgrade(tile);
                     continue;
                 }
-                let previous = std::mem::replace(current, TileImage::new(tile)?);
+                let previous = std::mem::replace(current, TileImage::new(tile, sequence)?);
                 retired.extend(previous.into_image());
             } else {
-                self.tiles.push(TileImage::new(tile)?);
+                self.tiles.push(TileImage::new(tile, sequence)?);
             }
         }
         self.sequence = Some(sequence);
@@ -189,13 +191,31 @@ impl Render for RdpView {
         let fullscreen = window.is_fullscreen();
         let immersive = fullscreen && self.config.remote_app.is_none();
         if self.fullscreen != immersive {
+            if self.toolbar_focus.focused(window).is_some() {
+                self.focus.focus(window);
+            }
+            self.toolbar_focus.reset_return();
             self.fullscreen = immersive;
+            self.cancel_toolbar_drag();
+            self.toolbar_hovered = false;
             self.show_fullscreen_bar(cx);
             self.hide_fullscreen_bar_later(cx);
             self.request_resize(cx);
         }
+        let bar_visible = self.fullscreen
+            && (self.toolbar_visible
+                || self.toolbar_pinned
+                || self.menu_open
+                || self.toolbar_focus.focused(window).is_some());
+        self.sync_live_metrics(bar_visible && self.toolbar_position.metrics_fit, cx);
         let header = ui::panel_header()
             .min_w_0()
+            .when(self.menu_open, |header| {
+                header.on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                    this.close_menu(window, cx);
+                    cx.stop_propagation();
+                }))
+            })
             .child(ui::connection_address(
                 ("rdp-address", index),
                 Icon::Desktop,
@@ -267,6 +287,11 @@ impl Render for RdpView {
                     .on_mouse_down(
                         local,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if this.toolbar_position.is_dragging() {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
                             if !this.contains_desktop(event.position) {
                                 this.release_control(cx);
                                 return;
@@ -396,7 +421,8 @@ impl Render for RdpView {
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .when(!self.fullscreen, |d| d.child(header))
             .child(body)
-            .children(self.render_fullscreen_bar(cx))
+            .children(self.render_menu_backdrop(cx))
+            .children(self.render_fullscreen_bar(bar_visible, cx))
             .children(self.render_menu(cx))
     }
 }
@@ -409,6 +435,7 @@ impl RdpView {
         cx.defer_in(window, |this, window, cx| {
             let desktop = (this.remote_input_enabled()
                 && !this.toolbar_hovered
+                && !this.toolbar_position.is_dragging()
                 && this.hide_local_pointer
                 && !this.images.is_empty())
             .then_some(this.bounds)
@@ -449,14 +476,18 @@ impl RdpView {
             i18n_key::RDP_REMOTE_DESKTOP_ACTIONS,
         )
         .tab_index(0)
-        .when(self.menu_open, |button| {
-            button.bg(rgb(ui::colors().selected))
-        })
+        .when(
+            self.menu_open && self.menu_page != menu::Page::Display,
+            |button| button.bg(rgb(ui::colors().selected)),
+        )
+        .child(self.menu_anchor(menu::Page::Actions, cx))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
             cx.stop_propagation();
         })
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(window, cx)))
+        .on_click(
+            cx.listener(|this, _, window, cx| this.toggle_menu(menu::Page::Actions, window, cx)),
+        )
     }
 
     pub fn render_status(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -638,7 +669,7 @@ impl RdpView {
         let mut uploads = 0;
         let mut upload_bytes = 0;
         let mut errors = 0;
-        let mut painted_tiles = 0;
+        let mut painted_revision = None;
         window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
             for tile in self
                 .images
@@ -650,7 +681,7 @@ impl RdpView {
                     Ok(Some(TilePaint::Image(image))) => image,
                     Ok(Some(TilePaint::Solid(color))) => {
                         window.paint_quad(gpui::fill(bounds, color));
-                        painted_tiles += 1;
+                        painted_revision = painted_revision.max(Some(tile.revision));
                         continue;
                     }
                     Ok(None) => continue,
@@ -665,7 +696,7 @@ impl RdpView {
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     match window.paint_image(image_bounds, Default::default(), image, 0, false) {
                         Ok(()) => {
-                            painted_tiles += 1;
+                            painted_revision = painted_revision.max(Some(tile.revision));
                             if !tile.uploaded {
                                 tile.uploaded = true;
                                 uploads += 1;
@@ -684,7 +715,12 @@ impl RdpView {
             self.performance.cursor_painted(cursor);
             self.performance
                 .painted(started.elapsed(), prepared, uploads, upload_bytes, errors);
-            if painted_tiles > 0 && errors == 0 {
+            if let Some(revision) = painted_revision
+                && errors == 0
+            {
+                if !self.stale_desktop {
+                    self.cadence.painted(revision, Instant::now());
+                }
                 self.acknowledge_consumed_frame();
             } else {
                 // Do not release server capacity for an incomplete desktop.
@@ -1190,12 +1226,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unchanged_desktop_tiles_keep_their_painted_revision_across_snapshots() {
+        let tile = Arc::new(RdpTile {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![1, 2, 3, 255],
+        });
+        let tiles = std::slice::from_ref(&tile);
+        let mut images = DesktopImages::default();
+        let mut retired = Vec::new();
+        images.update(1, tiles, &mut retired).unwrap();
+        images.update(2, tiles, &mut retired).unwrap();
+        assert_eq!(images.tiles[0].revision, 1);
+        let changed = Arc::new(RdpTile {
+            pixels: vec![3, 2, 1, 255],
+            ..(*tile).clone()
+        });
+        images.update(3, &[changed], &mut retired).unwrap();
+        assert_eq!(images.tiles[0].revision, 3);
+    }
+
+    #[test]
     fn desktop_repaints_visit_only_tiles_near_the_visible_pixels() {
         let dimensions = (8192_u16, 4096_u16);
         let mut images = DesktopImages::default();
         for y in (0..dimensions.1).step_by(usize::from(RDP_TILE_SIZE)) {
             for x in (0..dimensions.0).step_by(usize::from(RDP_TILE_SIZE)) {
                 images.tiles.push(TileImage {
+                    revision: 1,
                     source: Weak::new(),
                     region: Bounds::new(
                         point(x, y),
@@ -1639,7 +1699,7 @@ mod tests {
             height: 19,
             pixels: [17, 53, 149, 255].repeat(41 * 19),
         });
-        let mut tile = TileImage::new(&source).unwrap();
+        let mut tile = TileImage::new(&source, 1).unwrap();
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(41.), px(19.)));
         let mut prepared = performance::PreparedTiles::default();
         assert!(matches!(
@@ -1658,13 +1718,16 @@ mod tests {
         for last_pixel in [[12, 23, 47, 255], [11, 23, 47, 254]] {
             let mut pixels = [11, 23, 47, 255].repeat(5);
             pixels.extend(last_pixel);
-            let mut image = TileImage::new(&Arc::new(RdpTile {
-                x: 0,
-                y: 0,
-                width: 3,
-                height: 2,
-                pixels,
-            }))
+            let mut image = TileImage::new(
+                &Arc::new(RdpTile {
+                    x: 0,
+                    y: 0,
+                    width: 3,
+                    height: 2,
+                    pixels,
+                }),
+                1,
+            )
             .unwrap();
             let Some(TilePaint::Image(sprite)) = image
                 .prepare_visible(bounds, bounds, &mut Default::default())

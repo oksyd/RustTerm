@@ -1,5 +1,8 @@
 use super::*;
-use gpui::{AnyElement, CursorStyle, KeyDownEvent, MouseButton, div, px, rgb};
+use gpui::{
+    AnyElement, AvailableSpace, CursorStyle, KeyDownEvent, MouseButton, canvas, div, point, px,
+    rgb, size,
+};
 use rustterm::i18n::messages as i18n_key;
 use ui::Icon;
 
@@ -30,6 +33,26 @@ enum Action {
 
 const DISPLAY_ACTIONS: [Action; 3] = [Action::Dynamic, Action::Fit, Action::Actual];
 
+fn popup_bounds(pane: Bounds<Pixels>, button: Bounds<Pixels>) -> Bounds<Pixels> {
+    let margin = px(4.).min(pane.size.width / 2.);
+    let top = (button.bottom() - pane.top())
+        .max(px(ui::PANE_HEADER_HEIGHT))
+        .min(pane.size.height);
+    let limits = Bounds::new(
+        point(margin, top),
+        size(
+            pane.size.width - margin * 2.,
+            (pane.size.height - top - px(4.)).max(px(0.)),
+        ),
+    );
+    let width = px(300.).min(limits.size.width);
+    ui::popup::fit(
+        point(button.right() - pane.left() - width, top),
+        size(width, limits.size.height),
+        limits,
+    )
+}
+
 const ACTIONS: [Action; 11] = [
     Action::SendClipboard,
     Action::SendFiles,
@@ -45,6 +68,10 @@ const ACTIONS: [Action; 11] = [
 ];
 
 impl Page {
+    fn button_index(self) -> usize {
+        usize::from(self == Self::Display)
+    }
+
     fn actions(self) -> &'static [Action] {
         match self {
             Self::Actions => &ACTIONS,
@@ -77,6 +104,20 @@ impl Action {
 }
 
 impl RdpView {
+    pub(super) fn menu_anchor(&self, page: Page, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        canvas(
+            move |bounds, _, cx| {
+                entity.update(cx, |this, _| {
+                    this.menu_anchors[page.button_index()] = Some(bounds)
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
     pub(super) fn render_display_button(&self, cx: &mut Context<Self>) -> AnyElement {
         ui::text_button(
             ("rdp-display", self.index),
@@ -84,25 +125,25 @@ impl RdpView {
             ui::ButtonStyle::Neutral,
         )
         .tab_index(0)
+        .when(self.fullscreen, |button| {
+            button.track_focus(
+                self.toolbar_focus
+                    .handle(fullscreen::ToolbarButton::Display),
+            )
+        })
         .flex_shrink_0()
         .whitespace_nowrap()
+        .when(
+            self.menu_open && self.menu_page == Page::Display,
+            |button| button.bg(rgb(ui::colors().selected)),
+        )
         .child(ui::icon(Icon::ChevronDown).size(px(12.)))
+        .child(self.menu_anchor(Page::Display, cx))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
             cx.stop_propagation();
         })
-        .on_click(cx.listener(|this, _, window, cx| {
-            let display_open = this.menu_open && this.menu_page == Page::Display;
-            if this.menu_open {
-                this.close_menu(window, cx);
-            }
-            if !display_open {
-                this.toggle_menu(window, cx);
-                if this.menu_open {
-                    this.select_first_menu_action(Page::Display);
-                }
-            }
-        }))
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Page::Display, window, cx)))
         .into_any_element()
     }
 
@@ -145,7 +186,7 @@ impl RdpView {
         text
     }
 
-    pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_menu(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if !self.surface_visible()
             || !window.is_window_active()
             || self.closed
@@ -154,12 +195,14 @@ impl RdpView {
         {
             return;
         }
-        if self.menu_open {
+        if self.menu_open && self.menu_page.button_index() == page.button_index() {
             self.close_menu(window, cx);
         } else {
-            self.release_control(cx);
+            if !self.menu_open {
+                self.release_control(cx);
+            }
             self.menu_open = true;
-            self.select_first_menu_action(Page::Actions);
+            self.select_first_menu_action(page);
             cx.emit(PaneEvent::Focused(self.index));
             self.menu_focus.focus(window);
             cx.notify();
@@ -193,10 +236,14 @@ impl RdpView {
     }
 
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_menu(cx);
+        self.focus.focus(window);
+    }
+
+    fn dismiss_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
         self.hide_fullscreen_bar_later(cx);
         self.menu_page = Page::Actions;
-        self.focus.focus(window);
         cx.emit(PaneEvent::Activity);
         cx.notify();
     }
@@ -318,7 +365,19 @@ impl RdpView {
         }
         let actions = self.menu_page.actions();
         match event.keystroke.key.as_str() {
-            "escape" => self.close_menu(window, cx),
+            "escape" => {
+                let trigger = if self.menu_page == Page::Display {
+                    fullscreen::ToolbarButton::Display
+                } else {
+                    fullscreen::ToolbarButton::Actions
+                };
+                if self.fullscreen {
+                    self.dismiss_menu(cx);
+                    self.toolbar_focus.handle(trigger).focus(window);
+                } else {
+                    self.close_menu(window, cx);
+                }
+            }
             "enter" | "return" | "space" => {
                 if let Some(&action) = actions.get(self.menu_index) {
                     self.run_menu_action(action, window, cx);
@@ -349,13 +408,6 @@ impl RdpView {
         }
         let mut popup = div()
             .id(("rdp-actions-popup", self.index))
-            .absolute()
-            .top(px(ui::PANE_HEADER_HEIGHT))
-            .right(px(4.))
-            .w(px((self.layout_size.0 - 8.).clamp(0., 300.)))
-            .max_h(px(
-                (self.layout_size.1 - ui::PANE_HEADER_HEIGHT - 8.).max(28.)
-            ))
             .py(px(4.))
             .bg(rgb(ui::colors().raised))
             .border_1()
@@ -491,9 +543,55 @@ impl RdpView {
         } else {
             popup = popup.child(self.connection_information(cx));
         }
+        let entity = cx.entity();
+        let index = self.menu_page.button_index();
+        let scroll = self.menu_scroll.clone();
+        // The buttons have already been laid out in this frame, including any
+        // drag or resize. Use the same coordinates for paint and hit testing.
+        Some(
+            canvas(
+                move |pane, window, cx| {
+                    let button = entity.read(cx).menu_anchors[index]?;
+                    let bounds = popup_bounds(pane, button);
+                    let mut popup = ui::scrollable(
+                        popup.w(bounds.size.width).max_h(bounds.size.height),
+                        Some(scroll),
+                    )
+                    .into_any_element();
+                    popup.prepaint_as_root(
+                        pane.origin + bounds.origin,
+                        size(
+                            AvailableSpace::Definite(bounds.size.width),
+                            AvailableSpace::MaxContent,
+                        ),
+                        window,
+                        cx,
+                    );
+                    Some(popup)
+                },
+                |_, popup, window, cx| {
+                    if let Some(mut popup) = popup {
+                        popup.paint(window, cx);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_menu_backdrop(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.menu_open {
+            return None;
+        }
         let mut backdrop = div()
             .absolute()
-            .top_0()
+            .top(px(if self.fullscreen {
+                0.
+            } else {
+                ui::PANE_HEADER_HEIGHT
+            }))
             .left_0()
             .right_0()
             .bottom_0()
@@ -511,11 +609,7 @@ impl RdpView {
                 )
                 .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
         }
-        Some(
-            backdrop
-                .child(ui::scrollable(popup, Some(self.menu_scroll.clone())))
-                .into_any_element(),
-        )
+        Some(backdrop.into_any_element())
     }
 
     fn connection_information(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -541,8 +635,39 @@ impl RdpView {
                 rustterm::trf!(i18n_key::RDP_FPS_FPS_MAXIMUM, fps = self.config.max_fps),
             ),
         ];
+        if self.config.remote_app.is_none() {
+            rows.extend([
+                (
+                    i18n_key::RDP_QUALITY_NETWORK_RTT,
+                    self.live_metrics.rtt_label(),
+                ),
+                (
+                    i18n_key::RDP_QUALITY_DESKTOP_FPS,
+                    self.live_metrics.fps_label(),
+                ),
+                (
+                    i18n_key::RDP_QUALITY_FRAME_P95,
+                    cadence::Readout::gap_label(self.live_metrics.p95),
+                ),
+                (
+                    i18n_key::RDP_QUALITY_FRAME_MAX,
+                    cadence::Readout::gap_label(self.live_metrics.longest),
+                ),
+            ]);
+        }
         if let Some(quality) = &self.quality {
             rows.extend(quality.rows());
+        }
+        if self.config.remote_app.is_none() {
+            rows.push((
+                i18n_key::RDP_QUALITY_NOTE,
+                tr(i18n_key::RDP_QUALITY_DESKTOP_EXPLANATION).into(),
+            ));
+        } else if self.quality.is_some() {
+            rows.push((
+                i18n_key::RDP_QUALITY_NOTE,
+                tr(i18n_key::RDP_QUALITY_EXPLANATION).into(),
+            ));
         }
         rows.push((
             i18n_key::RDP_CLIPBOARD_CONTENT,
@@ -590,6 +715,31 @@ impl RdpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_bar_menus_follow_the_trigger_and_fit_their_own_pane() {
+        let pane = Bounds::new(
+            gpui::point(px(180.), px(40.)),
+            gpui::size(px(1000.), px(600.)),
+        );
+        let button = |right: f32, pane: Bounds<Pixels>| {
+            Bounds::new(
+                gpui::point(pane.left() + px(right - 24.), pane.top() + px(5.)),
+                gpui::size(px(24.), px(26.)),
+            )
+        };
+        for (right, expected_left) in [(520., 220.), (648., 348.), (70., 4.), (999., 696.)] {
+            let popup = popup_bounds(pane, button(right, pane));
+            assert_eq!(popup.left(), px(expected_left));
+            assert_eq!(popup.top(), px(ui::PANE_HEADER_HEIGHT));
+            assert_eq!(popup.size.width, px(300.));
+        }
+        let narrow = Bounds::new(pane.origin, gpui::size(px(160.), px(50.)));
+        let popup = popup_bounds(narrow, button(120., narrow));
+        assert_eq!(popup.left(), px(4.));
+        assert_eq!(popup.right(), px(156.));
+        assert!(popup.bottom() <= narrow.size.height);
+    }
 
     #[test]
     fn action_menu_only_shows_cancel_while_files_can_be_cancelled() {

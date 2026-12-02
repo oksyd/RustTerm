@@ -87,7 +87,7 @@ The Ubuntu `.deb` includes the application menu entry and installs runtime depen
 
 Packages include licenses, README, and build metadata. `SHA256SUMS` covers all downloads; each package also has an individual `.sha256` file.
 
-Windows packages are preview builds. RDP audio, clipboard files, folder redirection, exclusive keyboard capture, ZMODEM, and SQL SSH tunnels currently require Linux. Extract the complete ZIP to a writable folder. New Windows configurations automatically download and verify stable updates in the background. Quitting installs a ready update and keeps RustTerm closed. Choose **Restart RustTerm** in **Settings → Updates** to install and reopen immediately. Existing users can enable automatic downloads there.
+Windows packages are preview builds. Click the remote desktop to send the Windows key to an RDP session. RDP audio, clipboard files, folder redirection, ZMODEM, and SQL SSH tunnels currently require Linux. Extract the complete ZIP to a writable folder. New Windows configurations automatically download and verify stable updates in the background. Quitting installs a ready update and keeps RustTerm closed. Choose **Restart RustTerm** in **Settings → Updates** to install and reopen immediately. Existing users can enable automatic downloads there.
 
 '''
         with tempfile.TemporaryDirectory(prefix='rustterm-release-notes-') as temporary:

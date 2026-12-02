@@ -1,8 +1,61 @@
-use super::WindowState;
+use super::{RdpView, State, WindowState, cadence, menu};
+use gpui::Context;
 use rustterm::rdp::{RdpFrame, RdpPerformance};
 use std::time::{Duration, Instant};
 
-use rustterm::i18n::{messages as i18n_key, tr};
+use rustterm::i18n::messages as i18n_key;
+
+impl RdpView {
+    fn read_metrics(&self) -> cadence::Readout {
+        self.cadence.read(
+            Instant::now(),
+            self.quality.as_ref().and_then(Quality::network_rtt),
+        )
+    }
+
+    pub(super) fn suspend_metrics(&mut self) {
+        self.metrics_task = None;
+        self.live_metrics = Default::default();
+        self.cadence.suspend();
+    }
+
+    pub(super) fn sync_live_metrics(&mut self, toolbar_metrics: bool, cx: &mut Context<Self>) {
+        let reading =
+            toolbar_metrics || (self.menu_open && self.menu_page == menu::Page::ConnectionInfo);
+        if !(reading
+            && self.state == State::Connected
+            && self.config.remote_app.is_none()
+            && self.surface_visible())
+        {
+            self.metrics_task = None;
+            self.live_metrics = Default::default();
+        } else if self.metrics_task.is_none() {
+            self.live_metrics = self.read_metrics();
+            self.metrics_task = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    gpui::Timer::after(Duration::from_secs(1)).await;
+                    let keep = view.update(cx, |this, cx| {
+                        if !this.surface_visible() || this.state != State::Connected {
+                            this.metrics_task = None;
+                            return false;
+                        }
+                        let next = this.read_metrics();
+                        if this.live_metrics != next
+                            || (this.menu_open && this.menu_page == menu::Page::ConnectionInfo)
+                        {
+                            this.live_metrics = next;
+                            cx.notify();
+                        }
+                        true
+                    });
+                    if keep.ok() != Some(true) {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+}
 
 pub(super) struct Quality {
     sample: RdpPerformance,
@@ -25,6 +78,10 @@ fn timing_label(count: u64, total: Duration, max: Duration) -> String {
 }
 
 impl Quality {
+    pub(super) fn network_rtt(&self) -> Option<(Instant, Duration)> {
+        self.sample.network_rtt
+    }
+
     pub(super) fn rows(&self) -> Vec<(&'static str, String)> {
         let sample = &self.sample;
         let rate = if sample.interval.is_zero() {
@@ -71,10 +128,6 @@ impl Quality {
             (
                 i18n_key::RDP_QUALITY_FRAME_AGE,
                 timing_label(self.painted_frames, self.age.total, self.age.maximum),
-            ),
-            (
-                i18n_key::RDP_QUALITY_NOTE,
-                tr(i18n_key::RDP_QUALITY_EXPLANATION).into(),
             ),
         ]
     }

@@ -10,6 +10,20 @@ pub(super) enum KeyboardControl {
     Limited(Message),
 }
 
+#[cfg(any(windows, test))]
+fn note_logo_input(
+    gesture: &mut crate::app::input_capture::release_gesture::ReleaseGesture,
+    previous: Modifiers,
+    chord_keys_held: bool,
+    logo_activity: bool,
+) {
+    // Win events arrive outside GPUI. A completed Win tap only invalidates a
+    // release chord if that chord had already started.
+    if chord_keys_held || (previous.modified() && logo_activity) {
+        gesture.interrupt();
+    }
+}
+
 impl RdpView {
     pub fn captures_keyboard(&self) -> bool {
         !matches!(self.control, KeyboardControl::Released)
@@ -17,6 +31,16 @@ impl RdpView {
 
     pub fn contains_desktop(&self, position: Point<Pixels>) -> bool {
         self.surface_visible() && self.remote_position(position, false).is_some()
+    }
+
+    pub fn keeps_control_on_press(&self, event: &gpui::MouseDownEvent) -> bool {
+        self.contains_desktop(event.position)
+            || (self.surface_visible()
+                && self.fullscreen
+                && (self.toolbar_visible || self.toolbar_pinned || self.menu_open)
+                && self
+                    .toolbar_position
+                    .drag_handle_hit(event.position, event.button))
     }
 
     pub fn release_control(&mut self, cx: &mut Context<Self>) {
@@ -32,6 +56,7 @@ impl RdpView {
     }
 
     pub(super) fn drop_control(&mut self) {
+        self.toolbar_position.release();
         self.cursor.suspend_native();
         self.control = KeyboardControl::Released;
         self.capture_task = None;
@@ -49,8 +74,9 @@ impl RdpView {
             )
     }
 
-    pub(super) fn system_keys_captured(&self) -> bool {
-        matches!(self.control, KeyboardControl::Active(_))
+    pub(super) fn system_keys_via_gpui(&self) -> bool {
+        // The Windows backend sends both logo keys and their chords directly.
+        cfg!(target_os = "linux") && matches!(self.control, KeyboardControl::Active(_))
     }
 
     pub(super) fn has_native_capture(&self) -> bool {
@@ -58,6 +84,26 @@ impl RdpView {
             self.control,
             KeyboardControl::Pending(_) | KeyboardControl::Active(_)
         )
+    }
+
+    #[cfg(windows)]
+    pub(super) fn native_key_generation(&self) -> Option<u64> {
+        match &self.control {
+            KeyboardControl::Active(capture) => Some(capture.key_press_generation()),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn observe_logo_gesture(&mut self, previous: Modifiers) {
+        if let KeyboardControl::Active(capture) = &self.control {
+            note_logo_input(
+                &mut self.release_gesture,
+                previous,
+                capture.chord_keys_held(),
+                capture.take_gesture_interruption(),
+            );
+        }
     }
 
     pub(super) fn interrupt_release_gesture(&mut self) {
@@ -70,13 +116,14 @@ impl RdpView {
     }
 
     pub(super) fn update_release_gate(&mut self) {
-        let blocked = !self.physical_buttons.is_empty() || !self.preedit.is_empty();
+        let pointer_held = !self.physical_buttons.is_empty();
+        let composing = !self.preedit.is_empty();
         if let KeyboardControl::Pending(capture) | KeyboardControl::Active(capture) =
             &mut self.control
         {
-            capture.set_release_blocked(blocked);
+            capture.set_release_blocked(pointer_held, composing);
         }
-        if blocked {
+        if pointer_held || composing {
             self.release_gesture.interrupt();
         }
     }
@@ -101,7 +148,10 @@ impl RdpView {
         self.physical_modifiers = window.modifiers();
         self.release_gesture.reset();
         self.notice = None;
-        self.control = match InputCapture::request(window) {
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        self.control = match InputCapture::request(window, sender, &self.window_state.prompts) {
             Ok(capture) => KeyboardControl::Pending(capture),
             Err(error) => {
                 self.window_state
@@ -112,21 +162,30 @@ impl RdpView {
         self.update_release_gate();
         cx.emit(PaneEvent::Activity);
         cx.notify();
-        if matches!(self.control, KeyboardControl::Pending(_)) {
-            self.capture_task = Some(cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let keep = cx.update(|window, cx| {
-                        this.update(cx, |this, cx| this.poll_control(window, cx))
-                    });
-                    if !matches!(keep, Ok(Ok(true))) {
-                        break;
+        let KeyboardControl::Pending(capture) = &self.control else {
+            return;
+        };
+        let revoked = capture.revocation_signal();
+        if !self.poll_control(window, cx) {
+            return;
+        }
+        self.capture_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                match &revoked {
+                    Some(signal) => signal.cancelled().await,
+                    None => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await
                     }
                 }
-            }));
-        }
+                let keep = cx
+                    .update(|window, cx| this.update(cx, |this, cx| this.poll_control(window, cx)));
+                if !matches!(keep, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        }));
     }
 
     pub(super) fn poll_control(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -195,7 +254,11 @@ impl RdpView {
                 ui::colors().warning,
             ),
             KeyboardControl::Active(_) => (
-                i18n_key::RDP_CONTROLLING_REMOTE_DESKTOP_CTRL_ALT_RELEASES,
+                if cfg!(windows) {
+                    i18n_key::RDP_WINDOWS_LOGO_CONTROL_STATUS
+                } else {
+                    i18n_key::RDP_CONTROLLING_REMOTE_DESKTOP_CTRL_ALT_RELEASES
+                },
                 ui::colors().accent,
             ),
             KeyboardControl::Limited(_) => (
@@ -212,6 +275,33 @@ impl RdpView {
                 tr(i18n_key::RDP_EXCLUSIVE_KEYBOARD_CONTROL_IS_UNAVAILABLE_ORDINARY_INPUT_GOES_TO_THE)
             ),
             _ => tr(i18n_key::RDP_CONTROL_RELEASE_HELP).to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::input_capture::release_gesture::ReleaseGesture;
+
+    #[test]
+    fn windows_logo_interrupts_only_the_current_ctrl_alt_release_gesture() {
+        let none = Modifiers::default();
+        let ctrl = Modifiers::control();
+        let both = ctrl | Modifiers::alt();
+        for (logo_at_start, logo_tapped_during, should_release) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let mut gesture = ReleaseGesture::default();
+            // A previous tap of Win is still pending when a fresh Ctrl press arrives.
+            note_logo_input(&mut gesture, none, logo_at_start, true);
+            assert!(!gesture.modifiers_changed(none, ctrl));
+            assert!(!gesture.modifiers_changed(ctrl, both));
+            note_logo_input(&mut gesture, both, false, logo_tapped_during);
+            assert!(!gesture.modifiers_changed(both, ctrl));
+            assert_eq!(gesture.modifiers_changed(ctrl, none), should_release);
         }
     }
 }

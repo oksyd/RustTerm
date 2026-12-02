@@ -105,7 +105,7 @@ x11rb = { version = "0.13.2", default-features = false, features = ["xfixes"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = { version = "0.6.2", default-features = false, features = ["std"] }
-windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 
 [build-dependencies]
 embed-resource = { version = "3.0.12", default-features = false }
@@ -118,6 +118,7 @@ toml = { version = "1.1.8", default-features = false, features = ["serde", "pars
 unic-langid = { version = "0.9.6", default-features = false }
 
 [dev-dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["test-support"] }
 rand = { version = "0.10.3", default-features = false, features = ["thread_rng"] }
 
 [profile.dev]

@@ -91,10 +91,14 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
     pub(super) async fn report_performance(&mut self) -> Result<Step> {
         let now = Instant::now();
         self.performance_deadline = now + Duration::from_secs(5);
-        if self.performance.packets == 0 && self.performance.frames == 0 {
+        if self.performance.packets == 0
+            && self.performance.frames == 0
+            && self.performance.network_rtt.is_none()
+        {
             self.performance_started = now;
         } else if let Ok(permit) = self.events.try_reserve() {
             self.performance.interval = now - self.performance_started;
+            self.performance.network_rtt = self.session.network_rtt();
             self.performance.surface_updates = self.session.info().surface_updates();
             self.performance.nscodec = self.session.info().nscodec();
             self.performance.frame_acknowledgements = self.session.info().frame_acknowledgements()

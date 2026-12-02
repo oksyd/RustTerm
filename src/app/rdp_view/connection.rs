@@ -230,6 +230,8 @@ impl RdpView {
                 return;
             }
             RdpEvent::Connecting => {
+                self.suspend_metrics();
+                self.cadence = Default::default();
                 self.quality = None;
                 self.performance = performance::Performance::default();
                 self.close_application_windows(cx);
