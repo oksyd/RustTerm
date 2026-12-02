@@ -1,9 +1,18 @@
+## [0.1.21] - 2026-12-02
+
+### ⚡ Performance
+
+- *(rdp)* Reduce frame copying
 ## [0.1.20] - 2026-12-02
 
 ### 🐛 Bug Fixes
 
 - *(rdp)* Keep sessions open when data arrives for inactive channels
 - *(rdp)* Correct tile rendering, pointer mapping, and UDP loss recovery
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.20
 ## [0.1.19] - 2026-12-01
 
 ### 🚀 Features
