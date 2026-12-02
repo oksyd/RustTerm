@@ -1,3 +1,9 @@
+## [0.1.20] - 2026-12-02
+
+### 🐛 Bug Fixes
+
+- *(rdp)* Keep sessions open when data arrives for inactive channels
+- *(rdp)* Correct tile rendering, pointer mapping, and UDP loss recovery
 ## [0.1.19] - 2026-12-01
 
 ### 🚀 Features
@@ -5,6 +11,10 @@
 - Add terminal color presets and selectable SFTP file icon themes
 - *(ssh)* Redesign SFTP, port forwarding, and Docker sidebars
 - Add built-in Cisco AnyConnect tunnels for SSH and RDP
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.19
 ## [0.1.18] - 2026-11-21
 
 ### 🐛 Bug Fixes
