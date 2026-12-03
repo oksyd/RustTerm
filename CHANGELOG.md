@@ -1,8 +1,21 @@
+## [0.1.22] - 2026-12-03
+
+### 🚀 Features
+
+- *(rdp)* Forward the Windows key to the remote desktop
+
+### ⚡ Performance
+
+- *(rdp)* Speed up progressive decoding and reduce frame latency
 ## [0.1.21] - 2026-12-02
 
 ### ⚡ Performance
 
 - *(rdp)* Reduce frame copying
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.21
 ## [0.1.20] - 2026-12-02
 
 ### 🐛 Bug Fixes
