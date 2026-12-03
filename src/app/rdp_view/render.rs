@@ -372,14 +372,14 @@ impl Render for RdpView {
         let bar_visible = self.fullscreen
             && (self.toolbar_visible
                 || self.toolbar_pinned
-                || self.menu_open
+                || self.menu.is_some()
                 || self.toolbar_focus.focused(window).is_some());
         self.sync_live_metrics(bar_visible && self.toolbar_position.metrics_fit, cx);
         let header = ui::panel_header()
             .min_w_0()
-            .when(self.menu_open, |header| {
+            .when(self.menu.is_some(), |header| {
                 header.on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                    this.close_menu(window, cx);
+                    this.return_from_menu(false, window, cx);
                     cx.stop_propagation();
                 }))
             })
@@ -668,7 +668,7 @@ impl RdpView {
         )
         .tab_index(0)
         .when(
-            self.menu_open && self.menu_page != menu::Page::Display,
+            self.menu.is_some() && self.menu_page != menu::Page::Display,
             |button| button.bg(rgb(ui::colors().selected)),
         )
         .child(self.menu_anchor(menu::Page::Actions, cx))
@@ -761,8 +761,8 @@ impl RdpView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    if this.menu_open {
-                        this.close_menu(window, cx);
+                    if this.menu.is_some() {
+                        this.return_from_menu(false, window, cx);
                     }
                     window.prevent_default();
                     cx.stop_propagation();

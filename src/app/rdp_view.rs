@@ -37,6 +37,8 @@ mod performance;
 mod remote_app;
 mod remote_files;
 mod render;
+#[cfg(all(test, not(windows)))]
+mod test_support;
 
 pub struct RdpLaunch {
     pub ssh: Option<rustterm::session::SshOptions>,
@@ -160,7 +162,8 @@ pub struct RdpView {
     window_state: WindowState,
     focus: FocusHandle,
     menu_focus: FocusHandle,
-    menu_open: bool,
+    menu: Option<menu::OpenMenu>,
+    menu_keys_down: BTreeSet<String>,
     menu_page: menu::Page,
     menu_anchors: [Option<Bounds<Pixels>>; 2],
     menu_index: usize,
@@ -254,7 +257,7 @@ impl RdpView {
                 async {}
             }),
             cx.on_blur(&menu_focus, window, |this: &mut Self, _, cx| {
-                if std::mem::take(&mut this.menu_open) {
+                if this.menu.take().is_some() {
                     cx.emit(PaneEvent::Activity);
                     cx.notify();
                 }
@@ -270,7 +273,11 @@ impl RdpView {
                 cx.notify();
             }),
             cx.on_blur(&focus, window, |this: &mut Self, window, cx| {
-                this.release_control(cx);
+                // Opening our menu has already released all remote input. Keep
+                // its return destination only while this menu owns the focus.
+                if this.menu.is_none() || !this.menu_focus.is_focused(window) {
+                    this.release_control(cx);
+                }
                 this.physical_buttons.clear();
                 // Window deactivation also emits blur; keep pending copies when
                 // switching to the local file manager without changing panes.
@@ -291,7 +298,7 @@ impl RdpView {
                     {
                         this.focus.focus(window);
                     }
-                    this.menu_open = false;
+                    this.menu = None;
                     this.release_control(cx);
                     this.physical_buttons.clear();
                 } else {
@@ -380,7 +387,8 @@ impl RdpView {
             window_state,
             focus,
             menu_focus,
-            menu_open: false,
+            menu: None,
+            menu_keys_down: BTreeSet::new(),
             menu_page: menu::Page::Actions,
             menu_anchors: [None; 2],
             menu_index: 0,
@@ -619,7 +627,7 @@ impl RdpView {
                 self.toolbar_focus.reset_return();
                 self.suspend_metrics();
                 self.invalidate_frame_acknowledgements();
-                self.menu_open = false;
+                self.menu = None;
                 self.clipboard.cancel_export();
                 self.release_control(cx);
                 self.resize_task = None;
@@ -638,7 +646,7 @@ impl RdpView {
             self.toolbar_focus.reset_return();
             self.suspend_metrics();
             self.invalidate_frame_acknowledgements();
-            self.menu_open = false;
+            self.menu = None;
             self.release_control(cx);
             self.cancel_remote_file_receive(cx);
             let revision = self.clipboard.begin();
@@ -738,7 +746,7 @@ impl RdpView {
         !self.window_state.is_locked()
             && (self.surface_visible()
                 || (self.config.remote_app.is_some() && self.applications.active.is_some()))
-            && !self.menu_open
+            && self.menu.is_none()
             && self.state == State::Connected
             && !self.stale_desktop
             && !self.window_state.prompts.is_busy()
@@ -827,7 +835,7 @@ impl RdpView {
         self.invalidate_frame_acknowledgements();
         self.performance.flush(&self.window_state, self.index);
         self.reconnect_policy = ReconnectPolicy::Manual;
-        self.menu_open = false;
+        self.menu = None;
         self.drop_control();
         if let Some(sender) = self.sender.take() {
             sender.close();

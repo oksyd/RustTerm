@@ -5,8 +5,17 @@ use std::time::Duration;
 
 pub(super) enum KeyboardControl {
     Released,
-    Pending(InputCapture),
+    Pending {
+        capture: InputCapture,
+        // Ordinary input resumes before the compositor grants system shortcuts again.
+        resumed: bool,
+    },
     Active(InputCapture),
+    Limited(Message),
+}
+
+pub(super) enum ResumeControl {
+    Exclusive,
     Limited(Message),
 }
 
@@ -34,16 +43,34 @@ impl RdpView {
     }
 
     pub fn keeps_control_on_press(&self, event: &gpui::MouseDownEvent) -> bool {
+        if self.config.remote_app.is_some() || !self.input_enabled() {
+            return false;
+        }
+        let on_bar = self.fullscreen
+            && self
+                .toolbar_position
+                .visible_controls_contain(event.position);
+        if (!self.fullscreen || on_bar)
+            && self
+                .menu_anchors
+                .iter()
+                .flatten()
+                .any(|bounds| !bounds.is_empty() && bounds.contains(&event.position))
+        {
+            return event.button == gpui::MouseButton::Left;
+        }
         self.contains_desktop(event.position)
-            || (self.surface_visible()
-                && self.fullscreen
-                && (self.toolbar_visible || self.toolbar_pinned || self.menu_open)
+            || (on_bar
                 && self
                     .toolbar_position
                     .drag_handle_hit(event.position, event.button))
     }
 
     pub fn release_control(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.menu {
+            menu.resume = None;
+            self.toolbar_focus.reset_return();
+        }
         if self.fullscreen {
             self.show_fullscreen_bar(cx);
         }
@@ -70,7 +97,9 @@ impl RdpView {
             && self.input_enabled()
             && matches!(
                 self.control,
-                KeyboardControl::Active(_) | KeyboardControl::Limited(_)
+                KeyboardControl::Active(_)
+                    | KeyboardControl::Limited(_)
+                    | KeyboardControl::Pending { resumed: true, .. }
             )
     }
 
@@ -82,7 +111,7 @@ impl RdpView {
     pub(super) fn has_native_capture(&self) -> bool {
         matches!(
             self.control,
-            KeyboardControl::Pending(_) | KeyboardControl::Active(_)
+            KeyboardControl::Pending { .. } | KeyboardControl::Active(_)
         )
     }
 
@@ -108,7 +137,7 @@ impl RdpView {
 
     pub(super) fn interrupt_release_gesture(&mut self) {
         self.release_gesture.interrupt();
-        if let KeyboardControl::Pending(capture) | KeyboardControl::Active(capture) =
+        if let KeyboardControl::Pending { capture, .. } | KeyboardControl::Active(capture) =
             &mut self.control
         {
             capture.interrupt_release_gesture();
@@ -118,7 +147,7 @@ impl RdpView {
     pub(super) fn update_release_gate(&mut self) {
         let pointer_held = !self.physical_buttons.is_empty();
         let composing = !self.preedit.is_empty();
-        if let KeyboardControl::Pending(capture) | KeyboardControl::Active(capture) =
+        if let KeyboardControl::Pending { capture, .. } | KeyboardControl::Active(capture) =
             &mut self.control
         {
             capture.set_release_blocked(pointer_held, composing);
@@ -129,6 +158,34 @@ impl RdpView {
     }
 
     pub(super) fn request_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.acquire_control(None, window, cx);
+    }
+
+    pub(super) fn menu_control(&self) -> Option<ResumeControl> {
+        match &self.control {
+            KeyboardControl::Pending { resumed: true, .. } | KeyboardControl::Active(_) => {
+                Some(ResumeControl::Exclusive)
+            }
+            KeyboardControl::Limited(reason) => Some(ResumeControl::Limited(reason.clone())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resume_control(
+        &mut self,
+        previous: ResumeControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.acquire_control(Some(previous), window, cx);
+    }
+
+    fn acquire_control(
+        &mut self,
+        previous: Option<ResumeControl>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.config.remote_app.is_some()
             || self.captures_keyboard()
             || !self.input_enabled()
@@ -151,18 +208,25 @@ impl RdpView {
         let Some(sender) = &self.sender else {
             return;
         };
-        self.control = match InputCapture::request(window, sender, &self.window_state.prompts) {
-            Ok(capture) => KeyboardControl::Pending(capture),
-            Err(error) => {
-                self.window_state
-                    .record("rdp-keyboard-capture-unavailable", self.index);
-                KeyboardControl::Limited(Message::from_error(error))
+        self.control = if let Some(ResumeControl::Limited(reason)) = previous {
+            KeyboardControl::Limited(reason)
+        } else {
+            match InputCapture::request(window, sender, &self.window_state.prompts) {
+                Ok(capture) => KeyboardControl::Pending {
+                    capture,
+                    resumed: previous.is_some(),
+                },
+                Err(error) => {
+                    self.window_state
+                        .record("rdp-keyboard-capture-unavailable", self.index);
+                    KeyboardControl::Limited(Message::from_error(error))
+                }
             }
         };
         self.update_release_gate();
         cx.emit(PaneEvent::Activity);
         cx.notify();
-        let KeyboardControl::Pending(capture) = &self.control else {
+        let KeyboardControl::Pending { capture, .. } = &self.control else {
             return;
         };
         let revoked = capture.revocation_signal();
@@ -194,7 +258,7 @@ impl RdpView {
             return false;
         }
         let (previous, capture) = match &mut self.control {
-            KeyboardControl::Pending(capture) => (CaptureStatus::Pending, capture),
+            KeyboardControl::Pending { capture, .. } => (CaptureStatus::Pending, capture),
             KeyboardControl::Active(capture) => (CaptureStatus::Active, capture),
             _ => return false,
         };
@@ -207,25 +271,14 @@ impl RdpView {
             (CaptureStatus::Pending, CaptureStatus::Active) if !capture.has_held_keys() => {
                 self.control = match std::mem::replace(&mut self.control, KeyboardControl::Released)
                 {
-                    KeyboardControl::Pending(capture) => KeyboardControl::Active(capture),
+                    KeyboardControl::Pending { capture, .. } => KeyboardControl::Active(capture),
                     state => state,
                 };
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             }
             (_, CaptureStatus::Denied) => {
-                self.drop_control();
-                if previous == CaptureStatus::Active {
-                    self.notice = Some(
-                        i18n_key::RDP_THE_DESKTOP_RELEASED_KEYBOARD_CONTROL_CLICK_THE_REMOTE_DESKTOP_TO,
-                    );
-                } else {
-                    self.control = KeyboardControl::Limited(Message::new(
-                        i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
-                    ));
-                }
-                cx.emit(PaneEvent::Activity);
-                cx.notify();
+                self.capture_denied(previous, cx);
                 return false;
             }
             _ => {}
@@ -233,11 +286,32 @@ impl RdpView {
         true
     }
 
+    fn capture_denied(&mut self, previous: CaptureStatus, cx: &mut Context<Self>) {
+        if previous == CaptureStatus::Pending && self.remote_input_enabled() {
+            // Only ordinary input could have been sent while resuming. Let the
+            // physical key/button releases finish it after the guard is dropped.
+            self.capture_task = None;
+        } else {
+            self.drop_control();
+        }
+        if previous == CaptureStatus::Active {
+            self.notice = Some(
+                i18n_key::RDP_THE_DESKTOP_RELEASED_KEYBOARD_CONTROL_CLICK_THE_REMOTE_DESKTOP_TO,
+            );
+        } else {
+            self.control = KeyboardControl::Limited(Message::new(
+                i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+            ));
+        }
+        cx.emit(PaneEvent::Activity);
+        cx.notify();
+    }
+
     pub(super) fn control_badge(&self) -> &'static str {
         match self.control {
             KeyboardControl::Released => i18n_key::RDP_KEYBOARD_LOCAL,
             KeyboardControl::Active(_) => i18n_key::RDP_KEYBOARD_REMOTE,
-            KeyboardControl::Pending(_) | KeyboardControl::Limited(_) => {
+            KeyboardControl::Pending { .. } | KeyboardControl::Limited(_) => {
                 i18n_key::RDP_KEYBOARD_LIMITED
             }
         }
@@ -249,7 +323,7 @@ impl RdpView {
                 i18n_key::RDP_CLICK_THE_REMOTE_DESKTOP_TO_TAKE_CONTROL,
                 ui::colors().muted,
             ),
-            KeyboardControl::Pending(_) => (
+            KeyboardControl::Pending { .. } => (
                 i18n_key::RDP_REQUESTING_KEYBOARD_CONTROL_CTRL_ALT_RELEASES,
                 ui::colors().warning,
             ),
@@ -283,6 +357,43 @@ impl RdpView {
 mod tests {
     use super::*;
     use crate::app::input_capture::release_gesture::ReleaseGesture;
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn denying_system_shortcuts_preserves_ordinary_input_until_key_and_button_up(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        let desktop = view.update(&mut cx.cx, |view, _| {
+            view.control = KeyboardControl::Limited(Message::new(
+                i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+            ));
+            view.bounds.unwrap().center()
+        });
+        let key = gpui::Keystroke::parse("a").unwrap();
+        cx.simulate_mouse_down(desktop, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: key.clone(),
+            is_held: false,
+        });
+        view.update(&mut cx.cx, |view, cx| {
+            assert!(view.pressed_keys.contains(&0x1e));
+            assert!(view.pressed_buttons.contains(&RdpMouseButton::Left));
+            // Feed the native permission result while ordinary input is live.
+            view.capture_denied(CaptureStatus::Pending, cx);
+            assert!(view.pressed_keys.contains(&0x1e));
+            assert!(view.pressed_buttons.contains(&RdpMouseButton::Left));
+            assert!(!view.system_keys_via_gpui());
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: key });
+        cx.simulate_mouse_up(desktop, gpui::MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.pressed_keys.is_empty());
+            assert!(view.pressed_buttons.is_empty());
+            assert!(view.remote_input_enabled());
+        });
+    }
 
     #[test]
     fn windows_logo_interrupts_only_the_current_ctrl_alt_release_gesture() {

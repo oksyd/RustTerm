@@ -224,7 +224,7 @@ impl RdpView {
                 performance::record_backend(&self.window_state, self.index, &sample);
                 self.quality = Some(self.performance.quality(sample));
                 self.performance.flush(&self.window_state, self.index);
-                if self.menu_open && self.menu_page == menu::Page::ConnectionInfo {
+                if self.menu.is_some() && self.menu_page == menu::Page::ConnectionInfo {
                     cx.notify();
                 }
                 return;

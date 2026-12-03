@@ -380,7 +380,7 @@ impl RdpView {
             && window.is_window_active()
             && !self.closed
         {
-            self.toolbar_focus.resume_remote = self.captures_keyboard();
+            self.toolbar_focus.resume_remote = self.menu_control();
             self.release_control(cx);
             self.toolbar_focus
                 .handle(fullscreen::ToolbarButton::Pin)
@@ -507,15 +507,18 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.menu_key_up(event, window, cx) {
+            return;
+        }
         if event.keystroke.key == "escape"
             && std::mem::take(&mut self.toolbar_focus.escape_pressed)
             && self.fullscreen
             && self.toolbar_focus.focused(window).is_some()
         {
-            let resume = self.toolbar_focus.resume_remote;
+            let resume = self.toolbar_focus.resume_remote.take();
             self.focus.focus(window);
-            if resume {
-                self.request_control(window, cx);
+            if let Some(previous) = resume {
+                self.resume_control(previous, window, cx);
             }
             self.hide_fullscreen_bar_later(cx);
             window.prevent_default();
@@ -1122,7 +1125,7 @@ impl RdpView {
             || (!self.visible && !application_active)
             || self.closed
             || self.state != State::Connected
-            || self.menu_open
+            || self.menu.is_some()
             || self.window_state.prompts.is_busy()
             || (!self.focus.is_focused(window) && !application_active)
         {
@@ -1168,7 +1171,7 @@ impl RdpView {
             || (!self.visible && !application_active)
             || self.closed
             || self.state != State::Connected
-            || self.menu_open
+            || self.menu.is_some()
             || self.window_state.prompts.is_busy()
             || (!application_active
                 && (!self.focus.is_focused(window) || (!window.is_window_active() && !is_x11())))

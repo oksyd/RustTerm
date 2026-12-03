@@ -20,8 +20,8 @@ impl RdpView {
     }
 
     pub(super) fn sync_live_metrics(&mut self, toolbar_metrics: bool, cx: &mut Context<Self>) {
-        let reading =
-            toolbar_metrics || (self.menu_open && self.menu_page == menu::Page::ConnectionInfo);
+        let reading = toolbar_metrics
+            || (self.menu.is_some() && self.menu_page == menu::Page::ConnectionInfo);
         if !(reading
             && self.state == State::Connected
             && self.config.remote_app.is_none()
@@ -41,7 +41,7 @@ impl RdpView {
                         }
                         let next = this.read_metrics();
                         if this.live_metrics != next
-                            || (this.menu_open && this.menu_page == menu::Page::ConnectionInfo)
+                            || (this.menu.is_some() && this.menu_page == menu::Page::ConnectionInfo)
                         {
                             this.live_metrics = next;
                             cx.notify();

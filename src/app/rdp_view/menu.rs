@@ -6,6 +6,15 @@ use gpui::{
 use rustterm::i18n::messages as i18n_key;
 use ui::Icon;
 
+#[cfg(test)]
+mod interaction_tests;
+
+pub(super) struct OpenMenu {
+    pub(super) resume: Option<control::ResumeControl>,
+    from_toolbar: bool,
+    pressed_key: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Actions,
@@ -134,7 +143,7 @@ impl RdpView {
         .flex_shrink_0()
         .whitespace_nowrap()
         .when(
-            self.menu_open && self.menu_page == Page::Display,
+            self.menu.is_some() && self.menu_page == Page::Display,
             |button| button.bg(rgb(ui::colors().selected)),
         )
         .child(ui::icon(Icon::ChevronDown).size(px(12.)))
@@ -195,13 +204,23 @@ impl RdpView {
         {
             return;
         }
-        if self.menu_open && self.menu_page.button_index() == page.button_index() {
+        if self.menu.is_some() && self.menu_page.button_index() == page.button_index() {
             self.close_menu(window, cx);
         } else {
-            if !self.menu_open {
+            if self.menu.is_none() {
+                let from_toolbar = self.fullscreen && self.toolbar_focus.focused(window).is_some();
+                let resume = if from_toolbar {
+                    self.toolbar_focus.resume_remote.take()
+                } else {
+                    self.menu_control()
+                };
                 self.release_control(cx);
+                self.menu = Some(OpenMenu {
+                    resume,
+                    from_toolbar,
+                    pressed_key: None,
+                });
             }
-            self.menu_open = true;
             self.select_first_menu_action(page);
             cx.emit(PaneEvent::Focused(self.index));
             self.menu_focus.focus(window);
@@ -236,16 +255,31 @@ impl RdpView {
     }
 
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_menu(cx);
-        self.focus.focus(window);
+        self.return_from_menu(true, window, cx);
     }
 
-    fn dismiss_menu(&mut self, cx: &mut Context<Self>) {
-        self.menu_open = false;
+    pub(super) fn return_from_menu(
+        &mut self,
+        restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.dismiss_menu(cx) else {
+            return;
+        };
+        self.focus.focus(window);
+        if restore && let Some(previous) = menu.resume {
+            self.resume_control(previous, window, cx);
+        }
+    }
+
+    fn dismiss_menu(&mut self, cx: &mut Context<Self>) -> Option<OpenMenu> {
+        let menu = self.menu.take()?;
         self.hide_fullscreen_bar_later(cx);
         self.menu_page = Page::Actions;
         cx.emit(PaneEvent::Activity);
         cx.notify();
+        Some(menu)
     }
 
     fn menu_action_enabled(&self, action: Action) -> bool {
@@ -279,7 +313,7 @@ impl RdpView {
     }
 
     fn run_menu_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.menu_open
+        if self.menu.is_none()
             || !self.surface_visible()
             || !window.is_window_active()
             || self.closed
@@ -294,7 +328,11 @@ impl RdpView {
             cx.notify();
             return;
         }
-        self.close_menu(window, cx);
+        let restore = !matches!(
+            action,
+            Action::SendFiles | Action::SendFolders | Action::Disconnect
+        );
+        self.return_from_menu(restore, window, cx);
         match action {
             Action::Dynamic | Action::Fit | Action::Actual => {
                 if self.zoom == Zoom::Dynamic
@@ -347,65 +385,96 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.menu_open {
-            return false;
-        }
-        if self.menu_page == Page::ConnectionInfo {
-            if matches!(
-                event.keystroke.key.as_str(),
-                "escape" | "left" | "backspace" | "enter" | "return" | "space"
-            ) {
-                self.menu_page = Page::Actions;
-                self.scroll_to_menu_selection();
-                cx.notify();
+        let key = event.keystroke.key.as_str();
+        let Some(menu) = self.menu.as_mut() else {
+            // A key held across dismissal still belongs to the menu until its
+            // release. A fresh press also clears a release missed during blur.
+            if !event.is_held {
+                self.menu_keys_down.remove(key);
+                return false;
+            }
+            if !self.menu_keys_down.contains(key) {
+                return false;
             }
             window.prevent_default();
             cx.stop_propagation();
             return true;
+        };
+        if !event.is_held {
+            self.menu_keys_down.insert(key.to_owned());
         }
-        let actions = self.menu_page.actions();
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                let trigger = if self.menu_page == Page::Display {
-                    fullscreen::ToolbarButton::Display
-                } else {
-                    fullscreen::ToolbarButton::Actions
-                };
-                if self.fullscreen {
-                    self.dismiss_menu(cx);
+        // Commit on key-up so holding the menu key cannot type into the desktop
+        // or activate the parent menu after leaving the information page.
+        let activate = matches!(key, "escape" | "enter" | "return" | "space")
+            || (self.menu_page == Page::ConnectionInfo && matches!(key, "left" | "backspace"));
+        if menu.pressed_key.is_none() && activate && !event.is_held {
+            menu.pressed_key = Some(key.to_owned());
+        } else if menu.pressed_key.is_none() && !activate && self.menu_page != Page::ConnectionInfo
+        {
+            let enabled: Vec<_> = self
+                .menu_page
+                .actions()
+                .iter()
+                .map(|action| self.menu_action_enabled(*action))
+                .collect();
+            if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
+                self.menu_index = index;
+                self.scroll_to_menu_selection();
+                cx.notify();
+            }
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        true
+    }
+
+    pub(super) fn menu_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke.key;
+        let started_in_menu = self.menu_keys_down.remove(key);
+        let Some(menu) = self.menu.as_mut() else {
+            if started_in_menu {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return started_in_menu;
+        };
+        if menu.pressed_key.take_if(|pressed| pressed == key).is_some()
+            && window.is_window_active()
+            && self.menu_focus.is_focused(window)
+        {
+            if self.menu_page == Page::ConnectionInfo {
+                self.menu_page = Page::Actions;
+                self.scroll_to_menu_selection();
+                cx.notify();
+            } else if key == "escape" {
+                if menu.from_toolbar && self.fullscreen {
+                    let trigger = if self.menu_page == Page::Display {
+                        fullscreen::ToolbarButton::Display
+                    } else {
+                        fullscreen::ToolbarButton::Actions
+                    };
+                    self.toolbar_focus.resume_remote =
+                        self.dismiss_menu(cx).and_then(|menu| menu.resume);
                     self.toolbar_focus.handle(trigger).focus(window);
                 } else {
                     self.close_menu(window, cx);
                 }
-            }
-            "enter" | "return" | "space" => {
-                if let Some(&action) = actions.get(self.menu_index) {
-                    self.run_menu_action(action, window, cx);
-                }
-            }
-            _ => {
-                let enabled: Vec<_> = actions
-                    .iter()
-                    .map(|action| self.menu_action_enabled(*action))
-                    .collect();
-                if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
-                    self.menu_index = index;
-                    self.scroll_to_menu_selection();
-                }
+            } else if let Some(&action) = self.menu_page.actions().get(self.menu_index) {
+                self.run_menu_action(action, window, cx);
             }
         }
-        // Consume every key while the menu owns focus, including unhandled
-        // shortcuts, so none can edit the remote desktop behind it.
         window.prevent_default();
         cx.stop_propagation();
-        cx.notify();
         true
     }
 
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.menu_open {
-            return None;
-        }
+        self.menu.as_ref()?;
         let mut popup = div()
             .id(("rdp-actions-popup", self.index))
             .py(px(4.))
@@ -582,9 +651,7 @@ impl RdpView {
     }
 
     pub(super) fn render_menu_backdrop(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if !self.menu_open {
-            return None;
-        }
+        self.menu.as_ref()?;
         let mut backdrop = div()
             .absolute()
             .top(px(if self.fullscreen {

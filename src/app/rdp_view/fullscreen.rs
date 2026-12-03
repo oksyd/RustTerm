@@ -1,13 +1,14 @@
 use super::*;
 use gpui::{
-    AnyElement, CursorStyle, DispatchPhase, MouseButton, MouseMoveEvent, MouseUpEvent, canvas, div,
-    px, rgb,
+    AnyElement, CursorStyle, DispatchPhase, HitboxBehavior, MouseButton, MouseMoveEvent,
+    MouseUpEvent, canvas, div, px, rgb,
 };
 use std::time::Duration;
 
 const BAR_MAX_WIDTH: f32 = 620.;
 const BAR_PADDING: f32 = 8.;
 const BAR_GAP: f32 = 6.;
+const TRIGGER_HEIGHT: f32 = 3.;
 const METRICS_WIDTH: f32 = 151.;
 
 fn metrics_fit(available: f32, actions: f32, title_width: impl FnOnce() -> f32) -> bool {
@@ -44,7 +45,7 @@ impl ToolbarButton {
 
 pub(super) struct ToolbarFocus {
     handles: [FocusHandle; ToolbarButton::ORDER.len()],
-    pub(super) resume_remote: bool,
+    pub(super) resume_remote: Option<control::ResumeControl>,
     pub(super) escape_pressed: bool,
 }
 
@@ -52,13 +53,13 @@ impl ToolbarFocus {
     pub(super) fn new(cx: &App) -> Self {
         Self {
             handles: std::array::from_fn(|_| cx.focus_handle()),
-            resume_remote: false,
+            resume_remote: None,
             escape_pressed: false,
         }
     }
 
     pub(super) fn reset_return(&mut self) {
-        self.resume_remote = false;
+        self.resume_remote = None;
         self.escape_pressed = false;
     }
 
@@ -78,6 +79,7 @@ pub(super) struct ToolbarPosition {
     grab_offset: Option<f32>,
     bounds: Bounds<Pixels>,
     handle_bounds: Bounds<Pixels>,
+    pointer_in_trigger: bool,
     pub(super) metrics_fit: bool,
     track_left: f32,
     travel: f32,
@@ -90,6 +92,7 @@ impl Default for ToolbarPosition {
             grab_offset: None,
             bounds: Bounds::default(),
             handle_bounds: Bounds::default(),
+            pointer_in_trigger: false,
             metrics_fit: false,
             track_left: 0.,
             travel: 0.,
@@ -98,6 +101,10 @@ impl Default for ToolbarPosition {
 }
 
 impl ToolbarPosition {
+    pub(super) fn visible_controls_contain(&self, point: Point<Pixels>) -> bool {
+        self.bounds.size.height > px(TRIGGER_HEIGHT) && self.bounds.contains(&point)
+    }
+
     pub(super) fn drag_handle_hit(&self, point: Point<Pixels>, button: MouseButton) -> bool {
         button == MouseButton::Left
             && !self.handle_bounds.is_empty()
@@ -173,6 +180,7 @@ impl RdpView {
     pub(super) fn show_fullscreen_bar(&mut self, cx: &mut Context<Self>) {
         self.toolbar_task = None;
         if !self.toolbar_visible {
+            self.toolbar_position.pointer_in_trigger = false;
             self.toolbar_visible = true;
             cx.notify();
         }
@@ -192,7 +200,7 @@ impl RdpView {
                 if this.fullscreen
                     && !this.toolbar_pinned
                     && !this.toolbar_hovered
-                    && !this.menu_open
+                    && this.menu.is_none()
                     && !this.toolbar_position.is_dragging()
                 {
                     this.toolbar_visible = false;
@@ -377,18 +385,13 @@ impl RdpView {
         let bar = div()
             .id(("rdp-fullscreen-bar", index))
             .min_w_0()
-            .occlude()
+            .when(visible, |bar| bar.occlude())
             .when(!visible, |strip| {
-                strip
-                    .h(px(3.))
-                    .overflow_hidden()
-                    .on_mouse_move(cx.listener(|this, _, _, cx| {
-                        this.show_fullscreen_bar(cx);
-                        this.hide_fullscreen_bar_later(cx);
-                    }))
+                strip.h(px(TRIGGER_HEIGHT)).overflow_hidden()
             })
             .child(controls.when(!visible, |controls| controls.invisible()))
-            .child(self.toolbar_drag_listener(cx));
+            .when(visible, |bar| bar.child(self.toolbar_drag_listener(cx)))
+            .when(!visible, |bar| bar.child(self.toolbar_trigger(cx)));
         let view = cx.weak_entity();
         let spacer = |weight| {
             let mut spacer = div().w_0();
@@ -417,6 +420,55 @@ impl RdpView {
                 .child(spacer(1. - self.toolbar_position.fraction))
                 .into_any_element(),
         )
+    }
+
+    fn toolbar_trigger(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
+            move |_, trigger, window, _| {
+                let moving = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let Some(view) = moving.upgrade() else { return };
+                    let inside = trigger.is_hovered(window);
+                    if view.read(cx).toolbar_position.pointer_in_trigger == inside {
+                        return;
+                    }
+                    view.update(cx, |this, cx| {
+                        this.toolbar_position.pointer_in_trigger = inside;
+                        if inside
+                            && event.pressed_button.is_none()
+                            && this.pressed_buttons.is_empty()
+                        {
+                            this.show_fullscreen_bar(cx);
+                            this.hide_fullscreen_bar_later(cx);
+                        }
+                    });
+                });
+                let released = view.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        // The desktop may have captured every preceding drag move.
+                        let inside = trigger.is_hovered(window);
+                        let _ = released.update(cx, |this, _| {
+                            this.toolbar_position.pointer_in_trigger = inside
+                        });
+                    }
+                });
+                window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = view.update(cx, |this, _| {
+                            this.toolbar_position.pointer_in_trigger = false
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
     fn toolbar_drag_listener(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -492,6 +544,86 @@ impl RdpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The GPUI test window provides no native Windows input hook.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_remote_drag_can_release_on_the_hidden_bar_then_reenter_to_reveal_it(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.fullscreen = true;
+                view.toolbar_visible = false;
+                view.toolbar_pinned = false;
+                view.control = control::KeyboardControl::Limited(Message::new(
+                    i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+                ));
+                cx.notify();
+            });
+        });
+        let edge = cx.update(|_, cx| {
+            let strip = view.read(cx).toolbar_position.bounds;
+            assert_eq!(strip.size.height, px(TRIGGER_HEIGHT));
+            strip.center()
+        });
+        let outside = gpui::point(edge.x, edge.y + px(60.));
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_mouse_move(outside, None, modifiers);
+        cx.simulate_mouse_down(outside, MouseButton::Left, modifiers);
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).pressed_buttons.as_slice(),
+                &[RdpMouseButton::Left]
+            )
+        });
+        cx.simulate_mouse_move(edge, MouseButton::Left, modifiers);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(!view.toolbar_visible, "drag entered trigger");
+            let remote_edge = view.remote_position(edge, true).unwrap();
+            assert!(
+                !view.cursor.needs_local_move(remote_edge),
+                "desktop received drag motion"
+            );
+        });
+        cx.simulate_mouse_up(edge, MouseButton::Left, modifiers);
+        cx.update(|_, cx| {
+            assert!(
+                view.read(cx).pressed_buttons.is_empty(),
+                "desktop received button release"
+            )
+        });
+        cx.simulate_mouse_move(edge + gpui::point(px(1.), px(0.)), None, modifiers);
+        cx.update(|_, cx| assert!(!view.read(cx).toolbar_visible, "released inside trigger"));
+        cx.simulate_mouse_down(edge, MouseButton::Left, modifiers);
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).pressed_buttons.as_slice(),
+                &[RdpMouseButton::Left]
+            )
+        });
+        cx.simulate_mouse_up(edge, MouseButton::Left, modifiers);
+        cx.simulate_event(gpui::MouseExitEvent {
+            position: edge,
+            ..Default::default()
+        });
+        cx.simulate_mouse_move(edge, None, modifiers);
+        cx.update(|_, cx| assert!(view.read(cx).toolbar_visible, "deliberate reentry"));
+
+        let handle = cx.update(|_, cx| view.read(cx).toolbar_position.handle_bounds.center());
+        let destination = handle + gpui::point(px(80.), px(0.));
+        cx.simulate_mouse_down(handle, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(destination, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(destination, MouseButton::Left, modifiers);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.toolbar_position.handle_bounds.center(), destination);
+            assert!(view.pressed_buttons.is_empty());
+        });
+    }
 
     #[test]
     fn tab_and_shift_tab_traverse_the_visible_actions_in_order_and_wrap() {
