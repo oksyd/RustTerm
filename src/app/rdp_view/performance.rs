@@ -323,6 +323,9 @@ impl Performance {
 
 pub(super) fn record_backend(window: &WindowState, pane: usize, sample: &RdpPerformance) {
     let pane = pane as u64;
+    if let Some([rtt, age]) = rtt_diagnostic(Instant::now(), sample.network_rtt) {
+        window.record_values("rdp-backend-rtt-us", [pane, rtt, age]);
+    }
     // Wire codec identifiers; 0xffff denotes no GFX bitmap received yet.
     let codec = match sample.graphics_codec {
         None => 0xffff,
@@ -372,8 +375,44 @@ pub(super) fn record_backend(window: &WindowState, pane: usize, sample: &RdpPerf
             sample.frames,
             micros(sample.snapshot_time),
             micros(sample.max_snapshot_time),
+            sample.replaced_frames,
         ],
     );
+    if let Some(timing) = &sample.gfx_frame_timing {
+        // START through output composition, and the subset spent applying
+        // compressed or raw WIRE_TO_SURFACE bitmaps to their target surfaces.
+        window.record_values(
+            "rdp-gfx-frame-timing-us",
+            [
+                pane,
+                timing.frames,
+                micros(timing.span),
+                micros(timing.max_span),
+                micros(timing.wire_to_surface),
+                micros(timing.max_wire_to_surface),
+            ],
+        );
+        let [progressive, clear, raw, other] = timing.codec_time.map(micros);
+        window.record_values(
+            "rdp-gfx-codec-timing-us",
+            [pane, progressive, clear, raw, other],
+        );
+        let [empty, single, small, large] = timing.raster_batches;
+        if timing.raster_batches != [0; 4] {
+            window.record_values(
+                "rdp-gfx-progressive-raster",
+                [
+                    pane,
+                    micros(timing.raster_time),
+                    timing.raster_tiles,
+                    empty,
+                    single,
+                    small,
+                    large,
+                ],
+            );
+        }
+    }
     for (name, latency) in [
         ("rdp-command-latency-us", &sample.command_latency),
         ("rdp-writer-latency-us", &sample.writer_latency),
@@ -403,9 +442,32 @@ fn micros(duration: Duration) -> u64 {
     duration.as_micros().min(u128::from(u64::MAX)) as u64
 }
 
+fn rtt_diagnostic(now: Instant, report: Option<(Instant, Duration)>) -> Option<[u64; 2]> {
+    cadence::recent_rtt(now, report).map(|(rtt, age)| [micros(rtt), micros(age)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_rtt_diagnostics_preserve_measurement_age_and_omit_missing_or_expired_reports() {
+        let measured = Instant::now();
+        let report = Some((measured, Duration::from_millis(23)));
+        assert_eq!(
+            rtt_diagnostic(measured + Duration::from_millis(1250), report),
+            Some([23_000, 1_250_000])
+        );
+        assert_eq!(rtt_diagnostic(measured, None), None);
+        assert_eq!(
+            rtt_diagnostic(measured + Duration::from_secs(30), report),
+            None
+        );
+        assert_eq!(
+            rtt_diagnostic(measured, Some((measured, Duration::ZERO))),
+            Some([0, 0])
+        );
+    }
 
     #[test]
     fn absent_samples_are_not_reported_as_zero_latency() {

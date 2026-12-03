@@ -6,6 +6,15 @@ use std::{
 const HISTORY: Duration = Duration::from_secs(10);
 const RTT_MAX_AGE: Duration = Duration::from_secs(30);
 
+pub(super) fn recent_rtt(
+    now: Instant,
+    report: Option<(Instant, Duration)>,
+) -> Option<(Duration, Duration)> {
+    let (received, rtt) = report?;
+    let age = now.saturating_duration_since(received);
+    (age < RTT_MAX_AGE).then_some((rtt, age))
+}
+
 #[derive(Default)]
 pub(super) struct Cadence {
     revision: Option<u64>,
@@ -22,9 +31,9 @@ pub(super) struct Readout {
 }
 
 impl Cadence {
-    pub fn painted(&mut self, revision: u64, now: Instant) {
+    pub fn painted(&mut self, revision: u64, now: Instant) -> bool {
         if self.revision.is_some_and(|previous| revision <= previous) {
-            return;
+            return false;
         }
         self.revision = Some(revision);
         let gap = self
@@ -39,6 +48,7 @@ impl Cadence {
             self.frames.pop_front();
         }
         self.frames.push_back((now, gap));
+        true
     }
 
     pub fn suspend(&mut self) {
@@ -65,9 +75,7 @@ impl Cadence {
             fps: self.revision.map(|_| fps),
             p95,
             longest: gaps.last().copied(),
-            rtt: report
-                .filter(|(time, _)| now.saturating_duration_since(*time) < RTT_MAX_AGE)
-                .map(|(_, rtt)| rtt),
+            rtt: recent_rtt(now, report).map(|(rtt, _)| rtt),
         }
     }
 }
@@ -101,8 +109,8 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         assert_eq!(cadence.read(start, None).fps, None);
         for frame in 0..100 {
-            cadence.painted(frame, at(frame * 16));
-            cadence.painted(frame, at(frame * 16 + 1));
+            assert!(cadence.painted(frame, at(frame * 16)));
+            assert!(!cadence.painted(frame, at(frame * 16 + 1)));
         }
         assert_eq!(cadence.read(at(1599), None).fps, Some(62));
         assert_eq!(cadence.read(at(3000), None).fps, Some(0));

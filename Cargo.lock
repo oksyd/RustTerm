@@ -6663,6 +6663,7 @@ version = "0.1.2"
 dependencies = [
  "fdk-aac",
  "openh264",
+ "rayon-core",
  "symphonia-codec-aac",
  "symphonia-codec-adpcm",
  "symphonia-core",
@@ -6699,6 +6700,7 @@ dependencies = [
  "qrcodegen",
  "rand 0.10.3",
  "raw-window-handle",
+ "rayon-core",
  "redis",
  "regex",
  "rtc-dtls",

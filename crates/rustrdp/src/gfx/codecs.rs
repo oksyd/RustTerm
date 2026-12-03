@@ -34,7 +34,7 @@ pub(super) fn decode(
             if data.len() != size {
                 return Err(Error::Invalid("uncompressed graphics bitmap length"));
             }
-            surface.put_with(rect, data, rect.width(), copy_rgb);
+            put_rgb(surface, rect, data, rect.width());
         }
         3 => {
             rfx.decode(data, |x, y, pixels, regions| {
@@ -57,7 +57,8 @@ pub(super) fn decode(
                         bottom: rect.top.saturating_add(region.bottom),
                     };
                     if let Some(part) = tile.intersect(region) {
-                        put_tile(surface, part, left, top, pixels, copy_rgb)?;
+                        let source = tile_pixels(part, left, top, pixels)?;
+                        put_rgb(surface, part, source, 64);
                     }
                 }
                 Ok(())
@@ -68,7 +69,7 @@ pub(super) fn decode(
             if pixels.len() != size {
                 return Err(Error::Invalid("ClearCodec bitmap dimensions"));
             }
-            surface.put_with(rect, &pixels, rect.width(), copy_rgb);
+            put_rgb(surface, rect, &pixels, rect.width());
         }
         10 => {
             crate::graphics::planar::decode_to_surface(
@@ -115,25 +116,39 @@ pub(super) fn decode(
 }
 
 // MS-RDPEGFX 3.3.5.1: WIRE_TO_SURFACE_1 color updates leave the alpha channel in place.
-fn copy_rgb(target: &mut [u8], source: &[u8]) {
-    for (to, from) in target
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(source.as_chunks::<4>().0)
-    {
-        to[..3].copy_from_slice(&from[..3]);
-    }
+fn put_rgb(surface: &mut Surface, rect: Rect, pixels: &[u8], stride: usize) {
+    const RGB: u32 = 0x00ff_ffff;
+    surface.put_changed(
+        rect,
+        pixels,
+        stride,
+        |target, source| {
+            target != source
+                && target
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(source.as_chunks::<4>().0)
+                    .any(|(to, from)| {
+                        (u32::from_le_bytes(*to) ^ u32::from_le_bytes(*from)) & RGB != 0
+                    })
+        },
+        |target, source| {
+            for (to, from) in target
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(source.as_chunks::<4>().0)
+            {
+                // Packed pixels let the compiler blend successive BGRA values in SIMD lanes.
+                let alpha = u32::from_le_bytes(*to) & !RGB;
+                *to = (alpha | (u32::from_le_bytes(*from) & RGB)).to_le_bytes();
+            }
+        },
+    );
 }
 
-pub(super) fn put_tile(
-    surface: &mut Surface,
-    rect: Rect,
-    left: usize,
-    top: usize,
-    pixels: &[u8],
-    copy_pixels: impl Fn(&mut [u8], &[u8]),
-) -> Result<()> {
+pub(super) fn tile_pixels(rect: Rect, left: usize, top: usize, pixels: &[u8]) -> Result<&[u8]> {
     if usize::from(rect.left) < left
         || usize::from(rect.top) < top
         || usize::from(rect.right) > left + 64
@@ -142,9 +157,9 @@ pub(super) fn put_tile(
     {
         return Err(Error::Invalid("graphics tile bounds"));
     }
-    if rect.width() > 0 && rect.height() > 0 {
-        let source = ((usize::from(rect.top) - top) * 64 + usize::from(rect.left) - left) * 4;
-        surface.put_with(rect, &pixels[source..], 64, copy_pixels);
+    if rect.width() == 0 || rect.height() == 0 {
+        return Ok(&[]);
     }
-    Ok(())
+    let source = ((usize::from(rect.top) - top) * 64 + usize::from(rect.left) - left) * 4;
+    Ok(&pixels[source..])
 }

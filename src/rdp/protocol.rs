@@ -175,7 +175,7 @@ pub(super) struct RedirectionState {
     pub display_updates: watch::Receiver<bool>,
     pub pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
     pub cache_directory: Option<std::path::PathBuf>,
-    pub presentation: Arc<Mutex<Option<rustrdp::FrameToken>>>,
+    pub presentation: Arc<Mutex<Presentation>>,
     pub audio_muted: Arc<AtomicBool>,
     pub microphone_enabled: Arc<AtomicBool>,
     pub locked: Arc<AtomicBool>,
@@ -221,10 +221,11 @@ pub(super) async fn run(
         // Old-session commands and presentation tokens do not belong to the
         // destination desktop. All connection-owned transfers have been dropped.
         while commands.try_recv().is_ok() {}
-        *redirection
+        redirection
             .presentation
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
         presented.borrow_and_update();
         frames.send_replace(None);
         events

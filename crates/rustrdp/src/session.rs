@@ -201,6 +201,8 @@ pub struct Session {
     pub(crate) graphics_cache: crate::gfx::BitmapCacheSize,
     #[cfg(feature = "graphics")]
     gfx: Option<crate::gfx::Gfx>,
+    #[cfg(feature = "parallel")]
+    graphics_thread_pool: Option<std::sync::Arc<rayon_core::ThreadPool>>,
 }
 
 impl Session {
@@ -242,6 +244,8 @@ impl Session {
             fragment: None,
             #[cfg(feature = "graphics")]
             gfx: None,
+            #[cfg(feature = "parallel")]
+            graphics_thread_pool: None,
         })
     }
 
@@ -269,6 +273,23 @@ impl Session {
     pub fn graphics(&self) -> &Graphics {
         &self.graphics
     }
+
+    /// Use a caller-owned worker pool to render independent Progressive tiles.
+    /// Rendering completes before processing the next graphics command. The pool
+    /// can be shared across sessions and is retained if the graphics channel reopens.
+    #[cfg(feature = "parallel")]
+    pub fn set_graphics_thread_pool(&mut self, pool: std::sync::Arc<rayon_core::ThreadPool>) {
+        self.graphics_thread_pool = Some(pool);
+        self.configure_graphics_thread_pool();
+    }
+
+    #[cfg(feature = "parallel")]
+    fn configure_graphics_thread_pool(&mut self) {
+        if let (Some(gfx), Some(pool)) = (&mut self.gfx, &self.graphics_thread_pool) {
+            gfx.set_thread_pool(pool.clone());
+        }
+    }
+
     /// Last bitmap codec successfully decoded on the graphics pipeline.
     ///
     /// `None` means that no pipeline bitmap has been decoded, including sessions
@@ -282,6 +303,12 @@ impl Session {
         {
             None
         }
+    }
+    /// Take local timing totals for Graphics Pipeline frames completed since the previous sample.
+    /// An in-progress frame is included in the sample taken after its END.
+    #[cfg(feature = "graphics")]
+    pub fn take_graphics_frame_timing(&mut self) -> Option<crate::GraphicsFrameTiming> {
+        self.gfx.as_mut()?.take_frame_timing()
     }
     /// Return and clear counts of H.264 decode calls and calls with no picture.
     pub fn take_avc_decode_counts(&mut self) -> (u64, u64) {
@@ -892,6 +919,8 @@ impl Session {
                     );
                     let actions = self.channels.send_graphics(gfx.capabilities())?;
                     self.gfx = Some(gfx);
+                    #[cfg(feature = "parallel")]
+                    self.configure_graphics_thread_pool();
                     self.channel_events(actions, events)?;
                 }
                 #[cfg(feature = "graphics")]

@@ -8,6 +8,9 @@ use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
 use std::{sync::Weak, time::Instant};
 use ui::{ButtonStyle, Icon};
 
+mod band;
+use band::{Difference, RetainedBand};
+
 #[derive(Default)]
 pub(super) struct DesktopImages {
     sequence: Option<u64>,
@@ -20,6 +23,10 @@ struct TileImage {
     region: Bounds<u16>,
     sprite: TileSprite,
     uploaded: bool,
+    band: Option<RetainedBand>,
+    // Removing the previous overlay can change visible pixels even if the new
+    // band is offscreen or the update restores the original base.
+    previous_band: Option<Bounds<u16>>,
 }
 
 enum TileSprite {
@@ -50,14 +57,106 @@ impl TileImage {
             region: Bounds::new(point(source.x, source.y), size(source.width, source.height)),
             sprite: TileSprite::Pending(source.clone()),
             uploaded: false,
+            band: None,
+            previous_band: None,
         })
     }
 
-    fn into_image(self) -> Option<Arc<RenderImage>> {
-        match self.sprite {
+    fn into_images(self) -> impl Iterator<Item = Arc<RenderImage>> {
+        let primary = match self.sprite {
             TileSprite::Ready(TilePaint::Image(image)) => Some(image),
             _ => None,
+        };
+        primary.into_iter().chain(self.band.map(|band| band.base))
+    }
+
+    fn uploaded_base(&self) -> Option<&Arc<RenderImage>> {
+        if let Some(band) = &self.band {
+            Some(&band.base)
+        } else if self.uploaded
+            && let TileSprite::Ready(TilePaint::Image(image)) = &self.sprite
+        {
+            Some(image)
+        } else {
+            None
         }
+    }
+
+    fn replace(
+        &mut self,
+        source: &Arc<RdpTile>,
+        revision: u64,
+        native: bool,
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) -> Result<(), rustterm::rdp::RdpError> {
+        let previous = std::mem::replace(self, Self::new(source, revision)?);
+        if native
+            && source.width > 2
+            && source.height > 2
+            && self.region == previous.region
+            && let Some(base) = previous.uploaded_base()
+        {
+            match band::difference(source, base) {
+                Difference::Identical => {
+                    self.sprite = TileSprite::Ready(TilePaint::Image(base.clone()));
+                    self.uploaded = true;
+                    if previous.band.is_none() {
+                        self.revision = previous.revision;
+                    }
+                }
+                Difference::Band(change) => {
+                    self.band = Some(RetainedBand {
+                        base: base.clone(),
+                        change,
+                        source: source.clone(),
+                    })
+                }
+                Difference::Full => {}
+            }
+        }
+        if self.uploaded_base().is_some() {
+            self.previous_band = previous
+                .band
+                .as_ref()
+                .map(|band| band.change.region(previous.region));
+        }
+        let retained = self.uploaded_base();
+        retired.extend(
+            previous
+                .into_images()
+                .filter(|image| retained.is_none_or(|base| !Arc::ptr_eq(base, image))),
+        );
+        Ok(())
+    }
+
+    fn restore_full_texture(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        if let Some(band) = self.band.take() {
+            retired.push(band.base);
+            let previous = std::mem::replace(&mut self.sprite, TileSprite::Pending(band.source));
+            if let TileSprite::Ready(TilePaint::Image(image)) = previous {
+                retired.push(image);
+            }
+            self.uploaded = false;
+            self.previous_band = None;
+        }
+    }
+
+    fn changed_in(
+        &self,
+        desktop: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+        dimensions: (u16, u16),
+        scale: f32,
+    ) -> bool {
+        let band = self
+            .band
+            .as_ref()
+            .map(|band| band.change.region(self.region));
+        (band.is_none() && self.previous_band.is_none())
+            || [band, self.previous_band]
+                .into_iter()
+                .flatten()
+                .any(|region| tile_bounds(region, desktop, dimensions, scale).intersects(&visible))
     }
 
     fn prepare_visible(
@@ -77,7 +176,11 @@ impl TileImage {
         let (paint, bytes) = if let Some(color) = opaque_fill(&source.pixels) {
             (TilePaint::Solid(color), 0)
         } else {
-            let buffer = tile_buffer(source)?;
+            let buffer = if let Some(band) = &self.band {
+                tile_region_buffer(source, band.change.region(self.region))?
+            } else {
+                tile_buffer(source)?
+            };
             let bytes = buffer.as_raw().len();
             let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
             (TilePaint::Image(image), bytes)
@@ -85,6 +188,63 @@ impl TileImage {
         self.sprite = TileSprite::Ready(paint.clone());
         prepared.record(bytes, started.elapsed());
         Ok(Some(paint))
+    }
+
+    fn paint(
+        &mut self,
+        desktop: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+        dimensions: (u16, u16),
+        scale: f32,
+        window: &mut Window,
+        prepared: &mut performance::PreparedTiles,
+    ) -> anyhow::Result<Option<usize>> {
+        let bounds = tile_bounds(self.region, desktop, dimensions, scale);
+        if bounds.is_empty() || !bounds.intersects(&visible) {
+            return Ok(None);
+        }
+        let (region, core) = if let Some(band) = &self.band {
+            let region = band.change.region(self.region);
+            let core = tile_bounds(region, desktop, dimensions, scale);
+            let image_bounds = desktop_tile_image_bounds(bounds, self.region.size, scale);
+            for clip in band.change.outside(bounds, core) {
+                let clip = clip.intersect(&visible);
+                if !clip.is_empty() {
+                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                        window.paint_image(
+                            image_bounds,
+                            Default::default(),
+                            band.base.clone(),
+                            0,
+                            false,
+                        )
+                    })?;
+                }
+            }
+            (region, core)
+        } else {
+            (self.region, bounds)
+        };
+        match self.prepare_visible(core, visible, prepared)? {
+            Some(TilePaint::Image(image)) => {
+                let image_bounds = desktop_tile_image_bounds(core, region.size, scale);
+                let bytes = if self.uploaded {
+                    0
+                } else {
+                    image.as_bytes(0).map_or(0, <[u8]>::len)
+                };
+                window.with_content_mask(Some(ContentMask { bounds: core }), |window| {
+                    window.paint_image(image_bounds, Default::default(), image, 0, false)
+                })?;
+                self.uploaded = true;
+                Ok(Some(bytes))
+            }
+            Some(TilePaint::Solid(color)) => {
+                window.paint_quad(gpui::fill(core, color));
+                Ok(Some(0))
+            }
+            None => Ok(Some(0)), // Only the retained portion was visible.
+        }
     }
 }
 
@@ -140,6 +300,7 @@ impl DesktopImages {
         &mut self,
         sequence: u64,
         tiles: &[Arc<RdpTile>],
+        native: bool,
         retired: &mut Vec<Arc<RenderImage>>,
     ) -> Result<(), rustterm::rdp::RdpError> {
         let skipped = self
@@ -149,7 +310,7 @@ impl DesktopImages {
             retired.extend(
                 self.tiles
                     .drain(tiles.len()..)
-                    .filter_map(TileImage::into_image),
+                    .flat_map(TileImage::into_images),
             );
         }
         for (index, tile) in tiles.iter().enumerate() {
@@ -169,10 +330,12 @@ impl DesktopImages {
                         .is_some_and(|old| old.pixels == tile.pixels)
                 {
                     current.source = Arc::downgrade(tile);
+                    if let Some(band) = &mut current.band {
+                        band.source = tile.clone();
+                    }
                     continue;
                 }
-                let previous = std::mem::replace(current, TileImage::new(tile, sequence)?);
-                retired.extend(previous.into_image());
+                current.replace(tile, sequence, native, retired)?;
             } else {
                 self.tiles.push(TileImage::new(tile, sequence)?);
             }
@@ -184,7 +347,11 @@ impl DesktopImages {
 
 impl Render for RdpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.config.remote_app.is_none() {
+        // The first frame (including after reconnect) determines whether to
+        // lay out the status overlay. A live desktop can sample newer pixels
+        // after layout, just before we place hitboxes for that same snapshot.
+        let refresh_in_prepaint = self.has_live_desktop();
+        if self.config.remote_app.is_none() && !refresh_in_prepaint {
             self.refresh_images(window);
         }
         let index = self.index;
@@ -331,6 +498,12 @@ impl Render for RdpView {
                         move |bounds, window, cx| {
                             let hidden_bounds = entity.update(cx, |this, _| {
                                 this.bounds = Some(bounds);
+                                if refresh_in_prepaint {
+                                    this.refresh_images(window);
+                                    if !this.has_live_desktop() {
+                                        window.request_animation_frame();
+                                    }
+                                }
                                 this.clamp_pan(bounds);
                                 (this.state == State::Connected
                                     && this.remote_input_enabled()
@@ -366,7 +539,7 @@ impl Render for RdpView {
                                         cx,
                                     );
                                 }
-                                this.paint_desktop(bounds, window);
+                                this.paint_desktop(bounds, window, cx);
                                 this.defer_native_cursor(window, cx);
                             });
                         },
@@ -376,7 +549,7 @@ impl Render for RdpView {
         }
         if self.config.remote_app.is_some() && self.state == State::Connected {
             body = body.child(self.application_panel(cx));
-        } else if self.images.is_empty() || self.stale_desktop || self.state != State::Connected {
+        } else if !self.has_live_desktop() {
             body = body.child(self.render_connection_state(cx));
         }
         if !self.preedit.is_empty() {
@@ -428,6 +601,24 @@ impl Render for RdpView {
 }
 
 impl RdpView {
+    fn native_desktop_pixels(
+        &self,
+        bounds: Bounds<Pixels>,
+        dimensions: (u16, u16),
+        scale: f32,
+    ) -> bool {
+        self.device_scale == scale
+            && desktop_device_bounds(bounds, dimensions, self.zoom, self.pan, scale).size
+                == size(
+                    DevicePixels(i32::from(dimensions.0)),
+                    DevicePixels(i32::from(dimensions.1)),
+                )
+    }
+
+    fn has_live_desktop(&self) -> bool {
+        self.state == State::Connected && !self.images.is_empty() && !self.stale_desktop
+    }
+
     pub(super) fn defer_native_cursor(&self, window: &Window, cx: &mut Context<Self>) {
         if !self.cursor.needs_native_sync() {
             return;
@@ -650,7 +841,7 @@ impl RdpView {
             .into_any_element()
     }
 
-    fn paint_desktop(&mut self, viewport: Bounds<Pixels>, window: &mut Window) {
+    fn paint_desktop(&mut self, viewport: Bounds<Pixels>, window: &mut Window, cx: &Context<Self>) {
         if self.images.is_empty() || !self.surface_visible() {
             self.invalidate_frame_acknowledgements();
             return;
@@ -664,68 +855,80 @@ impl RdpView {
         );
         let visible = desktop.intersect(&viewport);
         let device_scale = window.scale_factor();
+        let native = self.native_desktop_pixels(viewport, self.image_size, device_scale);
+        let mut retired = Vec::new();
         let started = Instant::now();
         let mut prepared = performance::PreparedTiles::default();
         let mut uploads = 0;
         let mut upload_bytes = 0;
         let mut errors = 0;
         let mut painted_revision = None;
+        let mut painted = false;
         window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
             for tile in self
                 .images
                 .visible_tiles(desktop, visible, self.image_size, device_scale)
             {
-                let region = tile.region;
-                let bounds = tile_bounds(region, desktop, self.image_size, device_scale);
-                let image = match tile.prepare_visible(bounds, visible, &mut prepared) {
-                    Ok(Some(TilePaint::Image(image))) => image,
-                    Ok(Some(TilePaint::Solid(color))) => {
-                        window.paint_quad(gpui::fill(bounds, color));
-                        painted_revision = painted_revision.max(Some(tile.revision));
-                        continue;
-                    }
-                    Ok(None) => continue,
-                    Err(_) => {
-                        errors += 1;
-                        continue;
-                    }
-                };
-                // The image includes a repeated edge pixel for linear sampling;
-                // only its core is visible, bounded by shared physical edges.
-                let image_bounds = desktop_tile_image_bounds(bounds, region.size, device_scale);
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    match window.paint_image(image_bounds, Default::default(), image, 0, false) {
-                        Ok(()) => {
+                if !native {
+                    tile.restore_full_texture(&mut retired);
+                }
+                match tile.paint(
+                    desktop,
+                    visible,
+                    self.image_size,
+                    device_scale,
+                    window,
+                    &mut prepared,
+                ) {
+                    Ok(Some(bytes)) => {
+                        painted = true;
+                        if tile.changed_in(desktop, visible, self.image_size, device_scale) {
                             painted_revision = painted_revision.max(Some(tile.revision));
-                            if !tile.uploaded {
-                                tile.uploaded = true;
-                                uploads += 1;
-                                upload_bytes += (u64::from(region.size.width) + 2)
-                                    * (u64::from(region.size.height) + 2)
-                                    * 4;
-                            }
                         }
-                        Err(_) => errors += 1,
+                        uploads += u64::from(bytes != 0);
+                        upload_bytes += bytes as u64;
                     }
-                });
+                    Ok(None) => {}
+                    Err(_) => errors += 1,
+                }
             }
         });
+        retire_images(window, retired);
         if self.state == State::Connected {
             let cursor = self.cursor.paint(desktop, visible, window);
             self.performance.cursor_painted(cursor);
             self.performance
                 .painted(started.elapsed(), prepared, uploads, upload_bytes, errors);
-            if let Some(revision) = painted_revision
-                && errors == 0
-            {
-                if !self.stale_desktop {
-                    self.cadence.painted(revision, Instant::now());
+            if painted && errors == 0 {
+                if !self.stale_desktop
+                    && let Some(revision) = painted_revision
+                    && self.cadence.painted(revision, Instant::now())
+                {
+                    // GPUI runs this before deciding whether to redraw. A publication
+                    // can beat the foreground watcher to that display refresh.
+                    let view = cx.weak_entity();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = view.update(cx, |view, cx| view.redraw_if_frame_ready(cx));
+                    });
                 }
                 self.acknowledge_consumed_frame();
             } else {
                 // Do not release server capacity for an incomplete desktop.
                 self.invalidate_frame_acknowledgements();
             }
+        }
+    }
+
+    fn redraw_if_frame_ready(&self, cx: &mut Context<Self>) {
+        if !self.closed
+            && self.surface_visible()
+            && self.has_live_desktop()
+            && self
+                .frames
+                .as_ref()
+                .is_some_and(|frames| frame_needs_redraw(frames, false))
+        {
+            cx.notify();
         }
     }
 
@@ -757,15 +960,21 @@ impl RdpView {
         if !self.surface_visible() {
             return;
         }
-        let frame = self.frames.as_mut().and_then(frame_to_prepare);
+        let frame = self
+            .frames
+            .as_mut()
+            .and_then(|frames| RdpFrame::take_latest(frames, self.sender.as_ref()));
         let Some(frame) = frame else {
             return;
         };
         let started = Instant::now();
         let mut retired = Vec::new();
+        let native = self.bounds.is_some_and(|bounds| {
+            self.native_desktop_pixels(bounds, (frame.width, frame.height), window.scale_factor())
+        });
         if let Err(error) = self
             .images
-            .update(frame.sequence, &frame.tiles, &mut retired)
+            .update(frame.sequence, &frame.tiles, native, &mut retired)
         {
             self.window_state.record_with_context(
                 error.diagnostic_code(),
@@ -796,7 +1005,7 @@ impl RdpView {
         let retired = std::mem::take(&mut self.images)
             .tiles
             .into_iter()
-            .filter_map(TileImage::into_image)
+            .flat_map(TileImage::into_images)
             .collect();
         retire_images(window, retired);
         self.image_size = (0, 0);
@@ -915,15 +1124,6 @@ pub(super) fn frame_needs_redraw(
     metadata_changed || frames.borrow().has_changed()
 }
 
-fn frame_to_prepare(frames: &mut watch::Receiver<Option<Arc<RdpFrame>>>) -> Option<Arc<RdpFrame>> {
-    let latest = frames.borrow_and_update();
-    if latest.has_changed() {
-        latest.clone()
-    } else {
-        None
-    }
-}
-
 // An image may have been painted in a synchronous draw that GPUI has not yet
 // submitted. In particular, Blade queues atlas uploads until submission and
 // reuses texture IDs after drop_image. Removing an image immediately can make
@@ -1029,16 +1229,30 @@ fn actual_desktop_bounds(
 
 pub(super) fn tile_buffer(tile: &RdpTile) -> Result<image::RgbaImage, rustterm::rdp::RdpError> {
     validate_tile(tile)?;
+    tile_region_buffer(
+        tile,
+        Bounds::new(point(tile.x, tile.y), size(tile.width, tile.height)),
+    )
+}
+
+fn tile_region_buffer(
+    tile: &RdpTile,
+    region: Bounds<u16>,
+) -> Result<image::RgbaImage, rustterm::rdp::RdpError> {
     let stride = usize::from(tile.width) * 4;
-    let mut pixels = Vec::with_capacity((stride + 8) * (usize::from(tile.height) + 2));
-    let first_row = &tile.pixels[..stride];
-    let last_row = &tile.pixels[tile.pixels.len() - stride..];
+    let row_len = usize::from(region.size.width) * 4;
+    let mut pixels = Vec::with_capacity((row_len + 8) * (usize::from(region.size.height) + 2));
+    let first = region.top() - tile.y;
+    let last = first + region.size.height - 1;
     // GPUI's atlas uses linear sampling without per-image UV clamping. Repeat
     // one pixel around the image so magnification cannot sample another tile.
-    for row in std::iter::once(first_row)
-        .chain(tile.pixels.chunks_exact(stride))
-        .chain(std::iter::once(last_row))
+    let x = usize::from(region.left() - tile.x) * 4;
+    for y in std::iter::once(first)
+        .chain(first..=last)
+        .chain(std::iter::once(last))
     {
+        let offset = usize::from(y) * stride + x;
+        let row = &tile.pixels[offset..offset + row_len];
         pixels.extend_from_slice(&row[..4]);
         pixels.extend_from_slice(row);
         pixels.extend_from_slice(&row[row.len() - 4..]);
@@ -1046,8 +1260,8 @@ pub(super) fn tile_buffer(tile: &RdpTile) -> Result<image::RgbaImage, rustterm::
     // Published tiles contain validated packed BGRA, which GPUI consumes
     // directly despite image's RgbaImage type name.
     image::RgbaImage::from_raw(
-        u32::from(tile.width) + 2,
-        u32::from(tile.height) + 2,
+        u32::from(region.size.width) + 2,
+        u32::from(region.size.height) + 2,
         pixels,
     )
     .ok_or(rustterm::rdp::RdpError::Protocol(
@@ -1225,6 +1439,116 @@ pub(super) fn map_position(
 mod tests {
     use super::*;
 
+    fn frame(sequence: u8, hide_local_pointer: bool) -> Arc<RdpFrame> {
+        Arc::new(RdpFrame {
+            sequence: sequence.into(),
+            published_at: Instant::now(),
+            width: 1,
+            height: 1,
+            bits_per_pixel: 32,
+            tiles: vec![Arc::new(RdpTile {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                pixels: vec![sequence, 0, 0, 255],
+            })],
+            remote_windows: vec![],
+            acknowledgement: None,
+            hide_local_pointer,
+        })
+    }
+
+    // GPUI's test window has no HWND for the native Windows input hook.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn desktop_paints_the_latest_publication_at_refresh_and_during_layout(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(directory.path().into())).unwrap();
+        let (sender, frames) = watch::channel(None);
+        sender.send_replace(Some(frame(1, false)));
+        let (view, cx) = app.add_window_view(|window, cx| {
+            let launch = RdpLaunch {
+                config: RdpConfig::default(),
+                secret: Secret::new(String::new()),
+                ssh: None,
+                view: None,
+            };
+            let mut view = RdpView::new(
+                0,
+                String::new(),
+                launch,
+                true,
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            );
+            view.state = State::Connected;
+            view.frames = Some(frames);
+            view.visible = true;
+            view
+        });
+        cx.update(|_, cx| assert_eq!(view.read(cx).images.sequence, Some(1)));
+        // TestWindow has no compositor callback. Trigger its handler before
+        // polling the connection watcher, as when a display refresh wins the race.
+        use futures_util::{FutureExt, StreamExt};
+        let mut notifications = cx.cx.notifications(&view);
+        let mut display_tick = |cx: &mut gpui::VisualTestContext| {
+            view.update(&mut cx.cx, |view, cx| view.redraw_if_frame_ready(cx));
+            notifications.next().now_or_never() == Some(Some(()))
+        };
+        assert!(!display_tick(cx), "idle desktop");
+        sender.send_replace(Some(frame(2, false)));
+        view.update(&mut cx.cx, |view, _| view.visible = false);
+        assert!(!display_tick(cx), "hidden desktop");
+        view.update(&mut cx.cx, |view, _| view.visible = true);
+        assert!(
+            display_tick(cx),
+            "the pending frame must invalidate this refresh"
+        );
+        cx.update(|_, cx| assert_eq!(view.read(cx).images.sequence, Some(2)));
+        assert!(
+            !display_tick(cx),
+            "the same frame must not request another redraw"
+        );
+        sender.send_replace(Some(frame(3, false)));
+        cx.draw(Point::default(), size(px(300.), px(200.)), |_, _| {
+            let before_pixels = view.clone();
+            div()
+                .size_full()
+                .child(canvas(
+                    move |_, _, cx| {
+                        assert_eq!(
+                            before_pixels.read(cx).images.sequence,
+                            Some(2),
+                            "skip the superseded snapshot"
+                        );
+                        sender.send_replace(Some(frame(4, true)));
+                    },
+                    |_, _, _, _| (),
+                ))
+                .child(view.clone())
+                .child(canvas(
+                    |_, _, _| (),
+                    move |_, _, _, cx| {
+                        let view = view.read(cx);
+                        assert_eq!(
+                            view.images.sequence,
+                            Some(4),
+                            "newest snapshot in this draw"
+                        );
+                        assert!(matches!(
+                            view.images.tiles[0].sprite,
+                            TileSprite::Ready(TilePaint::Solid(_))
+                        ));
+                        assert!(view.hide_local_pointer);
+                    },
+                ))
+        });
+    }
+
     #[test]
     fn unchanged_desktop_tiles_keep_their_painted_revision_across_snapshots() {
         let tile = Arc::new(RdpTile {
@@ -1237,14 +1561,14 @@ mod tests {
         let tiles = std::slice::from_ref(&tile);
         let mut images = DesktopImages::default();
         let mut retired = Vec::new();
-        images.update(1, tiles, &mut retired).unwrap();
-        images.update(2, tiles, &mut retired).unwrap();
+        images.update(1, tiles, true, &mut retired).unwrap();
+        images.update(2, tiles, true, &mut retired).unwrap();
         assert_eq!(images.tiles[0].revision, 1);
         let changed = Arc::new(RdpTile {
             pixels: vec![3, 2, 1, 255],
             ..(*tile).clone()
         });
-        images.update(3, &[changed], &mut retired).unwrap();
+        images.update(3, &[changed], true, &mut retired).unwrap();
         assert_eq!(images.tiles[0].revision, 3);
     }
 
@@ -1265,6 +1589,8 @@ mod tests {
                         ),
                     ),
                     sprite: TileSprite::Ready(TilePaint::Solid(rgb(0))),
+                    band: None,
+                    previous_band: None,
                     uploaded: false,
                 });
             }
@@ -1325,47 +1651,80 @@ mod tests {
 
     #[tokio::test]
     async fn local_repaints_reuse_the_prepared_snapshot_and_pick_up_the_latest_publication() {
-        let frame = |sequence| {
-            Arc::new(RdpFrame {
-                sequence,
-                published_at: Instant::now(),
-                width: 1,
-                height: 1,
-                bits_per_pixel: 32,
-                tiles: vec![],
-                remote_windows: vec![],
-                acknowledgement: None,
-                hide_local_pointer: false,
-            })
-        };
         let (sender, mut frames) = watch::channel(None);
         let mut notifications = frames.clone();
-        assert!(frame_to_prepare(&mut frames).is_none());
-        sender.send_replace(Some(frame(1)));
+        assert!(RdpFrame::take_latest(&mut frames, None).is_none());
+        sender.send_replace(Some(frame(1, false)));
         notifications.changed().await.unwrap();
         assert!(frame_needs_redraw(&frames, false));
-        assert_eq!(frame_to_prepare(&mut frames).unwrap().sequence, 1);
+        assert_eq!(
+            RdpFrame::take_latest(&mut frames, None).unwrap().sequence,
+            1
+        );
         assert!(
-            frame_to_prepare(&mut frames).is_none(),
+            RdpFrame::take_latest(&mut frames, None).is_none(),
             "local cursor repaint"
         );
-        sender.send_replace(Some(frame(2)));
-        sender.send_replace(Some(frame(3)));
-        assert_eq!(frame_to_prepare(&mut frames).unwrap().sequence, 3);
+        sender.send_replace(Some(frame(2, false)));
+        sender.send_replace(Some(frame(3, false)));
+        assert_eq!(
+            RdpFrame::take_latest(&mut frames, None).unwrap().sequence,
+            3
+        );
         notifications.changed().await.unwrap();
         assert!(
             !frame_needs_redraw(&frames, false),
             "a cursor repaint already consumed the pending desktop publication"
         );
         assert!(frame_needs_redraw(&frames, true));
-        sender.send_replace(Some(frame(4)));
+        sender.send_replace(Some(frame(4, false)));
         drop(sender);
         assert!(frame_needs_redraw(&frames, false));
-        assert_eq!(frame_to_prepare(&mut frames).unwrap().sequence, 4);
+        assert_eq!(
+            RdpFrame::take_latest(&mut frames, None).unwrap().sequence,
+            4
+        );
         assert!(
-            frame_to_prepare(&mut frames).is_none(),
+            RdpFrame::take_latest(&mut frames, None).is_none(),
             "retained desktop repaint"
         );
+    }
+
+    #[test]
+    fn native_desktop_uploads_only_the_changed_rows_of_a_painted_tile() {
+        let mut source = RdpTile {
+            x: 0,
+            y: 0,
+            width: 510,
+            height: 510,
+            pixels: [10, 20, 30, 255].repeat(510 * 510),
+        };
+        source.pixels[0] = 99;
+        let mut images = DesktopImages::default();
+        let mut retired = Vec::new();
+        let bounds = Bounds::new(Point::default(), size(px(510.), px(510.)));
+        let texture = |tile: &mut TileImage| {
+            let Some(TilePaint::Image(image)) = tile
+                .prepare_visible(bounds, bounds, &mut Default::default())
+                .unwrap()
+            else {
+                panic!("expected textured image");
+            };
+            image
+        };
+        images
+            .update(1, &[Arc::new(source.clone())], true, &mut retired)
+            .unwrap();
+        let base = texture(&mut images.tiles[0]);
+        images.tiles[0].uploaded = true;
+        source.pixels[(256 * 510 + 12) * 4] = 42;
+        images
+            .update(2, &[Arc::new(source)], true, &mut retired)
+            .unwrap();
+        let band = texture(&mut images.tiles[0]);
+        assert_eq!(band.as_bytes(0).unwrap().len(), 512 * 3 * 4);
+        assert!(retired.is_empty(), "still drawing the original texture");
+        assert_ne!(base.id, band.id);
     }
 
     #[test]
@@ -1403,20 +1762,20 @@ mod tests {
             paint
         };
         publications.send_replace(Some(frame(1, 5)));
-        let first = frame_to_prepare(&mut frames).unwrap();
+        let first = RdpFrame::take_latest(&mut frames, None).unwrap();
         images
-            .update(first.sequence, &first.tiles, &mut retired)
+            .update(first.sequence, &first.tiles, true, &mut retired)
             .unwrap();
         let displayed = prepare(&mut images.tiles[0]);
         images.tiles[0].uploaded = true;
         for (sequence, value) in [(2, 17), (3, 5)] {
             publications.send_replace(Some(frame(sequence, value)));
         }
-        let reverted = frame_to_prepare(&mut frames).unwrap();
+        let reverted = RdpFrame::take_latest(&mut frames, None).unwrap();
         assert_eq!(reverted.sequence, 3);
         assert!(!Arc::ptr_eq(&first.tiles[0], &reverted.tiles[0]));
         images
-            .update(reverted.sequence, &reverted.tiles, &mut retired)
+            .update(reverted.sequence, &reverted.tiles, true, &mut retired)
             .unwrap();
         assert!(Arc::ptr_eq(&displayed, &prepare(&mut images.tiles[0])));
         assert!(images.tiles[0].uploaded);
@@ -1428,9 +1787,9 @@ mod tests {
         for (sequence, value) in [(4, 9), (5, 21)] {
             publications.send_replace(Some(frame(sequence, value)));
         }
-        let changed = frame_to_prepare(&mut frames).unwrap();
+        let changed = RdpFrame::take_latest(&mut frames, None).unwrap();
         images
-            .update(changed.sequence, &changed.tiles, &mut retired)
+            .update(changed.sequence, &changed.tiles, true, &mut retired)
             .unwrap();
         assert!(Arc::ptr_eq(&retired[0], &displayed));
         let updated = prepare(&mut images.tiles[0]);
@@ -1707,7 +2066,7 @@ mod tests {
             Some(TilePaint::Solid(color)) if color == rgb(0x953511)
         ));
         assert!(
-            tile.into_image().is_none(),
+            tile.into_images().next().is_none(),
             "a solid fill allocated an atlas image"
         );
     }
@@ -1757,7 +2116,7 @@ mod tests {
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(2.), px(1.)));
         for (sequence, pixel) in [(1, [7, 8, 9, 128]), (2, [3, 5, 7, 128])] {
             images
-                .update(sequence, &[source(pixel)], &mut retired)
+                .update(sequence, &[source(pixel)], true, &mut retired)
                 .unwrap();
             assert!(
                 images.tiles[0]
@@ -1783,7 +2142,7 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&image, &repaint));
 
-        images.update(3, &[], &mut retired).unwrap();
+        images.update(3, &[], true, &mut retired).unwrap();
         assert_eq!(retired.len(), 1);
         assert!(Arc::ptr_eq(&retired[0], &image));
     }

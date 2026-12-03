@@ -631,6 +631,7 @@ impl RdpView {
     }
 
     pub fn set_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
+        self.sync_display_updates();
         self.notify_application_lock(locked, cx);
         self.send(RdpCommand::SetLocked(locked), cx);
         if locked {
@@ -718,6 +719,9 @@ impl RdpView {
 
     fn sync_display_updates(&self) {
         if let Some(sender) = &self.sender {
+            sender.set_desktop_renderer_visible(
+                self.config.remote_app.is_none() && self.surface_visible(),
+            );
             sender.set_display_updates(desktop_updates_allowed(
                 self.window_state.visibility.is_visible(),
                 self.visible,

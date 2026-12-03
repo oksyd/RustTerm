@@ -1,12 +1,16 @@
 //! Stateful RemoteFX Progressive decoding, MS-RDPEGFX 2.2.4.2 and 3.3.8.2.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::time::{Duration, Instant};
 
 use super::{
     Rect,
     wavelet::{self, Bits, QUANT_ORDER, Quant},
 };
 use crate::{Error, Result, wire::Reader};
+
+#[cfg(feature = "parallel")]
+mod raster;
 
 const TILE_BYTES: usize = 4096 * (3 * 4 + 4);
 const PASS_BYTES: usize = 4096 * 3;
@@ -32,18 +36,37 @@ struct StoredTile {
     // Reference coefficients must survive successive difference/upgrade passes.
     current: [Vec<i32>; 3],
     pixels: Vec<u8>,
+    needs_render: bool,
     pass: Option<Pass>,
     extrapolate: bool,
-    frame: u64,
+    frame: Option<u64>,
 }
 
 impl StoredTile {
+    fn take_dirty(&mut self, frame: u64) -> bool {
+        self.frame == Some(frame) && std::mem::take(&mut self.needs_render)
+    }
+
     fn render(&mut self, components: &mut [Vec<i32>; 3], intermediate: &mut Vec<i32>) {
-        for (values, reference) in components.iter_mut().zip(&self.current) {
+        let levels = self
+            .current
+            .each_ref()
+            .map(|values| wavelet::constant_level::<1>(values, self.extrapolate));
+        let flat_chroma = levels[1].is_some() && levels[2].is_some();
+        for ((values, reference), level) in components.iter_mut().zip(&self.current).zip(levels) {
+            // With constant chroma the color transform consumes flat planes as scalars.
+            // Mixed chroma uses three contiguous planes for the per-pixel conversion.
             values.clear();
-            values.extend(reference.iter().map(|value| value >> 1));
+            if let Some(level) = level {
+                if !flat_chroma {
+                    values.resize(reference.len(), level);
+                }
+            } else {
+                values.extend(reference.iter().map(|value| value >> 1));
+                wavelet::inverse_varying(values, self.extrapolate, intermediate);
+            }
         }
-        wavelet::render_tile(components, self.extrapolate, intermediate, &mut self.pixels);
+        wavelet::render_pixels(components, levels, &mut self.pixels);
     }
 
     fn bytes(&self) -> usize {
@@ -70,6 +93,39 @@ struct Surface {
 }
 
 impl Surface {
+    fn render(
+        &mut self,
+        frame: u64,
+        components: &mut [Vec<i32>; 3],
+        intermediate: &mut Vec<i32>,
+        #[cfg(feature = "parallel")] pool: Option<&rayon_core::ThreadPool>,
+        mut now: impl FnMut() -> Instant,
+    ) -> (u64, Duration) {
+        #[cfg(feature = "parallel")]
+        if let Some(pool) = pool
+            && let Some(mut batch) = self.raster_batch(frame)
+        {
+            if batch.is_empty() {
+                return (0, Duration::ZERO);
+            }
+            let start = now();
+            raster::draw(&mut batch, pool, components, intermediate);
+            return (batch.len() as u64, now() - start);
+        }
+        let mut start = None;
+        let mut count = 0;
+        for position in self.masks.keys() {
+            if let Some(tile) = self.tiles.get_mut(position)
+                && tile.take_dirty(frame)
+            {
+                start.get_or_insert_with(&mut now);
+                tile.render(components, intermediate);
+                count += 1;
+            }
+        }
+        (count, start.map(|start| now() - start).unwrap_or_default())
+    }
+
     fn delete_context(&mut self, context: u32, bytes: &mut usize) {
         if !self.contexts.remove(&context) {
             return;
@@ -102,6 +158,8 @@ pub(super) struct Decoder {
     surfaces: BTreeMap<u16, Surface>,
     components: [Vec<i32>; 3],
     intermediate: Vec<i32>,
+    #[cfg(feature = "parallel")]
+    raster_pool: Option<std::sync::Arc<rayon_core::ThreadPool>>,
     bytes: usize,
     max_bytes: usize,
     masks: usize,
@@ -110,11 +168,18 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    #[cfg(feature = "parallel")]
+    pub(super) fn set_raster_pool(&mut self, pool: std::sync::Arc<rayon_core::ThreadPool>) {
+        self.raster_pool = Some(pool);
+    }
+
     pub(super) fn new(max_bitmap_bytes: usize) -> Self {
         Self {
             surfaces: BTreeMap::new(),
             components: Default::default(),
             intermediate: Vec::new(),
+            #[cfg(feature = "parallel")]
+            raster_pool: None,
             bytes: 0,
             // References, pixels and refinement signs need 19 bytes per pixel.
             // Five times the BGRA budget includes tile metadata; one additional
@@ -161,7 +226,8 @@ impl Decoder {
         }
     }
 
-    pub(super) fn decode_bitmap(
+    #[cfg(test)]
+    fn decode_bitmap(
         &mut self,
         id: u16,
         context: u32,
@@ -169,6 +235,19 @@ impl Decoder {
         height: u16,
         data: &[u8],
     ) -> Result<Vec<Tile<'_>>> {
+        self.decode_bitmap_with_clock(id, context, width, height, data, Instant::now)
+            .map(|(tiles, _, _)| tiles)
+    }
+
+    pub(super) fn decode_bitmap_with_clock(
+        &mut self,
+        id: u16,
+        context: u32,
+        width: u16,
+        height: u16,
+        data: &[u8],
+        now: impl FnMut() -> Instant,
+    ) -> Result<(Vec<Tile<'_>>, u64, Duration)> {
         // A region mask applies to this bitmap only. Tile references survive
         // across frames, but replaying an earlier bitmap's mask here
         // would overwrite intervening updates made by other codecs.
@@ -197,17 +276,34 @@ impl Decoder {
             surface.delete_context(context, &mut self.bytes);
         }
         let stored = self.surfaces.entry(id).or_insert(surface);
-        Ok(result?
-            .into_iter()
-            .filter_map(|position| {
+        result?;
+        // A bitmap can refine one tile several times, or send coefficients before
+        // its mask. Only the final pixels under this bitmap's masks reach the surface.
+        let (rendered, elapsed) = stored.render(
+            self.frame,
+            &mut self.components,
+            &mut self.intermediate,
+            #[cfg(feature = "parallel")]
+            self.raster_pool.as_deref(),
+            now,
+        );
+        let tiles = stored
+            .masks
+            .iter()
+            .filter_map(|(&position, masks)| {
+                let tile = stored
+                    .tiles
+                    .get(&position)
+                    .filter(|tile| tile.frame == Some(self.frame))?;
                 Some(Tile {
                     x_idx: position.0,
                     y_idx: position.1,
-                    pixels: &stored.tiles.get(&position)?.pixels,
-                    update_rectangles: stored.masks.get(&position)?,
+                    pixels: &tile.pixels,
+                    update_rectangles: masks,
                 })
             })
-            .collect())
+            .collect();
+        Ok((tiles, rendered, elapsed))
     }
 
     fn associate_tile(
@@ -246,7 +342,7 @@ impl Decoder {
         width: u16,
         height: u16,
         data: &[u8],
-    ) -> Result<BTreeSet<Position>> {
+    ) -> Result<()> {
         if (surface.width, surface.height) != (width, height) {
             return Err(Error::Invalid("progressive surface dimensions changed"));
         }
@@ -263,7 +359,6 @@ impl Decoder {
         }
         let mut input = Reader::new(data);
         let mut inside = false;
-        let mut changed = BTreeSet::new();
         while !input.is_empty() {
             let (kind, mut block) = wavelet::block(&mut input)?;
             match kind {
@@ -289,14 +384,14 @@ impl Decoder {
                     }
                     block.skip(1)?;
                 }
-                0xccc4 if inside => self.region(surface, context, &mut block, &mut changed)?,
+                0xccc4 if inside => self.region(surface, context, &mut block)?,
                 _ => {
                     block.skip(block.remaining_len())?;
                 }
             }
             block.finish()?;
         }
-        Ok(changed)
+        Ok(())
     }
 
     fn region(
@@ -304,7 +399,6 @@ impl Decoder {
         surface: &mut Surface,
         context: u32,
         input: &mut Reader<'_>,
-        changed: &mut BTreeSet<Position>,
     ) -> Result<()> {
         if input.u8()? != 64 {
             return Err(Error::Invalid("progressive region tile size"));
@@ -362,13 +456,6 @@ impl Decoder {
                     masks.push(mask);
                     self.masks += 1;
                     self.associate_tile(surface, position, context)?;
-                    if surface
-                        .tiles
-                        .get(&position)
-                        .is_some_and(|tile| tile.frame == self.frame)
-                    {
-                        changed.insert(position);
-                    }
                 }
             }
         }
@@ -455,9 +542,10 @@ impl Decoder {
                         entry.insert(StoredTile {
                             current: std::array::from_fn(|_| vec![0; 4096]),
                             pixels: Vec::new(),
+                            needs_render: false,
                             pass: None,
                             extrapolate,
-                            frame: self.frame,
+                            frame: None,
                         })
                     }
                 };
@@ -492,15 +580,14 @@ impl Decoder {
                 .get_mut(&position)
                 .ok_or(Error::Invalid("progressive tile state"))?;
             let needs_render = decoded.inspect_err(|_| {
+                // A rejected pass may already have modified some reference coefficients.
+                tile.frame = None;
                 if new_pass {
                     tile.discard_pass(&mut self.bytes);
                 }
             })?;
-            tile.frame = self.frame;
-            if needs_render {
-                tile.render(&mut self.components, &mut self.intermediate);
-            }
-            changed.insert(position);
+            tile.needs_render |= needs_render || tile.frame.is_none();
+            tile.frame = Some(self.frame);
         }
         payload.finish()?;
         Ok(())
@@ -522,8 +609,36 @@ fn table(values: &[Quant], index: u8) -> Result<Quant> {
         .ok_or(Error::Invalid("progressive quantization index"))
 }
 
-fn scaled(value: i32, position: u8) -> Result<i32> {
-    wavelet::scale(value, position)
+fn apply_band(
+    current: &mut [i32],
+    values: &[i32],
+    position: u8,
+    difference: bool,
+    low_pass: bool,
+) -> Result<bool> {
+    let mut changed_bits = 0;
+    if !difference && !low_pass && position <= 15 {
+        // RLGR1 limits detail coefficients to ±32768. These shifts always fit i32.
+        for (old, &value) in current.iter_mut().zip(values) {
+            let next = value << position;
+            changed_bits |= *old ^ next;
+            *old = next;
+        }
+    } else {
+        for (old, &value) in current.iter_mut().zip(values) {
+            let decoded = wavelet::scale(value, position)?;
+            let next = if difference {
+                old.checked_add(decoded)
+                    .ok_or(Error::Invalid("progressive coefficient overflow"))?
+            } else {
+                decoded
+            };
+            changed_bits |= *old ^ next;
+            *old = next;
+        }
+    }
+    // The inverse transform reads Q5; bit 0 is retained only for later refinement.
+    Ok(changed_bits >> 1 != 0)
 }
 
 fn first(
@@ -542,36 +657,30 @@ fn first(
         .ok_or(Error::Invalid("progressive first pass state"))?;
     // A first pass always replaces the signs, including when a difference
     // contains no change to the reference coefficients (MS-RDPEGFX 3.3.8.2.1).
-    let mut changed = !difference;
+    let mut changed = tile.extrapolate != extrapolate;
     for (component, length) in lengths.into_iter().enumerate() {
-        wavelet::rlgr(input.take(usize::from(length))?, false, values)?;
-        if values.iter().all(|&value| value == 0) {
+        let data = input.take(usize::from(length))?;
+        let Some(values) = wavelet::rlgr_plane(data, false, values)? else {
             pass.signs[component].fill(0);
             if !difference {
+                changed = changed || tile.current[component].iter().any(|value| value >> 1 != 0);
                 tile.current[component].fill(0);
             }
             continue;
-        }
-        changed = true;
+        };
         for (sign, value) in pass.signs[component].iter_mut().zip(values.iter()) {
             *sign = value.signum() as i8;
         }
         wavelet::differential(values, extrapolate)?;
         for (band, (start, length)) in wavelet::bands(extrapolate).into_iter().enumerate() {
             let position = positions[component][QUANT_ORDER[band]];
-            for (current, value) in tile.current[component][start..start + length]
-                .iter_mut()
-                .zip(&values[start..start + length])
-            {
-                let decoded = scaled(*value, position)?;
-                *current = if difference {
-                    current
-                        .checked_add(decoded)
-                        .ok_or(Error::Invalid("progressive coefficient overflow"))?
-                } else {
-                    decoded
-                };
-            }
+            changed |= apply_band(
+                &mut tile.current[component][start..start + length],
+                &values[start..start + length],
+                position,
+                difference,
+                band == 9,
+            )?;
         }
     }
     input.skip(usize::from(tail))?;
@@ -613,10 +722,12 @@ fn upgrade(tile: &mut StoredTile, input: &mut Reader<'_>, positions: [Quant; 3])
                     value
                 };
                 if value != 0 {
-                    changed = true;
-                    tile.current[component][offset] = tile.current[component][offset]
-                        .checked_add(scaled(value, next)?)
+                    let old = &mut tile.current[component][offset];
+                    let refined = old
+                        .checked_add(wavelet::scale(value, next)?)
                         .ok_or(Error::Invalid("progressive upgrade overflow"))?;
+                    changed |= (*old >> 1) != (refined >> 1);
+                    *old = refined;
                 }
             }
         }

@@ -11,7 +11,10 @@ mod tests;
 mod wavelet;
 mod zgfx;
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use crate::{
     Error, Limits, Result,
@@ -263,10 +266,11 @@ impl Surface {
         rect: Rect,
         pixels: &[u8],
         stride: usize,
+        differs: impl Fn(&[u8], &[u8]) -> bool,
     ) -> Option<std::ops::Range<u16>> {
         self.changed_rows_by(rect, |y, destination| {
             let source = y * stride * 4;
-            destination != &pixels[source..source + destination.len()]
+            differs(destination, &pixels[source..source + destination.len()])
         })
     }
     fn changed_rows_by(
@@ -288,10 +292,20 @@ impl Surface {
         Some(first..rows.rfind(differs).unwrap_or(first) + 1)
     }
     fn put(&mut self, rect: Rect, pixels: &[u8], stride: usize) {
+        self.put_changed(rect, pixels, stride, <[u8]>::ne, <[u8]>::copy_from_slice);
+    }
+    fn put_changed(
+        &mut self,
+        rect: Rect,
+        pixels: &[u8],
+        stride: usize,
+        differs: impl Fn(&[u8], &[u8]) -> bool,
+        copy: impl Fn(&mut [u8], &[u8]),
+    ) {
         if rect.width() == 0 || rect.height() == 0 {
             return;
         }
-        let Some(rows) = self.changed_rows(rect, pixels, stride) else {
+        let Some(rows) = self.changed_rows(rect, pixels, stride, differs) else {
             self.refresh_mapping();
             return;
         };
@@ -299,7 +313,7 @@ impl Surface {
             rect.row_band(&rows),
             &pixels[usize::from(rows.start) * stride * 4..],
             stride,
-            <[u8]>::copy_from_slice,
+            copy,
         );
     }
     fn put_with(
@@ -352,6 +366,48 @@ pub(crate) enum FrameEvent {
     Reset { width: u16, height: u16 },
 }
 
+/// Local wall-clock timing for complete Graphics Pipeline frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsFrameTiming {
+    /// Number of frames in this sample.
+    pub frames: u64,
+    /// Total time from processing START to composing the output at END.
+    pub span: Duration,
+    /// Longest START-to-END span in this sample.
+    pub max_span: Duration,
+    /// Time spent processing WIRE_TO_SURFACE commands within these frames.
+    pub wire_to_surface: Duration,
+    /// Largest total WIRE_TO_SURFACE processing time within a single frame.
+    pub max_wire_to_surface: Duration,
+    /// WIRE_TO_SURFACE processing time by codec: Progressive, Clear, Raw and all others.
+    pub codec_time: [Duration; 4],
+    /// Time in the final Progressive tile rasterization pass.
+    pub raster_time: Duration,
+    /// Number of visible Progressive tiles actually rasterized.
+    pub raster_tiles: u64,
+    /// Progressive bitmaps rasterizing zero, one, two to seven, or eight and more tiles.
+    pub raster_batches: [u64; 4],
+}
+
+impl GraphicsFrameTiming {
+    fn record(&mut self, span: Duration, frame: Self) {
+        let wire_to_surface = frame.codec_time.iter().sum();
+        self.frames += 1;
+        self.span += span;
+        self.max_span = self.max_span.max(span);
+        self.wire_to_surface += wire_to_surface;
+        self.max_wire_to_surface = self.max_wire_to_surface.max(wire_to_surface);
+        for (total, elapsed) in self.codec_time.iter_mut().zip(frame.codec_time) {
+            *total += elapsed;
+        }
+        self.raster_time += frame.raster_time;
+        self.raster_tiles += frame.raster_tiles;
+        for (total, count) in self.raster_batches.iter_mut().zip(frame.raster_batches) {
+            *total += count;
+        }
+    }
+}
+
 pub(crate) struct Gfx {
     limits: Limits,
     allow_avc: bool,
@@ -368,11 +424,18 @@ pub(crate) struct Gfx {
     clear: clear::Decoder,
     rfx: rfx::Decoder,
     decoded_frames: u32,
+    open_timing: Option<(Instant, GraphicsFrameTiming)>,
+    frame_timing: GraphicsFrameTiming,
     codec: Option<crate::GraphicsCodec>,
     retired_avc_audit: (u64, u64),
 }
 
 impl Gfx {
+    #[cfg(feature = "parallel")]
+    pub(crate) fn set_thread_pool(&mut self, pool: std::sync::Arc<rayon_core::ThreadPool>) {
+        self.progressive.set_raster_pool(pool);
+    }
+
     pub(crate) fn new(limits: Limits, allow_avc: bool, cache_size: BitmapCacheSize) -> Self {
         Self {
             limits,
@@ -390,9 +453,14 @@ impl Gfx {
             clear: clear::Decoder::new(),
             rfx: rfx::Decoder::new(),
             decoded_frames: 0,
+            open_timing: None,
+            frame_timing: GraphicsFrameTiming::default(),
             codec: None,
             retired_avc_audit: (0, 0),
         }
+    }
+    pub(crate) fn take_frame_timing(&mut self) -> Option<GraphicsFrameTiming> {
+        (self.frame_timing.frames != 0).then(|| std::mem::take(&mut self.frame_timing))
     }
     pub(crate) fn take_avc_audit(&mut self) -> (u64, u64) {
         let mut counts = std::mem::take(&mut self.retired_avc_audit);
@@ -436,6 +504,7 @@ impl Gfx {
         // Share reactivation does not close a dynamic channel. Its surfaces,
         // caches and decoder references remain valid until their own release.
         self.progressive.end_frame();
+        self.open_timing = None;
     }
     pub(crate) fn acknowledge(id: u32, total: u32) -> Vec<u8> {
         let mut body = Vec::with_capacity(12);
@@ -448,7 +517,17 @@ impl Gfx {
         &mut self,
         data: &[u8],
         graphics: &mut Graphics,
+        on_frame: impl FnMut(FrameEvent, &mut Graphics) -> Result<()>,
+    ) -> Result<bool> {
+        self.receive_with_clock(data, graphics, on_frame, Instant::now)
+    }
+
+    fn receive_with_clock(
+        &mut self,
+        data: &[u8],
+        graphics: &mut Graphics,
         mut on_frame: impl FnMut(FrameEvent, &mut Graphics) -> Result<()>,
+        mut now: impl FnMut() -> Instant,
     ) -> Result<bool> {
         if data.len() > self.limits.max_channel_message {
             return Err(Error::Limit("graphics channel message"));
@@ -472,6 +551,7 @@ impl Gfx {
             if self.version.is_none() && kind != 0x13 {
                 return Err(Error::Invalid("graphics before capabilities"));
             }
+            let wire_started = (matches!(kind, 1 | 2) && self.open_timing.is_some()).then(&mut now);
             match kind {
                 0x13 => {
                     let version = body.u32_le()?;
@@ -565,26 +645,32 @@ impl Gfx {
                         .surfaces
                         .get_mut(&id)
                         .ok_or(Error::Invalid("graphics surface ID"))?;
-                    let tiles = self.progressive.decode_bitmap(
+                    let (tiles, rendered, elapsed) = self.progressive.decode_bitmap_with_clock(
                         id,
                         context,
                         surface.width,
                         surface.height,
                         bytes,
+                        &mut now,
                     )?;
+                    if let Some((_, frame)) = &mut self.open_timing {
+                        let bucket = match rendered {
+                            0 => 0,
+                            1 => 1,
+                            2..8 => 2,
+                            _ => 3,
+                        };
+                        frame.raster_batches[bucket] += 1;
+                        frame.raster_tiles += rendered;
+                        frame.raster_time += elapsed;
+                    }
                     self.codec = Some(crate::GraphicsCodec::Progressive);
                     for tile in tiles {
                         let left = usize::from(tile.x_idx) * 64;
                         let top = usize::from(tile.y_idx) * 64;
                         for &rect in tile.update_rectangles {
-                            codecs::put_tile(
-                                surface,
-                                rect,
-                                left,
-                                top,
-                                tile.pixels,
-                                <[u8]>::copy_from_slice,
-                            )?;
+                            let pixels = codecs::tile_pixels(rect, left, top, tile.pixels)?;
+                            surface.put(rect, pixels, 64);
                         }
                     }
                 }
@@ -709,15 +795,23 @@ impl Gfx {
                 11 => {
                     let _timestamp = body.u32_le()?;
                     let id = body.u32_le()?;
+                    body.finish()?;
                     graphics.begin_frame(id)?;
+                    self.open_timing = Some((now(), GraphicsFrameTiming::default()));
                     self.progressive.begin_frame();
                     on_frame(FrameEvent::Begin(id), graphics)?;
                 }
                 12 => {
                     let id = body.u32_le()?;
+                    body.finish()?;
                     graphics.end_frame(id)?;
                     self.progressive.end_frame();
                     output_changed |= self.compose(graphics);
+                    // Exclude snapshot and presentation work in the caller's END callback.
+                    let timing = self
+                        .open_timing
+                        .take()
+                        .map(|(start, wire)| (now() - start, wire));
                     self.decoded_frames = self.decoded_frames.wrapping_add(1);
                     on_frame(
                         FrameEvent::End {
@@ -726,6 +820,9 @@ impl Gfx {
                         },
                         graphics,
                     )?;
+                    if let Some((span, wire)) = timing {
+                        self.frame_timing.record(span, wire);
+                    }
                 }
                 15 => {
                     let id = body.u16_le()?;
@@ -749,6 +846,17 @@ impl Gfx {
                 _ => return Err(Error::Unsupported("graphics PDU type")),
             }
             body.finish()?;
+            if let Some(start) = wire_started
+                && let Some((_, frame)) = &mut self.open_timing
+            {
+                let index = match self.codec {
+                    Some(crate::GraphicsCodec::Progressive) => 0,
+                    Some(crate::GraphicsCodec::Clear) => 1,
+                    Some(crate::GraphicsCodec::Raw) => 2,
+                    _ => 3,
+                };
+                frame.codec_time[index] += now() - start;
+            }
         }
         if !graphics.frame_in_progress() {
             output_changed |= self.compose(graphics);
@@ -796,6 +904,7 @@ impl Gfx {
                     target,
                     source.pixels_from(rect),
                     usize::from(source.width),
+                    <[u8]>::ne,
                 ) else {
                     source.refresh_mapping();
                     continue;

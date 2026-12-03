@@ -277,6 +277,32 @@ pub struct RdpFrame {
     pub hide_local_pointer: bool,
 }
 
+impl RdpFrame {
+    /// Samples the newest frame for a draw. A visible desktop renderer claims
+    /// its slot while holding the watch read lock so later frames cannot replace it.
+    pub fn take_latest(
+        frames: &mut watch::Receiver<Option<Arc<Self>>>,
+        renderer: Option<&RdpSender>,
+    ) -> Option<Arc<Self>> {
+        let latest = frames.borrow_and_update();
+        if !latest.has_changed() {
+            return None;
+        }
+        let frame = latest.as_ref()?;
+        if let Some(renderer) = renderer {
+            let mut presentation = renderer
+                .control
+                .presentation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if presentation.unclaimed == Some(frame.sequence) {
+                presentation.unclaimed = None;
+            }
+        }
+        Some(frame.clone())
+    }
+}
+
 /// An immutable desktop region containing packed, top-down BGRA8 pixels.
 #[derive(Clone)]
 pub struct RdpTile {
@@ -302,6 +328,8 @@ pub struct RdpPerformance {
     pub surface_updates: bool,
     pub nscodec: bool,
     pub graphics_codec: Option<rustrdp::GraphicsCodec>,
+    /// Local START-to-END and bitmap-command timing of complete RDPGFX frames.
+    pub gfx_frame_timing: Option<Box<rustrdp::GraphicsFrameTiming>>,
     pub udp_packets: u64,
     pub udp_connections: usize,
     pub frame_acknowledgements: bool,
@@ -309,6 +337,8 @@ pub struct RdpPerformance {
     pub process_time: std::time::Duration,
     pub max_process_time: std::time::Duration,
     pub frames: u64,
+    /// Completed desktop frames that refreshed an already scheduled draw.
+    pub replaced_frames: u64,
     pub snapshot_time: std::time::Duration,
     pub max_snapshot_time: std::time::Duration,
     pub command_latency: RdpLatency,
@@ -529,9 +559,23 @@ impl QueuedCommand {
     }
 }
 
+#[derive(Default)]
+struct Presentation {
+    receipt: Option<rustrdp::FrameToken>,
+    desktop_visible: bool,
+    unclaimed: Option<u64>,
+}
+
+impl Presentation {
+    fn reset(&mut self) {
+        self.receipt = None;
+        self.unclaimed = None;
+    }
+}
+
 struct Control {
     stop: CancellationToken,
-    presentation: Arc<Mutex<Option<rustrdp::FrameToken>>>,
+    presentation: Arc<Mutex<Presentation>>,
     pending_paste: Mutex<Option<CancellationToken>>,
     audio_muted: Arc<AtomicBool>,
     microphone_enabled: Arc<AtomicBool>,
@@ -552,6 +596,19 @@ pub struct RdpSender {
     control: Arc<Control>,
 }
 impl RdpSender {
+    /// Enables late sampling only for a visible, watch-driven desktop renderer.
+    pub fn set_desktop_renderer_visible(&self, visible: bool) {
+        let mut presentation = self
+            .control
+            .presentation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        presentation.desktop_visible = visible;
+        if !visible {
+            presentation.unclaimed = None;
+        }
+    }
+
     pub fn set_display_updates(&self, allow: bool) {
         self.display_updates
             .send_if_modified(|current| std::mem::replace(current, allow) != allow);
@@ -566,7 +623,10 @@ impl RdpSender {
             .presentation
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let belongs_to_desktop = latest.as_ref().is_some_and(|latest| token <= *latest);
+        let belongs_to_desktop = latest
+            .receipt
+            .as_ref()
+            .is_some_and(|latest| token <= *latest);
         if belongs_to_desktop && !self.control.stop.is_cancelled() {
             self.presented.send_if_modified(|current| {
                 // A handoff creates a new token namespace. Late callbacks from
@@ -780,7 +840,7 @@ impl RdpClient {
         let microphone_enabled = Arc::new(AtomicBool::new(config.audio_input));
         let locked = Arc::new(AtomicBool::new(false));
         let capture_transmission = Arc::new(Mutex::new(stop.child_token()));
-        let presentation = Arc::new(Mutex::new(None));
+        let presentation = Arc::new(Mutex::new(Presentation::default()));
         let sender = RdpSender {
             commands: commands_tx,
             display_updates: display_tx,
@@ -972,7 +1032,7 @@ mod tests {
         assert!(error.to_string().ends_with(": graphics surfaces"));
     }
 
-    fn sender() -> (RdpSender, commands::Receiver) {
+    pub(super) fn sender() -> (RdpSender, commands::Receiver) {
         let (commands, receive) = commands::channel(4, COMMAND_BYTE_LIMIT);
         (
             RdpSender {
@@ -981,7 +1041,7 @@ mod tests {
                 display_updates: watch::channel(true).0,
                 control: Arc::new(Control {
                     stop: CancellationToken::new(),
-                    presentation: Arc::new(Mutex::new(None)),
+                    presentation: Arc::default(),
                     pending_paste: Mutex::new(None),
                     audio_muted: Arc::new(AtomicBool::new(false)),
                     microphone_enabled: Arc::new(AtomicBool::new(false)),

@@ -131,7 +131,7 @@ fn redirection(
         display_updates: watch::channel(true).1,
         pointer,
         cache_directory: None,
-        presentation: Arc::new(Mutex::new(None)),
+        presentation: Arc::default(),
         audio_muted: Arc::new(AtomicBool::new(false)),
         microphone_enabled: Arc::new(AtomicBool::new(false)),
         locked: Arc::new(AtomicBool::new(false)),
@@ -729,6 +729,179 @@ async fn graphics_ack_is_independent_of_a_reader_of_the_current_pointer() {
         cursor.borrow().as_ref().unwrap().image,
         rustrdp::graphics::Pointer::Hidden
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclaimed_desktop_slot_shows_the_last_complete_frame_without_another_publication() {
+    let packet = |id, blue| {
+        gfx_packet([
+            gfx_pdu(11, &[0, 0, 0, 0, id, 0, 0, 0]),
+            gfx_pdu(4, &[1, 0, blue, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0]),
+            gfx_pdu(12, &[id, 0, 0, 0]),
+        ])
+    };
+    let (socket, _peer) = tokio::io::duplex(4096);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, mut displayed) = watch::channel(None);
+    let mut notifications = displayed.clone();
+    let (_, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let (renderer, _controls) = crate::rdp::tests::sender();
+    renderer.set_desktop_renderer_visible(true);
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: RedirectionState {
+            presentation: renderer.control.presentation.clone(),
+            ..redirection(watch::channel(None).0)
+        },
+    };
+    let mut worker = Worker::start(ready(gfx_session(2, 2), socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    let interval = Duration::from_secs(600);
+    worker.graphics.clock = FrameClock::new(interval, Instant::now());
+    worker.process_packet(packet(1, 42), None).await.unwrap();
+    notifications.changed().await.unwrap();
+    let slot = notifications.borrow().as_ref().unwrap().sequence;
+    worker.process_packet(packet(2, 99), None).await.unwrap();
+    let current = RdpFrame::take_latest(&mut displayed, Some(&renderer)).unwrap();
+    assert_eq!(
+        current.tiles[0].pixels[0], 99,
+        "new pixels must reach the pending draw"
+    );
+    assert_eq!(current.sequence, slot);
+    assert_eq!(current.acknowledgement.as_ref().unwrap().frame_id(), 2);
+    assert_eq!(worker.performance.acknowledged_frames, 2);
+    assert!(!notifications.has_changed().unwrap(), "one redraw per slot");
+    worker.process_packet(packet(3, 77), None).await.unwrap();
+    assert!(RdpFrame::take_latest(&mut displayed, Some(&renderer)).is_none());
+    assert_eq!(displayed.borrow().as_ref().unwrap().tiles[0].pixels[0], 99);
+    assert!(worker.graphics.completed.is_some());
+    assert_eq!(worker.performance.replaced_frames, 1);
+    assert_eq!(worker.performance.frames, 1);
+    worker.publish_frame().await.unwrap();
+    notifications.changed().await.unwrap();
+    let outstanding = notifications.borrow().as_ref().unwrap().sequence;
+    // The next publication is eligible while the draw for frame 3 is outstanding.
+    worker.graphics.clock = FrameClock::new(interval, Instant::now());
+    worker.process_packet(packet(4, 11), None).await.unwrap();
+    assert!(
+        !notifications.has_changed().unwrap(),
+        "frame 4 can use the outstanding draw even after the deadline"
+    );
+    let current = RdpFrame::take_latest(&mut displayed, Some(&renderer)).unwrap();
+    assert_eq!(current.sequence, outstanding);
+    assert_eq!(current.tiles[0].pixels[0], 11);
+    assert_eq!(current.acknowledgement.as_ref().unwrap().frame_id(), 4);
+
+    // Once the renderer claims that draw, the elapsed slot belongs to frame 5.
+    worker.process_packet(packet(5, 23), None).await.unwrap();
+    assert!(notifications.has_changed().unwrap());
+    let next = notifications.borrow_and_update().clone().unwrap();
+    assert_eq!(next.sequence, outstanding + 1);
+    assert_eq!(next.tiles[0].pixels[0], 23);
+    assert_eq!(next.acknowledgement.as_ref().unwrap().frame_id(), 5);
+    assert_eq!(worker.performance.acknowledged_frames, 5);
+    let race_slot = notifications.borrow().as_ref().unwrap().sequence;
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let draw = tokio::task::spawn_blocking({
+        let start = start.clone();
+        move || {
+            start.wait();
+            RdpFrame::take_latest(&mut displayed, Some(&renderer)).unwrap()
+        }
+    });
+    start.wait();
+    worker.process_packet(packet(6, 51), None).await.unwrap();
+    let sampled = draw.await.unwrap();
+    let retained = notifications.borrow().clone().unwrap();
+    assert!(Arc::ptr_eq(&sampled, &retained));
+    assert_eq!(retained.sequence, race_slot);
+    assert!(!notifications.has_changed().unwrap());
+    assert_eq!(
+        sampled.tiles[0].pixels[0],
+        if worker.graphics.completed.is_some() {
+            23
+        } else {
+            51
+        }
+    );
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_desktops_remote_apps_and_legacy_receipts_keep_the_published_frame() {
+    for (visible, remote_app, legacy) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let (socket, _peer) = tokio::io::duplex(4096);
+        let (_source, mut commands) = commands::channel(16, 65536);
+        let (events, _received) = mpsc::channel(16);
+        let (frames, displayed) = watch::channel(None);
+        let (renderer, _controls) = crate::rdp::tests::sender();
+        renderer.set_desktop_renderer_visible(true);
+        let mut presented = renderer.presented.subscribe();
+        let mut sequence = 0;
+        let frontend = Frontend {
+            events: &events,
+            frames,
+            presented: &mut presented,
+            frame_sequence: &mut sequence,
+            redirection: RedirectionState {
+                presentation: renderer.control.presentation.clone(),
+                ..redirection(watch::channel(None).0)
+            },
+        };
+        let mut ready = ready(surface_session(legacy), socket);
+        ready.config.max_fps = 30;
+        ready.config.remote_app = remote_app.then(Default::default);
+        let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
+        worker
+            .process_packet(surface_frames(&[(1, Some(42))]), None)
+            .await
+            .unwrap();
+        if remote_app {
+            worker.publish_frame().await.unwrap();
+        }
+        let baseline = displayed.borrow().clone().unwrap();
+        renderer.set_desktop_renderer_visible(visible);
+        // Move the last 30 Hz slot into the future so a descheduled runner
+        // cannot accidentally reach the next deadline between these packets.
+        let slot = Instant::now() + Duration::from_secs(600);
+        worker.graphics.clock.graphics_dirty(slot);
+        worker.graphics.clock.published(slot);
+        worker
+            .process_packet(surface_frames(&[(2, Some(99))]), None)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&baseline, displayed.borrow().as_ref().unwrap()));
+        assert!(worker.graphics.completed.is_some());
+        assert_eq!(
+            worker.graphics.clock.deadline(),
+            Some(slot + Duration::from_secs(1) / 30)
+        );
+        assert_eq!(worker.performance.replaced_frames, 0);
+        if let Some(receipt) = baseline.acknowledgement.clone() {
+            assert!(receipt.requires_presentation());
+            assert!(worker.presented.borrow().is_none());
+            worker
+                .output(vec![Event::Deactivated], None, None, true)
+                .await
+                .unwrap();
+            renderer.frame_presented(receipt);
+            assert!(
+                !worker.presented.has_changed().unwrap(),
+                "a retired desktop cannot release an ACK"
+            );
+        }
+        worker.input_worker.finish(&mut commands).await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

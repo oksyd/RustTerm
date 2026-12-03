@@ -87,7 +87,7 @@ pub(super) struct Graphics<'a> {
     sequence: &'a mut u64,
     frames: watch::Sender<Option<Arc<RdpFrame>>>,
     pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
-    presentation: Arc<Mutex<Option<rustrdp::FrameToken>>>,
+    presentation: Arc<Mutex<Presentation>>,
 }
 pub(super) struct Clipboard {
     revision: u64,

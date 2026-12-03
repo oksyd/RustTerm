@@ -167,6 +167,27 @@ fn wire_color_bitmaps_keep_separately_received_alpha_for_raw_clear_and_remotefx(
             }
             assert_eq!(pixel[3], if i < 2048 { 12 } else { 89 }, "codec {codec}");
         }
+        let mut repeat = data.to_vec();
+        if codec == 8 {
+            repeat[1] = 1; // Next ClearCodec sequence, same colors.
+        }
+        let before = output.composed_pixels;
+        gfx.receive(&message([update(codec, &repeat)]), &mut output, |_, _| {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(output.composed_pixels - before, 0, "repeated codec {codec}");
+        if codec == 0 {
+            let offset = (11 * 64 + 27) * 4;
+            repeat[offset] ^= 255;
+            gfx.receive(&message([update(codec, &repeat)]), &mut output, |_, _| {
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(output.composed_pixels - before, 64);
+            assert_eq!(output.pixels()[offset], repeat[offset]);
+            assert_eq!(gfx.surfaces[&1].pixels[offset + 3], 12);
+        }
     }
 }
 
@@ -249,6 +270,51 @@ fn implicit_remotefx_region_paints_only_the_offset_bitmap() {
             assert_eq!(*actual, [0, 0, 0, 255]);
         }
     }
+}
+
+#[test]
+fn repeated_progressive_tiles_only_repaint_changed_rows_and_covered_pixels() {
+    let (mut gfx, mut output) = setup_desktop(64, 64);
+    let data = include_bytes!("fixtures/progressive-standard.bin");
+    let mut body = vec![1, 0, 9, 0, 10, 0, 0, 0, 0x20];
+    body.extend((data.len() as u32).to_le_bytes());
+    body.extend(data);
+    let frame = |id: u32| message([start(id), pdu(2, &body), pdu(12, &id.to_le_bytes())]);
+    gfx.receive(&frame(1), &mut output, |_, _| Ok(())).unwrap();
+    let expected = output.pixels().to_vec();
+    assert!(expected.as_chunks::<4>().0.iter().any(|p| p[0] != 0));
+
+    let before = output.composed_pixels;
+    gfx.receive(&frame(2), &mut output, |_, _| Ok(())).unwrap();
+    assert_eq!(output.composed_pixels - before, 0, "identical bitmap");
+
+    gfx.receive(
+        &message([fill_rects(1, [17; 4], &[[0, 13, 64, 14]])]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_ne!(output.pixels(), expected);
+    let before = output.composed_pixels;
+    gfx.receive(&frame(3), &mut output, |_, _| Ok(())).unwrap();
+    assert_eq!(output.pixels(), expected);
+    assert_eq!(output.composed_pixels - before, 64, "one changed row");
+
+    gfx.receive(
+        &message([
+            pdu(9, &[2, 0, 1, 0, 1, 0, 0x20]),
+            fill_rects(2, [29; 4], &[[0, 0, 1, 1]]),
+            pdu(15, &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_ne!(output.pixels()[..4], expected[..4]);
+    let before = output.composed_pixels;
+    gfx.receive(&frame(4), &mut output, |_, _| Ok(())).unwrap();
+    assert_eq!(output.pixels(), expected);
+    assert_eq!(output.composed_pixels - before, 1, "covered mapping");
 }
 
 #[test]
@@ -1124,6 +1190,85 @@ fn bitmap_updates_repaint_only_the_pixels_overwritten_on_the_mapped_surface() {
     expected[5] = edit;
     assert_eq!(output.pixels(), expected.as_flattened());
     assert_eq!(output.composed_pixels - before, 3);
+}
+
+#[test]
+fn frame_timing_tracks_only_completed_frames_and_their_bitmap_commands() {
+    let (mut gfx, mut output) = setup_desktop(64, 64);
+    let epoch = Instant::now();
+    let send = |gfx: &mut Gfx, output: &mut Graphics, pdus: Vec<Vec<u8>>, times: &[u64]| {
+        let mut times = times.iter();
+        gfx.receive_with_clock(
+            &message(pdus),
+            output,
+            |_, _| Ok(()),
+            || epoch + Duration::from_millis(*times.next().unwrap()),
+        )
+        .unwrap();
+    };
+    let end = |id: u32| pdu(12, &id.to_le_bytes());
+    let raw = pdu(
+        1,
+        &[
+            1, 0, 0, 0, 0x20, 0, 0, 0, 0, 1, 0, 1, 0, 4, 0, 0, 0, 1, 2, 3, 255,
+        ],
+    );
+    let data = include_bytes!("fixtures/progressive-standard.bin");
+    let mut body = vec![1, 0, 9, 0, 10, 0, 0, 0, 0x20];
+    body.extend((data.len() as u32).to_le_bytes());
+    body.extend(data);
+
+    send(
+        &mut gfx,
+        &mut output,
+        vec![raw.clone(), start(1), raw.clone()],
+        &[0, 2, 4],
+    );
+    assert_eq!(gfx.take_frame_timing(), None);
+    send(
+        &mut gfx,
+        &mut output,
+        vec![pdu(2, &body), end(1), start(2), raw],
+        &[10, 11, 13, 15, 20, 30, 31, 35],
+    );
+    let ms = Duration::from_millis;
+    assert_eq!(
+        gfx.take_frame_timing(),
+        Some(GraphicsFrameTiming {
+            frames: 1,
+            span: ms(20),
+            max_span: ms(20),
+            wire_to_surface: ms(7),
+            max_wire_to_surface: ms(7),
+            codec_time: [ms(5), ms(0), ms(2), ms(0)],
+            raster_time: ms(2),
+            raster_tiles: 1,
+            raster_batches: [0, 1, 0, 0],
+        })
+    );
+    send(
+        &mut gfx,
+        &mut output,
+        vec![end(2), start(3), end(3), start(4)],
+        &[50, 60, 61, 70],
+    );
+    assert_eq!(
+        gfx.take_frame_timing(),
+        Some(GraphicsFrameTiming {
+            frames: 2,
+            span: ms(21),
+            max_span: ms(20),
+            wire_to_surface: ms(4),
+            max_wire_to_surface: ms(4),
+            codec_time: [ms(0), ms(0), ms(4), ms(0)],
+            ..GraphicsFrameTiming::default()
+        })
+    );
+    gfx.deactivate();
+    output.cancel_frame();
+    assert_eq!(gfx.take_frame_timing(), None);
+    send(&mut gfx, &mut output, vec![start(4), end(4)], &[100, 107]);
+    assert_eq!(gfx.take_frame_timing().unwrap().span, ms(7));
 }
 
 #[test]

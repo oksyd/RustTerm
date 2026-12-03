@@ -1,6 +1,26 @@
 //! TLS/authentication and activation. Early graphics, channel requests and UDP
 //! data belong to this attempt and move into the runtime only after activation.
 use super::*;
+use rayon_core::{ThreadPool, ThreadPoolBuilder};
+use std::sync::LazyLock;
+
+static GRAPHICS_THREAD_POOL: LazyLock<Option<Arc<ThreadPool>>> = LazyLock::new(|| {
+    build_graphics_thread_pool(std::thread::available_parallelism().ok()?.get()).map(Arc::new)
+});
+
+fn build_graphics_thread_pool(cpus: usize) -> Option<ThreadPool> {
+    // The decoding thread renders one chunk itself. Leave another CPU for the UI.
+    let helpers = std::num::NonZeroUsize::new(cpus.saturating_sub(2).min(3))?;
+    ThreadPoolBuilder::new()
+        .num_threads(helpers.get())
+        .thread_name(|index| format!("rdp-raster-{index}"))
+        .build()
+        .ok()
+}
+
+fn uses_graphics_pipeline(config: &RdpConfig) -> bool {
+    config.color_depth == 32 && config.remote_app.is_none()
+}
 
 pub(super) enum Started {
     Ready(Box<Ready>),
@@ -81,7 +101,7 @@ fn client_config(config: &RdpConfig, tunneled: bool) -> Result<ClientConfig> {
         bulk_compression: config.compression.then_some(BulkCompression::Rdp5),
         allow_lossy_bitmaps: config.allow_lossy_bitmaps,
         // GNOME requires RDPGFX even when AVC/lossy bitmap decoding is disabled.
-        graphics_pipeline: config.color_depth == 32 && config.remote_app.is_none(),
+        graphics_pipeline: uses_graphics_pipeline(config),
         multitransport: !tunneled,
         frame_acknowledgements: if config.remote_app.is_some() {
             None
@@ -248,7 +268,12 @@ impl Handshake<'_> {
             for event in output.events {
                 self.event(event).await?;
             }
-            if let Some(session) = output.session {
+            if let Some(mut session) = output.session {
+                if uses_graphics_pipeline(&config)
+                    && let Some(pool) = GRAPHICS_THREAD_POOL.as_ref()
+                {
+                    session.set_graphics_thread_pool(pool.clone());
+                }
                 return Ok(Started::Ready(Box::new(Ready {
                     config,
                     session,
@@ -399,6 +424,14 @@ impl Handshake<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_pool_leaves_capacity_for_the_decoder_and_ui() {
+        for (cpus, helpers) in [(1, 0), (2, 0), (3, 1), (4, 2), (32, 3)] {
+            let pool = build_graphics_thread_pool(cpus);
+            assert_eq!(pool.map_or(0, |pool| pool.current_num_threads()), helpers);
+        }
+    }
 
     #[test]
     fn display_control_capability_remains_available_when_initial_resolution_is_fixed() {

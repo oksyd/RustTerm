@@ -124,6 +124,10 @@ impl FrameSnapshot {
         self.separate_pointer
     }
 
+    pub fn matches_format(&self, frame: &RdpFrame) -> bool {
+        self.size == (frame.width, frame.height) && self.bits_per_pixel == frame.bits_per_pixel
+    }
+
     pub fn with_separate_pointer(mut self, enabled: bool) -> Self {
         self.separate_pointer = enabled;
         self
@@ -150,8 +154,7 @@ impl FrameSnapshot {
     pub fn restored_output(&self, receipt: Option<&rustrdp::FrameToken>) -> bool {
         receipt.is_none_or(|token| !token.requires_presentation())
             && self.published.upgrade().is_some_and(|frame| {
-                self.size == (frame.width, frame.height)
-                    && self.bits_per_pixel == frame.bits_per_pixel
+                self.matches_format(&frame)
                     && self.hide_local_pointer == frame.hide_local_pointer
                     && self.tiles.len() == frame.tiles.len()
                     && self

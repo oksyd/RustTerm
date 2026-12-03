@@ -75,6 +75,11 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         .map_err(|_| RdpError::Connection)??;
                 }
                 Event::Deactivated => {
+                    self.graphics
+                        .presentation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset();
                     self.graphics.completed = None;
                     self.graphics.acknowledgement = None;
                     self.graphics.clock.deactivate();

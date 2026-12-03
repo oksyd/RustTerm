@@ -38,52 +38,82 @@ pub(super) fn bands(extrapolate: bool) -> [(usize, usize); 10] {
 
 pub(super) struct Bits<'a> {
     data: &'a [u8],
-    position: usize,
+    // Unconsumed bits are left-aligned; unused low bits are always zero.
+    word: u64,
+    available: u32,
 }
 impl<'a> Bits<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
+        Self {
+            data,
+            word: 0,
+            available: 0,
+        }
     }
-    fn current_byte(&self) -> u8 {
+
+    // Called with fewer than 31 cached bits. One refill suffices for every
+    // fixed-width field; adjacent Rice, raw and SRL fields share the rest.
+    fn refill(&mut self) {
+        let (word, bytes) = if let Some((head, rest)) = self.data.split_first_chunk::<4>() {
+            self.data = rest;
+            (*head, 4)
+        } else {
+            let mut tail = [0; 4];
+            let len = self.data.len();
+            tail[..len].copy_from_slice(self.data);
+            self.data = &[];
+            (tail, len)
+        };
         #[cfg(test)]
-        tests::SOURCE_BYTE_READS.update(|n| n + 1);
-        self.data[self.position / 8]
+        tests::SOURCE_BYTE_READS.update(|n| n + bytes);
+        self.word |= u64::from(u32::from_be_bytes(word)) << (32 - self.available);
+        self.available += bytes as u32 * 8;
     }
-    pub fn read(&mut self, mut count: u32) -> Result<u32> {
-        if count > 31 || count as usize > self.remaining() {
+
+    pub fn read(&mut self, count: u32) -> Result<u32> {
+        if count == 0 {
+            return Ok(0);
+        }
+        if count > 31 {
             return Err(Error::Truncated);
         }
-        let mut value = 0;
-        while count != 0 {
-            let offset = (self.position % 8) as u32;
-            let take = count.min(8 - offset);
-            let bits = (self.current_byte() << offset) >> (8 - take);
-            value = (value << take) | u32::from(bits);
-            self.position += take as usize;
-            count -= take;
+        if count > self.available {
+            if self.data.len() < (count - self.available).div_ceil(8) as usize {
+                return Err(Error::Truncated);
+            }
+            self.refill();
         }
+        let value = (self.word >> (64 - count)) as u32;
+        self.word <<= count;
+        self.available -= count;
         Ok(value)
     }
     pub fn remaining(&self) -> usize {
-        self.data.len() * 8 - self.position
+        self.data.len() * 8 + self.available as usize
     }
 
     fn rice_quotient(&mut self) -> Result<u32> {
         let mut quotient = 0;
-        while self.remaining() != 0 {
-            let offset = self.position % 8;
-            let ones = (self.current_byte() << offset).leading_ones();
+        loop {
+            if self.available == 0 {
+                if self.data.is_empty() {
+                    return Err(Error::Truncated);
+                }
+                self.refill();
+            }
+            let ones = self.word.leading_ones();
             quotient += ones;
             if quotient > 65535 {
                 return Err(Error::Invalid("RemoteFX Rice code"));
             }
-            self.position += ones as usize;
-            if (ones as usize) < 8 - offset {
-                self.position += 1; // Consume the zero terminating the unary code.
+            if ones < self.available {
+                self.word <<= ones + 1;
+                self.available -= ones + 1;
                 return Ok(quotient);
             }
+            self.word = 0;
+            self.available = 0;
         }
-        Err(Error::Truncated)
     }
 }
 
@@ -112,8 +142,21 @@ fn signed(value: u32) -> i32 {
     }
 }
 
-/// MS-RDPRFX 3.1.8.1.7, RLGR1 and RLGR3 with bounded output.
+/// Decode into a dense plane for callers that transform the coefficients in place.
 pub(super) fn rlgr(data: &[u8], pair_mode: bool, output: &mut [i32]) -> Result<()> {
+    if rlgr_plane(data, pair_mode, output)?.is_none() {
+        output.fill(0);
+    }
+    Ok(())
+}
+
+/// MS-RDPRFX 3.1.8.1.7. Returns `None` without writing scratch when the first
+/// zero run covers the entire plane. Any shorter first run emits a nonzero coefficient.
+pub(super) fn rlgr_plane<'a>(
+    data: &[u8],
+    pair_mode: bool,
+    output: &'a mut [i32],
+) -> Result<Option<&'a mut [i32]>> {
     if data.is_empty() {
         return Err(Error::Truncated);
     }
@@ -127,6 +170,7 @@ pub(super) fn rlgr(data: &[u8], pair_mode: bool, output: &mut [i32]) -> Result<(
             let mut zeros = 0usize;
             loop {
                 if bits.read(1)? == 1 {
+                    zeros += bits.read(k)? as usize;
                     break;
                 }
                 zeros += 1usize << k;
@@ -134,12 +178,13 @@ pub(super) fn rlgr(data: &[u8], pair_mode: bool, output: &mut [i32]) -> Result<(
                 k = run_parameter >> 3;
                 // A final all-zero run need not encode a nonzero coefficient.
                 if zeros >= output.len() - index {
-                    output[index..].fill(0);
-                    return Ok(());
+                    break;
                 }
             }
-            zeros += bits.read(k)? as usize;
             let end = index.saturating_add(zeros).min(output.len());
+            if index == 0 && end == output.len() {
+                return Ok(None);
+            }
             output[index..end].fill(0);
             index = end;
             if index == output.len() {
@@ -188,7 +233,7 @@ pub(super) fn rlgr(data: &[u8], pair_mode: bool, output: &mut [i32]) -> Result<(
             }
         }
     }
-    Ok(())
+    Ok((index != 0).then_some(output))
 }
 
 pub(super) fn differential(values: &mut [i32], extrapolate: bool) -> Result<()> {
@@ -257,21 +302,31 @@ fn synthesize(low: &[i32], high: &[i32], reduced: bool, output: &mut [i32]) {
     }
 }
 
-// Return the level if the inverse transform identified a constant plane.
+// With zero detail bands the lifting stages repeat a constant LL3 exactly.
+pub(super) fn constant_level<const SHIFT: u32>(values: &[i32], extrapolate: bool) -> Option<i32> {
+    let (details, ll3) = values.split_at(bands(extrapolate)[9].0);
+    let level = ll3[0] >> SHIFT;
+    (ll3.iter().all(|&value| value >> SHIFT == level)
+        && details.iter().all(|&value| value >> SHIFT == 0))
+    .then_some(level)
+}
+
 pub(super) fn inverse(
     values: &mut [i32],
     extrapolate: bool,
     intermediate: &mut Vec<i32>,
 ) -> Option<i32> {
-    let (details, ll3) = values.split_at_mut(bands(extrapolate)[9].0);
-    let level = ll3[0];
-    // With zero detail bands each lifting stage repeats a constant LL3 exactly.
-    if ll3.iter().all(|&value| value == level) && details.iter().all(|&value| value == 0) {
+    if let Some(level) = constant_level::<0>(values, extrapolate) {
         if level != 0 {
-            details.fill(level);
+            values[..bands(extrapolate)[9].0].fill(level);
         }
         return Some(level);
     }
+    inverse_varying(values, extrapolate, intermediate);
+    None
+}
+
+pub(super) fn inverse_varying(values: &mut [i32], extrapolate: bool, intermediate: &mut Vec<i32>) {
     let stages = if extrapolate {
         [(3807, 9, 8), (3007, 17, 16), (0, 33, 31)]
     } else {
@@ -305,7 +360,6 @@ pub(super) fn inverse(
             &mut values[start..start + size * size],
         );
     }
-    None
 }
 
 // Apply the vertical lifting steps across contiguous rows. Each lane has the
@@ -364,6 +418,14 @@ pub(super) fn render_tile(
     let levels = components
         .each_mut()
         .map(|values| inverse(values, extrapolate, intermediate));
+    render_pixels(components, levels, pixels);
+}
+
+pub(super) fn render_pixels(
+    components: &[Vec<i32>; 3],
+    levels: [Option<i32>; 3],
+    pixels: &mut Vec<u8>,
+) {
     pixels.resize(4096 * 4, 0);
     let (pixels, _) = pixels.as_chunks_mut::<4>();
     let [luma, cb, cr] = components;

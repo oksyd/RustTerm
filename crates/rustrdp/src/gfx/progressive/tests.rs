@@ -7,14 +7,19 @@ fn flat_chroma_is_converted_once_for_solid_and_textured_tiles() {
         let mut tile = StoredTile {
             current: std::array::from_fn(|_| vec![0; 4096]),
             pixels: Vec::new(),
+            needs_render: false,
             pass: None,
             extrapolate,
-            frame: 1,
+            frame: Some(1),
         };
         // Q6 reference coefficients. Constant LL3 with zero detail bands
         // yields Cb = 1024 and Cr = -512 in the Q5 color transform.
-        tile.current[1][ll..].fill(2048);
-        tile.current[2][ll..].fill(-1024);
+        for (component, q6) in [(1, 2048), (2, -1024)] {
+            tile.current[component][..ll].fill(1);
+            for (index, value) in tile.current[component][ll..].iter_mut().enumerate() {
+                *value = q6 + (index % 2) as i32;
+            }
+        }
         let mut components = Default::default();
         let mut scratch = Vec::new();
         for detail in [0, 2048] {
@@ -38,6 +43,44 @@ fn flat_chroma_is_converted_once_for_solid_and_textured_tiles() {
                 );
             }
             assert_eq!(wavelet::CHROMA_TERMS.get(), 1);
+            assert_eq!(
+                components.each_ref().map(|plane| plane.capacity() > 0),
+                [detail != 0, false, false],
+                "constant Q5 planes need no pixel workspace"
+            );
+        }
+    }
+}
+
+#[test]
+fn progressive_mixed_chroma_matches_expanded_signed_q5_after_each_change() {
+    for extrapolate in [false, true] {
+        let mut tile = StoredTile {
+            current: std::array::from_fn(|_| vec![0; 4096]),
+            pixels: Vec::new(),
+            needs_render: false,
+            pass: None,
+            extrapolate,
+            frame: Some(1),
+        };
+        let ll = wavelet::bands(extrapolate)[9].0;
+        for (plane, q6) in tile.current.iter_mut().zip([-579, 2173, -1521]) {
+            plane[ll..].fill(q6);
+        }
+        let mut components = Default::default();
+        let mut scratch = Vec::new();
+        for details in [[0, -709, 0], [0, 0, 891], [313, -537, 215], [15, 0, 0]] {
+            for (plane, detail) in tile.current.iter_mut().zip(details) {
+                plane[ll - 1] = detail;
+            }
+            let mut expanded = tile
+                .current
+                .each_ref()
+                .map(|plane| plane.iter().map(|&value| value >> 1).collect());
+            let mut expected = Vec::new();
+            wavelet::render_tile(&mut expanded, extrapolate, &mut scratch, &mut expected);
+            tile.render(&mut components, &mut scratch);
+            assert_eq!(tile.pixels, expected);
         }
     }
 }
@@ -54,6 +97,75 @@ fn decoded_bitmap_exposes_cached_tile_pixels_and_its_current_mask() {
     let surface = &decoder.surfaces[&1];
     assert_eq!(pixels, surface.tiles[&(0, 0)].pixels.as_ptr());
     assert_eq!(mask, surface.masks[&(0, 0)].as_ptr());
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn batched_raster_matches_serial_masks_pixels_and_later_refinements() {
+    const TILES: u16 = 32;
+    const WIDTH: u16 = 64 * TILES;
+    let at = |x: u16, mut tile: Vec<u8>| {
+        tile[9..11].copy_from_slice(&x.to_le_bytes());
+        tile
+    };
+    let mut tiles = Vec::new();
+    let mut upgrades = Vec::new();
+    for x in (0..TILES).rev() {
+        tiles.push(at(x, initial(0xccc6, false, 0, &[0; 4])));
+        let refine = at(x, refinement([&[255; 8], &[0; 8], &[0; 8]]));
+        if x % 2 == 0 {
+            tiles.push(refine);
+        } else {
+            upgrades.push(refine);
+        }
+    }
+    let first = packet(&tiles, [5, 2, WIDTH - 70, 50], 6, Some(1));
+    let reveal = packet(&[], [WIDTH - 64, 7, 1, 2], 6, None);
+    let refine = packet(&upgrades, [0, 0, WIDTH, 64], 6, None);
+    let textured: Vec<_> = (0..TILES)
+        .map(|x| at(x, initial(0xccc5, false, 255, &[0x80, 0, 0, 0, 0])))
+        .collect();
+    let replace = packet(&textured, [0, 0, WIDTH, 64], 6, None);
+    let pool = std::sync::Arc::new(
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    let mut serial = Decoder::new(usize::from(WIDTH) * 64 * 4);
+    let mut parallel = Decoder::new(usize::from(WIDTH) * 64 * 4);
+    parallel.set_raster_pool(pool.clone());
+    serial.begin_frame();
+    parallel.begin_frame();
+    for (index, bitmap) in [&first, &reveal, &refine, &replace].into_iter().enumerate() {
+        if index == 2 {
+            serial.end_frame();
+            parallel.end_frame();
+            serial.begin_frame();
+            parallel.begin_frame();
+        }
+        let expected = serial.decode_bitmap(1, 10, WIDTH, 64, bitmap).unwrap();
+        let actual = parallel.decode_bitmap(1, 10, WIDTH, 64, bitmap).unwrap();
+        assert_eq!(actual.len(), [31, 1, 16, 32][index]);
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert_eq!(
+                (actual.x_idx, actual.y_idx),
+                (expected.x_idx, expected.y_idx)
+            );
+            assert_eq!(actual.update_rectangles, expected.update_rectangles);
+            assert_eq!(actual.pixels, expected.pixels);
+        }
+        let offloaded: usize = pool
+            .broadcast(|_| wavelet::CHROMA_TERMS.replace(0))
+            .into_iter()
+            .sum();
+        assert_eq!(
+            offloaded > 0,
+            index != 1,
+            "large batches should use the supplied workers"
+        );
+    }
 }
 
 #[test]
@@ -114,6 +226,69 @@ fn signed_upgrades_and_difference_tiles_match_freerdp() {
 }
 
 #[test]
+fn only_the_final_visible_refinement_rasterizes_and_mask_only_updates_reuse_it() {
+    for visible in [true, false] {
+        let mut decoder = Decoder::new(128 * 64 * 4);
+        decoder.begin_frame();
+        let rect = [if visible { 0 } else { 64 }, 0, 64, 64];
+        let bitmap = packet(
+            &[
+                initial(0xccc6, false, 0, &[0; 4]),
+                refinement([&[255; 8], &[0; 8], &[0; 8]]),
+            ],
+            rect,
+            6,
+            Some(1),
+        );
+        // This flat-chroma tile computes exactly one set of color offsets per raster.
+        wavelet::CHROMA_TERMS.set(0);
+        let tiles = decoder.decode_bitmap(1, 10, 128, 64, &bitmap).unwrap();
+        assert_eq!(tiles.len(), usize::from(visible));
+        assert_eq!(wavelet::CHROMA_TERMS.get(), usize::from(visible));
+
+        let reveal = packet(&[], [4, 8, 1, 1], 6, None);
+        let tiles = decoder.decode_bitmap(1, 10, 128, 64, &reveal).unwrap();
+        assert_eq!(tiles.len(), 1);
+        assert!(
+            tiles[0]
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [129, 129, 129, 255])
+        );
+        assert_eq!(wavelet::CHROMA_TERMS.get(), 1);
+        decoder.end_frame();
+        decoder.begin_frame();
+        assert!(
+            decoder
+                .decode_bitmap(1, 10, 128, 64, &reveal)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(wavelet::CHROMA_TERMS.get(), 1);
+    }
+}
+
+#[test]
+fn a_rejected_bitmap_returns_no_raster_after_a_valid_first_pass() {
+    let mut decoder = Decoder::new(64 * 64 * 4);
+    let mut bitmap = packet(
+        &[initial(0xccc6, false, 0, &[0; 4])],
+        [0, 0, 64, 64],
+        6,
+        Some(1),
+    );
+    bitmap.extend(block(0xccc3, &[0, 32, 0, 1]));
+    wavelet::CHROMA_TERMS.set(0);
+    assert!(matches!(
+        decoder.decode_bitmap(1, 10, 64, 64, &bitmap),
+        Err(Error::Invalid("progressive tile size"))
+    ));
+    assert_eq!(wavelet::CHROMA_TERMS.get(), 0);
+}
+
+#[test]
 fn zero_difference_and_refinement_repaint_their_masks_from_the_unchanged_tile() {
     let mut decoder = Decoder::new(64 * 64 * 4);
     let original = decoder
@@ -159,6 +334,92 @@ fn zero_difference_and_refinement_repaint_their_masks_from_the_unchanged_tile() 
     let tiles = decoder.decode_bitmap(1, 10, 64, 64, &bitmap).unwrap();
     assert_ne!(tiles[0].pixels, original);
     assert_eq!(color_work, [0, 0]);
+}
+
+#[test]
+fn band_updates_preserve_signed_quantization_limits() {
+    let mut detail = [0; 2];
+    assert!(apply_band(&mut detail, &[-32768, 32768], 15, false, false).unwrap());
+    assert_eq!(detail, [-(1 << 30), 1 << 30]);
+    assert!(matches!(
+        apply_band(&mut detail, &[32768], 16, false, false),
+        Err(Error::Invalid("RemoteFX quantized coefficient"))
+    ));
+    // The LL differential reconstructs values outside the entropy decoder's range.
+    assert!(matches!(
+        apply_band(&mut detail, &[1 << 16], 15, false, true),
+        Err(Error::Invalid("RemoteFX quantized coefficient"))
+    ));
+    assert!(matches!(
+        apply_band(&mut detail[1..], &[32768], 15, true, false),
+        Err(Error::Invalid("progressive coefficient overflow"))
+    ));
+}
+
+#[test]
+fn a_rejected_pass_cannot_leave_the_raster_cache_current_on_retry() {
+    let bounds = [0, 0, 64, 64];
+    let flat = packet(&[initial(0xccc5, false, 255, &[0; 4])], bounds, 6, None);
+    let tile = initial(0xccc5, false, 255, &[0x80, 0, 0, 0, 0]);
+    let mut trailing = tile[6..].to_vec();
+    trailing.push(0);
+    let rejected = packet(&[block(0xccc5, &trailing)], bounds, 6, None);
+    let valid = packet(&[tile], bounds, 6, None);
+    let mut decoder = Decoder::new(64 * 64 * 4);
+    let before = decoder.decode_bitmap(1, 10, 64, 64, &flat).unwrap()[0]
+        .pixels
+        .to_vec();
+    assert!(decoder.decode_bitmap(1, 10, 64, 64, &rejected).is_err());
+    let actual = decoder.decode_bitmap(1, 10, 64, 64, &valid).unwrap()[0].pixels;
+    let mut fresh = Decoder::new(64 * 64 * 4);
+    let expected = fresh.decode_bitmap(1, 10, 64, 64, &valid).unwrap()[0].pixels;
+    assert_ne!(expected, before);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn absolute_passes_reuse_matching_reference_pixels_and_reset_refinement_state() {
+    let mut decoder = Decoder::new(64 * 64 * 4);
+    let bounds = [0, 0, 64, 64];
+    let textured = include_bytes!("../fixtures/progressive-standard.bin");
+    let flat = packet(&[initial(0xccc6, false, 0, &[0; 4])], bounds, 6, Some(1));
+    for bitmap in [textured.as_slice(), &flat] {
+        wavelet::CHROMA_TERMS.set(0);
+        let expected = decoder.decode_bitmap(1, 10, 64, 64, bitmap).unwrap()[0]
+            .pixels
+            .to_vec();
+        assert!(
+            wavelet::CHROMA_TERMS.get() > 0,
+            "changed absolute tile is drawn"
+        );
+        wavelet::CHROMA_TERMS.set(0);
+        let tiles = decoder.decode_bitmap(1, 10, 64, 64, bitmap).unwrap();
+        assert_eq!(tiles[0].pixels, expected);
+        assert_eq!(
+            wavelet::CHROMA_TERMS.get(),
+            0,
+            "unchanged absolute tile was rasterized again"
+        );
+    }
+    // The same zero reference can establish a different refinement position.
+    let coarser = packet(&[initial(0xccc6, false, 0, &[0; 4])], bounds, 6, Some(2));
+    decoder.decode_bitmap(1, 10, 64, 64, &coarser).unwrap();
+    assert_eq!(wavelet::CHROMA_TERMS.get(), 0);
+    let refine = packet(
+        &[refinement([&[255; 16], &[0; 16], &[0; 16]])],
+        bounds,
+        6,
+        None,
+    );
+    let tiles = decoder.decode_bitmap(1, 10, 64, 64, &refine).unwrap();
+    assert!(
+        tiles[0]
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [131, 131, 131, 255])
+    );
 }
 
 #[test]
@@ -243,12 +504,20 @@ fn shared_tile_regions_keep_refinement_alive_after_the_original_context_is_delet
 #[test]
 fn a_pending_tile_owner_cannot_refine_an_incomplete_first_pass() {
     let mut decoder = Decoder::new(64 * 64 * 4);
+    decoder.begin_frame();
     let rect = [0, 0, 64, 64];
     decoder
         .decode_bitmap(1, 10, 64, 64, &packet(&[], rect, 6, Some(1)))
         .unwrap();
     let incomplete = packet(&[initial(0xccc6, false, 0, &[])], rect, 6, Some(1));
     assert!(decoder.decode_bitmap(1, 20, 64, 64, &incomplete).is_err());
+    assert!(
+        decoder
+            .decode_bitmap(1, 10, 64, 64, &packet(&[], rect, 6, None))
+            .unwrap()
+            .is_empty(),
+        "an uninitialized tile cannot supply pixels to a later mask"
+    );
     let upgrade = packet(&[refinement([&[0; 8]; 3])], rect, 6, None);
     assert!(matches!(
         decoder.decode_bitmap(1, 10, 64, 64, &upgrade),
@@ -585,8 +854,10 @@ fn zero_base_quantization_retains_signed_odd_coefficients_across_passes() {
         let mut raw = [0; 9];
         raw[0] = 128; // First non-LL coefficient has a known sign; LL is zero.
         let upgrade = packet(&[refinement([&raw, &raw, &raw])], [0, 0, 64, 64], 0, None);
+        wavelet::CHROMA_TERMS.set(0);
         decoder.decode_bitmap(1, 10, 64, 64, &upgrade).unwrap();
         assert_eq!(decoder.surfaces[&1].tiles[&(0, 0)].current[0][0], 5 * sign);
+        assert_eq!(wavelet::CHROMA_TERMS.get() > 0, sign < 0);
         decoder.delete_context(1, 10);
         let difference = packet(
             &[initial(0xccc5, true, 255, &data)],
@@ -594,8 +865,10 @@ fn zero_base_quantization_retains_signed_odd_coefficients_across_passes() {
             0,
             None,
         );
+        wavelet::CHROMA_TERMS.set(0);
         decoder.decode_bitmap(1, 20, 64, 64, &difference).unwrap();
         assert_eq!(decoder.surfaces[&1].tiles[&(0, 0)].current[0][0], 6 * sign);
+        assert_eq!(wavelet::CHROMA_TERMS.get() > 0, sign > 0);
     }
 }
 
@@ -656,15 +929,8 @@ fn later_progressive_bitmap_does_not_overwrite_an_intervening_repaint() {
     let apply = |surface: &mut super::super::Surface, tiles: Vec<Tile>| {
         for tile in tiles {
             for &rect in tile.update_rectangles {
-                super::super::codecs::put_tile(
-                    surface,
-                    rect,
-                    0,
-                    0,
-                    tile.pixels,
-                    <[u8]>::copy_from_slice,
-                )
-                .unwrap();
+                let pixels = super::super::codecs::tile_pixels(rect, 0, 0, tile.pixels).unwrap();
+                surface.put(rect, pixels, 64);
             }
         }
     };

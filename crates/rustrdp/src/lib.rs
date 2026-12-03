@@ -45,6 +45,8 @@
 //! alone does not enable it for a connection.
 //! MPPC receive decompression and lossy planar decoding require no dependencies
 //! and are enabled through [`ClientConfig`], independently of Cargo features.
+//! With the `parallel` feature, the caller can supply a shared Rayon pool for
+//! rendering independent Progressive tiles through `Session::set_graphics_thread_pool`.
 //!
 //! # Protocol scope
 //!
@@ -94,6 +96,8 @@ pub use clipboard::{
 pub use compression::BulkCompression;
 pub use connection::{Connector, HandshakeOutput, NegotiationResponse, SecurityProtocol};
 pub use drive::{DriveCompletion, DriveRequest};
+#[cfg(feature = "graphics")]
+pub use gfx::GraphicsFrameTiming;
 pub use input::{EncodedInput, Input, InputController, InputGeneration, MouseButton};
 pub use monitor::Monitor;
 pub use session::{Event, FrameToken, GraphicsFrame, Session};
