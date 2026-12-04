@@ -1,3 +1,13 @@
+## [0.1.23] - 2026-12-04
+
+### 🚀 Features
+
+- *(terminal)* Add built-in ZMODEM transfers with progress reporting
+- Add a shared file picker with themed icons for SFTP and ZMODEM
+
+### 🐛 Bug Fixes
+
+- *(rdp)* Preserve fullscreen drags and restore input after menus close
 ## [0.1.22] - 2026-12-03
 
 ### 🚀 Features
@@ -7,6 +17,10 @@
 ### ⚡ Performance
 
 - *(rdp)* Speed up progressive decoding and reduce frame latency
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.22
 ## [0.1.21] - 2026-12-02
 
 ### ⚡ Performance
