@@ -1,8 +1,17 @@
+## [0.1.27] - 2026-12-04
+
+### 🚀 Features
+
+- *(windows)* Support RDP audio playback and clipboard file transfers
 ## [0.1.26] - 2026-12-04
 
 ### 🐛 Bug Fixes
 
 - Ci
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.26
 ## [0.1.25] - 2026-12-04
 
 ### 🐛 Bug Fixes
