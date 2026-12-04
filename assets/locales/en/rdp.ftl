@@ -51,6 +51,7 @@ rdp-prevent-idle = Keep remote desktop awake
 rdp-prevent-idle-help = After 30 seconds without input, briefly move the remote pointer and restore it to prevent idle blanking or locking. Continues in background tabs; pauses while keys or buttons are held or RustTerm is locked. Reconnect after saving. Does not unlock a locked desktop.
 
 rdp-connection-information = Connection information
+rdp-toolbar-metrics-help = Network round-trip time and desktop frame rate · Click for connection information
 
 rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. In full screen, Ctrl+Alt+Home focuses the connection bar. Use Tab to move between buttons and Esc to return to the desktop. Ctrl+Alt+End opens the remote Windows security screen. Ctrl+V pastes the clipboard or selected files. Ctrl+Shift+V forces the local clipboard.
 
@@ -61,6 +62,7 @@ rdp-controlling-remote-desktop-ctrl-alt-releases = Controlling remote desktop ·
 rdp-windows-logo-control-status = Windows key goes to the remote desktop · Ctrl+Alt releases
 
 rdp-move-connection-bar = Drag to move the connection bar
+rdp-switch-or-move-bar = Click to switch desktops · Drag to move the bar
 
 rdp-copy-from-remote = Copy from remote
 
@@ -136,7 +138,7 @@ rdp-exclusive-keyboard-control-requires-a-native-wayland-session = Exclusive key
 
 rdp-file-clipboard-is-unavailable-in-this-desktop-session = File clipboard is unavailable in this desktop session
 
-rdp-file-clipboard-is-unavailable-use-send-files-instead = File clipboard is unavailable; use Send files… instead
+rdp-file-clipboard-is-unavailable-use-send-files-instead = File clipboard is unavailable; use “Send files or folders…” instead
 
 rdp-file-paste-was-cancelled = File paste was cancelled
 
@@ -293,15 +295,13 @@ rdp-scale-100-percent = 100%
 
 rdp-scale-desktop-to-fit-the-pane = Scale desktop to fit the pane
 
-rdp-select-files-to-send-to-the-remote-desktop = Select files to send to the remote desktop
-
 rdp-select-up-to-256-regular-files-with-distinct-windows-compatible = Select up to 256 regular files with distinct Windows-compatible names
 
 rdp-send-clipboard = Send clipboard
 
 rdp-send-ctrl-alt-del = Send Ctrl+Alt+Del
 
-rdp-send-files = Send files…
+rdp-send-files = Send files or folders…
 
 rdp-sent-file-count =
     { $files ->
@@ -411,8 +411,6 @@ rdp-waiting-for-the-first-desktop-frame = Waiting for the first desktop frame…
 
 rdp-zoom-pane-ctrl-shift-enter = Zoom pane · Ctrl+Shift+Enter
 
-rdp-send-folders = Send folders…
-
 rdp-remote-app-mode = Session type
 
 rdp-remote-app-desktop = Full desktop
@@ -492,6 +490,10 @@ rdp-quality-frame-age = Frame publication → CPU paint
 rdp-quality-note = How to read these values
 
 rdp-quality-network-rtt = Average RTT · main RDP transport
+rdp-quality-rtt-not-reported = No RTT reported yet
+rdp-quality-rtt-last-report = Last reported { $rtt } · { $seconds } s ago
+rdp-quality-waiting-for-frame = Waiting for first frame
+rdp-quality-waiting-for-frame-short = Waiting
 
 rdp-quality-desktop-fps = Desktop frames drawn in the last second
 
@@ -514,6 +516,8 @@ rdp-display-actual-short = Display: 100%
 rdp-previous-desktop-read-only = Previous desktop · Read-only
 
 rdp-pin-connection-bar = Pin connection bar
+
+rdp-show-toolbar-metrics = Show RTT and FPS on the connection bar
 
 rdp-unpin-connection-bar = Unpin connection bar
 

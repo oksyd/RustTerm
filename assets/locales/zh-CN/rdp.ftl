@@ -51,6 +51,7 @@ rdp-prevent-idle = 保持远端桌面唤醒
 rdp-prevent-idle-help = 空闲 30 秒后轻移远端鼠标并立即归位，防止因空闲而息屏或锁屏。切换标签后仍生效；按住按键、拖拽或锁定 RustTerm 时暂停。保存后重新连接生效，无法解锁已锁定的桌面。
 
 rdp-connection-information = 连接信息
+rdp-toolbar-metrics-help = 网络往返延迟和桌面帧率 · 单击查看连接信息
 
 rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。全屏时按 Ctrl+Alt+Home 聚焦连接栏，用 Tab 切换按钮，按 Esc 返回桌面。Ctrl+Alt+End 打开远程 Windows 安全屏幕。Ctrl+V 粘贴剪贴板或选中的文件，Ctrl+Shift+V 强制使用本机剪贴板。
 
@@ -61,6 +62,7 @@ rdp-controlling-remote-desktop-ctrl-alt-releases = 正在控制远程桌面 · C
 rdp-windows-logo-control-status = Win 键发送到远程桌面 · Ctrl+Alt 释放
 
 rdp-move-connection-bar = 左右拖动连接栏
+rdp-switch-or-move-bar = 单击切换远程桌面，拖动可移动连接栏
 
 rdp-copy-from-remote = 复制远程内容
 
@@ -136,7 +138,7 @@ rdp-exclusive-keyboard-control-requires-a-native-wayland-session = 独占键盘�
 
 rdp-file-clipboard-is-unavailable-in-this-desktop-session = 当前桌面会话不支持文件剪贴板
 
-rdp-file-clipboard-is-unavailable-use-send-files-instead = 当前无法读取文件剪贴板，请使用“发送文件…”
+rdp-file-clipboard-is-unavailable-use-send-files-instead = 当前无法读取文件剪贴板，请使用“发送文件或文件夹…”
 
 rdp-file-paste-was-cancelled = 文件粘贴已取消
 
@@ -285,15 +287,13 @@ rdp-scale-100-percent = 100%
 
 rdp-scale-desktop-to-fit-the-pane = 缩放远程桌面以适应当前分区
 
-rdp-select-files-to-send-to-the-remote-desktop = 选择要发送到远程桌面的文件
-
 rdp-select-up-to-256-regular-files-with-distinct-windows-compatible = 最多选择 256 个普通文件，文件名须符合 Windows 规则且不能重名
 
 rdp-send-clipboard = 发送剪贴板
 
 rdp-send-ctrl-alt-del = 发送 Ctrl+Alt+Del
 
-rdp-send-files = 发送文件…
+rdp-send-files = 发送文件或文件夹…
 
 rdp-sent-file-count = { $files } 个文件 · 已发送 { $size }
 
@@ -399,8 +399,6 @@ rdp-waiting-for-the-first-desktop-frame = 正在等待首个桌面画面…
 
 rdp-zoom-pane-ctrl-shift-enter = 放大或还原分区 · Ctrl+Shift+Enter
 
-rdp-send-folders = 发送文件夹…
-
 rdp-remote-app-mode = 会话类型
 
 rdp-remote-app-desktop = 完整桌面
@@ -480,6 +478,10 @@ rdp-quality-frame-age = 帧发布 → CPU 绘制
 rdp-quality-note = 指标说明
 
 rdp-quality-network-rtt = 平均往返延迟 · RDP 主连接
+rdp-quality-rtt-not-reported = 尚未收到服务端的 RTT 报告
+rdp-quality-rtt-last-report = 上次 { $rtt } · { $seconds } 秒前
+rdp-quality-waiting-for-frame = 等待首帧画面
+rdp-quality-waiting-for-frame-short = 等待画面
 
 rdp-quality-desktop-fps = 最近 1 秒绘制的桌面帧数
 
@@ -502,6 +504,8 @@ rdp-display-actual-short = 显示：100%
 rdp-previous-desktop-read-only = 上次的远程画面 · 只读
 
 rdp-pin-connection-bar = 固定连接栏
+
+rdp-show-toolbar-metrics = 在连接栏显示延迟和帧率
 
 rdp-unpin-connection-bar = 取消固定连接栏
 

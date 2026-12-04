@@ -50,6 +50,9 @@ impl gpui::Render for Workspace {
             self.immersive_rdp = immersive_id;
             self.sync_visibility(cx);
         }
+        if immersive {
+            self.sync_desktop_sessions(window, cx);
+        }
         let panel_open = !immersive && self.utility_is_open();
         let minimum = self.content_minimum(cx);
         let mut layout = WorkspaceLayout::new(

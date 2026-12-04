@@ -71,6 +71,9 @@ pub(super) enum Operation {
 #[derive(Default)]
 pub(super) struct ClipboardState {
     revision: u64,
+    // One picker can be open per window. Its result belongs to this session
+    // only until another local operation or a new remote format list arrives.
+    pub(super) accepts_file_selection: bool,
     pub(super) operation: Option<Operation>,
     origin: Origin,
     pub(super) remote: Option<String>,
@@ -138,6 +141,7 @@ impl ClipboardState {
     }
 
     pub(super) fn begin(&mut self) -> u64 {
+        self.accepts_file_selection = false;
         self.revision = self.revision.wrapping_add(1);
         self.feedback = None;
         self.operation = None;
@@ -267,6 +271,7 @@ impl ClipboardState {
         if revision != self.revision {
             return None;
         }
+        self.accepts_file_selection = false;
         self.clear_files();
         let requested =
             if let Some(export) = self.export.as_mut().filter(|e| e.stage.awaits_offer()) {

@@ -37,6 +37,8 @@ mod performance;
 mod remote_app;
 mod remote_files;
 mod render;
+mod switcher;
+use switcher::DesktopSession;
 #[cfg(all(test, not(windows)))]
 mod test_support;
 
@@ -165,7 +167,8 @@ pub struct RdpView {
     menu: Option<menu::OpenMenu>,
     menu_keys_down: BTreeSet<String>,
     menu_page: menu::Page,
-    menu_anchors: [Option<Bounds<Pixels>>; 2],
+    menu_anchors: [Option<Bounds<Pixels>>; 4],
+    desktop_sessions: Vec<DesktopSession>,
     menu_index: usize,
     menu_scroll: gpui::ScrollHandle,
     state: State,
@@ -195,6 +198,7 @@ pub struct RdpView {
     pan: (f32, f32),
     restore_pan: Option<(u16, u16)>,
     toolbar_pinned: bool,
+    toolbar_metrics: bool,
     toolbar_position: fullscreen::ToolbarPosition,
     toolbar_focus: fullscreen::ToolbarFocus,
     fullscreen: bool,
@@ -364,6 +368,7 @@ impl RdpView {
             }
         });
         let locked = window_state.is_locked();
+        let preferences = launch.view.unwrap_or_default();
         let mut view = Self {
             index,
             title,
@@ -390,7 +395,8 @@ impl RdpView {
             menu: None,
             menu_keys_down: BTreeSet::new(),
             menu_page: menu::Page::Actions,
-            menu_anchors: [None; 2],
+            menu_anchors: [None; 4],
+            desktop_sessions: Vec::new(),
             menu_index: 0,
             menu_scroll: gpui::ScrollHandle::new(),
             state: State::Connecting,
@@ -428,7 +434,8 @@ impl RdpView {
                 }),
             pan: (0., 0.),
             restore_pan: launch.view.map(|view| view.pan),
-            toolbar_pinned: launch.view.is_some_and(|view| view.toolbar_pinned),
+            toolbar_pinned: preferences.toolbar_pinned,
+            toolbar_metrics: preferences.toolbar_metrics,
             toolbar_position: fullscreen::ToolbarPosition::default(),
             toolbar_focus: fullscreen::ToolbarFocus::new(cx),
             fullscreen: false,
@@ -624,6 +631,7 @@ impl RdpView {
                 self.sync_audio_mute(cx);
             }
             if !visible {
+                self.desktop_sessions = Vec::new();
                 self.toolbar_focus.reset_return();
                 self.suspend_metrics();
                 self.invalidate_frame_acknowledgements();
@@ -873,6 +881,7 @@ impl RdpView {
             mode: self.zoom,
             pan,
             toolbar_pinned: self.toolbar_pinned,
+            toolbar_metrics: self.toolbar_metrics,
         }
     }
 

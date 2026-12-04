@@ -5,6 +5,7 @@ mod command_view;
 mod database_view;
 mod diagnostics;
 mod docker_view;
+mod download_location;
 mod elasticsearch_view;
 mod file_transfer;
 mod forms;

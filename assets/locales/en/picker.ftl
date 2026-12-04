@@ -1,4 +1,5 @@
 picker-upload-to = Upload to { $connection }
+picker-copy-to-remote-clipboard = Copy to the clipboard on { $connection }
 picker-download-from = Download from { $connection }
 picker-computer = This PC
 picker-home = Home

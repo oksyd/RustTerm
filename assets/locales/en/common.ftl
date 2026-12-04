@@ -80,6 +80,12 @@ common-detail-separator = ;{ " " }
 
 common-details = Details
 
+common-show-download-in-folder = Show in folder
+
+common-open-download-folder = Open download folder
+
+common-download-location-error = Could not show the download in the file manager: { $error }
+
 common-discard = Discard
 
 common-disconnect = Disconnect

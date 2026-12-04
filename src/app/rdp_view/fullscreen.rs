@@ -5,41 +5,52 @@ use gpui::{
 };
 use std::time::Duration;
 
-const BAR_MAX_WIDTH: f32 = 620.;
+const BAR_WIDTH: f32 = 400.;
 const BAR_PADDING: f32 = 8.;
 const BAR_GAP: f32 = 6.;
+const TRIGGER_WIDTH: f32 = 48.;
 const TRIGGER_HEIGHT: f32 = 3.;
-const METRICS_WIDTH: f32 = 151.;
-
-fn metrics_fit(available: f32, actions: f32, title_width: impl FnOnce() -> f32) -> bool {
-    // There are two gaps between the name, the readout and the action group.
-    let chrome = 2. * (BAR_PADDING + 1. + BAR_GAP) + actions;
-    let remaining = available.min(BAR_MAX_WIDTH) - chrome - METRICS_WIDTH;
-    remaining >= 180. || (remaining >= 28. && remaining >= title_width().ceil())
-}
+const METRICS_WIDTH: f32 = 138.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolbarButton {
     Pin,
-    Release,
-    Exit,
-    Display,
+    Session,
+    Metrics,
     Actions,
+    Minimize,
+    Exit,
 }
 
 impl ToolbarButton {
-    const ORDER: [Self; 5] = [
+    const ORDER: [Self; 6] = [
         Self::Pin,
-        Self::Release,
-        Self::Exit,
-        Self::Display,
+        Self::Session,
+        Self::Metrics,
         Self::Actions,
+        Self::Minimize,
+        Self::Exit,
     ];
 
-    fn adjacent(self, backwards: bool) -> Self {
+    fn adjacent(
+        self,
+        backwards: bool,
+        can_switch: bool,
+        metrics_visible: bool,
+        can_minimize: bool,
+    ) -> Self {
         let count = Self::ORDER.len();
         let step = if backwards { count - 1 } else { 1 };
-        Self::ORDER[(self as usize + step) % count]
+        let mut index = self as usize;
+        loop {
+            index = (index + step) % count;
+            match Self::ORDER[index] {
+                Self::Session if !can_switch => continue,
+                Self::Metrics if !metrics_visible => continue,
+                Self::Minimize if !can_minimize => continue,
+                visible => return visible,
+            }
+        }
     }
 }
 
@@ -76,24 +87,28 @@ impl ToolbarFocus {
 
 pub(super) struct ToolbarPosition {
     fraction: f32,
-    grab_offset: Option<f32>,
+    press: Option<TitlePress>,
     bounds: Bounds<Pixels>,
     handle_bounds: Bounds<Pixels>,
     pointer_in_trigger: bool,
-    pub(super) metrics_fit: bool,
     track_left: f32,
     travel: f32,
+}
+
+struct TitlePress {
+    origin: Point<Pixels>,
+    offset_x: Pixels,
+    dragged: bool,
 }
 
 impl Default for ToolbarPosition {
     fn default() -> Self {
         Self {
             fraction: 0.5,
-            grab_offset: None,
+            press: None,
             bounds: Bounds::default(),
             handle_bounds: Bounds::default(),
             pointer_in_trigger: false,
-            metrics_fit: false,
             track_left: 0.,
             travel: 0.,
         }
@@ -105,37 +120,210 @@ impl ToolbarPosition {
         self.bounds.size.height > px(TRIGGER_HEIGHT) && self.bounds.contains(&point)
     }
 
-    pub(super) fn drag_handle_hit(&self, point: Point<Pixels>, button: MouseButton) -> bool {
-        button == MouseButton::Left
-            && !self.handle_bounds.is_empty()
-            && self.handle_bounds.contains(&point)
+    fn grab(&mut self, pointer: Point<Pixels>) {
+        self.press = Some(TitlePress {
+            origin: pointer,
+            offset_x: pointer.x - self.bounds.left(),
+            dragged: false,
+        });
     }
 
-    fn grab(&mut self, pointer: f32) {
-        self.grab_offset = Some(pointer - f32::from(self.bounds.left()));
-    }
-
-    fn move_to(&mut self, pointer: f32) -> bool {
-        let Some(offset) = self.grab_offset else {
+    fn move_to(&mut self, pointer: Point<Pixels>) -> bool {
+        let Some(press) = &mut self.press else {
             return false;
         };
-        if self.travel <= 0. {
+        // GPUI distinguishes a click from a drag at two logical pixels.
+        press.dragged |= (pointer - press.origin).magnitude() > 2.;
+        if !press.dragged || self.travel <= 0. {
             return false;
         }
-        let fraction = ((pointer - offset - self.track_left) / self.travel).clamp(0., 1.);
+        let fraction =
+            ((f32::from(pointer.x - press.offset_x) - self.track_left) / self.travel).clamp(0., 1.);
         std::mem::replace(&mut self.fraction, fraction) != fraction
     }
 
     pub(super) fn release(&mut self) {
-        self.grab_offset = None;
+        self.press = None;
     }
 
-    pub(super) fn is_dragging(&self) -> bool {
-        self.grab_offset.is_some()
+    pub(super) fn is_pressed(&self) -> bool {
+        self.press.is_some()
     }
 }
 
 impl RdpView {
+    pub(in crate::app) fn fullscreen_bar_position(&self) -> f32 {
+        self.toolbar_position.fraction
+    }
+
+    pub(in crate::app) fn set_fullscreen_bar_position(
+        &mut self,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.toolbar_position.fraction = fraction;
+        self.show_fullscreen_bar(cx);
+        self.hide_fullscreen_bar_later(cx);
+        cx.notify();
+    }
+
+    pub(super) fn show_toolbar_metrics(&self, window: &Window) -> bool {
+        self.toolbar_metrics && window.viewport_size().width >= px(BAR_WIDTH)
+    }
+
+    fn render_toolbar_pin(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (glyph, label) = if self.toolbar_pinned {
+            (ui::Icon::PinFilled, i18n_key::RDP_UNPIN_CONNECTION_BAR)
+        } else {
+            (ui::Icon::Pin, i18n_key::RDP_PIN_CONNECTION_BAR)
+        };
+        ui::icon_button(("rdp-toolbar-pin", self.index), glyph, label)
+            .debug_selector(|| "rdp-toolbar-pin".into())
+            .track_focus(self.toolbar_focus.handle(ToolbarButton::Pin))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toolbar_pinned = !this.toolbar_pinned;
+                this.display_changed(cx);
+                this.hide_fullscreen_bar_later(cx);
+            }))
+    }
+
+    fn render_toolbar_metrics(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id(("rdp-toolbar-metrics", self.index))
+            .debug_selector(|| "rdp-toolbar-metrics".into())
+            .relative()
+            .tab_index(0)
+            .track_focus(self.toolbar_focus.handle(ToolbarButton::Metrics))
+            .w(px(METRICS_WIDTH))
+            .h(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .rounded(px(4.))
+            .font_family(ui::MONOSPACE_FONT)
+            .text_size(px(11.))
+            .text_color(rgb(ui::colors().muted))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .bg(rgb(ui::colors().hover))
+                    .text_color(rgb(ui::colors().text))
+            })
+            .focus(|style| style.bg(rgb(ui::colors().selected)))
+            .when(
+                self.menu_trigger() == Some(menu::Page::ConnectionInfo),
+                |button| button.bg(rgb(ui::colors().selected)),
+            )
+            .tooltip(|_, cx| {
+                cx.new(|_| ui::Tooltip(tr(i18n_key::RDP_TOOLBAR_METRICS_HELP).to_owned()))
+                    .into()
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_right()
+                    .child(self.live_metrics.rtt_label()),
+            )
+            .child("·")
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.live_metrics.fps_label()),
+            )
+            .child(self.menu_anchor(menu::Page::ConnectionInfo, cx))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_menu(menu::Page::ConnectionInfo, window, cx)
+            }))
+    }
+
+    fn render_session_title(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let can_switch = self.can_switch_desktop();
+        let title = self.title.clone();
+        let dragged = self
+            .toolbar_position
+            .press
+            .as_ref()
+            .is_some_and(|press| press.dragged);
+        div()
+            .id(("rdp-toolbar-handle", self.index))
+            .debug_selector(|| "rdp-session-title".into())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .px(px(4.))
+            .rounded(px(4.))
+            .text_size(px(12.))
+            .cursor(if dragged {
+                CursorStyle::ClosedHand
+            } else if can_switch {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .tooltip(move |_, cx| {
+                cx.new(|_| {
+                    ui::Tooltip(format!(
+                        "{}\n{}",
+                        title,
+                        tr(if can_switch {
+                            i18n_key::RDP_SWITCH_OR_MOVE_BAR
+                        } else {
+                            i18n_key::RDP_MOVE_CONNECTION_BAR
+                        })
+                    ))
+                })
+                .into()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.pressed_buttons.is_empty() {
+                        this.track_pointer_button(RdpMouseButton::Left, true);
+                        this.show_fullscreen_bar(cx);
+                        this.toolbar_position.grab(event.position);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(div().min_w_0().truncate().child(self.title.clone()))
+            .when(can_switch, |title| {
+                title
+                    .tab_index(0)
+                    .track_focus(self.toolbar_focus.handle(ToolbarButton::Session))
+                    .hover(|style| style.bg(rgb(ui::colors().hover)))
+                    .focus(|style| style.bg(rgb(ui::colors().selected)))
+                    .when(
+                        self.menu.is_some() && self.menu_page == menu::Page::Sessions,
+                        |title| title.bg(rgb(ui::colors().selected)),
+                    )
+                    .child(ui::icon(ui::Icon::ChevronDown).size(px(12.)))
+                    .child(self.menu_anchor(menu::Page::Sessions, cx))
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        // Pointer activation is resolved on release, after checking for a drag.
+                        if event.is_keyboard() {
+                            this.toggle_menu(menu::Page::Sessions, window, cx);
+                        }
+                    }))
+            })
+    }
+
     pub(super) fn toolbar_navigation(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -149,7 +337,12 @@ impl RdpView {
         match key.key.as_str() {
             "tab" if !key.modifiers.modified() || key.modifiers == gpui::Modifiers::shift() => {
                 self.toolbar_focus
-                    .handle(button.adjacent(key.modifiers.shift))
+                    .handle(button.adjacent(
+                        key.modifiers.shift,
+                        self.can_switch_desktop(),
+                        self.show_toolbar_metrics(window),
+                        window.window_controls().minimize,
+                    ))
                     .focus(window);
             }
             "escape" if !key.modifiers.modified() => {
@@ -190,7 +383,7 @@ impl RdpView {
         if !self.fullscreen
             || self.toolbar_pinned
             || self.toolbar_hovered
-            || self.toolbar_position.is_dragging()
+            || self.toolbar_position.is_pressed()
         {
             return;
         }
@@ -201,7 +394,7 @@ impl RdpView {
                     && !this.toolbar_pinned
                     && !this.toolbar_hovered
                     && this.menu.is_none()
-                    && !this.toolbar_position.is_dragging()
+                    && !this.toolbar_position.is_pressed()
                 {
                     this.toolbar_visible = false;
                     cx.notify();
@@ -213,16 +406,33 @@ impl RdpView {
     pub(super) fn render_fullscreen_bar(
         &self,
         visible: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.fullscreen {
             return None;
         }
         let index = self.index;
+        let bar = div()
+            .id(("rdp-fullscreen-bar", index))
+            .relative()
+            .min_w_0()
+            .max_w_full();
+        if !visible {
+            let tab = bar
+                .w(px(TRIGGER_WIDTH))
+                .h(px(TRIGGER_HEIGHT))
+                .rounded_b(px(2.))
+                .bg(rgb(ui::colors().muted))
+                .border_b_1()
+                .border_color(rgb(ui::colors().raised))
+                .child(self.toolbar_trigger(cx));
+            return Some(self.place_fullscreen_bar(tab, false, cx));
+        }
         let view = cx.weak_entity();
-        let title = self.title.clone();
         let controls = div()
-            .max_w(px(BAR_MAX_WIDTH))
+            .w(px(BAR_WIDTH))
+            .max_w_full()
             .h(px(ui::PANE_HEADER_HEIGHT))
             .px(px(BAR_PADDING))
             .flex()
@@ -230,31 +440,13 @@ impl RdpView {
             .gap(px(BAR_GAP))
             .bg(rgb(ui::colors().raised))
             .border_1()
+            .border_t_0()
             .border_color(rgb(ui::colors().border))
             .rounded_b(px(6.))
-            .shadow_md()
-            .on_children_prepainted(move |children, window, cx| {
-                // Buttons keep their actual localized widths even when the name is clipped.
-                if let [name, .., pin, _, _, _, more] = children.as_slice() {
-                    let _ = view.update(cx, |this, cx| {
-                        this.toolbar_position.handle_bounds =
-                            if visible { *name } else { Bounds::default() };
-                        let fits = metrics_fit(
-                            this.layout_size.0,
-                            (more.right() - pin.left()).into(),
-                            || {
-                                let run = window.text_style().to_run(this.title.len());
-                                window
-                                    .text_system()
-                                    .layout_line(&this.title, px(12.), &[run], None)
-                                    .width
-                                    .into()
-                            },
-                        );
-                        if std::mem::replace(&mut this.toolbar_position.metrics_fit, fits) != fits {
-                            cx.notify();
-                        }
-                    });
+            .shadow_sm()
+            .on_children_prepainted(move |children, _, cx| {
+                if let [_, title, ..] = children.as_slice() {
+                    let _ = view.update(cx, |this, _| this.toolbar_position.handle_bounds = *title);
                 }
             })
             .id(("rdp-floating-controls", index))
@@ -271,102 +463,47 @@ impl RdpView {
                 cx.stop_propagation();
             })
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.render_toolbar_pin(cx))
+            .child(self.render_session_title(cx))
+            .when(self.show_toolbar_metrics(window), |bar| {
+                bar.child(self.render_toolbar_metrics(cx))
+            });
+        let actions = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(BAR_GAP))
             .child(
-                div()
-                    .id(("rdp-toolbar-handle", index))
-                    .min_w(px(28.))
-                    .max_w(px(260.))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| {
-                            ui::Tooltip(format!(
-                                "{}\n{}",
-                                title,
-                                tr(i18n_key::RDP_MOVE_CONNECTION_BAR)
-                            ))
-                        })
-                        .into()
-                    })
-                    .cursor(if self.toolbar_position.is_dragging() {
-                        CursorStyle::ClosedHand
-                    } else {
-                        CursorStyle::OpenHand
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                            if this.pressed_buttons.is_empty() {
-                                this.track_pointer_button(RdpMouseButton::Left, true);
-                                this.show_fullscreen_bar(cx);
-                                let position = &mut this.toolbar_position;
-                                position.grab(f32::from(event.position.x));
-                                cx.notify();
-                            }
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        }),
+                self.render_menu_button(cx)
+                    .track_focus(self.toolbar_focus.handle(ToolbarButton::Actions)),
+            );
+        let window_controls = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .when(window.window_controls().minimize, |controls| {
+                controls.child(
+                    ui::icon_button(
+                        ("rdp-toolbar-minimize", index),
+                        ui::Icon::Minimize,
+                        i18n_key::WORKSPACE_MINIMIZE,
                     )
-                    .text_size(px(12.))
-                    .child(div().truncate().child(self.title.clone())),
-            )
-            .when(self.toolbar_position.metrics_fit, |bar| {
-                bar.child(
-                    div()
-                        .w(px(METRICS_WIDTH))
-                        .flex_shrink_0()
-                        .truncate()
-                        .font_family(ui::MONOSPACE_FONT)
-                        .text_size(px(11.))
-                        .text_color(rgb(ui::colors().muted))
-                        .child(format!(
-                            "RTT {} · {} FPS",
-                            self.live_metrics.rtt_label(),
-                            self.live_metrics.fps_label()
-                        )),
+                    .debug_selector(|| "rdp-toolbar-minimize".into())
+                    .track_focus(self.toolbar_focus.handle(ToolbarButton::Minimize))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.release_control(cx);
+                        this.focus.focus(window);
+                        cx.emit(PaneEvent::MinimizeWindow);
+                    })),
                 )
             })
-            .child(
-                ui::icon_button(
-                    ("rdp-toolbar-pin", index),
-                    if self.toolbar_pinned {
-                        ui::Icon::Unpin
-                    } else {
-                        ui::Icon::Pin
-                    },
-                    if self.toolbar_pinned {
-                        i18n_key::RDP_UNPIN_CONNECTION_BAR
-                    } else {
-                        i18n_key::RDP_PIN_CONNECTION_BAR
-                    },
-                )
-                .track_focus(self.toolbar_focus.handle(ToolbarButton::Pin))
-                .when(self.toolbar_pinned, |d| d.bg(rgb(ui::colors().selected)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toolbar_pinned = !this.toolbar_pinned;
-                    this.display_changed(cx);
-                    this.hide_fullscreen_bar_later(cx);
-                })),
-            )
-            .child(
-                ui::icon_button(
-                    ("rdp-toolbar-release", index),
-                    ui::Icon::Key,
-                    i18n_key::RDP_RELEASE_KEYBOARD_CONTROL,
-                )
-                .track_focus(self.toolbar_focus.handle(ToolbarButton::Release))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.release_control(cx);
-                    this.focus.focus(window);
-                })),
-            )
             .child(
                 ui::icon_button(
                     ("rdp-toolbar-exit", index),
                     ui::Icon::ExitFullscreen,
                     i18n_key::WORKSPACE_EXIT_FULLSCREEN,
                 )
+                .debug_selector(|| "rdp-exit-fullscreen".into())
                 .track_focus(self.toolbar_focus.handle(ToolbarButton::Exit))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.release_control(cx);
@@ -375,51 +512,58 @@ impl RdpView {
                     cx.emit(PaneEvent::Activity);
                     cx.notify();
                 })),
-            )
-            .child(self.render_display_button(cx))
-            .child(
-                self.render_menu_button(cx)
-                    .track_focus(self.toolbar_focus.handle(ToolbarButton::Actions)),
             );
-        // The hidden strip keeps the same width and position as the visible bar.
-        let bar = div()
-            .id(("rdp-fullscreen-bar", index))
-            .min_w_0()
-            .when(visible, |bar| bar.occlude())
-            .when(!visible, |strip| {
-                strip.h(px(TRIGGER_HEIGHT)).overflow_hidden()
-            })
-            .child(controls.when(!visible, |controls| controls.invisible()))
-            .when(visible, |bar| bar.child(self.toolbar_drag_listener(cx)))
-            .when(!visible, |bar| bar.child(self.toolbar_trigger(cx)));
+        let actions = actions
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .flex_shrink_0()
+                    .bg(rgb(ui::colors().border)),
+            )
+            .child(window_controls);
+        let bar = bar
+            .occlude()
+            .child(controls.child(actions))
+            .child(self.toolbar_drag_listener(cx));
+        Some(self.place_fullscreen_bar(bar, true, cx))
+    }
+
+    fn place_fullscreen_bar(
+        &self,
+        bar: impl IntoElement,
+        visible: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let view = cx.weak_entity();
         let spacer = |weight| {
             let mut spacer = div().w_0();
             spacer.style().flex_grow = Some(weight);
             spacer
         };
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .flex()
-                .on_children_prepainted(move |children, _, cx| {
-                    if let [leading, bar, trailing] = children.as_slice() {
-                        let _ = view.update(cx, |this, _| {
-                            let position = &mut this.toolbar_position;
-                            position.bounds = *bar;
-                            position.track_left = f32::from(leading.left());
-                            position.travel = f32::from(leading.size.width + trailing.size.width);
-                        });
-                    }
-                })
-                .child(spacer(self.toolbar_position.fraction))
-                .child(bar)
-                .child(spacer(1. - self.toolbar_position.fraction))
-                .into_any_element(),
-        )
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .on_children_prepainted(move |children, _, cx| {
+                if let [leading, bar, trailing] = children.as_slice() {
+                    let _ = view.update(cx, |this, _| {
+                        let position = &mut this.toolbar_position;
+                        position.bounds = *bar;
+                        if !visible {
+                            position.handle_bounds = Bounds::default();
+                        }
+                        position.track_left = f32::from(leading.left());
+                        position.travel = f32::from(leading.size.width + trailing.size.width);
+                    });
+                }
+            })
+            .child(spacer(self.toolbar_position.fraction))
+            .child(bar)
+            .child(spacer(1. - self.toolbar_position.fraction))
+            .into_any_element()
     }
 
     fn toolbar_trigger(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -482,7 +626,7 @@ impl RdpView {
                         return;
                     }
                     let Some(view) = moving.upgrade() else { return };
-                    if !view.read(cx).toolbar_position.is_dragging() {
+                    if !view.read(cx).toolbar_position.is_pressed() {
                         return;
                     }
                     view.update(cx, |this, cx| {
@@ -490,7 +634,7 @@ impl RdpView {
                             this.finish_toolbar_drag(event.position, cx);
                         } else {
                             let position = &mut this.toolbar_position;
-                            if position.move_to(f32::from(event.position.x)) {
+                            if position.move_to(event.position) {
                                 cx.notify();
                             }
                         }
@@ -503,13 +647,18 @@ impl RdpView {
                         return;
                     }
                     let Some(view) = view.upgrade() else { return };
-                    if !view.read(cx).toolbar_position.is_dragging() {
+                    if !view.read(cx).toolbar_position.is_pressed() {
                         return;
                     }
                     view.update(cx, |this, cx| {
                         let position = &mut this.toolbar_position;
-                        position.move_to(f32::from(event.position.x));
+                        position.move_to(event.position);
+                        let clicked = position.press.as_ref().is_some_and(|press| !press.dragged)
+                            && position.handle_bounds.contains(&event.position);
                         this.finish_toolbar_drag(event.position, cx);
+                        if clicked && this.can_switch_desktop() {
+                            this.toggle_menu(menu::Page::Sessions, window, cx);
+                        }
                     });
                     window.prevent_default();
                     cx.stop_propagation();
@@ -528,7 +677,7 @@ impl RdpView {
     }
 
     pub(super) fn cancel_toolbar_drag(&mut self) {
-        if self.toolbar_position.is_dragging() {
+        if self.toolbar_position.is_pressed() {
             self.toolbar_position.release();
             self.track_pointer_button(RdpMouseButton::Left, false);
             if !self.physical_modifiers.modified()
@@ -545,7 +694,215 @@ impl RdpView {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn window_controls_follow_session_menus_in_both_rdp_headers(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        let enter = cx.debug_bounds("rdp-enter-fullscreen").unwrap();
+        let menu_bounds = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                view.read(cx)
+                    .menu_anchors
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(
+            menu_bounds(cx)
+                .iter()
+                .all(|menu| menu.right() <= enter.left())
+        );
+        cx.simulate_click(enter.center(), gpui::Modifiers::default());
+        let minimize = cx.debug_bounds("rdp-toolbar-minimize").unwrap();
+        let exit = cx.debug_bounds("rdp-exit-fullscreen").unwrap();
+        assert_eq!(
+            menu_bounds(cx).len(),
+            2,
+            "a single desktop has metrics and More"
+        );
+        assert!(
+            menu_bounds(cx)
+                .iter()
+                .all(|menu| menu.right() <= minimize.left())
+        );
+        assert!(minimize.right() <= exit.left());
+        cx.simulate_click(exit.center(), gpui::Modifiers::default());
+        cx.update(|window, _| assert!(!window.is_fullscreen()));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_visible_pin_toggles_in_place_and_metrics_open_live_details(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |_, cx| cx.notify());
+        });
+        let pin = cx
+            .debug_bounds("rdp-toolbar-pin")
+            .expect("visible pin button");
+        let title = cx.debug_bounds("rdp-session-title").unwrap();
+        let metrics = cx
+            .debug_bounds("rdp-toolbar-metrics")
+            .expect("visible by default");
+        assert!(pin.right() <= title.left() && title.right() <= metrics.left());
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.zoom = Zoom::Actual;
+                assert!(!view.contains_desktop(pin.center()));
+                for bounds in [pin, title] {
+                    assert!(view.keeps_control_on_press(&gpui::MouseDownEvent {
+                        position: bounds.center(),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    }), "pinning or dragging the bar in the letterbox must preserve keyboard control");
+                }
+            });
+        });
+        // The adjacent pin toggles the bar without initiating a title drag.
+        for expected in [true, false] {
+            cx.simulate_click(pin.center(), gpui::Modifiers::default());
+            cx.update(|_, cx| {
+                let view = view.read(cx);
+                assert_eq!(view.view_state().toolbar_pinned, expected);
+                assert!(!view.toolbar_position.is_pressed());
+            });
+            assert_eq!(cx.debug_bounds("rdp-toolbar-pin").unwrap(), pin);
+        }
+        cx.simulate_click(metrics.center(), gpui::Modifiers::default());
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.menu.is_some() && view.menu_page == menu::Page::ConnectionInfo);
+        });
+        cx.simulate_click(metrics.center(), gpui::Modifiers::default());
+        cx.update(|_, cx| assert!(view.read(cx).menu.is_none()));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_long_session_name_and_click_jitter_do_not_move_the_window_controls(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.toolbar_pinned = true;
+                cx.notify();
+            });
+        });
+        let exit = cx.debug_bounds("rdp-exit-fullscreen").unwrap();
+        view.update(&mut cx.cx, |view, cx| {
+            view.title = "Long remote desktop connection name ".repeat(8);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("rdp-exit-fullscreen").unwrap(), exit);
+        let handle = cx.update(|_, cx| view.read(cx).toolbar_position.handle_bounds.center());
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_mouse_down(handle, MouseButton::Left, modifiers);
+        let jitter = handle + gpui::point(px(1.), px(0.));
+        cx.simulate_mouse_move(jitter, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(jitter, MouseButton::Left, modifiers);
+        assert_eq!(cx.debug_bounds("rdp-exit-fullscreen").unwrap(), exit);
+        cx.update(|_, cx| assert!(view.read(cx).menu.is_none()));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn minimizing_from_the_connection_bar_releases_input_and_preserves_the_fullscreen_session(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.toolbar_pinned = true;
+                view.control = control::KeyboardControl::Limited(Message::new(
+                    i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+                ));
+                view.pressed_keys.insert(0x1d);
+                view.pressed_buttons.push(RdpMouseButton::Right);
+                cx.notify();
+            });
+        });
+        let mut events = cx.cx.events(&view);
+        let minimize = cx
+            .debug_bounds("rdp-toolbar-minimize")
+            .expect("fullscreen minimize button");
+        cx.simulate_click(minimize.center(), gpui::Modifiers::default());
+        // The workspace handles this request on the native window. TestWindow's
+        // platform minimize operation is unimplemented.
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, PaneEvent::MinimizeWindow))
+        );
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(!view.captures_keyboard());
+            assert!(view.pressed_keys.is_empty() && view.pressed_buttons.is_empty());
+            assert!(view.focus.is_focused(window));
+            assert!(window.is_fullscreen() && view.fullscreen && view.state == State::Connected);
+        });
+        cx.simulate_keystrokes("ctrl-alt-home tab");
+        cx.update(|window, cx| {
+            assert_eq!(
+                view.read(cx).toolbar_focus.focused(window),
+                Some(ToolbarButton::Minimize)
+            )
+        });
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, PaneEvent::MinimizeWindow))
+        );
+    }
+
     // The GPUI test window provides no native Windows input hook.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn only_the_small_edge_tab_reveals_the_bar_and_its_anchor_survives_title_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.fullscreen = true;
+                view.toolbar_visible = false;
+                view.toolbar_pinned = false;
+                view.toolbar_position.fraction = 0.25;
+                cx.notify();
+            });
+        });
+        let edge = cx.update(|_, cx| view.read(cx).toolbar_position.bounds.center());
+        let beside = edge + gpui::point(px(32.), px(0.));
+        cx.simulate_mouse_move(beside, None, gpui::Modifiers::default());
+        cx.update(|_, cx| {
+            assert!(
+                !view.read(cx).toolbar_visible,
+                "remote desktop owns the edge beside the tab"
+            );
+            view.update(cx, |view, cx| {
+                view.title = "A much longer remote desktop connection name".into();
+                cx.notify();
+            });
+        });
+        cx.update(|_, cx| assert_eq!(view.read(cx).toolbar_position.bounds.center(), edge));
+        cx.simulate_mouse_move(edge, None, gpui::Modifiers::default());
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.toolbar_visible);
+            assert!(view.toolbar_position.bounds.contains(&edge));
+        });
+    }
+
     #[cfg(not(windows))]
     #[gpui::test]
     fn a_remote_drag_can_release_on_the_hidden_bar_then_reenter_to_reveal_it(
@@ -628,38 +985,74 @@ mod tests {
     #[test]
     fn tab_and_shift_tab_traverse_the_visible_actions_in_order_and_wrap() {
         use ToolbarButton::*;
-        let order = [Pin, Release, Exit, Display, Actions, Pin];
-        for [from, to] in order.array_windows() {
-            assert_eq!(from.adjacent(false), *to);
-            assert_eq!(to.adjacent(true), *from);
+        for can_switch in [true, false] {
+            for metrics_visible in [true, false] {
+                for can_minimize in [true, false] {
+                    let mut order = vec![Pin];
+                    if can_switch {
+                        order.push(Session);
+                    }
+                    if metrics_visible {
+                        order.push(Metrics);
+                    }
+                    order.push(Actions);
+                    if can_minimize {
+                        order.push(Minimize);
+                    }
+                    order.extend([Exit, Pin]);
+                    for [from, to] in order.array_windows() {
+                        assert_eq!(
+                            from.adjacent(false, can_switch, metrics_visible, can_minimize),
+                            *to
+                        );
+                        assert_eq!(
+                            to.adjacent(true, can_switch, metrics_visible, can_minimize),
+                            *from
+                        );
+                    }
+                }
+            }
         }
     }
 
-    #[test]
-    fn metrics_yield_to_the_name_and_localized_actions() {
-        assert!(metrics_fit(480., 215., || 42.));
-        assert!(!metrics_fit(480., 215., || 220.));
-        assert!(metrics_fit(620., 215., || panic!(
-            "room for the name at any length"
-        )));
-        assert!(!metrics_fit(540., 230., || 180.));
-        assert!(!metrics_fit(320., 215., || panic!("no room for metrics")));
-    }
-
-    #[test]
-    fn dragging_from_the_name_in_the_letterbox_keeps_keyboard_ownership() {
-        assert!(!ToolbarPosition::default().drag_handle_hit(Point::default(), MouseButton::Left));
-        let bar = ToolbarPosition {
-            handle_bounds: Bounds::from_corners(
-                gpui::point(px(150.), px(0.)),
-                gpui::point(px(320.), px(36.)),
-            ),
-            ..Default::default()
-        };
-        let hit = gpui::point(px(180.), px(12.));
-        assert!(bar.drag_handle_hit(hit, MouseButton::Left));
-        assert!(!bar.drag_handle_hit(hit, MouseButton::Right));
-        assert!(!bar.drag_handle_hit(gpui::point(px(350.), px(12.)), MouseButton::Left));
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn optional_metrics_yield_to_the_title_and_window_controls_in_a_narrow_pane(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.toolbar_pinned = true;
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("rdp-toolbar-metrics").is_some());
+        let exit = cx.debug_bounds("rdp-exit-fullscreen").unwrap();
+        view.update(&mut cx.cx, |view, cx| {
+            view.toolbar_metrics = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-toolbar-metrics").is_none());
+        assert_eq!(cx.debug_bounds("rdp-exit-fullscreen").unwrap(), exit);
+        view.update(&mut cx.cx, |view, cx| {
+            view.toolbar_metrics = true;
+            cx.notify();
+        });
+        cx.simulate_resize(gpui::size(px(260.), px(480.)));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("rdp-toolbar-metrics").is_none(),
+            "{:?}",
+            cx.update(|window, cx| (
+                window.viewport_size(),
+                view.read(cx).toolbar_position.bounds,
+                view.read(cx).toolbar_position.handle_bounds
+            ))
+        );
+        assert!(cx.debug_bounds("rdp-exit-fullscreen").unwrap().right() <= px(260.));
     }
 
     #[test]
@@ -670,19 +1063,20 @@ mod tests {
         position.bounds.origin.x = px(400.);
         position.track_left = 100.;
         position.travel = 600.;
-        position.grab(427.);
-        assert!(!position.move_to(427.));
-        assert!(position.move_to(577.));
+        let at = |x| gpui::point(px(x), px(12.));
+        position.grab(at(427.));
+        assert!(!position.move_to(at(427.)));
+        assert!(position.move_to(at(577.)));
         assert_eq!(position.fraction, 0.75);
-        assert!(position.move_to(-30.));
+        assert!(position.move_to(at(-30.)));
         assert_eq!(position.fraction, 0.);
-        assert!(position.move_to(980.));
+        assert!(position.move_to(at(980.)));
         assert_eq!(position.fraction, 1.);
         position.travel = 0.;
-        assert!(!position.move_to(980.));
+        assert!(!position.move_to(at(980.)));
         position.release();
         position.travel = 800.;
-        assert!(!position.move_to(300.));
+        assert!(!position.move_to(at(300.)));
         assert_eq!(position.fraction, 1.);
     }
 }

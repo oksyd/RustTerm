@@ -1,4 +1,5 @@
 picker-upload-to = 上传到{ $connection }
+picker-copy-to-remote-clipboard = 复制到“{ $connection }”的剪贴板
 picker-download-from = 从{ $connection }下载
 picker-computer = 本机
 picker-home = 主目录

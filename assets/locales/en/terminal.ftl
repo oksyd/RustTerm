@@ -70,6 +70,8 @@ terminal-copy-selection-unavailable = Copy failed: the selected text is no longe
 
 terminal-copy-last-command-output = Copy last command output
 
+terminal-show-last-download = Show last download in file manager
+
 terminal-could-not-cancel-file-transfer-error = Could not cancel file transfer: { $error }
 
 terminal-could-not-open-item-error = Could not open item: { $error }

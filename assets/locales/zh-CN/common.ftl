@@ -72,6 +72,12 @@ common-detail-separator = ；
 
 common-details = 详情
 
+common-show-download-in-folder = 在文件夹中显示
+
+common-open-download-folder = 打开下载目录
+
+common-download-location-error = 无法在文件管理器中显示下载内容：{ $error }
+
 common-discard = 放弃
 
 common-disconnect = 断开连接

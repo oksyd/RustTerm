@@ -6,11 +6,14 @@ use std::time::{Duration, Instant};
 use rustterm::i18n::messages as i18n_key;
 
 impl RdpView {
-    fn read_metrics(&self) -> cadence::Readout {
-        self.cadence.read(
-            Instant::now(),
+    pub(super) fn sample_live_metrics(&mut self, cx: &Context<Self>) -> bool {
+        let next = self.cadence.read(
+            cx.background_executor().now(),
             self.quality.as_ref().and_then(Quality::network_rtt),
-        )
+        );
+        let toolbar_changed = !self.live_metrics.same_toolbar_values(&next);
+        self.live_metrics = next;
+        toolbar_changed
     }
 
     pub(super) fn suspend_metrics(&mut self) {
@@ -30,20 +33,19 @@ impl RdpView {
             self.metrics_task = None;
             self.live_metrics = Default::default();
         } else if self.metrics_task.is_none() {
-            self.live_metrics = self.read_metrics();
+            let executor = cx.background_executor().clone();
+            self.sample_live_metrics(cx);
             self.metrics_task = Some(cx.spawn(async move |view, cx| {
                 loop {
-                    gpui::Timer::after(Duration::from_secs(1)).await;
+                    executor.timer(Duration::from_secs(1)).await;
                     let keep = view.update(cx, |this, cx| {
                         if !this.surface_visible() || this.state != State::Connected {
                             this.metrics_task = None;
                             return false;
                         }
-                        let next = this.read_metrics();
-                        if this.live_metrics != next
+                        if this.sample_live_metrics(cx)
                             || (this.menu.is_some() && this.menu_page == menu::Page::ConnectionInfo)
                         {
-                            this.live_metrics = next;
                             cx.notify();
                         }
                         true

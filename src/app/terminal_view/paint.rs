@@ -4,7 +4,11 @@ use gpui::{
     App, Bounds, ContentMask, Context, Font, FontFeatures, Pixels, SharedString, TextRun,
     UnderlineStyle, Window, fill, font, outline, point, px, rgb, size,
 };
-use rustterm::terminal::{Cell, CursorShape, MAX_COLUMNS, MAX_ROWS, SearchHighlight};
+use rustterm::{
+    color::{contrast, mix, readable_on},
+    config::Theme,
+    terminal::{AnsiPalette, Cell, Cursor, CursorShape, MAX_COLUMNS, MAX_ROWS, SearchHighlight},
+};
 use std::sync::Arc;
 pub(super) mod cache;
 
@@ -26,8 +30,8 @@ impl std::fmt::Display for GutterLabel {
 }
 
 pub(super) struct GutterCache<T> {
-    labels: std::collections::HashMap<GutterLabel, (u64, T)>,
-    style: Option<(Font, f32, Pixels, f32, u32)>,
+    labels: std::collections::HashMap<(GutterLabel, u32), (u64, T)>,
+    style: Option<(Font, f32, Pixels, f32)>,
     frame: u64,
 }
 
@@ -42,8 +46,8 @@ impl<T> Default for GutterCache<T> {
 }
 
 impl<T> GutterCache<T> {
-    fn prepare(&mut self, font: &Font, font_size: f32, width: Pixels, scale: f32, color: u32) {
-        let style = (font.clone(), font_size, width, scale, color);
+    fn prepare(&mut self, font: &Font, font_size: f32, width: Pixels, scale: f32) {
+        let style = (font.clone(), font_size, width, scale);
         if self.style.as_ref() != Some(&style) {
             self.labels.clear();
             self.style = Some(style);
@@ -53,11 +57,11 @@ impl<T> GutterCache<T> {
         self.frame = self.frame.wrapping_add(1);
     }
 
-    fn label(&mut self, key: GutterLabel, shape: impl FnOnce(String) -> T) -> &T {
+    fn label(&mut self, key: GutterLabel, color: u32, shape: impl FnOnce(String, u32) -> T) -> &T {
         let (seen, value) = self
             .labels
-            .entry(key)
-            .or_insert_with(|| (self.frame, shape(key.to_string())));
+            .entry((key, color))
+            .or_insert_with(|| (self.frame, shape(key.to_string(), color)));
         *seen = self.frame;
         value
     }
@@ -291,16 +295,12 @@ pub(super) fn paint_terminal(
         if (view.settings.line_numbers || view.settings.line_timestamps)
             && !snapshot.alternate_screen
         {
-            let gutter_foreground = rustterm::color::readable_on(
-                view.settings.theme.line_number,
-                gutter_background(view.settings.theme.background),
-            );
+            let gutter = GutterColors::new(&theme);
             view.gutter_cache.prepare(
                 &view.font,
                 view.font_size,
                 view.cell_width,
                 window.scale_factor(),
-                gutter_foreground,
             );
             let number_start = if view.settings.line_timestamps {
                 TIMESTAMP_WIDTH + 2
@@ -323,11 +323,12 @@ pub(super) fn paint_terminal(
                         )
                     });
                 for (label, column) in time.into_iter().chain(number) {
-                    let shaped = view.gutter_cache.label(label, |text| {
+                    let color = gutter.foreground(label, row, &snapshot.cursor);
+                    let shaped = view.gutter_cache.label(label, color, |text, color| {
                         let run = TextRun {
                             len: text.len(),
                             font: view.font.clone(),
-                            color: rgb(gutter_foreground).into(),
+                            color: rgb(color).into(),
                             background_color: None,
                             underline: None,
                             strikethrough: None,
@@ -463,6 +464,51 @@ fn gutter_background(background: u32) -> u32 {
     })
 }
 
+struct GutterColors {
+    time: u32,
+    number: u32,
+    current: u32,
+}
+
+impl GutterColors {
+    fn new(theme: &Theme) -> Self {
+        let background = gutter_background(theme.background);
+        // Dige Black's margin.timestamp and line.highlight foregrounds.
+        let accent = match theme.ansi {
+            AnsiPalette::RustTerm | AnsiPalette::WindTermDigeBlack => 0xff008f,
+            palette => palette.colors()[5],
+        };
+        Self {
+            time: Self::readable_tint(0x808080, background),
+            number: readable_on(theme.line_number, background),
+            current: Self::readable_tint(accent, background),
+        }
+    }
+
+    fn readable_tint(color: u32, background: u32) -> u32 {
+        let neutral = readable_on(color, background);
+        if neutral == color {
+            return color;
+        }
+        // Retain the hue and only lighten or darken it as much as the surface needs.
+        (10..100)
+            .step_by(10)
+            .map(|weight| mix(color, neutral, weight))
+            .find(|tint| contrast(*tint, background) >= 4.5)
+            .unwrap_or(neutral)
+    }
+
+    fn foreground(&self, label: GutterLabel, row: usize, cursor: &Cursor) -> u32 {
+        if cursor.visible && row == cursor.row {
+            return self.current;
+        }
+        match label {
+            GutterLabel::Time(_) => self.time,
+            GutterLabel::Number(_) => self.number,
+        }
+    }
+}
+
 fn readable_foreground(background: u32) -> u32 {
     rustterm::color::readable_on(0xffffff, background)
 }
@@ -567,6 +613,62 @@ mod tests {
     };
 
     #[test]
+    fn gutter_colors_follow_the_visible_cursor_without_recoloring_old_numbers() {
+        let theme = Theme::default();
+        let colors = GutterColors::new(&theme);
+        let mut terminal = Terminal::new(16, 4, 8);
+        terminal.feed(b"output\r\nprompt");
+        let read = |terminal: &Terminal| {
+            let snapshot = terminal.snapshot();
+            [0, 1].map(|row| {
+                let line = &snapshot.lines[row];
+                let time = GutterLabel::Time(line.received_at.unwrap());
+                let number = GutterLabel::Number(line.number.unwrap());
+                [time, number].map(|label| colors.foreground(label, row, &snapshot.cursor))
+            })
+        };
+        let [history, current] = read(&terminal);
+        assert_eq!(history[1], theme.line_number);
+        let [_, red, green, blue] = history[0].to_be_bytes();
+        assert_eq!(
+            (red, green),
+            (green, blue),
+            "ordinary timestamps should be neutral gray"
+        );
+        assert_ne!(history[0], history[1]);
+        assert_eq!(current[0], current[1]);
+        assert!(!history.contains(&current[0]));
+        terminal.feed(b"\x1b[A");
+        assert_eq!(read(&terminal), [current, history]);
+        terminal.feed(b"\x1b[?25l");
+        assert_eq!(read(&terminal), [history, history]);
+        terminal.feed(b"\x1b[?25h\x1b[2;1H\r\n2\r\n3\r\n4\r\n5");
+        terminal.scroll_to(terminal.snapshot().history_size);
+        assert_eq!(read(&terminal), [history, history]);
+    }
+
+    #[test]
+    fn gutter_labels_remain_readable_on_every_terminal_palette() {
+        for palette in [
+            AnsiPalette::RustTerm,
+            AnsiPalette::WindTermDigeBlack,
+            AnsiPalette::SolarizedLight,
+            AnsiPalette::GruvboxDark,
+            AnsiPalette::Nord,
+        ] {
+            let theme = palette.preset();
+            let background = gutter_background(theme.background);
+            let colors = GutterColors::new(&theme);
+            assert_eq!(colors.number, readable_on(theme.line_number, background));
+            assert_ne!(colors.current, colors.number);
+            assert_ne!(colors.current, colors.time);
+            for ink in [colors.time, colors.number, colors.current] {
+                assert!(contrast(ink, background) >= 4.5, "{palette:?}: {ink:06x}");
+            }
+        }
+    }
+
+    #[test]
     fn repeated_gutter_labels_are_formatted_and_shaped_once() {
         let mut cache = GutterCache::default();
         let mut terminal = Terminal::new(12, 3, 0);
@@ -574,20 +676,29 @@ mod tests {
         let time = terminal.snapshot().lines[0].received_at.unwrap();
         let mut builds = 0;
         for (color, size, expected) in [(1, 14., 3), (1, 14., 3), (2, 14., 6), (2, 16., 9)] {
-            cache.prepare(&font("monospace"), size, px(8.), 1., color);
+            cache.prepare(&font("monospace"), size, px(8.), 1.);
             for (label, text) in [
                 (GutterLabel::Time(time), format!("[{time}]")),
                 (GutterLabel::Number(12), "12".into()),
                 (GutterLabel::Number(13), "13".into()),
             ] {
-                let actual = cache.label(label, |s| {
+                let actual = cache.label(label, color, |s, ink| {
                     builds += 1;
-                    s
+                    (s, ink)
                 });
-                assert_eq!(*actual, text);
+                assert_eq!(actual, &(text, color));
             }
             assert_eq!(builds, expected);
         }
+        // A single timestamp can occur on both the current and an earlier row in one paint.
+        for ink in [2, 1, 2, 1] {
+            let actual = cache.label(GutterLabel::Time(time), ink, |text, color| {
+                builds += 1;
+                (text, color)
+            });
+            assert_eq!(actual.1, ink);
+        }
+        assert_eq!(builds, 10);
     }
 
     #[test]

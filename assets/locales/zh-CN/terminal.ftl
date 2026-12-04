@@ -62,6 +62,8 @@ terminal-copy-selection-unavailable = 复制失败：选中的文本已失效，
 
 terminal-copy-last-command-output = 复制上一条命令的输出
 
+terminal-show-last-download = 在文件管理器中显示上次下载
+
 terminal-could-not-cancel-file-transfer-error = 无法取消文件传输：{ $error }
 
 terminal-could-not-open-item-error = 无法打开此项：{ $error }

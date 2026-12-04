@@ -67,6 +67,21 @@ use tokio::{
 const COMMAND_CAPACITY: usize = 64;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
+/// A published local download that can be shown in the system file manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadLocation {
+    File(std::path::PathBuf),
+    Directory(std::path::PathBuf),
+}
+
+impl DownloadLocation {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Self::File(path) | Self::Directory(path) => path,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {
     Spawn,
@@ -678,7 +693,9 @@ impl Session {
             .sftp
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .filter(|client| client.is_connected())
+            .cloned()
     }
     pub fn resources(&self) -> Option<ResourceClient> {
         if !self.protection.allows_enhancements()
@@ -896,6 +913,24 @@ fn runtime() -> Result<&'static Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_can_rebind_only_while_the_authenticated_session_accepts_channels() {
+        let shared = Shared::new(&Terminal::new(80, 24, 10));
+        let (client, channels) = SftpClient::new(shared.io_stop.clone());
+        *shared.sftp.lock().unwrap() = Some(client);
+        let (commands, _receiver) = mpsc::channel(1);
+        let session = Session {
+            protection: Default::default(),
+            commands,
+            shared,
+        };
+        assert!(session.sftp().is_none());
+        session.shared.transition(LifecycleEvent::Connected);
+        assert!(session.sftp().is_some());
+        drop(channels);
+        assert!(session.sftp().is_none());
+    }
 
     #[test]
     fn closing_does_not_report_input_loss_but_disconnect_keeps_the_warning() {

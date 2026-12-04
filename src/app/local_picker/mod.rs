@@ -23,6 +23,7 @@ use std::{
 pub(super) enum Purpose {
     UploadFiles,
     UploadItems,
+    CopyToRemoteClipboard,
     DownloadDirectory,
     SaveFile(String),
 }
@@ -31,14 +32,17 @@ impl Purpose {
     fn mode(&self) -> PickerMode {
         match self {
             Self::UploadFiles => PickerMode::Files,
-            Self::UploadItems => PickerMode::FilesAndDirectories,
+            Self::UploadItems | Self::CopyToRemoteClipboard => PickerMode::FilesAndDirectories,
             Self::DownloadDirectory => PickerMode::Directory,
             Self::SaveFile(_) => PickerMode::SaveFile,
         }
     }
 
-    fn upload(&self) -> bool {
-        matches!(self, Self::UploadFiles | Self::UploadItems)
+    fn selects_sources(&self) -> bool {
+        matches!(
+            self.mode(),
+            PickerMode::Files | PickerMode::FilesAndDirectories
+        )
     }
 }
 
@@ -56,15 +60,14 @@ pub(super) fn pick(
     window: &mut Window,
     cx: &mut App,
 ) -> impl Future<Output = Option<Vec<PathBuf>>> + use<> {
-    let upload = purpose.upload();
-    let key = if upload {
-        key::PICKER_UPLOAD_TO
-    } else {
-        key::PICKER_DOWNLOAD_FROM
+    let key = match purpose {
+        Purpose::UploadFiles | Purpose::UploadItems => key::PICKER_UPLOAD_TO,
+        Purpose::CopyToRemoteClipboard => key::PICKER_COPY_TO_REMOTE_CLIPBOARD,
+        Purpose::DownloadDirectory | Purpose::SaveFile(_) => key::PICKER_DOWNLOAD_FROM,
     };
     let title = rustterm::trf!(key, connection = connection);
     let history = cx.default_global::<PickerHistory>();
-    let last = if upload {
+    let last = if purpose.selects_sources() {
         &history.upload
     } else {
         &history.download
@@ -415,7 +418,7 @@ impl Picker {
             return;
         }
         let history = cx.default_global::<PickerHistory>();
-        if self.purpose.upload() {
+        if self.purpose.selects_sources() {
             history.upload = Some(dir.path.clone());
         } else {
             history.download = if self.purpose.mode() == PickerMode::Directory {

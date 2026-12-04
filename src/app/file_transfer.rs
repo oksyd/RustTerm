@@ -11,6 +11,7 @@ mod preview;
 use actions::FileMenu;
 
 use crate::app::{
+    download_location,
     interaction::PromptGate,
     terminal_view::TerminalView,
     text_input::{InputEvent, TextInput},
@@ -23,8 +24,9 @@ use gpui::{
 };
 use rustterm::i18n::tr;
 use rustterm::session::{
-    SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome,
-    SftpTransferProgress, SftpTransferState, local_transfer_path, sftp_filename_parts,
+    DownloadLocation, SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer,
+    SftpTransferOutcome, SftpTransferProgress, SftpTransferState, local_transfer_path,
+    sftp_filename_parts,
 };
 use std::{
     collections::BTreeSet,
@@ -55,6 +57,7 @@ struct TransferRow {
     batch: usize,
     name: String,
     local: PathBuf,
+    download_location: Option<DownloadLocation>,
     remote: String,
     direction: Direction,
     transfer: Option<SftpTransfer>,
@@ -72,6 +75,11 @@ impl TransferRow {
                 SftpTransferState::Completed(SftpTransferOutcome::Transferred { .. })
             );
         if matches!(progress.state, SftpTransferState::Completed(_)) {
+            self.download_location = self
+                .transfer
+                .as_ref()
+                .and_then(SftpTransfer::download_location)
+                .cloned();
             self.transfer = None;
         }
         self.progress = progress;
@@ -167,12 +175,14 @@ impl FileTransferView {
     pub fn new(
         client: SftpClient,
         terminal: Entity<TerminalView>,
+        last_browsed: Option<String>,
         prompts: PromptGate,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let followed_directory = terminal.read(cx).sftp_follow().target().map(str::to_owned);
-        let path_input = cx.new(|cx| navigation::path_input(".", cx));
+        let directory = last_browsed.unwrap_or_else(|| ".".into());
+        let path_input = cx.new(|cx| navigation::path_input(&directory, cx));
         let path_subscription = cx.subscribe_in(
             &path_input,
             window,
@@ -218,7 +228,7 @@ impl FileTransferView {
             path_input,
             _path_subscription: path_subscription,
             _connection_task: connection_task,
-            directory: ".".into(),
+            directory,
             pending_directory: None,
             path_controls,
             _path_blur: path_blur,
@@ -254,13 +264,16 @@ impl FileTransferView {
             conflict_policy: SftpConflictPolicy::Rename,
             preview: None,
         };
-        view.navigate(
-            view.followed_directory
-                .clone()
-                .unwrap_or_else(|| ".".into()),
-            cx,
-        );
+        view.open_initial_directory(cx);
         view
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
+    }
+
+    pub fn last_browsed_directory(&self) -> Option<&str> {
+        self.directory.starts_with('/').then_some(&self.directory)
     }
 
     pub fn focus(&self, window: &mut Window, cx: &App) {
@@ -859,6 +872,7 @@ impl FileTransferView {
                 batch,
                 name,
                 local,
+                download_location: None,
                 remote,
                 direction,
                 transfer: None,
@@ -1313,6 +1327,23 @@ impl FileTransferView {
         cx.notify();
     }
 
+    fn reveal_download_button(
+        id: impl Into<gpui::ElementId>,
+        location: &DownloadLocation,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let location = location.clone();
+        icon_button(id, Icon::Folder, download_location::label(&location))
+            .tab_index(0)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.closed && !this.prompts.is_blocked() {
+                    download_location::show_from(&location, cx, |this, error| {
+                        this.error = Some(error)
+                    });
+                }
+            }))
+    }
+
     fn render_transfer(&self, row: &TransferRow, cx: &mut Context<Self>) -> AnyElement {
         let id = row.id;
         let name = escaped_name(row.displayed_name()).into_owned();
@@ -1399,6 +1430,13 @@ impl FileTransferView {
                     .text_color(rgb(color))
                     .child(state),
             )
+            .when_some(row.download_location.as_ref(), |d, location| {
+                d.child(Self::reveal_download_button(
+                    ("show-download", id),
+                    location,
+                    cx,
+                ))
+            })
             .when(
                 !finished(&row.progress.state) && !row.cancel_requested,
                 |d| {
@@ -1714,13 +1752,15 @@ impl Render for FileTransferView {
             }),
         ));
         if let Some(last) = self.transfers.last() {
-            let batch_counts = completed_batch_counts(
-                self.transfers
-                    .iter()
-                    .rev()
-                    .take_while(|row| row.batch == last.batch)
-                    .map(|row| &row.progress.state),
-            );
+            let batch = self
+                .transfers
+                .iter()
+                .rev()
+                .take_while(|row| row.batch == last.batch);
+            let batch_counts = completed_batch_counts(batch.clone().map(|row| &row.progress.state));
+            let folder = batch_counts.and_then(|_| {
+                batch_download_folder(batch.filter_map(|row| row.download_location.as_ref()))
+            });
             panel = panel.child(
                 div()
                     .h(px(26.))
@@ -1746,6 +1786,13 @@ impl Render for FileTransferView {
                             )
                         },
                     ))
+                    .when_some(folder.as_ref(), |header, location| {
+                        header.child(Self::reveal_download_button(
+                            "show-download-batch",
+                            location,
+                            cx,
+                        ))
+                    })
                     .when(
                         self.transfers
                             .iter()
@@ -1878,6 +1925,15 @@ fn completed_batch_counts<'a>(
     (rows > 1).then_some(totals)
 }
 
+fn batch_download_folder<'a>(
+    mut locations: impl Iterator<Item = &'a DownloadLocation>,
+) -> Option<DownloadLocation> {
+    let parent = locations.next()?.path().parent()?;
+    let same_parent = |item: &DownloadLocation| item.path().parent() == Some(parent);
+    (same_parent(locations.next()?) && locations.all(same_parent))
+        .then(|| DownloadLocation::Directory(parent.to_owned()))
+}
+
 fn finished(state: &SftpTransferState) -> bool {
     matches!(
         state,
@@ -1972,6 +2028,25 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn a_completed_batch_opens_the_shared_destination_of_multiple_downloads() {
+        let parent = Path::new("Downloads");
+        let first = DownloadLocation::File(parent.join("report (1).pdf"));
+        let second = DownloadLocation::Directory(parent.join("logs"));
+        let other = DownloadLocation::File(Path::new("Documents").join("report.pdf"));
+        assert_eq!(
+            batch_download_folder([&first, &second].into_iter()),
+            Some(DownloadLocation::Directory(parent.into()))
+        );
+        assert_eq!(batch_download_folder([&first].into_iter()), None);
+        assert_eq!(batch_download_folder([&first, &other].into_iter()), None);
+        assert_eq!(
+            batch_download_folder([&first, &second, &other].into_iter()),
+            None
+        );
+    }
+
     #[test]
     fn download_names_cannot_escape_the_selected_directory() {
         for name in [

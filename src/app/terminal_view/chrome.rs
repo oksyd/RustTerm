@@ -27,6 +27,7 @@ pub(super) enum PaneMenuAction {
     PreviousFailedCommand,
     SelectCommandOutput,
     RestoreDirectory,
+    ShowLastDownload,
 }
 
 struct PaneMenuItem {
@@ -217,6 +218,14 @@ impl TerminalView {
                 icon: Icon::Folder,
             });
         }
+        if self.zmodem.is_none() && self.last_download().is_some() {
+            items.push(PaneMenuItem {
+                action: ShowLastDownload,
+                label: i18n_key::TERMINAL_SHOW_LAST_DOWNLOAD,
+                shortcut: "",
+                icon: Icon::Folder,
+            });
+        }
         if self
             .runs
             .get(self.viewed_run)
@@ -319,6 +328,7 @@ impl TerminalView {
             PaneMenuAction::PreviousFailedCommand => self.navigate_command(true, true, cx),
             PaneMenuAction::SelectCommandOutput => self.select_command_output(cx),
             PaneMenuAction::RestoreDirectory => self.restore_previous_directory(window, cx),
+            PaneMenuAction::ShowLastDownload => self.show_last_download(cx),
         }
     }
 

@@ -3,6 +3,7 @@ mod interaction_tests;
 
 use super::TerminalView;
 use crate::app::{
+    download_location as locations,
     file_transfer::format_bytes,
     local_picker::{self, Purpose},
     ui::{self, Icon, escaped_name},
@@ -12,13 +13,15 @@ use rustterm::config::Uuid;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
 use rustterm::session::{
-    Session, ZmodemDirection, ZmodemPhase, ZmodemProgress, ZmodemSelection, ZmodemStatus,
+    DownloadLocation, Session, ZmodemDirection, ZmodemPhase, ZmodemProgress, ZmodemSelection,
+    ZmodemStatus,
 };
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct TransferFeedback {
     visible_success: Option<((Uuid, u64), Instant)>,
+    last_download: Option<(Uuid, u64, DownloadLocation)>,
 }
 
 impl TransferFeedback {
@@ -63,6 +66,11 @@ impl TerminalView {
         }
         let transfer = run.zip(status).map(|(run, status)| (run.id(), status));
         if self.zmodem != transfer {
+            if let Some((run, status)) = &transfer
+                && let Some(location) = download_location(status)
+            {
+                self.transfer_feedback.last_download = Some((*run, status.id, location));
+            }
             self.zmodem = transfer;
             cx.notify();
         }
@@ -80,6 +88,19 @@ impl TerminalView {
         self.runs
             .get(self.viewed_run)
             .filter(|run| run.id() == session_id)
+    }
+
+    pub(super) fn last_download(&self) -> Option<(u64, &DownloadLocation)> {
+        let (run, id, location) = self.transfer_feedback.last_download.as_ref()?;
+        self.transfer_run(*run).map(|_| (*id, location))
+    }
+
+    pub(super) fn show_last_download(&self, cx: &mut Context<Self>) {
+        if !self.window_state.is_locked()
+            && let Some((_, location)) = self.last_download()
+        {
+            locations::show_from(location, cx, |this, error| this.error = Some(error));
+        }
     }
 
     fn choose_transfer_files(
@@ -277,6 +298,28 @@ impl TerminalView {
                         )),
                     )
                 })
+                .when_some(
+                    self.last_download().filter(|(last_id, _)| *last_id == id),
+                    |row, (_, location)| {
+                        row.child(
+                            ui::icon_button(
+                                ("show-zmodem-download", self.index),
+                                Icon::Folder,
+                                locations::label(location),
+                            )
+                            .tab_index(0)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if this.zmodem.as_ref().is_some_and(|(run, status)| {
+                                        (*run, status.id) == (run_id, id)
+                                    }) {
+                                        this.show_last_download(cx);
+                                    }
+                                },
+                            )),
+                        )
+                    },
+                )
                 .when(
                     !matches!(status.phase, ZmodemPhase::Waiting | ZmodemPhase::Cancelling),
                     |row| {
@@ -408,6 +451,23 @@ fn transfer_label(status: &ZmodemStatus) -> String {
         ZmodemPhase::Cancelling => tr(i18n_key::TERMINAL_CANCELLING).into(),
         ZmodemPhase::Cancelled => tr(i18n_key::TERMINAL_CANCELLED).into(),
         ZmodemPhase::Failed => tr(i18n_key::TERMINAL_FILE_TRANSFER_FAILED).into(),
+    }
+}
+
+fn download_location(status: &ZmodemStatus) -> Option<DownloadLocation> {
+    if status.progress.direction != ZmodemDirection::Download
+        || !matches!(
+            status.phase,
+            ZmodemPhase::Completed | ZmodemPhase::CompletedWithSkips
+        )
+    {
+        return None;
+    }
+    match status.files.as_slice() {
+        [] => None,
+        [file] => Some(DownloadLocation::File(file.clone())),
+        // ZMODEM receives all published files under the directory chosen for this batch.
+        [file, ..] => Some(DownloadLocation::Directory(file.parent()?.to_owned())),
     }
 }
 
@@ -561,6 +621,27 @@ mod presentation_tests {
             files: Vec::new(),
             skipped_files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reveal_uses_only_published_downloads_and_groups_files_by_directory() {
+        use rustterm::session::DownloadLocation;
+        let mut status = running(ZmodemDirection::Download);
+        let folder = std::path::Path::new("received");
+        status.files.push(folder.join("saved file.txt"));
+        assert_eq!(download_location(&status), None);
+        status.phase = ZmodemPhase::CompletedWithSkips;
+        assert_eq!(
+            download_location(&status),
+            Some(DownloadLocation::File(status.files[0].clone()))
+        );
+        status.files.push(folder.join("other.txt"));
+        assert_eq!(
+            download_location(&status),
+            Some(DownloadLocation::Directory(folder.into()))
+        );
+        status.progress.direction = ZmodemDirection::Upload;
+        assert_eq!(download_location(&status), None);
     }
 
     #[test]

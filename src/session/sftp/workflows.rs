@@ -261,6 +261,13 @@ impl TransferPlan {
                 .unwrap_or_default()
                 .to_owned()
         } else {
+            state.download_location.get_or_init(|| {
+                if root.directory {
+                    crate::session::DownloadLocation::Directory(root.local.clone())
+                } else {
+                    crate::session::DownloadLocation::File(root.local.clone())
+                }
+            });
             root.local
                 .file_name()
                 .unwrap_or_default()

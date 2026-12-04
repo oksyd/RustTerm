@@ -1,5 +1,6 @@
 use super::clipboard::{ClipboardRead, Feedback};
 use super::*;
+use crate::app::local_picker::{self, Purpose};
 use crate::app::text_input::alt_gr_text;
 use gpui::{
     ClipboardEntry, ClipboardItem, DispatchPhase, EntityInputHandler, KeyDownEvent, KeyUpEvent,
@@ -383,7 +384,11 @@ impl RdpView {
             self.toolbar_focus.resume_remote = self.menu_control();
             self.release_control(cx);
             self.toolbar_focus
-                .handle(fullscreen::ToolbarButton::Pin)
+                .handle(if self.can_switch_desktop() {
+                    fullscreen::ToolbarButton::Session
+                } else {
+                    fullscreen::ToolbarButton::Actions
+                })
                 .focus(window);
             window.prevent_default();
             cx.stop_propagation();
@@ -947,48 +952,30 @@ impl RdpView {
         }
     }
 
-    pub(super) fn choose_files(&mut self, directories: bool, cx: &mut Context<Self>) {
+    pub(super) fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.clipboard || !self.config.clipboard_files || !self.input_enabled() {
             return;
         }
-        let Some(revision) = self.begin_clipboard(cx) else {
-            return;
-        };
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
         self.release_control(cx);
-        let response = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories,
-            multiple: true,
-            prompt: Some(tr(i18n_key::RDP_SELECT_FILES_TO_SEND_TO_THE_REMOTE_DESKTOP).into()),
-        });
+        self.clipboard.accepts_file_selection = true;
+        let response = local_picker::pick(Purpose::CopyToRemoteClipboard, &self.title, window, cx);
         cx.spawn(async move |this, cx| {
-            let response = response.await;
+            let paths = response.await;
             let valid = permit.is_valid();
             drop(permit);
             let _ = this.update(cx, |this, cx| {
-                if !valid
-                    || this.window_state.is_locked()
-                    || this.closed
-                    || this.state != State::Connected
-                    || this.clipboard.revision() != revision
+                if std::mem::take(&mut this.clipboard.accepts_file_selection)
+                    && valid
+                    && this.input_enabled()
+                    && this.config.clipboard
+                    && this.config.clipboard_files
+                    && let Some(paths) = paths
+                    && let Some(revision) = this.begin_clipboard(cx)
                 {
-                    return;
-                }
-                match response {
-                    Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                        this.publish_files(revision, paths, false, true, cx);
-                    }
-                    Ok(Ok(_)) => {}
-                    _ => {
-                        this.clipboard.feedback = Some(Feedback::Message(
-                            i18n_key::COMMON_COULD_NOT_OPEN_THE_FILE_PICKER_PLEASE_TRY_AGAIN,
-                        ));
-                        cx.emit(PaneEvent::Activity);
-                        cx.notify();
-                    }
+                    this.publish_files(revision, paths, false, true, cx);
                 }
             });
         })

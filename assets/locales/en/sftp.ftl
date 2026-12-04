@@ -20,6 +20,8 @@ sftp-could-not-preview-file-error = Could not preview file: { $error }
 
 sftp-could-not-read-directory-error = Could not read directory: { $error }
 
+sftp-previous-directory-unavailable = Could not reopen the previous directory ({ $path }).
+
 sftp-could-not-rename-item-error = Could not rename item: { $error }
 
 sftp-delete-selected-confirmation =

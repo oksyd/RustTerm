@@ -12,15 +12,18 @@ impl Workspace {
         let Some(tool) = self.dock_tool else {
             return;
         };
-        let changed = self.tools.get(&self.focused) != Some(&tool);
-        if !changed
-            && !(tool == SessionTool::Files
-                && !self.files.contains_key(&self.focused)
-                && matches!(self.panes.get(&self.focused), Some(Pane::Terminal(view)) if view.read(cx).sftp_client().is_some()))
-        {
+        if self.window_state.is_locked() {
             return;
         }
-        self.bind_session_tool(tool, window, cx);
+        let needs_files = tool == SessionTool::Files
+            && self
+                .files
+                .get(&self.focused)
+                .is_none_or(|files| !files.read(cx).is_connected())
+            && matches!(self.panes.get(&self.focused), Some(Pane::Terminal(view)) if view.read(cx).sftp_client().is_some());
+        if needs_files || self.tools.get(&self.focused) != Some(&tool) {
+            self.bind_session_tool(tool, window, cx);
+        }
     }
 
     pub(super) fn render_panel_buttons(

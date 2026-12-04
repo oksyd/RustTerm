@@ -10,9 +10,16 @@ use ui::Icon;
 mod interaction_tests;
 
 pub(super) struct OpenMenu {
+    trigger: Page,
     pub(super) resume: Option<control::ResumeControl>,
     from_toolbar: bool,
     pressed_key: Option<String>,
+}
+
+impl OpenMenu {
+    pub(super) fn cancel_menu_activation(&mut self) {
+        self.pressed_key = None;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,16 +27,20 @@ pub(super) enum Page {
     Actions,
     ConnectionInfo,
     Display,
+    Sessions,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    Display,
+    Release,
+    Back,
+    ToolbarMetrics,
     Dynamic,
     Fit,
     Actual,
     SendClipboard,
     SendFiles,
-    SendFolders,
     CancelFiles,
     CopyRemote,
     MuteAudio,
@@ -40,9 +51,7 @@ enum Action {
     Disconnect,
 }
 
-const DISPLAY_ACTIONS: [Action; 3] = [Action::Dynamic, Action::Fit, Action::Actual];
-
-fn popup_bounds(pane: Bounds<Pixels>, button: Bounds<Pixels>) -> Bounds<Pixels> {
+fn popup_bounds(trigger: Page, pane: Bounds<Pixels>, button: Bounds<Pixels>) -> Bounds<Pixels> {
     let margin = px(4.).min(pane.size.width / 2.);
     let top = (button.bottom() - pane.top())
         .max(px(ui::PANE_HEADER_HEIGHT))
@@ -55,17 +64,23 @@ fn popup_bounds(pane: Bounds<Pixels>, button: Bounds<Pixels>) -> Bounds<Pixels> 
         ),
     );
     let width = px(300.).min(limits.size.width);
+    let left = if trigger == Page::Sessions {
+        button.left()
+    } else {
+        button.right() - width
+    };
     ui::popup::fit(
-        point(button.right() - pane.left() - width, top),
+        point(left - pane.left(), top),
         size(width, limits.size.height),
         limits,
     )
 }
 
-const ACTIONS: [Action; 11] = [
+const ACTIONS: [Action; 12] = [
+    Action::Display,
+    Action::Release,
     Action::SendClipboard,
     Action::SendFiles,
-    Action::SendFolders,
     Action::CancelFiles,
     Action::CopyRemote,
     Action::MuteAudio,
@@ -78,20 +93,35 @@ const ACTIONS: [Action; 11] = [
 
 impl Page {
     fn button_index(self) -> usize {
-        usize::from(self == Self::Display)
-    }
-
-    fn actions(self) -> &'static [Action] {
         match self {
-            Self::Actions => &ACTIONS,
-            Self::Display => &DISPLAY_ACTIONS,
-            Self::ConnectionInfo => &[],
+            Self::Actions => 0,
+            Self::Display => 1,
+            Self::Sessions => 2,
+            Self::ConnectionInfo => 3,
         }
     }
 
-    fn rows(self, can_cancel_files: bool) -> impl Iterator<Item = (usize, Action)> {
+    fn actions(self, fullscreen: bool) -> &'static [Action] {
+        match self {
+            Self::Actions if fullscreen => &ACTIONS,
+            Self::Actions => &ACTIONS[2..],
+            Self::Display if fullscreen => {
+                &[Action::Back, Action::Dynamic, Action::Fit, Action::Actual]
+            }
+            Self::Display => &[Action::Dynamic, Action::Fit, Action::Actual],
+            Self::ConnectionInfo if fullscreen => &[Action::Back, Action::ToolbarMetrics],
+            Self::ConnectionInfo => &[Action::Back],
+            Self::Sessions => &[],
+        }
+    }
+
+    fn rows(
+        self,
+        fullscreen: bool,
+        can_cancel_files: bool,
+    ) -> impl Iterator<Item = (usize, Action)> {
         // The selection index stays attached to its action when a transfer ends.
-        self.actions()
+        self.actions(fullscreen)
             .iter()
             .copied()
             .enumerate()
@@ -113,6 +143,35 @@ impl Action {
 }
 
 impl RdpView {
+    pub(super) fn menu_trigger(&self) -> Option<Page> {
+        self.menu.as_ref().map(|menu| menu.trigger)
+    }
+
+    pub(super) fn sync_metrics_menu_anchor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_toolbar_metrics(window) {
+            return;
+        }
+        self.menu_anchors[Page::ConnectionInfo.button_index()] = None;
+        if let Some(menu) = &mut self.menu
+            && menu.trigger == Page::ConnectionInfo
+        {
+            // Keep the live details open through a resize or a change of preference.
+            menu.trigger = Page::Actions;
+            menu.cancel_menu_activation();
+            self.scroll_to_menu_selection();
+            cx.notify();
+        } else if self.fullscreen
+            && self
+                .toolbar_focus
+                .handle(fullscreen::ToolbarButton::Metrics)
+                .is_focused(window)
+        {
+            self.toolbar_focus
+                .handle(fullscreen::ToolbarButton::Actions)
+                .focus(window);
+        }
+    }
+
     pub(super) fn menu_anchor(&self, page: Page, cx: &Context<Self>) -> impl IntoElement + use<> {
         let entity = cx.entity();
         canvas(
@@ -134,12 +193,6 @@ impl RdpView {
             ui::ButtonStyle::Neutral,
         )
         .tab_index(0)
-        .when(self.fullscreen, |button| {
-            button.track_focus(
-                self.toolbar_focus
-                    .handle(fullscreen::ToolbarButton::Display),
-            )
-        })
         .flex_shrink_0()
         .whitespace_nowrap()
         .when(
@@ -195,19 +248,32 @@ impl RdpView {
         text
     }
 
+    fn display_summary(&self) -> impl IntoElement + use<> {
+        div()
+            .p(px(10.))
+            .text_size(px(11.))
+            .text_color(rgb(ui::colors().muted))
+            .child(self.display_details())
+    }
+
     pub(super) fn toggle_menu(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if !self.surface_visible()
             || !window.is_window_active()
             || self.closed
             || !self.preedit.is_empty()
             || self.window_state.prompts.is_busy()
+            || (page == Page::Sessions && (!self.fullscreen || !self.can_switch_desktop()))
+            || (page == Page::ConnectionInfo
+                && (!self.fullscreen || !self.show_toolbar_metrics(window)))
         {
             return;
         }
-        if self.menu.is_some() && self.menu_page.button_index() == page.button_index() {
+        if self.menu_trigger() == Some(page) {
             self.close_menu(window, cx);
         } else {
-            if self.menu.is_none() {
+            if let Some(menu) = &mut self.menu {
+                menu.trigger = page;
+            } else {
                 let from_toolbar = self.fullscreen && self.toolbar_focus.focused(window).is_some();
                 let resume = if from_toolbar {
                     self.toolbar_focus.resume_remote.take()
@@ -216,12 +282,13 @@ impl RdpView {
                 };
                 self.release_control(cx);
                 self.menu = Some(OpenMenu {
+                    trigger: page,
                     resume,
                     from_toolbar,
                     pressed_key: None,
                 });
             }
-            self.select_first_menu_action(page);
+            self.open_menu_page(page, cx);
             cx.emit(PaneEvent::Focused(self.index));
             self.menu_focus.focus(window);
             cx.notify();
@@ -230,28 +297,65 @@ impl RdpView {
 
     fn menu_rows(&self) -> impl Iterator<Item = (usize, Action)> {
         self.menu_page
-            .rows(self.menu_action_enabled(Action::CancelFiles))
+            .rows(
+                self.fullscreen,
+                self.menu_action_enabled(Action::CancelFiles),
+            )
+            .filter(|(_, action)| !self.fullscreen || self.menu_action_enabled(*action))
     }
 
-    fn select_first_menu_action(&mut self, page: Page) {
+    fn open_menu_page(&mut self, page: Page, cx: &Context<Self>) {
+        // A newly received report or painted frame may precede the next toolbar tick.
+        if page == Page::ConnectionInfo && self.metrics_task.is_some() {
+            self.sample_live_metrics(cx);
+        }
+        let index = if page == Page::Sessions {
+            self.current_session_row()
+        } else {
+            page.actions(self.fullscreen)
+                .iter()
+                .position(|action| self.menu_action_enabled(*action))
+                .unwrap_or_default()
+        };
+        self.select_menu_item(page, index);
+    }
+
+    fn select_menu_item(&mut self, page: Page, index: usize) {
+        if let Some(menu) = &mut self.menu {
+            menu.cancel_menu_activation();
+        }
         self.menu_page = page;
-        self.menu_index = page
-            .actions()
-            .iter()
-            .position(|action| self.menu_action_enabled(*action))
-            .unwrap_or_default();
+        self.menu_index = index;
         self.scroll_to_menu_selection();
     }
 
     fn scroll_to_menu_selection(&self) {
-        if let Some(row) = self
+        if self.menu_page == Page::Sessions {
+            self.menu_scroll.scroll_to_item(self.menu_index);
+        } else if let Some(row) = self
             .menu_rows()
             .position(|(index, _)| index == self.menu_index)
         {
-            // The display summary is the first scrollable child on that page.
-            self.menu_scroll
-                .scroll_to_item(row + usize::from(self.menu_page == Page::Display));
+            // Windowed display has a separate summary above the choices.
+            self.menu_scroll.scroll_to_item(
+                row + usize::from(self.menu_page == Page::Display && !self.fullscreen),
+            );
         }
+    }
+
+    fn back_to_actions(&mut self, cx: &mut Context<Self>) {
+        let parent_item = if self.menu_page == Page::Display {
+            Action::Display
+        } else {
+            Action::ConnectionInfo
+        };
+        let index = Page::Actions
+            .actions(self.fullscreen)
+            .iter()
+            .position(|item| *item == parent_item)
+            .unwrap_or_default();
+        self.select_menu_item(Page::Actions, index);
+        cx.notify();
     }
 
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -284,7 +388,12 @@ impl RdpView {
 
     fn menu_action_enabled(&self, action: Action) -> bool {
         match action {
-            Action::SendFiles | Action::SendFolders => {
+            Action::Display | Action::ToolbarMetrics => self.fullscreen,
+            Action::Release => {
+                self.fullscreen && self.menu.as_ref().is_some_and(|menu| menu.resume.is_some())
+            }
+            Action::Back => self.menu_trigger() == Some(Page::Actions),
+            Action::SendFiles => {
                 self.state == State::Connected
                     && self.config.clipboard
                     && self.config.clipboard_files
@@ -322,18 +431,33 @@ impl RdpView {
         {
             return;
         }
-        if matches!(action, Action::ConnectionInfo) {
-            self.menu_page = Page::ConnectionInfo;
-            self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if matches!(action, Action::Display | Action::ConnectionInfo) {
+            let page = if action == Action::Display {
+                Page::Display
+            } else {
+                Page::ConnectionInfo
+            };
+            self.open_menu_page(page, cx);
+            cx.notify();
+            return;
+        }
+        if action == Action::Back {
+            self.back_to_actions(cx);
+            return;
+        }
+        if action == Action::ToolbarMetrics {
+            self.toolbar_metrics = !self.toolbar_metrics;
+            self.display_changed(cx);
             cx.notify();
             return;
         }
         let restore = !matches!(
             action,
-            Action::SendFiles | Action::SendFolders | Action::Disconnect
+            Action::SendFiles | Action::Disconnect | Action::Release
         );
         self.return_from_menu(restore, window, cx);
         match action {
+            Action::Release => self.release_control(cx),
             Action::Dynamic | Action::Fit | Action::Actual => {
                 if self.zoom == Zoom::Dynamic
                     && !matches!(action, Action::Dynamic)
@@ -357,8 +481,7 @@ impl RdpView {
                 self.request_resize(cx);
             }
             Action::SendClipboard => self.send_clipboard(window, cx),
-            Action::SendFiles => self.choose_files(false, cx),
-            Action::SendFolders => self.choose_files(true, cx),
+            Action::SendFiles => self.choose_files(window, cx),
             Action::CancelFiles => self.cancel_file_transfer(cx),
             Action::CopyRemote => self.copy_clipboard(cx),
             Action::MuteAudio => self.toggle_audio_mute(cx),
@@ -369,7 +492,9 @@ impl RdpView {
                 }
             }
             Action::SecureAttention => self.send_secure_attention(cx),
-            Action::ConnectionInfo => return,
+            Action::Back | Action::ToolbarMetrics | Action::Display | Action::ConnectionInfo => {
+                return;
+            }
             Action::KeyboardHelp => {
                 self.notice = Some(i18n_key::RDP_CONTROL_CLIPBOARD_HELP);
             }
@@ -405,18 +530,26 @@ impl RdpView {
         }
         // Commit on key-up so holding the menu key cannot type into the desktop
         // or activate the parent menu after leaving the information page.
+        let nested = self.menu_page != menu.trigger;
         let activate = matches!(key, "escape" | "enter" | "return" | "space")
-            || (self.menu_page == Page::ConnectionInfo && matches!(key, "left" | "backspace"));
+            || (nested && matches!(key, "left" | "backspace"))
+            || (key == "right"
+                && matches!(
+                    self.menu_page.actions(self.fullscreen).get(self.menu_index),
+                    Some(Action::Display | Action::ConnectionInfo)
+                ));
         if menu.pressed_key.is_none() && activate && !event.is_held {
             menu.pressed_key = Some(key.to_owned());
-        } else if menu.pressed_key.is_none() && !activate && self.menu_page != Page::ConnectionInfo
-        {
-            let enabled: Vec<_> = self
-                .menu_page
-                .actions()
-                .iter()
-                .map(|action| self.menu_action_enabled(*action))
-                .collect();
+        } else if menu.pressed_key.is_none() && !activate {
+            let enabled: Vec<_> = if self.menu_page == Page::Sessions {
+                vec![true; self.session_rows()]
+            } else {
+                self.menu_page
+                    .actions(self.fullscreen)
+                    .iter()
+                    .map(|action| self.menu_action_enabled(*action))
+                    .collect()
+            };
             if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
                 self.menu_index = index;
                 self.scroll_to_menu_selection();
@@ -447,16 +580,16 @@ impl RdpView {
             && window.is_window_active()
             && self.menu_focus.is_focused(window)
         {
-            if self.menu_page == Page::ConnectionInfo {
-                self.menu_page = Page::Actions;
-                self.scroll_to_menu_selection();
-                cx.notify();
+            if matches!(key.as_str(), "escape" | "left" | "backspace")
+                && self.menu_page != menu.trigger
+            {
+                self.back_to_actions(cx);
             } else if key == "escape" {
-                if menu.from_toolbar && self.fullscreen {
-                    let trigger = if self.menu_page == Page::Display {
-                        fullscreen::ToolbarButton::Display
-                    } else {
-                        fullscreen::ToolbarButton::Actions
+                if self.fullscreen && (menu.from_toolbar || menu.trigger == Page::ConnectionInfo) {
+                    let trigger = match menu.trigger {
+                        Page::Sessions => fullscreen::ToolbarButton::Session,
+                        Page::ConnectionInfo => fullscreen::ToolbarButton::Metrics,
+                        _ => fullscreen::ToolbarButton::Actions,
                     };
                     self.toolbar_focus.resume_remote =
                         self.dismiss_menu(cx).and_then(|menu| menu.resume);
@@ -464,7 +597,11 @@ impl RdpView {
                 } else {
                     self.close_menu(window, cx);
                 }
-            } else if let Some(&action) = self.menu_page.actions().get(self.menu_index) {
+            } else if self.menu_page == Page::Sessions {
+                self.activate_session_row(self.menu_index, window, cx);
+            } else if let Some(&action) =
+                self.menu_page.actions(self.fullscreen).get(self.menu_index)
+            {
                 self.run_menu_action(action, window, cx);
             }
         }
@@ -474,7 +611,7 @@ impl RdpView {
     }
 
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.menu.as_ref()?;
+        let trigger = self.menu_trigger()?;
         let mut popup = div()
             .id(("rdp-actions-popup", self.index))
             .py(px(4.))
@@ -495,18 +632,21 @@ impl RdpView {
                 .on_mouse_down(button, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
         }
-        if self.menu_page != Page::ConnectionInfo {
-            if self.menu_page == Page::Display {
-                popup = popup.child(
-                    div()
-                        .p(px(10.))
-                        .text_size(px(11.))
-                        .text_color(rgb(ui::colors().muted))
-                        .child(self.display_details()),
-                );
+        if self.menu_page == Page::Sessions {
+            popup = self.render_session_rows(popup, cx);
+        } else {
+            if self.menu_page == Page::Display && !self.fullscreen {
+                popup = popup.child(self.display_summary());
             }
             for (index, action) in self.menu_rows() {
                 let (label, icon) = match action {
+                    Action::Display => (self.display_label(), Icon::Desktop),
+                    Action::Release => (i18n_key::RDP_RELEASE_KEYBOARD_CONTROL, Icon::Key),
+                    Action::Back if self.menu_page == Page::ConnectionInfo => {
+                        (i18n_key::RDP_CONNECTION_INFORMATION, Icon::ChevronLeft)
+                    }
+                    Action::Back => (self.display_label(), Icon::ChevronLeft),
+                    Action::ToolbarMetrics => (i18n_key::RDP_SHOW_TOOLBAR_METRICS, Icon::Check),
                     Action::Dynamic => (
                         i18n_key::RDP_DISPLAY_DYNAMIC,
                         if self.zoom == Zoom::Dynamic {
@@ -533,7 +673,6 @@ impl RdpView {
                     ),
                     Action::SendClipboard => (i18n_key::RDP_SEND_CLIPBOARD, Icon::ChevronUp),
                     Action::SendFiles => (i18n_key::RDP_SEND_FILES, Icon::File),
-                    Action::SendFolders => (i18n_key::RDP_SEND_FOLDERS, Icon::Folder),
                     Action::CancelFiles => (i18n_key::RDP_CANCEL_FILE_TRANSFER, Icon::Close),
                     Action::CopyRemote => (i18n_key::RDP_COPY_FROM_REMOTE, Icon::ChevronDown),
                     Action::MuteAudio => (i18n_key::RDP_MUTE_REMOTE_AUDIO, Icon::Check),
@@ -594,7 +733,9 @@ impl RdpView {
                         .child(
                             ui::icon(icon)
                                 .when(
-                                    matches!(action, Action::MuteAudio) && !self.audio_muted,
+                                    (action == Action::MuteAudio && !self.audio_muted)
+                                        || (action == Action::ToolbarMetrics
+                                            && !self.toolbar_metrics),
                                     |icon| icon.opacity(0.),
                                 )
                                 .text_color(rgb(if enabled {
@@ -604,16 +745,24 @@ impl RdpView {
                                 })),
                         )
                         .child(div().flex_1().min_w_0().truncate().child(tr(label)))
+                        .when(
+                            matches!(action, Action::Display | Action::ConnectionInfo),
+                            |item| item.child(ui::icon(Icon::ChevronRight)),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.run_menu_action(action, window, cx);
                         })),
                 );
             }
-        } else {
-            popup = popup.child(self.connection_information(cx));
+            if self.menu_page == Page::ConnectionInfo {
+                popup = popup.child(self.connection_information());
+            }
+            if self.menu_page == Page::Display && self.fullscreen {
+                popup = popup.child(self.display_summary());
+            }
         }
         let entity = cx.entity();
-        let index = self.menu_page.button_index();
+        let index = trigger.button_index();
         let scroll = self.menu_scroll.clone();
         // The buttons have already been laid out in this frame, including any
         // drag or resize. Use the same coordinates for paint and hit testing.
@@ -621,7 +770,7 @@ impl RdpView {
             canvas(
                 move |pane, window, cx| {
                     let button = entity.read(cx).menu_anchors[index]?;
-                    let bounds = popup_bounds(pane, button);
+                    let bounds = popup_bounds(trigger, pane, button);
                     let mut popup = ui::scrollable(
                         popup.w(bounds.size.width).max_h(bounds.size.height),
                         Some(scroll),
@@ -679,12 +828,25 @@ impl RdpView {
         Some(backdrop.into_any_element())
     }
 
-    fn connection_information(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn connection_information(&self) -> impl IntoElement + use<> {
         let depth = self.negotiated_color_depth.map_or_else(
             || "—".to_owned(),
             |depth| rustterm::trf!(i18n_key::RDP_DEPTH_BIT, depth = depth),
         );
-        let mut rows = vec![
+        let mut rows = Vec::new();
+        if self.config.remote_app.is_none() {
+            rows.extend([
+                (
+                    i18n_key::RDP_QUALITY_NETWORK_RTT,
+                    self.live_metrics.rtt_detail(),
+                ),
+                (
+                    i18n_key::RDP_QUALITY_DESKTOP_FPS,
+                    self.live_metrics.fps_detail(),
+                ),
+            ]);
+        }
+        rows.extend([
             (
                 i18n_key::RDP_REMOTE_RESOLUTION,
                 self.negotiated_color_depth.map_or_else(
@@ -701,17 +863,9 @@ impl RdpView {
                 i18n_key::RDP_LOCAL_REFRESH_LIMIT,
                 rustterm::trf!(i18n_key::RDP_FPS_FPS_MAXIMUM, fps = self.config.max_fps),
             ),
-        ];
+        ]);
         if self.config.remote_app.is_none() {
             rows.extend([
-                (
-                    i18n_key::RDP_QUALITY_NETWORK_RTT,
-                    self.live_metrics.rtt_label(),
-                ),
-                (
-                    i18n_key::RDP_QUALITY_DESKTOP_FPS,
-                    self.live_metrics.fps_label(),
-                ),
                 (
                     i18n_key::RDP_QUALITY_FRAME_P95,
                     cadence::Readout::gap_label(self.live_metrics.p95),
@@ -750,31 +904,18 @@ impl RdpView {
             .flex_col()
             .gap(px(12.))
             .p(px(10.))
-            .child(
-                div()
-                    .id(("rdp-info-back", self.index))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .text_color(rgb(ui::colors().text))
-                    .child(ui::icon(Icon::ChevronLeft))
-                    .child(tr(i18n_key::RDP_CONNECTION_INFORMATION))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_page = Page::Actions;
-                        this.scroll_to_menu_selection();
-                        cx.notify();
-                    })),
-            )
             .children(rows.into_iter().map(|(label, value)| {
+                let value = gpui::StyledText::new(value);
+                let cell = div().text_color(rgb(ui::colors().text));
+                #[cfg(all(test, not(windows)))]
+                let cell = interaction_tests::observe_metric(cell, label, &value);
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(3.))
                     .text_size(px(11.))
                     .child(div().text_color(rgb(ui::colors().muted)).child(tr(label)))
-                    .child(div().text_color(rgb(ui::colors().text)).child(value))
+                    .child(cell.child(value))
             }))
     }
 }
@@ -796,13 +937,17 @@ mod tests {
             )
         };
         for (right, expected_left) in [(520., 220.), (648., 348.), (70., 4.), (999., 696.)] {
-            let popup = popup_bounds(pane, button(right, pane));
+            let popup = popup_bounds(Page::Actions, pane, button(right, pane));
             assert_eq!(popup.left(), px(expected_left));
             assert_eq!(popup.top(), px(ui::PANE_HEADER_HEIGHT));
             assert_eq!(popup.size.width, px(300.));
         }
+        for (right, expected_left) in [(520., 496.), (648., 624.), (999., 696.)] {
+            let popup = popup_bounds(Page::Sessions, pane, button(right, pane));
+            assert_eq!(popup.left(), px(expected_left));
+        }
         let narrow = Bounds::new(pane.origin, gpui::size(px(160.), px(50.)));
-        let popup = popup_bounds(narrow, button(120., narrow));
+        let popup = popup_bounds(Page::Actions, narrow, button(120., narrow));
         assert_eq!(popup.left(), px(4.));
         assert_eq!(popup.right(), px(156.));
         assert!(popup.bottom() <= narrow.size.height);
@@ -812,7 +957,7 @@ mod tests {
     fn action_menu_only_shows_cancel_while_files_can_be_cancelled() {
         let cancel = |can_cancel| {
             Page::Actions
-                .rows(can_cancel)
+                .rows(false, can_cancel)
                 .position(|(_, action)| matches!(action, Action::CancelFiles))
         };
         assert!(cancel(true).is_some());
@@ -820,7 +965,7 @@ mod tests {
 
         let copy = |can_cancel| {
             Page::Actions
-                .rows(can_cancel)
+                .rows(false, can_cancel)
                 .enumerate()
                 .find_map(|(row, (selection, action))| {
                     matches!(action, Action::CopyRemote).then_some((row, selection))
@@ -833,10 +978,10 @@ mod tests {
 
     #[test]
     fn only_display_choices_have_explanatory_tooltips() {
-        for action in Page::Actions.actions() {
+        for action in Page::Actions.actions(true) {
             assert_eq!(action.help(), None);
         }
-        for action in Page::Display.actions() {
+        for action in Page::Display.actions(false) {
             assert!(action.help().is_some());
         }
     }

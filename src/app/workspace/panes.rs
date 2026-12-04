@@ -23,6 +23,74 @@ enum ReconnectFocus {
 }
 
 impl Workspace {
+    pub(super) fn sync_desktop_sessions(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Pane::Rdp(current)) = self.panes.get(&self.focused) else {
+            return;
+        };
+        let desktops = || {
+            self.tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .filter_map(|id| match self.panes.get(&id) {
+                    Some(Pane::Rdp(view)) if view.read(cx).has_desktop() => Some(view),
+                    _ => None,
+                })
+        };
+        if current
+            .read(cx)
+            .desktop_instances()
+            .eq(desktops().map(Entity::entity_id))
+        {
+            return;
+        }
+        let sessions = desktops()
+            .map(|view| view.read(cx).desktop_session(view.entity_id()))
+            .collect();
+        current.update(cx, |view, cx| {
+            view.set_desktop_sessions(sessions, window, cx)
+        });
+    }
+
+    fn switch_fullscreen_desktop(
+        &mut self,
+        from: gpui::EntityId,
+        to: gpui::EntityId,
+        lock_epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_fullscreen()
+            || !window.is_window_active()
+            || self.modal.is_some()
+            || self.palette.open
+            || self.authentication.read(cx).is_active()
+            || self.window_state.prompts.is_busy()
+            || self.window_state.prompts.lock_epoch() != lock_epoch
+        {
+            return;
+        }
+        let Some(Pane::Rdp(source)) = self.panes.get(&self.focused) else {
+            return;
+        };
+        if source.entity_id() != from || !source.read(cx).has_desktop() || from == to {
+            return;
+        }
+        let Some((destination, target)) = self.panes.iter().find_map(|(&id, pane)| match pane {
+            Pane::Rdp(view) if view.entity_id() == to && view.read(cx).has_desktop() => {
+                Some((id, view))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let fraction = source.read(cx).fullscreen_bar_position();
+        target.update(cx, |view, cx| {
+            view.set_fullscreen_bar_position(fraction, cx)
+        });
+        self.immersive_rdp = Some(destination);
+        self.focus_pane(destination, window, cx);
+    }
+
     pub(super) fn pane_display_name(&self, id: usize) -> Option<String> {
         let profile = self.pane_profiles.get(&id)?;
         Some(self.session_names.name(id, &profile.name))
@@ -75,7 +143,8 @@ impl Workspace {
             .flatten()
     }
     pub(super) fn bind_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(files) = self.files.get(&self.focused) {
+        let previous = self.files.get(&self.focused);
+        if let Some(files) = previous.filter(|files| files.read(cx).is_connected()) {
             self.sync_file_directory(self.focused, files, cx);
             cx.notify();
             return;
@@ -87,49 +156,61 @@ impl Workspace {
             cx.notify();
             return;
         };
+        let last_browsed = previous
+            .and_then(|files| files.read(cx).last_browsed_directory())
+            .map(str::to_owned);
+        let refocus = previous.is_some_and(|files| files.read(cx).owns_focus(window, cx));
         let files = cx.new(|cx| {
             FileTransferView::new(
                 client,
                 pane.clone(),
+                last_browsed,
                 self.window_state.prompts.clone(),
                 window,
                 cx,
             )
         });
         let pane_id = self.focused;
-        let subscription = cx.subscribe_in(&files, window, move |this, _, event, window, cx| {
-            if matches!(event, FileTransferEvent::ToggleFollow) {
-                if this.focused == pane_id && this.dock_tool == Some(SessionTool::Files) {
-                    this.follow_terminal_directory(window, cx);
+        if refocus {
+            files.read(cx).focus(window, cx);
+        }
+        let subscription =
+            cx.subscribe_in(&files, window, move |this, source, event, window, cx| {
+                if this.files.get(&pane_id) != Some(source) {
+                    return;
                 }
-                return;
-            }
-            if matches!(event, FileTransferEvent::Updated) {
-                cx.notify();
-                return;
-            }
-            if matches!(event, FileTransferEvent::Hide) && this.focused == pane_id {
-                this.close_utility_panel(window, cx);
-                return;
-            }
-            if matches!(event, FileTransferEvent::Close) {
-                this.files.remove(&pane_id);
-                this.files_subscriptions.remove(&pane_id);
-                if this.tools.get(&pane_id) == Some(&SessionTool::Files) {
-                    this.tools.remove(&pane_id);
-                }
-                if this.focused == pane_id && this.dock_tool == Some(SessionTool::Files) {
-                    this.close_utility_panel(window, cx);
-                } else if this.focused == pane_id {
-                    if !this.utility_is_open() {
-                        this.utility_overlay = false;
+                if matches!(event, FileTransferEvent::ToggleFollow) {
+                    if this.focused == pane_id && this.dock_tool == Some(SessionTool::Files) {
+                        this.follow_terminal_directory(window, cx);
                     }
-                    this.sync_visibility(cx);
-                    this.restore_focus(window, cx);
+                    return;
                 }
-                cx.notify();
-            }
-        });
+                if matches!(event, FileTransferEvent::Updated) {
+                    cx.notify();
+                    return;
+                }
+                if matches!(event, FileTransferEvent::Hide) && this.focused == pane_id {
+                    this.close_utility_panel(window, cx);
+                    return;
+                }
+                if matches!(event, FileTransferEvent::Close) {
+                    this.files.remove(&pane_id);
+                    this.files_subscriptions.remove(&pane_id);
+                    if this.tools.get(&pane_id) == Some(&SessionTool::Files) {
+                        this.tools.remove(&pane_id);
+                    }
+                    if this.focused == pane_id && this.dock_tool == Some(SessionTool::Files) {
+                        this.close_utility_panel(window, cx);
+                    } else if this.focused == pane_id {
+                        if !this.utility_is_open() {
+                            this.utility_overlay = false;
+                        }
+                        this.sync_visibility(cx);
+                        this.restore_focus(window, cx);
+                    }
+                    cx.notify();
+                }
+            });
         self.files_subscriptions.insert(pane_id, subscription);
         self.files.insert(pane_id, files);
         cx.notify();
@@ -288,16 +369,20 @@ impl Workspace {
             };
             if let Some(Pane::Terminal(pane)) = self.panes.get(&id) {
                 let refocus = self.reconnect_focus(id, window, cx);
-                let directory = self.pane_profiles.get(&id).and_then(|previous| {
+                let same_target = self.pane_profiles.get(&id).is_some_and(|previous| {
                     same_ssh_target(&previous.connection, &profile.connection)
-                        .then(|| pane.read(cx).reconnect_directory())
-                        .flatten()
                 });
-                // Reuse an existing terminal so its history and preferences survive.
-                self.files.remove(&id);
-                self.files_subscriptions.remove(&id);
-                if self.tools.get(&id) == Some(&SessionTool::Files) {
-                    self.tools.remove(&id);
+                let directory = same_target
+                    .then(|| pane.read(cx).reconnect_directory())
+                    .flatten();
+                // Keep the disconnected browser until the new SSH transport can provide SFTP.
+                // A different route or login must start with a fresh browser.
+                if !same_target {
+                    self.files.remove(&id);
+                    self.files_subscriptions.remove(&id);
+                    if self.tools.get(&id) == Some(&SessionTool::Files) {
+                        self.tools.remove(&id);
+                    }
                 }
                 pane.update(cx, |pane, cx| {
                     pane.reconnect(session, cx);
@@ -782,6 +867,12 @@ impl Workspace {
             }
             PaneEvent::Split(axis) => self.split(*axis, window, cx),
             PaneEvent::Zoom => self.toggle_zoom(window, cx),
+            PaneEvent::MinimizeWindow => window.minimize_window(),
+            PaneEvent::SwitchDesktop {
+                from,
+                to,
+                lock_epoch,
+            } => self.switch_fullscreen_desktop(*from, *to, *lock_epoch, window, cx),
             PaneEvent::Files => self.toggle_tool(SessionTool::Files, window, cx),
             PaneEvent::Commands => self.toggle_tool(SessionTool::Commands, window, cx),
             PaneEvent::Docker => self.toggle_tool(SessionTool::Docker, window, cx),
@@ -1012,6 +1103,140 @@ pub(super) fn same_ssh_target(previous: &Connection, next: &Connection) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn fullscreen_switches_existing_desktops_and_ignores_replaced_or_locked_targets(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::Startup;
+        use rustterm::config::{AppConfig, AppPaths, ConfigLock, RdpConfig, Secret};
+
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(directory.path().join("config"))).unwrap();
+        let lock = ConfigLock::acquire(&paths.config).unwrap();
+        let initial = Profile::local(
+            "Local",
+            LocalConfig {
+                shell: "/bin/true".into(),
+                ..Default::default()
+            },
+        );
+        let (workspace, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(
+                AppConfig::default(),
+                paths,
+                lock,
+                Startup {
+                    profile: initial,
+                    panes: 1,
+                    restore: false,
+                    exit_update: Default::default(),
+                },
+                window,
+                cx,
+            )
+        });
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let open = |username: &str, replace, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    let config = RdpConfig {
+                        host: "127.0.0.1".into(),
+                        port: listener.local_addr().unwrap().port(),
+                        username: username.into(),
+                        ..Default::default()
+                    };
+                    this.add_rdp(
+                        Profile::rdp("Desktop", config.clone()),
+                        RdpLaunch {
+                            config,
+                            ssh: None,
+                            view: None,
+                            secret: Secret::new(String::new()),
+                        },
+                        replace,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let pane = replace.unwrap_or(this.focused);
+                    let Pane::Rdp(view) = &this.panes[&pane] else {
+                        panic!("expected desktop")
+                    };
+                    (pane, view.clone())
+                })
+            })
+        };
+        cx.update(|window, _| window.activate_window());
+        let (first_pane, first) = open("first", None, cx);
+        let (second_pane, second) = open("second", None, cx);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            second.update(cx, |view, cx| view.set_fullscreen_bar_position(0.25, cx));
+            workspace.update(cx, |_, cx| cx.notify());
+        });
+        let title = cx.debug_bounds("rdp-session-title").unwrap().center();
+        let modifiers = gpui::Modifiers::default();
+        let destination = title + gpui::point(gpui::px(60.), gpui::px(0.));
+        cx.simulate_mouse_down(title, gpui::MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(destination, gpui::MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(destination, gpui::MouseButton::Left, modifiers);
+        assert!(cx.debug_bounds("rdp-session-list").is_none());
+        let position = cx.update(|_, cx| second.read(cx).fullscreen_bar_position());
+        assert!(position > 0.25);
+        let title = cx.debug_bounds("rdp-session-title").unwrap().center();
+        cx.simulate_click(title, modifiers);
+        assert!(cx.debug_bounds("rdp-session-list").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+        });
+        cx.update(|window, cx| assert!(second.read(cx).focus_handle().is_focused(window)));
+        cx.simulate_keystrokes("ctrl-alt-home enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert!(cx.debug_bounds("rdp-session-list").is_some());
+        cx.simulate_keystrokes("up enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.focused, first_pane);
+            assert_eq!(ws.visible_ids(), [first_pane]);
+            assert!(window.is_fullscreen());
+            assert_eq!(first.read(cx).fullscreen_bar_position(), position);
+        });
+
+        let title = cx.debug_bounds("rdp-session-title").unwrap().center();
+        cx.simulate_click(title, modifiers);
+        let list = cx.debug_bounds("rdp-session-list").unwrap();
+        cx.simulate_click(
+            gpui::point(list.center().x, list.bottom() - gpui::px(20.)),
+            modifiers,
+        );
+        cx.update(|_, cx| assert_eq!(workspace.read(cx).focused, second_pane));
+
+        let (_, replacement) = open("replacement", Some(first_pane), cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let switch = |target: &Entity<RdpView>| PaneEvent::SwitchDesktop {
+                    from: second.entity_id(),
+                    to: target.entity_id(),
+                    lock_epoch: ws.window_state.prompts.lock_epoch(),
+                };
+                let stale = switch(&first);
+                let valid = switch(&replacement);
+                ws.pane_event(&stale, window, cx);
+                assert_eq!(ws.focused, second_pane);
+                ws.lock_screen.locked = true;
+                ws.pane_event(&valid, window, cx);
+                assert_eq!(ws.focused, second_pane);
+            })
+        });
+    }
 
     #[test]
     fn quick_open_explains_the_same_action_that_enter_will_perform() {

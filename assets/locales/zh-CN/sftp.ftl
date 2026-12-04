@@ -16,6 +16,8 @@ sftp-could-not-preview-file-error = 无法预览文件：{ $error }
 
 sftp-could-not-read-directory-error = 读取目录失败：{ $error }
 
+sftp-previous-directory-unavailable = 无法重新打开上次浏览的目录（{ $path }）。
+
 sftp-could-not-rename-item-error = 重命名失败：{ $error }
 
 sftp-delete-selected-confirmation = 删除选中的 { $count } 项？

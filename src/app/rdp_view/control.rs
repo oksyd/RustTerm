@@ -50,20 +50,19 @@ impl RdpView {
             && self
                 .toolbar_position
                 .visible_controls_contain(event.position);
-        if (!self.fullscreen || on_bar)
-            && self
-                .menu_anchors
-                .iter()
-                .flatten()
-                .any(|bounds| !bounds.is_empty() && bounds.contains(&event.position))
+        // Fullscreen controls decide when to release or resume remote input.
+        // The pin and the drag handle must work even above a letterboxed desktop.
+        if on_bar
+            || (!self.fullscreen
+                && self
+                    .menu_anchors
+                    .iter()
+                    .flatten()
+                    .any(|bounds| !bounds.is_empty() && bounds.contains(&event.position)))
         {
             return event.button == gpui::MouseButton::Left;
         }
         self.contains_desktop(event.position)
-            || (on_bar
-                && self
-                    .toolbar_position
-                    .drag_handle_hit(event.position, event.button))
     }
 
     pub fn release_control(&mut self, cx: &mut Context<Self>) {

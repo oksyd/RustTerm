@@ -59,6 +59,12 @@ pub enum PaneEvent {
     Docker,
     Ports,
     Zoom,
+    MinimizeWindow,
+    SwitchDesktop {
+        from: gpui::EntityId,
+        to: gpui::EntityId,
+        lock_epoch: u64,
+    },
     Activity,
     CommandFinished {
         index: usize,

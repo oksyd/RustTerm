@@ -1,10 +1,53 @@
 use super::*;
 use std::net::{Ipv4Addr, TcpListener};
+use std::time::Instant;
 
 pub(super) struct TestConnection {
     handle: rustterm::rdp::RdpHandle,
+    pub(super) frames: watch::Sender<Option<Arc<RdpFrame>>>,
     _server: TcpListener,
     _directory: tempfile::TempDir,
+}
+
+impl TestConnection {
+    pub(super) fn paint_frame(
+        &self,
+        view: &gpui::Entity<RdpView>,
+        cx: &mut gpui::VisualTestContext,
+        sequence: u64,
+        shade: u8,
+    ) {
+        self.frames.send_replace(Some(desktop_frame(
+            sequence,
+            shade,
+            cx.background_executor.now(),
+        )));
+        view.update(&mut cx.cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+}
+
+fn desktop_frame(sequence: u64, shade: u8, published_at: Instant) -> Arc<RdpFrame> {
+    // Keep it textured so native-scale painting exercises the atlas and texture reuse.
+    let mut pixels = [shade, 0, 0, 255].repeat(128 * 96);
+    pixels[1] = 99;
+    Arc::new(RdpFrame {
+        sequence,
+        published_at,
+        width: 128,
+        height: 96,
+        bits_per_pixel: 32,
+        tiles: vec![Arc::new(rustterm::rdp::RdpTile {
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 96,
+            pixels,
+        })],
+        remote_windows: vec![],
+        acknowledgement: None,
+        hide_local_pointer: false,
+    })
 }
 
 impl Drop for TestConnection {
@@ -34,23 +77,7 @@ pub(super) fn connected_desktop(
     let directory = tempfile::tempdir().unwrap();
     let paths = rustterm::config::AppPaths::discover(Some(directory.path().into())).unwrap();
     let (published, frames) = watch::channel(None);
-    published.send_replace(Some(Arc::new(RdpFrame {
-        sequence: 1,
-        published_at: std::time::Instant::now(),
-        width: 128,
-        height: 96,
-        bits_per_pixel: 32,
-        tiles: vec![Arc::new(rustterm::rdp::RdpTile {
-            x: 0,
-            y: 0,
-            width: 128,
-            height: 96,
-            pixels: vec![255; 128 * 96 * 4],
-        })],
-        remote_windows: vec![],
-        acknowledgement: None,
-        hide_local_pointer: false,
-    })));
+    published.send_replace(Some(desktop_frame(1, 255, app.background_executor.now())));
     let (view, cx) = app.add_window_view(|window, cx| {
         let launch = RdpLaunch {
             config,
@@ -81,6 +108,7 @@ pub(super) fn connected_desktop(
         cx,
         TestConnection {
             handle,
+            frames: published,
             _server: server,
             _directory: directory,
         },

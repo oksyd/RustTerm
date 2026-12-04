@@ -360,11 +360,12 @@ impl Picker {
         let label = match self.purpose {
             Purpose::UploadFiles => rustterm::trf!(key::PICKER_UPLOAD_FILES, count = count),
             Purpose::UploadItems => rustterm::trf!(key::PICKER_UPLOAD_ITEMS, count = count),
+            Purpose::CopyToRemoteClipboard => tr(key::COMMON_COPY).into(),
             Purpose::DownloadDirectory => tr(key::PICKER_SELECT_FOLDER).into(),
             Purpose::SaveFile(_) => tr(key::COMMON_SAVE).into(),
         };
         let enabled = self.can_accept(cx);
-        let info = if self.purpose.upload() && count != 0 {
+        let info = if self.purpose.selects_sources() && count != 0 {
             self.directory
                 .as_ref()
                 .and_then(|dir| dir.selected_size())

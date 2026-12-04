@@ -1167,6 +1167,7 @@ fn rdp_view_preferences_round_trip_separately_from_connection_settings() {
         mode: RdpViewMode::Actual,
         pan: (32768, 65535),
         toolbar_pinned: true,
+        toolbar_metrics: true,
     };
     config.rdp_views.insert(id, view);
     let encoded = toml::to_string(&config).unwrap();
@@ -1174,6 +1175,20 @@ fn rdp_view_preferences_round_trip_separately_from_connection_settings() {
     assert_eq!(decoded.rdp_views[&id], view);
     let older: AppConfig = toml::from_str("schema_version = 1").unwrap();
     assert!(older.rdp_views.is_empty());
+}
+
+#[test]
+fn fullscreen_performance_readout_defaults_on_and_remembers_either_preference() {
+    let old: RdpViewState = toml::from_str("toolbar_pinned = true").unwrap();
+    assert!(old.toolbar_metrics && old.toolbar_pinned);
+    assert!(RdpViewState::default().toolbar_metrics);
+    for enabled in [false, true] {
+        let saved = format!("toolbar_metrics = {enabled}");
+        let view: RdpViewState = toml::from_str(&saved).unwrap();
+        assert_eq!(view.toolbar_metrics, enabled);
+        let encoded = toml::to_string(&view).unwrap();
+        assert_eq!(toml::from_str::<RdpViewState>(&encoded).unwrap(), view);
+    }
 }
 
 #[test]

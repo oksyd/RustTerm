@@ -230,6 +230,9 @@ impl RdpView {
                 return;
             }
             RdpEvent::Connecting => {
+                self.stale_desktop = !self.images.is_empty();
+                self.image_acknowledgement = None;
+                self.invalidate_frame_acknowledgements();
                 self.suspend_metrics();
                 self.cadence = Default::default();
                 self.quality = None;
@@ -587,6 +590,36 @@ fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_redirected_desktop_counts_new_paints_when_the_first_texture_matches_the_preview(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, session) = super::super::test_support::connected_desktop(app);
+        view.update(&mut cx.cx, |view, _| view.zoom = Zoom::Actual);
+        let fps = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                view.read(cx)
+                    .cadence
+                    .read(cx.background_executor().now(), None)
+                    .fps
+            })
+        };
+        session.paint_frame(&view, cx, 95, 10);
+        session.frames.send_replace(None);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.handle_event(RdpEvent::Connecting, window, cx);
+                view.handle_event(RdpEvent::Connected, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(fps(cx), None, "the previous desktop is only a preview");
+        session.paint_frame(&view, cx, 1, 10);
+        session.paint_frame(&view, cx, 2, 30);
+        assert_eq!(fps(cx), Some(2));
+    }
 
     #[test]
     fn manual_reconnect_requests_a_fresh_password_after_a_rejected_logon() {

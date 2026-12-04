@@ -199,7 +199,7 @@ icons! {
     Pulse => "pulse",
     Container => "container",
     Pin => "pin",
-    Unpin => "unpin",
+    PinFilled => "pin-filled",
 }
 
 impl Icon {

@@ -21,11 +21,33 @@ fn edit_path(input: &mut TextInput, cx: &mut Context<TextInput>) {
 
 enum ListingTarget {
     Directory { selected: Option<String> },
+    Reconnect,
     EnterDirectory,
     RevealPath,
 }
 
+fn initial_listing<'a>(
+    followed: Option<&'a str>,
+    last_browsed: Option<&'a str>,
+) -> (&'a str, ListingTarget) {
+    match (followed, last_browsed) {
+        (None, Some(path)) => (path, ListingTarget::Reconnect),
+        (followed, _) => (
+            followed.unwrap_or("."),
+            ListingTarget::Directory { selected: None },
+        ),
+    }
+}
+
 impl FileTransferView {
+    pub(super) fn open_initial_directory(&mut self, cx: &mut Context<Self>) {
+        let (path, target) = initial_listing(
+            self.followed_directory.as_deref(),
+            self.last_browsed_directory(),
+        );
+        self.navigate_requested(path.to_owned(), target, cx);
+    }
+
     pub(super) fn editing_path(&self, cx: &App) -> bool {
         !self.path_input.read(cx).is_read_only()
     }
@@ -111,7 +133,7 @@ impl FileTransferView {
         self.pending_directory = None;
         self.preview = None;
         self.cancel_path_edit(cx);
-        self.load_directory(requested, target, cx);
+        self.load_directory(resolve_path(&self.directory, &requested), target, cx);
     }
 
     pub(super) fn refresh_directory(&mut self, cx: &mut Context<Self>) {
@@ -147,8 +169,9 @@ impl FileTransferView {
         self.error = None;
         self.notice = None;
         let client = self.client.clone();
-        let path = resolve_path(&self.directory, &requested);
         let entering = matches!(target, ListingTarget::EnterDirectory);
+        let restoring = matches!(target, ListingTarget::Reconnect);
+        let path = requested.clone();
         let task = cx.background_executor().spawn(async move {
             let resolved = client.canonicalize(&path).await?;
             let (directory, selected) = match target {
@@ -166,7 +189,9 @@ impl FileTransferView {
                     )
                 }
                 ListingTarget::Directory { selected } => (resolved, selected),
-                ListingTarget::RevealPath | ListingTarget::EnterDirectory => (resolved, None),
+                ListingTarget::Reconnect
+                | ListingTarget::RevealPath
+                | ListingTarget::EnterDirectory => (resolved, None),
             };
             let entries = client.list_dir(&directory).await?;
             Ok::<_, rustterm::session::SftpError>((directory, entries, selected))
@@ -204,6 +229,20 @@ impl FileTransferView {
                                 .scroll_to_item_strict(index, ScrollStrategy::Center);
                         }
                         this.directory_ready = this.client.is_connected();
+                    }
+                    Err(SftpError::Remote(_) | SftpError::InvalidPath(_))
+                        if restoring && this.client.is_connected() =>
+                    {
+                        this.load_directory(
+                            ".".into(),
+                            ListingTarget::Directory { selected: None },
+                            cx,
+                        );
+                        this.notice = Some(rustterm::i18n::Message::with_arg(
+                            i18n_key::SFTP_PREVIOUS_DIRECTORY_UNAVAILABLE,
+                            "path",
+                            escaped_name(&requested).into_owned(),
+                        ));
                     }
                     Err(error) => {
                         this.error = Some(rustterm::i18n::Message::with_arg(
@@ -432,6 +471,22 @@ impl DirectoryHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_the_file_browser_restores_its_directory_unless_following_the_shell() {
+        assert!(matches!(
+            initial_listing(None, Some("/srv/app logs")),
+            ("/srv/app logs", ListingTarget::Reconnect)
+        ));
+        assert!(matches!(
+            initial_listing(Some("/work"), Some("/srv/logs")),
+            ("/work", ListingTarget::Directory { selected: None })
+        ));
+        assert!(matches!(
+            initial_listing(None, None),
+            (".", ListingTarget::Directory { selected: None })
+        ));
+    }
 
     fn entry(name: &str) -> SftpEntry {
         SftpEntry {

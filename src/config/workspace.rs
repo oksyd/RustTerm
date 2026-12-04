@@ -159,11 +159,23 @@ pub enum RdpViewMode {
     Actual,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdpViewState {
     pub mode: RdpViewMode,
     /// Fraction of available pan travel on each axis, normalized to u16::MAX.
     pub pan: (u16, u16),
     pub toolbar_pinned: bool,
+    pub toolbar_metrics: bool,
+}
+
+impl Default for RdpViewState {
+    fn default() -> Self {
+        Self {
+            mode: RdpViewMode::default(),
+            pan: (0, 0),
+            toolbar_pinned: false,
+            toolbar_metrics: true,
+        }
+    }
 }

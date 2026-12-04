@@ -358,10 +358,14 @@ impl Render for RdpView {
         let fullscreen = window.is_fullscreen();
         let immersive = fullscreen && self.config.remote_app.is_none();
         if self.fullscreen != immersive {
+            if self.menu.is_some() {
+                self.return_from_menu(false, window, cx);
+            }
             if self.toolbar_focus.focused(window).is_some() {
                 self.focus.focus(window);
             }
             self.toolbar_focus.reset_return();
+            self.menu_anchors.fill(None);
             self.fullscreen = immersive;
             self.cancel_toolbar_drag();
             self.toolbar_hovered = false;
@@ -369,12 +373,13 @@ impl Render for RdpView {
             self.hide_fullscreen_bar_later(cx);
             self.request_resize(cx);
         }
+        self.sync_metrics_menu_anchor(window, cx);
         let bar_visible = self.fullscreen
             && (self.toolbar_visible
                 || self.toolbar_pinned
                 || self.menu.is_some()
                 || self.toolbar_focus.focused(window).is_some());
-        self.sync_live_metrics(bar_visible && self.toolbar_position.metrics_fit, cx);
+        self.sync_live_metrics(bar_visible && self.show_toolbar_metrics(window), cx);
         let header = ui::panel_header()
             .min_w_0()
             .when(self.menu.is_some(), |header| {
@@ -393,6 +398,7 @@ impl Render for RdpView {
             .when(self.config.remote_app.is_none(), |header| {
                 header.child(self.render_display_button(cx))
             })
+            .child(self.render_menu_button(cx))
             .when(self.config.remote_app.is_none(), |header| {
                 header.child(
                     ui::icon_button(
@@ -408,6 +414,7 @@ impl Render for RdpView {
                             i18n_key::WORKSPACE_ENTER_FULLSCREEN
                         },
                     )
+                    .debug_selector(|| "rdp-enter-fullscreen".into())
                     .when(fullscreen, |button| button.bg(rgb(ui::colors().selected)))
                     .tab_index(0)
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -425,7 +432,6 @@ impl Render for RdpView {
                     })),
                 )
             })
-            .child(self.render_menu_button(cx))
             .when(self.pane_close_visible, |header| {
                 header.child(
                     ui::icon_button(
@@ -454,7 +460,7 @@ impl Render for RdpView {
                     .on_mouse_down(
                         local,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            if this.toolbar_position.is_dragging() {
+                            if this.toolbar_position.is_pressed() {
                                 window.prevent_default();
                                 cx.stop_propagation();
                                 return;
@@ -595,7 +601,7 @@ impl Render for RdpView {
             .when(!self.fullscreen, |d| d.child(header))
             .child(body)
             .children(self.render_menu_backdrop(cx))
-            .children(self.render_fullscreen_bar(bar_visible, cx))
+            .children(self.render_fullscreen_bar(bar_visible, window, cx))
             .children(self.render_menu(cx))
     }
 }
@@ -626,7 +632,7 @@ impl RdpView {
         cx.defer_in(window, |this, window, cx| {
             let desktop = (this.remote_input_enabled()
                 && !this.toolbar_hovered
-                && !this.toolbar_position.is_dragging()
+                && !this.toolbar_position.is_pressed()
                 && this.hide_local_pointer
                 && !this.images.is_empty())
             .then_some(this.bounds)
@@ -667,10 +673,9 @@ impl RdpView {
             i18n_key::RDP_REMOTE_DESKTOP_ACTIONS,
         )
         .tab_index(0)
-        .when(
-            self.menu.is_some() && self.menu_page != menu::Page::Display,
-            |button| button.bg(rgb(ui::colors().selected)),
-        )
+        .when(self.menu_trigger() == Some(menu::Page::Actions), |button| {
+            button.bg(rgb(ui::colors().selected))
+        })
         .child(self.menu_anchor(menu::Page::Actions, cx))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
@@ -902,7 +907,9 @@ impl RdpView {
             if painted && errors == 0 {
                 if !self.stale_desktop
                     && let Some(revision) = painted_revision
-                    && self.cadence.painted(revision, Instant::now())
+                    && self
+                        .cadence
+                        .painted(revision, cx.background_executor().now())
                 {
                     // GPUI runs this before deciding whether to redraw. A publication
                     // can beat the foreground watcher to that display refresh.
@@ -972,6 +979,13 @@ impl RdpView {
         let native = self.bounds.is_some_and(|bounds| {
             self.native_desktop_pixels(bounds, (frame.width, frame.height), window.scale_factor())
         });
+        if self.stale_desktop {
+            // Reuse the preview's textures, but their revisions belong to the old connection.
+            self.images.sequence = None;
+            for tile in &mut self.images.tiles {
+                tile.revision = frame.sequence;
+            }
+        }
         if let Err(error) = self
             .images
             .update(frame.sequence, &frame.tiles, native, &mut retired)

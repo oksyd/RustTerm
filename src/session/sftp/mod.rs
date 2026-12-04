@@ -20,7 +20,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -145,6 +145,7 @@ pub struct SftpTransferProgress {
     pub state: SftpTransferState,
 }
 struct TransferState {
+    download_location: OnceLock<super::DownloadLocation>,
     progress: Mutex<SftpTransferProgress>,
     cancel: CancellationToken,
 }
@@ -152,6 +153,10 @@ struct TransferState {
 #[derive(Clone)]
 pub struct SftpTransfer(Arc<TransferState>, Option<Arc<workflows::TransferPlan>>);
 impl SftpTransfer {
+    /// The actual published destination, including a conflict rename.
+    pub fn download_location(&self) -> Option<&super::DownloadLocation> {
+        self.0.download_location.get()
+    }
     pub fn progress(&self) -> SftpTransferProgress {
         self.0
             .progress
@@ -409,6 +414,7 @@ impl SftpClient {
             .try_acquire_owned()
             .map_err(|_| SftpError::Busy)?;
         let state = Arc::new(TransferState {
+            download_location: OnceLock::new(),
             progress: Mutex::new(SftpTransferProgress {
                 bytes_done: 0,
                 total_bytes: None,
@@ -441,9 +447,14 @@ impl SftpClient {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
-                        download_file(&connection.raw, &state, &remote, local)
+                        download_file(&connection.raw, &state, &remote, local.clone())
                             .await
-                            .map(|()| SftpTransferOutcome::single(name))
+                            .map(|()| {
+                                state
+                                    .download_location
+                                    .get_or_init(|| super::DownloadLocation::File(local));
+                                SftpTransferOutcome::single(name)
+                            })
                     };
                     connection.shutdown().await;
                     result
@@ -1351,6 +1362,7 @@ mod tests {
 
     fn running_transfer() -> TransferState {
         TransferState {
+            download_location: OnceLock::new(),
             progress: Mutex::new(SftpTransferProgress {
                 bytes_done: 0,
                 total_bytes: None,
@@ -1491,6 +1503,7 @@ mod tests {
     fn dropping_transfer_clone_does_not_cancel() {
         let transfer = SftpTransfer(
             Arc::new(TransferState {
+                download_location: OnceLock::new(),
                 progress: Mutex::new(SftpTransferProgress {
                     bytes_done: 0,
                     total_bytes: None,
@@ -1781,6 +1794,10 @@ mod tests {
             SftpTransferState::Completed(SftpTransferOutcome::single("download".into()))
         );
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        assert_eq!(
+            download.download_location(),
+            Some(&super::super::DownloadLocation::File(target.clone()))
+        );
         let duplicate = client
             .download("/home/test/sub/b".into(), target.clone())
             .unwrap();
@@ -2028,15 +2045,20 @@ mod tests {
                     SftpConflictPolicy::Rename,
                     &client.0,
                 );
+                let state = running_transfer();
                 assert_eq!(
-                    copy.run(&raw, &client.0.stop, &running_transfer())
-                        .await
-                        .unwrap(),
+                    copy.run(&raw, &client.0.stop, &state).await.unwrap(),
                     SftpTransferOutcome::Transferred {
                         name: "more (1).TAR.GZ".into(),
                         files: 1,
                         skipped: 0
                     }
+                );
+                assert_eq!(
+                    state.download_location.get().cloned(),
+                    (!upload).then(|| crate::session::DownloadLocation::File(
+                        destination.join("nested/more (1).TAR.GZ")
+                    ))
                 );
             }
             assert_eq!(
@@ -2055,9 +2077,10 @@ mod tests {
                 SftpConflictPolicy::Skip,
                 &client.0,
             );
+            let state = running_transfer();
             assert_eq!(
                 mixed_download
-                    .run(&raw, &client.0.stop, &running_transfer())
+                    .run(&raw, &client.0.stop, &state)
                     .await
                     .unwrap(),
                 SftpTransferOutcome::Transferred {
@@ -2065,6 +2088,12 @@ mod tests {
                     files: 1,
                     skipped: 2
                 }
+            );
+            assert_eq!(
+                state.download_location.get(),
+                Some(&crate::session::DownloadLocation::Directory(
+                    destination.clone()
+                ))
             );
             assert_eq!(
                 std::fs::read(destination.join("nested/more.TAR.GZ")).unwrap(),
