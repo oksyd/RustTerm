@@ -1,3 +1,8 @@
+## [0.1.24] - 2026-12-04
+
+### 🐛 Bug Fixes
+
+- Ci
 ## [0.1.23] - 2026-12-04
 
 ### 🚀 Features
@@ -8,6 +13,10 @@
 ### 🐛 Bug Fixes
 
 - *(rdp)* Preserve fullscreen drags and restore input after menus close
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.23
 ## [0.1.22] - 2026-12-03
 
 ### 🚀 Features
