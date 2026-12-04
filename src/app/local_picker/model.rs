@@ -194,7 +194,7 @@ pub(super) fn resolve_path(current: &Path, input: &str) -> io::Result<PathBuf> {
         && !path.has_root()
     {
         if matches!(prefix.kind(), std::path::Prefix::Disk(_)) && input.len() == 2 {
-            return Ok(path.join(r"\"));
+            return Ok(PathBuf::from(format!(r"{input}\")));
         }
         // Drive-relative paths use another drive's process-local working directory.
         return Err(io::ErrorKind::InvalidInput.into());
