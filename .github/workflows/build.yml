@@ -168,7 +168,7 @@ jobs:
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --no-default-features
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --all-features
           cargo test --locked --lib -- rdp:: update:: config:: connection_probe:: i18n:: terminal:: \
-            session::actor:: session::local:: session::ssh:: session::zmodem:: session::sftp::local_path:: database:: docker::
+            session::actor:: session::local:: session::ssh:: session::zmodem:: session::sftp::local_path:: windows_filename:: database:: docker::
           cargo test --locked --lib --test pty zmodem_lrzsz_ -- --ignored
           cargo test --locked --bin rustterm -- app::rdp_view:: app::terminal_view:: app::local_picker:: app::file_transfer::picker:: \
             app::forms::profile::ssh:: app::workspace::palette::shortcut_tests app::workspace::ports:: app::database_view::
@@ -202,7 +202,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CSTP protocol tests failed' }
           cargo test --locked --bin rustterm -- app::input_capture:: app::local_picker:: app::file_transfer::picker:: app::terminal_view::transfer::interaction_tests:: app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: app::rdp_view::fullscreen:: app::rdp_view::menu:: monochrome_ windows_wheel windows_logo app::database_view:: app::updates:: app::forms::settings::updates:: portable_updates_are_applied_on_quit
           if ($LASTEXITCODE -ne 0) { throw 'Desktop UI tests failed' }
-          cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database:: session::sftp::local_path:: session::zmodem:: zmodem_
+          cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database:: session::sftp::local_path:: windows_filename:: session::zmodem:: zmodem_
           if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }
           cargo test --locked --test ssh_tunnel --test database
           if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed' }

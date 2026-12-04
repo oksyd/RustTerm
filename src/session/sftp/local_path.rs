@@ -11,11 +11,10 @@ pub fn local_transfer_path(directory: &Path, name: &str) -> io::Result<PathBuf> 
     }
     #[cfg(windows)]
     {
-        if name.ends_with([' ', '.'])
-            || name.chars().any(|ch| ch < ' ' || r#"<>:"|?*"#.contains(ch))
-        {
+        if !crate::windows_filename::valid_component(name) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        // Also honor any additional device names recognized by this Windows version.
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // SAFETY: wide is NUL-terminated and name cannot contain embedded NULs.
         if unsafe { windows_sys::Wdk::Storage::FileSystem::RtlIsDosDeviceName_U(wide.as_ptr()) }

@@ -234,28 +234,7 @@ fn check_cancelled(cancel: &CancellationToken) -> Result<()> {
 }
 
 fn valid_name(name: &str) -> bool {
-    if name.is_empty()
-        || matches!(name, "." | "..")
-        || name.ends_with([' ', '.'])
-        || name
-            .chars()
-            .any(|ch| ch < ' ' || "<>:\"/\\|?*".contains(ch))
-        || name.encode_utf16().count() > 259
-    {
-        return false;
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        && !((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(
-                stem.get(3..),
-                Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-            ))
+    name.encode_utf16().count() <= 259 && crate::windows_filename::valid_component(name)
 }
 
 #[cfg(test)]
