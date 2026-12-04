@@ -112,7 +112,7 @@ impl Workspace {
             warnings.push(key::WORKSPACE_CLOSE_DOWNLOADS);
         }
         if let Some(files) = self.files.get(&id) {
-            files.read(cx).append_close_warnings(&mut warnings, cx);
+            files.read(cx).append_close_warnings(&mut warnings);
         }
         let remote =
             self.pane_profiles.get(&id).is_some_and(|p| {

@@ -312,7 +312,7 @@ fn discard_pending_writes(
     deferred_input: &mut std::collections::VecDeque<ActorCommand>,
     shared: &Shared,
 ) {
-    let count = deferred_input.len() + outbox.discard();
+    let count = deferred_input.len() + outbox.discard_input();
     deferred_input.clear();
     for _ in 0..count {
         shared.input_completed();

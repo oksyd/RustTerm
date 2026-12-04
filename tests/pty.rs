@@ -246,3 +246,111 @@ fn close_during_startup_still_reaps_created_process() {
     session.close();
     wait_until(|| matches!(session.state(), SessionState::Disconnected { .. }));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires real lrzsz as the remote peer"]
+fn zmodem_lrzsz_returns_the_pty_to_the_shell_after_a_transfer_and_cancel() {
+    use rustterm::session::{ZmodemDirection, ZmodemPhase, ZmodemSelection};
+    let bin = std::env::var_os("RUSTTERM_TEST_LRZSZ_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/bin".into());
+    let remote = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..=255).cycle().take(32 * 1024).collect();
+    std::fs::write(remote.path().join("example.bin"), &payload).unwrap();
+    std::fs::write(remote.path().join("second.txt"), b"second").unwrap();
+    // Run the same interactive shell on both sides of each protocol boundary.
+    let script = r#"cd "$1" || exit 1
+"$2/sz" -- example.bin || exit 2
+printf 'ready-one\n'
+IFS= read -r first
+printf 'one=<%s>\n' "$first"
+"$2/sz" -- example.bin second.txt
+printf 'ready-mixed\n'
+IFS= read -r _
+"$2/rz"
+printf 'ready-two\n'
+IFS= read -r second
+printf 'two=<%s>\n' "$second"
+"#;
+    let session = Session::spawn_local(
+        LocalOptions {
+            shell: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                remote.path().to_string_lossy().into_owned(),
+                bin.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        },
+        80,
+        24,
+        100,
+    )
+    .unwrap();
+    let wait_phase = |phase, previous| {
+        wait_until(|| {
+            session
+                .zmodem_status()
+                .is_some_and(|s| s.phase == phase && previous != Some(s.id))
+        });
+        session.zmodem_status().unwrap().id
+    };
+    let id = wait_phase(ZmodemPhase::Waiting, None);
+    session
+        .accept_zmodem(
+            id,
+            ZmodemSelection::DownloadDirectory(local.path().to_owned()),
+        )
+        .unwrap();
+    wait_phase(ZmodemPhase::Completed, None);
+    let completed = session.zmodem_status().unwrap().progress;
+    assert_eq!(completed.direction, ZmodemDirection::Download);
+    assert_eq!(completed.files_completed, 1);
+    assert_eq!(completed.bytes_transferred, payload.len() as u64);
+    wait_until(|| fresh_text(&session).contains("ready-one"));
+    assert_eq!(
+        std::fs::read(local.path().join("example.bin")).unwrap(),
+        payload
+    );
+    session
+        .send(Command::Input(b"first command\r".to_vec()))
+        .unwrap();
+    let mixed = wait_phase(ZmodemPhase::Waiting, Some(id));
+    session
+        .accept_zmodem(
+            mixed,
+            ZmodemSelection::DownloadDirectory(local.path().to_owned()),
+        )
+        .unwrap();
+    wait_phase(ZmodemPhase::CompletedWithSkips, Some(id));
+    let partial = session.zmodem_status().unwrap();
+    assert_eq!(partial.progress.files_completed, 1);
+    assert_eq!(partial.progress.files_skipped, 1);
+    assert_eq!(partial.progress.bytes_transferred, 6);
+    assert_eq!(partial.files, [local.path().join("second.txt")]);
+    assert_eq!(partial.skipped_files, ["example.bin"]);
+    session.dismiss_zmodem(mixed);
+    assert!(session.zmodem_status().is_none());
+    wait_until(|| fresh_text(&session).contains("ready-mixed"));
+    session.send(Command::Input(b"\r".to_vec())).unwrap();
+    let next = wait_phase(ZmodemPhase::Waiting, Some(mixed));
+    session.cancel_zmodem(next).unwrap();
+    wait_phase(ZmodemPhase::Cancelled, Some(id));
+    wait_until(|| fresh_text(&session).contains("ready-two"));
+    session
+        .send(Command::Input(b"second command\r".to_vec()))
+        .unwrap();
+    wait_until(|| {
+        matches!(
+            session.state(),
+            SessionState::Disconnected { exit_code: Some(0) }
+        )
+    });
+    let screen = fresh_text(&session);
+    assert!(screen.contains("one=<first command>"), "{screen}");
+    assert!(screen.contains("two=<second command>"), "{screen}");
+}

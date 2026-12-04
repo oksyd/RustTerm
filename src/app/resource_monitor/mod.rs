@@ -33,6 +33,7 @@ pub enum ResourceState {
     Stale,
     Paused,
     Failed,
+    Unsupported,
     Disconnected,
 }
 #[derive(Clone, Copy)]

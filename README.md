@@ -19,8 +19,8 @@ A native desktop workspace for terminals, remote desktops, and databases, built 
 - **Organized workspaces** — draggable tabs, automatic SSH tab groups, and split panes.
 - **Docker over SSH** — Compose project grouping, container details, bounded streaming logs, on-demand statistics, lifecycle controls, and container terminals.
 - **Development ports** — visual SSH forwarding, automatic Linux service discovery, Compose published ports, and optional LAN links with QR codes. Forwarding is shared across tabs of the same connection profile.
-- **Resource monitoring** — focused Linux SSH host and container CPU, memory, and network rates in the status bar, with shared detail panels and an optional sampling toggle.
-- **File transfers** — an integrated SFTP browser and ZMODEM (`sz` / `rz`, Linux).
+- **Resource monitoring** — open the Resources panel to see CPU, memory, and network usage for the active Linux SSH host or container. Enable status bar monitoring to keep sampling while the panel is closed.
+- **File transfers** — browse, upload and download over SFTP, with read-only text previews. Built-in ZMODEM supports remote `rz` / `sz`.
 - **Remote desktops** — embedded RDP with TLS/NLA, clipboard integration, display controls, and RemoteApp windows.
 - **Data tools** — native Redis, Elasticsearch, MySQL, PostgreSQL, ClickHouse, and SQLite clients alongside your terminals.
 - **Desktop integration** — saved connection profiles, system credential storage, and English / Simplified Chinese interfaces.
@@ -51,7 +51,7 @@ Launch **RustTerm** from your application menu or run `rustterm`. In-app updates
 
 For installation without `sudo`, extract the `.tar.gz` and run `./install.sh` (Python 3.11+). This installs to `~/.local` and supports in-app updates.
 
-An X11 or Wayland desktop, a working graphics driver, and system font libraries are required. Saving passwords requires a Secret Service; ZMODEM additionally requires `lrzsz`.
+An X11 or Wayland desktop, a working graphics driver, and system font libraries are required. Saving passwords requires a Secret Service.
 
 **Windows portable ZIP.** Extract the complete archive to a writable folder and launch `rustterm.exe`. Fresh configurations automatically download and verify new stable releases. RustTerm installs a ready update when you quit. Choose **Restart RustTerm** in **Settings → Updates** to install and reopen immediately. If upgrading from a check-only release, use its in-app updater once, then enable **Automatically download Windows updates**. Your connections and user files are preserved.
 

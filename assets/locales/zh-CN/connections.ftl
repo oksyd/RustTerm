@@ -86,11 +86,7 @@ connections-cannot-save-name-existing-files-will-not-be-overwritten = 无法保�
 
 connections-cannot-start-file-transfer-error = 无法开始文件传输：{ $error }
 
-connections-cannot-start-the-lrzsz-program = 无法启动 lrzsz 程序
-
 connections-cannot-update-the-terminal-size-after-file-transfer = 文件传输结束后无法更新终端尺寸
-
-connections-cannot-wait-for-lrzsz-to-exit = 无法等待 lrzsz 退出
 
 connections-choose-a-complete-local-filename = 请选择完整的本地文件名
 
@@ -162,8 +158,6 @@ connections-error-temporary-file-cleanup-was-not-confirmed-temporary-cleanup-che
 
 connections-error-temporary-file-creation-was-not-confirmed-check-temporary = { $error }；临时文件创建结果未确认，请检查 { $temporary }
 
-connections-error-verify-the-remote-file-before-retrying-remote = { $error }；重试前请核对远端文件：{ $remote }
-
 connections-failed-to-cancel-file-transfer = 取消文件传输失败
 
 connections-failed-to-create-a-pty = 创建 PTY 失败
@@ -171,10 +165,6 @@ connections-failed-to-create-a-pty = 创建 PTY 失败
 connections-failed-to-open-pty-input = 打开 PTY 输入失败
 
 connections-failed-to-open-pty-output = 打开 PTY 输出失败
-
-connections-failed-to-read-lrzsz-output = 读取 lrzsz 输出失败
-
-connections-failed-to-read-lrzsz-progress = 读取 lrzsz 进度失败
 
 connections-failed-to-set-the-pty-to-nonblocking-mode = 设置 PTY 非阻塞模式失败
 
@@ -281,16 +271,6 @@ connections-local-process-termination-failed-resource-cleanup-could-not-be-confi
 connections-lock-automatically-after-inactivity = 闲置后自动锁定
 
 connections-locks-after-no-keyboard-or-mouse-activity-in-rustterm-background = RustTerm 内没有键鼠操作达到指定时间后锁定，后台输出不会重置计时。
-
-connections-lrzsz-input-is-closed = lrzsz 输入已关闭
-
-connections-lrzsz-standard-error-is-missing = lrzsz 标准错误缺失
-
-connections-lrzsz-standard-input-is-missing = lrzsz 标准输入缺失
-
-connections-lrzsz-standard-output-is-missing = lrzsz 标准输出缺失
-
-connections-lrzsz-transfer-failed-error = lrzsz 传输失败：{ $error }
 
 connections-manage-port-forwards = 管理端口转发…
 
@@ -545,8 +525,6 @@ connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authenticati
 
 connections-the-local-file-shrank-during-upload = 上传期间本地文件缩短
 
-connections-the-lrzsz-program-name-was-not-found-run-sudo-apt = 未找到 lrzsz 的 { $name } 程序；请运行 sudo apt install lrzsz 后重试
-
 connections-the-password-was-cleared-when-rustterm-locked-re-enter-it = RustTerm 锁定时已清空密码。请重新输入，或放弃密码更改。
 
 connections-the-path-is-empty-contains-nul-or-exceeds-16-kib = 路径为空、含 NUL 或超过 16 KiB
@@ -637,13 +615,9 @@ connections-the-trusted-host-port-cannot-be-zero = 主机信任端口不能为 0
 
 connections-the-upload-file-changed-during-preparation-please-retry = 上传文件在准备过程中发生变化，请重试
 
-connections-the-upload-file-grew-during-preparation-please-retry = 上传文件在准备过程中增长，请重试
-
 connections-the-upload-path-has-no-parent-directory = 上传路径无父目录
 
 connections-the-zmodem-event-channel-is-closed = ZMODEM 事件通道已关闭
-
-connections-the-zmodem-input-task-failed = ZMODEM 输入任务失败
 
 connections-the-zmodem-receive-channel-is-closed = ZMODEM 接收通道已关闭
 
@@ -697,17 +671,11 @@ connections-verify-ssh-host-key = 验证 SSH 主机密钥
 
 connections-window-dimensions-are-out-of-range = 窗口尺寸超出范围
 
-connections-writing-to-lrzsz-input-timed-out = lrzsz 输入写入超时
-
 connections-zmodem-accepts-only-regular-files-not-symbolic-links-or-hard = ZMODEM 仅允许普通文件，不允许符号链接或硬链接
 
 connections-zmodem-cancelled = ZMODEM 已取消
 
 connections-zmodem-cancelled-unfinished-temporary-files-were-cleaned-up = ZMODEM 已取消；未完成的临时文件已清理
-
-connections-zmodem-did-not-receive-a-complete-closing-handshake-error = ZMODEM 未收到完整结束握手：{ $error }
-
-connections-zmodem-file-transfer-is-currently-supported-only-on-linux = ZMODEM 文件桥接当前仅支持 Linux
 
 connections-zmodem-has-ended = ZMODEM 已结束
 
@@ -779,3 +747,9 @@ connections-enter-cstp-password = 请输入 VPN 网关密码。
 connections-test-vpn-gateway = 测试 VPN 网关
 connections-testing-vpn-gateway = 正在测试 VPN 网关…
 connections-vpn-gateway-test-succeeded = VPN 认证成功，CSTP 隧道已建立。
+
+connections-zmodem-files-skipped = 已跳过 { $count } 个文件。
+
+connections-zmodem-file-size-mismatch = 已接收文件的大小与发送方声明的不符。
+connections-zmodem-private-directory-required = ZMODEM 需要私有暂存目录，请选择支持文件权限的目标位置。
+connections-zmodem-source-changed = 上传期间本地文件发生变化，请重试。

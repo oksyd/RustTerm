@@ -151,7 +151,7 @@ impl ProfileForm {
         cx.notify();
     }
 
-    fn forward_rules(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn forward_rules(&self, enhancements_allowed: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut body = div()
             .flex()
             .flex_col()
@@ -161,16 +161,23 @@ impl ProfileForm {
             .border_t_1()
             .border_color(rgb(ui::colors().border))
             .child(
-                ui::toggle_row(
+                ui::toggle_row_enabled(
                     "ssh-auto-ports",
                     tr(i18n_key::PORTS_AUTO),
-                    Some(tr(i18n_key::PORTS_AUTO_HINT)),
-                    self.auto_forward.enabled,
+                    Some(tr(if enhancements_allowed {
+                        i18n_key::PORTS_AUTO_HINT
+                    } else {
+                        i18n_key::CONNECTIONS_PRODUCTION_PORTS_DISABLED
+                    })),
+                    enhancements_allowed && self.auto_forward.enabled,
+                    enhancements_allowed,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.auto_forward.enabled = !this.auto_forward.enabled;
-                    cx.notify();
-                })),
+                .when(enhancements_allowed, |row| {
+                    row.on_click(cx.listener(|this, _, _, cx| {
+                        this.auto_forward.enabled = !this.auto_forward.enabled;
+                        cx.notify();
+                    }))
+                }),
             );
         for (index, rule) in self.forwards.iter().enumerate() {
             let edit = rule.clone();
@@ -214,6 +221,7 @@ impl ProfileForm {
         body = body.child(
             div().flex().child(
                 ui::text_button("ssh-add-port", i18n_key::PORTS_ADD, ButtonStyle::Neutral)
+                    .debug_selector(|| "ssh-add-port".into())
                     .on_click(
                         cx.listener(|this, _, window, cx| this.edit_forward(None, window, cx)),
                     ),
@@ -623,20 +631,30 @@ impl ProfileForm {
     }
 
     pub(super) fn ssh_advanced(&self, cx: &mut Context<Self>) -> AnyElement {
-        column().gap(px(16.))
-            .child(self.tunnel_picker(cx))
-            .child(ui::toggle_row(
-                "ssh-shell-integration", tr(i18n_key::CONNECTIONS_SHELL_INTEGRATION),
-                Some(tr(i18n_key::CONNECTIONS_AUTOMATICALLY_INTEGRATES_BASH_ZSH_AND_FISH_WITHOUT_CHANGING_YOUR_STARTUP)),
-                self.shell_integration && !self.production_protection,
-            ).when(self.production_protection, |row| row.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| {
-                if this.production_protection { return; }
+        let enhancements_allowed =
+            rustterm::session::SessionProtection::from(self.production_protection)
+                .allows_enhancements();
+        let integration = ui::toggle_row_enabled(
+            "ssh-shell-integration",
+            tr(i18n_key::CONNECTIONS_SHELL_INTEGRATION),
+            Some(tr(i18n_key::CONNECTIONS_AUTOMATICALLY_INTEGRATES_BASH_ZSH_AND_FISH_WITHOUT_CHANGING_YOUR_STARTUP)),
+            enhancements_allowed && self.shell_integration,
+            enhancements_allowed,
+        ).when(enhancements_allowed, |row| {
+            row.on_click(cx.listener(|this, _, _, cx| {
                 this.shell_integration = !this.shell_integration;
                 cx.notify();
-            })))
+            }))
+        });
+        column()
+            .gap(px(16.))
+            .child(self.tunnel_picker(cx))
+            .child(integration)
             .child(self.fields.selected_rows(SSH_ADVANCED))
-            .child(hint(i18n_key::CONNECTIONS_JUMP_HOSTS_USE_SSH_AGENT_IDENTITIES_UNLESS_IMPORTED_WITH_A))
-            .child(self.forward_rules(cx))
+            .child(hint(
+                i18n_key::CONNECTIONS_JUMP_HOSTS_USE_SSH_AGENT_IDENTITIES_UNLESS_IMPORTED_WITH_A,
+            ))
+            .child(self.forward_rules(enhancements_allowed, cx))
             .into_any_element()
     }
 }
@@ -668,6 +686,65 @@ fn preserve_credential_reference(current: &mut SshConfig, previous: &SshConfig) 
 mod tests {
     use super::{preserve_credential_reference, preserve_current_credential_reference};
     use rustterm::config::{AuthMethod, Connection, CredentialRef, Profile, SshConfig, Uuid};
+
+    #[gpui::test]
+    fn production_protection_preserves_auto_discovery_and_allows_manual_rules(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::forms::profile::{ProfileForm, ProfileKind};
+        use gpui::{px, size};
+
+        let (form, cx) = app.add_window_view(|window, cx| {
+            let mut config = SshConfig {
+                host: "server.test".into(),
+                username: "tester".into(),
+                production_protection: true,
+                ..Default::default()
+            };
+            config.auto_forward.enabled = true;
+            let profile = Profile {
+                id: Uuid::new_v4(),
+                name: "server".into(),
+                group: None,
+                connection: Connection::Ssh(config),
+            };
+            let mut form = ProfileForm::new(
+                Some(profile),
+                ProfileKind::Ssh,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            );
+            form.select_page(true, window, cx);
+            form
+        });
+        cx.simulate_resize(size(px(1040.), px(1200.)));
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let position = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(position, Default::default());
+        };
+        let change_protection = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| form.update(cx, |form, cx| form.select_page(false, window, cx)));
+            click(cx, "ssh-production-protection");
+            cx.update(|window, cx| form.update(cx, |form, cx| form.select_page(true, window, cx)));
+        };
+        let saved = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| form.read(cx).ssh_config(&[], cx).unwrap())
+        };
+        click(cx, "ssh-auto-ports");
+        assert!(saved(cx).auto_forward.enabled);
+        change_protection(cx);
+        assert!(saved(cx).auto_forward.enabled);
+        click(cx, "ssh-auto-ports");
+        change_protection(cx);
+        click(cx, "ssh-auto-ports");
+        assert!(!saved(cx).auto_forward.enabled);
+        click(cx, "ssh-add-port");
+        cx.update(|_, cx| assert!(form.read(cx).forward_editor.is_some()));
+    }
 
     #[test]
     fn credentials_follow_authentication_identity_only() {

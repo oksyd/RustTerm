@@ -217,10 +217,24 @@ pub fn toggle_row(
     description: Option<impl IntoElement>,
     selected: bool,
 ) -> gpui::Stateful<Div> {
-    setting_row(label, description, switch_indicator(selected))
+    toggle_row_enabled(id, label, description, selected, true)
+}
+
+pub fn toggle_row_enabled(
+    id: &'static str,
+    label: impl IntoElement,
+    description: Option<impl IntoElement>,
+    selected: bool,
+    enabled: bool,
+) -> gpui::Stateful<Div> {
+    let indicator = switch_indicator(selected).when(!enabled, |switch| switch.opacity(0.5));
+    setting_row(label, description, indicator)
         .id(id)
-        .cursor_pointer()
-        .tab_index(0)
-        .hover(|style| style.bg(rgb(colors().hover)))
-        .focus(|style| style.border_color(rgb(colors().accent)))
+        .debug_selector(|| id.to_owned())
+        .when(enabled, |row| {
+            row.cursor_pointer()
+                .tab_index(0)
+                .hover(|style| style.bg(rgb(colors().hover)))
+                .focus(|style| style.border_color(rgb(colors().accent)))
+        })
 }

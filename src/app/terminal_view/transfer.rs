@@ -1,12 +1,40 @@
+#[cfg(test)]
+mod interaction_tests;
+
 use super::TerminalView;
 use crate::app::{
-    pane::PaneEvent,
+    file_transfer::{escaped_name, format_bytes},
     ui::{self, Icon},
 };
 use gpui::{AnyElement, Context, PathPromptOptions, PromptLevel, Window, div, prelude::*, px, rgb};
+use rustterm::config::Uuid;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
-use rustterm::session::{Session, ZmodemDirection, ZmodemPhase, ZmodemSelection, ZmodemStatus};
+use rustterm::session::{
+    Session, ZmodemDirection, ZmodemPhase, ZmodemProgress, ZmodemSelection, ZmodemStatus,
+};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct TransferFeedback {
+    visible_success: Option<((Uuid, u64), Instant)>,
+}
+
+impl TransferFeedback {
+    fn expired(&mut self, visible: Option<(Uuid, u64, ZmodemPhase)>, now: Instant) -> Option<u64> {
+        let Some((run, id, ZmodemPhase::Completed)) = visible else {
+            self.visible_success = None;
+            return None;
+        };
+        if let Some((transfer, deadline)) = self.visible_success
+            && transfer == (run, id)
+        {
+            return (now >= deadline).then_some(id);
+        }
+        self.visible_success = Some(((run, id), now + Duration::from_secs(4)));
+        None
+    }
+}
 
 impl TerminalView {
     pub fn active_transfer_warning(&self) -> Option<&'static str> {
@@ -20,42 +48,58 @@ impl TerminalView {
     }
 
     pub(super) fn poll_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let status = self
-            .runs
-            .get(self.viewed_run)
-            .and_then(Session::zmodem_status);
-        if self.zmodem != status {
-            self.zmodem = status;
-            cx.notify();
-            cx.emit(PaneEvent::Activity);
-        }
-        if self.visible
-            && self.window_state.visibility.is_visible()
-            && self.focus.is_focused(window)
-            && let Some(status) = &self.zmodem
-            && status.phase == ZmodemPhase::Waiting
-            && let Some(run) = self.runs.get(self.viewed_run)
-            && self.zmodem_prompt != Some((run.id(), status.id))
+        let run = self.runs.get(self.viewed_run);
+        let mut status = run.and_then(Session::zmodem_status);
+        let visible = run
+            .zip(status.as_ref())
+            .filter(|_| self.surface_visible)
+            .map(|(run, status)| (run.id(), status.id, status.phase));
+        if let Some(id) = self.transfer_feedback.expired(visible, Instant::now())
+            && let Some(run) = run
         {
-            self.choose_transfer_files(window, cx);
+            run.dismiss_zmodem(id);
+            status = run.zmodem_status();
+        }
+        let transfer = run.zip(status).map(|(run, status)| (run.id(), status));
+        if self.zmodem != transfer {
+            self.zmodem = transfer;
+            cx.notify();
+        }
+        if self.surface_visible
+            && self.focus.is_focused(window)
+            && let Some((run_id, status)) = &self.zmodem
+            && status.phase == ZmodemPhase::Waiting
+            && self.zmodem_prompt != Some((*run_id, status.id))
+        {
+            self.choose_transfer_files(*run_id, status.id, window, cx);
         }
     }
 
-    fn choose_transfer_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(run) = self.runs.get(self.viewed_run) else {
+    fn transfer_run(&self, session_id: Uuid) -> Option<&Session> {
+        self.runs
+            .get(self.viewed_run)
+            .filter(|run| run.id() == session_id)
+    }
+
+    fn choose_transfer_files(
+        &mut self,
+        session_id: Uuid,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.transfer_run(session_id) else {
             return;
         };
         let Some(status) = run
             .zmodem_status()
-            .filter(|s| s.phase == ZmodemPhase::Waiting)
+            .filter(|s| s.id == id && s.phase == ZmodemPhase::Waiting)
         else {
             return;
         };
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
-        let session_id = run.id();
-        let id = status.id;
         let download = status.progress.direction == ZmodemDirection::Download;
         self.zmodem_prompt = Some((session_id, id));
         let response = cx.prompt_for_paths(PathPromptOptions {
@@ -126,63 +170,47 @@ impl TerminalView {
         .detach();
     }
 
-    fn cancel_transfer(&mut self, cx: &mut Context<Self>) {
-        if let Some(run) = self.runs.get(self.viewed_run)
-            && let Some(status) = run.zmodem_status()
+    fn cancel_transfer(&mut self, session_id: Uuid, id: u64, cx: &mut Context<Self>) {
+        if let Some(run) = self.transfer_run(session_id)
+            && let Err(error) = run.cancel_zmodem(id)
+            && error != rustterm::session::SendError::NoTransfer
         {
-            if status.is_active() {
-                if let Err(error) = run.cancel_zmodem(status.id)
-                    && error != rustterm::session::SendError::NoTransfer
-                {
-                    self.error = Some(rustterm::i18n::Message::with_arg(
-                        i18n_key::TERMINAL_COULD_NOT_CANCEL_FILE_TRANSFER_ERROR,
-                        "error",
-                        rustterm::i18n::Message::from_error(error),
-                    ));
-                }
-            } else {
-                run.dismiss_zmodem(status.id);
-                self.zmodem = None;
-            }
+            self.error = Some(rustterm::i18n::Message::with_arg(
+                i18n_key::TERMINAL_COULD_NOT_CANCEL_FILE_TRANSFER_ERROR,
+                "error",
+                rustterm::i18n::Message::from_error(error),
+            ));
             cx.notify();
         }
     }
 
-    fn transfer_details(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(status) = &self.zmodem else {
+    fn dismiss_transfer(&mut self, session_id: Uuid, id: u64, cx: &mut Context<Self>) {
+        if let Some(run) = self.transfer_run(session_id) {
+            run.dismiss_zmodem(id);
+            self.zmodem = run.zmodem_status().map(|status| (session_id, status));
+            cx.notify();
+        }
+    }
+
+    fn transfer_details(&self, run_id: Uuid, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(status) = self
+            .transfer_run(run_id)
+            .and_then(Session::zmodem_status)
+            .filter(|status| status.id == id)
+        else {
             return;
         };
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
-        let mut files = status
-            .files
-            .iter()
-            .take(16)
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if status.files.len() > 16 {
-            files.push_str(&rustterm::trf!(
-                i18n_key::SFTP_ADDITIONAL_ITEM_COUNT,
-                count = status.files.len() - 16,
-            ));
-        }
-        let mut details = transfer_phase_label(status).to_owned();
-        // Retain the event's full outcome, including cleanup errors and paths.
-        // The phase label follows language changes; backend details stay intact.
-        if !status.message.is_empty() && status.message != details {
-            details.push_str("\n\n");
-            details.push_str(&status.message);
-        }
-        if !files.is_empty() {
-            details.push_str("\n\n");
-            details.push_str(&files);
-        }
         let result = window.prompt(
-            PromptLevel::Info,
+            if status.phase == ZmodemPhase::Failed {
+                PromptLevel::Warning
+            } else {
+                PromptLevel::Info
+            },
             tr(i18n_key::TERMINAL_FILE_TRANSFER),
-            Some(&details),
+            Some(&transfer_detail_text(&status)),
             &[tr(i18n_key::COMMON_CLOSE)],
             cx,
         );
@@ -194,100 +222,493 @@ impl TerminalView {
     }
 
     pub(super) fn render_transfer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let status = self.zmodem.as_ref()?;
-        let direction = if status.progress.direction == ZmodemDirection::Download {
-            tr(i18n_key::TERMINAL_DOWNLOAD)
-        } else {
-            tr(i18n_key::TERMINAL_UPLOAD)
+        let &(run_id, ref status) = self.zmodem.as_ref()?;
+        if self.runs.get(self.viewed_run)?.id() != run_id {
+            return None;
+        }
+        let id = status.id;
+        let active = status.is_active();
+        let running = status.phase == ZmodemPhase::Running;
+        let progress = &status.progress;
+        let palette = ui::colors();
+        let (icon, ink) = match status.phase {
+            ZmodemPhase::Failed => (Icon::Warning, palette.danger),
+            ZmodemPhase::CompletedWithSkips => (Icon::Warning, palette.warning),
+            ZmodemPhase::Completed => (Icon::Check, palette.success),
+            _ => (
+                match progress.direction {
+                    ZmodemDirection::Upload => Icon::Upload,
+                    ZmodemDirection::Download => Icon::Download,
+                },
+                palette.muted,
+            ),
         };
-        let progress = if let Some(total) = status.progress.total_bytes {
-            format!("{} / {} B", status.progress.bytes_transferred, total)
+        let (metric, percent) = if running {
+            let compact = self.bounds.is_none_or(|pane| pane.size.width < px(400.));
+            transfer_metric(progress, compact)
         } else {
-            format!("{} B", status.progress.bytes_transferred)
+            (String::new(), None)
         };
-        let label = rustterm::trf!(
-            i18n_key::TERMINAL_ZMODEM_DIRECTION_STATUS,
-            direction = direction,
-            status = if status.phase == ZmodemPhase::Running {
-                progress.as_str()
-            } else {
-                transfer_phase_label(status)
-            },
-        );
         Some(
             div()
-                .h(px(28.))
+                .debug_selector(|| "zmodem-bar".into())
+                .relative()
+                .h(px(ui::metrics::ROW))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(5.))
                 .px(px(8.))
-                .bg(rgb(ui::colors().raised))
+                .bg(rgb(palette.raised))
                 .border_b_1()
-                .border_color(rgb(ui::colors().border))
+                .border_color(rgb(palette.border))
+                .text_size(px(ui::metrics::CAPTION))
+                .child(ui::icon(icon).size(px(14.)).text_color(rgb(ink)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.))
-                        .text_color(rgb(if status.phase == ZmodemPhase::Failed {
-                            ui::colors().danger
-                        } else {
-                            ui::colors().accent
-                        }))
-                        .child(label),
+                        .text_color(rgb(palette.text))
+                        .child(transfer_label(status)),
                 )
-                .when(status.phase == ZmodemPhase::Waiting, |d| {
-                    d.child(
-                        ui::text_button(
+                .when(running, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(rgb(palette.muted))
+                            .child(metric),
+                    )
+                })
+                .when(status.phase == ZmodemPhase::Waiting, |row| {
+                    row.child(
+                        transfer_button(
                             ("transfer-choose", self.index),
                             i18n_key::TERMINAL_CHOOSE,
                             ui::ButtonStyle::Primary,
                         )
-                        .text_size(px(10.))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.choose_transfer_files(run_id, id, window, cx)
+                            },
+                        )),
+                    )
+                })
+                .when(
+                    !matches!(status.phase, ZmodemPhase::Waiting | ZmodemPhase::Cancelling),
+                    |row| {
+                        row.child(
+                            transfer_button(
+                                ("transfer-details", self.index),
+                                i18n_key::COMMON_DETAILS,
+                                ui::ButtonStyle::Neutral,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.transfer_details(run_id, id, window, cx)
+                                },
+                            )),
+                        )
+                    },
+                )
+                .when(active && status.phase != ZmodemPhase::Cancelling, |row| {
+                    row.child(
+                        transfer_button(
+                            ("transfer-cancel", self.index),
+                            i18n_key::COMMON_CANCEL,
+                            ui::ButtonStyle::Neutral,
+                        )
+                        .debug_selector(|| "zmodem-cancel".into())
                         .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.choose_transfer_files(window, cx)
+                            cx.listener(move |this, _, _, cx| this.cancel_transfer(run_id, id, cx)),
+                        ),
+                    )
+                })
+                .when(!active, |row| {
+                    row.child(
+                        ui::icon_button(
+                            ("transfer-dismiss", self.index),
+                            Icon::Close,
+                            i18n_key::TERMINAL_DISMISS_TRANSFER_RESULT,
+                        )
+                        .size(px(ui::metrics::CONTROL_COMPACT))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.dismiss_transfer(run_id, id, cx)
                             }),
                         ),
                     )
                 })
-                .child(
-                    ui::icon_button(
-                        ("transfer-details", self.index),
-                        Icon::More,
-                        i18n_key::TERMINAL_VIEW_TRANSFER_DETAILS,
+                .when_some(percent, |row, percent| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .w_full()
+                            .h(px(2.))
+                            .bg(rgb(palette.border))
+                            .child(
+                                div()
+                                    .debug_selector(|| "zmodem-progress".into())
+                                    .h_full()
+                                    .w(gpui::relative(f32::from(percent) / 100.))
+                                    .bg(rgb(palette.accent)),
+                            ),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.transfer_details(window, cx))),
-                )
-                .child(
-                    ui::icon_button(
-                        ("transfer-cancel", self.index),
-                        Icon::Close,
-                        if status.is_active() {
-                            i18n_key::TERMINAL_CANCEL_TRANSFER
-                        } else {
-                            i18n_key::TERMINAL_DISMISS_TRANSFER_RESULT
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_transfer(cx))),
-                )
+                })
                 .into_any_element(),
         )
     }
 }
 
-fn transfer_phase_label(status: &ZmodemStatus) -> &'static str {
+fn transfer_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    style: ui::ButtonStyle,
+) -> gpui::Stateful<gpui::Div> {
+    ui::text_button(id, label, style)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .min_h(px(ui::metrics::CONTROL_COMPACT))
+        .h(px(ui::metrics::CONTROL_COMPACT))
+        .px(px(6.))
+        .py_0()
+        .text_size(px(ui::metrics::CAPTION))
+}
+
+fn transfer_label(status: &ZmodemStatus) -> String {
+    let progress = &status.progress;
+    let direction_key = |upload, download| match progress.direction {
+        ZmodemDirection::Upload => upload,
+        ZmodemDirection::Download => download,
+    };
     match status.phase {
-        ZmodemPhase::Waiting => match status.progress.direction {
-            ZmodemDirection::Download => tr(i18n_key::TERMINAL_CHOOSE_A_DOWNLOAD_FOLDER),
-            ZmodemDirection::Upload => tr(i18n_key::TERMINAL_CHOOSE_FILES_TO_UPLOAD),
+        ZmodemPhase::Waiting => tr(direction_key(
+            i18n_key::TERMINAL_CHOOSE_FILES_TO_UPLOAD,
+            i18n_key::TERMINAL_CHOOSE_A_DOWNLOAD_FOLDER,
+        ))
+        .into(),
+        ZmodemPhase::Running => match (progress.total_files, &progress.current_file) {
+            (Some(count), _) if count > 1 => rustterm::trf!(
+                direction_key(
+                    i18n_key::TERMINAL_ZMODEM_UPLOADING_FILES,
+                    i18n_key::TERMINAL_ZMODEM_DOWNLOADING_FILES
+                ),
+                count = count
+            ),
+            (_, Some(name)) => rustterm::trf!(
+                direction_key(
+                    i18n_key::TERMINAL_ZMODEM_UPLOADING_FILE,
+                    i18n_key::TERMINAL_ZMODEM_DOWNLOADING_FILE
+                ),
+                name = escaped_name(name).as_ref()
+            ),
+            _ => tr(direction_key(
+                i18n_key::TERMINAL_ZMODEM_UPLOADING,
+                i18n_key::TERMINAL_ZMODEM_DOWNLOADING,
+            ))
+            .into(),
         },
-        ZmodemPhase::Running => tr(i18n_key::COMMON_TRANSFERRING_FILES),
-        ZmodemPhase::Cancelling => tr(i18n_key::TERMINAL_CANCELLING),
-        ZmodemPhase::Completed => tr(i18n_key::TERMINAL_COMPLETED),
-        ZmodemPhase::Cancelled => tr(i18n_key::TERMINAL_CANCELLED),
-        ZmodemPhase::Failed => tr(i18n_key::TERMINAL_FILE_TRANSFER_FAILED),
+        ZmodemPhase::Completed => rustterm::trf!(
+            direction_key(
+                i18n_key::TERMINAL_ZMODEM_UPLOADED_FILES,
+                i18n_key::TERMINAL_ZMODEM_DOWNLOADED_FILES
+            ),
+            count = status.files.len()
+        ),
+        ZmodemPhase::CompletedWithSkips => rustterm::trf!(
+            i18n_key::SFTP_TRANSFER_COUNTS,
+            files = status.files.len(),
+            skipped = progress.files_skipped
+        ),
+        ZmodemPhase::Cancelling => tr(i18n_key::TERMINAL_CANCELLING).into(),
+        ZmodemPhase::Cancelled => tr(i18n_key::TERMINAL_CANCELLED).into(),
+        ZmodemPhase::Failed => tr(i18n_key::TERMINAL_FILE_TRANSFER_FAILED).into(),
+    }
+}
+
+fn transfer_detail_text(status: &ZmodemStatus) -> String {
+    let p = &status.progress;
+    let mut lines = vec![transfer_label(status)];
+    if status.phase == ZmodemPhase::Running {
+        if p.total_files.is_some_and(|count| count > 1)
+            && let Some(name) = &p.current_file
+        {
+            lines.push(escaped_name(name).into_owned());
+        }
+        lines.push(transfer_metric(p, false).0);
+        if let Some(rate) = p.bytes_per_second.filter(|rate| *rate > 0) {
+            lines.push(rustterm::trf!(
+                i18n_key::TERMINAL_ZMODEM_SPEED,
+                rate = format_bytes(rate)
+            ));
+            if let Some(time) = remaining_time(p, rate) {
+                lines.push(rustterm::trf!(
+                    i18n_key::TERMINAL_ZMODEM_TIME_REMAINING,
+                    time = time
+                ));
+            }
+        }
+    }
+    if matches!(
+        status.phase,
+        ZmodemPhase::Failed | ZmodemPhase::Cancelled | ZmodemPhase::CompletedWithSkips
+    ) && !status.message.is_empty()
+    {
+        lines.push(String::new());
+        lines.push(status.message.clone());
+    }
+    append_file_list(
+        &mut lines,
+        i18n_key::TERMINAL_ZMODEM_SKIPPED_FILES,
+        status
+            .skipped_files
+            .iter()
+            .map(|s| escaped_name(s).into_owned()),
+    );
+    append_file_list(
+        &mut lines,
+        i18n_key::TERMINAL_ZMODEM_TRANSFERRED_FILES,
+        status
+            .files
+            .iter()
+            .map(|p| escaped_name(&p.to_string_lossy()).into_owned()),
+    );
+    lines.join("\n")
+}
+
+fn append_file_list(
+    lines: &mut Vec<String>,
+    title: &'static str,
+    names: impl ExactSizeIterator<Item = String>,
+) {
+    let count = names.len();
+    if count == 0 {
+        return;
+    }
+    lines.push(String::new());
+    lines.push(tr(title).into());
+    lines.extend(names.take(16));
+    if count > 16 {
+        lines.push(
+            rustterm::trf!(i18n_key::SFTP_ADDITIONAL_ITEM_COUNT, count = count - 16)
+                .trim_start()
+                .to_owned(),
+        );
+    }
+}
+
+fn remaining_time(progress: &ZmodemProgress, rate: u64) -> Option<String> {
+    let remaining = progress
+        .total_bytes?
+        .checked_sub(progress.bytes_transferred)?;
+    if remaining == 0 || rate == 0 {
+        return None;
+    }
+    let seconds = remaining.div_ceil(rate);
+    Some(if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    })
+}
+
+fn transfer_metric(progress: &ZmodemProgress, compact: bool) -> (String, Option<u8>) {
+    let bytes = progress.bytes_transferred;
+    let Some(total) = progress.total_bytes.filter(|n| *n > 0) else {
+        let label = rustterm::trf!(
+            match progress.direction {
+                ZmodemDirection::Upload => i18n_key::TERMINAL_ZMODEM_SENT_BYTES,
+                ZmodemDirection::Download => i18n_key::TERMINAL_ZMODEM_RECEIVED_BYTES,
+            },
+            bytes = format_bytes(bytes)
+        );
+        return (label, None);
+    };
+    let percent = (u128::from(bytes.min(total)) * 100 / u128::from(total)) as u8;
+    let label = if compact {
+        format!("{percent}%")
+    } else {
+        format!(
+            "{} / {} · {percent}%",
+            format_bytes(bytes),
+            format_bytes(total)
+        )
+    };
+    (label, Some(percent))
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    #[test]
+    fn running_transfer_reports_readable_batch_sizes_even_without_a_total() {
+        let mut progress = ZmodemProgress::new(ZmodemDirection::Upload);
+        progress.bytes_transferred = 1536;
+        progress.total_bytes = Some(4096);
+        assert_eq!(
+            transfer_metric(&progress, false),
+            ("1.5 KiB / 4.0 KiB · 37%".into(), Some(37))
+        );
+        progress.direction = ZmodemDirection::Download;
+        progress.total_bytes = None;
+        progress.bytes_transferred = 1 << 20;
+        assert_eq!(
+            transfer_metric(&progress, false),
+            (
+                rustterm::trf!(i18n_key::TERMINAL_ZMODEM_RECEIVED_BYTES, bytes = "1.0 MiB"),
+                None
+            )
+        );
+    }
+
+    fn running(direction: ZmodemDirection) -> ZmodemStatus {
+        ZmodemStatus {
+            id: 1,
+            phase: ZmodemPhase::Running,
+            progress: ZmodemProgress::new(direction),
+            message: String::new(),
+            files: Vec::new(),
+            skipped_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn batch_upload_shows_the_count_and_leaves_the_filename_rate_and_eta_in_details() {
+        let mut status = running(ZmodemDirection::Upload);
+        status.progress.total_files = Some(2);
+        status.progress.current_file = Some("disk.img".into());
+        status.progress.bytes_transferred = 1024;
+        status.progress.total_bytes = Some(8192);
+        status.progress.bytes_per_second = Some(1024);
+        assert_eq!(
+            transfer_metric(&status.progress, true),
+            ("12%".into(), Some(12))
+        );
+        let label = transfer_label(&status);
+        assert_eq!(
+            label,
+            rustterm::trf!(i18n_key::TERMINAL_ZMODEM_UPLOADING_FILES, count = 2)
+        );
+        let detail = transfer_detail_text(&status);
+        assert!(detail.contains("disk.img"));
+        assert!(detail.contains("1.0 KiB / 8.0 KiB"));
+        assert!(detail.contains(&rustterm::trf!(
+            i18n_key::TERMINAL_ZMODEM_SPEED,
+            rate = "1.0 KiB"
+        )));
+        assert!(detail.contains("0:07"));
+    }
+
+    #[test]
+    fn download_and_empty_upload_never_invent_a_percentage_or_an_eta() {
+        let mut status = running(ZmodemDirection::Download);
+        status.progress.current_file = Some("report\n2026".into());
+        status.progress.bytes_transferred = 1536;
+        status.progress.bytes_per_second = Some(128);
+        assert!(transfer_label(&status).contains(r"report\n2026"));
+        let detail = transfer_detail_text(&status);
+        assert!(detail.contains(&rustterm::trf!(
+            i18n_key::TERMINAL_ZMODEM_RECEIVED_BYTES,
+            bytes = "1.5 KiB"
+        )));
+        assert!(!detail.contains('%'));
+        assert_eq!(remaining_time(&status.progress, 128), None);
+        let mut empty = running(ZmodemDirection::Upload);
+        empty.progress.total_bytes = Some(0);
+        assert_eq!(transfer_metric(&empty.progress, false).1, None);
+        assert_eq!(remaining_time(&empty.progress, 128), None);
+    }
+
+    #[test]
+    fn partial_result_distinguishes_retained_and_skipped_names_and_keeps_failure_details() {
+        let mut status = running(ZmodemDirection::Download);
+        status.phase = ZmodemPhase::CompletedWithSkips;
+        status.progress.files_skipped = 1;
+        status.skipped_files.push("already-exists".into());
+        status.files.push("saved".into());
+        let summary = rustterm::trf!(i18n_key::SFTP_TRANSFER_COUNTS, files = 1, skipped = 1);
+        let groups = format!(
+            "{}\nalready-exists\n\n{}\nsaved",
+            tr(i18n_key::TERMINAL_ZMODEM_SKIPPED_FILES),
+            tr(i18n_key::TERMINAL_ZMODEM_TRANSFERRED_FILES)
+        );
+        assert_eq!(
+            transfer_detail_text(&status),
+            format!("{summary}\n\n{groups}")
+        );
+        status.message = rustterm::trf!(i18n_key::CONNECTIONS_ZMODEM_FILES_SKIPPED, count = 1);
+        let discarded = rustterm::trf!(i18n_key::TERMINAL_BUFFERED_INPUTS_CANCELLED, count = 2);
+        status.message.push_str(&discarded);
+        assert!(transfer_detail_text(&status).contains(&discarded));
+        status.phase = ZmodemPhase::Failed;
+        status.message = "disk full while saving a file".into();
+        let detail = transfer_detail_text(&status);
+        assert!(detail.contains(&status.message));
+        assert!(detail.ends_with(&groups));
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    #[test]
+    fn a_success_first_seen_after_completion_gets_its_full_visible_interval() {
+        let now = Instant::now();
+        let run = Uuid::new_v4();
+        let done = Some((run, 1, ZmodemPhase::Completed));
+        let mut feedback = TransferFeedback::default();
+        assert_eq!(feedback.expired(done, now), None);
+        assert_eq!(feedback.expired(None, now + Duration::from_secs(2)), None);
+        let shown_again = now + Duration::from_secs(30);
+        assert_eq!(feedback.expired(done, shown_again), None);
+        assert_eq!(
+            feedback.expired(done, shown_again + Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            feedback.expired(done, shown_again + Duration::from_secs(4)),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_replacement_run_or_transfer_never_inherits_the_previous_deadline() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let mut feedback = TransferFeedback::default();
+        let mut now = Instant::now();
+        for (run, id) in [(first, 1), (first, 2), (second, 2), (first, 2)] {
+            assert_eq!(
+                feedback.expired(Some((run, id, ZmodemPhase::Completed)), now),
+                None
+            );
+            now += Duration::from_secs(10);
+        }
+        assert_eq!(
+            feedback.expired(Some((first, 2, ZmodemPhase::Completed)), now),
+            Some(2)
+        );
+        for phase in [
+            ZmodemPhase::Waiting,
+            ZmodemPhase::Running,
+            ZmodemPhase::Cancelling,
+            ZmodemPhase::Cancelled,
+            ZmodemPhase::CompletedWithSkips,
+            ZmodemPhase::Failed,
+        ] {
+            assert_eq!(feedback.expired(Some((first, 2, phase)), now), None);
+            now += Duration::from_secs(10);
+            assert_eq!(feedback.expired(Some((first, 2, phase)), now), None);
+        }
     }
 }

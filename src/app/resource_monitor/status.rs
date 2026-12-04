@@ -33,7 +33,7 @@ impl ResourceMonitor {
             ResourceState::Live => key::RESOURCES_UPDATED_JUST_NOW,
             ResourceState::Stale => key::RESOURCES_STALE,
             ResourceState::Paused => key::RESOURCES_SAMPLING_PAUSED,
-            ResourceState::Failed => key::RESOURCES_STATUS_UNAVAILABLE,
+            ResourceState::Failed | ResourceState::Unsupported => key::RESOURCES_STATUS_UNAVAILABLE,
             ResourceState::Disconnected => key::RESOURCES_CONNECTION_DISCONNECTED,
         })
     }
@@ -69,7 +69,10 @@ impl ResourceMonitor {
                 rustterm::trf!(key::RESOURCES_SAMPLE_AGE, seconds = age.as_secs())
             ));
         }
-        if self.state() == ResourceState::Failed
+        if self.state() == ResourceState::Unsupported {
+            text.push('\n');
+            text.push_str(tr(key::RESOURCES_RESOURCE_MONITORING_REQUIRES_LINUX_PROCFS));
+        } else if self.state() == ResourceState::Failed
             && let Some(error) = &self.error
         {
             text.push('\n');

@@ -6,7 +6,7 @@ use crate::session::state::LifecycleEvent;
 use crate::i18n::messages as i18n_key;
 
 use super::{
-    CANCEL_BYTES, Detector, Direction as ZmodemDirection, Engine, Event, Outcome,
+    CANCEL_BYTES, Detector, Direction as ZmodemDirection, Engine, Event, Outcome, OutcomeKind,
     Progress as ZmodemProgress, Request, Selection as ZmodemSelection,
 };
 use crate::session::{
@@ -27,6 +27,7 @@ pub enum ZmodemPhase {
     Running,
     Cancelling,
     Completed,
+    CompletedWithSkips,
     Cancelled,
     Failed,
 }
@@ -38,6 +39,7 @@ pub struct ZmodemStatus {
     pub progress: ZmodemProgress,
     pub message: String,
     pub files: Vec<PathBuf>,
+    pub skipped_files: Vec<String>,
 }
 impl ZmodemStatus {
     pub fn is_active(&self) -> bool {
@@ -132,21 +134,18 @@ impl Transfer {
         self.pending = None;
         self.engine = None;
         self.deadline = None;
-        self.discard_deferred |= !outcome.success;
+        self.discard_deferred |= outcome.kind != OutcomeKind::Completed;
         self.update(|s| {
-            s.phase = if outcome.success {
-                ZmodemPhase::Completed
-            } else if outcome.cancelled {
-                ZmodemPhase::Cancelled
-            } else {
-                ZmodemPhase::Failed
+            s.phase = match outcome.kind {
+                OutcomeKind::Completed => ZmodemPhase::Completed,
+                OutcomeKind::CompletedWithSkips => ZmodemPhase::CompletedWithSkips,
+                OutcomeKind::Cancelled => ZmodemPhase::Cancelled,
+                OutcomeKind::Failed => ZmodemPhase::Failed,
             };
             s.message = outcome.message;
             s.files = outcome.files;
+            s.skipped_files = outcome.skipped_files;
         });
-        if let Some(request) = self.next_request.take() {
-            self.begin(request);
-        }
     }
     async fn cancel_wire(&self) -> std::result::Result<(), FailureKind> {
         enqueue_write(
@@ -166,10 +165,10 @@ impl Transfer {
             } else {
                 self.cancel_wire().await?;
                 self.finish(Outcome {
-                    success: false,
-                    cancelled: false,
+                    kind: OutcomeKind::Failed,
                     message: crate::i18n::tr(i18n_key::CONNECTIONS_DATA_RECEIVED_WHILE_WAITING_FOR_FILE_SELECTION_EXCEEDED_THE_LIMIT).into(),
                     files: Vec::new(),
+                    skipped_files: Vec::new(),
                 });
             }
             return Ok(Vec::new());
@@ -209,31 +208,27 @@ impl Transfer {
     }
     fn begin(&mut self, request: Request) {
         let id = self.shared.transfer_id.fetch_add(1, Ordering::Relaxed);
+        let direction = request.direction;
+        self.pending = Some(request);
+        self.deadline = Some(tokio::time::Instant::now() + SELECTION_TIMEOUT);
+        let prompt = match direction {
+            ZmodemDirection::Download => {
+                i18n_key::CONNECTIONS_THE_REMOTE_HOST_WANTS_TO_SEND_FILES_CHOOSE_A_DESTINATION
+            }
+            ZmodemDirection::Upload => {
+                i18n_key::CONNECTIONS_THE_REMOTE_HOST_IS_WAITING_FOR_FILES_CHOOSE_FILES_TO
+            }
+        };
         let status = ZmodemStatus {
             id,
             phase: ZmodemPhase::Waiting,
-            progress: ZmodemProgress {
-                direction: request.direction,
-                bytes_transferred: 0,
-                total_bytes: None,
-                files_completed: 0,
-            },
-            message: match request.direction {
-                ZmodemDirection::Download => crate::i18n::tr(
-                    i18n_key::CONNECTIONS_THE_REMOTE_HOST_WANTS_TO_SEND_FILES_CHOOSE_A_DESTINATION,
-                )
-                .into(),
-                ZmodemDirection::Upload => crate::i18n::tr(
-                    i18n_key::CONNECTIONS_THE_REMOTE_HOST_IS_WAITING_FOR_FILES_CHOOSE_FILES_TO,
-                )
-                .into(),
-            },
+            message: crate::i18n::tr(prompt).into(),
+            progress: ZmodemProgress::new(direction),
             files: Vec::new(),
+            skipped_files: Vec::new(),
         };
         *self.shared.zmodem.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
         self.shared.changed();
-        self.pending = Some(request);
-        self.deadline = Some(tokio::time::Instant::now() + SELECTION_TIMEOUT);
     }
     async fn feed_engine(&mut self, bytes: Vec<u8>) -> std::result::Result<Vec<u8>, FailureKind> {
         let engine = self.engine.take().expect("checked active engine");
@@ -246,7 +241,7 @@ impl Transfer {
                 tokio::select! {
                     biased;
                     Some(event) = self.events.recv() => {
-                        completed |= event.is_finished();
+                        completed |= matches!(event, Event::Finished(_));
                         visible.extend(self.event(event).await?);
                     }
                     result = &mut feeding => break result,
@@ -257,7 +252,7 @@ impl Transfer {
                     // Finalization can race the outer actor's output selection.
                     // Render all older tail events before the unaccepted suffix.
                     while let Ok(event) = self.events.try_recv() {
-                        completed |= event.is_finished();
+                        completed |= matches!(event, Event::Finished(_));
                         visible.extend(self.event(event).await?);
                     }
                     visible.extend(self.terminal_bytes(error.bytes, !completed)?);
@@ -299,24 +294,22 @@ impl Transfer {
             self.shared.io_stop.child_token(),
         ) {
             Ok(engine) => {
-                let progress = engine.status();
                 self.engine = Some(engine);
                 self.update(|s| {
                     s.phase = ZmodemPhase::Running;
-                    s.progress = progress;
                     s.message = crate::i18n::tr(i18n_key::COMMON_TRANSFERRING_FILES).into();
                 });
             }
             Err(error) => {
                 self.cancel_wire().await?;
                 self.finish(Outcome {
-                    success: false,
-                    cancelled: false,
+                    kind: OutcomeKind::Failed,
                     message: crate::trf!(
                         i18n_key::CONNECTIONS_CANNOT_START_FILE_TRANSFER_ERROR,
                         error = format!("{error:#}")
                     ),
                     files: Vec::new(),
+                    skipped_files: Vec::new(),
                 });
             }
         }
@@ -335,10 +328,10 @@ impl Transfer {
         } else if self.pending.is_some() {
             self.cancel_wire().await?;
             self.finish(Outcome {
-                success: false,
-                cancelled: true,
+                kind: OutcomeKind::Cancelled,
                 message: crate::i18n::tr(i18n_key::COMMON_FILE_TRANSFER_CANCELLED).into(),
                 files: Vec::new(),
+                skipped_files: Vec::new(),
             });
         }
         Ok(())
@@ -347,33 +340,33 @@ impl Transfer {
         if self.pending.is_some() {
             self.cancel_wire().await?;
             self.finish(Outcome {
-                success: false,
-                cancelled: false,
+                kind: OutcomeKind::Failed,
                 message: crate::i18n::tr(
                     i18n_key::CONNECTIONS_FILE_SELECTION_TIMED_OUT_TRANSFER_STOPPED,
                 )
                 .into(),
                 files: Vec::new(),
+                skipped_files: Vec::new(),
             });
         }
         Ok(())
     }
     pub async fn event(&mut self, event: Event) -> std::result::Result<Vec<u8>, FailureKind> {
         match event {
-            #[cfg(target_os = "linux")]
             Event::Write(bytes) => {
                 enqueue_write(&self.wire, WriteCommand::Data(bytes), &self.shared).await?;
                 Ok(Vec::new())
             }
             Event::Terminal(bytes) => self.terminal_bytes(bytes, true),
-            #[cfg(target_os = "linux")]
             Event::Progress(progress) => {
                 self.update(|s| s.progress = progress);
                 Ok(Vec::new())
             }
-            #[cfg(any(target_os = "linux", test))]
             Event::Finished(outcome) => {
                 self.finish(outcome);
+                if let Some(request) = self.next_request.take() {
+                    self.begin(request);
+                }
                 Ok(Vec::new())
             }
         }
@@ -395,14 +388,11 @@ impl Transfer {
                         visible.extend(bytes);
                     }
                 }
-                #[cfg(any(target_os = "linux", test))]
                 Event::Finished(outcome) => {
                     self.next_request = None;
                     self.finish(outcome);
                 }
-                #[cfg(target_os = "linux")]
                 Event::Progress(progress) => self.update(|s| s.progress = progress),
-                #[cfg(target_os = "linux")]
                 Event::Write(_) => {}
             }
         }
@@ -446,22 +436,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zmodem_offers_file_selection_for_both_directions_without_local_programs() {
+        let (mut transfer, session, mut writes) = transfer();
+        for (header, direction) in [
+            (HEADER, ZmodemDirection::Download),
+            (
+                b"**\x18B0100000063f694\r\x8a\x11".as_slice(),
+                ZmodemDirection::Upload,
+            ),
+        ] {
+            assert!(transfer.receive(header.to_vec()).await.unwrap().is_empty());
+            let status = session.zmodem_status().unwrap();
+            assert_eq!(status.phase, ZmodemPhase::Waiting);
+            assert_eq!(status.progress.direction, direction);
+            assert!(writes.try_recv().is_err());
+            transfer.cancel(status.id).await.unwrap();
+            assert!(
+                matches!(writes.try_recv(), Ok(WriteCommand::Data(bytes)) if bytes == CANCEL_BYTES)
+            );
+            assert_eq!(
+                transfer.receive(b"shell$ ".to_vec()).await.unwrap(),
+                b"shell$ "
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn zmodem_queued_cancel_outcome_cannot_regress_and_block_input_forever() {
         let (mut transfer, session, _) = transfer();
         transfer.receive(HEADER.to_vec()).await.unwrap();
         transfer.pending.take();
         transfer.update(|s| s.phase = ZmodemPhase::Running);
-        transfer.engine = Some(Engine::finalized_fixture(
-            transfer.event_sender.clone(),
-            false,
-        ));
+        transfer.engine = Some(Engine::finalized_fixture(false));
         transfer
             .event_sender
             .send(Event::Finished(Outcome {
-                success: false,
-                cancelled: true,
+                kind: OutcomeKind::Cancelled,
                 message: "cancelled".into(),
                 files: vec![],
+                skipped_files: Vec::new(),
             }))
             .await
             .unwrap();
@@ -483,10 +496,7 @@ mod tests {
         let (mut transfer, _, _) = transfer();
         transfer.receive(HEADER.to_vec()).await.unwrap();
         transfer.pending.take();
-        transfer.engine = Some(Engine::finalized_fixture(
-            transfer.event_sender.clone(),
-            true,
-        ));
+        transfer.engine = Some(Engine::finalized_fixture(true));
         transfer
             .event_sender
             .send(Event::Terminal(b"older*".to_vec()))
@@ -495,10 +505,10 @@ mod tests {
         transfer
             .event_sender
             .send(Event::Finished(Outcome {
-                success: true,
-                cancelled: false,
+                kind: OutcomeKind::Completed,
                 message: "done".into(),
                 files: vec![],
+                skipped_files: Vec::new(),
             }))
             .await
             .unwrap();
@@ -514,10 +524,7 @@ mod tests {
         let (mut transfer, _, _) = transfer();
         transfer.receive(HEADER.to_vec()).await.unwrap();
         transfer.pending.take();
-        transfer.engine = Some(Engine::finalized_fixture(
-            transfer.event_sender.clone(),
-            true,
-        ));
+        transfer.engine = Some(Engine::finalized_fixture(true));
         assert_eq!(
             transfer
                 .event(Event::Terminal(b"older*".to_vec()))
@@ -536,10 +543,10 @@ mod tests {
         transfer
             .event_sender
             .send(Event::Finished(Outcome {
-                success: true,
-                cancelled: false,
+                kind: OutcomeKind::Completed,
                 message: "done".into(),
                 files: vec![],
+                skipped_files: Vec::new(),
             }))
             .await
             .unwrap();
@@ -606,7 +613,7 @@ mod tests {
         let (mut transfer, session, _) = transfer();
         transfer.receive(HEADER.to_vec()).await.unwrap();
         let first = session.zmodem_status().unwrap().id;
-        // Model a helper that has consumed the admitted request.
+        // The first transfer already owns the stream when the next invitation arrives.
         transfer.pending.take();
         transfer.update(|s| s.phase = ZmodemPhase::Running);
         let mut tail = b"first complete\r\n".to_vec();
@@ -618,10 +625,10 @@ mod tests {
         assert_eq!(session.zmodem_status().unwrap().id, first);
         transfer
             .event(Event::Finished(Outcome {
-                success: true,
-                cancelled: false,
+                kind: OutcomeKind::Completed,
                 message: "done".into(),
                 files: vec![],
+                skipped_files: Vec::new(),
             }))
             .await
             .unwrap();

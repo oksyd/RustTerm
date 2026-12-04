@@ -1,29 +1,22 @@
-//! ZMODEM autostart detection and an isolated bridge to the system lrzsz tools.
-//!
-//! Protocol framing follows lrzsz 0.12.21rc's `zm.c`. The helpers implement the
-//! transfer protocol; this module only recognizes CRC-checked hexadecimal
-//! autostart/final headers and preserves bytes following the final handshake.
-
-use crate::i18n::messages as i18n_key;
-
-#[cfg(target_os = "linux")]
-mod linux;
+//! ZMODEM autostart and native batch transfer over the active terminal byte stream.
+mod files;
+#[cfg(test)]
+mod interop;
+mod protocol;
 mod session;
+mod wire;
+mod worker;
 pub(super) use session::Transfer;
 pub use session::{ZmodemPhase, ZmodemStatus};
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use anyhow::{Context as _, Result, anyhow, bail};
-use tokio::sync::mpsc;
+use crate::i18n::messages as i18n_key;
+use anyhow::{Result, bail};
+use std::{path::PathBuf, time::Duration};
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 const HEX_PREFIX: &[u8] = b"**\x18B";
 const HEADER_LEN: usize = 20;
-#[cfg(target_os = "linux")]
 const QUEUE_CAPACITY: usize = 16;
 const CHUNK_BYTES: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -130,7 +123,7 @@ fn hex_header(bytes: &[u8]) -> Option<u8> {
         decoded[index] = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
     }
     let expected = u16::from_be_bytes([decoded[5], decoded[6]]);
-    (crc16(&decoded[..5]) == expected).then_some(decoded[0])
+    (wire::crc16(&decoded[..5]) == expected).then_some(decoded[0])
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -142,21 +135,6 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn crc16(bytes: &[u8]) -> u16 {
-    let mut crc = 0_u16;
-    for &byte in bytes {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 == 0 {
-                crc << 1
-            } else {
-                (crc << 1) ^ 0x1021
-            };
-        }
-    }
-    crc
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
     DownloadDirectory(PathBuf),
@@ -166,56 +144,64 @@ pub enum Selection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub direction: Direction,
-    /// Aggregate payload bytes reported by the helper (never wire overhead).
+    /// File progress across the batch. Replayed upload offsets are counted once.
     pub bytes_transferred: u64,
+    /// Planned upload bytes, excluding skipped files. Download batch size is unknown.
     pub total_bytes: Option<u64>,
     pub files_completed: usize,
+    pub files_skipped: usize,
+    pub total_files: Option<usize>,
+    /// Basename of the active or most recently processed file.
+    pub current_file: Option<String>,
+    /// Recent payload throughput, excluding framing and checksum reads.
+    pub bytes_per_second: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Outcome {
-    pub success: bool,
-    pub cancelled: bool,
-    pub message: String,
-    /// Successfully published downloads, or the uploaded local paths on success.
-    pub files: Vec<PathBuf>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    #[cfg(target_os = "linux")]
-    Write(Vec<u8>),
-    /// Ordinary terminal output after the final protocol boundary.
-    Terminal(Vec<u8>),
-    #[cfg(target_os = "linux")]
-    Progress(Progress),
-    #[cfg(any(target_os = "linux", test))]
-    Finished(Outcome),
-}
-
-impl Event {
-    fn is_finished(&self) -> bool {
-        #[cfg(any(target_os = "linux", test))]
-        {
-            matches!(self, Self::Finished(_))
-        }
-        #[cfg(not(any(target_os = "linux", test)))]
-        {
-            false
+impl Progress {
+    pub fn new(direction: Direction) -> Self {
+        Self {
+            direction,
+            bytes_transferred: 0,
+            total_bytes: None,
+            files_completed: 0,
+            files_skipped: 0,
+            total_files: None,
+            current_file: None,
+            bytes_per_second: None,
         }
     }
 }
 
-struct InputState {
-    sender: Option<mpsc::Sender<Vec<u8>>>,
-    finalized: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeKind {
+    Completed,
+    CompletedWithSkips,
+    Cancelled,
+    Failed,
 }
 
-type InputRoute = Arc<tokio::sync::Mutex<InputState>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub kind: OutcomeKind,
+    pub message: String,
+    /// Published downloads or peer-confirmed uploads, including partial batches.
+    pub files: Vec<PathBuf>,
+    /// Offered basenames skipped by the receiver, in batch order.
+    pub skipped_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Write(Vec<u8>),
+    /// Ordinary terminal output after the final protocol boundary.
+    Terminal(Vec<u8>),
+    Progress(Progress),
+    Finished(Outcome),
+}
 
 #[derive(Debug)]
 pub struct FeedError {
-    /// The suffix that was not accepted by the helper/event queue.
+    /// The suffix that was not accepted by the transfer worker.
     pub bytes: Vec<u8>,
     /// True only after the final protocol boundary was validated. The actor can
     /// render this suffix directly; false means it must suppress protocol data.
@@ -231,41 +217,26 @@ impl std::fmt::Display for FeedError {
 
 impl std::error::Error for FeedError {}
 
-pub struct Engine {
-    input: InputRoute,
-    events: mpsc::Sender<Event>,
+struct Engine {
+    input: mpsc::Sender<Vec<u8>>,
+    // Sent after all accepted input and the final outcome have reached the actor.
+    ended: watch::Receiver<Option<bool>>,
     cancel: CancellationToken,
-    progress: Arc<Mutex<Progress>>,
-    finished: Arc<AtomicBool>,
-    finalized: Arc<AtomicBool>,
 }
 
 impl Engine {
     #[cfg(test)]
-    pub(super) fn finalized_fixture(events: mpsc::Sender<Event>, handshake_complete: bool) -> Self {
-        let cancel = CancellationToken::new();
-        if !handshake_complete {
-            cancel.cancel();
-        }
+    fn finalized_fixture(handshake_complete: bool) -> Self {
+        let (input, _) = mpsc::channel(1);
+        let (_, ended) = watch::channel(Some(handshake_complete));
         Self {
-            input: Arc::new(tokio::sync::Mutex::new(InputState {
-                sender: None,
-                finalized: true,
-            })),
-            events,
-            cancel,
-            progress: Arc::new(Mutex::new(Progress {
-                direction: Direction::Download,
-                bytes_transferred: 0,
-                total_bytes: None,
-                files_completed: 0,
-            })),
-            finished: Arc::new(AtomicBool::new(handshake_complete)),
-            finalized: Arc::new(AtomicBool::new(true)),
+            input,
+            ended,
+            cancel: CancellationToken::new(),
         }
     }
 
-    pub fn start(
+    fn start(
         request: Request,
         selection: Selection,
         events: mpsc::Sender<Event>,
@@ -280,183 +251,59 @@ impl Engine {
                 i18n_key::CONNECTIONS_THE_SELECTED_FILES_DO_NOT_MATCH_THE_ZMODEM_TRANSFER_DIRECTION
             ));
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (request, selection, events, cancel);
-            bail!(crate::i18n::tr(
-                i18n_key::CONNECTIONS_ZMODEM_FILE_TRANSFER_IS_CURRENTLY_SUPPORTED_ONLY_ON_LINUX
-            ));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let helper = linux::find_helper(request.direction)?;
-            let cancel = cancel.child_token();
-            let progress = Arc::new(Mutex::new(Progress {
-                direction: request.direction,
-                bytes_transferred: 0,
-                total_bytes: None,
-                files_completed: 0,
-            }));
-            let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-            let input = Arc::new(tokio::sync::Mutex::new(InputState {
-                sender: Some(sender),
-                finalized: false,
-            }));
-            let finished = Arc::new(AtomicBool::new(false));
-            let finalized = Arc::new(AtomicBool::new(false));
-            let worker = linux::Worker {
-                input: input.clone(),
-                events: events.clone(),
-                cancel: cancel.clone(),
-                progress: progress.clone(),
-                finished: finished.clone(),
-                finalized: finalized.clone(),
-            };
-            tokio::spawn(worker.run(helper, request, selection, receiver));
-            Ok(Self {
-                input,
-                events,
-                cancel,
-                progress,
-                finished,
-                finalized,
-            })
-        }
+        let (input, receive) = mpsc::channel(QUEUE_CAPACITY);
+        let (done, ended) = watch::channel(None);
+        let cancel = cancel.child_token();
+        tokio::spawn(worker::run(
+            request,
+            selection,
+            receive,
+            events,
+            done,
+            cancel.clone(),
+        ));
+        Ok(Self {
+            input,
+            ended,
+            cancel,
+        })
     }
 
-    /// Bounded and cancellable: a stalled helper cannot indefinitely block the
-    /// session actor. The actor should cancel the transfer if this returns Err.
-    pub async fn feed(&self, bytes: Vec<u8>) -> std::result::Result<(), FeedError> {
+    async fn feed(&self, bytes: Vec<u8>) -> std::result::Result<(), FeedError> {
         for (index, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
-            let result: Result<()> = tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => Err(anyhow!(crate::i18n::tr(i18n_key::CONNECTIONS_ZMODEM_CANCELLED))),
-                result = tokio::time::timeout(IO_TIMEOUT, async {
-                    let route = self.input.lock().await;
-                    if route.finalized {
-                        bail!(crate::i18n::tr(i18n_key::CONNECTIONS_ZMODEM_HAS_ENDED));
-                    }
-                    if let Some(sender) = route.sender.as_ref() {
-                        sender.send(chunk.to_vec()).await.context(crate::i18n::tr(i18n_key::CONNECTIONS_THE_ZMODEM_RECEIVE_CHANNEL_IS_CLOSED))
-                    } else if self.finished.load(Ordering::Acquire) {
-                        self.events.send(Event::Terminal(chunk.to_vec())).await
-                            .context(crate::i18n::tr(i18n_key::CONNECTIONS_THE_ZMODEM_EVENT_CHANNEL_IS_CLOSED))
-                    } else {
-                        bail!(crate::i18n::tr(i18n_key::CONNECTIONS_THE_ZMODEM_RECEIVE_CHANNEL_IS_CLOSED));
-                    }
-                }) => result.context(crate::i18n::tr(i18n_key::CONNECTIONS_ZMODEM_INPUT_TIMED_OUT)).and_then(|result| result),
-            };
-            if let Err(error) = result {
-                return Err(FeedError {
-                    bytes: bytes[index * CHUNK_BYTES..].to_vec(),
-                    terminal: self.finalized.load(Ordering::Acquire)
-                        && self.finished.load(Ordering::Acquire),
-                    message: format!("{error:#}"),
-                });
+            let result = tokio::time::timeout(IO_TIMEOUT, self.input.send(chunk.to_vec())).await;
+            if matches!(result, Ok(Ok(()))) {
+                continue;
             }
+            let (terminal, message) = if result.is_err() {
+                (false, i18n_key::CONNECTIONS_ZMODEM_INPUT_TIMED_OUT)
+            } else {
+                let mut ended = self.ended.clone();
+                let terminal = ended
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|flag| *flag)
+                    .unwrap_or(false);
+                (terminal, i18n_key::CONNECTIONS_ZMODEM_HAS_ENDED)
+            };
+            return Err(FeedError {
+                bytes: bytes[index * CHUNK_BYTES..].to_vec(),
+                terminal,
+                message: crate::i18n::tr(message).into(),
+            });
         }
         Ok(())
     }
 
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         self.cancel.cancel();
-    }
-
-    pub fn status(&self) -> Progress {
-        self.progress
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
-/// Only recognizes completion after the *local* helper emits ZFIN. In
-/// particular, a ZFIN-looking byte sequence in downloaded binary data does not
-/// arm the OO scanner or turn file content into terminal output.
-#[cfg(any(target_os = "linux", test))]
-struct FinishGate {
-    direction: Direction,
-    pending: Vec<u8>,
-    finished: bool,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl FinishGate {
-    fn new(direction: Direction) -> Self {
-        Self {
-            direction,
-            pending: Vec::new(),
-            finished: false,
-        }
-    }
-
-    fn feed(&mut self, bytes: &[u8], armed: bool) -> (Vec<u8>, Vec<u8>) {
-        if self.finished {
-            return (Vec::new(), bytes.to_vec());
-        }
-        if !armed {
-            return (bytes.to_vec(), Vec::new());
-        }
-        self.pending.extend_from_slice(bytes);
-        match self.direction {
-            Direction::Download => {
-                if let Some(start) = self.pending.windows(2).position(|bytes| bytes == b"OO") {
-                    let terminal = self.pending.split_off(start + 2);
-                    self.finished = true;
-                    (std::mem::take(&mut self.pending), terminal)
-                } else {
-                    let keep = usize::from(self.pending.ends_with(b"O"));
-                    let helper = self.pending.drain(..self.pending.len() - keep).collect();
-                    (helper, Vec::new())
-                }
-            }
-            Direction::Upload => {
-                let mut offset = 0;
-                while let Some(relative) = find_prefix(&self.pending[offset..]) {
-                    let start = offset + relative;
-                    if self.pending.len() - start < HEADER_LEN {
-                        return (self.pending.drain(..start).collect(), Vec::new());
-                    }
-                    if hex_header(&self.pending[start..]) == Some(8) {
-                        let terminal = self.pending.split_off(start + HEADER_LEN);
-                        self.finished = true;
-                        return (std::mem::take(&mut self.pending), terminal);
-                    }
-                    offset = start + 1;
-                }
-                let keep = prefix_suffix_len(&self.pending);
-                (
-                    self.pending.drain(..self.pending.len() - keep).collect(),
-                    Vec::new(),
-                )
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-#[cfg(target_os = "linux")]
-struct FinalHeaderScanner {
-    tail: Vec<u8>,
-}
-
-#[cfg(target_os = "linux")]
-impl FinalHeaderScanner {
-    fn feed(&mut self, bytes: &[u8]) -> bool {
-        self.tail.extend_from_slice(bytes);
-        let found = self
-            .tail
-            .windows(HEADER_LEN)
-            .any(|window| hex_header(window) == Some(8));
-        let discard = self.tail.len().saturating_sub(HEADER_LEN - 1);
-        self.tail.drain(..discard);
-        found
+        self.cancel();
     }
 }
 
@@ -470,7 +317,7 @@ mod tests {
         for byte in data {
             result.extend_from_slice(format!("{byte:02x}").as_bytes());
         }
-        result.extend_from_slice(format!("{:04x}\r\n", crc16(&data)).as_bytes());
+        result.extend_from_slice(format!("{:04x}\r\n", wire::crc16(&data)).as_bytes());
         result
     }
 
@@ -510,33 +357,5 @@ mod tests {
         visible.extend(detector.flush());
         let expected = [b"prompt **".as_slice(), &invalid, b"tail *"].concat();
         assert_eq!(visible, expected);
-    }
-
-    #[test]
-    fn zmodem_download_final_gate_does_not_leak_binary_or_drop_prompt() {
-        let mut gate = FinishGate::new(Direction::Download);
-        let binary = [header(8, 0), b"OObinary payload".to_vec()].concat();
-        assert_eq!(gate.feed(&binary, false), (binary, Vec::new()));
-        assert_eq!(gate.feed(b"O", true), (Vec::new(), Vec::new()));
-        assert_eq!(
-            gate.feed(b"O\r\nshell$ ", true),
-            (b"OO".to_vec(), b"\r\nshell$ ".to_vec())
-        );
-        assert_eq!(gate.feed(b"next", true), (Vec::new(), b"next".to_vec()));
-    }
-
-    #[test]
-    fn zmodem_upload_final_header_preserves_tail_at_every_boundary() {
-        let final_header = header(8, 0);
-        for split in 0..=final_header.len() {
-            let mut gate = FinishGate::new(Direction::Upload);
-            let (mut protocol, mut visible) = gate.feed(&final_header[..split], true);
-            let tail = [&final_header[split..], b"shell$ "].concat();
-            let (rest, terminal) = gate.feed(&tail, true);
-            protocol.extend(rest);
-            visible.extend(terminal);
-            assert_eq!(protocol, final_header);
-            assert_eq!(visible, b"shell$ ");
-        }
     }
 }

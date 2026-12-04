@@ -12,8 +12,6 @@ terminal-cancel-all-unfinished-transfers = 取消全部未完成传输
 
 terminal-cancel-transfer = 取消传输
 
-terminal-cancel-transfers-and-close = 取消传输并关闭
-
 terminal-cancel-unfinished-transfers-and-close = 取消未完成的传输并关闭？
 
 terminal-cancelled = 已取消
@@ -55,8 +53,6 @@ terminal-completed-files-retained = ；已完成的 { $count } 个文件已保�
 terminal-connection-and-status-details = 连接与状态详情
 
 terminal-connection-id-started-started-ended-ended-state = 连接记录 { $id } · 开始于 { $started } · 结束于 { $ended } · { $state }
-
-terminal-continue-transfers = 继续传输
 
 terminal-control-characters-were-removed = 已过滤控制字符。
 
@@ -353,8 +349,6 @@ terminal-view-final-alternate-screen = 查看最终备用屏
 
 terminal-view-main-buffer = 查看主缓冲区
 
-terminal-view-transfer-details = 查看传输详情
-
 terminal-waiting-for-authentication = 等待认证
 
 terminal-waiting-for-host-confirmation = 等待主机确认
@@ -363,7 +357,20 @@ terminal-waiting-for-terminal = 等待终端
 
 terminal-zmodem-completed-files = ZMODEM 完成：{ $count } 个文件
 
-terminal-zmodem-direction-status = ZMODEM { $direction } · { $status }
+terminal-zmodem-uploading = 正在上传
+terminal-zmodem-downloading = 正在下载
+terminal-zmodem-uploading-file = 正在上传 { $name }
+terminal-zmodem-downloading-file = 正在下载 { $name }
+terminal-zmodem-uploading-files = 正在上传 { $count } 个文件
+terminal-zmodem-downloading-files = 正在下载 { $count } 个文件
+terminal-zmodem-uploaded-files = 已上传 { $count } 个文件
+terminal-zmodem-downloaded-files = 已下载 { $count } 个文件
+terminal-zmodem-received-bytes = 已接收 { $bytes }
+terminal-zmodem-sent-bytes = 已发送 { $bytes }
+terminal-zmodem-speed = { $rate }/秒
+terminal-zmodem-time-remaining = 预计剩余 { $time }
+terminal-zmodem-skipped-files = 已跳过的文件
+terminal-zmodem-transferred-files = 已传输的文件
 
 terminal-zmodem-select-a-download-folder = ZMODEM：选择下载保存目录
 
@@ -415,3 +422,13 @@ terminal-select-enclosed-shortcut = Alt + 双击
 terminal-retry-plain-shell = 用普通 Shell 重连
 terminal-retry-session-changed = 会话或连接目标已变化，请使用当前连接设置重新连接。
 terminal-retry-plain-shell-once = 在当前标签重连，仅本次关闭 Shell 集成
+
+terminal-zmodem-incomplete-file = 远端在文件传输完成前结束了传输。
+terminal-zmodem-incomplete-batch = 远端在确认所有文件前结束了传输。
+terminal-zmodem-changed-offer = 重传期间远端文件的名称或大小发生了变化。
+terminal-zmodem-size-mismatch = 远端发送的数据超过了声明的文件大小。
+terminal-zmodem-invalid-size = 远端声明的 ZMODEM 文件大小无效，单个文件须小于 4 GiB。
+terminal-zmodem-invalid-offset = 远端请求的偏移量超出了文件末尾。
+terminal-zmodem-retry-limit = 多次重试后仍无法恢复文件传输。
+terminal-zmodem-remote-command-disabled = 远端请求通过 ZMODEM 执行命令。RustTerm 仅接受文件传输。
+terminal-zmodem-remote-file-error = 远端报告了文件读写错误。

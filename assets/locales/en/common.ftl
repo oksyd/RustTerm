@@ -35,14 +35,12 @@ common-cli-help =
 
     Configuration: $XDG_CONFIG_HOME/rustterm or ~/.config/rustterm
     Default shortcuts: Ctrl+Shift+T new terminal · W close pane · C/V copy/paste · F search · S SFTP · D/E split · J next pane · Ctrl+Tab next tab
-    sz/rz requires lrzsz on this machine; a handshake opens the file or destination picker.
+    Run rz on the remote host to upload files, or sz to choose where to save incoming files.
     Shell arguments are passed directly. Passwords and passphrases are not written to ordinary configuration.
 
 common-close = Close
 
 common-close-the-current-dialog-to-continue = Close the current dialog to continue.
-
-common-close-the-file-editor-before-browsing = Close the file editor before browsing.
 
 common-close-value-esc = Close value · Esc
 

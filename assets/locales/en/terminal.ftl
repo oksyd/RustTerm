@@ -16,8 +16,6 @@ terminal-cancel-all-unfinished-transfers = Cancel all unfinished transfers
 
 terminal-cancel-transfer = Cancel transfer
 
-terminal-cancel-transfers-and-close = Cancel transfers and close
-
 terminal-cancel-unfinished-transfers-and-close = Cancel unfinished transfers and close?
 
 terminal-cancelled = Cancelled
@@ -63,8 +61,6 @@ terminal-completed-files-retained =
 terminal-connection-and-status-details = Connection and status details
 
 terminal-connection-id-started-started-ended-ended-state = Connection { $id } · Started { $started } · Ended { $ended } · { $state }
-
-terminal-continue-transfers = Continue transfers
 
 terminal-control-characters-were-removed = Control characters were removed.
 
@@ -365,8 +361,6 @@ terminal-view-final-alternate-screen = View final alternate screen
 
 terminal-view-main-buffer = View main buffer
 
-terminal-view-transfer-details = View transfer details
-
 terminal-waiting-for-authentication = Waiting for authentication
 
 terminal-waiting-for-host-confirmation = Waiting for host confirmation
@@ -379,7 +373,36 @@ terminal-zmodem-completed-files =
        *[other] ZMODEM complete: { $count } files
     }
 
-terminal-zmodem-direction-status = ZMODEM { $direction } · { $status }
+terminal-zmodem-uploading = Uploading
+terminal-zmodem-downloading = Downloading
+terminal-zmodem-uploading-file = Uploading { $name }
+terminal-zmodem-downloading-file = Downloading { $name }
+terminal-zmodem-uploading-files =
+    { $count ->
+        [one] Uploading { $count } file
+       *[other] Uploading { $count } files
+    }
+terminal-zmodem-downloading-files =
+    { $count ->
+        [one] Downloading { $count } file
+       *[other] Downloading { $count } files
+    }
+terminal-zmodem-uploaded-files =
+    { $count ->
+        [one] Uploaded { $count } file
+       *[other] Uploaded { $count } files
+    }
+terminal-zmodem-downloaded-files =
+    { $count ->
+        [one] Downloaded { $count } file
+       *[other] Downloaded { $count } files
+    }
+terminal-zmodem-received-bytes = Received { $bytes }
+terminal-zmodem-sent-bytes = Sent { $bytes }
+terminal-zmodem-speed = { $rate }/s
+terminal-zmodem-time-remaining = About { $time } remaining
+terminal-zmodem-skipped-files = Skipped files
+terminal-zmodem-transferred-files = Transferred files
 
 terminal-zmodem-select-a-download-folder = ZMODEM: select a download folder
 
@@ -431,3 +454,13 @@ terminal-invalid-shell-action = Unsupported shell or invalid shell action.
 
 terminal-select-enclosed = Select inside brackets or quotes
 terminal-select-enclosed-shortcut = Alt + double-click
+
+terminal-zmodem-incomplete-file = The remote host ended the transfer before the file was complete.
+terminal-zmodem-incomplete-batch = The remote host ended the transfer before confirming all files.
+terminal-zmodem-changed-offer = The remote file name or size changed during retransmission.
+terminal-zmodem-size-mismatch = The remote host sent more data than the declared file size.
+terminal-zmodem-invalid-size = The remote host sent an invalid ZMODEM file size. Each file must be smaller than 4 GiB.
+terminal-zmodem-invalid-offset = The remote host requested an offset past the end of the file.
+terminal-zmodem-retry-limit = The file transfer could not resume after repeated attempts.
+terminal-zmodem-remote-command-disabled = The remote host requested a command through ZMODEM. RustTerm accepts file transfers only.
+terminal-zmodem-remote-file-error = The remote host reported a file error.

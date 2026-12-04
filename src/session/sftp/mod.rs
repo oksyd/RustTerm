@@ -6,7 +6,7 @@
 use crate::i18n::messages as i18n_key;
 
 mod workflows;
-pub use workflows::{SftpConflictPolicy, SftpTextDocument};
+pub use workflows::SftpConflictPolicy;
 
 use russh::{Channel, ChannelMsg, client};
 use russh_sftp::{
@@ -214,14 +214,13 @@ enum Request {
     Rename(String, String),
     Remove(String, bool),
     ReadText(String),
-    SaveText(SftpTextDocument, String),
 }
 enum Response {
     Entries(Vec<SftpEntry>),
     Path(String),
     IsDirectory(bool),
     Done,
-    Text(SftpTextDocument),
+    Text(String),
 }
 
 impl SftpClient {
@@ -236,25 +235,12 @@ impl SftpClient {
         }
     }
 
-    pub async fn read_text(&self, path: &str) -> Result<SftpTextDocument, SftpError> {
+    pub async fn read_text(&self, path: &str) -> Result<String, SftpError> {
         validate_path(path)?;
         match self.request(Request::ReadText(path.into())).await? {
             Response::Text(document) => Ok(document),
             _ => Err(SftpError::Remote(
                 "unexpected response to read text request".into(),
-            )),
-        }
-    }
-    pub async fn save_text(
-        &self,
-        original: SftpTextDocument,
-        content: String,
-    ) -> Result<SftpTextDocument, SftpError> {
-        validate_target(&original.path)?;
-        match self.request(Request::SaveText(original, content)).await? {
-            Response::Text(document) => Ok(document),
-            _ => Err(SftpError::Remote(
-                "unexpected response to save text request".into(),
             )),
         }
     }
@@ -366,15 +352,12 @@ impl SftpClient {
                 let _permit = permit;
                 let result = async {
                     let mut connection = Connection::open(&inner, &cancel).await?;
-                    let save = matches!(&request, Request::SaveText(..));
-                    let operation = execute_request(&connection.raw, request, &inner.stop, &cancel);
-                    let result = if save {
-                        // Saves own their cancellation boundaries so a pending
-                        // create/commit can finish before cleanup or shutdown.
-                        operation.await
-                    } else {
-                        bounded(&cancel, OPERATION_TIMEOUT, operation).await
-                    };
+                    let result = bounded(
+                        &cancel,
+                        OPERATION_TIMEOUT,
+                        execute_request(&connection.raw, request),
+                    )
+                    .await;
                     connection.shutdown().await;
                     result
                 }
@@ -652,19 +635,9 @@ async fn list_directory(raw: &RawSftpSession, path: &str) -> Result<Vec<SftpEntr
     Ok(entries)
 }
 
-async fn execute_request(
-    raw: &RawSftpSession,
-    request: Request,
-    stop: &CancellationToken,
-    cancel: &CancellationToken,
-) -> Result<Response, SftpError> {
+async fn execute_request(raw: &RawSftpSession, request: Request) -> Result<Response, SftpError> {
     match request {
         Request::ReadText(path) => workflows::read_text(raw, path).await.map(Response::Text),
-        Request::SaveText(original, content) => {
-            workflows::save_text(raw, stop, cancel, original, content)
-                .await
-                .map(Response::Text)
-        }
         Request::Canonicalize(path) => {
             let response = raw.realpath(path).await?;
             let path = response
@@ -1109,19 +1082,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn execute_request(
-        raw: &RawSftpSession,
-        request: Request,
-    ) -> Result<Response, SftpError> {
-        super::execute_request(
-            raw,
-            request,
-            &CancellationToken::new(),
-            &CancellationToken::new(),
-        )
-        .await
-    }
 
     #[test]
     fn remote_names_follow_posix_path_rules() {
@@ -1646,67 +1606,6 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn dropping_public_save_future_cleans_remote_file_before_closing_channel() {
-        use std::sync::atomic::Ordering;
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let remote = Arc::new(MemoryRemote::default());
-            remote
-                .files
-                .lock()
-                .unwrap()
-                .insert("/config".into(), b"original".to_vec());
-            let (handle, server) = memory_ssh_connection(remote.clone()).await;
-            let (sftp, mut requests) = SftpClient::new(CancellationToken::new());
-
-            let mut read = Box::pin(sftp.read_text("/config"));
-            let request = tokio::select! {
-                request = requests.recv() => request.unwrap(),
-                _ = &mut read => panic!("read finished before its channel was opened"),
-            };
-            let channel = handle.channel_open_session().await.unwrap();
-            assert!(request.reply.send(Ok(OpenedChannel::new(channel))).is_ok());
-            let document = read.await.unwrap();
-            remote.channel_closed.notified().await;
-
-            remote.pause_write.store(true, Ordering::Release);
-            let mut save = Box::pin(sftp.save_text(document, "local edit".into()));
-            let request = tokio::select! {
-                request = requests.recv() => request.unwrap(),
-                _ = &mut save => panic!("save finished before its channel was opened"),
-            };
-            let channel = handle.channel_open_session().await.unwrap();
-            assert!(request.reply.send(Ok(OpenedChannel::new(channel))).is_ok());
-            tokio::select! {
-                _ = remote.write_started.notified() => {},
-                _ = &mut save => panic!("save finished before the paused write"),
-            }
-            assert_eq!(remote.files.lock().unwrap().len(), 2);
-
-            // Dropping the public future must cancel its detached worker without
-            // dropping the worker's cleanup or closing the SSH channel too early.
-            drop(save);
-            remote.resume_write.notify_one();
-            remote.channel_closed.notified().await;
-            {
-                let files = remote.files.lock().unwrap();
-                assert_eq!(files.len(), 1);
-                assert_eq!(files["/config"], b"original");
-            }
-            assert!(!handle.is_closed());
-            drop(sftp);
-            handle
-                .disconnect(russh::Disconnect::ByApplication, "", "")
-                .await
-                .unwrap();
-            assert!(matches!(handle.await, Err(russh::Error::Disconnect)));
-            server.await.unwrap().unwrap();
-        })
-        .await
-        .unwrap();
-    }
-
     /// An actual SSH transport plus SFTP v3 packets, backed by a tiny in-memory
     /// filesystem. This checks the public executor bridge and shell isolation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1795,6 +1694,24 @@ mod tests {
             .unwrap();
         assert_eq!(canonical, "/home/test");
 
+        {
+            let mut files = remote.files.lock().unwrap();
+            files.insert(
+                "/home/test/preview".into(),
+                "第一行\r\nlog".as_bytes().to_vec(),
+            );
+            files.insert("/home/test/oversize".into(), vec![b'x'; 1024 * 1024 + 1]);
+        }
+        let preview: String = client.read_text("/home/test/preview").await.unwrap();
+        assert_eq!(preview, "第一行\r\nlog");
+        *remote.last_closed.lock().unwrap() = None;
+        *remote.fail_read_offset.lock().unwrap() = Some(0);
+        assert!(client.read_text("/home/test/preview").await.is_err());
+        assert_eq!(
+            remote.last_closed.lock().unwrap().as_deref(),
+            Some("/home/test/preview")
+        );
+        assert!(client.read_text("/home/test/oversize").await.is_err());
         client.mkdir("/home/test/sub").await.unwrap();
         assert!(
             client
@@ -1816,6 +1733,7 @@ mod tests {
             SftpTransferState::Completed(SftpTransferOutcome::single("a".into()))
         );
         assert_eq!(upload.progress().bytes_done, bytes.len() as u64);
+        assert!(client.read_text("/home/test/sub/a").await.is_err());
         assert_eq!(
             remote.files.lock().unwrap().get("/home/test/sub/a"),
             Some(&bytes)
@@ -1870,6 +1788,24 @@ mod tests {
             SftpTransferState::Failed(_)
         ));
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
+
+        std::fs::write(&target, "updated locally").unwrap();
+        let uploaded = client
+            .upload_tree(
+                target,
+                "/home/test/sub/b".into(),
+                SftpConflictPolicy::Overwrite,
+            )
+            .unwrap();
+        wait_transfer(&uploaded).await;
+        assert!(matches!(
+            uploaded.progress().state,
+            SftpTransferState::Completed(_)
+        ));
+        assert_eq!(
+            client.read_text("/home/test/sub/b").await.unwrap(),
+            "updated locally"
+        );
 
         remote.pause_write.store(true, Ordering::Release);
         let cancelled = client
@@ -2139,179 +2075,10 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn remote_edit_rejects_changed_content_without_overwriting_it() {
-        let remote = Arc::new(MemoryRemote::default());
-        remote
-            .files
-            .lock()
-            .unwrap()
-            .insert("/config".into(), b"original".to_vec());
-        let (client_stream, server_stream) = tokio::io::duplex(4096);
-        let server = tokio::spawn(russh_sftp::server::run(
-            server_stream,
-            TestSftp {
-                remote: remote.clone(),
-                listed: false,
-            },
-        ));
-        let raw = RawSftpSession::new(client_stream);
-        raw.init().await.unwrap();
-        let document = workflows::read_text(&raw, "/config".into()).await.unwrap();
-        remote
-            .files
-            .lock()
-            .unwrap()
-            .insert("/config".into(), b"remote edit".to_vec());
-        assert!(
-            workflows::save_text(
-                &raw,
-                &CancellationToken::new(),
-                &CancellationToken::new(),
-                document,
-                "local edit".into(),
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(remote.files.lock().unwrap()["/config"], b"remote edit");
-        raw.close_session().unwrap();
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn remote_edit_cancellation_cleans_confirmed_temporary_files() {
-        use std::sync::atomic::Ordering;
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for cancel_during_create in [true, false] {
-                let remote = Arc::new(MemoryRemote::default());
-                remote
-                    .files
-                    .lock()
-                    .unwrap()
-                    .insert("/config".into(), b"original".to_vec());
-                let (client_stream, server_stream) = tokio::io::duplex(4096);
-                let server = tokio::spawn(russh_sftp::server::run(
-                    server_stream,
-                    TestSftp {
-                        remote: remote.clone(),
-                        listed: false,
-                    },
-                ));
-                let raw = Arc::new(RawSftpSession::new(client_stream));
-                raw.init().await.unwrap();
-                let document = workflows::read_text(&raw, "/config".into()).await.unwrap();
-                if cancel_during_create {
-                    remote.pause_create.store(true, Ordering::Release);
-                } else {
-                    remote.pause_write.store(true, Ordering::Release);
-                }
-                let stop = CancellationToken::new();
-                let cancel = stop.child_token();
-                let save_cancel = cancel.clone();
-                let save_raw = raw.clone();
-                let save = tokio::spawn(async move {
-                    super::execute_request(
-                        &save_raw,
-                        Request::SaveText(document, "local edit".into()),
-                        &stop,
-                        &save_cancel,
-                    )
-                    .await
-                });
-                if cancel_during_create {
-                    remote.create_started.notified().await;
-                } else {
-                    remote.write_started.notified().await;
-                    assert_eq!(remote.files.lock().unwrap().len(), 2);
-                }
-                cancel.cancel();
-                if cancel_during_create {
-                    remote.resume_create.notify_one();
-                } else {
-                    remote.resume_write.notify_one();
-                }
-                assert!(matches!(save.await.unwrap(), Err(SftpError::Cancelled)));
-                {
-                    let files = remote.files.lock().unwrap();
-                    assert_eq!(files.len(), 1);
-                    assert_eq!(files["/config"], b"original");
-                }
-                raw.close_session().unwrap();
-                server.await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn remote_edit_reports_success_when_cancelled_after_commit() {
-        use std::sync::atomic::Ordering;
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let remote = Arc::new(MemoryRemote::default());
-            remote
-                .files
-                .lock()
-                .unwrap()
-                .insert("/config".into(), b"original".to_vec());
-            remote.pause_commit.store(true, Ordering::Release);
-            let (client_stream, server_stream) = tokio::io::duplex(4096);
-            let server = tokio::spawn(russh_sftp::server::run(
-                server_stream,
-                TestSftp {
-                    remote: remote.clone(),
-                    listed: false,
-                },
-            ));
-            let raw = Arc::new(RawSftpSession::new(client_stream));
-            raw.init().await.unwrap();
-            let document = workflows::read_text(&raw, "/config".into()).await.unwrap();
-            let stop = CancellationToken::new();
-            let cancel = stop.child_token();
-            let save_cancel = cancel.clone();
-            let save_raw = raw.clone();
-            let save = tokio::spawn(async move {
-                super::execute_request(
-                    &save_raw,
-                    Request::SaveText(document, "local edit".into()),
-                    &stop,
-                    &save_cancel,
-                )
-                .await
-            });
-            remote.commit_started.notified().await;
-            assert_eq!(remote.files.lock().unwrap()["/config"], b"local edit");
-            cancel.cancel();
-            remote.resume_commit.notify_one();
-            let Response::Text(document) = save.await.unwrap().unwrap() else {
-                panic!("save returned a non-text response");
-            };
-            assert_eq!(document.text, "local edit");
-            // The returned baseline must support the next save without a false conflict.
-            workflows::save_text(
-                &raw,
-                &CancellationToken::new(),
-                &CancellationToken::new(),
-                document,
-                "second edit".into(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(remote.files.lock().unwrap().len(), 1);
-            assert_eq!(remote.files.lock().unwrap()["/config"], b"second edit");
-            raw.close_session().unwrap();
-            server.await.unwrap();
-        })
-        .await
-        .unwrap();
-    }
-
     #[derive(Default)]
     struct MemoryRemote {
         files: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        last_closed: Mutex<Option<String>>,
         reported_sizes: Mutex<std::collections::BTreeMap<String, u64>>,
         directories: Mutex<std::collections::BTreeSet<String>>,
         links: Mutex<std::collections::BTreeMap<String, String>>,
@@ -2320,15 +2087,12 @@ mod tests {
         shell_input: Mutex<Vec<u8>>,
         pause_write: std::sync::atomic::AtomicBool,
         pause_create: std::sync::atomic::AtomicBool,
-        pause_commit: std::sync::atomic::AtomicBool,
         fail_write_offset: Mutex<Option<u64>>,
         fail_read_offset: Mutex<Option<u64>>,
         create_started: tokio::sync::Notify,
         resume_create: tokio::sync::Notify,
         write_started: tokio::sync::Notify,
         resume_write: tokio::sync::Notify,
-        commit_started: tokio::sync::Notify,
-        resume_commit: tokio::sync::Notify,
         channel_closed: tokio::sync::Notify,
     }
     struct TestSsh {
@@ -2565,8 +2329,9 @@ mod tests {
         async fn close(
             &mut self,
             id: u32,
-            _: String,
+            handle: String,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            *self.remote.last_closed.lock().unwrap() = Some(handle);
             Ok(ok_status(id))
         }
         async fn read(
@@ -2641,19 +2406,9 @@ mod tests {
             };
             let source = path();
             let target = path();
-            {
-                let mut files = self.remote.files.lock().unwrap();
-                let bytes = files.remove(&source).ok_or(StatusCode::NoSuchFile)?;
-                files.insert(target, bytes);
-            }
-            if self
-                .remote
-                .pause_commit
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-            {
-                self.remote.commit_started.notify_one();
-                self.remote.resume_commit.notified().await;
-            }
+            let mut files = self.remote.files.lock().unwrap();
+            let bytes = files.remove(&source).ok_or(StatusCode::NoSuchFile)?;
+            files.insert(target, bytes);
             Ok(russh_sftp::protocol::Packet::Status(ok_status(id)))
         }
         async fn rename(

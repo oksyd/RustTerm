@@ -1,0 +1,101 @@
+use super::*;
+use crate::app::interaction::WindowState;
+use gpui::size;
+use rustterm::{
+    config::{AppPaths, Settings},
+    session::TelnetOptions,
+};
+use std::{io::Write, net::TcpListener};
+
+fn wait_for_transfer(session: &Session, ready: impl Fn(&ZmodemStatus) -> bool) -> ZmodemStatus {
+    let mut changes = session.subscribe_changes();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(status) = session.zmodem_status()
+                        && ready(&status)
+                    {
+                        return status;
+                    }
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("timed out waiting for transfer status")
+        })
+}
+
+#[gpui::test]
+fn narrow_terminal_keeps_the_transfer_above_output_and_cancel_clickable(
+    app: &mut gpui::TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
+    let file = directory
+        .path()
+        .join(format!("{}.txt", "document".repeat(12)));
+    std::fs::write(&file, b"test").unwrap();
+    let server = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let session = Session::spawn_telnet(
+        TelnetOptions {
+            host: std::net::Ipv4Addr::LOCALHOST.to_string(),
+            port: server.local_addr().unwrap().port(),
+            timeout_secs: 5,
+        },
+        80,
+        24,
+        100,
+    )
+    .unwrap();
+    let (mut peer, _) = server.accept().unwrap();
+    // A receiving peer requests an upload and waits for the file offer.
+    peer.write_all(b"**\x18B0100000063f694\r\x8a\x11").unwrap();
+    let request = wait_for_transfer(&session, |s| s.phase == ZmodemPhase::Waiting);
+    session
+        .accept_zmodem(request.id, ZmodemSelection::UploadFiles(vec![file]))
+        .unwrap();
+    wait_for_transfer(&session, |s| s.progress.total_bytes == Some(4));
+    let (view, cx) = app.add_window_view(|window, cx| {
+        TerminalView::new(
+            0,
+            "test".into(),
+            Ok(session),
+            &Settings::default(),
+            WindowState::new(window, &paths),
+            window,
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(256.), px(320.)));
+    cx.run_until_parked();
+    let row = cx.debug_bounds("zmodem-bar").unwrap();
+    let cancel = cx.debug_bounds("zmodem-cancel").unwrap();
+    let fill = cx.debug_bounds("zmodem-progress").unwrap();
+    let terminal = cx.update(|_, cx| view.read(cx).bounds.unwrap());
+    assert!(row.bottom() <= terminal.top());
+    assert_eq!(
+        fill.size.width,
+        px(0.),
+        "the peer has not accepted the file"
+    );
+    assert!(cancel.size.width > px(0.) && row.contains(&cancel.center()));
+    assert!(cancel.right() <= px(256.));
+    cx.simulate_click(cancel.center(), Default::default());
+    cx.update(|_, cx| {
+        let session = &view.read(cx).runs[0];
+        wait_for_transfer(session, |s| s.phase == ZmodemPhase::Cancelled);
+        // The peer starts another batch before the user dismisses the previous result.
+        peer.write_all(b"**\x18B0100000063f694\r\x8a\x11").unwrap();
+        let next = wait_for_transfer(session, |s| s.phase == ZmodemPhase::Waiting);
+        assert_ne!(next.id, request.id);
+        let run_id = session.id();
+        view.update(cx, |view, cx| view.dismiss_transfer(run_id, request.id, cx));
+        let session = &view.read(cx).runs[0];
+        assert_eq!(session.zmodem_status(), Some(next));
+        session.close();
+    });
+}

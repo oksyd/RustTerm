@@ -98,7 +98,7 @@ impl FileTransferView {
         {
             return;
         }
-        if self.preview.is_some() || self.editor.is_some() {
+        if self.editor.is_some() {
             self.error = Some(i18n_key::SFTP_FINISH_EDITING_BEFORE_CHANGING_FOLDERS.into());
             cx.notify();
             return;
@@ -109,6 +109,7 @@ impl FileTransferView {
             return;
         }
         self.pending_directory = None;
+        self.preview = None;
         self.cancel_path_edit(cx);
         self.load_directory(requested, target, cx);
     }

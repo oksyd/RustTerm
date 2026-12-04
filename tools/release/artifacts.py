@@ -278,7 +278,7 @@ def package_deb(source, output):
             'Homepage: https://github.com/oksyd/RustTerm\n'
             'Bugs: https://github.com/oksyd/RustTerm/issues\n'
             f'Installed-Size: {installed_size}\nDepends: {dependencies}\n'
-            'Suggests: lrzsz, gnome-keyring\n'
+            'Suggests: gnome-keyring\n'
             'Description: Native terminal, remote desktop, and database workspace\n'
             ' RustTerm provides local and SSH terminals, SFTP, RDP, and database clients.\n',
             encoding='utf-8')

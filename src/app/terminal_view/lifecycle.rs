@@ -240,6 +240,7 @@ impl TerminalView {
             trust_prompt: None,
             zmodem_prompt: None,
             zmodem: None,
+            transfer_feedback: Default::default(),
             window_state,
             selection_drag: None,
             selection_pointer: None,

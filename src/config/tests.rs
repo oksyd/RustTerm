@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn new_configs_sample_resources_on_demand_and_existing_configs_keep_their_preference() {
+    let dir = private_directory();
+    let path = dir.path().join("settings.toml");
+    let fresh = AppConfig::load(&path).unwrap();
+    assert!(!fresh.settings.status_bar_monitoring);
+    fresh.save(&path).unwrap();
+    assert!(
+        !AppConfig::load(&path)
+            .unwrap()
+            .settings
+            .status_bar_monitoring
+    );
+
+    for (settings, monitoring) in [
+        ("", true),
+        ("[settings]\nfont_size = 15", true),
+        ("[settings]\nstatus_bar_monitoring = true", true),
+        ("[settings]\nstatus_bar_monitoring = false", false),
+    ] {
+        write_private(
+            &path,
+            &format!("schema_version = {SCHEMA_VERSION}\n{settings}"),
+        );
+        let existing = AppConfig::load(&path).unwrap();
+        assert_eq!(existing.settings.status_bar_monitoring, monitoring);
+        existing.save(&path).unwrap();
+        assert_eq!(
+            AppConfig::load(&path)
+                .unwrap()
+                .settings
+                .status_bar_monitoring,
+            monitoring
+        );
+    }
+}
+
+#[test]
 fn elasticsearch_profiles_preserve_authentication_and_ssh_routes_without_secrets() {
     let ssh = Profile::ssh(
         "Gateway",

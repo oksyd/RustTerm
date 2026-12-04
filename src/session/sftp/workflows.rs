@@ -1,16 +1,15 @@
 use crate::i18n::messages as i18n_key;
 
 use super::{
-    CHUNK, CLEANUP_TIMEOUT, ClientInner, Connection, MAX_ENTRIES, MAX_LIST_BYTES,
-    OPERATION_TIMEOUT, REQUEST_TIMEOUT, SftpError, SftpTransferOutcome, TransferState, bounded,
-    ensure_absent, join_remote, list_directory, open_regular_file, remote_temporary, set_progress,
-    sftp_filename_parts, validate_name, validate_target,
+    CHUNK, CLEANUP_TIMEOUT, ClientInner, Connection, MAX_ENTRIES, MAX_LIST_BYTES, REQUEST_TIMEOUT,
+    SftpError, SftpTransferOutcome, TransferState, bounded, ensure_absent, join_remote,
+    list_directory, open_regular_file, remote_temporary, set_progress, sftp_filename_parts,
+    validate_name, validate_target,
 };
 use russh_sftp::{
     client::{RawSftpSession, error::Error as ProtocolError},
     protocol::{FileAttributes, OpenFlags, StatusCode},
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::{
     io,
@@ -23,7 +22,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
 const MAX_DEPTH: usize = 64;
-pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SftpConflictPolicy {
@@ -31,14 +30,6 @@ pub enum SftpConflictPolicy {
     Rename,
     Skip,
     Overwrite,
-}
-
-#[derive(Clone)]
-pub struct SftpTextDocument {
-    pub path: String,
-    pub text: String,
-    digest: [u8; 32],
-    permissions: Option<u32>,
 }
 
 pub(super) struct TransferPlan {
@@ -890,206 +881,32 @@ fn rename_error(error: ProtocolError) -> SftpError {
     }
 }
 
-pub(super) async fn read_text(
-    raw: &RawSftpSession,
-    path: String,
-) -> Result<SftpTextDocument, SftpError> {
+pub(super) async fn read_text(raw: &RawSftpSession, path: String) -> Result<String, SftpError> {
     let attrs = raw.lstat(path.clone()).await?.attrs;
     regular_or_directory(&attrs)?;
+    let unsupported = || failure(i18n_key::SFTP_PREVIEW_SUPPORTS_UTF_8_TEXT_FILES_UP_TO_1_MIB);
     if attrs.is_dir() || attrs.size.is_some_and(|size| size > MAX_TEXT_BYTES as u64) {
-        return Err(failure(
-            i18n_key::SFTP_PREVIEW_SUPPORTS_UTF_8_TEXT_FILES_UP_TO_1_MIB,
-        ));
+        return Err(unsupported());
     }
     let handle = raw
-        .open(path.clone(), OpenFlags::READ, FileAttributes::empty())
+        .open(path, OpenFlags::READ, FileAttributes::empty())
         .await?
         .handle;
-    let mut data = Vec::new();
-    while let Some(chunk) = read_chunk(raw, &handle, data.len() as u64, CHUNK as u32).await? {
-        if data.len() + chunk.len() > MAX_TEXT_BYTES {
-            return Err(failure(
-                i18n_key::SFTP_PREVIEW_SUPPORTS_UTF_8_TEXT_FILES_UP_TO_1_MIB,
-            ));
-        }
-        data.extend(chunk);
-    }
-    raw.close(handle).await?;
-    if data.contains(&0) {
-        return Err(failure(
-            i18n_key::SFTP_PREVIEW_SUPPORTS_UTF_8_TEXT_FILES_UP_TO_1_MIB,
-        ));
-    }
-    let digest = Sha256::digest(&data).into();
-    let text = String::from_utf8(data)
-        .map_err(|_| failure(i18n_key::SFTP_PREVIEW_SUPPORTS_UTF_8_TEXT_FILES_UP_TO_1_MIB))?;
-    Ok(SftpTextDocument {
-        path,
-        text,
-        digest,
-        permissions: attrs.permissions.map(|mode| mode & 0o777),
-    })
-}
-
-pub(super) async fn save_text(
-    raw: &RawSftpSession,
-    stop: &CancellationToken,
-    cancel: &CancellationToken,
-    original: SftpTextDocument,
-    content: String,
-) -> Result<SftpTextDocument, SftpError> {
-    if content.len() > MAX_TEXT_BYTES || content.contains('\0') {
-        return Err(failure(
-            i18n_key::SFTP_PREVIEW_SUPPORTS_UTF_8_TEXT_FILES_UP_TO_1_MIB,
-        ));
-    }
-    let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
-    if bounded(
-        cancel,
-        OPERATION_TIMEOUT,
-        read_text(raw, original.path.clone()),
-    )
-    .await?
-    .digest
-        != original.digest
-    {
-        return Err(failure(
-            i18n_key::SFTP_THE_REMOTE_FILE_CHANGED_RELOAD_IT_BEFORE_UPLOADING_YOUR_EDITS,
-        ));
-    }
-    if cancel.is_cancelled() || stop.is_cancelled() {
-        return Err(SftpError::Cancelled);
-    }
-    if tokio::time::Instant::now() >= deadline {
-        return Err(SftpError::Timeout);
-    }
-    let temporary = remote_temporary(&original.path)?;
-    // A delayed OPEN can create the file after the UI cancels. Await its
-    // bounded acknowledgement before deciding whether cleanup is needed.
-    let mut create_started = false;
-    let mut create_rejected = false;
-    let opened = bounded(stop, REQUEST_TIMEOUT, async {
-        create_started = true;
-        let result = raw
-            .open(
-                temporary.clone(),
-                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-                FileAttributes {
-                    permissions: Some(0o600),
-                    ..FileAttributes::empty()
-                },
-            )
-            .await;
-        create_rejected = matches!(
-            &result,
-            Err(ProtocolError::Status(_) | ProtocolError::Limited(_))
-        );
-        result
-    })
-    .await
-    .map_err(|error| {
-        if !create_started || create_rejected {
-            return error;
-        }
-        SftpError::Remote(crate::trf!(
-            i18n_key::CONNECTIONS_ERROR_TEMPORARY_FILE_CREATION_WAS_NOT_CONFIRMED_CHECK_TEMPORARY,
-            error = error.to_string(),
-            temporary = temporary
-        ))
-    })?;
-    let handle = opened.handle;
-    let mut handle_open = true;
     let result = async {
-        let remaining = deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .ok_or(SftpError::Timeout)?;
-        bounded(cancel, remaining, async {
-            for (index, chunk) in content.as_bytes().chunks(CHUNK).enumerate() {
-                raw.write(handle.clone(), (index * CHUNK) as u64, chunk.to_vec())
-                    .await?;
+        let mut data = Vec::new();
+        while let Some(chunk) = read_chunk(raw, &handle, data.len() as u64, CHUNK as u32).await? {
+            if data.len() + chunk.len() > MAX_TEXT_BYTES || chunk.contains(&0) {
+                return Err(unsupported());
             }
-            if let Some(permissions) = original.permissions {
-                raw.fsetstat(
-                    handle.clone(),
-                    FileAttributes {
-                        permissions: Some(permissions),
-                        ..FileAttributes::empty()
-                    },
-                )
-                .await?;
-            }
-            raw.close(handle.clone()).await?;
-            handle_open = false;
-            if read_text(raw, original.path.clone()).await?.digest != original.digest {
-                return Err(failure(
-                    i18n_key::SFTP_THE_REMOTE_FILE_CHANGED_RELOAD_IT_BEFORE_UPLOADING_YOUR_EDITS,
-                ));
-            }
-            Ok::<_, SftpError>(())
-        })
-        .await?;
-        if cancel.is_cancelled() || stop.is_cancelled() {
-            return Err(SftpError::Cancelled);
+            data.extend(chunk);
         }
-        // Once commit starts, UI cancellation must not turn an acknowledged
-        // save into a failure. A disconnect or timeout can still be ambiguous.
-        let mut commit_started = false;
-        let mut commit_rejected = false;
-        bounded(stop, REQUEST_TIMEOUT, async {
-            commit_started = true;
-            let result = atomic_rename(raw, &temporary, &original.path).await;
-            commit_rejected = matches!(
-                &result,
-                Err(ProtocolError::Status(_) | ProtocolError::Limited(_))
-            );
-            result.map_err(rename_error)
-        })
-        .await
-        .map_err(|error| {
-            if !commit_started || commit_rejected {
-                return error;
-            }
-            SftpError::Remote(crate::trf!(
-                i18n_key::CONNECTIONS_ERROR_VERIFY_THE_REMOTE_FILE_BEFORE_RETRYING_REMOTE,
-                error = error.to_string(),
-                remote = original.path
-            ))
-        })
+        String::from_utf8(data).map_err(|_| unsupported())
     }
     .await;
-    if let Err(error) = result {
-        if handle_open {
-            let _ = bounded(stop, CLEANUP_TIMEOUT, raw.close(handle)).await;
-        }
-        let cleanup = bounded(stop, CLEANUP_TIMEOUT, async {
-            match raw.remove(temporary.clone()).await {
-                Ok(_) => Ok(()),
-                Err(ProtocolError::Status(status))
-                    if status.status_code == StatusCode::NoSuchFile =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
-        })
-        .await;
-        if let Err(cleanup) = cleanup {
-            return Err(SftpError::Remote(crate::trf!(
-                i18n_key::CONNECTIONS_ERROR_TEMPORARY_FILE_CLEANUP_WAS_NOT_CONFIRMED_TEMPORARY_CLEANUP_CHECK,
-                error = error.to_string(),
-                temporary = temporary,
-                cleanup = cleanup.to_string(),
-                remote = original.path
-            )));
-        }
-        return Err(error);
-    }
-    Ok(SftpTextDocument {
-        path: original.path,
-        digest: Sha256::digest(content.as_bytes()).into(),
-        text: content,
-        permissions: original.permissions,
-    })
+    let closed = raw.close(handle).await;
+    let text = result?;
+    closed?;
+    Ok(text)
 }
 
 #[cfg(test)]

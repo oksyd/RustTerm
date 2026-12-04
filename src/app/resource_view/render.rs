@@ -19,7 +19,8 @@ impl Render for ResourceView {
             .overflow_y_scroll()
             .map(ui::preserve_scroll_axes)
             .px(px(16.));
-        if monitor.state() == ResourceState::Failed {
+        let state = monitor.state();
+        if state == ResourceState::Failed {
             body = body.child(
                 div()
                     .py_3()
@@ -40,12 +41,20 @@ impl Render for ResourceView {
                         .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                     ),
             );
-        } else if monitor.state() == ResourceState::Disconnected {
+        } else if matches!(
+            state,
+            ResourceState::Unsupported | ResourceState::Disconnected
+        ) {
+            let detail = if state == ResourceState::Unsupported {
+                i18n_key::RESOURCES_RESOURCE_MONITORING_REQUIRES_LINUX_PROCFS
+            } else {
+                i18n_key::RESOURCES_CONNECTION_DISCONNECTED
+            };
             body = body.child(
                 div()
                     .py_4()
                     .text_color(rgb(ui::colors().muted))
-                    .child(tr(i18n_key::RESOURCES_CONNECTION_DISCONNECTED)),
+                    .child(tr(detail)),
             );
         } else if monitor.is_container() {
             body = body.child(monitor.container_metrics());
@@ -155,7 +164,9 @@ impl ResourceMonitor {
                 ResourceState::Live => i18n_key::RESOURCES_UPDATED_JUST_NOW,
                 ResourceState::Stale => i18n_key::RESOURCES_STALE,
                 ResourceState::Paused => i18n_key::RESOURCES_SAMPLING_PAUSED,
-                ResourceState::Failed => i18n_key::RESOURCES_RESOURCE_INFORMATION_IS_UNAVAILABLE,
+                ResourceState::Failed | ResourceState::Unsupported => {
+                    i18n_key::RESOURCES_RESOURCE_INFORMATION_IS_UNAVAILABLE
+                }
                 ResourceState::Disconnected => i18n_key::RESOURCES_CONNECTION_DISCONNECTED,
             }))
     }

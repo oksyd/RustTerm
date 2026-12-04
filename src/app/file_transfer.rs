@@ -3,12 +3,13 @@
 
 use rustterm::i18n::messages as i18n_key;
 mod actions;
-use actions::FileMenu;
-mod editing;
 mod icons;
-pub(super) use icons::sample_icon;
 mod listing;
 mod navigation;
+mod preview;
+
+use actions::FileMenu;
+pub(super) use icons::sample_icon;
 
 use crate::app::{
     interaction::PromptGate,
@@ -162,8 +163,7 @@ pub struct FileTransferView {
     transfer_scroll: UniformListScrollHandle,
     conflict_policy: SftpConflictPolicy,
     last_download_directory: Option<PathBuf>,
-    preview: Option<editing::TextPreview>,
-    preview_task: Option<Task<()>>,
+    preview: Option<preview::TextPreview>,
 }
 
 impl EventEmitter<FileTransferEvent> for FileTransferView {}
@@ -261,7 +261,6 @@ impl FileTransferView {
             conflict_policy: SftpConflictPolicy::Rename,
             last_download_directory: None,
             preview: None,
-            preview_task: None,
         };
         view.navigate(
             view.followed_directory
@@ -359,10 +358,6 @@ impl FileTransferView {
         self.search.query.read(cx).is_composing()
             || self.path_input.read(cx).is_composing()
             || self
-                .preview
-                .as_ref()
-                .is_some_and(|preview| preview.input.read(cx).is_composing())
-            || self
                 .editor
                 .as_ref()
                 .is_some_and(|editor| editor.input.read(cx).is_composing())
@@ -395,7 +390,7 @@ impl FileTransferView {
             .filter(|row| !finished(&row.progress.state))
     }
 
-    pub fn append_close_warnings(&self, warnings: &mut Vec<&'static str>, cx: &App) {
+    pub fn append_close_warnings(&self, warnings: &mut Vec<&'static str>) {
         for row in self.active_transfers() {
             let key = match row.direction {
                 Direction::Upload => i18n_key::WORKSPACE_CLOSE_UPLOADS,
@@ -408,9 +403,6 @@ impl FileTransferView {
         if self.mutating {
             warnings.push(i18n_key::WORKSPACE_CLOSE_FILE_OPERATION);
         }
-        if self.preview_dirty(cx) {
-            warnings.push(i18n_key::WORKSPACE_CLOSE_FILE_EDITS);
-        }
         if self.editor.is_some() {
             warnings.push(i18n_key::WORKSPACE_CLOSE_FILENAME);
         }
@@ -422,8 +414,8 @@ impl FileTransferView {
             .any(|row| matches!(row.progress.state, SftpTransferState::Failed(_)))
     }
 
-    pub fn has_pending_edits(&self, cx: &App) -> bool {
-        self.editor.is_some() || self.preview_dirty(cx)
+    pub fn has_pending_name(&self) -> bool {
+        self.editor.is_some()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -442,7 +434,9 @@ impl FileTransferView {
             cx.notify();
             return;
         }
-        if !self.has_active_transfers() && !self.has_pending_edits(cx) {
+        let mut warnings = Vec::new();
+        self.append_close_warnings(&mut warnings);
+        if warnings.is_empty() {
             self.finish_close(cx);
             return;
         }
@@ -452,12 +446,9 @@ impl FileTransferView {
         self.native_pending = true;
         let answer = window.prompt(
             PromptLevel::Warning,
-            tr(i18n_key::SFTP_CANCEL_TRANSFERS_DISCARD_UNUPLOADED_EDITS_AND_CLOSE),
-            Some(tr(i18n_key::SFTP_CLOSE_TRANSFERS_AND_EDITOR_WARNING)),
-            &[
-                tr(i18n_key::TERMINAL_CONTINUE_TRANSFERS),
-                tr(i18n_key::TERMINAL_CANCEL_TRANSFERS_AND_CLOSE),
-            ],
+            tr(i18n_key::WORKSPACE_DISCONNECT_FILE_SESSION),
+            Some(&warnings.into_iter().map(tr).collect::<Vec<_>>().join("\n")),
+            &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::COMMON_DISCONNECT)],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -1290,8 +1281,6 @@ impl FileTransferView {
         if self.preview.is_some() {
             if key == "escape" {
                 self.close_preview(window, cx);
-            } else if key == "s" && modifiers.control {
-                self.save_preview(false, window, cx);
             }
             cx.stop_propagation();
             return;
@@ -1434,8 +1423,10 @@ impl FileTransferView {
             Some(i18n_key::COMMON_FINISH_THE_OPEN_DIALOG_FIRST)
         } else if self.mutating {
             Some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_FILE_OPERATION_TO_FINISH)
-        } else if self.editor.is_some() || self.preview.is_some() {
-            Some(i18n_key::COMMON_CLOSE_THE_FILE_EDITOR_BEFORE_BROWSING)
+        } else if self.editor.is_some() {
+            Some(i18n_key::SFTP_FINISH_EDITING_BEFORE_CHANGING_FOLDERS)
+        } else if self.preview.is_some() {
+            Some(i18n_key::SFTP_CLOSE_PREVIEW_BEFORE_BROWSING)
         } else if needs_directory && self.loading {
             Some(i18n_key::COMMON_LOADING_DIRECTORY)
         } else if needs_directory && !self.directory_ready {
@@ -1443,6 +1434,94 @@ impl FileTransferView {
         } else {
             None
         }
+    }
+
+    fn render_conflict_policy(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .text_size(px(11.))
+            .text_color(rgb(ui::colors().muted))
+            .child(tr(i18n_key::SFTP_EXISTING_FILES));
+        for (id, label, policy) in [
+            (
+                "conflict-rename",
+                i18n_key::TERMINAL_RENAME,
+                SftpConflictPolicy::Rename,
+            ),
+            (
+                "conflict-skip",
+                i18n_key::SFTP_SKIP,
+                SftpConflictPolicy::Skip,
+            ),
+            (
+                "conflict-overwrite",
+                i18n_key::SFTP_OVERWRITE,
+                SftpConflictPolicy::Overwrite,
+            ),
+        ] {
+            row = row.child(
+                text_button(id, label, ButtonStyle::Neutral)
+                    .tab_index(0)
+                    .when(self.conflict_policy == policy, |d| {
+                        d.bg(rgb(ui::colors().selected))
+                            .text_color(rgb(ui::colors().accent))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.prompts.is_blocked() {
+                            this.conflict_policy = policy;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn retry_transfer(&mut self, id: usize, resume: bool, cx: &mut Context<Self>) {
+        if self.closed || self.prompts.is_blocked() {
+            return;
+        }
+        let Some(row) = self.transfers.iter_mut().find(|row| {
+            row.id == id
+                && matches!(
+                    row.progress.state,
+                    SftpTransferState::Failed(_) | SftpTransferState::Cancelled
+                )
+        }) else {
+            return;
+        };
+        row.retry = if resume {
+            row.transfer.take()
+        } else {
+            row.transfer = None;
+            None
+        };
+        row.progress = SftpTransferProgress {
+            bytes_done: 0,
+            total_bytes: None,
+            state: SftpTransferState::Queued,
+        };
+        row.cancel_requested = false;
+        self.advance_queue();
+        self.progress_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(100)).await;
+                if !this
+                    .update(cx, |this, cx| this.poll_transfers(cx))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        }));
+        cx.emit(FileTransferEvent::Updated);
+        cx.notify();
     }
 
     fn render_transfer(&self, row: &TransferRow, cx: &mut Context<Self>) -> AnyElement {
@@ -2070,7 +2149,7 @@ fn display_name(name: &str) -> String {
     }
 }
 
-fn escaped_name(name: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn escaped_name(name: &str) -> std::borrow::Cow<'_, str> {
     let escape = |ch: char| {
         ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     };

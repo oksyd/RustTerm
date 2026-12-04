@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Pixels, Point};
+use gpui::{ClipboardItem, Pixels, Point};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum FileMenu {
@@ -40,6 +40,7 @@ pub(super) enum FileAction {
     NewFolder,
     Preview,
     Download,
+    CopyPath,
     Rename,
     Delete,
     Disconnect,
@@ -69,13 +70,14 @@ impl FileAction {
         };
         let mut rest = selected.peekable();
         let single = rest.peek().is_none();
-        let mut actions = Vec::with_capacity(4);
+        let mut actions = Vec::with_capacity(5);
         if single && !first.is_dir && !first.is_symlink {
             actions.push(Self::Preview);
         }
         if !first.is_symlink && rest.all(|entry| !entry.is_symlink) {
             actions.push(Self::Download);
         }
+        actions.push(Self::CopyPath);
         if single {
             actions.push(Self::Rename);
         }
@@ -87,8 +89,9 @@ impl FileAction {
         match self {
             Self::Upload => (Icon::Upload, i18n_key::TERMINAL_UPLOAD),
             Self::NewFolder => (Icon::Folder, i18n_key::TERMINAL_NEW_FOLDER),
-            Self::Preview => (Icon::Eye, i18n_key::WORKSPACE_PREVIEW_EDIT),
+            Self::Preview => (Icon::Eye, i18n_key::SFTP_PREVIEW),
             Self::Download => (Icon::Download, i18n_key::TERMINAL_DOWNLOAD),
+            Self::CopyPath => (Icon::Copy, i18n_key::SFTP_COPY_REMOTE_PATH),
             Self::Rename => (Icon::Edit, i18n_key::TERMINAL_RENAME),
             Self::Delete => (Icon::Trash, i18n_key::COMMON_DELETE),
             Self::Disconnect => (
@@ -109,10 +112,27 @@ impl FileAction {
             Self::NewFolder => view.begin_name(false, window, cx),
             Self::Preview => view.preview_selected(window, cx),
             Self::Download => view.download_selected(cx),
+            Self::CopyPath => copy_remote_paths(&view.entries, &view.selected, cx),
             Self::Rename => view.begin_name(true, window, cx),
             Self::Delete => view.confirm_delete(window, cx),
             Self::Disconnect => view.request_close(window, cx),
         }
+    }
+}
+
+fn copy_remote_paths(entries: &[SftpEntry], selected: &BTreeSet<usize>, cx: &mut App) {
+    let mut paths = String::new();
+    for &index in selected {
+        let Some(entry) = entries.get(index) else {
+            return;
+        };
+        if !paths.is_empty() {
+            paths.push('\n');
+        }
+        paths.push_str(&entry.path);
+    }
+    if !paths.is_empty() {
+        crate::app::clipboard::write(cx, ClipboardItem::new_string(paths));
     }
 }
 
@@ -280,7 +300,7 @@ mod tests {
 
     #[test]
     fn context_menu_offers_actions_for_the_chosen_entries() {
-        use FileAction::{Delete, Download, Preview, Rename};
+        use FileAction::{CopyPath, Delete, Download, Preview, Rename};
         let file = SftpEntry {
             name: "a.txt".into(),
             path: "/a.txt".into(),
@@ -299,24 +319,52 @@ mod tests {
         };
         assert_eq!(
             FileAction::for_selection([&file].into_iter()),
-            [Preview, Download, Rename, Delete]
+            [Preview, Download, CopyPath, Rename, Delete]
         );
         assert_eq!(
             FileAction::for_selection([&dir].into_iter()),
-            [Download, Rename, Delete]
+            [Download, CopyPath, Rename, Delete]
         );
         assert_eq!(
             FileAction::for_selection([&link].into_iter()),
-            [Rename, Delete]
+            [CopyPath, Rename, Delete]
         );
         assert_eq!(
             FileAction::for_selection([&file, &dir].into_iter()),
-            [Download, Delete]
+            [Download, CopyPath, Delete]
         );
         assert_eq!(
             FileAction::for_selection([&file, &link].into_iter()),
-            [Delete]
+            [CopyPath, Delete]
         );
+    }
+
+    #[gpui::test]
+    fn copying_remote_paths_preserves_names_and_rejects_stale_selections(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let entries = ["日志 note.txt", "folder 'one'", "a\nb"].map(|name| SftpEntry {
+            name: name.into(),
+            path: format!("/srv/{name}"),
+            is_dir: false,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+        });
+        app.update(|cx| {
+            let text = |cx: &App| cx.read_from_clipboard().and_then(|item| item.text());
+            copy_remote_paths(&entries, &BTreeSet::from([1, 0]), cx);
+            assert_eq!(
+                text(cx).as_deref(),
+                Some("/srv/日志 note.txt\n/srv/folder 'one'")
+            );
+            copy_remote_paths(&entries, &BTreeSet::from([2]), cx);
+            assert_eq!(text(cx).as_deref(), Some("/srv/a\nb"));
+            for indices in [BTreeSet::new(), BTreeSet::from([0, entries.len()])] {
+                copy_remote_paths(&entries, &indices, cx);
+                assert_eq!(text(cx).as_deref(), Some("/srv/a\nb"));
+            }
+        });
     }
 
     #[test]

@@ -34,8 +34,8 @@ pub use resources::{
     DiskUsage, MemoryUsage, NetworkUsage, ResourceClient, ResourceError, ResourceSnapshot,
 };
 pub use sftp::{
-    SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTextDocument, SftpTransfer,
-    SftpTransferOutcome, SftpTransferProgress, SftpTransferState, sftp_filename_parts,
+    SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome,
+    SftpTransferProgress, SftpTransferState, sftp_filename_parts,
 };
 pub use ssh::{
     AuthenticationChallenge, AuthenticationPrompt, DiscoveredService, DiscoveryStatus,

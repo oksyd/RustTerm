@@ -86,11 +86,7 @@ connections-cannot-save-name-existing-files-will-not-be-overwritten = Cannot sav
 
 connections-cannot-start-file-transfer-error = Cannot start file transfer: { $error }
 
-connections-cannot-start-the-lrzsz-program = Cannot start the lrzsz program
-
 connections-cannot-update-the-terminal-size-after-file-transfer = Cannot update the terminal size after file transfer
-
-connections-cannot-wait-for-lrzsz-to-exit = Cannot wait for lrzsz to exit
 
 connections-choose-a-complete-local-filename = Choose a complete local filename
 
@@ -162,8 +158,6 @@ connections-error-temporary-file-cleanup-was-not-confirmed-temporary-cleanup-che
 
 connections-error-temporary-file-creation-was-not-confirmed-check-temporary = { $error }; temporary file creation was not confirmed; check { $temporary }
 
-connections-error-verify-the-remote-file-before-retrying-remote = { $error }; verify the remote file before retrying: { $remote }
-
 connections-failed-to-cancel-file-transfer = Failed to cancel file transfer
 
 connections-failed-to-create-a-pty = Failed to create a PTY
@@ -171,10 +165,6 @@ connections-failed-to-create-a-pty = Failed to create a PTY
 connections-failed-to-open-pty-input = Failed to open PTY input
 
 connections-failed-to-open-pty-output = Failed to open PTY output
-
-connections-failed-to-read-lrzsz-output = Failed to read lrzsz output
-
-connections-failed-to-read-lrzsz-progress = Failed to read lrzsz progress
 
 connections-failed-to-set-the-pty-to-nonblocking-mode = Failed to set the PTY to nonblocking mode
 
@@ -281,16 +271,6 @@ connections-local-process-termination-failed-resource-cleanup-could-not-be-confi
 connections-lock-automatically-after-inactivity = Lock automatically after inactivity
 
 connections-locks-after-no-keyboard-or-mouse-activity-in-rustterm-background = Locks after no keyboard or mouse activity in RustTerm. Background output does not reset the timer.
-
-connections-lrzsz-input-is-closed = lrzsz input is closed
-
-connections-lrzsz-standard-error-is-missing = lrzsz standard error is missing
-
-connections-lrzsz-standard-input-is-missing = lrzsz standard input is missing
-
-connections-lrzsz-standard-output-is-missing = lrzsz standard output is missing
-
-connections-lrzsz-transfer-failed-error = lrzsz transfer failed: { $error }
 
 connections-manage-port-forwards = Manage port forwards…
 
@@ -545,8 +525,6 @@ connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authenticati
 
 connections-the-local-file-shrank-during-upload = The local file shrank during upload
 
-connections-the-lrzsz-program-name-was-not-found-run-sudo-apt = The lrzsz program { $name } was not found; run sudo apt install lrzsz and retry
-
 connections-the-password-was-cleared-when-rustterm-locked-re-enter-it = The password was cleared when RustTerm locked. Re-enter it or discard the password change.
 
 connections-the-path-is-empty-contains-nul-or-exceeds-16-kib = The path is empty, contains NUL, or exceeds 16 KiB
@@ -637,13 +615,9 @@ connections-the-trusted-host-port-cannot-be-zero = The trusted host port cannot 
 
 connections-the-upload-file-changed-during-preparation-please-retry = The upload file changed during preparation; please retry
 
-connections-the-upload-file-grew-during-preparation-please-retry = The upload file grew during preparation; please retry
-
 connections-the-upload-path-has-no-parent-directory = The upload path has no parent directory
 
 connections-the-zmodem-event-channel-is-closed = The ZMODEM event channel is closed
-
-connections-the-zmodem-input-task-failed = The ZMODEM input task failed
 
 connections-the-zmodem-receive-channel-is-closed = The ZMODEM receive channel is closed
 
@@ -697,17 +671,11 @@ connections-verify-ssh-host-key = Verify SSH host key
 
 connections-window-dimensions-are-out-of-range = Window dimensions are out of range
 
-connections-writing-to-lrzsz-input-timed-out = Writing to lrzsz input timed out
-
 connections-zmodem-accepts-only-regular-files-not-symbolic-links-or-hard = ZMODEM accepts only regular files, not symbolic links or hard links
 
 connections-zmodem-cancelled = ZMODEM cancelled
 
 connections-zmodem-cancelled-unfinished-temporary-files-were-cleaned-up = ZMODEM cancelled; unfinished temporary files were cleaned up
-
-connections-zmodem-did-not-receive-a-complete-closing-handshake-error = ZMODEM did not receive a complete closing handshake: { $error }
-
-connections-zmodem-file-transfer-is-currently-supported-only-on-linux = ZMODEM file transfer is currently supported only on Linux
 
 connections-zmodem-has-ended = ZMODEM has ended
 
@@ -779,3 +747,9 @@ connections-enter-cstp-password = Enter the VPN gateway password.
 connections-test-vpn-gateway = Test VPN gateway
 connections-testing-vpn-gateway = Testing VPN gateway…
 connections-vpn-gateway-test-succeeded = VPN authentication succeeded and the CSTP tunnel was established.
+
+connections-zmodem-files-skipped = Skipped { $count } files.
+
+connections-zmodem-file-size-mismatch = The received file size does not match the size announced by the sender.
+connections-zmodem-private-directory-required = ZMODEM needs a private staging directory. Select a destination that supports file permissions.
+connections-zmodem-source-changed = The local file changed during upload. Please retry.

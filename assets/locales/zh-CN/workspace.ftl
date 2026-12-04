@@ -46,7 +46,6 @@ workspace-close-named-session = 关闭「{ $name }」？
 workspace-close-running-sessions = 其中 { $count } 个会话仍在运行。
 workspace-close-uploads = 尚未完成的上传将取消。
 workspace-close-downloads = 尚未完成的下载将取消。
-workspace-close-file-edits = 尚未上传的文件修改不会保存到服务器。
 workspace-close-filename = 正在编辑的文件名将丢弃。
 workspace-close-file-operation = 文件操作正在进行，关闭后可能无法查看操作结果。
 workspace-close-unsaved-edits = 未保存的编辑将丢弃。
@@ -338,8 +337,6 @@ workspace-pending-reconnect-count = 正在等待重新连接 { $count } 个会�
 workspace-port = 端口
 
 workspace-port-forwarding-requires-an-ssh-session = 端口转发需要 SSH 会话
-
-workspace-preview-edit = 预览 / 编辑
 
 workspace-private-key-path-blank-for-password = 私钥路径（空为密码）
 

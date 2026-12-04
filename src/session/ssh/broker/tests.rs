@@ -437,6 +437,26 @@ async fn resource_exec_cancellation_preserves_the_shell_and_allows_resampling() 
 }
 
 #[tokio::test]
+async fn unsupported_host_is_probed_once_per_ssh_session() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..2 {
+            let fixture = Fixture::new(false).await;
+            *fixture.peer.resource_output.lock().unwrap() = b"RTRES_UNSUPPORTED\n".to_vec();
+            for disks in [false, true, false] {
+                assert!(matches!(
+                    fixture.resources.clone().sample(disks).await,
+                    Err(ResourceError::Unsupported)
+                ));
+            }
+            assert_eq!(fixture.peer.exec_commands.lock().unwrap().len(), 1);
+            fixture.finish().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn resource_output_limit_and_nonzero_exit_do_not_disconnect_the_shell() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut fixture = Fixture::new(false).await;

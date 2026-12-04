@@ -171,6 +171,7 @@ pub struct AppConfig {
     pub schema_version: u32,
     pub profiles: Vec<Profile>,
     pub groups: Vec<Group>,
+    #[serde(default = "Settings::persisted_defaults")]
     pub settings: Settings,
     pub app_lock: AppLockConfig,
     #[serde(skip_serializing_if = "WorkspaceSnapshot::is_empty")]

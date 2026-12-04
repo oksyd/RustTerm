@@ -7,7 +7,7 @@ pub use model::{DiskUsage, MemoryUsage, NetworkUsage, ResourceSnapshot};
 
 use russh::{Channel, ChannelMsg, client};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -83,7 +83,8 @@ struct Inner {
     stop: CancellationToken,
     runtime: tokio::runtime::Handle,
     sampling: Semaphore,
-    sampler: Mutex<parse::Sampler>,
+    // A remote capability rejection lasts for this SSH connection.
+    sampler: Mutex<Option<parse::Sampler>>,
 }
 
 #[derive(Clone)]
@@ -98,7 +99,7 @@ impl ResourceClient {
                 stop,
                 runtime: tokio::runtime::Handle::current(),
                 sampling: Semaphore::new(1),
-                sampler: Mutex::new(parse::Sampler::default()),
+                sampler: Mutex::new(Some(parse::Sampler::default())),
             })),
             receive,
         )
@@ -116,11 +117,16 @@ impl ResourceClient {
     }
 
     pub fn reset_rates(&self) {
+        if let Some(sampler) = self.sampler().as_mut() {
+            sampler.reset_rates();
+        }
+    }
+
+    fn sampler(&self) -> MutexGuard<'_, Option<parse::Sampler>> {
         self.0
             .sampler
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .reset_rates();
     }
 
     /// This future may run on any executor; the SSH broker performs all I/O.
@@ -134,6 +140,9 @@ impl ResourceClient {
             .sampling
             .try_acquire()
             .map_err(|_| ResourceError::Busy)?;
+        if self.sampler().is_none() {
+            return Err(ResourceError::Unsupported);
+        }
         let cancel = self.0.stop.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
         let (reply, receive) = oneshot::channel();
@@ -165,16 +174,20 @@ impl ResourceClient {
             return Err(ResourceError::Disconnected);
         }
         match result {
-            Ok((output, sampled_at)) => self
-                .0
-                .sampler
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .sample(&output, sampled_at)
-                .map_err(|error| match error {
-                    parse::ParseError::UnsupportedPlatform => ResourceError::Unsupported,
+            Ok((output, sampled_at)) => {
+                let mut sampler = self.sampler();
+                let result = sampler
+                    .as_mut()
+                    .ok_or(ResourceError::Unsupported)?
+                    .sample(&output, sampled_at);
+                result.map_err(|error| match error {
+                    parse::ParseError::UnsupportedPlatform => {
+                        *sampler = None;
+                        ResourceError::Unsupported
+                    }
                     parse::ParseError::Invalid(message) => ResourceError::InvalidOutput(message),
-                }),
+                })
+            }
             Err(error) => {
                 self.reset_rates();
                 Err(error)

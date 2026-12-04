@@ -97,13 +97,17 @@ impl Outbox {
         self.bytes = self.pending.iter().map(|p| write_bytes(&p.command)).sum();
     }
 
-    pub(super) fn discard(&mut self) -> usize {
-        let inputs = self
-            .pending
-            .iter()
-            .filter(|p| matches!(p.command, WriteCommand::UserInput(_)))
-            .count();
-        self.pending.clear();
+    pub(super) fn discard_input(&mut self) -> usize {
+        let mut inputs = 0;
+        let mut resize = None;
+        for pending in self.pending.drain(..) {
+            match pending.command {
+                WriteCommand::UserInput(_) => inputs += 1,
+                WriteCommand::Resize(..) => resize = Some(pending),
+                WriteCommand::Data(_) => {}
+            }
+        }
+        self.pending.extend(resize);
         self.bytes = 0;
         inputs
     }
@@ -140,7 +144,7 @@ mod tests {
         assert!(matches!(resize, Some(WriteCommand::Resize(90, 30))));
         assert!(matches!(outbox.pop(), Some(WriteCommand::UserInput(bytes)) if bytes == b"first"));
         assert!(matches!(outbox.pop(), Some(WriteCommand::Data(bytes)) if bytes == b"reply"));
-        assert_eq!(outbox.discard(), 1);
+        assert_eq!(outbox.discard_input(), 1);
         assert!(outbox.is_empty());
         assert_eq!(outbox.bytes, 0);
     }
@@ -155,7 +159,7 @@ mod tests {
             outbox.push(WriteCommand::Data(vec![1]), false),
             Err(FailureKind::Backpressure)
         );
-        outbox.discard();
+        outbox.discard_input();
         outbox.reply(vec![1; MAX_PENDING_BYTES]).unwrap();
         assert_eq!(outbox.reply(vec![2]), Err(FailureKind::Backpressure));
         assert!(
@@ -184,7 +188,7 @@ mod tests {
         outbox.pop();
         assert!(outbox.can_accept_command());
 
-        outbox.discard();
+        outbox.discard_input();
         while outbox.can_accept_command() {
             outbox
                 .push(WriteCommand::UserInput(vec![0]), false)

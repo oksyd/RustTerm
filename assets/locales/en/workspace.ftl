@@ -54,7 +54,6 @@ workspace-close-running-sessions =
     }
 workspace-close-uploads = Unfinished uploads will be cancelled.
 workspace-close-downloads = Unfinished downloads will be cancelled.
-workspace-close-file-edits = Unuploaded file edits will not be saved to the server.
 workspace-close-filename = The file name being edited will be discarded.
 workspace-close-file-operation = A file operation is in progress. Its result may not be available after closing.
 workspace-close-unsaved-edits = Unsaved edits will be discarded.
@@ -378,8 +377,6 @@ workspace-pending-reconnect-count =
 workspace-port = Port
 
 workspace-port-forwarding-requires-an-ssh-session = Port forwarding requires an SSH session
-
-workspace-preview-edit = Preview / edit
 
 workspace-private-key-path-blank-for-password = Private key path (blank for password)
 

@@ -400,7 +400,7 @@ impl Workspace {
         let files_busy = self
             .files
             .values()
-            .any(|files| files.read(cx).is_busy() || files.read(cx).has_pending_edits(cx));
+            .any(|files| files.read(cx).is_busy() || files.read(cx).has_pending_name());
         let unsaved = self.panes.values().any(|pane| pane.has_unsaved_changes(cx));
         let response = (running > 0 || files_busy || unsaved).then(|| {
             window.prompt(

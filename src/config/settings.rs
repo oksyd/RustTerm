@@ -81,7 +81,7 @@ fn default_delimiters(value: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default = "Settings::persisted_defaults", deny_unknown_fields)]
 pub struct Settings {
     #[serde(skip_serializing_if = "Shortcuts::is_default")]
     pub shortcuts: Shortcuts,
@@ -140,7 +140,7 @@ impl Default for Settings {
             word_delimiters: crate::terminal::default_word_delimiters(),
             restore_workspace: true,
             auto_reconnect: true,
-            status_bar_monitoring: true,
+            status_bar_monitoring: false,
             check_updates: true,
             auto_download_portable_updates: cfg!(all(windows, target_arch = "x86_64")),
             update_proxy: String::new(),
@@ -171,6 +171,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    // Profiles saved before the sampling preference existed used automatic monitoring.
+    pub(super) fn persisted_defaults() -> Self {
+        Self {
+            status_bar_monitoring: true,
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         crate::update::validate_proxy(&self.update_proxy)
             .map_err(|_| invalid(i18n_key::UPDATES_INVALID_PROXY))?;
@@ -353,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn status_monitoring_defaults_on_and_preserves_disabled_preference() {
+    fn old_settings_keep_automatic_status_monitoring_and_preserve_explicit_opt_out() {
         let mut settings: Settings = toml::from_str("font_size = 15.0").unwrap();
         assert!(settings.status_bar_monitoring);
         settings.status_bar_monitoring = false;

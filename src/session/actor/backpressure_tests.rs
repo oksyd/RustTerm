@@ -83,6 +83,49 @@ impl BlockedWriter {
 }
 
 #[tokio::test]
+async fn zmodem_cancel_preserves_queued_resize_and_accepts_subsequent_input() {
+    let mut fixture = BlockedWriter::start();
+    fixture.session.resize(90, 3).unwrap();
+    // Wait until the actor has queued the resize behind the occupied writer.
+    fixture.session.copy_selection().unwrap().await.unwrap();
+    fixture
+        .output
+        .send(Output::Data(b"**\x18B00000000000000\r\n\x11".to_vec()))
+        .await
+        .unwrap();
+    let status = timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(status) = fixture.session.zmodem_status() {
+                break status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.session.cancel_zmodem(status.id).unwrap();
+    assert!(
+        matches!(fixture.next_write().await, WriteCommand::Data(bytes) if bytes == b"occupied")
+    );
+    assert!(
+        matches!(fixture.next_write().await, WriteCommand::Data(bytes) if bytes.starts_with(b"\x18\x18\x18\x18"))
+    );
+    assert!(matches!(
+        fixture.next_write().await,
+        WriteCommand::Resize(90, 3)
+    ));
+    fixture
+        .session
+        .send(Command::Input(b"after".to_vec()))
+        .unwrap();
+    assert!(
+        matches!(fixture.next_write().await, WriteCommand::UserInput(bytes) if bytes == b"after")
+    );
+    fixture.session.shared.input_completed();
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn blocked_writer_keeps_output_snapshot_and_copy_live_without_reordering_input() {
     let mut fixture = BlockedWriter::start();
     fixture

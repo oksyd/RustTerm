@@ -1,5 +1,6 @@
 use super::*;
 use gpui::Timer;
+use rustterm::session::ResourceError;
 
 const VISIBILITY_INTERVAL: Duration = Duration::from_millis(500);
 const DISK_INTERVAL: Duration = Duration::from_secs(30);
@@ -8,6 +9,14 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 enum Sample {
     Host(ResourceSnapshot),
     Container(Stats),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SampleError {
+    #[error(transparent)]
+    Host(ResourceError),
+    #[error(transparent)]
+    Container(rustterm::docker::Error),
 }
 
 impl ResourceMonitor {
@@ -79,9 +88,9 @@ impl ResourceMonitor {
                     let sample = async {
                         match &source {
                             Source::Host(client) => client.sample(include_disks).await
-                                .map(Sample::Host).map_err(|error| error.to_string()),
+                                .map(Sample::Host).map_err(SampleError::Host),
                             Source::Container(client, id) => client.stats(id).await
-                                .map(Sample::Container).map_err(|error| error.to_string()),
+                                .map(Sample::Container).map_err(SampleError::Container),
                         }
                     };
                     futures_util::pin_mut!(sample);
@@ -101,6 +110,10 @@ impl ResourceMonitor {
                     };
                     // Dropping an unfinished sample closes its SSH channel only.
                     let Some(result) = result else { continue; };
+                    if matches!(result, Err(SampleError::Host(ResourceError::Unsupported))) {
+                        let _ = this.update(cx, |this, cx| this.set_state(ResourceState::Unsupported, cx));
+                        break;
+                    }
                     if !visible() { continue; }
                     failed = result.is_err();
                     if result.is_ok() && include_disks {
@@ -112,7 +125,7 @@ impl ResourceMonitor {
                             Ok(Sample::Container(stats)) => this.accept_container(stats, Instant::now(), cx),
                             Err(error) => {
                                 this.reset_rates();
-                                this.error = Some(error);
+                                this.error = Some(error.to_string());
                                 this.set_state(if source.connected() { ResourceState::Failed } else { ResourceState::Disconnected }, cx);
                                 cx.notify();
                             },

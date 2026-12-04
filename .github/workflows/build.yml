@@ -139,7 +139,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential dpkg-dev xz-utils cmake ninja-build nasm pkg-config zsh libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-dpms0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xinput-dev libxcb-xkb-dev libasound2-dev libssl-dev
+          sudo apt-get install --no-install-recommends -y build-essential dpkg-dev xz-utils cmake ninja-build nasm pkg-config zsh lrzsz libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-dpms0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xinput-dev libxcb-xkb-dev libasound2-dev libssl-dev
       - name: Check Rust formatting
         shell: bash
         run: |
@@ -168,9 +168,10 @@ jobs:
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --no-default-features
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --all-features
           cargo test --locked --lib -- rdp:: update:: config:: connection_probe:: i18n:: terminal:: \
-            session::actor:: session::local:: session::ssh:: database:: docker::
+            session::actor:: session::local:: session::ssh:: session::zmodem:: database:: docker::
+          cargo test --locked --lib --test pty zmodem_lrzsz_ -- --ignored
           cargo test --locked --bin rustterm -- app::rdp_view:: app::terminal_view:: \
-            app::workspace::palette::shortcut_tests app::workspace::ports:: app::database_view::
+            app::forms::profile::ssh:: app::workspace::palette::shortcut_tests app::workspace::ports:: app::database_view::
           cargo test --locked --test startup --test ssh --test ssh_tunnel --test database --test docker
           python3 -m unittest discover -s src/update/installer -p test_install.py
           tools/release/package-linux.sh --release
@@ -201,7 +202,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CSTP protocol tests failed' }
           cargo test --locked --bin rustterm -- app::input_capture:: app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: app::rdp_view::fullscreen:: app::rdp_view::menu:: monochrome_ windows_wheel windows_logo app::database_view:: app::updates:: app::forms::settings::updates:: portable_updates_are_applied_on_quit
           if ($LASTEXITCODE -ne 0) { throw 'Desktop UI tests failed' }
-          cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database::
+          cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database:: session::zmodem:: zmodem_
           if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }
           cargo test --locked --test ssh_tunnel --test database
           if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed' }

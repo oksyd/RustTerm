@@ -27,14 +27,12 @@ common-cli-help =
 
     配置：$XDG_CONFIG_HOME/rustterm 或 ~/.config/rustterm
     默认快捷键：Ctrl+Shift+T 新建 · W 关闭分屏 · C/V 复制粘贴 · F 搜索 · S SFTP · D/E 分屏 · J 下个分屏 · Ctrl+Tab 切换标签
-    sz/rz 需要本机安装 lrzsz，收到握手后自动选择文件或保存目录。
+    在远端运行 rz 可选择本机文件上传，运行 sz 可选择本机保存目录。
     Shell 参数直接传递，密码与口令不会写入普通配置。
 
 common-close = 关闭
 
 common-close-the-current-dialog-to-continue = 请先关闭当前对话框。
-
-common-close-the-file-editor-before-browsing = 请先关闭文件编辑器再浏览目录。
 
 common-close-value-esc = 关闭完整值 · Esc
 
