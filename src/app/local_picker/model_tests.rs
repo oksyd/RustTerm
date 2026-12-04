@@ -1,0 +1,214 @@
+use super::*;
+
+#[test]
+fn browse_and_select_respects_each_transfer_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir(base.join("sub")).unwrap();
+    fs::write(base.join("a"), b"012").unwrap();
+    fs::write(base.join("b"), b"34").unwrap();
+    let mut upload = Directory::open(base, PickerMode::Files).unwrap();
+    assert!(upload.entries[0].is_dir);
+    upload.toggle(0);
+    assert!(upload.selection().is_empty());
+    upload.toggle(1);
+    upload.toggle(2);
+    assert_eq!(upload.selection(), [base.join("a"), base.join("b")]);
+    assert_eq!(upload.selected_size(), Some(5));
+    upload.toggle(1);
+    assert_eq!(upload.selection(), [base.join("b")]);
+
+    let mut upload = Directory::open(base, PickerMode::FilesAndDirectories).unwrap();
+    upload.toggle(0);
+    upload.toggle(2);
+    assert_eq!(upload.selection(), [base.join("sub"), base.join("b")]);
+    assert_eq!(upload.selected_size(), None);
+
+    let mut download = Directory::open(base, PickerMode::Directory).unwrap();
+    assert_eq!(download.selection(), [base]);
+    download.toggle(0);
+    assert_eq!(download.selection(), [base.join("sub")]);
+}
+
+#[test]
+fn typed_file_opens_its_parent_and_selects_the_exact_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("two words.txt");
+    fs::write(&file, b"data").unwrap();
+    let dir = Directory::open(&file, PickerMode::Files).unwrap();
+    assert_eq!(dir.path, temp.path());
+    assert_eq!(dir.selection(), std::slice::from_ref(&file));
+    assert!(Directory::open(&file, PickerMode::Directory).is_err());
+    let missing = temp.path().join("new.txt");
+    assert!(Directory::open(&missing, PickerMode::Files).is_err());
+    let save = Directory::open(&missing, PickerMode::SaveFile).unwrap();
+    assert_eq!(save.path, temp.path());
+    assert_eq!(save.selection(), [missing]);
+}
+
+#[test]
+fn location_uses_full_ancestor_paths_and_preserves_filename_spaces() {
+    let temp = tempfile::tempdir().unwrap();
+    let current = temp.path();
+    assert_eq!(
+        resolve_path(current, " a b ").unwrap(),
+        current.join(" a b ")
+    );
+    assert_eq!(
+        resolve_path(current, current.to_str().unwrap()).unwrap(),
+        current
+    );
+    assert!(resolve_path(current, "").is_err());
+    if let Some(home) = dirs::home_dir() {
+        assert_eq!(resolve_path(current, "~/a").unwrap(), home.join("a"));
+        assert_eq!(
+            breadcrumbs(&home.join("projects").join("build")),
+            [
+                ("~".into(), home.clone()),
+                ("projects".into(), home.join("projects")),
+                ("build".into(), home.join("projects").join("build"))
+            ]
+        );
+    }
+    assert_eq!(
+        save_target(current, "new name.txt").unwrap(),
+        current.join("new name.txt")
+    );
+    for invalid in ["", ".", "..", "new/child", "name/"] {
+        assert!(save_target(current, invalid).is_err());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn upload_does_not_offer_symlinks_or_special_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    fs::write(&file, b"data").unwrap();
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(temp.path().join("socket")).unwrap();
+    let upload = Directory::open(temp.path(), PickerMode::Files).unwrap();
+    assert_eq!(
+        upload
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["file"]
+    );
+    assert!(Directory::open(&link, PickerMode::Files).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_child_metadata_does_not_fail_a_directory_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("listable");
+    fs::create_dir(&dir).unwrap();
+    let child = dir.join("private");
+    fs::write(&child, b"a").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).unwrap();
+    let metadata_error = child.symlink_metadata().err();
+    let listing = Directory::open(&dir, PickerMode::Files);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if metadata_error.is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+        assert!(listing.unwrap().entries.is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_switch_unc_and_full_paths_stay_native() {
+    let current = Path::new(r"C:\users");
+    assert_eq!(resolve_path(current, "D:").unwrap(), Path::new(r"D:\"));
+    assert_eq!(
+        resolve_path(current, r"D:\data").unwrap(),
+        Path::new(r"D:\data")
+    );
+    assert_eq!(
+        resolve_path(current, r"\\host\share\docs").unwrap(),
+        Path::new(r"\\host\share\docs")
+    );
+    assert!(resolve_path(current, "D:relative").is_err());
+}
+
+#[test]
+fn typed_directory_with_parent_returns_its_actual_ancestor() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("sub")).unwrap();
+    let listing =
+        Directory::open(&temp.path().join("sub").join(".."), PickerMode::Directory).unwrap();
+    assert_eq!(listing.path, temp.path());
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_save_names_are_single_regular_filenames() {
+    let directory = Path::new(r"C:\data");
+    for invalid in [
+        "NUL.txt",
+        "COM1",
+        "file:stream",
+        "file.",
+        "file ",
+        "a*b",
+        "a\tb",
+        r"other\a",
+    ] {
+        assert!(save_target(directory, invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(
+        save_target(directory, "a.txt").unwrap(),
+        directory.join("a.txt")
+    );
+}
+
+#[test]
+fn disappeared_remembered_save_directory_never_becomes_a_suggested_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("removed");
+    let listing = Directory::initial(Some(&folder), PickerMode::SaveFile).unwrap();
+    assert!(listing.selection().is_empty());
+    fs::create_dir(&folder).unwrap();
+    assert_eq!(
+        Directory::initial(Some(&folder), PickerMode::SaveFile)
+            .unwrap()
+            .path,
+        folder
+    );
+}
+
+#[test]
+fn typed_case_selects_the_entry_that_the_filesystem_resolves() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("Release.TXT");
+    let other_case = temp.path().join("release.txt");
+    fs::write(&original, b"first").unwrap();
+    // Temp directories can be on case-sensitive NTFS, or on a filesystem
+    // that preserves spelling but resolves both paths to the same entry.
+    if other_case.try_exists().unwrap() {
+        for mode in [PickerMode::Files, PickerMode::SaveFile] {
+            let selected = Directory::open(&other_case, mode).unwrap().selection();
+            assert_eq!(selected, std::slice::from_ref(&original));
+        }
+    } else {
+        assert!(Directory::open(&other_case, PickerMode::Files).is_err());
+        assert_eq!(
+            Directory::open(&other_case, PickerMode::SaveFile)
+                .unwrap()
+                .selection(),
+            std::slice::from_ref(&other_case)
+        );
+        fs::write(&other_case, b"second").unwrap();
+        for path in [&original, &other_case] {
+            assert_eq!(
+                Directory::open(path, PickerMode::Files)
+                    .unwrap()
+                    .selection(),
+                std::slice::from_ref(path)
+            );
+        }
+    }
+}

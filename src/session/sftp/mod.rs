@@ -5,7 +5,9 @@
 
 use crate::i18n::messages as i18n_key;
 
+mod local_path;
 mod workflows;
+pub use local_path::local_transfer_path;
 pub use workflows::SftpConflictPolicy;
 
 use russh::{Channel, ChannelMsg, client};

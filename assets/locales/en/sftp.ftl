@@ -56,6 +56,8 @@ sftp-only-regular-files-can-be-downloaded = Only regular files can be downloaded
 
 sftp-overwrite = Overwrite
 
+sftp-overwrite-existing-local-file = Replace the existing local file?
+
 sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = Overwrite cannot replace folders, symbolic links, or special files.
 
 sftp-preview = Preview

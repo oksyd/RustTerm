@@ -1,7 +1,10 @@
 //! ZMODEM admission and transport ownership. The terminal actor remains the only
 //! consumer of remote bytes and the only producer of PTY/SSH writes.
+#[path = "cancel_reply.rs"]
+mod cancel_reply;
 #[cfg(test)]
 use crate::session::state::LifecycleEvent;
+use cancel_reply::CancelReply;
 
 use crate::i18n::messages as i18n_key;
 
@@ -57,6 +60,8 @@ pub(in crate::session) struct Transfer {
     shared: Arc<Shared>,
     wire: mpsc::Sender<WriteCommand>,
     detector: Detector,
+    cancel_reply: CancelReply,
+    upload_started: bool,
     pending: Option<Request>,
     next_request: Option<Request>,
     discard_deferred: bool,
@@ -74,6 +79,8 @@ impl Transfer {
             shared,
             wire,
             detector: Detector::default(),
+            cancel_reply: CancelReply::default(),
+            upload_started: false,
             pending: None,
             next_request: None,
             discard_deferred: false,
@@ -108,7 +115,12 @@ impl Transfer {
     }
     pub fn flush_prefix(&mut self) -> Vec<u8> {
         self.prefix_deadline = None;
-        self.detector.flush()
+        let mut bytes = self.detector.flush();
+        bytes.extend(self.cancel_reply.flush());
+        bytes
+    }
+    pub fn take_upload_started(&mut self) -> bool {
+        std::mem::take(&mut self.upload_started)
     }
     fn id(&self) -> Option<u64> {
         self.shared
@@ -147,13 +159,15 @@ impl Transfer {
             s.skipped_files = outcome.skipped_files;
         });
     }
-    async fn cancel_wire(&self) -> std::result::Result<(), FailureKind> {
+    async fn cancel_wire(&mut self) -> std::result::Result<(), FailureKind> {
         enqueue_write(
             &self.wire,
             WriteCommand::Data(CANCEL_BYTES.to_vec()),
             &self.shared,
         )
-        .await
+        .await?;
+        self.cancel_reply = CancelReply::waiting();
+        Ok(())
     }
     pub async fn receive(&mut self, bytes: Vec<u8>) -> std::result::Result<Vec<u8>, FailureKind> {
         if self.engine.is_some() {
@@ -187,16 +201,19 @@ impl Transfer {
             request.initial.extend_from_slice(&bytes);
             return Ok(Vec::new());
         }
+        let bytes = self.cancel_reply.feed(bytes);
         let detection = self.detector.feed(&bytes);
-        self.prefix_deadline = self.detector.has_pending().then(|| {
-            tokio::time::Instant::now()
-                + if self.detector.pending_header() {
-                    Duration::from_secs(2)
-                } else {
-                    Duration::from_millis(250)
-                }
-        });
+        self.prefix_deadline = (self.detector.has_pending() || self.cancel_reply.has_pending())
+            .then(|| {
+                tokio::time::Instant::now()
+                    + if self.detector.pending_header() {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_millis(250)
+                    }
+            });
         if let Some(request) = detection.request {
+            self.upload_started = request.direction == ZmodemDirection::Upload;
             self.prefix_deadline = None;
             if finishing {
                 self.next_request = Some(request);
@@ -231,6 +248,9 @@ impl Transfer {
         self.shared.changed();
     }
     async fn feed_engine(&mut self, bytes: Vec<u8>) -> std::result::Result<Vec<u8>, FailureKind> {
+        // The worker closes its input before writing CAN. Bytes read after that
+        // write belong to the handoff even if Finished is still in the queue.
+        let after_abort = !matches!(self.cancel_reply, CancelReply::Inactive);
         let engine = self.engine.take().expect("checked active engine");
         let mut completed = false;
         let result = async {
@@ -248,7 +268,7 @@ impl Transfer {
                 }
             };
             if let Err(error) = result {
-                if error.terminal {
+                if error.terminal || after_abort {
                     // Finalization can race the outer actor's output selection.
                     // Render all older tail events before the unaccepted suffix.
                     while let Ok(event) = self.events.try_recv() {
@@ -353,6 +373,10 @@ impl Transfer {
     }
     pub async fn event(&mut self, event: Event) -> std::result::Result<Vec<u8>, FailureKind> {
         match event {
+            Event::Write(bytes) if bytes == CANCEL_BYTES => {
+                self.cancel_wire().await?;
+                Ok(Vec::new())
+            }
             Event::Write(bytes) => {
                 enqueue_write(&self.wire, WriteCommand::Data(bytes), &self.shared).await?;
                 Ok(Vec::new())
@@ -409,7 +433,7 @@ impl Transfer {
                 .into();
             });
         }
-        visible.extend(self.detector.flush());
+        visible.extend(self.flush_prefix());
         visible
     }
 }
@@ -446,6 +470,11 @@ mod tests {
             ),
         ] {
             assert!(transfer.receive(header.to_vec()).await.unwrap().is_empty());
+            assert_eq!(
+                transfer.take_upload_started(),
+                direction == ZmodemDirection::Upload
+            );
+            assert!(!transfer.take_upload_started());
             let status = session.zmodem_status().unwrap();
             assert_eq!(status.phase, ZmodemPhase::Waiting);
             assert_eq!(status.progress.direction, direction);
@@ -459,6 +488,101 @@ mod tests {
                 b"shell$ "
             );
         }
+    }
+
+    #[tokio::test]
+    async fn local_cancel_keeps_repeated_peer_padding_out_of_the_shell() {
+        // lrzsz 0.12.20 sends this whole sequence three times on a PTY.
+        let mut reply = [[0x18; 10], [0x08; 10]].concat().repeat(3);
+        reply.extend_from_slice(b"shell$ \x08!");
+        for split in 0..=reply.len() {
+            let (mut transfer, session, _writes) = transfer();
+            transfer.receive(HEADER.to_vec()).await.unwrap();
+            transfer
+                .cancel(session.zmodem_status().unwrap().id)
+                .await
+                .unwrap();
+            let mut visible = transfer.receive(reply[..split].to_vec()).await.unwrap();
+            visible.extend(transfer.receive(reply[split..].to_vec()).await.unwrap());
+            assert_eq!(visible, b"shell$ \x08!", "split {split}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_filter_preserves_shell_controls_and_does_not_steal_a_new_invitation() {
+        for tail in [
+            b"\x08abc".as_slice(),
+            b"\x18\x18\x18\x18\x08abc",
+            b"\x1b[?2004h",
+        ] {
+            let (mut transfer, session, _writes) = transfer();
+            transfer.receive(HEADER.to_vec()).await.unwrap();
+            transfer
+                .cancel(session.zmodem_status().unwrap().id)
+                .await
+                .unwrap();
+            let mut result = Vec::new();
+            for &byte in tail {
+                result.extend(transfer.receive(vec![byte]).await.unwrap());
+            }
+            assert_eq!(result, tail);
+        }
+        let (mut transfer, session, _writes) = transfer();
+        transfer.receive(HEADER.to_vec()).await.unwrap();
+        let first = session.zmodem_status().unwrap().id;
+        transfer.cancel(first).await.unwrap();
+        for &byte in CANCEL_BYTES.iter().chain(HEADER) {
+            assert!(transfer.receive(vec![byte]).await.unwrap().is_empty());
+        }
+        assert_ne!(session.zmodem_status().unwrap().id, first);
+    }
+
+    #[tokio::test]
+    async fn partial_cancel_signature_returns_to_the_terminal_on_timeout_and_at_eof() {
+        for eof in [false, true] {
+            let (mut transfer, session, _writes) = transfer();
+            transfer.receive(HEADER.to_vec()).await.unwrap();
+            transfer
+                .cancel(session.zmodem_status().unwrap().id)
+                .await
+                .unwrap();
+            assert!(transfer.receive(vec![0x18; 3]).await.unwrap().is_empty());
+            assert!(transfer.prefix_deadline().is_some());
+            let tail = if eof {
+                transfer.shutdown().await
+            } else {
+                transfer.flush_prefix()
+            };
+            assert_eq!(tail, [0x18; 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn bytes_received_after_worker_abort_survive_its_final_event() {
+        let (mut transfer, _session, mut writes) = transfer();
+        transfer.receive(HEADER.to_vec()).await.unwrap();
+        transfer.pending.take();
+        transfer.engine = Some(Engine::finalized_fixture(false));
+        transfer
+            .event(Event::Write(CANCEL_BYTES.to_vec()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(writes.try_recv(), Ok(WriteCommand::Data(bytes)) if bytes == CANCEL_BYTES)
+        );
+        transfer
+            .event_sender
+            .send(Event::Finished(Outcome {
+                kind: OutcomeKind::Cancelled,
+                message: "cancelled".into(),
+                files: vec![],
+                skipped_files: vec![],
+            }))
+            .await
+            .unwrap();
+        let reply = [CANCEL_BYTES, b"shell$ "].concat();
+        assert_eq!(transfer.receive(reply).await.unwrap(), b"shell$ ");
+        assert!(!transfer.active());
     }
 
     #[tokio::test]

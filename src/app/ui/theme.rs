@@ -1,5 +1,5 @@
-use gpui::App;
-use rustterm::config::AppTheme;
+use gpui::{App, Global};
+use rustterm::config::{AppTheme, SftpIconTheme};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +142,23 @@ pub fn set_theme(theme: AppTheme, cx: &mut App) {
     if ACTIVE.replace(theme) != theme {
         // Refresh child entities, popups and cached input text as well as the
         // workspace root, both when previewing and when restoring a choice.
+        cx.refresh_windows();
+    }
+}
+
+struct ActiveFileIcons(SftpIconTheme);
+
+impl Global for ActiveFileIcons {}
+
+pub fn file_icon_theme(cx: &App) -> SftpIconTheme {
+    cx.try_global::<ActiveFileIcons>()
+        .map(|icons| icons.0)
+        .unwrap_or_default()
+}
+
+pub fn set_file_icon_theme(theme: SftpIconTheme, cx: &mut App) {
+    if file_icon_theme(cx) != theme {
+        cx.set_global(ActiveFileIcons(theme));
         cx.refresh_windows();
     }
 }

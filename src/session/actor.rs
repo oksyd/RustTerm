@@ -113,7 +113,7 @@ pub(super) async fn run(
                             if transfer.take_discard_deferred() {
                                 discard_pending_writes(&mut transfer, &mut outbox, &mut deferred_input, &shared);
                             }
-                            if let Err(kind) = feed_output(&bytes, &mut terminal, &shared, &mut outbox) {
+                            if let Err(kind) = feed_transfer_output(&mut transfer, &bytes, &mut terminal, &shared, &mut outbox) {
                                 shared.transition(LifecycleEvent::failed(kind, crate::i18n::tr(i18n_key::CONNECTIONS_CANNOT_DELIVER_THE_TERMINAL_PROTOCOL_RESPONSE)));
                                 break;
                             }
@@ -203,7 +203,7 @@ pub(super) async fn run(
                                 if transfer.take_discard_deferred() {
                                     discard_pending_writes(&mut transfer, &mut outbox, &mut deferred_input, &shared);
                                 }
-                                if let Err(kind) = feed_output(&bytes, &mut terminal, &shared, &mut outbox) {
+                                if let Err(kind) = feed_transfer_output(&mut transfer, &bytes, &mut terminal, &shared, &mut outbox) {
                                     if !shared.io_stop.is_cancelled() { shared.transition(LifecycleEvent::failed(kind, crate::i18n::tr(i18n_key::CONNECTIONS_CANNOT_DELIVER_THE_PROTOCOL_RESPONSE_THE_CONNECTION_HAS_STOPPED))); }
                                     break;
                                 }
@@ -318,6 +318,20 @@ fn discard_pending_writes(
         shared.input_completed();
     }
     transfer.note_discarded_input(count);
+}
+
+fn feed_transfer_output(
+    transfer: &mut zmodem::Transfer,
+    bytes: &[u8],
+    terminal: &mut Terminal,
+    shared: &Shared,
+    outbox: &mut Outbox,
+) -> std::result::Result<(), FailureKind> {
+    feed_output(bytes, terminal, shared, outbox)?;
+    if transfer.take_upload_started() {
+        terminal.mark_rz_upload();
+    }
+    Ok(())
 }
 
 fn feed_output(

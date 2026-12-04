@@ -135,7 +135,7 @@ settings-sftp-follow-directory = Follow the terminal directory by default
 settings-sftp-follow-directory-help = When the SSH session reports its directory, show it in the file panel. You can toggle this for each session.
 settings-word-delimiters-invalid = Word delimiters must fit in 256 bytes and contain no control characters.
 
-settings-sftp-file-icons = SFTP file icons
+settings-file-icons = File icons
 settings-icons-rustterm = RustTerm
 settings-icons-vscode = VS Code · Seti
 settings-icons-jetbrains = JetBrains

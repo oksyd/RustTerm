@@ -1,0 +1,613 @@
+use super::{Control, ListingState, Picker, PickerMode, Purpose, model::PlaceKind, ui};
+use crate::app::{file_transfer::format_bytes, ui::escaped_name};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, Render, Window, div,
+    prelude::*, px, rgb, rgba, uniform_list,
+};
+use rustterm::i18n::{messages as key, tr};
+use std::ops::Range;
+
+impl Picker {
+    fn address(&self, cx: &mut Context<Self>) -> Div {
+        let c = ui::colors();
+        let locations = div()
+            .id("picker-locations")
+            .debug_selector(|| "picker-locations".into())
+            .h_full()
+            .px_3()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .when(self.control == Control::Places, |d| d.bg(rgb(c.selected)))
+            .hover(|s| s.bg(rgb(ui::colors().hover)))
+            .child(ui::icon(ui::Icon::Desktop).text_color(rgb(c.muted)))
+            .child(tr(key::PICKER_COMPUTER))
+            .child(
+                ui::icon(if self.menu.is_some() {
+                    ui::Icon::ChevronUp
+                } else {
+                    ui::Icon::ChevronDown
+                })
+                .size(px(12.)),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.open_places(window, cx)));
+        let contents = if self.editing {
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(self.path_input.clone())
+                .into_any_element()
+        } else {
+            let mut path = div()
+                .id("picker-path")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .overflow_x_scroll()
+                .track_scroll(&self.crumb_scroll)
+                .cursor_text()
+                .on_click(cx.listener(|this, _, window, cx| this.edit_path(window, cx)));
+            for (i, (name, parent)) in self.crumbs.iter().enumerate() {
+                let last = i + 1 == self.crumbs.len();
+                let parent = parent.clone();
+                let name = escaped_name(name).into_owned();
+                path = path.child(
+                    div()
+                        .id(("picker-crumb", i))
+                        .flex_none()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .when(i > 0, |d| {
+                            d.child(ui::icon(ui::Icon::ChevronRight).size(px(12.)))
+                        })
+                        .child(
+                            div()
+                                .id(("crumb-label", i))
+                                .h(px(29.))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .max_w(px(240.))
+                                .text_color(rgb(if last { c.text } else { c.muted }))
+                                .when(i + 2 == self.crumbs.len(), |d| {
+                                    d.debug_selector(|| "picker-parent-crumb".into())
+                                })
+                                .when(last, |d| {
+                                    d.debug_selector(|| "picker-edit-path".into())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .hover(|s| s.bg(rgb(ui::colors().hover)))
+                                .cursor_pointer()
+                                .child(div().truncate().child(name))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if last {
+                                        this.edit_path(window, cx);
+                                    } else {
+                                        this.leave_path(window);
+                                        this.navigate(parent.clone(), window, cx);
+                                    }
+                                })),
+                        ),
+                );
+            }
+            path.into_any_element()
+        };
+        div()
+            .h(px(38.))
+            .w_full()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(if self.editing { c.accent } else { c.border }))
+            .bg(rgb(c.input))
+            .child(locations)
+            .child(div().w_px().h(px(18.)).bg(rgb(c.border)))
+            .child(contents)
+    }
+
+    fn places_menu(&self, width: f32, max_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let mut menu = ui::popup::surface("picker-places-menu")
+            .debug_selector(|| "picker-places-menu".into())
+            .absolute()
+            .left(px(24.))
+            .top(px(96.))
+            .w(px((width - 48.).clamp(1., 222.)))
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .track_scroll(&self.places_scroll);
+        let current = self.directory.as_ref().and_then(|dir| {
+            self.places
+                .iter()
+                .enumerate()
+                .filter(|(_, place)| dir.path.starts_with(&place.path))
+                .max_by_key(|(_, place)| place.path.components().count())
+                .map(|(i, _)| i)
+        });
+        if self.places.is_empty() {
+            menu = menu.child(div().px_3().child(tr(key::TERMINAL_LOADING_FILES)));
+        }
+        for (i, place) in self.places.iter().enumerate() {
+            let (icon, label) = match place.kind {
+                PlaceKind::Home => (ui::Icon::Folder, tr(key::PICKER_HOME).to_owned()),
+                PlaceKind::Downloads => (ui::Icon::Download, tr(key::PICKER_DOWNLOADS).to_owned()),
+                #[cfg(not(windows))]
+                PlaceKind::Root => (ui::Icon::Desktop, tr(key::PICKER_FILESYSTEM).to_owned()),
+                PlaceKind::Volume => (ui::Icon::Desktop, escaped_name(&place.label).into_owned()),
+            };
+            menu = menu.child(
+                ui::popup::row(("picker-place", i), true, self.menu == Some(i))
+                    .when(place.kind == PlaceKind::Home, |d| {
+                        d.debug_selector(|| "picker-place-home".into())
+                    })
+                    .child(ui::icon(icon))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(current == Some(i), |d| d.child(ui::icon(ui::Icon::Check)))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.activate_place(i, window, cx)),
+                    ),
+            );
+        }
+        menu.into_any_element()
+    }
+
+    fn row(&self, i: usize, wide: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dir) = &self.directory else {
+            return div().into_any_element();
+        };
+        let Some(entry) = dir.entries.get(i) else {
+            return div().into_any_element();
+        };
+        let c = ui::colors();
+        let generation = self.generation;
+        let selected = dir.is_selected(i);
+        let mode = self.purpose.mode();
+        let name = escaped_name(&entry.name).into_owned();
+        let display_size = entry.size.map(format_bytes).unwrap_or_default();
+        let modified = entry
+            .modified
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let selectable = mode.accepts(entry.is_dir);
+        let check =
+            div()
+                .size(px(15.))
+                .flex_none()
+                .when(selectable && mode != PickerMode::SaveFile, |d| {
+                    d.rounded(px(3.))
+                        .border_1()
+                        .border_color(rgb(if selected { c.accent } else { c.faint }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |d| {
+                            d.bg(rgb(c.accent)).child(
+                                ui::icon(ui::Icon::Check)
+                                    .size(px(12.))
+                                    .text_color(rgb(c.on_accent)),
+                            )
+                        })
+                });
+        div()
+            .id(("picker-row", i))
+            .h(px(36.))
+            .w_full()
+            .px_3()
+            .py(px(1.))
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .px_2()
+                    .gap_2()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if self.control == Control::List && self.cursor == Some(i) {
+                        rgb(c.accent)
+                    } else {
+                        rgba(0)
+                    })
+                    .when(selected, |d| d.bg(rgb(c.selected)))
+                    .hover(|s| s.bg(rgb(ui::colors().hover)))
+                    .child(check)
+                    .child(ui::file_icons::column(ui::file_icons::marker(
+                        &entry.name,
+                        entry.is_dir,
+                        false,
+                        cx,
+                    )))
+                    .child(div().min_w_0().flex_1().truncate().child(name))
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .flex_none()
+                            .text_right()
+                            .text_color(rgb(c.muted))
+                            .text_size(px(12.))
+                            .child(display_size),
+                    )
+                    .when(wide, |d| {
+                        d.child(
+                            div()
+                                .w(px(145.))
+                                .pl_4()
+                                .flex_none()
+                                .text_color(rgb(c.muted))
+                                .text_size(px(12.))
+                                .child(modified),
+                        )
+                    }),
+            )
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if generation != this.generation || this.listing_state != ListingState::Ready {
+                        return;
+                    }
+                    if event.click_count() == 1 {
+                        this.choose(i, false, window, cx);
+                    } else if event.click_count() == 2
+                        && this
+                            .directory
+                            .as_ref()
+                            .and_then(|d| d.entries.get(i))
+                            .is_some_and(|entry| entry.is_dir)
+                    {
+                        this.choose(i, true, window, cx);
+                    }
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn listing(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+        let c = ui::colors();
+        let columns = div()
+            .h(px(30.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .pr(px(20. + ui::SCROLLBAR_WIDTH))
+            .pl(px(69.))
+            .gap_2()
+            .text_size(px(12.))
+            .text_color(rgb(c.muted))
+            .border_b_1()
+            .border_color(rgb(c.border))
+            .child(div().flex_1().min_w_0().child(tr(key::COMMON_NAME)))
+            .child(div().w(px(76.)).text_right().child(tr(key::COMMON_SIZE)))
+            .when(wide, |d| {
+                d.child(div().w(px(145.)).pl_4().child(tr(key::SFTP_MODIFIED)))
+            });
+        let n = self.directory.as_ref().map_or(0, |dir| dir.entries.len());
+        let body = if n == 0 {
+            let msg = if self.listing_state != ListingState::Ready {
+                key::TERMINAL_LOADING_FILES
+            } else if self.directory.is_none() {
+                key::TERMINAL_COULD_NOT_READ_THIS_DIRECTORY_CHANGE_THE_PATH_AND_TRY
+            } else {
+                key::TERMINAL_THIS_DIRECTORY_IS_EMPTY
+            };
+            ui::empty_state(ui::Icon::Folder, tr(msg))
+                .flex_1()
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .pr(px(ui::SCROLLBAR_WIDTH))
+                .when(self.listing_state != ListingState::Ready, |d| {
+                    d.opacity(0.55)
+                })
+                .child(
+                    uniform_list(
+                        "picker-files",
+                        n,
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            range
+                                .map(|index| this.row(index, wide, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .map(ui::preserve_scroll_axes)
+                    .track_scroll(self.scroll.clone())
+                    .size_full(),
+                )
+                .child(ui::scrollbars(
+                    "picker-scroll",
+                    None,
+                    Some(self.scroll.0.borrow().base_handle.clone()),
+                ))
+                .into_any_element()
+        };
+        div()
+            .min_h_0()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(c.chrome))
+            .border_t_1()
+            .border_color(rgb(c.border))
+            .child(columns)
+            .child(body)
+    }
+
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
+        let c = ui::colors();
+        let count = self
+            .directory
+            .as_ref()
+            .map_or(0, |dir| dir.selected_count());
+        let label = match self.purpose {
+            Purpose::UploadFiles => rustterm::trf!(key::PICKER_UPLOAD_FILES, count = count),
+            Purpose::UploadItems => rustterm::trf!(key::PICKER_UPLOAD_ITEMS, count = count),
+            Purpose::DownloadDirectory => tr(key::PICKER_SELECT_FOLDER).into(),
+            Purpose::SaveFile(_) => tr(key::COMMON_SAVE).into(),
+        };
+        let enabled = self.can_accept(cx);
+        let info = if self.purpose.upload() && count != 0 {
+            self.directory
+                .as_ref()
+                .and_then(|dir| dir.selected_size())
+                .map(|size| rustterm::trf!(key::PICKER_TOTAL_SIZE, size = format_bytes(size)))
+        } else {
+            None
+        };
+        div()
+            .w_full()
+            .flex_none()
+            .border_t_1()
+            .border_color(rgb(c.border))
+            .px_5()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_some(self.filename.clone(), |d, input| {
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(tr(key::PICKER_FILENAME))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .rounded_md()
+                                .bg(rgb(c.input))
+                                .border_1()
+                                .border_color(rgb(c.border))
+                                .id("picker-filename")
+                                .debug_selector(|| "picker-filename".into())
+                                .child(input),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(c.muted))
+                            .child(info.unwrap_or_default()),
+                    )
+                    .child(
+                        ui::text_button(
+                            "picker-cancel",
+                            key::COMMON_CANCEL,
+                            ui::ButtonStyle::Neutral,
+                        )
+                        .debug_selector(|| "picker-cancel".into())
+                        .when(self.control == Control::Cancel, |d| {
+                            d.border_color(rgb(c.accent))
+                        })
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(gpui::PromptResponse(0)))),
+                    )
+                    .child(
+                        ui::text_button_control(
+                            "picker-accept",
+                            label,
+                            ui::ButtonStyle::Primary,
+                            enabled,
+                        )
+                        .debug_selector(|| "picker-accept".into())
+                        .when(self.control == Control::Accept, |d| {
+                            d.border_color(rgb(c.accent))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.accept(cx))),
+                    ),
+            )
+    }
+}
+
+impl Render for Picker {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let width = (f32::from(viewport.width) - 24.).clamp(1., 800.);
+        let height = (f32::from(viewport.height) - 24.).clamp(1., 500.);
+        let c = ui::colors();
+        let header = div()
+            .w_full()
+            .flex_none()
+            .px(px(24.))
+            .pt_3()
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(34.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.title.clone()),
+                    )
+                    .child(
+                        ui::icon_button("picker-close", ui::Icon::Close, key::COMMON_CLOSE)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(gpui::PromptResponse(0)))),
+                    ),
+            )
+            .child(self.address(cx));
+        let panel = ui::dialog_surface()
+            .relative()
+            .w(px(width))
+            .h(px(height))
+            .child(header)
+            .when_some(self.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px_5()
+                        .py_1()
+                        .text_color(rgb(c.danger))
+                        .child(err),
+                )
+            })
+            .child(self.listing(width >= 550., cx))
+            .child(self.footer(cx))
+            .when(self.menu.is_some(), |d| {
+                d.child(div().absolute().inset_0().occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.menu = None;
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ))
+                .child(self.places_menu(width, (height - 108.).max(1.), cx))
+            });
+        div()
+            .id("local-picker")
+            .debug_selector(|| "local-picker".into())
+            .size_full()
+            .occlude()
+            .bg(rgba(0x00000070))
+            .flex()
+            .items_center()
+            .justify_center()
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::key))
+            .on_key_down(cx.listener(|this, _, window, cx| {
+                // The platform commits ordinary text via the focused input handler
+                // only when the underlying key event propagates.
+                if !this.editing
+                    && !this
+                        .filename
+                        .as_ref()
+                        .is_some_and(|input| input.read(cx).focus_handle().is_focused(window))
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_up(|_, _, cx| cx.stop_propagation())
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Purpose, pick};
+    use futures_util::FutureExt;
+    use gpui::{TestAppContext, px, size};
+
+    #[gpui::test]
+    fn locations_fit_a_narrow_picker_and_escape_returns_to_the_list(app: &mut TestAppContext) {
+        let cx = app.add_empty_window();
+        cx.simulate_resize(size(px(256.), px(320.)));
+        let mut answer =
+            std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+        cx.run_until_parked();
+        let button = cx.debug_bounds("picker-locations").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        let menu = cx.debug_bounds("picker-places-menu").unwrap();
+        assert!(menu.right() <= px(244.) && menu.bottom() <= px(308.));
+        cx.simulate_keystrokes("escape");
+        assert!(answer.as_mut().now_or_never().is_none());
+        cx.simulate_keystrokes("escape");
+        assert_eq!(answer.now_or_never(), Some(None));
+    }
+    #[gpui::test]
+    fn delayed_path_lookup_does_not_replace_a_rerouted_save_name(app: &mut TestAppContext) {
+        use super::super::{Directory, Picker, PickerMode};
+        use std::{cell::RefCell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("stale");
+        let output = Rc::new(RefCell::new(None));
+        let (view, cx) = app.add_window_view(|w, cx| {
+            Picker::new(
+                Purpose::SaveFile("suggested".into()),
+                "Save".into(),
+                output.clone(),
+                Some(dir.path().to_owned()),
+                w,
+                cx,
+            )
+        });
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        cx.update(|w, cx| {
+            view.update(cx, |view, cx| {
+                view.edit_path(w, cx);
+                view.load(
+                    async move {
+                        gate.await.unwrap();
+                        Directory::open(&stale, PickerMode::SaveFile)
+                    },
+                    w,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        let filename = cx.debug_bounds("picker-filename").unwrap();
+        cx.simulate_click(filename.center(), Default::default());
+        cx.simulate_keystrokes("ctrl-a t y p e d");
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        let accept = cx.debug_bounds("picker-accept").unwrap();
+        cx.simulate_click(accept.center(), Default::default());
+        assert_eq!(*output.borrow(), Some(vec![dir.path().join("typed")]));
+    }
+}

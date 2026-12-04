@@ -35,7 +35,7 @@ pub use resources::{
 };
 pub use sftp::{
     SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome,
-    SftpTransferProgress, SftpTransferState, sftp_filename_parts,
+    SftpTransferProgress, SftpTransferState, local_transfer_path, sftp_filename_parts,
 };
 pub use ssh::{
     AuthenticationChallenge, AuthenticationPrompt, DiscoveredService, DiscoveryStatus,

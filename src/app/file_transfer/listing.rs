@@ -119,7 +119,7 @@ impl FileTransferView {
     }
 
     fn sort_files(&mut self, column: Column, cx: &mut Context<Self>) {
-        if self.loading || self.mutating || self.native_pending || self.prompts.is_blocked() {
+        if self.loading || self.mutating || self.prompt_pending || self.prompts.is_blocked() {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
@@ -201,7 +201,7 @@ impl FileTransferView {
                 .into_any_element()
         };
         file_list_row(
-            icons::marker(entry, self.icon_theme),
+            ui::file_icons::marker(&entry.name, entry.is_dir, entry.is_symlink, cx),
             name_cell,
             self.wide.then(|| {
                 let kind = if entry.is_symlink {
@@ -296,15 +296,7 @@ fn file_list_row(
         .flex()
         .items_center()
         .gap(px(6.))
-        .child(
-            div()
-                .w(px(icons::WIDTH))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(marker),
-        )
+        .child(ui::file_icons::column(marker))
         .child(div().flex_1().min_w_0().overflow_hidden().child(name))
         .when_some(details, |d, (kind, modified)| {
             d.child(div().w(px(48.)).flex_shrink_0().truncate().child(kind))

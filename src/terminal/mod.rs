@@ -17,6 +17,7 @@ pub use links::TerminalLink;
 pub mod integration;
 mod redraw;
 mod reflow;
+mod rz_resume;
 mod selection_matches;
 pub mod shell;
 mod snapshot;
@@ -330,6 +331,7 @@ pub struct Terminal {
     max_rows_seen: u16,
     term: Term<Events>,
     parser: Option<Processor<ImmediateUpdates>>,
+    pending_rz_line: Option<Box<rz_resume::RzResume>>,
     events: Events,
     gate: StringGate,
     version: u64,
@@ -384,6 +386,7 @@ impl Terminal {
             max_rows_seen: size.rows,
             term,
             parser: Some(Processor::new()),
+            pending_rz_line: None,
             events,
             gate: StringGate::default(),
             version: 0,
@@ -399,9 +402,18 @@ impl Terminal {
         terminal.reconcile_rows();
         terminal
     }
+
     /// Feed ordered bytes. Caller bounds each batch and forwards every returned reply.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        self.feed_at(bytes, LineTimestamp::now())
+        let now = LineTimestamp::now();
+        if let Some(pending) = &mut self.pending_rz_line {
+            let Some(output) = pending.output(bytes) else {
+                return Vec::new();
+            };
+            self.pending_rz_line = None;
+            return self.feed_at(&output, now);
+        }
+        self.feed_at(bytes, now)
     }
 
     fn feed_at(&mut self, bytes: &[u8], received_at: LineTimestamp) -> Vec<Vec<u8>> {
@@ -782,6 +794,11 @@ impl Terminal {
         self.history_bytes
     }
     pub fn freeze(&mut self) {
+        if let Some(pending) = self.pending_rz_line.take()
+            && !pending.prefix.is_empty()
+        {
+            let _ = self.feed_at(&pending.prefix, LineTimestamp::now());
+        }
         if self.parser.take().is_none() {
             return;
         }

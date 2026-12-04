@@ -3,10 +3,11 @@ mod interaction_tests;
 
 use super::TerminalView;
 use crate::app::{
-    file_transfer::{escaped_name, format_bytes},
-    ui::{self, Icon},
+    file_transfer::format_bytes,
+    local_picker::{self, Purpose},
+    ui::{self, Icon, escaped_name},
 };
-use gpui::{AnyElement, Context, PathPromptOptions, PromptLevel, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, PromptLevel, Window, div, prelude::*, px, rgb};
 use rustterm::config::Uuid;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
@@ -100,21 +101,13 @@ impl TerminalView {
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
-        let download = status.progress.direction == ZmodemDirection::Download;
+        let direction = status.progress.direction;
         self.zmodem_prompt = Some((session_id, id));
-        let response = cx.prompt_for_paths(PathPromptOptions {
-            files: !download,
-            directories: download,
-            multiple: !download,
-            prompt: Some(
-                if download {
-                    tr(i18n_key::TERMINAL_ZMODEM_SELECT_A_DOWNLOAD_FOLDER)
-                } else {
-                    tr(i18n_key::TERMINAL_ZMODEM_SELECT_FILES_TO_UPLOAD)
-                }
-                .into(),
-            ),
-        });
+        let purpose = match direction {
+            ZmodemDirection::Upload => Purpose::UploadFiles,
+            ZmodemDirection::Download => Purpose::DownloadDirectory,
+        };
+        let response = local_picker::pick(purpose, self.display_name(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = response.await;
             let _ = this.update(cx, |this, cx| {
@@ -127,26 +120,15 @@ impl TerminalView {
                     let _ = run.cancel_zmodem(id);
                     return;
                 }
-                let selection = match result {
-                    Ok(Ok(Some(mut paths))) if !paths.is_empty() => Some(if download {
-                        ZmodemSelection::DownloadDirectory(paths.remove(0))
-                    } else {
-                        ZmodemSelection::UploadFiles(paths)
-                    }),
-                    Ok(Ok(_)) => None,
-                    Ok(Err(error)) => {
-                        this.error = Some(rustterm::i18n::Message::with_arg(
-                            i18n_key::TERMINAL_FILE_SELECTION_FAILED_ERROR,
-                            "error",
-                            rustterm::i18n::Message::from_error(error),
-                        ));
-                        None
+                let selection = result.and_then(|mut paths| match direction {
+                    ZmodemDirection::Download if paths.len() == 1 => {
+                        paths.pop().map(ZmodemSelection::DownloadDirectory)
                     }
-                    Err(_) => {
-                        this.error = Some(i18n_key::TERMINAL_THE_FILE_PICKER_WAS_CLOSED.into());
-                        None
+                    ZmodemDirection::Upload if !paths.is_empty() => {
+                        Some(ZmodemSelection::UploadFiles(paths))
                     }
-                };
+                    _ => None,
+                });
                 let result = match selection {
                     Some(selection) => run.accept_zmodem(id, selection),
                     None => run.cancel_zmodem(id),

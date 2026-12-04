@@ -135,7 +135,7 @@ settings-sftp-follow-directory = 默认跟随终端目录
 settings-sftp-follow-directory-help = SSH 会话报告当前目录时，在文件面板中打开该目录。可在各会话中单独切换。
 settings-word-delimiters-invalid = 分隔符最多 256 字节，且不能包含控制字符。
 
-settings-sftp-file-icons = SFTP 文件图标
+settings-file-icons = 文件图标
 settings-icons-rustterm = RustTerm
 settings-icons-vscode = VS Code · Seti
 settings-icons-jetbrains = JetBrains

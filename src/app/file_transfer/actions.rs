@@ -108,10 +108,10 @@ impl FileAction {
         cx: &mut Context<FileTransferView>,
     ) {
         match self {
-            Self::Upload => view.choose_upload(cx),
+            Self::Upload => view.choose_upload(window, cx),
             Self::NewFolder => view.begin_name(false, window, cx),
             Self::Preview => view.preview_selected(window, cx),
-            Self::Download => view.download_selected(cx),
+            Self::Download => view.download_entries(view.selected_entries(), window, cx),
             Self::CopyPath => copy_remote_paths(&view.entries, &view.selected, cx),
             Self::Rename => view.begin_name(true, window, cx),
             Self::Delete => view.confirm_delete(window, cx),

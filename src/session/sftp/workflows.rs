@@ -3,8 +3,8 @@ use crate::i18n::messages as i18n_key;
 use super::{
     CHUNK, CLEANUP_TIMEOUT, ClientInner, Connection, MAX_ENTRIES, MAX_LIST_BYTES, REQUEST_TIMEOUT,
     SftpError, SftpTransferOutcome, TransferState, bounded, ensure_absent, join_remote,
-    list_directory, open_regular_file, remote_temporary, set_progress, sftp_filename_parts,
-    validate_name, validate_target,
+    list_directory, local_transfer_path, open_regular_file, remote_temporary, set_progress,
+    sftp_filename_parts, validate_target,
 };
 use russh_sftp::{
     client::{RawSftpSession, error::Error as ProtocolError},
@@ -400,8 +400,8 @@ impl TransferPlan {
                                 i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
                             ));
                         }
-                        validate_name(&entry.name)?;
-                        pending.push_back((local.join(&entry.name), entry.path, depth + 1));
+                        let child = local_transfer_path(&local, &entry.name)?;
+                        pending.push_back((child, entry.path, depth + 1));
                     }
                 }
             }

@@ -93,7 +93,7 @@ impl FileTransferView {
         if self.closed
             || !self.client.is_connected()
             || self.mutating
-            || self.native_pending
+            || self.prompt_pending
             || self.prompts.is_blocked()
         {
             return;
@@ -126,7 +126,7 @@ impl FileTransferView {
         if self.closed
             || !self.client.is_connected()
             || self.mutating
-            || self.native_pending
+            || self.prompt_pending
             || self.preview.is_some()
             || self.editor.is_some()
             || self.prompts.is_blocked()

@@ -3,35 +3,32 @@
 
 use rustterm::i18n::messages as i18n_key;
 mod actions;
-mod icons;
 mod listing;
 mod navigation;
+mod picker;
 mod preview;
 
 use actions::FileMenu;
-pub(super) use icons::sample_icon;
 
 use crate::app::{
     interaction::PromptGate,
     terminal_view::TerminalView,
     text_input::{InputEvent, TextInput},
-    ui::{self, ButtonStyle, Icon, icon_button, text_button},
+    ui::{self, ButtonStyle, Icon, display_name, escaped_name, icon_button, text_button},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, PromptLevel, Render,
-    ScrollStrategy, Subscription, Task, Timer, UniformListScrollHandle, Window, div, prelude::*,
-    px, rgb, uniform_list,
+    KeyDownEvent, MouseButton, MouseDownEvent, PromptLevel, Render, ScrollStrategy, Subscription,
+    Task, Timer, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
-use rustterm::config::SftpIconTheme;
 use rustterm::i18n::tr;
 use rustterm::session::{
     SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome,
-    SftpTransferProgress, SftpTransferState, sftp_filename_parts,
+    SftpTransferProgress, SftpTransferState, local_transfer_path, sftp_filename_parts,
 };
 use std::{
     collections::BTreeSet,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -120,7 +117,6 @@ enum Mutation {
 }
 
 pub struct FileTransferView {
-    icon_theme: SftpIconTheme,
     client: SftpClient,
     terminal: Entity<TerminalView>,
     prompts: PromptGate,
@@ -144,7 +140,7 @@ pub struct FileTransferView {
     loading: bool,
     directory_ready: bool,
     mutating: bool,
-    native_pending: bool,
+    prompt_pending: bool,
     closed: bool,
     followed_directory: Option<String>,
     menu: Option<FileMenu>,
@@ -162,7 +158,6 @@ pub struct FileTransferView {
     scroll: UniformListScrollHandle,
     transfer_scroll: UniformListScrollHandle,
     conflict_policy: SftpConflictPolicy,
-    last_download_directory: Option<PathBuf>,
     preview: Option<preview::TextPreview>,
 }
 
@@ -172,7 +167,6 @@ impl FileTransferView {
     pub fn new(
         client: SftpClient,
         terminal: Entity<TerminalView>,
-        icon_theme: SftpIconTheme,
         prompts: PromptGate,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -217,7 +211,6 @@ impl FileTransferView {
             }
         });
         let mut view = Self {
-            icon_theme,
             client,
             terminal,
             prompts,
@@ -241,7 +234,7 @@ impl FileTransferView {
             loading: false,
             directory_ready: false,
             mutating: false,
-            native_pending: false,
+            prompt_pending: false,
             closed: false,
             followed_directory,
             menu: None,
@@ -259,7 +252,6 @@ impl FileTransferView {
             scroll: UniformListScrollHandle::default(),
             transfer_scroll: UniformListScrollHandle::default(),
             conflict_policy: SftpConflictPolicy::Rename,
-            last_download_directory: None,
             preview: None,
         };
         view.navigate(
@@ -331,7 +323,7 @@ impl FileTransferView {
         if self.closed
             || self.loading
             || self.mutating
-            || self.native_pending
+            || self.prompt_pending
             || self.prompts.is_blocked()
             || self.prompts.is_busy()
             || self.preview.is_some()
@@ -363,8 +355,7 @@ impl FileTransferView {
                 .is_some_and(|editor| editor.input.read(cx).is_composing())
     }
 
-    pub fn apply_settings(&mut self, theme: SftpIconTheme, cx: &mut Context<Self>) {
-        self.icon_theme = theme;
+    pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
         self.path_input.update(cx, |_, cx| cx.notify());
         if let Some(editor) = &self.editor {
             editor.input.update(cx, |_, cx| cx.notify());
@@ -423,7 +414,7 @@ impl FileTransferView {
     }
 
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closed || self.native_pending || self.prompts.is_busy() || self.prompts.is_blocked()
+        if self.closed || self.prompt_pending || self.prompts.is_busy() || self.prompts.is_blocked()
         {
             return;
         }
@@ -443,7 +434,7 @@ impl FileTransferView {
         let Some(permit) = self.prompts.acquire() else {
             return;
         };
-        self.native_pending = true;
+        self.prompt_pending = true;
         let answer = window.prompt(
             PromptLevel::Warning,
             tr(i18n_key::WORKSPACE_DISCONNECT_FILE_SESSION),
@@ -456,7 +447,7 @@ impl FileTransferView {
             let _ = this.update(cx, |this, cx| {
                 let confirmed = confirmed && permit.is_valid();
                 drop(permit);
-                this.native_pending = false;
+                this.prompt_pending = false;
                 if confirmed {
                     this.finish_close(cx);
                 }
@@ -524,12 +515,13 @@ impl FileTransferView {
     }
 
     fn open_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closed || self.loading || self.mutating || self.native_pending {
+        if self.closed || self.loading || self.mutating || self.prompt_pending {
             return;
         }
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
+        self.focus(window, cx);
         if entry.is_symlink {
             self.generation = self.generation.wrapping_add(1);
             let generation = self.generation;
@@ -544,16 +536,16 @@ impl FileTransferView {
                     .await
                     .map(|is_dir| (entry, is_dir))
             });
-            self.listing_task = Some(cx.spawn(async move |this, cx| {
+            self.listing_task = Some(cx.spawn_in(window, async move |this, cx| {
                 let result = task.await;
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
                     if this.closed || generation != this.generation {
                         return;
                     }
                     this.loading = false;
                     match result {
                         Ok((entry, true)) => this.enter_directory(entry.path, cx),
-                        Ok((entry, false)) => this.download_entries(vec![entry], cx),
+                        Ok((entry, false)) => this.download_entries(vec![entry], window, cx),
                         Err(error) => {
                             this.error = Some(rustterm::i18n::Message::with_arg(
                                 i18n_key::TERMINAL_COULD_NOT_OPEN_ITEM_ERROR,
@@ -570,9 +562,8 @@ impl FileTransferView {
         } else if entry.is_dir {
             self.enter_directory(entry.path, cx);
         } else {
-            self.download_entries(vec![entry], cx);
+            self.download_entries(vec![entry], window, cx);
         }
-        self.focus(window, cx);
     }
 
     fn begin_name(&mut self, rename: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -580,7 +571,7 @@ impl FileTransferView {
             || !self.directory_ready
             || self.loading
             || self.mutating
-            || self.native_pending
+            || self.prompt_pending
         {
             return;
         }
@@ -626,7 +617,7 @@ impl FileTransferView {
             || !self.directory_ready
             || self.loading
             || self.mutating
-            || self.native_pending
+            || self.prompt_pending
             || self.prompts.is_busy()
             || self.prompts.is_blocked()
         {
@@ -682,7 +673,7 @@ impl FileTransferView {
             || !self.directory_ready
             || self.loading
             || self.mutating
-            || self.native_pending
+            || self.prompt_pending
             || self.editor.is_some()
         {
             return;
@@ -714,7 +705,7 @@ impl FileTransferView {
             names = names,
             more = more
         );
-        self.native_pending = true;
+        self.prompt_pending = true;
         let answer = window.prompt(
             PromptLevel::Warning,
             &rustterm::trf!(
@@ -733,7 +724,7 @@ impl FileTransferView {
             let _ = this.update(cx, |this, cx| {
                 let confirmed = confirmed && permit.is_valid();
                 drop(permit);
-                this.native_pending = false;
+                this.prompt_pending = false;
                 if confirmed && !this.closed {
                     this.mutate(Mutation::Delete(entries), cx);
                 }
@@ -832,214 +823,12 @@ impl FileTransferView {
         cx.notify();
     }
 
-    fn choose_upload(&mut self, cx: &mut Context<Self>) {
-        if !self.client.is_connected()
-            || !self.directory_ready
-            || self.loading
-            || self.mutating
-            || self.native_pending
-        {
-            return;
-        }
-        let Some(permit) = self.prompts.acquire() else {
-            return;
-        };
-        self.native_pending = true;
-        let directory = self.directory.clone();
-        let response = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some(tr(i18n_key::SFTP_SELECT_FILES_OR_FOLDERS_TO_UPLOAD).into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let response = response.await;
-            let _ = this.update(cx, |this, cx| {
-                let valid = permit.is_valid();
-                drop(permit);
-                this.native_pending = false;
-                if !valid {
-                    cx.notify();
-                    return;
-                }
-                match response {
-                    Ok(Ok(Some(paths))) => {
-                        if paths.len() > MAX_TRANSFER_ROWS {
-                            this.error = Some(rustterm::i18n::Message::with_arg(
-                                i18n_key::SFTP_SELECT_AT_MOST_LIMIT_FILES_AT_A_TIME_UPLOAD_LARGER,
-                                "limit",
-                                MAX_TRANSFER_ROWS,
-                            ));
-                            this.refresh_completed_uploads(cx);
-                            cx.notify();
-                            return;
-                        }
-                        let mut jobs = Vec::new();
-                        for local in paths {
-                            let Some(name) = local
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .filter(|name| valid_remote_name(name))
-                                .map(str::to_owned)
-                            else {
-                                this.error =
-                                    Some(i18n_key::TERMINAL_A_SELECTED_FILE_HAS_AN_UNSUPPORTED_NAME_RENAME_IT_AND.into());
-                                this.refresh_completed_uploads(cx);
-                                cx.notify();
-                                return;
-                            };
-                            jobs.push((
-                                Direction::Upload,
-                                local,
-                                remote_join(&directory, &name),
-                                name,
-                            ));
-                        }
-                        this.enqueue(jobs, cx);
-                    }
-                    Ok(Ok(None)) => {}
-                    _ => this.error = Some(i18n_key::COMMON_COULD_NOT_OPEN_THE_FILE_PICKER_PLEASE_TRY_AGAIN.into()),
-                }
-                this.refresh_completed_uploads(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn download_selected(&mut self, cx: &mut Context<Self>) {
-        self.download_entries(self.selected_entries(), cx);
-    }
-
-    fn download_entries(&mut self, entries: Vec<SftpEntry>, cx: &mut Context<Self>) {
-        if !self.client.is_connected()
-            || !self.directory_ready
-            || self.loading
-            || self.mutating
-            || self.native_pending
-            || entries.is_empty()
-        {
-            return;
-        }
-        if entries
-            .iter()
-            .any(|entry| entry.is_symlink || !valid_component(&entry.name))
-        {
-            self.error = Some(
-                i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if entries.len() > MAX_TRANSFER_ROWS {
-            self.error = Some(rustterm::i18n::Message::with_arg(
-                i18n_key::SFTP_SELECT_AT_MOST_LIMIT_FILES_AT_A_TIME_DOWNLOAD_LARGER,
-                "limit",
-                MAX_TRANSFER_ROWS,
-            ));
-            cx.notify();
-            return;
-        }
-        let Some(permit) = self.prompts.acquire() else {
-            return;
-        };
-        self.native_pending = true;
-        if let [entry] = entries.as_slice()
-            && !entry.is_dir
-        {
-            let entry = entry.clone();
-            let directory = download_start_directory(
-                self.last_download_directory.as_deref(),
-                dirs::download_dir,
-                dirs::home_dir,
-            );
-            let response = cx.prompt_for_new_path(&directory, Some(&entry.name));
-            cx.spawn(async move |this, cx| {
-                let response = response.await;
-                let _ = this.update(cx, |this, cx| {
-                    let valid = permit.is_valid();
-                    drop(permit);
-                    this.native_pending = false;
-                    if !valid {
-                        cx.notify();
-                        return;
-                    }
-                    match response {
-                        Ok(Ok(Some(local))) => {
-                            this.last_download_directory = local.parent().map(Path::to_owned);
-                            let name = local
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                            this.enqueue(vec![(Direction::Download, local, entry.path, name)], cx);
-                        }
-                        Ok(Ok(None)) => {}
-                        _ => {
-                            this.error = Some(
-                                i18n_key::TERMINAL_COULD_NOT_OPEN_THE_SAVE_DIALOG_PLEASE_TRY_AGAIN
-                                    .into(),
-                            )
-                        }
-                    }
-                    this.refresh_completed_uploads(cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-        } else {
-            let response = cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some(tr(i18n_key::TERMINAL_SELECT_A_DOWNLOAD_FOLDER).into()),
-            });
-            cx.spawn(async move |this, cx| {
-                let response = response.await;
-                let _ = this.update(cx, |this, cx| {
-                    let valid = permit.is_valid();
-                    drop(permit);
-                    this.native_pending = false;
-                    if !valid {
-                        cx.notify();
-                        return;
-                    }
-                    match response {
-                        Ok(Ok(Some(paths))) => {
-                            if let Some(directory) = paths.into_iter().next() {
-                                this.last_download_directory = Some(directory.clone());
-                                this.enqueue(
-                                    entries
-                                        .into_iter()
-                                        .map(|entry| {
-                                            (
-                                                Direction::Download,
-                                                directory.join(&entry.name),
-                                                entry.path,
-                                                entry.name,
-                                            )
-                                        })
-                                        .collect(),
-                                    cx,
-                                );
-                            }
-                        }
-                        Ok(Ok(None)) => {}
-                        _ => this.error = Some(
-                            i18n_key::TERMINAL_COULD_NOT_OPEN_THE_FOLDER_PICKER_PLEASE_TRY_AGAIN
-                                .into(),
-                        ),
-                    }
-                    this.refresh_completed_uploads(cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-    }
-
-    fn enqueue(&mut self, jobs: Vec<(Direction, PathBuf, String, String)>, cx: &mut Context<Self>) {
+    fn enqueue(
+        &mut self,
+        jobs: Vec<picker::TransferJob>,
+        policy: SftpConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
         if self.closed || jobs.is_empty() {
             return;
         }
@@ -1079,7 +868,7 @@ impl FileTransferView {
                     state: SftpTransferState::Queued,
                 },
                 cancel_requested: false,
-                policy: self.conflict_policy,
+                policy,
                 retry: None,
             });
         }
@@ -1180,7 +969,7 @@ impl FileTransferView {
             || !self.refresh_after_upload
             || self.has_active_transfers()
             || self.mutating
-            || self.native_pending
+            || self.prompt_pending
             || self.loading
             || self.editor.is_some()
             || self.preview.is_some()
@@ -1207,7 +996,7 @@ impl FileTransferView {
         let Some(permit) = self.prompts.acquire() else {
             return;
         };
-        self.native_pending = true;
+        self.prompt_pending = true;
         let answer = window.prompt(
             PromptLevel::Warning,
             tr(i18n_key::TERMINAL_FILE_TRANSFER_FAILED),
@@ -1219,7 +1008,7 @@ impl FileTransferView {
             let _ = answer.await;
             drop(permit);
             let _ = this.update(cx, |this, cx| {
-                this.native_pending = false;
+                this.prompt_pending = false;
                 this.refresh_completed_uploads(cx);
                 cx.notify();
             });
@@ -1254,7 +1043,7 @@ impl FileTransferView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.native_pending
+        if self.prompt_pending
             || self.prompts.is_busy()
             || self.prompts.is_blocked()
             || self.input_composing(cx)
@@ -1419,7 +1208,7 @@ impl FileTransferView {
     fn unavailable_reason(&self, needs_directory: bool) -> Option<&'static str> {
         if self.closed || !self.client.is_connected() {
             Some(i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED)
-        } else if self.native_pending || self.prompts.is_busy() || self.prompts.is_blocked() {
+        } else if self.prompt_pending || self.prompts.is_busy() || self.prompts.is_blocked() {
             Some(i18n_key::COMMON_FINISH_THE_OPEN_DIALOG_FIRST)
         } else if self.mutating {
             Some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_FILE_OPERATION_TO_FINISH)
@@ -2089,18 +1878,6 @@ fn completed_batch_counts<'a>(
     (rows > 1).then_some(totals)
 }
 
-fn download_start_directory(
-    last: Option<&Path>,
-    downloads: impl FnOnce() -> Option<PathBuf>,
-    home: impl FnOnce() -> Option<PathBuf>,
-) -> PathBuf {
-    last.filter(|p| p.is_dir())
-        .map(Path::to_owned)
-        .or_else(|| downloads().filter(|p| p.is_dir()))
-        .or_else(home)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 fn finished(state: &SftpTransferState) -> bool {
     matches!(
         state,
@@ -2112,15 +1889,6 @@ fn finished(state: &SftpTransferState) -> bool {
 
 fn valid_remote_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['\0', '/'])
-}
-
-fn valid_component(name: &str) -> bool {
-    if name.contains('\0') {
-        return false;
-    }
-    let mut components = Path::new(name).components();
-    matches!(components.next(), Some(Component::Normal(component)) if component == name)
-        && components.next().is_none()
 }
 
 fn remote_join(directory: &str, name: &str) -> String {
@@ -2139,32 +1907,6 @@ fn remote_parent(path: &str) -> String {
         None if path.starts_with('/') => "/".into(),
         None => ".".into(),
     }
-}
-
-fn display_name(name: &str) -> String {
-    if let Some((end, _)) = name.char_indices().nth(512) {
-        format!("{}…", escaped_name(&name[..end]))
-    } else {
-        escaped_name(name).into_owned()
-    }
-}
-
-pub(super) fn escaped_name(name: &str) -> std::borrow::Cow<'_, str> {
-    let escape = |ch: char| {
-        ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    };
-    if !name.chars().any(escape) {
-        return name.into();
-    }
-    let mut display = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if escape(ch) {
-            display.extend(ch.escape_default());
-        } else {
-            display.push(ch);
-        }
-    }
-    display.into()
 }
 
 pub(super) fn format_bytes(bytes: u64) -> String {
@@ -2214,24 +1956,6 @@ mod tests {
     }
 
     #[test]
-    fn downloads_prefer_the_last_existing_folder_then_the_system_downloads() {
-        let root = tempfile::tempdir().unwrap();
-        let system = root.path().join("Downloads");
-        let chosen = root.path().join("project");
-        std::fs::create_dir(&system).unwrap();
-        std::fs::create_dir(&chosen).unwrap();
-        let start = |last| {
-            download_start_directory(last, || Some(system.clone()), || Some(root.path().into()))
-        };
-        assert_eq!(start(None), system);
-        assert_eq!(start(Some(chosen.as_path())), chosen);
-        std::fs::remove_dir(&chosen).unwrap();
-        assert_eq!(start(Some(chosen.as_path())), system);
-        std::fs::remove_dir(&system).unwrap();
-        assert_eq!(start(None), root.path());
-    }
-
-    #[test]
     fn transfer_batch_counts_completed_files_and_skips_only_after_all_rows_finish() {
         let copied = SftpTransferState::Completed(SftpTransferOutcome::Transferred {
             name: "logs".into(),
@@ -2261,17 +1985,21 @@ mod tests {
             "a/.",
             "bad\0name",
         ] {
-            assert!(!valid_component(name), "unexpected filename: {name:?}");
+            assert!(
+                local_transfer_path(Path::new("/chosen"), name).is_err(),
+                "unexpected filename: {name:?}"
+            );
             assert!(
                 !valid_remote_name(name),
                 "unexpected remote filename: {name:?}"
             );
         }
         for name in ["报告 2026.txt", ".profile", "name with spaces", "a..b"] {
-            assert!(valid_component(name));
             assert!(valid_remote_name(name));
             assert_eq!(
-                Path::new("/chosen").join(name).parent(),
+                local_transfer_path(Path::new("/chosen"), name)
+                    .unwrap()
+                    .parent(),
                 Some(Path::new("/chosen"))
             );
         }
@@ -2282,8 +2010,7 @@ mod tests {
     fn linux_download_names_preserve_colons_and_backslashes() {
         for name in ["backup:2026", "a\\b", "C:report", "..\\report"] {
             assert!(valid_remote_name(name));
-            assert!(valid_component(name));
-            let target = Path::new("/chosen").join(name);
+            let target = local_transfer_path(Path::new("/chosen"), name).unwrap();
             assert_eq!(target.parent(), Some(Path::new("/chosen")));
             assert_eq!(target.file_name().unwrap(), name);
         }
@@ -2316,7 +2043,7 @@ mod tests {
     fn filenames_show_control_characters_without_mutating_operation_paths() {
         let name = "report\n\u{202e}txt";
         assert_eq!(display_name(name), "report\\n\\u{202e}txt");
-        assert!(valid_component(name));
+        assert!(valid_remote_name(name));
         assert_eq!(remote_join("/data", name), format!("/data/{name}"));
         assert!(display_name(&"x".repeat(10_000)).chars().count() <= 513);
     }

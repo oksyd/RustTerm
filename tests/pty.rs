@@ -262,6 +262,7 @@ fn zmodem_lrzsz_returns_the_pty_to_the_shell_after_a_transfer_and_cancel() {
     std::fs::write(remote.path().join("second.txt"), b"second").unwrap();
     // Run the same interactive shell on both sides of each protocol boundary.
     let script = r#"cd "$1" || exit 1
+export LC_ALL=C
 "$2/sz" -- example.bin || exit 2
 printf 'ready-one\n'
 IFS= read -r first
@@ -269,10 +270,17 @@ printf 'one=<%s>\n' "$first"
 "$2/sz" -- example.bin second.txt
 printf 'ready-mixed\n'
 IFS= read -r _
+"$2/rz" || exit 3
+printf 'uploaded> '
+IFS= read -r uploaded
+printf 'upload-input=<%s>\n' "$uploaded"
 "$2/rz"
-printf 'ready-two\n'
+printf 'cancelled> '
 IFS= read -r second
 printf 'two=<%s>\n' "$second"
+printf 'quiet upload: '
+"$2/rz" -q -y || exit 4
+printf 'done\n'
 "#;
     let session = Session::spawn_local(
         LocalOptions {
@@ -292,12 +300,24 @@ printf 'two=<%s>\n' "$second"
     )
     .unwrap();
     let wait_phase = |phase, previous| {
-        wait_until(|| {
-            session
-                .zmodem_status()
-                .is_some_and(|s| s.phase == phase && previous != Some(s.id))
-        });
-        session.zmodem_status().unwrap().id
+        // The protocol retries a missed handshake after ten seconds.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = session.zmodem_status();
+            if let Some(s) = &status
+                && s.phase == phase
+                && previous != Some(s.id)
+            {
+                break s.id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {phase:?} after {previous:?}, got {status:?}, session {:?}\n{}",
+                session.state(),
+                fresh_text(&session)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     };
     let id = wait_phase(ZmodemPhase::Waiting, None);
     session
@@ -337,13 +357,33 @@ printf 'two=<%s>\n' "$second"
     assert!(session.zmodem_status().is_none());
     wait_until(|| fresh_text(&session).contains("ready-mixed"));
     session.send(Command::Input(b"\r".to_vec())).unwrap();
-    let next = wait_phase(ZmodemPhase::Waiting, Some(mixed));
+    let upload = wait_phase(ZmodemPhase::Waiting, Some(mixed));
+    let source = local.path().join("upload.bin");
+    std::fs::write(&source, &payload).unwrap();
+    session
+        .accept_zmodem(upload, ZmodemSelection::UploadFiles(vec![source.clone()]))
+        .unwrap();
+    wait_phase(ZmodemPhase::Completed, Some(mixed));
+    wait_until(|| fresh_text(&session).contains("uploaded>"));
+    assert_eq!(
+        std::fs::read(remote.path().join("upload.bin")).unwrap(),
+        payload
+    );
+    session
+        .send(Command::Input(b"after upload\r".to_vec()))
+        .unwrap();
+    let next = wait_phase(ZmodemPhase::Waiting, Some(upload));
     session.cancel_zmodem(next).unwrap();
-    wait_phase(ZmodemPhase::Cancelled, Some(id));
-    wait_until(|| fresh_text(&session).contains("ready-two"));
+    wait_phase(ZmodemPhase::Cancelled, Some(upload));
+    wait_until(|| fresh_text(&session).contains("cancelled>"));
     session
         .send(Command::Input(b"second command\r".to_vec()))
         .unwrap();
+    let quiet = wait_phase(ZmodemPhase::Waiting, Some(next));
+    session
+        .accept_zmodem(quiet, ZmodemSelection::UploadFiles(vec![source]))
+        .unwrap();
+    assert_eq!(wait_phase(ZmodemPhase::Completed, Some(next)), quiet);
     wait_until(|| {
         matches!(
             session.state(),
@@ -353,4 +393,14 @@ printf 'two=<%s>\n' "$second"
     let screen = fresh_text(&session);
     assert!(screen.contains("one=<first command>"), "{screen}");
     assert!(screen.contains("two=<second command>"), "{screen}");
+    assert!(screen.contains("upload-input=<after upload>"), "{screen}");
+    assert!(screen.contains("quiet upload: done"), "{screen}");
+    let rows: Vec<_> = screen.lines().map(str::trim_end).collect();
+    for prompt in ["uploaded> after upload", "cancelled> second command"] {
+        assert!(
+            rows.windows(2)
+                .any(|pair| pair == ["rz waiting to receive.", prompt]),
+            "{screen}"
+        );
+    }
 }

@@ -145,8 +145,8 @@ impl SettingsForm {
             .child(section_heading(i18n_key::SETTINGS_APPLICATION_THEME))
             .child(hint(i18n_key::SETTINGS_APPLICATION_THEME_HELP))
             .child(self.theme_picker(cx))
-            .child(section_heading(i18n_key::SETTINGS_SFTP_FILE_ICONS))
-            .child(self.sftp_icon_picker(cx))
+            .child(section_heading(i18n_key::SETTINGS_FILE_ICONS))
+            .child(self.file_icon_picker(cx))
             .child(section_heading(i18n_key::SETTINGS_CONNECTION_LIST))
             .child(
                 toggle(
@@ -232,7 +232,7 @@ impl SettingsForm {
         body
     }
 
-    fn sftp_icon_picker(&self, cx: &Context<Self>) -> Div {
+    fn file_icon_picker(&self, cx: &Context<Self>) -> Div {
         let theme = self.values.sftp_icon_theme;
         let choices = [
             (SftpIconTheme::RustTerm, i18n_key::SETTINGS_ICONS_RUSTTERM),
@@ -262,7 +262,7 @@ impl SettingsForm {
                         .gap_1()
                         .text_size(px(12.))
                         .text_color(rgb(ui::colors().muted))
-                        .child(crate::app::file_transfer::sample_icon(name, theme))
+                        .child(ui::file_icons::sample_icon(name, theme))
                         .child(name)
                 }),
             ))

@@ -1,0 +1,20 @@
+picker-upload-to = Upload to { $connection }
+picker-download-from = Download from { $connection }
+picker-computer = This PC
+picker-home = Home
+picker-downloads = Downloads
+picker-filesystem = File system
+picker-edit-path = Edit full path
+picker-filename = File name
+picker-select-folder = Select folder
+picker-total-size = Total { $size }
+picker-upload-files =
+    { $count ->
+        [one] Upload { $count } file
+       *[other] Upload { $count } files
+    }
+picker-upload-items =
+    { $count ->
+        [one] Upload { $count } item
+       *[other] Upload { $count } items
+    }

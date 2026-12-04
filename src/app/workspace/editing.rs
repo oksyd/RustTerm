@@ -586,6 +586,10 @@ impl Workspace {
                         });
                         set_language(this.config.settings.language);
                         crate::app::ui::set_theme(this.config.settings.app_theme, cx);
+                        crate::app::ui::set_file_icon_theme(
+                            this.config.settings.sftp_icon_theme,
+                            cx,
+                        );
                         Session::set_global_history_budget(
                             this.config.settings.global_history_bytes,
                         );
@@ -624,9 +628,7 @@ impl Workspace {
                             pane.apply_settings(&this.config.settings, cx);
                         }
                         for files in this.files.values() {
-                            files.update(cx, |files, cx| {
-                                files.apply_settings(this.config.settings.sftp_icon_theme, cx)
-                            });
+                            files.update(cx, |files, cx| files.apply_settings(cx));
                         }
                         this.session_filter.update(cx, |_, cx| cx.notify());
                     }

@@ -11,6 +11,7 @@ mod forms;
 mod input_capture;
 mod interaction;
 mod layout;
+mod local_picker;
 mod pane;
 mod port_editor;
 mod rdp_view;
@@ -248,6 +249,7 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
         .with_assets(ui::Assets)
         .run(move |cx: &mut App| {
             ui::set_theme(config.settings.app_theme, cx);
+            ui::set_file_icon_theme(config.settings.sftp_icon_theme, cx);
             ui::prompt::install(cx);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {

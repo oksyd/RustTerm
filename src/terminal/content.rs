@@ -1,11 +1,30 @@
-//! Selection follows emitted content, rather than the rectangular display buffer.
+//! Displayed text and selection boundaries on the terminal grid.
 use super::Terminal;
 use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Line, Point},
+    term::cell::Flags,
 };
 
 impl Terminal {
+    pub(super) fn row_wraps(&self, line: Line) -> bool {
+        self.term.grid()[line][self.term.last_column()]
+            .flags
+            .contains(Flags::WRAPLINE)
+    }
+
+    pub(super) fn wrapped_line_start(&self, mut line: Line, limit: usize) -> Option<Line> {
+        let mut cells = 0;
+        while line > self.term.grid().topmost_line() && self.row_wraps(line - 1) {
+            cells += self.size.columns as usize;
+            if cells > limit {
+                return None;
+            }
+            line -= 1;
+        }
+        Some(line)
+    }
+
     pub(super) fn content_columns(&self, line: Line) -> usize {
         self.line_times.columns(self.term.grid(), line)
     }

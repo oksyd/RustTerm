@@ -3,6 +3,7 @@
 
 use rustterm::i18n::messages as i18n_key;
 mod components;
+pub(super) mod file_icons;
 pub mod jetbrains;
 pub mod metrics;
 pub mod popup;
@@ -17,7 +18,7 @@ pub use components::{
     panel_header, setting_row, toggle_row, toggle_row_enabled,
 };
 pub use preferences::{preferences_item, preferences_layout, preferences_navigation};
-pub use theme::{Colors, colors, is_light_theme, set_theme};
+pub use theme::{Colors, colors, file_icon_theme, is_light_theme, set_file_icon_theme, set_theme};
 
 pub use scroll_area::scrollable;
 pub use scrollbar::{
@@ -238,6 +239,32 @@ impl Icon {
             _ => colors().muted,
         }
     }
+}
+
+pub(super) fn display_name(name: &str) -> String {
+    if let Some((end, _)) = name.char_indices().nth(512) {
+        format!("{}…", escaped_name(&name[..end]))
+    } else {
+        escaped_name(name).into_owned()
+    }
+}
+
+pub(super) fn escaped_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let escape = |ch: char| {
+        ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !name.chars().any(escape) {
+        return name.into();
+    }
+    let mut display = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if escape(ch) {
+            display.extend(ch.escape_default());
+        } else {
+            display.push(ch);
+        }
+    }
+    display.into()
 }
 
 /// A 14 px monochrome mask. GPUI 0.2.2 only paints SVGs with an explicit color;

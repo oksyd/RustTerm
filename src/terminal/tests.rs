@@ -87,6 +87,77 @@ fn text(term: &Terminal) -> Vec<String> {
 }
 
 #[test]
+fn transfer_output_resumes_on_a_fresh_line_once() {
+    for banner in ["rz waiting to receive.", "lrz waiting to receive."] {
+        for (before, after) in [
+            ("", "$ "),
+            ("\r", "$ "),
+            ("", "\r$ "),
+            ("", "\r\n$ "),
+            ("", "\n$ "),
+            ("\r\n", "$ "),
+            ("", "\x1b[32m$ \x1b[0m"),
+        ] {
+            // Fill the last cell to exercise a pending automatic wrap.
+            let mut term = Terminal::new(banner.len() as u16, 4, 10);
+            term.feed(banner.as_bytes());
+            term.feed(before.as_bytes());
+            term.mark_rz_upload();
+            for byte in after.as_bytes() {
+                assert!(term.feed(std::slice::from_ref(byte)).is_empty());
+            }
+            term.feed(b"ok");
+            let screen = text(&term);
+            assert_eq!(screen[0], banner);
+            assert_eq!(screen[1].trim_end(), "$ ok", "after={after:?}");
+            assert_eq!(term.snapshot().cursor.row, 1);
+        }
+    }
+}
+
+#[test]
+fn an_upload_preserves_unrelated_text_and_only_separates_a_complete_wrapped_rz_notice() {
+    // A prefixed message ends in exactly the same visible rows as the real notice.
+    for (before, separate) in [
+        ("status: ", false),
+        ("rz waiting", false),
+        ("prefix: rz waiting to receive.", false),
+        ("rz waiting to receive. ", false),
+        ("rz waiting to receive.\x1b[2D", false),
+        ("rz waiting to receive.", true),
+    ] {
+        let mut term = Terminal::new(8, 10, 10);
+        term.feed(before.as_bytes());
+        term.mark_rz_upload();
+        term.feed(b"done");
+        let mut expected = Terminal::new(8, 10, 10);
+        expected.feed(before.as_bytes());
+        if separate {
+            expected.feed(b"\r\n");
+        }
+        expected.feed(b"done");
+        assert_eq!(text(&term), text(&expected), "before={before:?}");
+    }
+}
+
+#[test]
+fn a_transfer_does_not_move_a_blank_or_fullscreen_cursor() {
+    for (before, expected) in [
+        ("", "$"),
+        (
+            "\x1b[?1049hrz waiting to receive.",
+            "rz waiting to receive.$",
+        ),
+    ] {
+        let mut term = Terminal::new(40, 3, 10);
+        term.feed(before.as_bytes());
+        term.mark_rz_upload();
+        term.feed(b"$");
+        assert_eq!(text(&term)[0].trim_end(), expected);
+    }
+}
+
+#[test]
 fn carriage_return_and_ansi_overwrite_cells() {
     let mut t = Terminal::new(10, 3, 100);
     t.feed(b"abc\r\x1b[31mX\x1b[0m");

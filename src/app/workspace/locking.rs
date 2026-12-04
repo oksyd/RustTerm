@@ -283,6 +283,14 @@ impl Workspace {
             .password
             .update(cx, |input, cx| input.clear(cx));
         self.window_state.set_locked(true);
+        if crate::app::ui::prompt::dismiss(window, cx) {
+            // GPUI restores the focus that preceded a prompt when it closes.
+            cx.defer_in(window, |this, window, cx| {
+                if this.lock_screen.locked {
+                    this.lock_screen.password.read(cx).focus(window);
+                }
+            });
+        }
         self.cancel_profile_test(cx);
         for pane in self.panes.values() {
             pane.set_locked(true, cx);

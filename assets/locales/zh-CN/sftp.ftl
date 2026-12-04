@@ -48,6 +48,8 @@ sftp-only-regular-files-can-be-downloaded = 只能下载普通文件
 
 sftp-overwrite = 覆盖
 
+sftp-overwrite-existing-local-file = 替换已有的本机文件？
+
 sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = 覆盖操作不能替换目录、符号链接或特殊文件。
 
 sftp-preview = 预览

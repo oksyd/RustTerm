@@ -1,0 +1,237 @@
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    fs, io,
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
+};
+
+#[path = "places.rs"]
+mod locations;
+pub(super) use locations::{Place, PlaceKind, places};
+pub(super) use rustterm::session::local_transfer_path as save_target;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickerMode {
+    Files,
+    Directory,
+    FilesAndDirectories,
+    SaveFile,
+}
+
+impl PickerMode {
+    pub(super) fn accepts(self, is_dir: bool) -> bool {
+        match self {
+            Self::Files | Self::SaveFile => !is_dir,
+            Self::Directory => is_dir,
+            Self::FilesAndDirectories => true,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Entry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Debug)]
+pub(super) struct Directory {
+    pub path: PathBuf,
+    pub entries: Vec<Entry>,
+    mode: PickerMode,
+    selected: BTreeSet<usize>,
+    proposed: Option<PathBuf>,
+}
+
+impl Directory {
+    /// Blocking filesystem work. Typing a file path selects it in its parent.
+    pub(super) fn open(path: &Path, mode: PickerMode) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => return Self::browse(&path, mode),
+            Ok(metadata) if metadata.is_file() && mode.accepts(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound && mode == PickerMode::SaveFile => {}
+            Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            Err(e) => return Err(e),
+        }
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut listing = Self::browse(parent, mode)?;
+        let find = |name: &OsStr| {
+            listing
+                .entries
+                .iter()
+                .position(|e| e.path.file_name() == Some(name))
+        };
+        let index = find(name);
+        #[cfg(windows)]
+        let index = index.or_else(|| {
+            // Windows accepts a differently cased name or a short 8.3 alias.
+            // Resolve it before matching instead of folding names in case-sensitive directories.
+            fs::canonicalize(&path)
+                .ok()
+                .and_then(|p| p.file_name().and_then(find))
+        });
+        if let Some(index) = index {
+            listing.toggle(index);
+        } else if mode == PickerMode::SaveFile {
+            listing.proposed = Some(listing.path.join(name));
+        } else {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(listing)
+    }
+
+    /// Navigation and history restoration must never reinterpret a missing folder as a file.
+    pub(super) fn browse(directory: &Path, mode: PickerMode) -> io::Result<Self> {
+        // Resolve .. through the filesystem so that the displayed parent matches
+        // what the OS opened, even when a prefix is a link.
+        let directory = if directory.components().any(|c| c == Component::ParentDir) {
+            fs::canonicalize(directory)?
+        } else {
+            directory.to_owned()
+        };
+        let mut entries = Vec::new();
+        for child in directory.read_dir()?.flatten() {
+            let Ok(metadata) = child.metadata() else {
+                // An unreadable or vanished child does not prevent browsing its siblings.
+                continue;
+            };
+            if metadata.is_dir() || (metadata.is_file() && mode != PickerMode::Directory) {
+                entries.push(Entry {
+                    path: child.path(),
+                    name: child.file_name().to_string_lossy().into_owned(),
+                    is_dir: metadata.is_dir(),
+                    size: metadata.is_file().then_some(metadata.len()),
+                    modified: metadata.modified().ok(),
+                });
+            }
+        }
+        entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+        Ok(Self {
+            path: directory,
+            entries,
+            mode,
+            selected: BTreeSet::new(),
+            proposed: None,
+        })
+    }
+
+    pub(super) fn initial(last: Option<&Path>, mode: PickerMode) -> io::Result<Self> {
+        if let Some(last) = last
+            && let Ok(dir) = Self::browse(last, mode)
+        {
+            return Ok(dir);
+        }
+        Self::browse(&initial_directory(mode), mode)
+    }
+
+    pub(super) fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
+
+    pub(super) fn toggle(&mut self, index: usize) {
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        if !self.mode.accepts(entry.is_dir) {
+            return;
+        }
+        self.proposed = None;
+        if !self.selected.remove(&index) {
+            if matches!(self.mode, PickerMode::Directory | PickerMode::SaveFile) {
+                self.selected.clear();
+            }
+            self.selected.insert(index);
+        }
+    }
+
+    pub(super) fn selection(&self) -> Vec<PathBuf> {
+        if let Some(path) = &self.proposed {
+            return vec![path.clone()];
+        }
+        if self.mode == PickerMode::Directory && self.selected.is_empty() {
+            return vec![self.path.clone()];
+        }
+        self.selected
+            .iter()
+            .filter_map(|&i| self.entries.get(i).map(|entry| entry.path.clone()))
+            .collect()
+    }
+
+    pub(super) fn selected_count(&self) -> usize {
+        self.selected.len().max(usize::from(
+            self.proposed.is_some() || self.mode == PickerMode::Directory,
+        ))
+    }
+
+    pub(super) fn selected_size(&self) -> Option<u64> {
+        if self.mode == PickerMode::Directory || self.proposed.is_some() {
+            return None;
+        }
+        self.selected.iter().try_fold(0u64, |total, &i| {
+            total.checked_add(self.entries.get(i)?.size?)
+        })
+    }
+}
+
+pub(super) fn resolve_path(current: &Path, input: &str) -> io::Result<PathBuf> {
+    if input.is_empty() || input.contains('\0') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let path = Path::new(input);
+    if let Ok(suffix) = path.strip_prefix("~") {
+        return dirs::home_dir()
+            .map(|home| home.join(suffix))
+            .ok_or_else(|| io::ErrorKind::NotFound.into());
+    }
+    #[cfg(windows)]
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && !path.has_root()
+    {
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_)) && input.len() == 2 {
+            return Ok(path.join(r"\"));
+        }
+        // Drive-relative paths use another drive's process-local working directory.
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(current.join(path))
+}
+
+pub(super) fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    let home = dirs::home_dir();
+    let mut crumbs = Vec::new();
+    for ancestor in path.ancestors() {
+        if Some(ancestor) == home.as_deref() {
+            crumbs.push(("~".into(), ancestor.to_owned()));
+            break;
+        }
+        let name = ancestor
+            .file_name()
+            .unwrap_or(ancestor.as_os_str())
+            .to_string_lossy();
+        crumbs.push((name.into_owned(), ancestor.to_owned()));
+    }
+    crumbs.reverse();
+    crumbs
+}
+
+pub(super) fn initial_directory(mode: PickerMode) -> PathBuf {
+    let downloads = matches!(mode, PickerMode::Directory | PickerMode::SaveFile)
+        .then(dirs::download_dir)
+        .flatten();
+    [downloads, dirs::home_dir()]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR_STR))
+}
+
+#[cfg(test)]
+#[path = "model_tests.rs"]
+mod tests;

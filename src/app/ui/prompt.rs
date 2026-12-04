@@ -4,14 +4,64 @@ pub use ssh::{SshHostContext, changed_ssh_host_title, confirm_ssh_host, review_s
 
 use super::{ButtonStyle, colors, metrics, scrollable};
 use gpui::{
-    App, AppContext, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    PromptButton, PromptLevel, PromptResponse, Render, ScrollHandle, Window, div, prelude::*, px,
-    rgb, rgba,
+    AnyEntity, AnyWeakEntity, AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, Global, KeyDownEvent, PromptButton, PromptLevel,
+    PromptResponse, Render, ScrollHandle, Window, div, prelude::*, px, rgb, rgba,
 };
 use rustterm::i18n::{messages as key, tr};
+use std::collections::HashMap;
 
 pub fn install(cx: &mut App) {
     install_with_fields(Vec::new(), cx);
+}
+
+struct CancelAction {
+    view: AnyWeakEntity,
+    answer: usize,
+    emit: fn(AnyEntity, usize, &mut App),
+}
+
+#[derive(Default)]
+struct CancelablePrompts(HashMap<AnyWindowHandle, CancelAction>);
+
+impl Global for CancelablePrompts {}
+
+pub(crate) fn register_cancel<V: EventEmitter<PromptResponse> + 'static>(
+    view: &Entity<V>,
+    cancel: usize,
+    window: &Window,
+    cx: &mut App,
+) {
+    let prompts = &mut cx.default_global::<CancelablePrompts>().0;
+    prompts.retain(|_, action| action.view.is_upgradable());
+    prompts.insert(
+        window.window_handle(),
+        CancelAction {
+            view: view.downgrade().into(),
+            answer: cancel,
+            emit: |view, index, cx| {
+                if let Ok(view) = view.downcast::<V>() {
+                    view.update(cx, |_, cx| cx.emit(PromptResponse(index)));
+                }
+            },
+        },
+    );
+}
+
+/// Close only this window's prompt, using its explicit cancel action.
+pub(crate) fn dismiss(window: &Window, cx: &mut App) -> bool {
+    let action = cx
+        .default_global::<CancelablePrompts>()
+        .0
+        .remove(&window.window_handle());
+    if let Some(action) = action
+        && let Some(view) = action.view.upgrade()
+    {
+        (action.emit)(view, action.answer, cx);
+        true
+    } else {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -22,7 +72,8 @@ struct CopyField {
 
 fn install_with_fields(fields: Vec<CopyField>, cx: &mut App) {
     cx.set_prompt_builder(move |level, message, detail, actions, handle, window, cx| {
-        let cancel = cancel_index(actions);
+        let explicit_cancel = cancel_index(actions);
+        let cancel = explicit_cancel.or_else(|| (actions.len() == 1).then_some(0));
         let prompt = cx.new(|cx| Dialog {
             level,
             message: message.into(),
@@ -35,6 +86,13 @@ fn install_with_fields(fields: Vec<CopyField>, cx: &mut App) {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         });
+        if let Some(index) = explicit_cancel {
+            register_cancel(&prompt, index, window, cx);
+        } else {
+            cx.default_global::<CancelablePrompts>()
+                .0
+                .remove(&window.window_handle());
+        }
         handle.with_view(prompt, window, cx)
     });
 }
@@ -64,19 +122,16 @@ fn confirm_with_fields(
 }
 
 fn cancel_index(actions: &[PromptButton]) -> Option<usize> {
-    actions
-        .iter()
-        .position(|action| {
-            matches!(action, PromptButton::Cancel(_))
-                || [
-                    key::COMMON_CANCEL,
-                    key::WORKSPACE_KEEP_EDITING,
-                    key::WORKSPACE_GO_BACK,
-                ]
-                .iter()
-                .any(|label| action.label().as_ref() == tr(label))
-        })
-        .or_else(|| (actions.len() == 1).then_some(0))
+    actions.iter().position(|action| {
+        matches!(action, PromptButton::Cancel(_))
+            || [
+                key::COMMON_CANCEL,
+                key::WORKSPACE_KEEP_EDITING,
+                key::WORKSPACE_GO_BACK,
+            ]
+            .iter()
+            .any(|label| action.label().as_ref() == tr(label))
+    })
 }
 
 fn dangerous(label: &str) -> bool {
@@ -343,11 +398,44 @@ impl Focusable for Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+
+    #[gpui::test]
+    fn locking_cancels_an_overwrite_confirmation_without_activating_a_lone_ok_action(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let cx = app.add_empty_window();
+        let overwrite = cx.update(|window, cx| {
+            install(cx);
+            window.prompt(
+                PromptLevel::Warning,
+                tr(key::SFTP_OVERWRITE_EXISTING_LOCAL_FILE),
+                None,
+                &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                cx,
+            )
+        });
+        assert!(cx.update(|window, cx| dismiss(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(overwrite.now_or_never(), Some(Ok(1)));
+        let ok = cx.update(|window, cx| {
+            window.prompt(
+                PromptLevel::Info,
+                "Continue",
+                None,
+                &[PromptButton::ok("Continue")],
+                cx,
+            )
+        });
+        assert!(!cx.update(|window, cx| dismiss(window, cx)));
+        assert!(ok.now_or_never().is_none());
+        cx.simulate_keystrokes("enter");
+    }
     #[test]
     fn cancel_is_found_by_intent_even_when_not_the_first_answer() {
         let actions = [PromptButton::new("Save"), PromptButton::cancel("取消")];
         assert_eq!(cancel_index(&actions), Some(1));
-        assert_eq!(cancel_index(&[PromptButton::ok("Close")]), Some(0));
+        assert_eq!(cancel_index(&[PromptButton::ok("Close")]), None);
         assert_eq!(cancel_index(&[]), None);
     }
 }

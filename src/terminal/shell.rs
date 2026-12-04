@@ -230,8 +230,11 @@ impl Terminal {
                 self.shell.prompt = self.shell_anchor();
                 self.shell.readline_prompt = (self.shell.snapshot.shell == Some("bash"))
                     .then(|| {
-                        self.readline_line_start(self.term.grid().cursor.point.line)
-                            .and_then(|line| self.readline_row_id(line))
+                        self.wrapped_line_start(
+                            self.term.grid().cursor.point.line,
+                            MAX_COMMAND_BYTES,
+                        )
+                        .and_then(|line| self.readline_row_id(line))
                     })
                     .flatten();
                 // A custom PS1 may itself contain the search message syntax.
@@ -367,14 +370,14 @@ impl Terminal {
             .readline_prompt
             .and_then(|id| self.point_for(id, 0))
             .map_or(grid.cursor.point.line, |point| point.line);
-        let Some(mut line) = self.readline_line_start(start) else {
+        let Some(mut line) = self.wrapped_line_start(start, MAX_COMMAND_BYTES) else {
             return false;
         };
         let mut text = String::new();
         while line <= grid.bottommost_line() && text.len() < MAX_COMMAND_BYTES {
             let count = width.min(MAX_COMMAND_BYTES - text.len());
             text.push_str(&self.row_text(line, 0..count, true));
-            if count < width || !self.readline_row_wrapped(line) {
+            if count < width || !self.row_wraps(line) {
                 break;
             }
             line.0 += 1;
@@ -382,28 +385,9 @@ impl Terminal {
         readline_search_prompt(&text)
     }
 
-    fn readline_row_wrapped(&self, line: Line) -> bool {
-        self.term.grid()[Point::new(line, Column(self.size.columns as usize - 1))]
-            .flags
-            .contains(Flags::WRAPLINE)
-    }
-
     fn readline_row_id(&self, line: Line) -> Option<u64> {
         self.main_tracker
             .id_at((line.0 + self.term.grid().history_size() as i32) as usize)
-    }
-
-    fn readline_line_start(&self, mut line: Line) -> Option<Line> {
-        let mut cells = 0;
-        while line > self.term.grid().topmost_line() && self.readline_row_wrapped(Line(line.0 - 1))
-        {
-            cells += self.size.columns as usize;
-            if cells > MAX_COMMAND_BYTES {
-                return None;
-            }
-            line.0 -= 1;
-        }
-        Some(line)
     }
 
     // Width changes replace row identities. Hard line breaks between the
@@ -419,7 +403,7 @@ impl Terminal {
         }
         Some(
             (start..end)
-                .filter(|&row| !self.readline_row_wrapped(Line(row)))
+                .filter(|&row| !self.row_wraps(Line(row)))
                 .count(),
         )
     }
@@ -434,11 +418,11 @@ impl Terminal {
                 }
                 line.0 -= 1;
                 rows += 1;
-                if !self.readline_row_wrapped(line) {
+                if !self.row_wraps(line) {
                     distance -= 1;
                 }
             }
-            self.readline_line_start(line)
+            self.wrapped_line_start(line, MAX_COMMAND_BYTES)
                 .and_then(|line| self.readline_row_id(line))
         });
     }
@@ -687,9 +671,7 @@ impl Terminal {
                 return None;
             }
             let current = self.row_text(line, first..last.min(self.content_columns(line)), true);
-            let wrapped = grid[Point::new(line, Column(self.size.columns as usize - 1))]
-                .flags
-                .contains(Flags::WRAPLINE);
+            let wrapped = self.row_wraps(line);
             if matches!(kind, ShellText::Command) && !wrapped {
                 text.push_str(current.trim_end_matches(' '));
             } else {

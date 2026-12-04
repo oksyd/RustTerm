@@ -1,0 +1,12 @@
+picker-upload-to = 上传到{ $connection }
+picker-download-from = 从{ $connection }下载
+picker-computer = 本机
+picker-home = 主目录
+picker-downloads = 下载
+picker-filesystem = 文件系统
+picker-edit-path = 编辑完整路径
+picker-filename = 文件名
+picker-select-folder = 选择文件夹
+picker-total-size = 合计 { $size }
+picker-upload-files = 上传 { $count } 个文件
+picker-upload-items = 上传 { $count } 项

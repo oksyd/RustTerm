@@ -1,11 +1,21 @@
 mod seti;
 
-use super::{Icon, SftpEntry, display_name, ui};
-use gpui::{AnyElement, FontWeight, div, prelude::*, px, rgb};
+use super::{self as ui, Icon, display_name};
+use gpui::{AnyElement, App, FontWeight, div, prelude::*, px, rgb};
 use rustterm::config::SftpIconTheme;
 
-pub(super) const WIDTH: f32 = 40.;
+const WIDTH: f32 = 40.;
 const SIZE: f32 = 16.;
+
+pub(in crate::app) fn column(marker: impl IntoElement) -> gpui::Div {
+    div()
+        .w(px(WIDTH))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(marker)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum FileMark {
@@ -14,10 +24,14 @@ enum FileMark {
     Extension(String),
 }
 
-pub(super) fn marker(entry: &SftpEntry, theme: SftpIconTheme) -> AnyElement {
+pub(in crate::app) fn marker(name: &str, is_dir: bool, is_symlink: bool, cx: &App) -> AnyElement {
+    let theme = ui::file_icon_theme(cx);
     let colors = ui::colors();
-    let base = render(entry_icon(entry, theme, &colors), &colors);
-    if entry.is_symlink && theme == SftpIconTheme::JetBrains {
+    let base = render(
+        entry_icon(name, is_dir, is_symlink, theme, &colors),
+        &colors,
+    );
+    if is_symlink && theme == SftpIconTheme::JetBrains {
         return div()
             .relative()
             .size(px(SIZE))
@@ -44,8 +58,12 @@ pub(in crate::app) fn sample_icon(name: &str, theme: SftpIconTheme) -> AnyElemen
 
 fn render((mark, ink): (FileMark, u32), colors: &ui::Colors) -> AnyElement {
     match mark {
-        FileMark::Image(path) => gpui::img(path).size(px(SIZE)).into_any_element(),
+        FileMark::Image(path) => gpui::img(path)
+            .debug_selector(|| path.into())
+            .size(px(SIZE))
+            .into_any_element(),
         FileMark::Glyph(icon) => ui::icon(icon)
+            .debug_selector(|| icon.path().into())
             .size(px(SIZE))
             .text_color(rgb(ink))
             .into_any_element(),
@@ -66,19 +84,25 @@ fn render((mark, ink): (FileMark, u32), colors: &ui::Colors) -> AnyElement {
     }
 }
 
-fn entry_icon(entry: &SftpEntry, theme: SftpIconTheme, c: &ui::Colors) -> (FileMark, u32) {
+fn entry_icon(
+    name: &str,
+    is_dir: bool,
+    is_symlink: bool,
+    theme: SftpIconTheme,
+    c: &ui::Colors,
+) -> (FileMark, u32) {
     let light = ui::is_light_theme();
-    if entry.is_symlink && theme != SftpIconTheme::JetBrains {
+    if is_symlink && theme != SftpIconTheme::JetBrains {
         return (FileMark::Glyph(Icon::Link), c.accent);
     }
-    if entry.is_dir {
+    if is_dir {
         return match theme {
             SftpIconTheme::JetBrains => (FileMark::Image(ui::jetbrains::folder(light)), c.muted),
             _ => (FileMark::Glyph(Icon::Folder), c.warning),
         };
     }
-    let mark = file_mark(&entry.name, theme, light, c);
-    if entry.is_symlink && matches!(mark.0, FileMark::Extension(_)) {
+    let mark = file_mark(name, theme, light, c);
+    if is_symlink && matches!(mark.0, FileMark::Extension(_)) {
         return (FileMark::Image(ui::jetbrains::unknown(light)), c.muted);
     }
     mark
@@ -139,15 +163,14 @@ mod tests {
     use super::*;
 
     fn mark(name: &str, is_dir: bool, is_symlink: bool) -> FileMark {
-        let entry = SftpEntry {
-            name: name.into(),
-            path: format!("/{name}"),
+        entry_icon(
+            name,
             is_dir,
             is_symlink,
-            size: 0,
-            modified: None,
-        };
-        entry_icon(&entry, SftpIconTheme::RustTerm, &ui::colors()).0
+            SftpIconTheme::RustTerm,
+            &ui::colors(),
+        )
+        .0
     }
 
     #[test]
@@ -297,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn file_marks_respect_remote_metadata_and_case_insensitive_suffixes() {
+    fn file_marks_respect_entry_kinds_and_case_insensitive_suffixes() {
         for (name, is_dir, is_symlink, expected) in [
             ("启动.SH", false, false, Icon::Terminal),
             ("目录.PY", false, false, Icon::FilePython),
