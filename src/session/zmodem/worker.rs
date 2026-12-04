@@ -353,10 +353,6 @@ impl Worker {
                 }
             }
             Next::Wait => {
-                ensure!(
-                    exchange.consumed == exchange.input.len(),
-                    "ZMODEM input was not consumed"
-                );
                 let update = exchange
                     .reports
                     .next_update(&batch.progress, batch.payload_bytes);
@@ -368,7 +364,13 @@ impl Worker {
                         exchange.retry_at = Instant::now() + RETRY_INTERVAL;
                     }
                     incoming = self.input.recv() => {
-                        exchange.input = incoming.context(tr(key::CONNECTIONS_THE_ZMODEM_RECEIVE_CHANNEL_IS_CLOSED))?;
+                        let incoming = incoming.context(tr(key::CONNECTIONS_THE_ZMODEM_RECEIVE_CHANNEL_IS_CLOSED))?;
+                        if exchange.consumed == exchange.input.len() {
+                            exchange.input = incoming;
+                        } else {
+                            exchange.input.drain(..exchange.consumed);
+                            exchange.input.extend(incoming);
+                        }
                         exchange.consumed = 0;
                     }
                     _ = tokio::time::sleep_until(update.unwrap_or(exchange.retry_at)), if update.is_some() => {}

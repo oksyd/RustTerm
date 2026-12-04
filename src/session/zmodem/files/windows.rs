@@ -1,5 +1,5 @@
-//! File operations relative to pinned directory handles. Other processes may move or
-//! write to any ancestor while a transfer is in progress.
+//! File operations relative to pinned directory handles keep downloads in the selected
+//! directory even on filesystems that allow an ancestor to move during a transfer.
 use super::*;
 use std::{
     fs::OpenOptions,

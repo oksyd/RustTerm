@@ -246,22 +246,40 @@ fn windows_reserved_names_and_alternate_streams_are_rejected() {
 
 #[cfg(windows)]
 #[test]
-fn windows_download_keeps_working_when_ancestor_moves() {
+fn windows_download_stays_in_selected_directory_during_ancestor_rename() {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
     let root = tempfile::tempdir().unwrap();
     let parent = root.path().join("parent");
     let moved = root.path().join("moved");
     let directory = parent.join("selected");
     fs::create_dir_all(&directory).unwrap();
     let mut batch = Downloads::new(directory.clone()).unwrap();
-    fs::rename(&parent, &moved).unwrap();
-    fs::create_dir_all(&directory).unwrap();
+    let rename = fs::rename(&parent, &moved);
+    match &rename {
+        Ok(()) => fs::create_dir_all(&directory).unwrap(),
+        Err(error) => assert!(
+            matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+            ),
+            "unexpected ancestor rename error: {error}"
+        ),
+    }
     assert!(batch.begin(b"file", Some(1), None).unwrap());
     batch.write(b"x").unwrap();
     batch.finish().unwrap();
     batch.publish(&CancellationToken::new()).unwrap();
     drop(batch);
-    assert_eq!(fs::read(moved.join("selected/file")).unwrap(), b"x");
-    assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+    if rename.is_err() {
+        // NTFS can deny the rename while a descendant is open. Dropping the batch releases it.
+        fs::rename(&parent, &moved).unwrap();
+    } else {
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+    }
+    let selected = moved.join("selected");
+    assert_eq!(fs::read(selected.join("file")).unwrap(), b"x");
+    assert_eq!(fs::read_dir(selected).unwrap().count(), 1);
 }
 
 #[test]

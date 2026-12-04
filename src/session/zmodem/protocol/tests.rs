@@ -189,6 +189,70 @@ fn malformed_metadata_and_remote_commands_cannot_start_a_file() {
 }
 
 #[test]
+fn download_hands_back_the_shell_when_the_pty_discards_over_and_out() {
+    let fin = header(ZFIN, 0);
+    let invitation = header(ZRQINIT, 0);
+    let banner = [vec![b'*'; 80], fin.clone()].concat();
+    for terminal in [
+        b"ready-mixed\r\n".as_slice(),
+        b"OK\r\n",
+        b"\x11O\x13K\r\n",
+        b"** prompt",
+        &invitation,
+        &banner,
+    ] {
+        for split in 0..=terminal.len() {
+            let mut receiver = Protocol::download();
+            check_control(poll(&mut receiver, &mut fin.as_slice()), ZFIN, 0);
+            let mut first = &terminal[..split];
+            let action = poll(&mut receiver, &mut first);
+            let tail = [first, &terminal[split..]].concat();
+            let mut tail = tail.as_slice();
+            if action == Action::Wait {
+                assert_eq!(poll(&mut receiver, &mut tail), Action::Finished);
+            } else {
+                assert_eq!(action, Action::Finished);
+            }
+            assert_eq!(tail, terminal);
+        }
+    }
+}
+
+#[test]
+fn download_accepts_flow_control_during_over_and_out() {
+    let fin = header(ZFIN, 0);
+    let reply = b"\x11O\x93O";
+    for split in 0..=reply.len() {
+        let mut receiver = Protocol::download();
+        check_control(poll(&mut receiver, &mut fin.as_slice()), ZFIN, 0);
+        let mut first = &reply[..split];
+        let action = poll(&mut receiver, &mut first);
+        if split != reply.len() {
+            assert_eq!(action, Action::Wait);
+        }
+        let tail = [first, &reply[split..], b"$ "].concat();
+        let mut tail = tail.as_slice();
+        assert_eq!(poll(&mut receiver, &mut tail), Action::Finished);
+        assert_eq!(tail, b"$ ");
+    }
+}
+
+#[test]
+fn download_acknowledges_repeated_fin_then_releases_a_silent_shell() {
+    let fin = header(ZFIN, 0);
+    for split in 1..fin.len() {
+        let mut receiver = Protocol::download();
+        check_control(poll(&mut receiver, &mut fin.as_slice()), ZFIN, 0);
+        let mut first = &fin[..split];
+        assert_eq!(poll(&mut receiver, &mut first), Action::Wait);
+        let tail = [first, &fin[split..]].concat();
+        check_control(poll(&mut receiver, &mut tail.as_slice()), ZFIN, 0);
+        receiver.timeout().unwrap();
+        assert_eq!(poll(&mut receiver, &mut &[][..]), Action::Finished);
+    }
+}
+
+#[test]
 fn finish_and_cancellation_tails_survive_every_split() {
     let fin = header(ZFIN, 0);
     for split in 0..=2 {
@@ -199,23 +263,28 @@ fn finish_and_cancellation_tails_survive_every_split() {
         if split != 2 {
             assert_eq!(action, Action::Wait);
         }
-        let tail = [&b"OO"[split..], b"$ "].concat();
+        let tail = [first, &b"OO"[split..], b"$ "].concat();
         let mut tail = tail.as_slice();
         assert_eq!(poll(&mut receiver, &mut tail), Action::Finished);
         assert_eq!(tail, b"$ ");
     }
     let abort = [vec![0x18; 8], vec![8; 8]].concat();
-    for split in 0..=abort.len() {
-        let mut receiver = Protocol::download();
-        let mut first = &abort[..split];
-        let action = poll(&mut receiver, &mut first);
-        if split != abort.len() {
-            assert_eq!(action, Action::Wait);
+    for closing in [false, true] {
+        for split in 0..=abort.len() {
+            let mut receiver = Protocol::download();
+            if closing {
+                check_control(poll(&mut receiver, &mut fin.as_slice()), ZFIN, 0);
+            }
+            let mut first = &abort[..split];
+            let action = poll(&mut receiver, &mut first);
+            if split != abort.len() {
+                assert_eq!(action, Action::Wait);
+            }
+            let tail = [first, &abort[split..], b"cancelled\r\n$ "].concat();
+            let mut tail = tail.as_slice();
+            assert_eq!(poll(&mut receiver, &mut tail), Action::PeerCancelled);
+            assert_eq!(tail, b"cancelled\r\n$ ");
         }
-        let tail = [&abort[split..], b"cancelled\r\n$ "].concat();
-        let mut tail = tail.as_slice();
-        assert_eq!(poll(&mut receiver, &mut tail), Action::PeerCancelled);
-        assert_eq!(tail, b"cancelled\r\n$ ");
     }
 }
 

@@ -18,6 +18,11 @@ pub(super) struct Header {
     pub encoding: Encoding,
 }
 
+pub(super) enum CloseReply {
+    OverAndOut,
+    Header(Header),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Marker {
     End,
@@ -139,6 +144,33 @@ impl Decoder {
 
     pub fn header(&mut self, input: &mut &[u8]) -> Result<Option<Header>, Error> {
         self.decode(input, Self::header_byte)
+    }
+
+    /// At the shell boundary, accept only a trailer or header starting here.
+    pub fn close_reply(input: &mut &[u8]) -> Result<Option<CloseReply>, Error> {
+        enum Prefix {
+            Start,
+            FirstO,
+            Header,
+        }
+        let mut prefix = Prefix::Start;
+        Self::default().decode(input, |decoder, byte| {
+            match (&prefix, byte) {
+                (Prefix::Start, b'\r') => return Ok(None),
+                (Prefix::Start, b'O') => {
+                    prefix = Prefix::FirstO;
+                    return Ok(None);
+                }
+                (Prefix::FirstO, b'O') => return Ok(Some(CloseReply::OverAndOut)),
+                (Prefix::FirstO, _) => return Err(Error::Invalid),
+                _ => prefix = Prefix::Header,
+            }
+            let header = decoder.header_byte(byte)?;
+            if header.is_none() && matches!(decoder.header, HeaderStep::Search) && byte != ZDLE {
+                return Err(Error::Invalid);
+            }
+            Ok(header.map(CloseReply::Header))
+        })
     }
 
     fn decode<T>(

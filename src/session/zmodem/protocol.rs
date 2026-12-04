@@ -79,12 +79,7 @@ enum Role {
 enum Closing {
     #[default]
     Open,
-    // After answering ZFIN the receiver must give ordinary terminal bytes back
-    // to its caller immediately after the two 'O' characters.
-    OverAndOut {
-        first_o: bool,
-        reading_header: bool,
-    },
+    OverAndOut,
     AbortHandshake,
     CancelTrailer {
         cans: usize,
@@ -130,7 +125,8 @@ impl Protocol {
     }
 
     /// Consume at most one complete action before handing control back to the
-    /// caller. Input after the final peer handshake remains in the slice.
+    /// caller. After ZFIN, Wait can leave an ambiguous trailer prefix in the
+    /// slice. Present it again with the next bytes so shell output stays intact.
     pub(super) fn step(&mut self, input: &mut &[u8]) -> Result<Action> {
         loop {
             if let Some(action) = self.outgoing.pop_front() {
@@ -181,10 +177,7 @@ impl Protocol {
                 Transition::Ignore => {}
                 Transition::Retry => self.retry()?,
                 Transition::ReceiveOverAndOut => {
-                    self.closing = Closing::OverAndOut {
-                        first_o: false,
-                        reading_header: false,
-                    };
+                    self.closing = Closing::OverAndOut;
                 }
                 Transition::Finished => self.closing = Closing::Finished,
             }
@@ -218,38 +211,37 @@ impl Protocol {
                 }
                 self.closing = Closing::Cancelled;
             }
-            Closing::OverAndOut {
-                first_o,
-                reading_header,
-            } => {
-                if input.is_empty() {
-                    return Ok(Some(Action::Wait));
-                }
-                if *reading_header || matches!(input.first(), Some(b'*' | 0x18)) {
-                    *reading_header = true;
-                    match self.decoder.header(input) {
-                        Ok(Some(header)) => {
-                            *reading_header = false;
-                            *first_o = false;
-                            if header.kind == ZFIN {
-                                self.count_retry()?;
-                                return Ok(Some(control(ZFIN, 0)));
-                            }
-                        }
-                        Ok(None) => return Ok(Some(Action::Wait)),
-                        Err(error) => self.wire_error(error)?,
-                    }
-                } else if let Some((&byte, rest)) = input.split_first() {
-                    *input = rest;
-                    if *first_o && byte == b'O' {
-                        self.closing = Closing::Finished;
-                    } else {
-                        *first_o = byte == b'O';
-                    }
-                }
-            }
+            Closing::OverAndOut => return self.over_and_out(input),
             Closing::Open => {}
         }
+        Ok(None)
+    }
+
+    fn over_and_out(&mut self, input: &mut &[u8]) -> Result<Option<Action>> {
+        // lrzsz flushes the PTY as it restores its settings, so OO can be
+        // missing even after both sides exchanged ZFIN. Peek before consuming.
+        // A quoted fixed header takes at most 21 bytes, plus optional padding.
+        const MAX_TRAILER_PREFIX: usize = 64;
+        let limit = input.len().min(MAX_TRAILER_PREFIX);
+        let mut candidate = &input[..limit];
+        let reply = Decoder::close_reply(&mut candidate);
+        let rest = &input[limit - candidate.len()..];
+        match reply {
+            Ok(Some(wire::CloseReply::OverAndOut)) => *input = rest,
+            Ok(Some(wire::CloseReply::Header(header))) if header.kind == ZFIN => {
+                *input = rest;
+                self.count_retry()?;
+                return Ok(Some(control(ZFIN, 0)));
+            }
+            Err(wire::Error::Cancelled) => {
+                *input = rest;
+                self.wire_error(wire::Error::Cancelled)?;
+                return Ok(None);
+            }
+            Ok(None) if limit < MAX_TRAILER_PREFIX => return Ok(Some(Action::Wait)),
+            _ => {}
+        }
+        self.closing = Closing::Finished;
         Ok(None)
     }
 
@@ -282,6 +274,10 @@ impl Protocol {
     }
 
     pub(super) fn timeout(&mut self) -> Result<()> {
+        if matches!(self.closing, Closing::OverAndOut) {
+            self.closing = Closing::Finished;
+            return Ok(());
+        }
         if matches!(self.closing, Closing::CancelTrailer { .. }) {
             self.closing = Closing::Cancelled;
             return Ok(());
@@ -327,14 +323,6 @@ impl Protocol {
         self.count_retry()?;
         self.decoder.reset();
         match &mut self.closing {
-            Closing::OverAndOut {
-                first_o,
-                reading_header,
-            } => {
-                *first_o = false;
-                *reading_header = false;
-                self.outgoing.push_back(control(ZFIN, 0));
-            }
             Closing::AbortHandshake => self.outgoing.push_back(control(ZFIN, 0)),
             Closing::Open => match &mut self.role {
                 Role::Download(download) => download.retry(&mut self.outgoing),
