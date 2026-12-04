@@ -114,6 +114,8 @@ pub struct Workspace {
     path: PathBuf,
     paths: rustterm::config::AppPaths,
     _lock: ConfigLock,
+    #[cfg(windows)]
+    activation: Option<crate::app::instance_activation::Registration>,
     tabs: Vec<Tab>,
     tab_history: tab_history::TabHistory,
     opening_initial_tabs: bool,
@@ -140,6 +142,8 @@ pub struct Workspace {
     diagnostic_states: HashMap<usize, &'static str>,
     save_again: bool,
     _bounds: Subscription,
+    #[cfg(windows)]
+    window_placement: super::window_placement::Tracker,
     window_state: WindowState,
     modal_focus: FocusHandle,
     modal_subscriptions: Vec<Subscription>,
@@ -215,6 +219,8 @@ impl Workspace {
         set_language(config.settings.language);
         Session::set_global_history_budget(config.settings.global_history_bytes);
         let bounds = cx.observe_window_bounds(window, |this, window, cx| {
+            #[cfg(windows)]
+            this.window_placement.observe(window);
             let tiled = matches!(
                 window.window_decorations(),
                 gpui::Decorations::Client { tiling } if tiling.is_tiled()
@@ -274,6 +280,10 @@ impl Workspace {
             exit_update: startup.exit_update.clone(),
             config,
             path: paths.config.clone(),
+            #[cfg(windows)]
+            activation: crate::app::window_controls::native_handle(window).and_then(|hwnd| {
+                crate::app::instance_activation::Registration::new(hwnd, &paths.config)
+            }),
             paths,
             _lock: lock,
             tabs: Vec::new(),
@@ -302,6 +312,8 @@ impl Workspace {
             diagnostic_states: HashMap::new(),
             save_again: false,
             _bounds: bounds,
+            #[cfg(windows)]
+            window_placement: super::window_placement::Tracker::default(),
             window_state,
             modal_focus: cx.focus_handle(),
             modal_subscriptions: Vec::new(),
@@ -360,6 +372,8 @@ impl Workspace {
             recovery: recovery::Recovery::default(),
             palette: palette::Palette::new(window, cx),
         };
+        #[cfg(windows)]
+        this.window_placement.observe(window);
         this.initialize_lock(startup, window, cx);
         this.start_port_sync(cx);
         let weak = cx.weak_entity();
@@ -544,7 +558,7 @@ impl Workspace {
         false
     }
 
-    fn try_finish_exit(&self, restart: bool, window: &mut Window, cx: &Context<Self>) -> bool {
+    fn try_finish_exit(&mut self, restart: bool, window: &mut Window, cx: &Context<Self>) -> bool {
         let updates = self.updates.read(cx);
         if !updates.prepare_exit() {
             return false;
@@ -553,6 +567,13 @@ impl Workspace {
             && let Some(action) = UpdateAction::on_close(installation.is_portable(), restart)
         {
             *self.exit_update.borrow_mut() = Some((action, installation.clone()));
+        }
+        #[cfg(windows)]
+        drop(self.activation.take());
+        #[cfg(windows)]
+        {
+            self.window_placement.observe(window);
+            self.window_placement.save(&self.paths.state);
         }
         window.remove_window();
         true

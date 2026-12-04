@@ -10,7 +10,7 @@ mod windows;
 pub(super) use content::from_mime;
 
 pub(super) enum SelectionData {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Files(Vec<PathBuf>),
     Content(rustrdp::ClipboardContent),
 }
@@ -27,12 +27,14 @@ pub(super) const CONTENT_MIME_TYPES: [&str; 7] = [
 ];
 const MAX_CONTENT_BYTES: usize = rustterm::rdp::MAX_CLIPBOARD_CONTENT_BYTES;
 
+#[cfg(any(target_os = "linux", test))]
+use std::collections::HashSet;
+#[cfg(any(target_os = "linux", windows, test))]
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-#[cfg(any(target_os = "linux", test))]
-use std::{collections::HashSet, path::PathBuf};
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) const MIME_TYPES: [&str; 2] = ["x-special/gnome-copied-files", "text/uri-list"];
@@ -49,9 +51,9 @@ pub(super) enum ReadError {
     Changed,
     TooLarge,
     Invalid,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     Nonlocal,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     Cut,
 }
 
@@ -68,19 +70,19 @@ impl ReadError {
             }
             Self::TooLarge => i18n_key::RDP_THE_CLIPBOARD_FILE_LIST_IS_TOO_LARGE_SELECT_FEWER_FILES,
             Self::Invalid => i18n_key::RDP_THE_CLIPBOARD_CONTAINS_AN_INVALID_FILE_LIST,
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(target_os = "linux", windows, test))]
             Self::Nonlocal => i18n_key::RDP_ONLY_LOCAL_FILES_CAN_BE_PASTED_INTO_THE_REMOTE_DESKTOP,
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(target_os = "linux", windows, test))]
             Self::Cut => i18n_key::RDP_USE_COPY_INSTEAD_OF_CUT_TO_SEND_FILES_TO_THE,
         }
     }
 }
 
-/// Query formats only; copying and decoding image data belongs on the worker.
-pub(super) fn image_available() -> bool {
+/// Query formats only. Reading a file selection or decoding an image belongs on the worker.
+pub(super) fn native_available(_files: bool) -> bool {
     #[cfg(windows)]
     {
-        windows::image_available()
+        windows::native_available(_files)
     }
     #[cfg(not(windows))]
     {
@@ -104,18 +106,19 @@ pub(super) fn sequence() -> Option<u32> {
 pub(super) fn read(
     cancel: Arc<AtomicBool>,
     files: bool,
-) -> Result<Option<SelectionData>, ReadError> {
+    _sequence: Option<u32>,
+) -> Result<(Option<SelectionData>, Option<u32>), ReadError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(ReadError::Cancelled);
     }
     #[cfg(target_os = "linux")]
     {
-        x11::read(cancel, files)
+        x11::read(cancel, files).map(|data| (data, None))
     }
     #[cfg(windows)]
     {
-        let _ = files;
-        windows::read(cancel)
+        windows::read(cancel, files, _sequence.ok_or(ReadError::Changed)?)
+            .map(|(data, sequence)| (data, Some(sequence)))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

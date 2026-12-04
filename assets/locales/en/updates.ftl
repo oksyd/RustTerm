@@ -34,4 +34,4 @@ updates-busy-exit = Finishing the update. RustTerm will close automatically.
 updates-save-before-restart = Save or discard your settings changes before restarting.
 updates-restart-help = Restarting closes running sessions. Your normal exit confirmation will appear.
 
-updates-windows-portable = Extract the complete official Windows ZIP into a writable folder to enable in-app updates.
+updates-windows-portable = To enable in-app updates, run rustterm.exe from the official Windows ZIP in a writable folder such as your Desktop.

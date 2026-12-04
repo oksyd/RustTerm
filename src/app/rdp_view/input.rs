@@ -749,9 +749,11 @@ impl RdpView {
             return;
         }
         self.refresh_clipboard_ownership(cx);
-        let local_image = self.config.clipboard && file_clipboard::image_available();
-        if local_image {
-            self.clipboard.local_image(file_clipboard::sequence());
+        let sequence = file_clipboard::sequence();
+        let files_enabled = self.config.clipboard_files;
+        let native = self.config.clipboard && file_clipboard::native_available(files_enabled);
+        if native {
+            self.clipboard.observe_native_copy(sequence);
         }
         // Keep an explicitly selected file offer only while the local clipboard
         // matches its selection-time snapshot. New local text takes precedence.
@@ -772,8 +774,8 @@ impl RdpView {
         let Some(revision) = self.begin_clipboard(cx) else {
             return;
         };
-        let local = if local_image {
-            Ok(self.clipboard.image_text())
+        let local = if native {
+            Ok(self.clipboard.native_text())
         } else if self.config.clipboard {
             self.read_clipboard(cx)
         } else {
@@ -788,10 +790,9 @@ impl RdpView {
         let cancel = Arc::new(AtomicBool::new(false));
         let read_cancel = cancel.clone();
         let completion_cancel = cancel.clone();
-        let files_enabled = self.config.clipboard_files;
         let pending = cx
             .background_executor()
-            .spawn(async move { file_clipboard::read(read_cancel, files_enabled) });
+            .spawn(async move { file_clipboard::read(read_cancel, files_enabled, sequence) });
         self.clipboard.feedback = Some(Feedback::ReadingFiles);
         let application = self.applications.active;
         #[cfg(windows)]
@@ -820,6 +821,13 @@ impl RdpView {
                         return;
                     }
                     this.file_clipboard_read = None;
+                    let result = result.and_then(|(data, observed)| {
+                        if observed == file_clipboard::sequence() {
+                            Ok(data)
+                        } else {
+                            Err(file_clipboard::ReadError::Changed)
+                        }
+                    });
                     let check_local_text = matches!(result, Ok(None));
                     #[cfg(not(windows))]
                     let check_local_text = check_local_text
@@ -833,7 +841,7 @@ impl RdpView {
                         return;
                     }
                     match result {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         Ok(Some(file_clipboard::SelectionData::Files(paths))) => {
                             this.publish_files(revision, paths, paste, false, cx)
                         }
@@ -1052,8 +1060,8 @@ impl RdpView {
         }
         self.window_state
             .record("rdp-clipboard-read-start", self.index);
-        let result = if file_clipboard::image_available() {
-            Ok(None) // Image data is copied only by the background native reader.
+        let result = if file_clipboard::native_available(true) {
+            Ok(None) // Keep native file lists and image decoding off the UI thread.
         } else {
             clipboard_text(cx.read_from_clipboard())
         };

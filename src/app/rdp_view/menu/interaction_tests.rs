@@ -154,6 +154,7 @@ fn cancelling_the_file_picker_keeps_an_incoming_transfer(app: &mut gpui::TestApp
     let (view, cx, _session) = connected_desktop(app);
     let revision = view.update(&mut cx.cx, |view, cx| {
         let revision = view.clipboard.revision();
+        view.clipboard.capture_export(Ok(None), None);
         view.file_export_snapshot = Some(cx.background_executor().spawn(std::future::pending()));
         view.receive_remote_files(revision, 7, 1, 100, cx);
         assert!(view.receiving_files());

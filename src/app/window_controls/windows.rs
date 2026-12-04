@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     },
 };
 
-fn handle(window: &Window) -> Option<HWND> {
+pub(in crate::app) fn native_handle(window: &Window) -> Option<HWND> {
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
     else {
         return None;
@@ -20,7 +20,7 @@ fn handle(window: &Window) -> Option<HWND> {
 }
 
 pub(super) fn toggle_maximize(window: &Window) -> bool {
-    let Some(hwnd) = handle(window) else {
+    let Some(hwnd) = native_handle(window) else {
         return false;
     };
     // SAFETY: GPUI supplies this live HWND on its UI thread. Asynchronous show
@@ -44,7 +44,7 @@ unsafe fn toggle_maximize_handle(hwnd: HWND) -> bool {
 }
 
 pub(super) fn start_move(window: &Window) -> bool {
-    let Some(hwnd) = handle(window) else {
+    let Some(hwnd) = native_handle(window) else {
         return false;
     };
     // SAFETY: all calls are made on the owning UI thread with GPUI's live HWND.

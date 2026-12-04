@@ -103,6 +103,10 @@ impl ExportStage {
     fn awaits_offer(self) -> bool {
         matches!(self, Self::AwaitingOffer | Self::Requested)
     }
+
+    fn accepts_data(self) -> bool {
+        matches!(self, Self::AwaitingData | Self::Requested)
+    }
 }
 
 impl ClipboardState {
@@ -156,7 +160,7 @@ impl ClipboardState {
         self.feedback = Some(Feedback::Waiting);
     }
 
-    pub(super) fn local_image(&mut self, sequence: Option<u32>) {
+    pub(super) fn observe_native_copy(&mut self, sequence: Option<u32>) {
         if sequence.is_some()
             && matches!(&self.origin,
             Origin::Remote { sequence: previous, .. } | Origin::Files { sequence: previous, .. }
@@ -164,17 +168,17 @@ impl ClipboardState {
         {
             return; // No new local copy since the remote gesture or file selection.
         }
-        if matches!(&self.origin, Origin::RemoteContent { ownership, .. } if !ownership.is_cancelled())
+        if matches!(&self.origin, Origin::RemoteFiles(ownership) | Origin::RemoteContent { ownership, .. } if !ownership.is_cancelled())
         {
             return; // Our own native export still belongs to the remote copy.
         }
-        // An image and an empty clipboard both have no plain text. Observing
-        // native image data supersedes any earlier text-based ownership guess.
+        // Files and images can both have no text. A newer host copy supersedes
+        // the earlier remote selection even when the text snapshot is identical.
         self.origin = Origin::Local;
         self.export = None;
     }
 
-    pub(super) fn image_text(&self) -> Option<String> {
+    pub(super) fn native_text(&self) -> Option<String> {
         match &self.origin {
             Origin::RemoteContent { ownership, text } if !ownership.is_cancelled() => text.clone(),
             _ => None,
@@ -292,6 +296,12 @@ impl ClipboardState {
         self.export
             .as_ref()
             .is_some_and(|export| export.stage.awaits_offer())
+    }
+
+    pub(super) fn accepts_remote_data(&self) -> bool {
+        self.export
+            .as_ref()
+            .is_some_and(|export| export.stage.accepts_data())
     }
 
     pub(super) fn local_changed_since_copy(&self, local: &ClipboardRead) -> bool {
@@ -440,10 +450,7 @@ impl ClipboardState {
 
     fn data_received(&mut self) {
         if let Some(export) = &mut self.export
-            && matches!(
-                export.stage,
-                ExportStage::AwaitingData | ExportStage::Requested
-            )
+            && export.stage.accepts_data()
         {
             export.stage = ExportStage::Ready;
         }
@@ -478,25 +485,37 @@ mod tests {
     }
 
     #[test]
+    fn observing_files_we_exported_keeps_paste_on_the_remote_desktop() {
+        let mut clipboard = ClipboardState::default();
+        let ownership = CancellationToken::new();
+        clipboard.remote_files(ownership.clone());
+        clipboard.observe_native_copy(Some(15));
+        assert!(clipboard.prefers_remote(&Ok(None)));
+        ownership.cancel();
+        clipboard.observe_native_copy(Some(16));
+        assert!(!clipboard.prefers_remote(&Ok(None)));
+    }
+
+    #[test]
     fn existing_local_images_do_not_interrupt_remote_copy_or_selected_files() {
         let mut clipboard = ClipboardState::default();
         clipboard.expect_remote_copy(Ok(None));
         clipboard.remember_native_copy(Some(41));
-        clipboard.local_image(Some(41));
+        clipboard.observe_native_copy(Some(41));
         assert!(clipboard.prefers_remote(&Ok(None))); // Ctrl+C then immediate Ctrl+V remotely.
-        clipboard.local_image(Some(42));
+        clipboard.observe_native_copy(Some(42));
         assert!(!clipboard.prefers_remote(&Ok(None))); // A new host copy takes priority.
 
         clipboard.publish_files(Some(Ok(None)));
         clipboard.remember_native_copy(Some(43));
-        clipboard.local_image(Some(43));
+        clipboard.observe_native_copy(Some(43));
         assert!(clipboard.prefers_files(&Ok(None)));
-        clipboard.local_image(Some(44));
+        clipboard.observe_native_copy(Some(44));
         assert!(!clipboard.prefers_files(&Ok(None)));
 
         clipboard.remote_content(CancellationToken::new(), Some("image caption".into()));
-        clipboard.local_image(Some(45));
-        assert!(clipboard.prefers_remote(&Ok(clipboard.image_text())));
+        clipboard.observe_native_copy(Some(45));
+        assert!(clipboard.prefers_remote(&Ok(clipboard.native_text())));
     }
 
     #[test]
@@ -504,25 +523,27 @@ mod tests {
         let mut clipboard = ClipboardState::default();
         clipboard.expect_remote_copy(Ok(None));
         assert!(clipboard.prefers_remote(&Ok(None)));
-        clipboard.local_image(None);
+        clipboard.observe_native_copy(None);
         assert!(!clipboard.prefers_remote(&Ok(None)));
         assert!(!clipboard.has_export());
 
         clipboard.publish_files(Some(Ok(None)));
         assert!(clipboard.prefers_files(&Ok(None)));
-        clipboard.local_image(None);
+        clipboard.observe_native_copy(None);
         assert!(!clipboard.prefers_files(&Ok(None)));
         assert!(!clipboard.has_selected_files());
 
-        clipboard.remote_files(CancellationToken::new());
-        clipboard.local_image(None);
+        let exported = CancellationToken::new();
+        clipboard.remote_files(exported.clone());
+        exported.cancel(); // Windows observed a different clipboard owner.
+        clipboard.observe_native_copy(None);
         assert!(!clipboard.prefers_remote(&Ok(None)));
         let ownership = CancellationToken::new();
         clipboard.remote_content(ownership.clone(), None);
-        clipboard.local_image(None);
+        clipboard.observe_native_copy(None);
         assert!(clipboard.prefers_remote(&Ok(None)));
         ownership.cancel();
-        clipboard.local_image(None);
+        clipboard.observe_native_copy(None);
         assert!(!clipboard.prefers_remote(&Ok(None)));
     }
 

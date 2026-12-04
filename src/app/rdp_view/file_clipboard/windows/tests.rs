@@ -17,10 +17,14 @@ fn publish(
     export: &super::super::export::Export,
     content: super::super::export::Content,
 ) -> Result<(), super::super::export::ExportError> {
+    pump_until(|| export.publish_content(content))
+}
+
+fn pump_until<T: Send>(task: impl FnOnce() -> T + Send) -> T {
     // A real application pumps its window messages while the clipboard worker
     // publishes. In particular, EmptyClipboard notifies this fixture's old HWND.
     std::thread::scope(|scope| {
-        let worker = scope.spawn(move || export.publish_content(content));
+        let worker = scope.spawn(task);
         while !worker.is_finished() {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
@@ -38,7 +42,169 @@ fn publish(
     })
 }
 
+#[test]
+fn windows_pastes_received_files_and_folders_as_a_native_copy() {
+    use super::super::export::{Export, ExportError, Snapshot};
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows_sys::Win32::{
+        System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY},
+        UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DragQueryFileW},
+    };
+
+    let _serial = CLIPBOARD_TEST.lock().unwrap();
+    let clipboard = Clipboard::new();
+    let directory = Arc::new(tempfile::tempdir().unwrap());
+    let file = directory.path().join("中文 🦀.txt");
+    let folder = directory.path().join("folder #1");
+    std::fs::write(&file, b"remote file").unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("child"), b"remote child").unwrap();
+    let paths = vec![file, folder];
+
+    let stale = Export::begin(Snapshot::capture().unwrap()).unwrap();
+    clipboard.put(u32::from(CF_UNICODETEXT), &[b'x', 0, 0, 0]);
+    assert_eq!(
+        pump_until(|| stale.publish(directory.clone(), paths.clone())),
+        Err(ExportError::Changed)
+    );
+    assert!(!available(u32::from(CF_HDROP)));
+
+    let export = Export::begin(Snapshot::capture().unwrap()).unwrap();
+    pump_until(|| export.publish(directory.clone(), paths.clone())).unwrap();
+    drop(export);
+    let _clipboard = open_clipboard(clipboard.0, || false).unwrap();
+    // SAFETY: the test keeps the clipboard open while the Shell reads its HDROP.
+    let selections = unsafe {
+        let drop = GetClipboardData(u32::from(CF_HDROP));
+        assert!(!drop.is_null());
+        let count = DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0);
+        (0..count)
+            .map(|index| {
+                let length = DragQueryFileW(drop, index, ptr::null_mut(), 0);
+                let mut path = vec![0; length as usize + 1];
+                assert_eq!(
+                    DragQueryFileW(drop, index, path.as_mut_ptr(), length + 1),
+                    length
+                );
+                PathBuf::from(OsString::from_wide(&path[..length as usize]))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(selections, paths);
+    assert_eq!(std::fs::read(&selections[0]).unwrap(), b"remote file");
+    assert_eq!(
+        std::fs::read(selections[1].join("child")).unwrap(),
+        b"remote child"
+    );
+    // SAFETY: the system format name is a nul-terminated constant.
+    let effect = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
+    assert_eq!(
+        copy_data(effect, 64).unwrap()[..4],
+        DROPEFFECT_COPY.to_le_bytes()
+    );
+}
+
+fn read_image(cancelled: bool) -> Result<Option<SelectionData>, ReadError> {
+    read(
+        Arc::new(AtomicBool::new(cancelled)),
+        false,
+        clipboard_sequence(),
+    )
+    .map(|(data, _)| data)
+}
+
+#[test]
+fn explorer_files_are_offered_only_when_local_file_sharing_is_enabled() {
+    use std::path::PathBuf;
+    use windows_sys::Win32::System::Ole::{
+        CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+    };
+    let _serial = CLIPBOARD_TEST.lock().unwrap();
+    let clipboard = Clipboard::new();
+    let mut selection = vec![0; size_of::<windows_sys::Win32::UI::Shell::DROPFILES>()];
+    selection[..4].copy_from_slice(&20u32.to_le_bytes());
+    selection[16] = 1;
+    let names = "C:\\Team Files\\报告.txt\0C:\\Team Files\\images\0\0";
+    selection.extend(names.encode_utf16().flat_map(u16::to_le_bytes));
+    let file_list = u32::from(CF_HDROP);
+    clipboard.put_formats(&[
+        (
+            preferred_effect_format(),
+            &(DROPEFFECT_COPY | DROPEFFECT_LINK).to_le_bytes(),
+        ),
+        (file_list, &selection),
+    ]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let before = super::super::sequence();
+    assert!(matches!(
+        super::super::read(cancel.clone(), false, before),
+        Ok((None, _))
+    ));
+    let (Some(SelectionData::Files(paths)), sequence) =
+        super::super::read(cancel.clone(), true, before).unwrap()
+    else {
+        panic!("Explorer selection was lost");
+    };
+    assert_eq!(
+        paths,
+        [
+            PathBuf::from(r"C:\Team Files\报告.txt"),
+            PathBuf::from(r"C:\Team Files\images")
+        ]
+    );
+    assert_eq!(sequence, super::super::sequence());
+    clipboard.put_formats(&[
+        (preferred_effect_format(), &DROPEFFECT_MOVE.to_le_bytes()),
+        (file_list, &selection),
+    ]);
+    assert!(matches!(
+        super::super::read(cancel.clone(), true, before),
+        Err(ReadError::Changed)
+    ));
+    assert!(matches!(
+        super::super::read(cancel, true, super::super::sequence()),
+        Err(ReadError::Cut)
+    ));
+}
+
 struct Clipboard(HWND);
+
+#[test]
+fn file_lists_accept_ansi_and_reject_truncated_or_nonlocal_selections() {
+    let cancel = AtomicBool::new(false);
+    let mut bytes = vec![0; size_of::<windows_sys::Win32::UI::Shell::DROPFILES>()];
+    bytes[..4].copy_from_slice(&20u32.to_le_bytes());
+    bytes.extend_from_slice(b"C:\\one.txt\0C:\\folder\0\0");
+    assert_eq!(
+        files::paths(&bytes, &cancel).unwrap(),
+        [
+            std::path::PathBuf::from(r"C:\one.txt"),
+            std::path::PathBuf::from(r"C:\folder")
+        ]
+    );
+    bytes.pop();
+    assert!(matches!(
+        files::paths(&bytes, &cancel),
+        Err(ReadError::Invalid)
+    ));
+    for paths in [
+        b"\\\\server\\share\\one\0\0".as_slice(),
+        b"\\\\.\\pipe\\user\0\0",
+    ] {
+        bytes.truncate(20);
+        bytes.extend_from_slice(paths);
+        assert!(matches!(
+            files::paths(&bytes, &cancel),
+            Err(ReadError::Nonlocal)
+        ));
+    }
+    bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        files::paths(&bytes, &cancel),
+        Err(ReadError::Invalid)
+    ));
+}
+
 impl Clipboard {
     fn new() -> Self {
         // SAFETY: a private message-only STATIC window owns these test payloads.
@@ -62,21 +228,26 @@ impl Clipboard {
         Self(window)
     }
     fn put(&self, format: u32, bytes: &[u8]) {
+        self.put_formats(&[(format, bytes)]);
+    }
+    fn put_formats(&self, formats: &[(u32, &[u8])]) {
         // SAFETY: movable memory is copied while locked, then ownership passes
         // to the OS only when SetClipboardData succeeds. The test owns its HWND.
         unsafe {
             assert_ne!(OpenClipboard(self.0), 0);
             assert_ne!(EmptyClipboard(), 0);
-            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-            assert!(!memory.is_null());
-            let data = GlobalLock(memory);
-            assert!(!data.is_null());
-            ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len());
-            GlobalUnlock(memory);
-            if SetClipboardData(format, memory).is_null() {
-                GlobalFree(memory);
-                CloseClipboard();
-                panic!("could not set native clipboard fixture");
+            for &(format, bytes) in formats {
+                let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+                assert!(!memory.is_null());
+                let data = GlobalLock(memory);
+                assert!(!data.is_null());
+                ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len());
+                GlobalUnlock(memory);
+                if SetClipboardData(format, memory).is_null() {
+                    GlobalFree(memory);
+                    CloseClipboard();
+                    panic!("could not set native clipboard fixture");
+                }
             }
             assert_ne!(CloseClipboard(), 0);
         }
@@ -123,9 +294,8 @@ fn windows_bitmaps_and_png_become_browser_paste_images() {
         (png_id, png),
     ] {
         clipboard.put(format, &data);
-        assert!(image_available());
-        let Some(SelectionData::Content(content)) = read(Arc::new(AtomicBool::new(false))).unwrap()
-        else {
+        assert!(native_available(false));
+        let Some(SelectionData::Content(content)) = read_image(false).unwrap() else {
             panic!("native image was lost");
         };
         let image = image::load_from_memory(content.png.as_ref().expect("PNG representation"))
@@ -139,21 +309,15 @@ fn windows_bitmaps_and_png_become_browser_paste_images() {
 
     // Cancellation never consumes the clipboard; malformed image data is not
     // forwarded, and a failed read releases the OS lock for the next copy.
-    assert!(matches!(
-        read(Arc::new(AtomicBool::new(true))),
-        Err(ReadError::Cancelled)
-    ));
+    assert!(matches!(read_image(true), Err(ReadError::Cancelled)));
     clipboard.put(png_id, b"not a PNG");
-    assert!(matches!(
-        read(Arc::new(AtomicBool::new(false))),
-        Err(ReadError::Invalid)
-    ));
+    assert!(matches!(read_image(false), Err(ReadError::Invalid)));
     clipboard.put(
         u32::from(windows_sys::Win32::System::Ole::CF_UNICODETEXT),
         &[b'x', 0, 0, 0],
     );
-    assert!(!image_available());
-    assert!(matches!(read(Arc::new(AtomicBool::new(false))), Ok(None)));
+    assert!(!native_available(false));
+    assert!(matches!(read_image(false), Ok(None)));
 }
 
 #[test]
@@ -225,8 +389,7 @@ fn remote_images_are_pasteable_locally_and_never_replace_a_newer_copy() {
         assert!(export.is_current());
         assert!(available(png_format()));
         assert!(available(u32::from(CF_DIBV5)));
-        let Some(SelectionData::Content(local)) = read(Arc::new(AtomicBool::new(false))).unwrap()
-        else {
+        let Some(SelectionData::Content(local)) = read_image(false).unwrap() else {
             panic!("remote image did not reach the Windows clipboard");
         };
         assert_eq!(
@@ -259,7 +422,7 @@ fn remote_images_are_pasteable_locally_and_never_replace_a_newer_copy() {
     .unwrap();
     drop(export);
     assert!(matches!(
-        read(Arc::new(AtomicBool::new(false))),
+        read_image(false),
         Ok(Some(SelectionData::Content(_)))
     ));
 }

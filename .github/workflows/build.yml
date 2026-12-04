@@ -168,9 +168,9 @@ jobs:
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --no-default-features
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --all-features
           cargo test --locked --lib -- rdp:: update:: config:: connection_probe:: i18n:: terminal:: \
-            session::actor:: session::local:: session::ssh:: session::zmodem:: session::sftp::local_path:: windows_filename:: database:: docker::
+            session::actor:: session::local:: session::ssh:: session::zmodem:: session::sftp:: windows_filename:: database:: docker::
           cargo test --locked --lib --test pty zmodem_lrzsz_ -- --ignored
-          cargo test --locked --bin rustterm -- app::rdp_view:: app::terminal_view:: app::local_picker:: app::file_transfer::picker:: \
+          cargo test --locked --bin rustterm -- app::rdp_view:: app::terminal_view:: app::local_picker:: app::file_transfer:: \
             app::forms::profile::ssh:: app::workspace::palette::shortcut_tests app::workspace::ports:: app::database_view::
           cargo test --locked --test startup --test ssh --test ssh_tunnel --test database --test docker
           python3 -m unittest discover -s src/update/installer -p test_install.py
@@ -200,9 +200,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'RDP protocol tests failed' }
           cargo test --manifest-path crates/cstp/Cargo.toml --target-dir target --locked
           if ($LASTEXITCODE -ne 0) { throw 'CSTP protocol tests failed' }
-          cargo test --locked --bin rustterm -- app::input_capture:: app::local_picker:: app::file_transfer::picker:: app::terminal_view::transfer::interaction_tests:: app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: app::rdp_view::fullscreen:: app::rdp_view::menu:: monochrome_ windows_wheel windows_logo app::database_view:: app::updates:: app::forms::settings::updates:: portable_updates_are_applied_on_quit
+          cargo test --locked --bin rustterm -- app::input_capture:: app::window_visibility:: app::resource_monitor:: restoring_a_visible_window_keeps_content_hidden_until_unlock hidden_tabs_keep_their_first_unread_change app::window_placement:: app::instance_activation:: only_an_ordinary_launch_can_activate_an_existing_workspace app::local_picker:: app::file_transfer:: app::terminal_view::transfer::interaction_tests:: app::rdp_view::file_clipboard:: app::rdp_view::clipboard:: app::rdp_view::fullscreen:: app::rdp_view::menu:: monochrome_ windows_wheel windows_logo app::database_view:: app::updates:: app::forms::settings::updates:: portable_updates_are_applied_on_quit
           if ($LASTEXITCODE -ne 0) { throw 'Desktop UI tests failed' }
-          cargo test --locked --lib -- update:: config::credential_process::tests connection_probe:: i18n:: database:: session::sftp::local_path:: windows_filename:: session::zmodem:: zmodem_
+          cargo test --locked --lib -- update:: config::credential_process::tests config::ssh::openssh:: config::rdp::tests:: config::window_placement:: connection_probe:: i18n:: database:: rdp::audio:: rdp::downloads:: rdp::files:: rdp::file_transfer:: session::sftp:: windows_filename:: session::zmodem:: zmodem_
           if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }
           cargo test --locked --test ssh_tunnel --test database
           if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed' }

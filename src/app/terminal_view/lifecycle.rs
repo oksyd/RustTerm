@@ -168,6 +168,7 @@ impl TerminalView {
         });
         let poll_wake = std::sync::Arc::new(tokio::sync::Notify::new());
         let wake = poll_wake.clone();
+        let mut visibility = window_state.visibility.subscribe();
         let poll = cx.spawn_in(window, async move |this, cx| {
             let mut viewed_changes = None;
             let mut live_changes = None;
@@ -213,6 +214,7 @@ impl TerminalView {
                     _ = session_changed(&mut viewed_changes), if visible && !await_frame => {},
                     _ = session_changed(&mut live_changes), if visible && !await_frame => {},
                     _ = frame_ready.notified(), if await_frame => {},
+                    _ = visibility.changed() => {},
                     _ = wake.notified() => {},
                     _ = Timer::after(Duration::from_millis(250)) => {},
                 }

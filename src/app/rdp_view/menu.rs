@@ -394,7 +394,8 @@ impl RdpView {
             }
             Action::Back => self.menu_trigger() == Some(Page::Actions),
             Action::SendFiles => {
-                self.state == State::Connected
+                RdpConfig::SUPPORTS_CLIPBOARD_FILES
+                    && self.state == State::Connected
                     && self.config.clipboard
                     && self.config.clipboard_files
             }

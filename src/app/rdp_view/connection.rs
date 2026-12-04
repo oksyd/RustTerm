@@ -559,7 +559,10 @@ impl RdpView {
                         self.window_state.record(code, self.index);
                     }
                 }
-                if current && (text_received || (unavailable && !self.clipboard.has_export())) {
+                if current
+                    && (text_received || unavailable)
+                    && (self.clipboard.export_ready() || !self.clipboard.has_export())
+                {
                     self.file_export_snapshot = None;
                 }
                 if current && text_received {
@@ -590,6 +593,71 @@ fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_late_clipboard_response_cannot_claim_the_next_copy_after_switching_to_explorer(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for previous_was_text in [true, false] {
+            let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+            view.update(&mut cx.cx, |view, _| {
+                view.control = control::KeyboardControl::Limited(Message::new(
+                    i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+                ));
+            });
+            cx.simulate_keystrokes("ctrl-c");
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.handle_event(
+                        RdpEvent::Clipboard {
+                            revision: view.clipboard.revision(),
+                            event: RdpClipboardEvent::Offer,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+            });
+            cx.simulate_keystrokes("ctrl-c");
+            cx.deactivate_window();
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    let revision = view.clipboard.revision();
+                    assert!(view.clipboard.awaiting_copy_offer());
+                    // A response to the previous copy can arrive after the worker saw
+                    // the next keypress, carrying the new local revision.
+                    let files = |offer_id| RdpEvent::RemoteFilesAvailable {
+                        revision,
+                        offer_id,
+                        files: 1,
+                        total_bytes: 100,
+                    };
+                    let previous = if previous_was_text {
+                        RdpEvent::Clipboard {
+                            revision,
+                            event: RdpClipboardEvent::Text("previous".into()),
+                        }
+                    } else {
+                        files(7)
+                    };
+                    view.handle_event(previous, window, cx);
+                    assert!(!view.receiving_files());
+                    assert!(view.file_export_snapshot.is_some());
+                    view.handle_event(
+                        RdpEvent::Clipboard {
+                            revision,
+                            event: RdpClipboardEvent::Offer,
+                        },
+                        window,
+                        cx,
+                    );
+                    view.handle_event(files(8), window, cx);
+                    assert_eq!(view.incoming_files.as_ref().unwrap().offer_id, 8);
+                })
+            });
+        }
+    }
 
     #[cfg(not(windows))]
     #[gpui::test]

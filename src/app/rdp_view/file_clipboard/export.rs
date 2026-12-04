@@ -24,10 +24,6 @@ pub(crate) fn prepare_content(content: &rustrdp::ClipboardContent) -> Result<Con
     }
 }
 
-pub(crate) fn files_supported() -> bool {
-    cfg!(target_os = "linux")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportError {
     Unavailable,
@@ -116,26 +112,31 @@ impl Export {
         }
     }
 
-    /// The caller retains another directory reference until its chosen cleanup boundary:
-    /// URI clipboard protocols do not acknowledge destination file-copy completion.
+    /// File managers can continue copying after the clipboard changes. The caller
+    /// retains the published directory until application exit.
     pub(crate) fn publish(
         &self,
         directory: Arc<TempDir>,
         paths: Vec<PathBuf>,
     ) -> Result<(), ExportError> {
-        let (gnome, uris) = encode(&paths)?;
-        if paths.iter().any(|path| {
-            !path.starts_with(directory.path())
-                || path
-                    .components()
-                    .any(|component| matches!(component, std::path::Component::ParentDir))
-                || !std::fs::symlink_metadata(path)
-                    .is_ok_and(|metadata| metadata.is_file() || metadata.is_dir())
-        }) {
+        if paths.is_empty()
+            || paths.len() > super::MAX_FILES
+            || paths.iter().any(|path| {
+                !path.is_absolute()
+                    || !path.starts_with(directory.path())
+                    || path == directory.path()
+                    || path
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir))
+                    || !std::fs::symlink_metadata(path)
+                        .is_ok_and(|metadata| metadata.is_file() || metadata.is_dir())
+            })
+        {
             return Err(ExportError::Invalid);
         }
         #[cfg(target_os = "linux")]
         {
+            let (gnome, uris) = encode(&paths)?;
             self.owner.publish(linux::Payload {
                 _directory: Some(directory),
                 formats: vec![
@@ -144,9 +145,12 @@ impl Export {
                 ],
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         {
-            let _ = (directory, gnome, uris);
+            self.owner.publish(windows::Content::files(&paths)?)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
             Err(ExportError::Unavailable)
         }
     }
@@ -201,6 +205,7 @@ impl Export {
     }
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn encode(paths: &[PathBuf]) -> Result<(Vec<u8>, Vec<u8>), ExportError> {
     if paths.is_empty() || paths.len() > super::MAX_FILES {
         return Err(ExportError::Invalid);
@@ -211,13 +216,8 @@ fn encode(paths: &[PathBuf]) -> Result<(Vec<u8>, Vec<u8>), ExportError> {
         if !path.is_absolute() {
             return Err(ExportError::Invalid);
         }
-        #[cfg(unix)]
-        let bytes = {
-            use std::os::unix::ffi::OsStrExt;
-            path.as_os_str().as_bytes()
-        };
-        #[cfg(not(unix))]
-        let bytes = path.to_str().ok_or(ExportError::Invalid)?.as_bytes();
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
         let mut uri = b"file://".to_vec();
         for &byte in bytes {
             if byte == 0 {

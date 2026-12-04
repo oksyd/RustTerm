@@ -896,7 +896,10 @@ impl Clipboard {
             });
         };
         let bytes = reader.remaining();
-        let data = (flags == OK && bytes.len() == request.length as usize).then(|| bytes.to_vec());
+        // MS-RDPECLIP 2.2.5.3: cbRequested is the maximum for FILECONTENTS_RANGE.
+        // All our ranges start before the advertised EOF, so an empty reply cannot advance.
+        let data = (flags == OK && !bytes.is_empty() && bytes.len() <= request.length as usize)
+            .then(|| bytes.to_vec());
         Ok(vec![Action::Event(ChannelEvent::ClipboardFileContents {
             request,
             data,
@@ -2743,13 +2746,19 @@ mod tests {
             clipboard.request_file(offer_id, 0, 0, 4).unwrap();
         }
         assert!(clipboard.request_file(offer_id, 0, 0, 4).is_err());
-        for (stream, data) in [(1, None), (2, Some(&[1, 2][..])), (3, Some(&[1; 5][..]))] {
+        for (stream, data) in [(1, None), (2, Some(&[][..])), (3, Some(&[1; 5][..]))] {
             let actions = remote_response(&mut clipboard, stream, data);
             assert!(matches!(
                 &actions[0],
                 Action::Event(ChannelEvent::ClipboardFileContents { data: None, .. })
             ));
         }
+        let actions = remote_response(&mut clipboard, 4, Some(b"ab"));
+        assert!(matches!(
+            &actions[..],
+            [Action::Event(ChannelEvent::ClipboardFileContents { request, data: Some(bytes) })]
+                if request.length == 4 && bytes == b"ab"
+        ));
         clipboard.request_file(offer_id, 0, 0, 4).unwrap();
         assert!(remote_response(&mut clipboard, 1, Some(&[9; 4])).is_empty());
         assert!(!clipboard.remote_reads.is_empty());

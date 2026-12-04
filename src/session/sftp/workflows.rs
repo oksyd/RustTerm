@@ -47,6 +47,7 @@ pub(super) struct TransferPlan {
 struct Manifest {
     jobs: Vec<Job>,
     skipped: usize,
+    needs_names: Arc<[(PathBuf, super::SftpEntry)]>,
 }
 
 struct Job {
@@ -278,16 +279,18 @@ impl TransferPlan {
             name,
             files: jobs.iter().filter(|job| !job.directory).count(),
             skipped: manifest.skipped,
+            needs_names: manifest.needs_names.clone(),
         })
     }
 
     async fn manifest(&self, raw: &RawSftpSession) -> Result<Manifest, SftpError> {
         let mut skipped = 0;
+        let mut needs_names = Vec::new();
         let mut pending = VecDeque::from([(self.local.clone(), self.remote.clone(), 0)]);
         let mut jobs = Vec::new();
         let mut name_bytes = 0usize;
         while let Some((mut local, mut remote, depth)) = pending.pop_front() {
-            if jobs.len() + skipped >= MAX_ENTRIES || depth > MAX_DEPTH {
+            if jobs.len() + needs_names.len() + skipped >= MAX_ENTRIES || depth > MAX_DEPTH {
                 return Err(failure(
                     i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
                 ));
@@ -387,7 +390,7 @@ impl TransferPlan {
                 if self.upload {
                     let mut entries = tokio::fs::read_dir(&local).await?;
                     while let Some(entry) = entries.next_entry().await? {
-                        if jobs.len() + skipped + pending.len() >= MAX_ENTRIES {
+                        if jobs.len() + needs_names.len() + skipped + pending.len() >= MAX_ENTRIES {
                             return Err(failure(
                                 i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
                             ));
@@ -402,18 +405,35 @@ impl TransferPlan {
                     // Read from the source path, even if the local destination was renamed.
                     let entries = list_directory(raw, &remote).await?;
                     for entry in entries {
-                        if jobs.len() + skipped + pending.len() >= MAX_ENTRIES {
+                        if jobs.len() + needs_names.len() + skipped + pending.len() >= MAX_ENTRIES {
                             return Err(failure(
                                 i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
                             ));
                         }
-                        let child = local_transfer_path(&local, &entry.name)?;
-                        pending.push_back((child, entry.path, depth + 1));
+                        match local_transfer_path(&local, &entry.name) {
+                            Ok(child) => pending.push_back((child, entry.path, depth + 1)),
+                            Err(_) => {
+                                if entry.is_symlink {
+                                    return Err(failure(i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES));
+                                }
+                                name_bytes = name_bytes.saturating_add(
+                                    local.as_os_str().len() + entry.path.len() + entry.name.len(),
+                                );
+                                if name_bytes > MAX_LIST_BYTES {
+                                    return Err(failure(i18n_key::SFTP_THE_TRANSFER_CONTAINS_TOO_MANY_LONG_FILENAMES));
+                                }
+                                needs_names.push((local.clone(), entry));
+                            }
+                        }
                     }
                 }
             }
         }
-        Ok(Manifest { jobs, skipped })
+        Ok(Manifest {
+            jobs,
+            skipped,
+            needs_names: needs_names.into(),
+        })
     }
 
     async fn upload_file(

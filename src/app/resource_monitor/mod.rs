@@ -139,6 +139,13 @@ struct Interests {
     wake: Arc<Notify>,
 }
 impl Interests {
+    async fn changed(&self, visibility: &mut tokio::sync::watch::Receiver<bool>) {
+        tokio::select! {
+            _ = self.wake.notified() => {},
+            _ = visibility.changed() => {},
+        }
+    }
+
     fn subscribe(&self) -> MonitorInterest {
         let value = Arc::new(AtomicU8::new(0));
         self.values
@@ -220,10 +227,7 @@ impl ResourceMonitor {
         if !self.source.connected() {
             return ResourceState::Disconnected;
         }
-        if self.interests.demand() == 0
-            || self.window_state.is_locked()
-            || !self.window_state.visibility.is_visible()
-        {
+        if self.interests.demand() == 0 || !self.window_state.content_visible() {
             return ResourceState::Paused;
         }
         freshness(self.state, self.sampled_at, Instant::now())

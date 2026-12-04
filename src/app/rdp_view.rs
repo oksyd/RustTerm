@@ -352,9 +352,8 @@ impl RdpView {
                         }
                         this.invalidate_frame_acknowledgements();
                         this.sync_display_updates();
-                        // The X11 observer can report restoration after GPUI's
-                        // MapNotify repaint. Wake the retained desktop even when
-                        // the server is waiting for its outstanding frame ACKs.
+                        // Repaint the retained desktop on restore even if the
+                        // server is waiting for outstanding frame ACKs.
                         if visible && this.surface_visible() {
                             cx.notify();
                         }
@@ -739,7 +738,7 @@ impl RdpView {
                 self.config.remote_app.is_none() && self.surface_visible(),
             );
             sender.set_display_updates(desktop_updates_allowed(
-                self.window_state.visibility.is_visible(),
+                self.window_state.content_visible(),
                 self.visible,
                 self.unread,
             ));
@@ -747,7 +746,7 @@ impl RdpView {
     }
 
     fn surface_visible(&self) -> bool {
-        self.visible && !self.window_state.is_locked() && self.window_state.visibility.is_visible()
+        self.visible && self.window_state.content_visible()
     }
 
     fn input_enabled(&self) -> bool {

@@ -19,6 +19,8 @@ mod sql;
 pub mod ssh;
 mod storage;
 mod telnet;
+#[cfg(any(windows, test))]
+mod window_placement;
 mod workspace;
 
 pub use credential_process::{ProcessCredentialStore, run_credential_worker};
@@ -40,10 +42,12 @@ pub use settings::{
 pub use sql::{DatabaseConfig, SqlConfig, SqlEngine, SqliteConfig};
 pub use ssh::{AuthMethod, ForwardKind, PortForward, SshConfig, SshJumpHost, SshProfile};
 pub use storage::ConfigLock;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use storage::ensure_directory;
 pub use telnet::TelnetConfig;
 pub use uuid::Uuid;
+#[cfg(any(windows, test))]
+pub use window_placement::WindowPlacement;
 pub use workspace::{
     PanePosition, QuickCommand, RdpViewMode, RdpViewState, SavedLayout, SavedTab, SavedWorkspace,
     SshSessionPosition, WorkspaceSnapshot,

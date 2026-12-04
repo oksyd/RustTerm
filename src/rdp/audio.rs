@@ -1,9 +1,8 @@
 //! Bounded, cancellable PulseAudio playback on a dedicated event-driven worker.
 
 use super::RdpError;
-use rustrdp::{AudioEvent, AudioFormat, AudioSamples, AudioToken};
+use rustrdp::AudioFormat;
 use std::{
-    collections::VecDeque,
     ffi::{c_char, c_int, c_ulong, c_void},
     io::{Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
@@ -17,136 +16,19 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const MAX_BYTES: usize = 1024 * 1024;
-// Leave room below the session's 64 unacknowledged blocks for the in-flight
-// block and confirmations awaiting the protocol loop. A slow audio device must
-// shed excess samples before it exhausts protocol capacity.
-const MAX_EVENTS: usize = 32;
-const COMPLETION_CAPACITY: usize = 65;
+#[path = "audio/playback.rs"]
+mod playback;
+use playback::MAX_BYTES;
+pub(super) use playback::{Completion, Playback};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+type Wake = UnixStream;
 
-pub(super) enum Completion {
-    Consumed { token: AudioToken, elapsed_ms: u32 },
-    Unavailable,
-}
-
-pub(super) struct Playback {
-    shared: Arc<Shared>,
-    wake: UnixStream,
-    completed: mpsc::Sender<Completion>,
-    pub(super) completions: mpsc::Receiver<Completion>,
-    volume: [u16; 2],
-}
-
-struct Shared {
-    queue: Mutex<Queue>,
-    stopped: Arc<AtomicBool>,
-    failed: AtomicBool,
-    muted: Arc<AtomicBool>,
-}
-
-#[derive(Default)]
-struct Queue {
-    items: VecDeque<Item>,
-    bytes: usize,
-}
-
-enum Item {
-    Samples(Chunk),
-    Close,
-}
-
-struct Chunk {
-    samples: AudioSamples,
-    received: Instant,
-    volume: [u16; 2],
-}
-
-impl Playback {
-    pub(super) fn new(muted: Arc<AtomicBool>) -> Result<Self, RdpError> {
-        let (wake, reader) = UnixStream::pair().map_err(|_| RdpError::AudioUnavailable)?;
-        wake.set_nonblocking(true)
-            .map_err(|_| RdpError::AudioUnavailable)?;
-        reader
-            .set_nonblocking(true)
-            .map_err(|_| RdpError::AudioUnavailable)?;
-        let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue::default()),
-            stopped: Arc::new(AtomicBool::new(false)),
-            failed: AtomicBool::new(false),
-            muted,
-        });
-        // The session retains at most 64 unacknowledged blocks. One additional
-        // slot carries a device failure without blocking the audio thread.
-        let (completed, completions) = mpsc::channel(COMPLETION_CAPACITY);
-        let worker_shared = shared.clone();
-        let worker_completed = completed.clone();
-        std::thread::Builder::new()
-            .name("rustterm-rdp-audio".into())
-            .spawn(move || run(worker_shared, reader, worker_completed))
-            .map_err(|_| RdpError::AudioUnavailable)?;
-        Ok(Self {
-            shared,
-            wake,
-            completed,
-            completions,
-            volume: [u16::MAX; 2],
-        })
-    }
-
-    pub(super) fn push(&mut self, event: AudioEvent) -> Result<(), RdpError> {
-        let item = match event {
-            AudioEvent::Volume { left, right } => {
-                self.volume = [left, right];
-                return Ok(());
-            }
-            AudioEvent::Samples(samples) => Item::Samples(Chunk {
-                samples,
-                received: Instant::now(),
-                volume: self.volume,
-            }),
-            AudioEvent::Close => Item::Close,
-        };
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let closing = matches!(&item, Item::Close);
-        if closing && matches!(queue.items.back(), Some(Item::Close)) {
-            return Ok(());
-        }
-        let length = match &item {
-            Item::Samples(chunk) => chunk.samples.data.len(),
-            Item::Close => 0,
-        };
-        if (matches!(item, Item::Samples(_)) && self.shared.muted.load(Ordering::Acquire))
-            || self.shared.failed.load(Ordering::Acquire)
-            || self.shared.stopped.load(Ordering::Acquire)
-            || queue.items.len() >= MAX_EVENTS + usize::from(closing)
-            || length > MAX_BYTES.saturating_sub(queue.bytes)
-        {
-            drop(queue);
-            if let Item::Samples(chunk) = item {
-                self.completed
-                    .try_send(completion(chunk))
-                    .map_err(|_| RdpError::AudioUnavailable)?;
-            }
-            return Ok(());
-        }
-        queue.bytes += length;
-        queue.items.push_back(item);
-        drop(queue);
-        wake(&self.wake);
-        Ok(())
-    }
-
-    pub(super) fn refresh_mute(&self) {
-        wake(&self.wake);
-    }
-}
-
-impl Drop for Playback {
-    fn drop(&mut self) {
-        self.shared.stopped.store(true, Ordering::Release);
-        wake(&self.wake);
-    }
+fn wake_pair() -> std::io::Result<(Wake, Wake)> {
+    let pair = UnixStream::pair()?;
+    pair.0.set_nonblocking(true)?;
+    pair.1.set_nonblocking(true)?;
+    Ok(pair)
 }
 
 fn wake(stream: &UnixStream) {
@@ -154,90 +36,55 @@ fn wake(stream: &UnixStream) {
     let _ = (&*stream).write(&[1]);
 }
 
-fn completion(chunk: Chunk) -> Completion {
-    let elapsed_ms = chunk
-        .received
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u32::MAX)) as u32;
-    Completion::Consumed {
-        token: chunk.samples.token,
-        elapsed_ms,
-    }
+struct Device {
+    // The context must be dropped before its callback userdata.
+    pulse: Option<Pulse>,
+    poll: Box<PollState>,
 }
 
-fn run(shared: Arc<Shared>, reader: UnixStream, completed: mpsc::Sender<Completion>) {
-    let mut poll = Box::new(PollState {
-        reader,
-        stopped: shared.stopped.clone(),
-        deadline: None,
-        fds: Vec::new(),
-    });
-    let mut pulse = None;
-    while !shared.stopped.load(Ordering::Acquire) {
-        let item = shared
-            .queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .items
-            .pop_front();
-        let result = match item {
-            Some(Item::Samples(mut chunk)) => {
-                let result = if shared.muted.load(Ordering::Acquire) {
-                    Ok(())
-                } else {
-                    if pulse.is_none() {
-                        pulse = Pulse::connect(&mut poll).ok();
-                    }
-                    match &mut pulse {
-                        Some(pulse) => pulse.play(&mut chunk, &mut poll, &shared.muted),
-                        None => Err(()),
-                    }
-                };
-                let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                queue.bytes -= chunk.samples.data.len();
-                drop(queue);
-                // Only this worker may wait for completion capacity. Dropping
-                // Playback drops the receiver and immediately releases the wait.
-                if completed.blocking_send(completion(chunk)).is_err() {
-                    break;
-                }
-                result
-            }
-            Some(Item::Close) => match &mut pulse {
-                Some(pulse) => pulse.close_stream(&mut poll),
-                None => Ok(()),
-            },
-            None => match &mut pulse {
-                Some(pulse) => pulse.iterate(&mut poll, None),
-                None => poll.wait(),
-            },
-        };
-        if result.is_err() && !shared.stopped.load(Ordering::Acquire) {
-            shared.failed.store(true, Ordering::Release);
-            if completed.blocking_send(Completion::Unavailable).is_err() {
-                break;
-            }
-            // Keep the RDP session live: consume already queued blocks, then
-            // let push() acknowledge subsequent blocks without retrying a
-            // failed sound server for every packet.
-            let pending = {
-                let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                queue.bytes = 0;
-                std::mem::take(&mut queue.items)
-            };
-            for item in pending {
-                if let Item::Samples(chunk) = item
-                    && completed.blocking_send(completion(chunk)).is_err()
-                {
-                    break;
-                }
-            }
-            break;
+impl Device {
+    fn new(reader: Wake, stopped: Arc<AtomicBool>) -> Self {
+        Self {
+            pulse: None,
+            poll: Box::new(PollState {
+                reader,
+                stopped,
+                deadline: None,
+                fds: Vec::new(),
+            }),
         }
     }
-    // Pulse is dropped before its callback userdata and before unloading libpulse.
-    drop(pulse);
+
+    fn play(&mut self, format: AudioFormat, data: &mut [u8], muted: &AtomicBool) -> Result<(), ()> {
+        if self.pulse.is_none() {
+            self.pulse = Some(Pulse::connect(&mut self.poll)?);
+        }
+        self.pulse
+            .as_mut()
+            .ok_or(())?
+            .play(format, data, &mut self.poll, muted)
+    }
+
+    fn reset(&mut self) {
+        self.pulse.take();
+    }
+
+    fn close(&mut self, _: &AtomicBool) -> Result<(), ()> {
+        match &mut self.pulse {
+            Some(pulse) => pulse.close_stream(&mut self.poll),
+            None => Ok(()),
+        }
+    }
+
+    fn wait(&mut self, muted: &AtomicBool) -> Result<(), ()> {
+        if muted.load(Ordering::Acquire) {
+            self.reset();
+        }
+        match &mut self.pulse {
+            Some(pulse) => pulse.iterate(&mut self.poll, None),
+            None => self.poll.wait(),
+        }
+    }
 }
 
 struct PollState {
@@ -459,19 +306,18 @@ impl Pulse {
 
     fn play(
         &mut self,
-        chunk: &mut Chunk,
+        format: AudioFormat,
+        data: &[u8],
         poll: &mut PollState,
         muted: &AtomicBool,
     ) -> Result<(), ()> {
-        let format = chunk.samples.format;
         if self.format != Some(format) {
             self.close_stream(poll)?;
             self.open_stream(format, poll)?;
         }
-        apply_volume(&mut chunk.samples.data, format.channels, chunk.volume);
         let alignment = usize::from(format.channels) * 2;
         let mut offset = 0;
-        while offset < chunk.samples.data.len() {
+        while offset < data.len() {
             if poll.stopped.load(Ordering::Acquire) {
                 return Err(());
             }
@@ -485,7 +331,7 @@ impl Pulse {
             if writable == usize::MAX {
                 return Err(());
             }
-            let length = writable.min(chunk.samples.data.len() - offset) / alignment * alignment;
+            let length = writable.min(data.len() - offset) / alignment * alignment;
             if length == 0 {
                 self.iterate(poll, None)?;
                 continue;
@@ -493,7 +339,7 @@ impl Pulse {
             let result = unsafe {
                 (self.api.pa_stream_write)(
                     self.stream,
-                    chunk.samples.data[offset..].as_ptr().cast(),
+                    data[offset..].as_ptr().cast(),
                     length,
                     None,
                     0,
@@ -689,18 +535,6 @@ impl Drop for Pulse {
 
 unsafe extern "C" fn writable(_: *mut c_void, _: usize, _: *mut c_void) {}
 
-fn apply_volume(data: &mut [u8], channels: u16, volume: [u16; 2]) {
-    if volume == [u16::MAX; 2] {
-        return;
-    }
-    for (index, bytes) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let channel = if channels == 1 { 0 } else { index % 2 };
-        let sample = i32::from(i16::from_le_bytes([bytes[0], bytes[1]]));
-        let scaled = sample * i32::from(volume[channel]) / i32::from(u16::MAX);
-        bytes.copy_from_slice(&(scaled as i16).to_le_bytes());
-    }
-}
-
 pub(super) enum Captured {
     Opened {
         generation: u64,
@@ -853,36 +687,5 @@ impl Drop for Capture {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         wake(&self.wake);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stereo_volume_preserves_channel_order_and_signed_extremes() {
-        let mut bytes: Vec<_> = [i16::MIN, i16::MAX, 1000, -1000]
-            .into_iter()
-            .flat_map(i16::to_le_bytes)
-            .collect();
-        apply_volume(&mut bytes, 2, [u16::MAX, 0]);
-        let values: Vec<_> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        assert_eq!(values, [i16::MIN, 0, 1000, 0]);
-    }
-
-    #[test]
-    fn mono_volume_does_not_alternate_between_left_and_right_settings() {
-        let mut bytes: Vec<_> = [1000i16, -1000]
-            .into_iter()
-            .flat_map(i16::to_le_bytes)
-            .collect();
-        apply_volume(&mut bytes, 1, [0, u16::MAX]);
-        assert_eq!(bytes, [0; 4]);
     }
 }

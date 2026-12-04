@@ -77,6 +77,23 @@ impl Drop for PromptPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn restoring_a_visible_window_keeps_content_hidden_until_unlock(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(directory.path().into())).unwrap();
+        app.add_empty_window().update(|window, _| {
+            let state = WindowState::new(window, &paths);
+            assert!(state.content_visible());
+            state.set_locked(true);
+            assert!(!state.content_visible());
+            state.set_locked(false);
+            assert!(state.content_visible());
+        });
+    }
+
     #[test]
     fn prompts_cannot_replace_each_other_and_cancellation_releases_the_gate() {
         let gate = PromptGate::default();
@@ -181,5 +198,9 @@ impl WindowState {
 
     pub fn is_locked(&self) -> bool {
         self.prompts.is_blocked()
+    }
+
+    pub fn content_visible(&self) -> bool {
+        self.visibility.is_visible() && !self.is_locked()
     }
 }

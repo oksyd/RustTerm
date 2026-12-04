@@ -24,12 +24,9 @@ impl ResourceMonitor {
         let source = self.source.clone();
         let interests = self.interests.clone();
         let window = self.window_state.clone();
+        let mut visibility = window.visibility.subscribe();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let visible = || {
-                interests.demand() > 0
-                    && window.visibility.is_visible()
-                    && !window.is_locked()
-            };
+            let visible = || interests.demand() > 0 && window.content_visible();
             let mut collecting = false;
             let mut last_attempt = None::<Instant>;
             let mut last_disk = None::<Instant>;
@@ -52,16 +49,15 @@ impl ResourceMonitor {
                         }
                         tokio::select! {
                             _ = source.release_idle() => {},
-                            _ = interests.wake.notified() => {},
+                            _ = interests.changed(&mut visibility) => {},
                             _ = Timer::after(VISIBILITY_INTERVAL) => {},
                         }
                     }
-                    // No timer for an unused monitor. Hidden windows are checked
-                    // at low frequency so they can resume even on unsupported backends.
+                    // Minimized windows and unused monitors sleep until an event.
                     if !visible() {
                         tokio::select! {
-                            _ = interests.wake.notified() => {},
-                            _ = Timer::after(VISIBILITY_INTERVAL), if interests.demand() > 0 => {},
+                            _ = interests.changed(&mut visibility) => {},
+                            _ = Timer::after(VISIBILITY_INTERVAL), if interests.demand() > 0 && window.visibility.is_visible() => {},
                         }
                     }
                     continue;
@@ -97,7 +93,7 @@ impl ResourceMonitor {
                     let result = loop {
                         tokio::select! {
                             result = &mut sample => break Some(result),
-                            _ = interests.wake.notified() => {
+                            _ = interests.changed(&mut visibility) => {
                                 if !visible() { break None; }
                             },
                             _ = Timer::after(VISIBILITY_INTERVAL) => {
@@ -135,7 +131,7 @@ impl ResourceMonitor {
                     }
                 }
                 tokio::select! {
-                    _ = interests.wake.notified() => {},
+                    _ = interests.changed(&mut visibility) => {},
                     _ = Timer::after(VISIBILITY_INTERVAL) => {},
                 }
             }

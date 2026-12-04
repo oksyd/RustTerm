@@ -9,6 +9,7 @@ mod picker;
 mod preview;
 
 use actions::FileMenu;
+use picker::{LocalTarget, TransferJob};
 
 use crate::app::{
     download_location,
@@ -29,7 +30,7 @@ use rustterm::session::{
     sftp_filename_parts,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -56,7 +57,7 @@ struct TransferRow {
     id: usize,
     batch: usize,
     name: String,
-    local: PathBuf,
+    local: LocalTarget,
     download_location: Option<DownloadLocation>,
     remote: String,
     direction: Direction,
@@ -68,7 +69,56 @@ struct TransferRow {
 }
 
 impl TransferRow {
-    fn update_progress(&mut self, progress: SftpTransferProgress) -> bool {
+    fn new(id: usize, batch: usize, job: TransferJob, policy: SftpConflictPolicy) -> Self {
+        Self {
+            id,
+            batch,
+            name: job.name,
+            local: job.local,
+            download_location: None,
+            remote: job.remote,
+            direction: job.direction,
+            transfer: None,
+            progress: SftpTransferProgress {
+                bytes_done: 0,
+                total_bytes: None,
+                state: SftpTransferState::Queued,
+            },
+            cancel_requested: false,
+            policy,
+            retry: None,
+        }
+    }
+
+    fn waiting_for_name(&self) -> bool {
+        matches!(self.local, LocalTarget::NeedsName { .. })
+            && matches!(self.progress.state, SftpTransferState::Queued)
+    }
+
+    fn update_progress(
+        &mut self,
+        mut progress: SftpTransferProgress,
+        deferred: &mut VecDeque<(usize, SftpConflictPolicy, TransferJob)>,
+    ) -> bool {
+        if let SftpTransferState::Completed(SftpTransferOutcome::Transferred {
+            needs_names,
+            skipped,
+            ..
+        }) = &mut progress.state
+        {
+            let pending = std::mem::take(needs_names);
+            if self.cancel_requested {
+                *skipped += pending.len();
+            } else {
+                deferred.extend(pending.iter().cloned().map(|(directory, entry)| {
+                    (
+                        self.batch,
+                        self.policy,
+                        TransferJob::needs_name(directory, entry),
+                    )
+                }));
+            }
+        }
         let uploaded = self.direction == Direction::Upload
             && matches!(
                 progress.state,
@@ -95,17 +145,32 @@ impl TransferRow {
 }
 
 enum NameAction {
-    CreateDirectory { directory: String },
-    Rename { entry: SftpEntry, directory: String },
+    CreateDirectory {
+        directory: String,
+    },
+    Rename {
+        entry: SftpEntry,
+        directory: String,
+    },
+    Download {
+        id: usize,
+        name: String,
+        is_dir: bool,
+    },
 }
 
 impl NameAction {
     fn input(&self, cx: &mut Context<TextInput>) -> TextInput {
         let mut input = TextInput::new(i18n_key::TERMINAL_ENTER_A_NAME, false, cx);
         input.set_compact(true, cx);
-        if let Self::Rename { entry, .. } = self {
-            input.set_value(&entry.name, cx);
-            let end = sftp_filename_parts(input.value(), entry.is_dir).0.len();
+        let initial = match self {
+            Self::CreateDirectory { .. } => None,
+            Self::Rename { entry, .. } => Some((&entry.name, entry.is_dir)),
+            Self::Download { name, is_dir, .. } => Some((name, *is_dir)),
+        };
+        if let Some((name, is_dir)) = initial {
+            input.set_value(name, cx);
+            let end = sftp_filename_parts(input.value(), is_dir).0.len();
             input.select_prefix(end, cx);
         }
         input
@@ -161,7 +226,9 @@ pub struct FileTransferView {
     mutation_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
     transfers: Vec<TransferRow>,
+    deferred_downloads: VecDeque<(usize, SftpConflictPolicy, TransferJob)>,
     next_transfer: usize,
+    summary_batch: Option<usize>,
     refresh_after_upload: bool,
     scroll: UniformListScrollHandle,
     transfer_scroll: UniformListScrollHandle,
@@ -257,7 +324,9 @@ impl FileTransferView {
             mutation_task: None,
             progress_task: None,
             transfers: Vec::new(),
+            deferred_downloads: VecDeque::new(),
             next_transfer: 0,
+            summary_batch: None,
             refresh_after_upload: false,
             scroll: UniformListScrollHandle::default(),
             transfer_scroll: UniformListScrollHandle::default(),
@@ -609,6 +678,10 @@ impl FileTransferView {
                 directory: self.directory.clone(),
             }
         };
+        self.edit_name(action, window, cx);
+    }
+
+    fn edit_name(&mut self, action: NameAction, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| action.input(cx));
         let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Submit) {
@@ -627,8 +700,7 @@ impl FileTransferView {
 
     fn submit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closed
-            || !self.directory_ready
-            || self.loading
+            || !self.client.is_connected()
             || self.mutating
             || self.prompt_pending
             || self.prompts.is_busy()
@@ -643,32 +715,31 @@ impl FileTransferView {
             return;
         }
         let name = editor.input.read(cx).value().to_owned();
-        if !valid_remote_name(&name) {
-            self.error =
-                Some(i18n_key::TERMINAL_NAMES_MUST_NOT_BE_EMPTY_OR_OR_CONTAIN_OR_NUL.into());
-            cx.notify();
-            return;
-        }
-        let Some(editor) = self.editor.take() else {
-            return;
-        };
-        let operation = match editor.action {
+        let operation = match &editor.action {
+            NameAction::Download { id, .. } => {
+                self.submit_download_name(*id, &name, window, cx);
+                return;
+            }
+            _ if self.loading || !self.directory_ready => return,
+            _ if !valid_remote_name(&name) => {
+                self.error =
+                    Some(i18n_key::TERMINAL_NAMES_MUST_NOT_BE_EMPTY_OR_OR_CONTAIN_OR_NUL.into());
+                cx.notify();
+                return;
+            }
             NameAction::CreateDirectory { directory } => {
-                Mutation::CreateDirectory(remote_join(&directory, &name))
+                Mutation::CreateDirectory(remote_join(directory, &name))
             }
-            NameAction::Rename { entry, directory } => {
-                if entry.name == name {
-                    self.focus(window, cx);
-                    self.refresh_completed_uploads(cx);
-                    cx.notify();
-                    return;
-                }
-                Mutation::Rename {
-                    old: entry.path,
-                    new: remote_join(&directory, &name),
-                }
+            NameAction::Rename { entry, .. } if entry.name == name => {
+                self.cancel_name(window, cx);
+                return;
             }
+            NameAction::Rename { entry, directory } => Mutation::Rename {
+                old: entry.path.clone(),
+                new: remote_join(directory, &name),
+            },
         };
+        self.editor = None;
         self.focus(window, cx);
         self.mutate(operation, cx);
     }
@@ -845,11 +916,7 @@ impl FileTransferView {
         if self.closed || jobs.is_empty() {
             return;
         }
-        let active = self
-            .transfers
-            .iter()
-            .filter(|row| !finished(&row.progress.state))
-            .count();
+        let active = self.active_transfer_count();
         if jobs.len() + active > MAX_TRANSFER_ROWS {
             self.error = Some(rustterm::i18n::Message::with_arg(
                 i18n_key::SFTP_AT_MOST_LIMIT_FILES_CAN_BE_SCHEDULED_AT_ONCE_WAIT,
@@ -864,29 +931,23 @@ impl FileTransferView {
         self.error = None;
         self.notice = None;
         let batch = self.next_transfer;
-        for (direction, local, remote, name) in jobs {
-            let id = self.next_transfer;
-            self.next_transfer = self.next_transfer.wrapping_add(1);
-            self.transfers.push(TransferRow {
-                id,
-                batch,
-                name,
-                local,
-                download_location: None,
-                remote,
-                direction,
-                transfer: None,
-                progress: SftpTransferProgress {
-                    bytes_done: 0,
-                    total_bytes: None,
-                    state: SftpTransferState::Queued,
-                },
-                cancel_requested: false,
-                policy,
-                retry: None,
-            });
+        self.summary_batch = Some(batch);
+        for job in jobs {
+            self.push_transfer(job, batch, policy);
         }
+        self.drive_queue(cx);
+    }
+
+    fn push_transfer(&mut self, job: TransferJob, batch: usize, policy: SftpConflictPolicy) {
+        let id = self.next_transfer;
+        self.next_transfer = self.next_transfer.wrapping_add(1);
+        self.transfers
+            .push(TransferRow::new(id, batch, job, policy));
+    }
+
+    fn drive_queue(&mut self, cx: &mut Context<Self>) {
         self.advance_queue();
+        self.publish_deferred_downloads();
         self.progress_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(100)).await;
@@ -917,17 +978,20 @@ impl FileTransferView {
             if row.transfer.is_some() || !matches!(row.progress.state, SftpTransferState::Queued) {
                 continue;
             }
+            let LocalTarget::Ready(local) = &row.local else {
+                continue;
+            };
             let result = if let Some(previous) = &row.retry {
                 previous.retry(&self.client)
             } else {
                 match row.direction {
                     Direction::Upload => {
                         self.client
-                            .upload_tree(row.local.clone(), row.remote.clone(), row.policy)
+                            .upload_tree(local.clone(), row.remote.clone(), row.policy)
                     }
                     Direction::Download => {
                         self.client
-                            .download_tree(row.remote.clone(), row.local.clone(), row.policy)
+                            .download_tree(row.remote.clone(), local.clone(), row.policy)
                     }
                 }
             };
@@ -936,7 +1000,8 @@ impl FileTransferView {
                     row.retry = None;
                     let progress = transfer.progress();
                     row.transfer = Some(transfer);
-                    self.refresh_after_upload |= row.update_progress(progress);
+                    self.refresh_after_upload |=
+                        row.update_progress(progress, &mut self.deferred_downloads);
                     slots -= 1;
                 }
                 // Another channel may still be releasing its permit. Keep the item queued
@@ -961,13 +1026,15 @@ impl FileTransferView {
             if let Some(transfer) = &row.transfer {
                 let progress = transfer.progress();
                 if progress != row.progress {
-                    self.refresh_after_upload |= row.update_progress(progress);
+                    self.refresh_after_upload |=
+                        row.update_progress(progress, &mut self.deferred_downloads);
                     changed = true;
                 }
             }
         }
         changed |= self.advance_queue();
-        let active = self.has_active_transfers();
+        changed |= self.publish_deferred_downloads();
+        let active = self.active_transfers().any(|row| !row.waiting_for_name());
         if !active {
             self.refresh_completed_uploads(cx);
         }
@@ -978,10 +1045,38 @@ impl FileTransferView {
         active
     }
 
+    fn publish_deferred_downloads(&mut self) -> bool {
+        if self.deferred_downloads.is_empty() {
+            return false;
+        }
+        let slots = MAX_TRANSFER_ROWS.saturating_sub(self.active_transfer_count());
+        let count = slots.min(self.deferred_downloads.len());
+        if count == 0 {
+            return false;
+        }
+        if self.transfers.len() + count > MAX_TRANSFER_ROWS {
+            self.transfers.retain(|row| {
+                if finished(&row.progress.state) {
+                    if Some(row.batch) == self.summary_batch {
+                        self.summary_batch = None;
+                    }
+                    return false;
+                }
+                true
+            });
+        }
+        for _ in 0..count {
+            if let Some((batch, policy, job)) = self.deferred_downloads.pop_front() {
+                self.push_transfer(job, batch, policy);
+            }
+        }
+        true
+    }
+
     fn refresh_completed_uploads(&mut self, cx: &mut Context<Self>) {
         if self.closed
             || !self.refresh_after_upload
-            || self.has_active_transfers()
+            || self.active_transfers().any(|row| !row.waiting_for_name())
             || self.mutating
             || self.prompt_pending
             || self.loading
@@ -1044,6 +1139,14 @@ impl FileTransferView {
     }
 
     fn cancel_all(&mut self) {
+        self.deferred_downloads.clear();
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| matches!(editor.action, NameAction::Download { .. }))
+        {
+            self.editor = None;
+        }
         for row in &mut self.transfers {
             if !finished(&row.progress.state) {
                 row.cancel_requested = true;
@@ -1311,20 +1414,7 @@ impl FileTransferView {
             state: SftpTransferState::Queued,
         };
         row.cancel_requested = false;
-        self.advance_queue();
-        self.progress_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                Timer::after(Duration::from_millis(100)).await;
-                if !this
-                    .update(cx, |this, cx| this.poll_transfers(cx))
-                    .unwrap_or(false)
-                {
-                    break;
-                }
-            }
-        }));
-        cx.emit(FileTransferEvent::Updated);
-        cx.notify();
+        self.drive_queue(cx);
     }
 
     fn reveal_download_button(
@@ -1347,7 +1437,17 @@ impl FileTransferView {
     fn render_transfer(&self, row: &TransferRow, cx: &mut Context<Self>) -> AnyElement {
         let id = row.id;
         let name = escaped_name(row.displayed_name()).into_owned();
-        let (state, color) = if row.cancel_requested && !finished(&row.progress.state) {
+        let detail = if row.waiting_for_name() {
+            escaped_name(&row.remote).into_owned()
+        } else {
+            name.clone()
+        };
+        let (state, color) = if row.waiting_for_name() {
+            (
+                tr(i18n_key::SFTP_LOCAL_NAME_REQUIRED).to_owned(),
+                ui::colors().warning,
+            )
+        } else if row.cancel_requested && !finished(&row.progress.state) {
             (
                 tr(i18n_key::TERMINAL_CANCELLING).to_owned(),
                 ui::colors().muted,
@@ -1417,8 +1517,8 @@ impl FileTransferView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(name.clone())
-                    .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(name.clone())).into()),
+                    .child(name)
+                    .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(detail.clone())).into()),
             )
             .child(
                 div()
@@ -1437,8 +1537,26 @@ impl FileTransferView {
                     cx,
                 ))
             })
+            .when(row.waiting_for_name(), |d| {
+                d.child(
+                    icon_button(
+                        ("name-download", id),
+                        Icon::Edit,
+                        i18n_key::SFTP_NAME_DOWNLOAD,
+                    )
+                    .tab_index(0)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit_download_name(id, window, cx)
+                    })),
+                )
+                .child(
+                    icon_button(("skip-download", id), Icon::Close, i18n_key::SFTP_SKIP)
+                        .tab_index(0)
+                        .on_click(cx.listener(move |this, _, _, cx| this.skip_download(id, cx))),
+                )
+            })
             .when(
-                !finished(&row.progress.state) && !row.cancel_requested,
+                !finished(&row.progress.state) && !row.cancel_requested && !row.waiting_for_name(),
                 |d| {
                     d.child(
                         icon_button(
@@ -1675,13 +1793,11 @@ impl Render for FileTransferView {
                     .items_center()
                     .gap(px(8.))
                     .bg(rgb(ui::colors().surface))
-                    .child(
-                        if matches!(editor.action, NameAction::CreateDirectory { .. }) {
-                            tr(i18n_key::TERMINAL_FOLDER_NAME)
-                        } else {
-                            tr(i18n_key::TERMINAL_NEW_NAME)
-                        },
-                    )
+                    .child(match editor.action {
+                        NameAction::CreateDirectory { .. } => tr(i18n_key::TERMINAL_FOLDER_NAME),
+                        NameAction::Rename { .. } => tr(i18n_key::TERMINAL_NEW_NAME),
+                        NameAction::Download { .. } => tr(i18n_key::SFTP_LOCAL_NAME),
+                    })
                     .child(div().flex_1().min_w_0().child(editor.input.clone()))
                     .child(
                         text_button("commit-name", i18n_key::COMMON_OK, ButtonStyle::Primary)
@@ -1751,12 +1867,11 @@ impl Render for FileTransferView {
                 cx.stop_propagation();
             }),
         ));
-        if let Some(last) = self.transfers.last() {
+        if !self.transfers.is_empty() {
             let batch = self
                 .transfers
                 .iter()
-                .rev()
-                .take_while(|row| row.batch == last.batch);
+                .filter(|row| Some(row.batch) == self.summary_batch);
             let batch_counts = completed_batch_counts(batch.clone().map(|row| &row.progress.state));
             let folder = batch_counts.and_then(|_| {
                 batch_download_folder(batch.filter_map(|row| row.download_location.as_ref()))
@@ -2012,11 +2127,54 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_directory_download_does_not_enqueue_its_deferred_children() {
+        let directory = PathBuf::from("destination");
+        let entry = SftpEntry {
+            name: "x:y".into(),
+            path: "/remote/x:y".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+        };
+        let mut row = TransferRow::new(
+            1,
+            1,
+            TransferJob {
+                direction: Direction::Download,
+                name: "remote".into(),
+                remote: "/remote".into(),
+                local: LocalTarget::Ready(directory.clone()),
+            },
+            SftpConflictPolicy::Rename,
+        );
+        row.cancel_requested = true;
+        let mut deferred = VecDeque::new();
+        let complete = SftpTransferProgress {
+            bytes_done: 0,
+            total_bytes: Some(0),
+            state: SftpTransferState::Completed(SftpTransferOutcome::Transferred {
+                name: "remote".into(),
+                files: 0,
+                skipped: 0,
+                needs_names: vec![(directory, entry)].into(),
+            }),
+        };
+        row.update_progress(complete.clone(), &mut deferred);
+        assert!(deferred.is_empty());
+        row.cancel_requested = false;
+        row.update_progress(complete, &mut deferred);
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].2.remote, "/remote/x:y");
+    }
+
+    #[test]
     fn transfer_batch_counts_completed_files_and_skips_only_after_all_rows_finish() {
         let copied = SftpTransferState::Completed(SftpTransferOutcome::Transferred {
             name: "logs".into(),
             files: 8,
             skipped: 1,
+            needs_names: Default::default(),
         });
         let skipped = SftpTransferState::Completed(SftpTransferOutcome::Skipped);
         assert_eq!(

@@ -29,7 +29,11 @@ pub struct RdpConfig {
     pub allow_lossy_bitmaps: bool,
     pub compression: bool,
     pub clipboard: bool,
+    // Older Windows profiles without this setting shared text and images only.
+    #[cfg_attr(windows, serde(default))]
     pub clipboard_files: bool,
+    // Preserve the previous Windows default for profiles without an audio preference.
+    #[cfg_attr(windows, serde(default))]
     pub audio_output: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mute_audio_in_background: bool,
@@ -70,8 +74,8 @@ impl Default for RdpConfig {
             allow_lossy_bitmaps: false,
             compression: true,
             clipboard: true,
-            clipboard_files: cfg!(target_os = "linux"),
-            audio_output: cfg!(target_os = "linux"),
+            clipboard_files: Self::SUPPORTS_CLIPBOARD_FILES,
+            audio_output: cfg!(any(target_os = "linux", windows)),
             mute_audio_in_background: false,
             audio_input: false,
             monitor_count: 1,
@@ -124,6 +128,9 @@ pub enum RdpQuality {
 }
 
 impl RdpConfig {
+    pub const CAN_RECEIVE_CLIPBOARD_FILES: bool = Self::SUPPORTS_CLIPBOARD_FILES;
+    pub const SUPPORTS_CLIPBOARD_FILES: bool = cfg!(any(target_os = "linux", windows));
+
     pub fn playback_muted(&self, manually_muted: bool, pane_visible: bool, locked: bool) -> bool {
         locked || manually_muted || (self.mute_audio_in_background && !pane_visible)
     }
@@ -335,6 +342,32 @@ mod tests {
     use crate::config::CredentialRef;
     use crate::i18n::messages as i18n_key;
     use uuid::Uuid;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn file_clipboard_defaults_allow_new_connections_and_preserve_saved_preferences() {
+        assert!(RdpConfig::default().clipboard_files);
+        let disabled: RdpConfig = toml::from_str("clipboard_files = false").unwrap();
+        assert!(!disabled.clipboard_files);
+        let legacy: RdpConfig = toml::from_str("host = 'example.test'").unwrap();
+        assert_eq!(legacy.clipboard_files, cfg!(target_os = "linux"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_playback_defaults_preserve_legacy_and_explicit_preferences() {
+        assert!(RdpConfig::default().audio_output);
+        for (settings, enabled) in [
+            ("host = 'example.test'", false),
+            ("audio_output = false", false),
+            ("audio_output = true", true),
+        ] {
+            let saved: RdpConfig = toml::from_str(settings).unwrap();
+            assert_eq!(saved.audio_output, enabled);
+            let reopened: RdpConfig = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+            assert_eq!(reopened.audio_output, enabled);
+        }
+    }
 
     #[test]
     fn background_audio_policy_round_trips_and_respects_manual_mute_and_lock() {

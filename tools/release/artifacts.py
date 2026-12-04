@@ -80,6 +80,7 @@ def release_environment(target=None):
             flags.append(f'--remap-path-prefix={spelling}={replacement}')
     flags.extend(['-C', 'debuginfo=0', '-C', 'strip=symbols'])
     if target and target.endswith('-msvc'):
+        environment['RUSTTERM_WINDOWS_PORTABLE_RELEASE'] = '1'
         flags.extend(['-C', 'target-feature=+crt-static', '-C', 'link-arg=/PDBALTPATH:rustterm.pdb'])
     else:
         # Native codecs can emit __FILE__ independently of rustc.

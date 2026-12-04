@@ -3,7 +3,37 @@ use crate::app::interaction::PromptPermit;
 use crate::app::local_picker::{self, Purpose};
 use std::io;
 
-pub(super) type TransferJob = (Direction, PathBuf, String, String);
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LocalTarget {
+    Ready(PathBuf),
+    NeedsName { directory: PathBuf, is_dir: bool },
+}
+
+pub(super) struct TransferJob {
+    pub(super) direction: Direction,
+    pub(super) local: LocalTarget,
+    pub(super) remote: String,
+    pub(super) name: String,
+}
+
+impl TransferJob {
+    fn download(entry: SftpEntry, local: LocalTarget) -> Self {
+        Self {
+            direction: Direction::Download,
+            local,
+            remote: entry.path,
+            name: entry.name,
+        }
+    }
+
+    pub(super) fn needs_name(directory: PathBuf, entry: SftpEntry) -> Self {
+        let local = LocalTarget::NeedsName {
+            directory,
+            is_dir: entry.is_dir,
+        };
+        Self::download(entry, local)
+    }
+}
 
 enum TransferRequest {
     UploadTo(String),
@@ -46,34 +76,27 @@ impl TransferRequest {
                         .filter(|name| valid_remote_name(name))
                         .ok_or(i18n_key::TERMINAL_A_SELECTED_FILE_HAS_AN_UNSUPPORTED_NAME_RENAME_IT_AND)?
                         .to_owned();
-                    Ok((Direction::Upload, local, remote_join(&directory, &name), name))
+                    Ok(TransferJob {direction: Direction::Upload, local: LocalTarget::Ready(local), remote:remote_join(&directory, &name), name})
                 }).collect()
             }
             (Self::SaveAs(entry), [local]) => {
                 let name = local
                     .file_name()
                     .ok_or(i18n_key::COMMON_COULD_NOT_OPEN_THE_FILE_PICKER_PLEASE_TRY_AGAIN)?;
-                Ok(vec![(
-                    Direction::Download,
-                    local.clone(),
-                    entry.path,
-                    name.to_string_lossy().into_owned(),
-                )])
+                Ok(vec![TransferJob {
+                    direction: Direction::Download,
+                    local: LocalTarget::Ready(local.clone()),
+                    remote: entry.path,
+                    name: name.to_string_lossy().into_owned(),
+                }])
             }
-            (Self::DownloadInto(entries), [directory]) => entries
+            (Self::DownloadInto(entries), [directory]) => Ok(entries
                 .into_iter()
-                .map(|entry| {
-                    let target = local_transfer_path(directory, &entry.name).map_err(|_| {
-                        i18n_key::CONNECTIONS_A_DIRECTORY_ENTRY_CONTAINS_A_PATH_SEPARATOR_OR_A_SPECIAL
-                    })?;
-                    Ok((
-                        Direction::Download,
-                        target,
-                        entry.path,
-                        entry.name,
-                    ))
+                .map(|entry| match local_transfer_path(directory, &entry.name) {
+                    Ok(path) => TransferJob::download(entry, LocalTarget::Ready(path)),
+                    Err(_) => TransferJob::needs_name(directory.clone(), entry),
                 })
-                .collect(),
+                .collect()),
             _ => Err(i18n_key::COMMON_COULD_NOT_OPEN_THE_FILE_PICKER_PLEASE_TRY_AGAIN.into()),
         }
     }
@@ -173,6 +196,136 @@ impl FileTransferView {
         self.pick_transfer(TransferRequest::download(entries), window, cx);
     }
 
+    pub(super) fn edit_download_name(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.unavailable_reason(false).is_some() {
+            return;
+        }
+        let Some(row) = self
+            .transfers
+            .iter()
+            .find(|row| row.id == id && row.waiting_for_name())
+        else {
+            return;
+        };
+        let LocalTarget::NeedsName { is_dir, .. } = row.local else {
+            return;
+        };
+        self.edit_name(
+            NameAction::Download {
+                id,
+                name: row.name.clone(),
+                is_dir,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn skip_download(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.prompt_pending || self.prompts.is_blocked() {
+            return;
+        }
+        if let Some(row) = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.id == id && row.waiting_for_name())
+        {
+            row.progress.state = SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+            if self.editor.as_ref().is_some_and(|editor| matches!(editor.action, NameAction::Download {id: editing, ..} if editing == id)) {
+                self.editor = None;
+            }
+            self.publish_deferred_downloads();
+            self.refresh_completed_uploads(cx);
+            cx.emit(FileTransferEvent::Updated);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_download_name(
+        &mut self,
+        id: usize,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self
+            .transfers
+            .iter()
+            .find(|row| row.id == id && row.waiting_for_name())
+        else {
+            self.cancel_name(window, cx);
+            return;
+        };
+        let LocalTarget::NeedsName { directory, .. } = &row.local else {
+            return;
+        };
+        let Ok(path) = local_transfer_path(directory, name) else {
+            self.error = Some(i18n_key::SFTP_INVALID_LOCAL_NAME.into());
+            cx.notify();
+            return;
+        };
+        let policy = row.policy;
+        if policy != SftpConflictPolicy::Overwrite {
+            self.queue_named_download(id, path, policy, cx);
+            self.focus(window, cx);
+            return;
+        }
+        let Some(permit) = self.prompts.acquire() else {
+            return;
+        };
+        self.prompt_pending = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = save_policy(path.clone(), &permit, cx).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let valid = permit.is_valid();
+                drop(permit);
+                this.prompt_pending = false;
+                if valid && !this.closed && this.client.is_connected() {
+                    match result {
+                        Ok(Some(policy)) => {
+                            this.queue_named_download(id, path, policy, cx);
+                            this.focus(window, cx);
+                        }
+                        Err(error) => this.error = Some(error),
+                        Ok(None) => {}
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn queue_named_download(
+        &mut self,
+        id: usize,
+        path: PathBuf,
+        policy: SftpConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.id == id && row.waiting_for_name())
+        else {
+            return;
+        };
+        if let Some(name) = path.file_name() {
+            row.name = name.to_string_lossy().into_owned();
+        }
+        row.local = LocalTarget::Ready(path);
+        row.policy = policy;
+        self.editor = None;
+        self.error = None;
+        self.drive_queue(cx);
+    }
+
     fn pick_transfer(
         &mut self,
         request: TransferRequest,
@@ -247,20 +400,24 @@ mod tests {
         assert!(matches!(plan.purpose(), Purpose::SaveFile(name) if name == "source.txt"));
         let jobs = plan.jobs(vec![saved.clone()]).unwrap();
         assert_eq!(
-            (&jobs[0].1, &jobs[0].2, &jobs[0].3),
-            (&saved, &remote_file.path, &String::from("renamed.txt"))
+            (&jobs[0].local, &jobs[0].remote, &jobs[0].name),
+            (
+                &LocalTarget::Ready(saved),
+                &remote_file.path,
+                &String::from("renamed.txt")
+            )
         );
 
         for batch in [vec![remote_dir.clone()], vec![remote_dir, remote_file]] {
             let plan = TransferRequest::download(batch.clone());
             assert!(matches!(plan.purpose(), Purpose::DownloadDirectory));
             let jobs = plan.jobs(vec![folder.clone()]).unwrap();
-            let destinations: Vec<_> = jobs.iter().map(|job| job.1.clone()).collect();
+            let destinations: Vec<_> = jobs.into_iter().map(|job| job.local).collect();
             assert_eq!(
                 destinations,
                 batch
                     .iter()
-                    .map(|entry| folder.join(&entry.name))
+                    .map(|entry| LocalTarget::Ready(folder.join(&entry.name)))
                     .collect::<Vec<_>>()
             );
         }
@@ -268,19 +425,31 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_windows_batch_rejects_a_name_that_can_only_be_saved_under_another_name() {
+    fn windows_batch_downloads_keep_valid_items_and_offer_a_local_name_for_each_incompatible_item()
+    {
         let name = "report:daily.csv";
         let file = entry(name, false);
         let folder = PathBuf::from("destination");
         let batch = TransferRequest::download(vec![entry("log.txt", false), file.clone()]);
-        assert!(batch.jobs(vec![folder.clone()]).is_err());
+        let jobs = batch.jobs(vec![folder.clone()]).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].local, LocalTarget::Ready(folder.join("log.txt")));
+        assert_eq!(
+            jobs[1].local,
+            LocalTarget::NeedsName {
+                directory: folder.clone(),
+                is_dir: false
+            }
+        );
+        assert_eq!(jobs[0].remote, "/remote/log.txt");
+        assert_eq!(jobs[1].remote, "/remote/report:daily.csv");
 
         let renamed = folder.join("daily.csv");
         let jobs = TransferRequest::download(vec![file])
             .jobs(vec![renamed.clone()])
             .unwrap();
-        assert_eq!(jobs[0].1, renamed);
-        assert_eq!(jobs[0].2, "/remote/report:daily.csv");
+        assert_eq!(jobs[0].local, LocalTarget::Ready(renamed));
+        assert_eq!(jobs[0].remote, "/remote/report:daily.csv");
     }
 
     #[test]

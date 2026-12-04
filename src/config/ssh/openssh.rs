@@ -127,46 +127,40 @@ fn include_paths(pattern: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 fn words(line: &str) -> Result<Vec<String>> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for c in line.chars() {
-        if escaped {
-            word.push(c);
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            } else {
-                word.push(c);
-            }
-            continue;
-        }
-        if c == '"' || c == '\'' {
-            quote = Some(c);
-        } else if c == '#' {
+    let line = line.trim_start_matches([' ', '\t']);
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(Vec::new());
+    }
+    let (key, rest) = line.split_at(line.find([' ', '\t', '=']).unwrap_or(line.len()));
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let mut chars = rest.strip_prefix('=').unwrap_or(rest).chars().peekable();
+    let mut words = vec![key.to_owned()];
+    loop {
+        while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+        if matches!(chars.peek(), None | Some('#')) {
             break;
-        } else if c.is_whitespace() || (c == '=' && words.is_empty()) {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-        } else {
-            word.push(c);
         }
-    }
-    if escaped || quote.is_some() {
-        return Err(invalid(
-            i18n_key::CONNECTIONS_UNCLOSED_QUOTE_OR_ESCAPE_IN_SSH_CONFIGURATION,
-        ));
-    }
-    if !word.is_empty() {
+        let mut word = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    let escaped = chars.next_if(|next| {
+                        matches!(next, '\\' | '"' | '\'') || (quote.is_none() && *next == ' ')
+                    });
+                    word.push(escaped.unwrap_or('\\'));
+                }
+                ' ' | '\t' if quote.is_none() => break,
+                '"' | '\'' if quote.is_none() => quote = Some(c),
+                _ if quote == Some(c) => quote = None,
+                _ => word.push(c),
+            }
+        }
+        if quote.is_some() {
+            return Err(invalid(
+                i18n_key::CONNECTIONS_UNCLOSED_QUOTE_OR_ESCAPE_IN_SSH_CONFIGURATION,
+            ));
+        }
         words.push(word);
     }
     Ok(words)
@@ -299,7 +293,7 @@ fn resolve(
     let username = values
         .get("user")
         .cloned()
-        .or_else(|| std::env::var("USER").ok())
+        .or_else(local_username)
         .ok_or_else(|| invalid(i18n_key::CONNECTIONS_SSH_USERNAME_IS_REQUIRED))?;
     let port = values
         .get("port")
@@ -405,6 +399,14 @@ fn resolve(
     config.validate()?;
     Ok(config)
 }
+#[cfg(windows)]
+fn local_username() -> Option<String> {
+    whoami::username().ok()
+}
+#[cfg(not(windows))]
+fn local_username() -> Option<String> {
+    std::env::var("USER").ok()
+}
 fn expand_path(value: &str, home: &Path, host: &str, user: &str, port: u16) -> Result<PathBuf> {
     let value = if let Some(var) = value.strip_prefix('$') {
         std::env::var(var).map_err(|_| {
@@ -455,6 +457,45 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn imports_windows_keys_for_host_and_jump_without_changing_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config");
+        std::fs::write(
+            &config_path,
+            r#"Host target
+    User operator
+    IdentityFile "C:\Team Keys\%r"
+    ProxyJump gateway
+Host gateway
+    User jump
+    IdentityFile = C:\SSH\Team\ Keys\jump#1    # selected key
+"#,
+        )
+        .unwrap();
+        let config = import_openssh(&config_path, "target").unwrap();
+        assert!(
+            matches!(config.auth, AuthMethod::PrivateKey { path, .. } if path == Path::new(r"C:\Team Keys\operator"))
+        );
+        assert_eq!(
+            config.jump_hosts[0].identity_file.as_deref(),
+            Some(Path::new(r"C:\SSH\Team Keys\jump#1"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn omitted_user_imports_the_windows_login() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config");
+        std::fs::write(&path, "Host target\n HostName example.org\n").unwrap();
+        let config = import_openssh(&path, "target").unwrap();
+        assert_eq!(
+            config.username.to_lowercase(),
+            std::env::var("USERNAME").unwrap().to_lowercase()
+        );
+    }
+
+    #[test]
     fn first_matching_host_value_wins_and_negation_applies() {
         let lines="Host prod\n HostName 127.0.0.2\n User operator\nHost * !prod\n Port 2222\nHost *\n Port 22\n IdentityAgent /tmp/agent".lines().map(|line| words(line).map(Directive::Setting)).collect::<Result<Vec<_>>>().unwrap();
         let config = resolve(&lines, "prod", Path::new("/tmp"), &mut Vec::new()).unwrap();
@@ -483,7 +524,7 @@ mod tests {
     #[test]
     fn conditional_include_does_not_escape_host_scope() {
         let directory = tempfile::tempdir().unwrap();
-        let included = directory.path().join("included");
+        let included = directory.path().join("included settings");
         std::fs::write(
             &included,
             "Host *\n User included\nHost elsewhere\n Port 2200\n",
@@ -493,7 +534,7 @@ mod tests {
         std::fs::write(
             &root,
             format!(
-                "Host other\n Include {}\nHost target\n User actual\n Include {}\n Port 2222\n",
+                "Host other\n Include \"{}\"\nHost target\n User actual\n Include \"{}\"\n Port 2222\n",
                 included.display(),
                 included.display()
             ),
@@ -502,6 +543,7 @@ mod tests {
         let config = import_openssh(&root, "target").unwrap();
         assert_eq!(config.username, "actual");
         assert_eq!(config.port, 2222);
+        assert_eq!(import_openssh(&root, "other").unwrap().username, "included");
     }
 
     #[test]

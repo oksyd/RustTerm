@@ -157,15 +157,93 @@ fn portable_installation_rejects_dev_versions_and_modified_executables() {
     assert!(validate_installation(directory.path(), CURRENT_VERSION).is_err());
 }
 
+#[test]
+fn desktop_release_updates_only_when_it_is_the_running_packaged_executable() {
+    let desktop = tempfile::tempdir().unwrap();
+    let executable = desktop.path().join(BINARY);
+    fs::write(&executable, &payload(CURRENT_VERSION)[BINARY]).unwrap();
+    let detect =
+        |running: Option<&Path>| Installation::at_portable_executable(&executable, running);
+    let installation = detect(Some(&executable)).unwrap();
+    assert!(installation.is_portable());
+    assert_eq!(
+        installation.executable(),
+        executable.canonicalize().unwrap()
+    );
+    assert!(detect(None).is_err());
+    let other = desktop.path().join("other.exe");
+    fs::copy(&executable, &other).unwrap();
+    assert!(detect(Some(&other)).is_err());
+    let mut changed = payload(CURRENT_VERSION)[BINARY].clone();
+    changed.push(0);
+    fs::write(&executable, changed).unwrap();
+    assert!(installation.validate().is_err());
+    assert!(validate_installation(desktop.path(), CURRENT_VERSION).is_err());
+}
+
+#[test]
+fn desktop_build_info_from_another_application_is_preserved() {
+    let desktop = tempfile::tempdir().unwrap();
+    let executable = desktop.path().join(BINARY);
+    let marker = desktop.path().join(MANIFEST);
+    fs::write(&executable, &payload(CURRENT_VERSION)[BINARY]).unwrap();
+    let personal = br#"{"project":"other","version":"1"}"#;
+    fs::write(&marker, personal).unwrap();
+    let installation =
+        Installation::at_portable_executable(&executable, Some(&executable)).unwrap();
+    assert!(installation.is_portable());
+    assert_eq!(fs::read(&marker).unwrap(), personal);
+
+    fs::write(&marker, manifest(CURRENT_VERSION, b"different executable")).unwrap();
+    assert!(Installation::at_portable_executable(&executable, Some(&executable)).is_err());
+    write_payload(desktop.path(), CURRENT_VERSION);
+    fs::write(marker, br#"{}"#).unwrap();
+    assert!(Installation::at_portable_executable(&executable, Some(&executable)).is_err());
+}
+
 fn prepared() -> (tempfile::TempDir, Prepared) {
     let root = tempfile::tempdir().unwrap();
     let installed = root.path().join("portable folder 中文");
     let package = root.path().join("new");
     write_payload(&installed, CURRENT_VERSION);
     write_payload(&package, "99.0.0");
-    let marker = validate_installation(&installed, CURRENT_VERSION).unwrap();
+    let marker = super::installed(&installed, CURRENT_VERSION).unwrap();
     let prepared = prepare(&installed, &package, "99.0.0", marker).unwrap();
     (root, prepared)
+}
+
+#[test]
+fn standalone_update_replaces_only_the_executable_and_can_be_rolled_back() {
+    let root = tempfile::tempdir().unwrap();
+    let desktop = root.path().join("Desktop 中文");
+    fs::create_dir(&desktop).unwrap();
+    let before = &payload(CURRENT_VERSION)[BINARY];
+    fs::write(desktop.join(BINARY), before).unwrap();
+    fs::write(desktop.join("README.md"), b"personal notes").unwrap();
+    fs::create_dir(desktop.join("LICENSE")).unwrap();
+    fs::write(desktop.join(MANIFEST), br#"{"project":"unrelated"}"#).unwrap();
+    let package = root.path().join("package");
+    write_payload(&package, "99.0.0");
+
+    let identity = installed(&desktop, CURRENT_VERSION).unwrap();
+    let prepared = prepare(&desktop, &package, "99.0.0", identity).unwrap();
+    let stage = prepared.directory.path();
+    apply(stage).unwrap();
+    assert_eq!(
+        fs::read(desktop.join(BINARY)).unwrap(),
+        payload("99.0.0")[BINARY]
+    );
+    rollback(stage, &plan(stage).unwrap()).unwrap();
+    assert_eq!(fs::read(desktop.join(BINARY)).unwrap(), *before);
+    assert_eq!(
+        fs::read(desktop.join("README.md")).unwrap(),
+        b"personal notes"
+    );
+    assert!(desktop.join("LICENSE").is_dir());
+    assert_eq!(
+        fs::read(desktop.join(MANIFEST)).unwrap(),
+        br#"{"project":"unrelated"}"#
+    );
 }
 
 #[test]
@@ -176,7 +254,7 @@ fn transaction_preserves_user_files_and_restores_every_file_after_failure() {
         let prefix = directory.parent().unwrap();
         fs::write(prefix.join("user-data.txt"), b"keep me").unwrap();
         assert!(
-            apply_with(directory, |index| {
+            apply_with(directory, &plan(directory).unwrap(), |index| {
                 ensure!(index != failed_at, "simulated locked file");
                 Ok(())
             })
@@ -213,6 +291,25 @@ fn interrupted_replacement_recovers_and_tampered_staging_never_changes_installat
 }
 
 #[test]
+fn legacy_update_can_finish_only_the_last_manifest_on_a_matching_bundle() {
+    let (_root, prepared) = prepared();
+    let directory = prepared.directory.path();
+    let prefix = directory.parent().unwrap();
+    let old = fs::read(prefix.join(MANIFEST)).unwrap();
+    assert!(finish_legacy_bundle(directory, "99.0.0").is_err());
+    for name in FILES.iter().copied().filter(|name| *name != MANIFEST) {
+        fs::copy(directory.join("new").join(name), prefix.join(name)).unwrap();
+    }
+    fs::write(prefix.join(MANIFEST), b"my desktop file").unwrap();
+    assert!(finish_legacy_bundle(directory, "99.0.0").is_err());
+    assert_eq!(fs::read(prefix.join(MANIFEST)).unwrap(), b"my desktop file");
+    fs::write(prefix.join(MANIFEST), old).unwrap();
+    assert!(finish_legacy_bundle(directory, "100.0.0").is_err());
+    finish_legacy_bundle(directory, "99.0.0").unwrap();
+    validate_installation(prefix, "99.0.0").unwrap();
+}
+
+#[test]
 fn abandoning_preparation_removes_staging_and_releases_the_lock() {
     let (_root, prepared) = prepared();
     let path = prepared.directory.path().to_path_buf();
@@ -221,6 +318,31 @@ fn abandoning_preparation_removes_staging_and_releases_the_lock() {
     drop(prepared);
     assert!(!path.exists());
     lock(&prefix).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_lock_is_hidden_only_when_created_by_the_updater() {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+    let desktop = tempfile::tempdir().unwrap();
+    let path = desktop.path().join(".rustterm-update.lock");
+    let first = lock(desktop.path()).unwrap();
+    assert_ne!(
+        first.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN,
+        0
+    );
+    assert!(lock(desktop.path()).is_err());
+    drop(first);
+    drop(lock(desktop.path()).unwrap());
+
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"personal file").unwrap();
+    let attributes = fs::metadata(&path).unwrap().file_attributes();
+    drop(lock(desktop.path()).unwrap());
+    assert_eq!(fs::metadata(&path).unwrap().file_attributes(), attributes);
+    assert_eq!(fs::read(&path).unwrap(), b"personal file");
 }
 
 #[test]
@@ -283,7 +405,7 @@ fn failed_post_install_rollback_remains_recoverable() {
         .share_mode(1)
         .open(prefix.join(BINARY))
         .unwrap();
-    assert!(undo(directory).is_err());
+    assert!(rollback(directory, &plan(directory).unwrap()).is_err());
     assert!(directory.join("applying").exists());
     assert!(!directory.join("complete").exists());
     drop(locked);
@@ -295,12 +417,6 @@ fn failed_post_install_rollback_remains_recoverable() {
 #[test]
 #[ignore = "uses the release ZIP produced by the Windows packaging job"]
 fn packaged_helper_updates_on_exit_without_relaunching() -> Result<()> {
-    use std::{
-        process::{Command, Stdio},
-        sync::mpsc,
-        thread,
-    };
-
     let archive =
         PathBuf::from(std::env::var_os("RUSTTERM_TEST_WINDOWS_ZIP").context("Missing test ZIP")?);
     let mut current = release();
@@ -308,19 +424,36 @@ fn packaged_helper_updates_on_exit_without_relaunching() -> Result<()> {
     current.archive.name = format!("rustterm-{CURRENT_VERSION}-windows-x86_64.zip");
     let root = tempfile::tempdir()?;
     let prefix = unpack(&archive, root.path(), &current)?;
-    let user_file = prefix.join("my connections.txt");
-    fs::write(&user_file, b"keep")?;
+    let desktop = root.path().join("Desktop 中文");
+    fs::create_dir(&desktop)?;
+    fs::copy(prefix.join(BINARY), desktop.join(BINARY))?;
+    fs::write(desktop.join("README.md"), b"my desktop notes")?;
     let next = root.path().join("next");
     // This PE fixture can be installed but cannot be launched. A spurious restart
     // would fail, roll back the transaction and fail the checks below.
     write_payload(&next, "99.0.0");
-    let prepared = prepare(
-        &prefix,
-        &next,
-        "99.0.0",
-        validate_installation(&prefix, CURRENT_VERSION)?,
-    )?;
+    for installation in [&desktop, &prefix] {
+        run_packaged_helper(installation, &next)?;
+    }
+    ensure!(fs::read(desktop.join("README.md"))? == b"my desktop notes");
+    ensure!(!desktop.join(MANIFEST).exists());
+    validate_installation(&prefix, "99.0.0")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_packaged_helper(prefix: &Path, next: &Path) -> Result<()> {
+    use std::{
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+    };
+
+    let user_file = prefix.join("my connections.txt");
+    fs::write(&user_file, b"keep")?;
+    let prepared = prepare(prefix, next, "99.0.0", installed(prefix, CURRENT_VERSION)?)?;
     let stage = prepared.directory.path().to_owned();
+    let receipt = super::super::windows::record_handoff(&prepared)?;
     prepared.handoff();
 
     // Keep the installed image running and locked with an idle credential worker.
@@ -361,7 +494,7 @@ fn packaged_helper_updates_on_exit_without_relaunching() -> Result<()> {
             thread::sleep(Duration::from_millis(50));
         }
         ensure!(stage.join("complete").is_file());
-        validate_installation(&prefix, "99.0.0")?;
+        ensure!(hash(&prefix.join(BINARY))? == hash(&next.join(BINARY))?);
         ensure!(fs::read(&user_file)? == b"keep");
         Ok(())
     })();
@@ -369,5 +502,6 @@ fn packaged_helper_updates_on_exit_without_relaunching() -> Result<()> {
     let _ = helper.wait();
     let _ = parent.kill();
     let _ = parent.wait();
+    fs::remove_file(receipt)?;
     result
 }

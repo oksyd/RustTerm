@@ -1,7 +1,11 @@
 use super::{Content, ExportError, ReadError, clipboard_sequence, open_clipboard};
 use std::{
     ptr,
-    sync::{OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -26,6 +30,7 @@ struct Publish {
     sequence: u32,
     content: Content,
     cancelled: CancellationToken,
+    pending: Arc<AtomicBool>,
     reply: mpsc::SyncSender<Result<(), ExportError>>,
 }
 
@@ -80,23 +85,29 @@ impl Publisher {
         cancelled: CancellationToken,
     ) -> Result<(), ExportError> {
         let (reply, result) = mpsc::sync_channel(1);
+        let pending = Arc::new(AtomicBool::new(true));
         self.commands
             .try_send(Publish {
                 sequence,
                 content,
                 cancelled: cancelled.clone(),
+                pending: pending.clone(),
                 reply,
             })
             .map_err(|_| ExportError::Failed)?;
         // SAFETY: wake the owning message thread; no pointers cross through the message.
-        if unsafe { PostMessageW(self.window as HWND, PUBLISH, 0, 0) } == 0 {
+        if unsafe { PostMessageW(self.window as HWND, PUBLISH, 0, 0) } != 0
+            && let Ok(outcome) = result.recv_timeout(TIMEOUT)
+        {
+            return outcome;
+        }
+        if pending.swap(false, Ordering::AcqRel) {
             cancelled.cancel();
             return Err(ExportError::Failed);
         }
-        result.recv_timeout(TIMEOUT).unwrap_or_else(|_| {
-            cancelled.cancel();
-            Err(ExportError::Failed)
-        })
+        // The worker is committing. Its result determines whether the source
+        // files must stay alive for Explorer even if the selection has changed.
+        result.recv().map_err(|_| ExportError::Failed)?
     }
 }
 
@@ -107,14 +118,8 @@ fn run(window: Window, incoming: mpsc::Receiver<Publish>) {
     while unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0 {
         match message.message {
             PUBLISH => {
-                while let Ok(command) = incoming.try_recv() {
-                    let result = write(
-                        &window,
-                        command.sequence,
-                        command.content,
-                        &command.cancelled,
-                        &mut current,
-                    );
+                while let Ok(mut command) = incoming.try_recv() {
+                    let result = write(&window, &mut command, &mut current);
                     if result.is_ok() {
                         current = Some(command.cancelled.clone());
                     } else {
@@ -144,26 +149,28 @@ fn run(window: Window, incoming: mpsc::Receiver<Publish>) {
 
 fn write(
     window: &Window,
-    sequence: u32,
-    content: Content,
-    cancelled: &CancellationToken,
+    command: &mut Publish,
     current: &mut Option<CancellationToken>,
 ) -> Result<(), ExportError> {
     // Prepare all memory before EmptyClipboard so allocation failures cannot
     // erase the user's current copy. Only this message thread writes native data.
-    let buffers = content
-        .0
+    let buffers = std::mem::take(&mut command.content.0)
         .into_iter()
         .map(|(format, bytes)| Buffer::new(&bytes).map(|buffer| (format, buffer)))
         .collect::<Result<Vec<_>, _>>()?;
-    let lock = open_clipboard(window.0, || cancelled.is_cancelled()).map_err(|error| {
+    let _lock = open_clipboard(window.0, || command.cancelled.is_cancelled()).map_err(|error| {
         if error == ReadError::Cancelled {
             ExportError::Changed
         } else {
             ExportError::Failed
         }
     })?;
-    if sequence != clipboard_sequence() {
+    // Claim the commit before emptying the clipboard so a timeout that wins
+    // this race leaves the old selection in place.
+    if command.sequence != clipboard_sequence()
+        || command.cancelled.is_cancelled()
+        || !command.pending.swap(false, Ordering::AcqRel)
+    {
         return Err(ExportError::Changed);
     }
     // SAFETY: this thread has the clipboard open with its own live HWND.
@@ -176,10 +183,8 @@ fn write(
     for (format, buffer) in buffers {
         buffer.publish(format)?;
     }
-    drop(lock);
-    if cancelled.is_cancelled() || unsafe { GetClipboardOwner() } != window.0 {
-        return Err(ExportError::Changed);
-    }
+    // The next owner may copy immediately after this lock is released. The
+    // payload has already been published, independently of later ownership.
     Ok(())
 }
 

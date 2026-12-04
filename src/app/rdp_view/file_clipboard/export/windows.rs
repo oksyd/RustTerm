@@ -1,17 +1,54 @@
-//! Native image publication with one application-wide clipboard message window.
+//! Native clipboard publication with one application-wide message window.
 use super::super::{
-    MAX_CONTENT_BYTES, ReadError, content,
-    windows::{clipboard_sequence, open_clipboard, png_format},
+    MAX_CONTENT_BYTES, MAX_LIST_BYTES, ReadError, content,
+    windows::{clipboard_sequence, open_clipboard, png_format, preferred_effect_format},
 };
 use super::ExportError;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    mem::offset_of,
+    os::windows::ffi::OsStrExt,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 mod worker;
 use tokio_util::sync::CancellationToken;
-use windows_sys::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT};
+use windows_sys::Win32::{
+    System::Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY},
+    UI::Shell::DROPFILES,
+};
 
 pub(crate) struct Content(Vec<(u32, Vec<u8>)>);
 
 impl Content {
+    pub(super) fn files(paths: &[PathBuf]) -> Result<Self, ExportError> {
+        let mut drop_files = vec![0; size_of::<DROPFILES>()];
+        drop_files[..4].copy_from_slice(&(size_of::<DROPFILES>() as u32).to_le_bytes());
+        drop_files[offset_of!(DROPFILES, fWide)] = 1;
+        for path in paths {
+            for unit in path.as_os_str().encode_wide() {
+                if unit == 0 {
+                    return Err(ExportError::Invalid);
+                }
+                // Reserve room for this unit, the path terminator and the list terminator.
+                if drop_files.len() > MAX_LIST_BYTES - 6 {
+                    return Err(ExportError::TooLarge);
+                }
+                drop_files.extend_from_slice(&unit.to_le_bytes());
+            }
+            drop_files.extend_from_slice(&[0, 0]);
+        }
+        drop_files.extend_from_slice(&[0, 0]);
+        let effect = preferred_effect_format();
+        if effect == 0 {
+            return Err(ExportError::Failed);
+        }
+        // Publish the file list last so a failed publication cannot expose staging paths.
+        Ok(Self(vec![
+            (effect, DROPEFFECT_COPY.to_le_bytes().to_vec()),
+            (u32::from(CF_HDROP), drop_files),
+        ]))
+    }
+
     pub(super) fn prepare(content: &rustrdp::ClipboardContent) -> Result<Self, ExportError> {
         if content.len() > MAX_CONTENT_BYTES {
             return Err(ExportError::TooLarge);

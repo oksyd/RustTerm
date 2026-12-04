@@ -1,4 +1,4 @@
-//! X11 visibility is observed on a separate connection; rendering only reads an atomic.
+//! Windows and X11 report minimize/restore events; rendering only reads an atomic.
 //! Wayland deliberately stays visible here and relies on compositor frame callbacks.
 
 use std::sync::{
@@ -6,6 +6,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::watch;
+
+#[cfg(windows)]
+mod windows;
 
 struct State {
     visible: AtomicBool,
@@ -22,7 +25,7 @@ impl State {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     fn set_visible(&self, visible: bool) {
         if self.visible.swap(visible, Ordering::AcqRel) != visible {
             self.changes.send_replace(visible);
@@ -50,6 +53,12 @@ pub struct WindowVisibility {
 impl WindowVisibility {
     pub fn new(_window: &gpui::Window) -> Self {
         let state = Arc::new(State::new());
+        // GPUI's synthetic test windows have no native handle. Native tests
+        // exercise the same observer on real top-level HWNDs.
+        #[cfg(all(windows, not(test)))]
+        if let Some(hwnd) = super::window_controls::native_handle(_window) {
+            windows::observe(hwnd, &state);
+        }
         #[cfg(target_os = "linux")]
         if gpui::guess_compositor() == "X11" {
             let worker_state = state.clone();
@@ -68,8 +77,8 @@ impl WindowVisibility {
         }
     }
 
-    /// False means X11 explicitly reports this window unmapped or hidden.
-    /// Unsupported backends and observation errors return true, not a guessed state.
+    /// False when the platform reports that this window is minimized or hidden.
+    /// Unsupported backends and observation failures default to visible.
     pub fn is_visible(&self) -> bool {
         self.monitor.state.visible.load(Ordering::Acquire)
     }

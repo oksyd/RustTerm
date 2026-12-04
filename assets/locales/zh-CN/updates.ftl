@@ -34,4 +34,4 @@ updates-busy-exit = 正在完成更新，RustTerm 随后会自动退出。
 updates-save-before-restart = 请先保存或放弃设置修改，再重启应用。
 updates-restart-help = 重启将关闭运行中的会话，并使用正常退出时的确认流程。
 
-updates-windows-portable = 将官方 Windows ZIP 完整解压到可写目录，即可使用应用内更新。
+updates-windows-portable = 从官方 Windows ZIP 中取出 rustterm.exe，放在桌面等可写目录运行，即可使用应用内更新。

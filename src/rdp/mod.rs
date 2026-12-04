@@ -4,20 +4,23 @@ use crate::i18n::messages as i18n_key;
 
 #[cfg(target_os = "linux")]
 mod audio;
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[path = "audio/windows.rs"]
+mod audio;
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported/audio.rs"]
 mod audio;
 mod commands;
 mod connection_error;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod downloads;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported/downloads.rs"]
 mod downloads;
 mod file_transfer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod files;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported/files.rs"]
 mod files;
 mod frames;

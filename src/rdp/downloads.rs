@@ -4,15 +4,21 @@ use super::{RdpError, Result};
 use rustrdp::{ClipboardFile, ClipboardFileRequest, MAX_CLIPBOARD_FILES};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::File,
     io::{self, Write},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(target_os = "linux")]
+#[path = "downloads/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "downloads/windows.rs"]
+mod platform;
 
 const CHUNK_BYTES: u32 = 256 * 1024;
 const WRITE_BYTES: usize = 64 * 1024;
@@ -206,11 +212,12 @@ impl Drop for Downloads {
 }
 
 struct Staging {
+    // Windows must close all descendants before TempDir removes the directory.
+    file: Option<File>,
+    root: platform::Directory,
     directory: TempDir,
-    root: File,
     files: Vec<ClipboardFile>,
     paths: Vec<PathBuf>,
-    file: Option<File>,
     index: usize,
     offset: u64,
     received: u64,
@@ -225,28 +232,18 @@ impl Staging {
     ) -> Result<Self> {
         check_cancelled(&cancel)?;
         validate_metadata(&files)?;
-        let directory = tempfile::Builder::new()
-            .prefix("download-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)
-            .map_err(file_error)?;
-        let space = rustix::fs::statvfs(directory.path()).map_err(|_| RdpError::FileDownload)?;
-        let block = space.f_frsize.max(1);
-        let available = u128::from(space.f_bavail) * u128::from(block);
-        let required: u128 = files
-            .iter()
-            .map(|file| u128::from(file.size).div_ceil(u128::from(block)) * u128::from(block))
-            .sum();
-        if required > available {
-            return Err(RdpError::FileSpace);
-        }
-        let root = File::open(directory.path()).map_err(file_error)?;
+        let (directory, root) = platform::prepare_root(parent, &files)?;
+        let files_path = platform::files_path(directory.path());
         let paths = files
             .iter()
-            .map(|file| file.name.split('\\').next().unwrap())
+            .map(|file| {
+                file.name
+                    .split_once('\\')
+                    .map_or(file.name.as_str(), |(root, _)| root)
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|name| directory.path().join(name))
+            .map(|name| files_path.join(name))
             .collect();
         let mut staging = Self {
             directory,
@@ -271,23 +268,11 @@ impl Staging {
             let leaf = parts.pop().ok_or(RdpError::FileSelection)?;
             if description.directory {
                 parts.push(leaf);
-                create_directory(&self.root, &parts)?;
+                self.root.create_dir(&parts)?;
                 self.index += 1;
                 continue;
             }
-            let parent = create_directory(&self.root, &parts)?;
-            let file: File = rustix::fs::openat(
-                &parent,
-                leaf,
-                rustix::fs::OFlags::WRONLY
-                    | rustix::fs::OFlags::CLOEXEC
-                    | rustix::fs::OFlags::CREATE
-                    | rustix::fs::OFlags::EXCL
-                    | rustix::fs::OFlags::NOFOLLOW,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-            )
-            .map_err(|error| file_error(error.into()))?
-            .into();
+            let file = self.root.create_file(&parts, leaf)?;
             if description.size != 0 {
                 self.file = Some(file);
                 return Ok(());
@@ -310,8 +295,8 @@ impl Staging {
     fn validate_response(&self, request: &ClipboardFileRequest, length: usize) -> Result<()> {
         check_cancelled(&self.cancel)?;
         if self.request() != Some((request.index, request.offset, request.length))
-            || length != request.length as usize
-            || length > CHUNK_BYTES as usize
+            || length == 0
+            || length > request.length as usize
         {
             return Err(RdpError::FileDownload);
         }
@@ -344,28 +329,6 @@ impl Staging {
     }
 }
 
-fn create_directory(root: &File, parts: &[&str]) -> Result<File> {
-    let mut parent = root.try_clone().map_err(file_error)?;
-    for part in parts {
-        match rustix::fs::mkdirat(&parent, *part, rustix::fs::Mode::RWXU) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(error) => return Err(file_error(error.into())),
-        }
-        parent = rustix::fs::openat(
-            &parent,
-            *part,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| file_error(error.into()))?
-        .into();
-    }
-    Ok(parent)
-}
-
 fn validate_metadata(files: &[ClipboardFile]) -> Result<u64> {
     if files.is_empty() || files.len() > MAX_CLIPBOARD_FILES {
         return Err(RdpError::FileSelection);
@@ -381,13 +344,10 @@ fn validate_metadata(files: &[ClipboardFile]) -> Result<u64> {
             return Err(RdpError::FileSelection);
         }
         for part in file.name.split('\\') {
-            if part.is_empty()
-                || part.len() > 255
-                || matches!(part, "." | "..")
-                || part.ends_with([' ', '.'])
-                || part
-                    .chars()
-                    .any(|ch| ch.is_control() || "<>:\"/|?*".contains(ch))
+            if !crate::windows_filename::valid_component(part)
+                || part.chars().any(char::is_control)
+                || (cfg!(target_os = "linux") && part.len() > 255)
+                || part.encode_utf16().count() > 255
             {
                 return Err(RdpError::FileSelection);
             }
@@ -437,7 +397,10 @@ fn check_cancelled(cancel: &CancellationToken) -> Result<()> {
 }
 
 fn file_error(error: io::Error) -> RdpError {
-    if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) {
         RdpError::FileSpace
     } else {
         RdpError::FileDownload
@@ -447,6 +410,9 @@ fn file_error(error: io::Error) -> RdpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn clipboard_staging_uses_the_selected_private_cache() {
@@ -454,6 +420,7 @@ mod tests {
         let cache = directory.path().join("profile/cache");
         let staging = cache_directory(Some(&cache)).unwrap();
         assert_eq!(staging, cache.join("rdp-clipboard"));
+        #[cfg(unix)]
         for path in [&cache, &staging] {
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -462,8 +429,11 @@ mod tests {
         }
         assert!(cache_directory(None).is_err());
         assert!(cache_directory(Some(Path::new("relative"))).is_err());
-        fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(cache_directory(Some(&cache)).is_err());
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(cache_directory(Some(&cache)).is_err());
+        }
     }
 
     fn description(name: &str, size: u64) -> ClipboardFile {
@@ -472,6 +442,84 @@ mod tests {
             name: name.into(),
             size,
         }
+    }
+
+    #[tokio::test]
+    async fn remote_file_offer_becomes_pasteable_after_the_last_chunk() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut downloads = Downloads::new(Some(cache.path().join("cache")));
+        downloads
+            .begin(
+                9,
+                vec![description("资料\\报告.txt", 4), description("空.txt", 0)],
+            )
+            .unwrap();
+        let pending = downloads.next().await.unwrap();
+        assert_eq!(
+            (
+                pending.offer_id,
+                pending.bytes_received,
+                pending.total_bytes
+            ),
+            (9, 0, 4)
+        );
+        let Next::Request {
+            index,
+            offset,
+            length,
+        } = pending.result.unwrap()
+        else {
+            panic!("nonempty file must be requested before publication")
+        };
+        assert_eq!((index, offset, length), (0, 0, 4));
+        downloads
+            .accept(
+                ClipboardFileRequest {
+                    id: 1,
+                    offer_id: 9,
+                    index,
+                    offset,
+                    length,
+                },
+                b"da".to_vec(),
+            )
+            .unwrap();
+        let partial = downloads.next().await.unwrap();
+        assert_eq!(partial.bytes_received, 2);
+        let Next::Request {
+            index,
+            offset,
+            length,
+        } = partial.result.unwrap()
+        else {
+            panic!("a short range must continue from the first unread byte")
+        };
+        assert_eq!((index, offset, length), (0, 2, 2));
+        downloads
+            .accept(
+                ClipboardFileRequest {
+                    id: 2,
+                    offer_id: 9,
+                    index,
+                    offset,
+                    length,
+                },
+                b"ta".to_vec(),
+            )
+            .unwrap();
+        let complete = downloads.next().await.unwrap();
+        assert_eq!(complete.bytes_received, 4);
+        let Next::Ready { directory, paths } = complete.result.unwrap() else {
+            panic!("expected completed files")
+        };
+        drop(downloads);
+        let root = platform::files_path(directory.path());
+        assert_eq!(paths, [root.join("空.txt"), root.join("资料")]);
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"");
+        assert_eq!(fs::read(paths[1].join("报告.txt")).unwrap(), b"data");
+        let path = directory.path().to_owned();
+        drop(directory);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -495,7 +543,10 @@ mod tests {
         let request = request(&staging);
         staging = staging.write(request, b"abc".to_vec()).unwrap();
         assert!(staging.request().is_none());
-        assert_eq!(staging.paths, vec![staging.directory.path().join("tree")]);
+        assert_eq!(
+            staging.paths,
+            vec![platform::files_path(staging.directory.path()).join("tree")]
+        );
         assert_eq!(
             fs::read(staging.paths[0].join("nested/data")).unwrap(),
             b"abc"
@@ -540,6 +591,7 @@ mod tests {
         )
         .unwrap();
         let directory = staging.directory.path().to_owned();
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
             0o700
@@ -551,6 +603,7 @@ mod tests {
         assert_eq!(staging.received, 4);
         assert_eq!(fs::read(&staging.paths[0]).unwrap(), b"");
         assert_eq!(fs::read(&staging.paths[1]).unwrap(), b"test");
+        #[cfg(unix)]
         for path in &staging.paths {
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -572,6 +625,8 @@ mod tests {
             "folder\\..\\file",
             "nul\0name",
             "line\nname",
+            "folder\\NUL.txt",
+            "COM¹.bin",
         ] {
             assert_eq!(
                 validate_metadata(&[description(name, 0)]),
@@ -597,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_must_match_the_exact_outstanding_bounded_range() {
+    fn responses_must_make_progress_within_the_outstanding_range() {
         let parent = tempfile::tempdir().unwrap();
         let staging = Staging::prepare(
             parent.path(),
@@ -608,7 +663,7 @@ mod tests {
         let requested = request(&staging);
         assert_eq!(requested.length, CHUNK_BYTES);
         assert_eq!(
-            staging.validate_response(&requested, CHUNK_BYTES as usize - 1),
+            staging.validate_response(&requested, 0),
             Err(RdpError::FileDownload)
         );
         assert_eq!(
@@ -667,7 +722,7 @@ mod tests {
         ));
         assert!(!directory.exists());
         assert_eq!(
-            file_error(io::Error::from_raw_os_error(libc::ENOSPC)),
+            file_error(io::ErrorKind::StorageFull.into()),
             RdpError::FileSpace
         );
     }

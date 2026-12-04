@@ -22,11 +22,19 @@ const INSTALLER: &str = include_str!("installer/install.py");
 #[derive(Clone, Debug)]
 pub struct Installation {
     prefix: PathBuf,
-    manifest_sha256: [u8; 32],
-    debian: bool,
-    portable: bool,
+    kind: InstallKind,
     pending: Arc<Mutex<Option<super::portable::Prepared>>>,
 }
+
+#[derive(Clone, Copy, Debug)]
+enum InstallKind {
+    Linux {
+        manifest_sha256: [u8; 32],
+        debian: bool,
+    },
+    Portable(super::portable::Installed),
+}
+
 impl Installation {
     pub fn current() -> Result<Self> {
         Self::at_executable(&std::env::current_exe()?)
@@ -34,7 +42,11 @@ impl Installation {
 
     pub fn at_executable(executable: &Path) -> Result<Self> {
         if cfg!(all(windows, target_arch = "x86_64")) {
-            return Self::at_portable_executable(executable);
+            let packaged_exe =
+                matches!(option_env!("RUSTTERM_WINDOWS_PORTABLE_RELEASE"), Some("1"))
+                    .then(std::env::current_exe)
+                    .transpose()?;
+            return Self::at_portable_executable(executable, packaged_exe.as_deref());
         }
         ensure!(
             cfg!(all(target_os = "linux", target_arch = "x86_64")),
@@ -66,9 +78,10 @@ impl Installation {
         }
         let installation = Self {
             prefix,
-            manifest_sha256: Sha256::digest(&marker).into(),
-            debian: manifest["installation"] == "deb",
-            portable: false,
+            kind: InstallKind::Linux {
+                manifest_sha256: Sha256::digest(&marker).into(),
+                debian: manifest["installation"] == "deb",
+            },
             pending: Arc::default(),
         };
         installation.validate()?;
@@ -76,47 +89,60 @@ impl Installation {
     }
 
     pub fn executable(&self) -> PathBuf {
-        self.prefix.join(if self.portable {
-            "rustterm.exe"
+        self.prefix.join(if self.is_portable() {
+            super::portable::BINARY
         } else {
             "bin/rustterm"
         })
     }
 
     pub fn is_debian(&self) -> bool {
-        self.debian
+        matches!(self.kind, InstallKind::Linux { debian: true, .. })
     }
 
     pub fn is_portable(&self) -> bool {
-        self.portable
+        matches!(self.kind, InstallKind::Portable(_))
     }
 
-    fn at_portable_executable(executable: &Path) -> Result<Self> {
+    pub(super) fn at_portable_executable(
+        executable: &Path,
+        packaged_exe: Option<&Path>,
+    ) -> Result<Self> {
         ensure!(
             executable.is_absolute()
                 && executable
                     .file_name()
-                    .is_some_and(|name| name == "rustterm.exe"),
+                    .is_some_and(|name| name.eq_ignore_ascii_case(super::portable::BINARY)),
             "Not a portable RustTerm executable"
         );
         let prefix = executable
             .parent()
             .context("No executable directory")?
             .canonicalize()?;
-        let manifest_sha256 = super::portable::validate_installation(&prefix, CURRENT_VERSION)?;
+        let installed = match packaged_exe {
+            Some(running)
+                if prefix.join(super::portable::BINARY).canonicalize()?
+                    == running.canonicalize()? =>
+            {
+                super::portable::installed(&prefix, CURRENT_VERSION)?
+            }
+            _ => super::portable::Installed::Bundled(super::portable::validate_installation(
+                &prefix,
+                CURRENT_VERSION,
+            )?),
+        };
         Ok(Self {
             prefix,
-            manifest_sha256,
-            debian: false,
-            portable: true,
+            kind: InstallKind::Portable(installed),
             pending: Arc::default(),
         })
     }
 
     pub(super) fn prepare_portable(&self, package: &Path, version: &str) -> Result<()> {
-        self.validate()?;
-        let prepared =
-            super::portable::prepare(&self.prefix, package, version, self.manifest_sha256)?;
+        let InstallKind::Portable(installed) = self.kind else {
+            bail!("A portable update requires a Windows installation");
+        };
+        let prepared = super::portable::prepare(&self.prefix, package, version, installed)?;
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(prepared);
         Ok(())
     }
@@ -148,9 +174,7 @@ impl Installation {
             );
             return Ok(());
         };
-        if let Err(error) =
-            super::windows::launch_directory(prepared.directory.path(), restart_args)
-        {
+        if let Err(error) = super::windows::launch(&prepared, restart_args) {
             *pending = Some(prepared);
             return Err(error);
         }
@@ -160,14 +184,19 @@ impl Installation {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        if self.portable {
-            ensure!(
-                super::portable::validate_installation(&self.prefix, CURRENT_VERSION)?
-                    == self.manifest_sha256,
-                "The installed version changed. Restart RustTerm before updating again."
-            );
-            return Ok(());
-        }
+        let (manifest_sha256, debian) = match self.kind {
+            InstallKind::Portable(installed) => {
+                ensure!(
+                    super::portable::installed(&self.prefix, CURRENT_VERSION)? == installed,
+                    "The installed version changed. Restart RustTerm before updating again."
+                );
+                return Ok(());
+            }
+            InstallKind::Linux {
+                manifest_sha256,
+                debian,
+            } => (manifest_sha256, debian),
+        };
         ensure!(self.prefix != Path::new("/"), "Invalid installation prefix");
         let marker = self.prefix.join(MANIFEST);
         ensure!(
@@ -176,12 +205,12 @@ impl Installation {
         );
         let marker = read_bounded(File::open(marker)?, 16384)?;
         ensure!(
-            <[u8; 32]>::from(Sha256::digest(&marker)) == self.manifest_sha256,
+            <[u8; 32]>::from(Sha256::digest(&marker)) == manifest_sha256,
             "The installed version changed. Restart RustTerm before updating again."
         );
         let manifest: serde_json::Value = serde_json::from_slice(&marker)?;
         ensure!(
-            (manifest["installation"] == "deb") == self.debian,
+            (manifest["installation"] == "deb") == debian,
             "The installation method changed. Restart RustTerm before updating."
         );
         ensure!(
@@ -199,7 +228,7 @@ impl Installation {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if self.debian {
+            if debian {
                 ensure!(
                     self.prefix == Path::new("/usr"),
                     "Debian packages must be installed by APT under /usr"
@@ -228,10 +257,13 @@ impl Installation {
     }
 
     pub(super) fn install(&self, package: &Path) -> Result<()> {
-        ensure!(
-            !self.debian,
-            "Debian installations must be updated through APT"
-        );
+        let InstallKind::Linux {
+            manifest_sha256,
+            debian: false,
+        } = self.kind
+        else {
+            bail!("Only a Linux archive installation can be updated with install.py");
+        };
         self.validate()?;
         // Execute our bundled installer, never scripts from a downloaded archive.
         fs::write(package.join("install.py"), INSTALLER)?;
@@ -242,7 +274,7 @@ impl Installation {
             .arg(&self.prefix)
             .arg("--expected-manifest-sha256")
             .arg(
-                self.manifest_sha256
+                manifest_sha256
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>(),

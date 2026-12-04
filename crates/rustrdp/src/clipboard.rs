@@ -68,7 +68,8 @@ pub struct ClipboardFile {
 /// For a `ClipboardFileRequest` event, read exactly `length` bytes from `offset`
 /// and return them using `Session::clipboard_file_contents`, or supply `None`
 /// if the read fails or is cancelled. A `ClipboardFileContents` event carries
-/// the corresponding remote read and its received data. The caller owns I/O
+/// the corresponding remote read and its received data, which can be shorter
+/// than `length`. Resume at `offset + received.len()`. The caller owns I/O
 /// and deadlines; it must eventually complete or cancel every transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipboardFileRequest {
@@ -80,6 +81,6 @@ pub struct ClipboardFileRequest {
     pub index: u32,
     /// Absolute byte offset within the retained file.
     pub offset: u64,
-    /// Required response length, bounded by `MAX_CLIPBOARD_FILE_CHUNK`.
+    /// Requested byte count, bounded by `MAX_CLIPBOARD_FILE_CHUNK`.
     pub length: u32,
 }

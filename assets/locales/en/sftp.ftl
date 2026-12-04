@@ -137,3 +137,8 @@ sftp-transfer-counts = { $files } transferred · { $skipped } skipped
 
 sftp-latest-batch = Latest batch · { $result }
 sftp-waiting-for-directory = Stop following the terminal directory (waiting for the shell to report it)
+
+sftp-local-name = Local name
+sftp-local-name-required = Needs a local name
+sftp-name-download = Rename for download
+sftp-invalid-local-name = Enter a valid filename for this computer.

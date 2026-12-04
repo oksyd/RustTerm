@@ -28,4 +28,6 @@ pub mod redis;
 pub mod session;
 pub mod terminal;
 pub mod update;
+#[cfg(windows)]
+mod windows_directory;
 mod windows_filename;

@@ -182,10 +182,7 @@ impl DockerView {
             .any(|input| input.read(cx).is_composing())
     }
     fn visible(&self) -> bool {
-        self.active
-            && !self.closed
-            && self.window_state.visibility.is_visible()
-            && !self.window_state.is_locked()
+        self.active && !self.closed && self.window_state.content_visible()
     }
     fn interactive(&self, cx: &App) -> bool {
         self.visible() && !self.window_state.prompts.is_busy() && !self.input_composing(cx)
@@ -197,10 +194,15 @@ impl DockerView {
         self.active = active;
         self.poll = None;
         if active {
+            let mut visibility = self.window_state.visibility.subscribe();
             self.tick(cx);
             self.poll = Some(cx.spawn(async move |this, cx| {
                 loop {
-                    Timer::after(Duration::from_millis(250)).await;
+                    let visible = *visibility.borrow();
+                    tokio::select! {
+                        _ = visibility.changed() => {},
+                        _ = Timer::after(Duration::from_millis(250)), if visible => {},
+                    }
                     if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                         break;
                     }

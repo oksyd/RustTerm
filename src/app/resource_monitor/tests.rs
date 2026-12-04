@@ -1,4 +1,18 @@
 use super::*;
+
+#[test]
+fn restoring_a_hidden_window_wakes_its_resource_sampler_without_a_timer() {
+    use futures_util::FutureExt;
+    let interests = Interests::default();
+    let (visible, mut updates) = tokio::sync::watch::channel(false);
+    assert!(interests.changed(&mut updates).now_or_never().is_none());
+    visible.send_replace(true);
+    assert!(interests.changed(&mut updates).now_or_never().is_some());
+    assert!(interests.changed(&mut updates).now_or_never().is_none());
+    visible.send_replace(false);
+    assert!(interests.changed(&mut updates).now_or_never().is_some());
+}
+
 #[test]
 fn shared_interests_pause_only_after_the_last_consumer_stops() {
     let interests = Interests::default();

@@ -196,7 +196,8 @@ impl RdpView {
             || revision != self.clipboard.revision()
             || !self.config.clipboard
             || !self.config.clipboard_files
-            || !file_clipboard::export::files_supported()
+            || !self.clipboard.accepts_remote_data()
+            || !RdpConfig::CAN_RECEIVE_CLIPBOARD_FILES
             || self.closed
             || self.state != State::Connected
         {

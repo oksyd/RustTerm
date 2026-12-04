@@ -53,9 +53,9 @@ For installation without `sudo`, extract the `.tar.gz` and run `./install.sh` (P
 
 An X11 or Wayland desktop, a working graphics driver, and system font libraries are required. Saving passwords requires a Secret Service.
 
-**Windows portable ZIP.** Extract the complete archive to a writable folder and launch `rustterm.exe`. Fresh configurations automatically download and verify new stable releases. RustTerm installs a ready update when you quit. Choose **Restart RustTerm** in **Settings → Updates** to install and reopen immediately. If upgrading from a check-only release, use its in-app updater once, then enable **Automatically download Windows updates**. Your connections and user files are preserved.
+**Windows portable ZIP.** Extract the archive or copy just `rustterm.exe` to a writable folder such as your Desktop. You can turn on **Automatically download Windows updates** in **Settings → Updates**. It is enabled by default for new configurations. RustTerm verifies each download and installs it when you quit. Choose **Restart RustTerm** to apply it immediately.
 
-Windows packages are preview builds. Full desktop runtime validation is pending. In an RDP session, click the remote desktop to send the Windows key to it. Press Ctrl and left Alt, then release both to return keyboard control to Windows. RDP audio and file/folder redirection currently require Linux. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
+Windows packages are preview builds. Full desktop runtime validation is pending. In an RDP session, click the remote desktop to send the Windows key to it. Press Ctrl and left Alt, then release both to return keyboard control to Windows. Remote audio plays through the default Windows output device. Microphone and shared-drive redirection currently require Linux. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
 
 ## User files
 

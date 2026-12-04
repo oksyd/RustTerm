@@ -2,14 +2,16 @@
 
 use super::{RdpError, Result};
 use rustrdp::{ClipboardFile, ClipboardFileRequest, MAX_CLIPBOARD_FILE_CHUNK, MAX_CLIPBOARD_FILES};
-use std::{
-    collections::BTreeSet,
-    fs::{File, Metadata, OpenOptions},
-    io,
-    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
-    path::PathBuf,
-};
+use std::{collections::BTreeSet, fs::File, io, path::PathBuf};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(target_os = "linux")]
+#[path = "files/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "files/windows.rs"]
+mod platform;
+use platform::Stamp;
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -21,27 +23,6 @@ struct Source {
     file: Option<File>,
     description: ClipboardFile,
     stamp: Stamp,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    size: u64,
-    device: u64,
-    inode: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    fn from_metadata(metadata: &Metadata) -> Self {
-        Self {
-            size: metadata.len(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
-    }
 }
 
 impl OpenFiles {
@@ -65,13 +46,7 @@ impl OpenFiles {
             if !valid_name(name) || names.contains(&name.to_lowercase()) {
                 return Err(RdpError::FileSelection);
             }
-            // O_NONBLOCK prevents a selected FIFO from blocking before fstat;
-            // O_NOFOLLOW prevents a final symlink from changing the chosen source.
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-                .map_err(|_| RdpError::FileSelection)?;
+            let file = platform::open(&path)?;
             collect(file, name.to_owned(), &mut sources, &mut names, &cancel)?;
         }
         check_cancelled(&cancel)?;
@@ -115,7 +90,7 @@ impl OpenFiles {
         while copied < data.len() {
             check_cancelled(cancel)?;
             let end = data.len().min(copied + READ_CHUNK);
-            match file.read_at(&mut data[copied..end], request.offset + copied as u64) {
+            match platform::read_at(file, &mut data[copied..end], request.offset + copied as u64) {
                 Ok(0) => return Err(RdpError::FileChanged),
                 Ok(count) => copied += count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -165,39 +140,23 @@ fn collect(
         description,
         stamp,
     });
-    let directory = rustix::fs::Dir::read_from(&file).map_err(|_| RdpError::FileUnavailable)?;
     let mut children = Vec::new();
-    for entry in directory {
+    platform::visit_names(&file, |child| {
         check_cancelled(cancel)?;
-        let entry = entry.map_err(|_| RdpError::FileUnavailable)?;
-        let child = entry
-            .file_name()
-            .to_str()
-            .map_err(|_| RdpError::FileSelection)?;
         if matches!(child, "." | "..") {
-            continue;
+            return Ok(());
         }
         if !valid_name(child) || children.len() >= MAX_CLIPBOARD_FILES - sources.len() {
             return Err(RdpError::FileSelection);
         }
         children.push(child.to_owned());
-    }
+        Ok(())
+    })?;
     children.sort_unstable();
     for child in children {
         check_cancelled(cancel)?;
-        // Relative descriptor traversal cannot follow a replaced directory or symlink.
-        let fd = rustix::fs::openat(
-            &file,
-            child.as_str(),
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::NONBLOCK,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|_| RdpError::FileSelection)?;
         collect(
-            fd.into(),
+            platform::open_child(&file, &child)?,
             format!("{name}\\{child}"),
             sources,
             names,
@@ -240,8 +199,9 @@ fn valid_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    #[cfg(target_os = "linux")]
     use std::{
-        fs,
         fs::FileTimes,
         os::unix::fs::symlink,
         time::{Duration, UNIX_EPOCH},
@@ -285,11 +245,14 @@ mod tests {
             source.read(&request(0, 0, 0), &CancellationToken::new()),
             Err(RdpError::FileUnavailable)
         );
-        symlink(parent.path(), root.join("loop")).unwrap();
-        assert!(matches!(
-            OpenFiles::open(vec![root], CancellationToken::new()),
-            Err(RdpError::FileSelection)
-        ));
+        #[cfg(target_os = "linux")]
+        {
+            symlink(parent.path(), root.join("loop")).unwrap();
+            assert!(matches!(
+                OpenFiles::open(vec![root], CancellationToken::new()),
+                Err(RdpError::FileSelection)
+            ));
+        }
     }
 
     #[test]
@@ -324,6 +287,40 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_offer_keeps_selected_bytes_when_the_path_is_reused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        fs::write(&path, b"old").unwrap();
+        let cancel = CancellationToken::new();
+        let sources = OpenFiles::open(vec![path.clone()], cancel.clone()).unwrap();
+        assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+        fs::rename(&path, directory.path().join("renamed.txt")).unwrap();
+        fs::write(&path, b"new").unwrap();
+        assert_eq!(sources.read(&request(0, 0, 3), &cancel).unwrap(), b"old");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_offer_rejects_directory_junctions_in_a_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let selected = directory.path().join("selected");
+        fs::create_dir(&selected).unwrap();
+        fs::create_dir(directory.path().join("outside")).unwrap();
+        let junction = std::process::Command::new("cmd.exe")
+            .current_dir(&selected)
+            .args(["/D", "/C", "mklink", "/J", "redirect", r"..\outside"])
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        assert!(matches!(
+            OpenFiles::open(vec![selected], CancellationToken::new()),
+            Err(RdpError::FileSelection)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn truncation_and_same_size_modification_reject_a_stale_offer() {
         let directory = tempfile::tempdir().unwrap();
@@ -348,6 +345,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn symlinks_devices_and_ambiguous_names_are_rejected_before_reading() {
         let directory = tempfile::tempdir().unwrap();

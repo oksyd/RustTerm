@@ -15,7 +15,10 @@ pub(crate) fn valid_component(name: &str) -> bool {
         .unwrap_or_default()
         .trim_end_matches(' ')
         .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return false;
     }
     let port = stem
@@ -40,6 +43,8 @@ mod tests {
             "con",
             "PrN.csv",
             "AUX",
+            "CONIN$",
+            "conout$.bin",
             "com1",
             "LPT9.log",
             "COM¹.log",

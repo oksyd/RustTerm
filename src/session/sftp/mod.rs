@@ -110,6 +110,8 @@ pub enum SftpTransferOutcome {
         name: String,
         files: usize,
         skipped: usize,
+        /// Children that require an explicit local basename on this platform.
+        needs_names: Arc<[(PathBuf, SftpEntry)]>,
     },
 }
 
@@ -119,6 +121,7 @@ impl SftpTransferOutcome {
             name,
             files: 1,
             skipped: 0,
+            needs_names: Default::default(),
         }
     }
 
@@ -1902,6 +1905,81 @@ mod tests {
             std::thread::park();
         }
     }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_directory_downloads_copy_valid_children_and_resolve_incompatible_subtrees_separately()
+     {
+        let remote = Arc::new(MemoryRemote::default());
+        remote
+            .directories
+            .lock()
+            .unwrap()
+            .extend(["/logs".into(), "/logs/NUL".into()]);
+        remote.files.lock().unwrap().extend([
+            ("/logs/normal.txt".into(), b"normal".to_vec()),
+            ("/logs/daily:report".into(), b"report".to_vec()),
+            ("/logs/NUL/inner.txt".into(), b"inside".to_vec()),
+        ]);
+        let (client_stream, server_stream) = tokio::io::duplex(8192);
+        let server = tokio::spawn(russh_sftp::server::run(
+            server_stream,
+            TestSftp {
+                remote,
+                listed: false,
+            },
+        ));
+        let raw = RawSftpSession::new(client_stream);
+        let (client, _requests) = SftpClient::new(CancellationToken::new());
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("logs");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("normal.txt"), b"original").unwrap();
+        let download = |local, remote| {
+            workflows::TransferPlan::new(
+                local,
+                remote,
+                false,
+                SftpConflictPolicy::Rename,
+                &client.0,
+            )
+        };
+        raw.init().await.unwrap();
+        let outcome = download(original.clone(), "/logs".into())
+            .run(&raw, &client.0.stop, &running_transfer())
+            .await
+            .unwrap();
+        assert_eq!(outcome.counts(), (1, 0));
+        assert_eq!(
+            std::fs::read(original.join("normal.txt")).unwrap(),
+            b"original"
+        );
+        let actual = dir.path().join("logs (1)");
+        assert_eq!(std::fs::read(actual.join("normal.txt")).unwrap(), b"normal");
+        let SftpTransferOutcome::Transferred { needs_names, .. } = outcome else {
+            panic!("expected a directory download");
+        };
+        assert_eq!(needs_names.len(), 2);
+        for (parent, entry) in needs_names.iter() {
+            assert_eq!(parent, &actual);
+            let (name, relative, bytes) = match entry.path.as_str() {
+                "/logs/NUL" => ("archive", "archive/inner.txt", b"inside".as_slice()),
+                "/logs/daily:report" => ("daily.txt", "daily.txt", b"report".as_slice()),
+                other => panic!("unexpected pending name: {other}"),
+            };
+            let outcome = download(
+                local_transfer_path(parent, name).unwrap(),
+                entry.path.clone(),
+            )
+            .run(&raw, &client.0.stop, &running_transfer())
+            .await
+            .unwrap();
+            assert_eq!(outcome.counts(), (1, 0));
+            assert_eq!(std::fs::read(actual.join(relative)).unwrap(), bytes);
+        }
+        raw.close_session().unwrap();
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn recursive_transfers_resume_confirmed_offsets_and_preserve_conflicts() {
         let remote = Arc::new(MemoryRemote::default());
@@ -2033,7 +2111,8 @@ mod tests {
                     SftpTransferOutcome::Transferred {
                         name: "target".into(),
                         files: 1,
-                        skipped: 1
+                        skipped: 1,
+                        needs_names: Default::default(),
                     }
                 );
             }
@@ -2051,7 +2130,8 @@ mod tests {
                     SftpTransferOutcome::Transferred {
                         name: "more (1).TAR.GZ".into(),
                         files: 1,
-                        skipped: 0
+                        skipped: 0,
+                        needs_names: Default::default(),
                     }
                 );
                 assert_eq!(
@@ -2086,7 +2166,8 @@ mod tests {
                 SftpTransferOutcome::Transferred {
                     name: "download".into(),
                     files: 1,
-                    skipped: 2
+                    skipped: 2,
+                    needs_names: Default::default(),
                 }
             );
             assert_eq!(

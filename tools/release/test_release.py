@@ -369,6 +369,7 @@ class ReleaseTests(unittest.TestCase):
             build.assert_called_once()
             self.assertIn('--locked', build.call_args.args[0])
             self.assertIn('+crt-static', build.call_args.kwargs['env']['CARGO_ENCODED_RUSTFLAGS'])
+            self.assertEqual(build.call_args.kwargs['env'].get('RUSTTERM_WINDOWS_PORTABLE_RELEASE'), '1')
         version = artifacts.package_info()['version']
         archive = options.output / f'rustterm-{version}-windows-x86_64.zip'
         return archive

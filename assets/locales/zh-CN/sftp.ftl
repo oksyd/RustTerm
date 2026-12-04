@@ -113,3 +113,8 @@ sftp-transfer-counts = 已传 { $files } 个文件，跳过 { $skipped } 项
 
 sftp-latest-batch = 最近一批 · { $result }
 sftp-waiting-for-directory = 停止跟随终端目录（正在等待终端报告目录）
+
+sftp-local-name = 本地名称
+sftp-local-name-required = 需要本地名称
+sftp-name-download = 改名后下载
+sftp-invalid-local-name = 请输入此计算机支持的文件名。

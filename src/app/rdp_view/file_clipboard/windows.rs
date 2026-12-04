@@ -1,4 +1,4 @@
-//! Windows image clipboard access; data is copied before releasing the OS lock.
+//! Native file and image selections. Only snapshot data while holding the system clipboard.
 use super::{MAX_CONTENT_BYTES, ReadError, SelectionData, content};
 use std::{
     mem::DropGuard,
@@ -17,13 +17,17 @@ use windows_sys::Win32::{
             IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
         },
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_DIBV5},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP},
     },
+    UI::Shell::CFSTR_PREFERREDDROPEFFECT,
 };
 
-enum NativeImage {
+mod files;
+
+enum NativeData {
     Png(Vec<u8>),
     Dib(Vec<u8>),
+    FileList(Vec<u8>),
 }
 
 pub(super) fn png_format() -> u32 {
@@ -37,31 +41,43 @@ fn available(format: u32) -> bool {
     format != 0 && unsafe { IsClipboardFormatAvailable(format) != 0 }
 }
 
+pub(super) fn preferred_effect_format() -> u32 {
+    static FORMAT: OnceLock<u32> = OnceLock::new();
+    // SAFETY: the Shell format name is a static, terminated UTF-16 string.
+    *FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) })
+}
+
 fn image_formats() -> [u32; 3] {
     [png_format(), u32::from(CF_DIBV5), u32::from(CF_DIB)]
 }
 
-pub(super) fn image_available() -> bool {
-    image_formats().into_iter().any(available)
+pub(super) fn native_available(files: bool) -> bool {
+    (files && available(u32::from(CF_HDROP))) || image_formats().into_iter().any(available)
 }
 
-pub(super) fn read(cancel: Arc<AtomicBool>) -> Result<Option<SelectionData>, ReadError> {
+pub(super) fn read(
+    cancel: Arc<AtomicBool>,
+    files: bool,
+    sequence: u32,
+) -> Result<(Option<SelectionData>, u32), ReadError> {
     check_cancel(&cancel)?;
-    if !image_available() {
-        return Ok(None);
+    if clipboard_sequence() != sequence {
+        return Err(ReadError::Changed);
     }
-    let (image, sequence) = snapshot(&cancel)?;
-    // Decode after closing the system clipboard: large images must not block
-    // other applications' copy/paste. Validate before publishing to RDP.
-    let content = match image {
-        NativeImage::Png(bytes) => content::from_png(bytes)?,
-        NativeImage::Dib(bytes) => content::from_dib(bytes)?,
+    if !native_available(files) {
+        return Ok((None, sequence));
+    }
+    let (data, sequence) = snapshot(&cancel, files, sequence)?;
+    let selection = match data {
+        NativeData::Png(bytes) => SelectionData::Content(content::from_png(bytes)?),
+        NativeData::Dib(bytes) => SelectionData::Content(content::from_dib(bytes)?),
+        NativeData::FileList(bytes) => SelectionData::Files(files::paths(&bytes, &cancel)?),
     };
     check_cancel(&cancel)?;
     if clipboard_sequence() != sequence {
         return Err(ReadError::Changed);
     }
-    Ok(Some(SelectionData::Content(content)))
+    Ok((Some(selection), sequence))
 }
 
 pub(super) fn clipboard_sequence() -> u32 {
@@ -77,21 +93,35 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), ReadError> {
     }
 }
 
-fn snapshot(cancel: &AtomicBool) -> Result<(NativeImage, u32), ReadError> {
-    let sequence = clipboard_sequence();
+fn snapshot(
+    cancel: &AtomicBool,
+    files: bool,
+    sequence: u32,
+) -> Result<(NativeData, u32), ReadError> {
     let _close = open_clipboard(ptr::null_mut(), || cancel.load(Ordering::Relaxed))?;
     if sequence != clipboard_sequence() {
         return Err(ReadError::Changed);
     }
+    if files && available(u32::from(CF_HDROP)) {
+        let effect = preferred_effect_format();
+        if effect == 0 {
+            return Err(ReadError::Failed);
+        }
+        if available(effect) {
+            files::check_copy_effect(&copy_data(effect, 64)?)?;
+        }
+        let bytes = copy_data(u32::from(CF_HDROP), super::MAX_LIST_BYTES)?;
+        return Ok((NativeData::FileList(bytes), clipboard_sequence()));
+    }
     for format in image_formats() {
         if available(format) {
-            match copy_data(format) {
+            match copy_data(format, MAX_CONTENT_BYTES) {
                 // Delayed rendering can update the sequence inside GetClipboardData.
                 Ok(bytes) => {
                     let image = if format == png_format() {
-                        NativeImage::Png(bytes)
+                        NativeData::Png(bytes)
                     } else {
-                        NativeImage::Dib(bytes)
+                        NativeData::Dib(bytes)
                     };
                     return Ok((image, clipboard_sequence()));
                 }
@@ -135,7 +165,7 @@ pub(super) fn open_clipboard(
 }
 
 /// The caller keeps the clipboard open. All supported formats use HGLOBAL.
-fn copy_data(format: u32) -> Result<Vec<u8>, ReadError> {
+fn copy_data(format: u32, limit: usize) -> Result<Vec<u8>, ReadError> {
     // SAFETY: the clipboard is open on this thread. Its data is borrowed from
     // Windows and copied while locked; it is never freed or used after closing.
     unsafe {
@@ -144,7 +174,7 @@ fn copy_data(format: u32) -> Result<Vec<u8>, ReadError> {
             return Err(ReadError::Failed);
         }
         let size = GlobalSize(handle);
-        if size > MAX_CONTENT_BYTES {
+        if size > limit {
             return Err(ReadError::TooLarge);
         }
         if size == 0 {

@@ -13,11 +13,16 @@ use std::{
 include!(concat!(env!("OUT_DIR"), "/windows_release.rs"));
 pub(super) const PREFIX: &str = ".rustterm-update-";
 
+#[cfg(windows)]
+mod cloud;
+
 #[derive(Debug)]
 pub(super) struct Prepared {
     // The transaction core is also compiled on Linux for archive/rollback tests.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) directory: tempfile::TempDir,
+    #[cfg(windows)]
+    pub(super) plan_sha256: [u8; 32],
     _lock: File,
 }
 impl Prepared {
@@ -48,10 +53,10 @@ pub(super) fn regular(path: &Path, directory: bool) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        ensure!(
-            metadata.file_attributes() & 0x400 == 0,
-            "Update paths must not be reparse points"
-        );
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            cloud::require_placeholder(path)?;
+        }
     }
     Ok(())
 }
@@ -67,12 +72,54 @@ pub(super) fn hash(path: &Path) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Installed {
+    Bundled([u8; 32]),
+    Standalone([u8; 32]),
+}
+
+pub(super) fn installed(prefix: &Path, version: &str) -> Result<Installed> {
+    regular(prefix, true)?;
+    match fs::symlink_metadata(prefix.join(MANIFEST)) {
+        Ok(_) => {
+            let (manifest, digest) = read_manifest(prefix)?;
+            // build-info.json is a common filename on a shared desktop. Only a
+            // release-shaped manifest or full ZIP layout claims the sidecars.
+            if manifest.get("binary_sha256").is_some()
+                || (manifest.get("platform").is_some() && manifest.get("variant").is_some())
+                || FILES.iter().all(|name| prefix.join(name).exists())
+            {
+                validate_bundle(prefix, version, &manifest)?;
+                return Ok(Installed::Bundled(digest));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let executable = prefix.join(BINARY);
+    let fingerprint = hash(&executable)?;
+    validate_executable(&executable)?;
+    Ok(Installed::Standalone(fingerprint))
+}
+
 pub(super) fn validate_installation(prefix: &Path, version: &str) -> Result<[u8; 32]> {
     regular(prefix, true)?;
+    let (manifest, digest) = read_manifest(prefix)?;
+    validate_bundle(prefix, version, &manifest)?;
+    Ok(digest)
+}
+
+fn read_manifest(prefix: &Path) -> Result<(serde_json::Value, [u8; 32])> {
     let marker = prefix.join(MANIFEST);
     regular(&marker, false)?;
     let bytes = read_bounded(File::open(&marker)?, 16384)?;
-    let manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok((
+        serde_json::from_slice(&bytes)?,
+        Sha256::digest(bytes).into(),
+    ))
+}
+
+fn validate_bundle(prefix: &Path, version: &str, manifest: &serde_json::Value) -> Result<()> {
     ensure!(
         manifest["platform"] == "windows-x86_64"
             && manifest["variant"] == "release"
@@ -88,7 +135,15 @@ pub(super) fn validate_installation(prefix: &Path, version: &str) -> Result<[u8;
         hash(&prefix.join(BINARY))? == expected,
         "Portable executable checksum failed"
     );
-    let mut executable = File::open(prefix.join(BINARY))?;
+    validate_executable(&prefix.join(BINARY))?;
+    for name in FILES {
+        regular(&prefix.join(name), false)?;
+    }
+    Ok(())
+}
+
+fn validate_executable(path: &Path) -> Result<()> {
+    let mut executable = File::open(path)?;
     let mut header = [0u8; 64];
     executable.read_exact(&mut header)?;
     ensure!(&header[..2] == b"MZ", "Expected a Windows executable");
@@ -104,10 +159,7 @@ pub(super) fn validate_installation(prefix: &Path, version: &str) -> Result<[u8;
         &signature == b"PE\0\0\x64\x86",
         "Expected an x86_64 Windows executable"
     );
-    for name in FILES {
-        regular(&prefix.join(name), false)?;
-    }
-    Ok(Sha256::digest(bytes).into())
+    Ok(())
 }
 
 pub(super) fn unpack(archive: &Path, staging: &Path, release: &Release) -> Result<PathBuf> {
@@ -178,7 +230,14 @@ pub(super) fn lock(prefix: &Path) -> Result<File> {
     if path.try_exists()? {
         regular(&path, false)?;
     }
-    let lock = fs::OpenOptions::new()
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        options.attributes(FILE_ATTRIBUTE_HIDDEN);
+    }
+    let lock = options
         .read(true)
         .write(true)
         .create(true)
@@ -206,11 +265,11 @@ pub(super) fn prepare(
     prefix: &Path,
     package: &Path,
     version: &str,
-    expected: [u8; 32],
+    expected: Installed,
 ) -> Result<Prepared> {
     let lock = lock(prefix)?;
     ensure!(
-        validate_installation(prefix, CURRENT_VERSION)? == expected,
+        installed(prefix, CURRENT_VERSION)? == expected,
         "The installed version changed before updating"
     );
     validate_installation(package, version)?;
@@ -230,15 +289,23 @@ pub(super) fn prepare(
         before: BTreeMap::new(),
         after: BTreeMap::new(),
     };
+    // Keep the complete verified release inside the transaction. Only files
+    // managed by this installation belong in its backup and replacement plan.
     for name in FILES {
-        copy_synced(&prefix.join(name), &backup.join(name))?;
         copy_synced(&package.join(name), &new.join(name))?;
+    }
+    let files = match expected {
+        Installed::Bundled(_) => FILES,
+        Installed::Standalone(_) => &[BINARY],
+    };
+    for name in files {
+        copy_synced(&prefix.join(name), &backup.join(name))?;
         plan.before
             .insert((*name).into(), hash(&backup.join(name))?);
         plan.after.insert((*name).into(), hash(&new.join(name))?);
     }
     ensure!(
-        plan.before[MANIFEST] == expected,
+        installed(&backup, CURRENT_VERSION)? == expected,
         "The installed version changed while preparing the update"
     );
     copy_synced(&backup.join(BINARY), &directory.path().join("helper.exe"))?;
@@ -246,12 +313,41 @@ pub(super) fn prepare(
         .write(true)
         .create_new(true)
         .open(directory.path().join("plan.json"))?;
-    serde_json::to_writer(&mut output, &plan)?;
+    let encoded = serde_json::to_vec(&plan)?;
+    output.write_all(&encoded)?;
     output.sync_all()?;
     Ok(Prepared {
         directory,
+        #[cfg(windows)]
+        plan_sha256: Sha256::digest(encoded).into(),
         _lock: lock,
     })
+}
+
+impl Plan {
+    #[cfg(any(windows, test))]
+    fn files(&self) -> &'static [&'static str] {
+        if self.before.contains_key(MANIFEST) {
+            FILES
+        } else {
+            &[BINARY]
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn verify_files(
+        &self,
+        prefix: &Path,
+        expected: &BTreeMap<String, [u8; 32]>,
+    ) -> Result<()> {
+        for name in self.files() {
+            ensure!(
+                hash(&prefix.join(name))? == expected[*name],
+                "Update file checksum changed"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -269,10 +365,11 @@ pub(super) fn plan(directory: &Path) -> Result<Plan> {
         File::open(directory.join("plan.json"))?,
         16384,
     )?)?;
+    let files = plan.files();
     ensure!(
-        plan.before.len() == FILES.len()
-            && plan.after.len() == FILES.len()
-            && FILES
+        plan.before.len() == files.len()
+            && plan.after.len() == files.len()
+            && files
                 .iter()
                 .all(|name| plan.before.contains_key(*name) && plan.after.contains_key(*name)),
         "Invalid update file list"
@@ -280,15 +377,63 @@ pub(super) fn plan(directory: &Path) -> Result<Plan> {
     Ok(plan)
 }
 
+// Older bundles installed the manifest last and did not record a handoff in
+// the user cache. Once the new image runs, only that manifest can be pending.
 #[cfg(any(windows, test))]
-fn rollback(directory: &Path, plan: &Plan) -> Result<()> {
+pub(super) fn finish_legacy_bundle(directory: &Path, running_version: &str) -> Result<()> {
+    let prefix = directory.parent().context("No installation directory")?;
+    let plan = plan(directory)?;
+    let before = plan.before.get(MANIFEST).context("Not a bundled update")?;
+    let marker = prefix.join(MANIFEST);
+    ensure!(
+        plan.version == running_version && hash(&marker)? == *before,
+        "Unknown legacy update"
+    );
+    let old: serde_json::Value =
+        serde_json::from_slice(&read_bounded(File::open(&marker)?, 16384)?)?;
+    let old_version = old["version"]
+        .as_str()
+        .context("Missing installed version")?;
+    ensure!(
+        validate_installation(&directory.join("backup"), old_version)? == *before,
+        "Unknown installed bundle"
+    );
+    let new = directory.join("new");
+    ensure!(
+        validate_installation(&new, running_version)? == plan.after[MANIFEST],
+        "Unknown staged bundle"
+    );
+    plan.verify_files(&new, &plan.after)?;
+    for name in FILES.iter().copied().filter(|name| *name != MANIFEST) {
+        ensure!(
+            hash(&prefix.join(name))? == plan.after[name],
+            "The new bundle is incomplete"
+        );
+    }
+    let bytes = read_bounded(File::open(new.join(MANIFEST))?, 16384)?;
+    ensure!(
+        Sha256::digest(&bytes)[..] == plan.after[MANIFEST],
+        "Manifest changed"
+    );
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(&bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(marker)?;
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn rollback(directory: &Path, plan: &Plan) -> Result<()> {
     let prefix = directory.parent().context("No installation directory")?;
     // Validate all backups before replacing any destination.
     regular(&directory.join("backup"), true)?;
-    for name in FILES {
+    plan.verify_files(&directory.join("backup"), &plan.before)?;
+    if plan.before.contains_key(MANIFEST) {
+        validate_installation(&directory.join("backup"), CURRENT_VERSION)?;
+        let marker = hash(&prefix.join(MANIFEST))?;
         ensure!(
-            hash(&directory.join("backup").join(name))? == plan.before[*name],
-            "Update backup checksum failed"
+            marker == plan.before[MANIFEST] || marker == plan.after[MANIFEST],
+            "Installed release manifest does not match this update"
         );
     }
     // Rollback can also follow a committed replacement if the new process fails
@@ -297,7 +442,7 @@ fn rollback(directory: &Path, plan: &Plan) -> Result<()> {
     if directory.join("complete").try_exists()? {
         fs::remove_file(directory.join("complete"))?;
     }
-    for name in FILES.iter().rev() {
+    for name in plan.files().iter().rev() {
         let destination = prefix.join(name);
         let current = hash(&destination)?;
         if current == plan.before[*name] {
@@ -321,38 +466,31 @@ fn rollback(directory: &Path, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, test))]
-pub(super) fn apply(directory: &Path) -> Result<()> {
-    apply_with(directory, |_| Ok(()))
-}
-
-#[cfg(windows)]
-pub(super) fn undo(directory: &Path) -> Result<()> {
-    rollback(directory, &plan(directory)?)
+#[cfg(test)]
+fn apply(directory: &Path) -> Result<()> {
+    apply_with(directory, &plan(directory)?, |_| Ok(()))
 }
 
 #[cfg(any(windows, test))]
-fn apply_with(directory: &Path, mut before_replace: impl FnMut(usize) -> Result<()>) -> Result<()> {
-    let plan = plan(directory)?;
+pub(super) fn apply_with(
+    directory: &Path,
+    plan: &Plan,
+    mut before_replace: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
     let prefix = directory.parent().context("No installation directory")?;
     if directory.join("applying").try_exists()? {
-        rollback(directory, &plan)?;
+        rollback(directory, plan)?;
     }
     regular(&directory.join("new"), true)?;
-    for name in FILES {
-        ensure!(
-            hash(&prefix.join(name))? == plan.before[*name],
-            "The installed files changed before replacement"
-        );
-        ensure!(
-            hash(&directory.join("new").join(name))? == plan.after[*name],
-            "Staged update checksum failed"
-        );
+    plan.verify_files(prefix, &plan.before)?;
+    plan.verify_files(&directory.join("new"), &plan.after)?;
+    if plan.before.contains_key(MANIFEST) {
+        validate_installation(prefix, CURRENT_VERSION)?;
     }
     validate_installation(&directory.join("new"), &plan.version)?;
     File::create(directory.join("applying"))?.sync_all()?;
     let replace = (|| -> Result<()> {
-        for (index, name) in FILES.iter().enumerate() {
+        for (index, name) in plan.files().iter().enumerate() {
             before_replace(index)?;
             // Copy instead of consuming the staged payload so an interrupted
             // transaction can be rolled back and retried.
@@ -364,13 +502,13 @@ fn apply_with(directory: &Path, mut before_replace: impl FnMut(usize) -> Result<
             copy_synced(&directory.join("new").join(name), &temporary)?;
             fs::rename(&temporary, prefix.join(name))?;
         }
-        validate_installation(prefix, &plan.version)?;
+        plan.verify_files(prefix, &plan.after)?;
         File::create(directory.join("complete"))?.sync_all()?;
         fs::remove_file(directory.join("applying"))?;
         Ok(())
     })();
     if let Err(error) = replace {
-        rollback(directory, &plan).context(format!("Update failed ({error}); rollback could not finish. Backups are preserved in the update directory"))?;
+        rollback(directory, plan).context(format!("Update failed ({error}); rollback could not finish. Backups are preserved in the update directory"))?;
         return Err(error).context("Update failed; the previous version was restored");
     }
     Ok(())

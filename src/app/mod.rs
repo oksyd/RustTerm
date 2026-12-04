@@ -10,6 +10,8 @@ mod elasticsearch_view;
 mod file_transfer;
 mod forms;
 mod input_capture;
+#[cfg(windows)]
+mod instance_activation;
 mod interaction;
 mod layout;
 mod local_picker;
@@ -28,6 +30,8 @@ mod ui;
 mod updates;
 mod window_controls;
 mod window_frame;
+#[cfg(windows)]
+mod window_placement;
 mod window_visibility;
 mod workspace;
 
@@ -67,6 +71,7 @@ pub struct Startup {
 }
 
 struct Options {
+    activate_existing: bool,
     panes: usize,
     font: Option<String>,
     font_size: Option<f32>,
@@ -81,6 +86,7 @@ impl Options {
 
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>> {
         let mut options = Self {
+            activate_existing: true,
             panes: 1,
             font: None,
             font_size: None,
@@ -90,6 +96,9 @@ impl Options {
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
+            // A shortcut can specify its profile. Other startup arguments must
+            // still be honored or reported, even when their value is the default.
+            options.activate_existing &= arg == "--config-dir";
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
                 "--panes" => {
@@ -178,7 +187,20 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
     let paths = AppPaths::discover(options.config_dir.clone())?;
     context.paths = Some(paths.clone());
     let restart_directory = options.config_dir.as_ref().map(|_| paths.config.clone());
-    let lock = ConfigLock::acquire(&paths.config)?;
+    let lock = ConfigLock::acquire(&paths.config);
+    #[cfg(windows)]
+    let lock = if options.activate_existing
+        && matches!(lock, Err(rustterm::config::ConfigError::AlreadyRunning))
+    {
+        if instance_activation::activate(&paths.config) {
+            return Ok(());
+        }
+        // The original process may have exited while its window was starting.
+        ConfigLock::acquire(&paths.config)
+    } else {
+        lock
+    };
+    let lock = lock?;
     // Load failures also need diagnostics, before a GPUI window exists.
     context.logs_ready = paths.prepare_logs().is_ok();
     let mut config = paths.load_config()?;
@@ -233,6 +255,8 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
         restore,
         exit_update: exit_update.clone(),
     };
+    #[cfg(windows)]
+    let saved_window = rustterm::config::WindowPlacement::load(&paths.state);
     let logs = paths.logs();
     diagnostics::record(&logs, "application-start", 0);
     diagnostics::record(
@@ -282,6 +306,10 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
                     ..Default::default()
                 },
                 |window, cx| {
+                    #[cfg(windows)]
+                    if let Some(placement) = saved_window {
+                        window_placement::restore(placement, window, cx);
+                    }
                     cx.new(|cx| workspace::Workspace::new(config, paths, lock, startup, window, cx))
                 },
             );
@@ -356,6 +384,25 @@ mod tests {
     #[test]
     fn help_needs_no_configuration() {
         assert!(Options::parse(["--help".into()]).unwrap().is_none());
+    }
+    #[test]
+    fn only_an_ordinary_launch_can_activate_an_existing_workspace() {
+        for (args, expected) in [
+            (vec![], true),
+            (vec!["--config-dir", "profile"], true),
+            (vec!["--shell", "cmd.exe"], false),
+            (vec!["--", "/c", "echo hello"], false),
+            (vec!["--panes", "4"], false),
+            (vec!["--panes", "1"], false),
+            (vec!["--"], false),
+            (vec!["--font", "Consolas"], false),
+            (vec!["--font-size", "16"], false),
+        ] {
+            let options = Options::parse(args.iter().copied().map(str::to_owned))
+                .unwrap()
+                .unwrap();
+            assert_eq!(options.activate_existing, expected, "{args:?}");
+        }
     }
     #[test]
     fn shell_arguments_are_not_interpreted() {
