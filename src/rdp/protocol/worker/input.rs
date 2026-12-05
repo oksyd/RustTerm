@@ -31,15 +31,23 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 .await
                 .map_err(|_| RdpError::Disconnected)?;
         }
+        let paste = command
+            .paste_shortcut()
+            .zip(paste)
+            .map(|(shortcut, cancel)| PendingPaste { shortcut, cancel });
         let result = match command {
             RdpCommand::ReceiveFiles { offer_id } => {
-                let Some((id, offered)) = &self.clipboard.remote_files else {
+                let Some(offer) = &self.clipboard.remote_files else {
                     return Ok(Step::Skip);
                 };
-                if *id != offer_id || self.clipboard.download_deadline.is_some() {
+                if offer.id != offer_id || self.clipboard.download_deadline.is_some() {
                     return Ok(Step::Skip);
                 }
-                match self.clipboard.downloads.begin(offer_id, offered.clone()) {
+                match self
+                    .clipboard
+                    .downloads
+                    .begin(offer_id, offer.files.to_vec())
+                {
                     Ok(()) => {
                         self.clipboard.download_deadline = Some(Instant::now() + self.duration);
                         return Ok(Step::Skip);
@@ -59,7 +67,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     .clipboard
                     .remote_files
                     .as_ref()
-                    .is_some_and(|(id, _)| *id == offer_id)
+                    .is_some_and(|offer| offer.id == offer_id)
                 {
                     self.clipboard.downloads.cancel();
                     self.clipboard.download_deadline = None;
@@ -67,21 +75,22 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }
                 self.session.cancel_remote_files(offer_id)
             }
-            RdpCommand::PasteRemote => {
-                let cancel = paste.ok_or(RdpError::Protocol(
+            RdpCommand::PasteRemote(_) => {
+                let paste = paste.ok_or(RdpError::Protocol(
                     "missing remote paste cancellation token",
                 ))?;
-                if self.session.is_active() && !cancel.is_cancelled() {
-                    self.clipboard.queued_paste = Some(cancel.clone());
-                    send_paste(
-                        &mut self.session,
-                        &self.writer,
-                        &self.input_order,
-                        &mut self.clipboard.deliveries,
-                        cancel,
-                        self.clipboard.revision,
-                    )
-                    .await?;
+                // A preceding publication required protocol cleanup. Resume the
+                // same ordered input path used by direct pastes on the input worker.
+                let _order = self.input_order.lock().await;
+                if let Some(batch) = self
+                    .session
+                    .input_controller()
+                    .encode(paste.shortcut.input())?
+                {
+                    self.writer
+                        .sender()
+                        .enqueue_input(batch, false, Some(paste.cancel))
+                        .await?;
                 }
                 return Ok(Step::Skip);
             }
@@ -115,6 +124,23 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         };
         self.command_result(result, command_revision).await
     }
+    pub(super) async fn send_paste(&mut self, paste: PendingPaste, revision: u64) -> Result<()> {
+        let _order = self.input_order.lock().await;
+        // One ordered packet lets cancellation drop the whole shortcut.
+        let mut events = self.session.input(paste.shortcut.input())?;
+        let [Event::Send(packet)] = events.as_mut_slice() else {
+            return Err(RdpError::Protocol("paste input packet count"));
+        };
+        self.clipboard.queued_paste = Some(paste.cancel.clone());
+        send_with_receipt(
+            &self.writer,
+            &mut self.clipboard.deliveries,
+            std::mem::take(packet),
+            Some(paste.cancel),
+            Delivery::Paste { revision },
+        )
+        .await
+    }
     async fn command_result(
         &mut self,
         result: rustrdp::Result<Vec<Event>>,
@@ -133,22 +159,22 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         &mut self,
         revision: u64,
         action: RdpClipboardAction,
-        paste: Option<CancellationToken>,
+        paste: Option<PendingPaste>,
     ) -> Result<Step> {
         let result = match action {
             action @ (RdpClipboardAction::SendText(_)
-            | RdpClipboardAction::PasteText(_)
+            | RdpClipboardAction::PasteText(..)
             | RdpClipboardAction::SendContent(_)
-            | RdpClipboardAction::PasteContent(_)) => {
+            | RdpClipboardAction::PasteContent(..)) => {
                 if !self.begin_publication(revision, &paste).await? {
                     return Ok(Step::Skip);
                 }
                 let result = match action {
-                    RdpClipboardAction::SendText(text) | RdpClipboardAction::PasteText(text) => {
+                    RdpClipboardAction::SendText(text) | RdpClipboardAction::PasteText(text, _) => {
                         self.session.set_clipboard(text)
                     }
                     RdpClipboardAction::SendContent(content)
-                    | RdpClipboardAction::PasteContent(content) => {
+                    | RdpClipboardAction::PasteContent(content, _) => {
                         self.session.set_clipboard_content(content)
                     }
                     _ => Err(rustrdp::Error::Invalid("clipboard publication action")),
@@ -158,7 +184,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }
                 result
             }
-            RdpClipboardAction::SendFiles(paths) | RdpClipboardAction::PasteFiles(paths) => {
+            RdpClipboardAction::SendFiles(paths) | RdpClipboardAction::PasteFiles(paths, _) => {
                 if !self.config.clipboard || !self.config.clipboard_files {
                     notify_rejection(
                         RdpError::ClipboardUnavailable,
@@ -195,7 +221,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         };
         self.command_result(result, Some(revision)).await
     }
-    fn pending_publication(&mut self, revision: u64, paste: Option<CancellationToken>) {
+    fn pending_publication(&mut self, revision: u64, paste: Option<PendingPaste>) {
         self.clipboard.request = Some(ClipboardRequest {
             revision,
             deadline: Instant::now() + self.duration,
@@ -205,9 +231,12 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
     async fn begin_publication(
         &mut self,
         revision: u64,
-        paste: &Option<CancellationToken>,
+        paste: &Option<PendingPaste>,
     ) -> Result<bool> {
-        if paste.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if paste
+            .as_ref()
+            .is_some_and(|paste| paste.cancel.is_cancelled())
+        {
             // Retain the revision until its already admitted cancellation barrier.
             self.pending_publication(revision, paste.clone());
             return Ok(false);

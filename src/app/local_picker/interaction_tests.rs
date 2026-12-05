@@ -1,13 +1,17 @@
 use super::{Purpose, pick};
 use crate::app::ui::prompt::dismiss;
 use futures_util::FutureExt;
-use gpui::{ClipboardItem, TestAppContext, VisualTestContext};
+use gpui::{ClipboardItem, Modifiers, TestAppContext, VisualTestContext};
 use std::path::Path;
 
 fn enter_path(cx: &mut VisualTestContext, path: &Path) {
+    paste_path(cx, path.to_str().unwrap());
+}
+
+fn paste_path(cx: &mut VisualTestContext, text: &str) {
     cx.update(|window, cx| {
         window.activate_window();
-        cx.write_to_clipboard(ClipboardItem::new_string(path.to_str().unwrap().to_owned()));
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
     });
     cx.run_until_parked();
     cx.simulate_keystrokes("ctrl-l");
@@ -21,6 +25,11 @@ fn accept(cx: &mut VisualTestContext) {
     let button = cx.debug_bounds("picker-accept").unwrap();
     cx.simulate_click(button.center(), Default::default());
     cx.run_until_parked();
+}
+
+fn click_row(cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers) {
+    let row = cx.debug_bounds(selector).unwrap();
+    cx.simulate_click(row.center(), modifiers);
 }
 
 #[gpui::test]
@@ -76,6 +85,24 @@ fn entering_a_file_path_selects_it_without_uploading(app: &mut TestAppContext) {
     assert_eq!(answer.now_or_never(), Some(Some(vec![path])));
 }
 
+#[cfg(windows)]
+#[gpui::test]
+fn pasting_an_explorer_copy_as_path_selects_the_file_for_either_upload(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release notes.txt");
+    std::fs::write(&path, "notes").unwrap();
+    let quoted = format!(r#""{}""#, path.display());
+    let cx = app.add_empty_window();
+    for purpose in [Purpose::UploadFiles, Purpose::UploadItems] {
+        let mut answer = std::pin::pin!(cx.update(|w, cx| pick(purpose, "test", w, cx)));
+        cx.run_until_parked();
+        paste_path(cx, &quoted);
+        assert!(answer.as_mut().now_or_never().is_none());
+        accept(cx);
+        assert_eq!(answer.now_or_never(), Some(Some(vec![path.clone()])));
+    }
+}
+
 #[gpui::test]
 fn closing_locations_preserves_a_multiple_file_selection(app: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
@@ -93,6 +120,55 @@ fn closing_locations_preserves_a_multiple_file_selection(app: &mut TestAppContex
     cx.simulate_keystrokes("escape");
     accept(cx);
     assert_eq!(answer.now_or_never(), Some(Some(files.to_vec())));
+}
+
+#[gpui::test]
+fn shift_click_resizes_the_upload_range_from_the_same_row(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|name| directory.path().join(name));
+    for file in [&c, &a, &b] {
+        std::fs::write(file, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadItems, "test", w, cx));
+    cx.run_until_parked();
+    enter_path(cx, directory.path());
+    click_row(cx, "picker-row-0", Modifiers::none());
+    click_row(cx, "picker-row-3", Modifiers::shift());
+    click_row(cx, "picker-row-2", Modifiers::shift());
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![folder, a, b])));
+}
+
+#[gpui::test]
+fn new_folder_resets_the_range_anchor_and_ctrl_shift_adds_to_checked_files(
+    app: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    let prior = directory.path().join("last.txt");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(&prior, "").unwrap();
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| source.join(name));
+    for file in [&a, &b, &c, &d] {
+        std::fs::write(file, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    cx.run_until_parked();
+    enter_path(cx, &prior);
+    enter_path(cx, &source);
+    click_row(cx, "picker-row-3", Modifiers::shift());
+    click_row(cx, "picker-row-0", Modifiers::none());
+    click_row(
+        cx,
+        "picker-row-1",
+        Modifiers::control() | Modifiers::shift(),
+    );
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![a, b, d])));
 }
 
 #[gpui::test]

@@ -53,13 +53,14 @@ rdp-prevent-idle-help = 空闲 30 秒后轻移远端鼠标并立即归位，防�
 rdp-connection-information = 连接信息
 rdp-toolbar-metrics-help = 网络往返延迟和桌面帧率 · 单击查看连接信息
 
-rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。全屏时按 Ctrl+Alt+Home 聚焦连接栏，用 Tab 切换按钮，按 Esc 返回桌面。Ctrl+Alt+End 打开远程 Windows 安全屏幕。Ctrl+V 粘贴剪贴板或选中的文件，Ctrl+Shift+V 强制使用本机剪贴板。
+rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。全屏时按 Ctrl+Alt+Home 聚焦连接栏，用 Tab 切换按钮，按 Esc 返回桌面。Ctrl+Alt+End 打开远程 Windows 安全屏幕。Ctrl+V 粘贴剪贴板或选中的文件。在远程 Linux 终端中，用 Ctrl+Shift+C 复制、Ctrl+Shift+V 粘贴。
 
 rdp-control-release-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+左 Alt 返回本机。右 Alt（AltGr）仍用于输入字符。
 
 rdp-controlling-remote-desktop-ctrl-alt-releases = 正在控制远程桌面 · Ctrl+Alt 释放
 
 rdp-windows-logo-control-status = Win 键发送到远程桌面 · Ctrl+Alt 释放
+rdp-windows-fullscreen-control-status = Win 键和 Alt+Tab 发送到远程桌面 · Ctrl+Alt 释放
 
 rdp-move-connection-bar = 左右拖动连接栏
 rdp-switch-or-move-bar = 单击切换远程桌面，拖动可移动连接栏
@@ -141,6 +142,10 @@ rdp-file-clipboard-is-unavailable-in-this-desktop-session = 当前桌面会话�
 rdp-file-clipboard-is-unavailable-use-send-files-instead = 当前无法读取文件剪贴板，请使用“发送文件或文件夹…”
 
 rdp-file-paste-was-cancelled = 文件粘贴已取消
+
+rdp-file-range-timeout = 等待远程桌面返回文件字节偏移 { $offset } 处的数据超时。
+
+rdp-file-range-unavailable = 远程桌面在文件的字节偏移 { $offset } 处未返回有效数据。
 
 rdp-fit = 适应窗口
 

@@ -35,6 +35,7 @@ enum Incoming {
     VisibilityChanged,
     Progress,
     Download(Option<DownloadCompleted>),
+    ReadRemoteFile(RemoteFileRead),
     DownloadTimedOut,
     ClipboardTimedOut,
     Outputs(Vec<rustrdp::Event>),
@@ -95,11 +96,17 @@ pub(super) struct Clipboard {
     queued_paste: Option<CancellationToken>,
     files: Transfers,
     downloads: Downloads,
-    remote_files: Option<(u64, Vec<rustrdp::ClipboardFile>)>,
+    remote_files: Option<RemoteOffer>,
     download_deadline: Option<Instant>,
     progress: BTreeMap<(bool, u64), RdpEvent>,
     progress_deadline: Option<Instant>,
     deliveries: Deliveries,
+}
+struct RemoteOffer {
+    id: u64,
+    files: Arc<[rustrdp::ClipboardFile]>,
+    requests: mpsc::Receiver<RemoteFileRead>,
+    read: Option<RemoteFileRead>,
 }
 pub(super) struct Media {
     capture: Option<audio::Capture>,
@@ -246,6 +253,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 _ = sleep_until(self.clipboard.request.as_ref().map_or_else(Instant::now, |request| request.deadline)), if self.clipboard.request.is_some() => Incoming::ClipboardTimedOut,
                 file = self.clipboard.files.next(), if self.clipboard.files.is_busy() => Incoming::File(file),
                 completed = self.clipboard.downloads.next(), if self.clipboard.downloads.is_busy() => Incoming::Download(completed),
+                Some(read) = async { match &mut self.clipboard.remote_files {
+                    Some(offer) => offer.requests.recv().await,
+                    None => std::future::pending().await,
+                } }, if self.clipboard.download_deadline.is_none() => Incoming::ReadRemoteFile(read),
                 delivered = self.clipboard.deliveries.join_next(), if !self.clipboard.deliveries.is_empty() => Incoming::Delivered(delivered),
                 error = self.writer.errors.recv() => return Err(error.unwrap_or(RdpError::Disconnected)),
                 captured = async { match &mut self.media.capture { Some(device) => device.events.recv().await, None => std::future::pending().await } } => Incoming::Capture(captured),
@@ -316,7 +327,18 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             Incoming::Audio(value) => return self.audio_completed(value).await,
             Incoming::File(value) => return self.file_completed(value).await,
             Incoming::Download(value) => return self.download_completed(value).await,
-            Incoming::DownloadTimedOut => return self.download_timeout().await,
+            Incoming::ReadRemoteFile(read) => return Ok(self.read_remote_file(read)),
+            Incoming::DownloadTimedOut => {
+                let error = self
+                    .clipboard
+                    .remote_files
+                    .as_ref()
+                    .and_then(|offer| offer.read.as_ref())
+                    .map_or(RdpError::Timeout, |read| RdpError::FileRangeTimeout {
+                        offset: read.offset,
+                    });
+                self.fail_remote_files(error).await?
+            }
             Incoming::Progress => return self.publish_progress().await,
             Incoming::Publish => return self.publish_frame().await,
             Incoming::Performance => return self.report_performance().await,

@@ -1097,6 +1097,13 @@ fn validate_files(files: &[ClipboardFile], max_message: usize) -> Result<()> {
     Ok(())
 }
 
+/// Encode a Windows Shell FileGroupDescriptorW for a clipboard file selection.
+/// The descriptor contains only relative names, attributes and 64-bit sizes.
+pub fn encode_clipboard_file_descriptors(files: &[ClipboardFile]) -> Result<Vec<u8>> {
+    validate_files(files, usize::MAX)?;
+    Ok(file_descriptors(files))
+}
+
 fn file_descriptors(files: &[ClipboardFile]) -> Vec<u8> {
     let mut data = vec![0; 4 + FILE_DESCRIPTOR_SIZE * files.len()];
     data[..4].copy_from_slice(&(files.len() as u32).to_le_bytes());
@@ -2498,6 +2505,19 @@ mod tests {
                 _ => None,
             })
             .expect("remote file offer")
+    }
+
+    #[test]
+    fn shell_file_descriptors_validate_paths_and_preserve_large_sizes() {
+        let selection = files((7u64 << 30) + 17);
+        let bytes = crate::encode_clipboard_file_descriptors(&selection).unwrap();
+        assert_eq!(
+            parse_file_descriptors(&bytes, 4096, HUGE_FILES).unwrap(),
+            selection
+        );
+        let mut invalid = selection;
+        invalid[0].name = "..\\bad".into();
+        assert!(crate::encode_clipboard_file_descriptors(&invalid).is_err());
     }
 
     fn remote_response(clipboard: &mut Clipboard, stream: u32, data: Option<&[u8]>) -> Vec<Action> {

@@ -388,13 +388,24 @@ impl Writer {
 }
 
 impl WriterSender {
-    pub async fn enqueue_input(&self, batch: rustrdp::EncodedInput, is_hover: bool) -> Result<()> {
+    pub async fn enqueue_input(
+        &self,
+        batch: rustrdp::EncodedInput,
+        is_hover: bool,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
         if batch.packets.is_empty() {
             self.end_hover();
         }
         for packet in batch.packets {
-            self.enqueue_inner(packet, None, None, Some(batch.generation.clone()), is_hover)
-                .await?;
+            self.enqueue_inner(
+                packet,
+                cancel.clone(),
+                None,
+                Some(batch.generation.clone()),
+                is_hover,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -721,7 +732,11 @@ mod tests {
             assert_eq!(batch.packets.len(), 1);
             expected.extend_from_slice(&batch.packets[0]);
             expected.extend_from_slice(chunk);
-            writer.sender().enqueue_input(batch, false).await.unwrap();
+            writer
+                .sender()
+                .enqueue_input(batch, false, None)
+                .await
+                .unwrap();
         }
         let mut received = vec![0; expected.len()];
         timeout(Duration::from_secs(2), peer.read_exact(&mut received))
@@ -751,7 +766,7 @@ mod tests {
             // A registered waiter would consume this permit even if enqueue
             // succeeds immediately. The writer normally broadcasts capacity.
             writer.shared.available.notify_one();
-            sender.enqueue_input(batch, hover).await.unwrap();
+            sender.enqueue_input(batch, hover, None).await.unwrap();
             assert!(writer.shared.available.notified().now_or_never().is_some());
         }
         let mut received = vec![0; expected.len()];
@@ -782,6 +797,18 @@ mod tests {
             .await
             .unwrap();
         cancel.cancel();
+        let session = super::super::input_worker::test_session();
+        session.resume_input();
+        let batch = session
+            .input_controller()
+            .encode(rustrdp::Input::PasteWithShift)
+            .unwrap()
+            .unwrap();
+        writer
+            .sender()
+            .enqueue_input(batch, false, Some(cancel))
+            .await
+            .unwrap();
         let (sent_tx, mut sent_rx) = oneshot::channel();
         writer
             .enqueue(channel_packet(1003, 2), None, Some(sent_tx))
@@ -831,7 +858,7 @@ mod tests {
         let generation = batch.generation.clone();
         writer
             .sender()
-            .enqueue_input(batch, is_hover)
+            .enqueue_input(batch, is_hover, None)
             .await
             .unwrap();
         drop(session);
@@ -847,7 +874,7 @@ mod tests {
         expected.extend_from_slice(&current.packets[0]);
         writer
             .sender()
-            .enqueue_input(current, is_hover)
+            .enqueue_input(current, is_hover, None)
             .await
             .unwrap();
         let mut received = vec![0; expected.len()];

@@ -123,6 +123,21 @@ impl InputCapture {
     }
 
     #[cfg(windows)]
+    pub fn fullscreen(&self) -> bool {
+        self.backend.fullscreen()
+    }
+
+    #[cfg(windows)]
+    pub fn modifiers_forwarded(&self, alt: bool, shift: bool) {
+        self.backend.modifiers_forwarded(alt, shift);
+    }
+
+    #[cfg(windows)]
+    pub fn reset_task_switch(&self) {
+        self.backend.reset_task_switch();
+    }
+
+    #[cfg(windows)]
     pub fn chord_keys_held(&self) -> bool {
         self.backend.chord_keys_held()
     }

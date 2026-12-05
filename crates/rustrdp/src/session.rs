@@ -688,8 +688,9 @@ impl Session {
     /// Whether the latest local text is accepted and the desktop is active.
     ///
     /// A new local offer or remote clipboard ownership makes this false. Use it
-    /// with [`Event::ClipboardPublished`] before sending [`Input::Paste`]. Cancel
-    /// a deferred paste on local focus loss or [`Event::ClipboardPublishRejected`].
+    /// with [`Event::ClipboardPublished`] before sending [`Input::Paste`],
+    /// [`Input::PasteWithShift`] or [`Input::PasteWithShiftInsert`]. Cancel a
+    /// deferred paste on local focus loss or [`Event::ClipboardPublishRejected`].
     pub fn clipboard_ready(&self) -> bool {
         self.is_active() && self.channels.clipboard_ready()
     }

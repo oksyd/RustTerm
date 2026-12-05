@@ -142,6 +142,10 @@ pub enum RdpError {
         crate::i18n::tr(i18n_key::RDP_COULD_NOT_RECEIVE_FILES_FROM_THE_REMOTE_DESKTOP)
     )]
     FileDownload,
+    #[error("{}", crate::trf!(i18n_key::RDP_FILE_RANGE_UNAVAILABLE, offset = .offset.to_string()))]
+    FileRangeRejected { offset: u64 },
+    #[error("{}", crate::trf!(i18n_key::RDP_FILE_RANGE_TIMEOUT, offset = .offset.to_string()))]
+    FileRangeTimeout { offset: u64 },
     #[error(
         "{}",
         crate::i18n::tr(i18n_key::RDP_NOT_ENOUGH_LOCAL_DISK_SPACE_TO_RECEIVE_THE_REMOTE_FILES)
@@ -207,6 +211,8 @@ impl RdpError {
             Self::FileChanged => "rdp-files-changed",
             Self::FileUnavailable => "rdp-files-unavailable",
             Self::FileDownload => "rdp-files-download",
+            Self::FileRangeRejected { .. } => "rdp-files-range-unavailable",
+            Self::FileRangeTimeout { .. } => "rdp-files-range-timeout",
             Self::FileSpace => "rdp-files-disk-space",
             Self::FileCancelled => "rdp-files-cancelled",
             Self::AudioUnavailable => "rdp-audio-unavailable",
@@ -393,8 +399,9 @@ pub enum RdpEvent {
     RemoteFilesAvailable {
         revision: u64,
         offer_id: u64,
-        files: usize,
+        files: Arc<[rustrdp::ClipboardFile]>,
         total_bytes: u64,
+        reader: RdpRemoteFileReader,
     },
     RemoteFilesProgress {
         offer_id: u64,
@@ -431,6 +438,48 @@ pub enum RdpEvent {
     },
 }
 
+/// Reads ranges from the specific clipboard selection that supplied this handle.
+/// Replacing the selection or closing the connection invalidates all of its readers.
+#[derive(Clone, Debug)]
+pub struct RdpRemoteFileReader {
+    requests: mpsc::Sender<RemoteFileRead>,
+}
+
+struct RemoteFileRead {
+    index: u32,
+    offset: u64,
+    length: u32,
+    reply: oneshot::Sender<Result<Vec<u8>>>,
+}
+
+impl RdpRemoteFileReader {
+    /// A closed offer. Reads complete immediately with `FileCancelled`.
+    pub fn unavailable() -> Self {
+        Self {
+            requests: mpsc::channel(1).0,
+        }
+    }
+
+    /// Fetch at most `length` bytes. Short successful reads can be resumed at
+    /// the next byte. The connection worker owns network I/O and timeouts.
+    pub async fn read(&self, index: u32, offset: u64, length: u32) -> Result<Vec<u8>> {
+        if length == 0 || length > rustrdp::MAX_CLIPBOARD_FILE_CHUNK {
+            return Err(RdpError::FileSelection);
+        }
+        let (reply, response) = oneshot::channel();
+        self.requests
+            .send(RemoteFileRead {
+                index,
+                offset,
+                length,
+                reply,
+            })
+            .await
+            .map_err(|_| RdpError::FileCancelled)?;
+        response.await.map_err(|_| RdpError::FileCancelled)?
+    }
+}
+
 #[derive(Debug)]
 pub enum RdpClipboardEvent {
     Offer,
@@ -443,15 +492,32 @@ pub enum RdpClipboardEvent {
     Rejected(RdpError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RdpPasteShortcut {
+    CtrlV,
+    CtrlShiftV,
+    ShiftInsert,
+}
+
+impl RdpPasteShortcut {
+    fn input(self) -> rustrdp::Input {
+        match self {
+            Self::CtrlV => rustrdp::Input::Paste,
+            Self::CtrlShiftV => rustrdp::Input::PasteWithShift,
+            Self::ShiftInsert => rustrdp::Input::PasteWithShiftInsert,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum RdpClipboardAction {
     SendText(String),
     SendContent(rustrdp::ClipboardContent),
-    PasteContent(rustrdp::ClipboardContent),
+    PasteContent(rustrdp::ClipboardContent, RdpPasteShortcut),
     /// Publish local text and paste after the server confirms its availability.
-    PasteText(String),
+    PasteText(String, RdpPasteShortcut),
     SendFiles(Vec<std::path::PathBuf>),
-    PasteFiles(Vec<std::path::PathBuf>),
+    PasteFiles(Vec<std::path::PathBuf>, RdpPasteShortcut),
     CancelFiles,
     RequestText,
     Cancel,
@@ -484,7 +550,7 @@ pub enum RdpCommand {
     SetAudioMuted(bool),
     SetMicrophoneEnabled(bool),
     SetLocked(bool),
-    PasteRemote,
+    PasteRemote(RdpPasteShortcut),
     /// Set-1 scan code; extended keys carry the 0xE000 or 0xE100 prefix.
     Key {
         scancode: u16,
@@ -523,20 +589,48 @@ pub enum RdpCommand {
 }
 
 impl RdpCommand {
-    fn invalidates_paste(&self) -> bool {
+    fn paste_shortcut(&self) -> Option<RdpPasteShortcut> {
+        match self {
+            Self::PasteRemote(shortcut)
+            | Self::Clipboard {
+                action:
+                    RdpClipboardAction::PasteText(_, shortcut)
+                    | RdpClipboardAction::PasteContent(_, shortcut)
+                    | RdpClipboardAction::PasteFiles(_, shortcut),
+                ..
+            } => Some(*shortcut),
+            _ => None,
+        }
+    }
+
+    fn changes_paste_target(&self) -> bool {
         matches!(
             self,
             Self::RemoteApp(_)
+                | Self::SetLocked(true)
                 | Self::ReleaseAll
-                | Self::PasteRemote
-                | Self::Key { pressed: true, .. }
-                | Self::MouseButton { pressed: true, .. }
-                | Self::Unicode(_)
-                | Self::Wheel { .. }
                 | Self::Resize { .. }
                 | Self::SetDesktopLayout(_)
-                | Self::Clipboard { .. }
         )
+    }
+
+    /// Whether this input can change the intended destination of a pending
+    /// clipboard read. Pressing or releasing Ctrl/Shift can be part of the
+    /// paste shortcut itself and keeps the destination intact.
+    pub fn interrupts_clipboard_read(&self) -> bool {
+        if let Self::Key { scancode, pressed } = self {
+            return *pressed && !matches!(scancode, 0x1d | 0xe01d | 0x2a | 0x36);
+        }
+        self.changes_paste_target()
+            || matches!(
+                self,
+                Self::MouseButton { pressed: true, .. } | Self::Unicode(_) | Self::Wheel { .. }
+            )
+    }
+
+    fn invalidates_paste(&self) -> bool {
+        self.interrupts_clipboard_read()
+            || matches!(self, Self::PasteRemote(_) | Self::Clipboard { .. })
     }
 }
 
@@ -576,10 +670,70 @@ impl Presentation {
     }
 }
 
+/// Direct pastes are keyboard input in the current focus. Only a paste that
+/// still needs a host clipboard publication can be superseded by later typing.
+#[derive(Default)]
+struct PasteIntents {
+    focus: Option<CancellationToken>,
+    clipboard_read: Option<CancellationToken>,
+    publication: Option<CancellationToken>,
+}
+
+impl PasteIntents {
+    fn focus(&mut self, stop: &CancellationToken) -> &CancellationToken {
+        self.focus.take_if(|focus| focus.is_cancelled());
+        self.focus.get_or_insert_with(|| stop.child_token())
+    }
+
+    fn watch_input(&mut self, stop: &CancellationToken) -> CancellationToken {
+        if let Some(current) = &self.clipboard_read
+            && !current.is_cancelled()
+        {
+            return current.clone();
+        }
+        let watch = self.focus(stop).child_token();
+        self.clipboard_read = Some(watch.clone());
+        watch
+    }
+
+    fn admit(&mut self, command: RdpCommand, stop: &CancellationToken) -> QueuedCommand {
+        if command.changes_paste_target()
+            && let Some(focus) = self.focus.take()
+        {
+            focus.cancel();
+        }
+        if command.interrupts_clipboard_read()
+            && let Some(read) = self.clipboard_read.take()
+        {
+            read.cancel();
+        }
+        let mut synchronize = false;
+        if command.invalidates_paste()
+            && let Some(previous) = self.publication.take()
+        {
+            previous.cancel();
+            synchronize = true;
+        }
+        let paste = command.paste_shortcut().map(|_| {
+            let focus = self.focus(stop);
+            if matches!(command, RdpCommand::PasteRemote(_)) {
+                focus.clone()
+            } else {
+                let cancel = focus.child_token();
+                self.publication = Some(cancel.clone());
+                cancel
+            }
+        });
+        let mut queued = QueuedCommand::new(command, paste);
+        queued.synchronize = synchronize;
+        queued
+    }
+}
+
 struct Control {
     stop: CancellationToken,
     presentation: Arc<Mutex<Presentation>>,
-    pending_paste: Mutex<Option<CancellationToken>>,
+    pending_paste: Mutex<PasteIntents>,
     audio_muted: Arc<AtomicBool>,
     microphone_enabled: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
@@ -648,26 +802,43 @@ impl RdpSender {
         }
     }
 
+    /// Tracks the destination of a local clipboard operation across native and
+    /// view input, including commands admitted while a clipboard read is blocked.
+    pub fn watch_paste_input(&self) -> CancellationToken {
+        let mut pending = self
+            .control
+            .pending_paste
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let watch = pending.watch_input(&self.control.stop);
+        if self.control.locked.load(Ordering::Acquire) {
+            watch.cancel();
+        }
+        watch
+    }
+
     pub fn try_send(&self, command: RdpCommand) -> Result<()> {
         match &command {
             RdpCommand::Unicode(text) if text.len() > MAX_TEXT_BYTES => {
                 return Err(RdpError::Limit("unicode input text"));
             }
             RdpCommand::Clipboard {
-                action: RdpClipboardAction::SendText(text) | RdpClipboardAction::PasteText(text),
+                action: RdpClipboardAction::SendText(text) | RdpClipboardAction::PasteText(text, _),
                 ..
             } if text.len() > MAX_CLIPBOARD_BYTES => {
                 return Err(RdpError::Limit("clipboard text"));
             }
             RdpCommand::Clipboard {
                 action:
-                    RdpClipboardAction::SendContent(content) | RdpClipboardAction::PasteContent(content),
+                    RdpClipboardAction::SendContent(content)
+                    | RdpClipboardAction::PasteContent(content, _),
                 ..
             } if content.len() > MAX_CLIPBOARD_CONTENT_BYTES => {
                 return Err(RdpError::Limit("clipboard content"));
             }
             RdpCommand::Clipboard {
-                action: RdpClipboardAction::SendFiles(paths) | RdpClipboardAction::PasteFiles(paths),
+                action:
+                    RdpClipboardAction::SendFiles(paths) | RdpClipboardAction::PasteFiles(paths, _),
                 ..
             } if paths.is_empty()
                 || paths.len() > rustrdp::MAX_CLIPBOARD_FILES
@@ -729,34 +900,15 @@ impl RdpSender {
             .pending_paste
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let synchronize = command.invalidates_paste() && pending.is_some();
-        if command.invalidates_paste()
-            && let Some(previous) = pending.take()
-        {
-            previous.cancel();
+        if self.control.locked.load(Ordering::Acquire) && command.paste_shortcut().is_some() {
+            return Err(RdpError::ClipboardUnavailable);
         }
-        let paste = matches!(
-            command,
-            RdpCommand::PasteRemote
-                | RdpCommand::Clipboard {
-                    action: RdpClipboardAction::PasteText(_)
-                        | RdpClipboardAction::PasteContent(_)
-                        | RdpClipboardAction::PasteFiles(_),
-                    ..
-                }
-        )
-        .then(|| {
-            let token = self.control.stop.child_token();
-            *pending = Some(token.clone());
-            token
-        });
-        let mut queued = QueuedCommand::new(command, paste);
-        queued.synchronize = synchronize;
+        let queued = pending.admit(command, &self.control.stop);
         self.commands
-            .try_send(queued, pending.as_ref())
+            .try_send(queued, pending.focus.as_ref())
             .map_err(|error| {
-                // The mailbox cancels paste before publishing its release barrier.
-                pending.take();
+                // The mailbox cancels the focus token before admitting its release barrier.
+                *pending = PasteIntents::default();
                 match error {
                     commands::SendError::Full => RdpError::InputBusy,
                     commands::SendError::Closed => RdpError::Disconnected,
@@ -851,7 +1003,7 @@ impl RdpClient {
             control: Arc::new(Control {
                 stop: stop.clone(),
                 presentation: presentation.clone(),
-                pending_paste: Mutex::new(None),
+                pending_paste: Mutex::default(),
                 audio_muted: audio_muted.clone(),
                 microphone_enabled: microphone_enabled.clone(),
                 locked: locked.clone(),
@@ -1013,6 +1165,22 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_range_error_displays_exact_offset_and_has_its_own_diagnostic() {
+        let offset = (1u64 << 32) + 37;
+        let rejected = RdpError::FileRangeRejected { offset };
+        let timeout = RdpError::FileRangeTimeout { offset };
+        assert_ne!(rejected.diagnostic_code(), timeout.diagnostic_code());
+        assert_ne!(rejected.to_string(), timeout.to_string());
+        for error in [rejected, timeout] {
+            assert!(error.to_string().contains(&offset.to_string()));
+            assert_ne!(
+                error.diagnostic_code(),
+                RdpError::FileDownload.diagnostic_code()
+            );
+        }
+    }
+
+    #[test]
     fn protocol_errors_preserve_static_context_for_display_and_diagnostics() {
         let error = RdpError::from(rustrdp::Error::Invalid("graphics surface format"));
         assert_eq!(error, RdpError::Protocol("graphics surface format"));
@@ -1045,7 +1213,7 @@ mod tests {
                 control: Arc::new(Control {
                     stop: CancellationToken::new(),
                     presentation: Arc::default(),
-                    pending_paste: Mutex::new(None),
+                    pending_paste: Mutex::default(),
                     audio_muted: Arc::new(AtomicBool::new(false)),
                     microphone_enabled: Arc::new(AtomicBool::new(false)),
                     locked: Arc::new(AtomicBool::new(false)),
@@ -1178,7 +1346,10 @@ mod tests {
             sender
                 .try_send(RdpCommand::Clipboard {
                     revision: 1,
-                    action: RdpClipboardAction::PasteText("old copy".into()),
+                    action: RdpClipboardAction::PasteText(
+                        "old copy".into(),
+                        RdpPasteShortcut::CtrlV,
+                    ),
                 })
                 .unwrap();
             sender.try_send(command).unwrap();
@@ -1196,7 +1367,7 @@ mod tests {
         sender
             .try_send(RdpCommand::Clipboard {
                 revision: 1,
-                action: RdpClipboardAction::PasteText("copy".into()),
+                action: RdpClipboardAction::PasteText("copy".into(), RdpPasteShortcut::CtrlV),
             })
             .unwrap();
         let pending = commands.try_recv().unwrap().paste.unwrap();
@@ -1235,7 +1406,7 @@ mod tests {
         sender
             .try_send(RdpCommand::Clipboard {
                 revision: 7,
-                action: RdpClipboardAction::PasteText("previous".into()),
+                action: RdpClipboardAction::PasteText("previous".into(), RdpPasteShortcut::CtrlV),
             })
             .unwrap();
         // The UI has started revision 8, but its synchronous clipboard read
@@ -1260,10 +1431,83 @@ mod tests {
         sender
             .try_send(RdpCommand::Clipboard {
                 revision: 8,
-                action: RdpClipboardAction::PasteText("new text".into()),
+                action: RdpClipboardAction::PasteText("new text".into(), RdpPasteShortcut::CtrlV),
             })
             .unwrap();
         assert!(!commands.try_recv().unwrap().paste.unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn pressing_ctrl_or_shift_for_a_second_paste_preserves_the_first_publication() {
+        let (sender, mut commands) = sender();
+        sender
+            .try_send(RdpCommand::Clipboard {
+                revision: 7,
+                action: RdpClipboardAction::PasteText(
+                    "remote terminal".into(),
+                    RdpPasteShortcut::CtrlShiftV,
+                ),
+            })
+            .unwrap();
+        let first = commands.try_recv().unwrap().paste.unwrap();
+        for scancode in [0x1d, 0xe01d, 0x2a, 0x36] {
+            sender
+                .try_send(RdpCommand::Key {
+                    scancode,
+                    pressed: true,
+                })
+                .unwrap();
+            commands.try_recv().unwrap();
+            assert!(
+                !first.is_cancelled(),
+                "modifier {scancode:#x} cancelled the pending paste"
+            );
+        }
+        sender
+            .try_send(RdpCommand::Key {
+                scancode: 0x0f,
+                pressed: true,
+            })
+            .unwrap();
+        assert!(first.is_cancelled()); // Tab can direct input into another window field.
+    }
+
+    #[test]
+    fn clipboard_read_watches_follow_destination_changes_and_connection_lifetime() {
+        let (sender, mut commands) = sender();
+        let first = sender.watch_paste_input();
+        let second = sender.watch_paste_input();
+        for command in [
+            RdpCommand::Key {
+                scancode: 0x36,
+                pressed: true,
+            },
+            RdpCommand::PasteRemote(RdpPasteShortcut::CtrlShiftV),
+            RdpCommand::Clipboard {
+                revision: 1,
+                action: RdpClipboardAction::Cancel,
+            },
+            RdpCommand::Key {
+                scancode: 0x36,
+                pressed: false,
+            },
+        ] {
+            sender.try_send(command).unwrap();
+            commands.try_recv().unwrap();
+        }
+        assert!(!first.is_cancelled());
+        assert!(!second.is_cancelled());
+        sender
+            .try_send(RdpCommand::Key {
+                scancode: 0x0f,
+                pressed: true,
+            })
+            .unwrap();
+        assert!(first.is_cancelled() && second.is_cancelled());
+        let next = sender.watch_paste_input();
+        assert!(!next.is_cancelled());
+        sender.close();
+        assert!(next.is_cancelled());
     }
 
     #[test]
@@ -1272,14 +1516,14 @@ mod tests {
         sender
             .try_send(RdpCommand::Clipboard {
                 revision: 1,
-                action: RdpClipboardAction::PasteText("first".into()),
+                action: RdpClipboardAction::PasteText("first".into(), RdpPasteShortcut::CtrlV),
             })
             .unwrap();
         let previous = commands.try_recv().unwrap().paste.unwrap();
         sender
             .try_send(RdpCommand::Clipboard {
                 revision: 2,
-                action: RdpClipboardAction::PasteText("second".into()),
+                action: RdpClipboardAction::PasteText("second".into(), RdpPasteShortcut::CtrlV),
             })
             .unwrap();
         let latest = commands.try_recv().unwrap().paste.unwrap();
@@ -1296,9 +1540,12 @@ mod tests {
         for command in [
             RdpCommand::Clipboard {
                 revision: 1,
-                action: RdpClipboardAction::PasteFiles(vec!["/tmp/example.txt".into()]),
+                action: RdpClipboardAction::PasteFiles(
+                    vec!["/tmp/example.txt".into()],
+                    RdpPasteShortcut::CtrlV,
+                ),
             },
-            RdpCommand::PasteRemote,
+            RdpCommand::PasteRemote(RdpPasteShortcut::CtrlV),
         ] {
             let (sender, mut commands) = sender();
             sender.try_send(command).unwrap();
@@ -1311,9 +1558,72 @@ mod tests {
     }
 
     #[test]
+    fn focus_loss_cancels_every_queued_remote_shortcut_and_clipboard_publication() {
+        for boundary in [RdpCommand::ReleaseAll, RdpCommand::SetLocked(true)] {
+            let (sender, mut commands) = sender();
+            for _ in 0..2 {
+                sender
+                    .try_send(RdpCommand::PasteRemote(RdpPasteShortcut::CtrlShiftV))
+                    .unwrap();
+            }
+            sender
+                .try_send(RdpCommand::Clipboard {
+                    revision: 2,
+                    action: RdpClipboardAction::PasteText(
+                        "local text".into(),
+                        RdpPasteShortcut::CtrlV,
+                    ),
+                })
+                .unwrap();
+            let pastes: Vec<_> = (0..3)
+                .map(|_| commands.try_recv().unwrap().paste.unwrap())
+                .collect();
+            assert!(pastes.iter().all(|token| !token.is_cancelled()));
+            sender.try_send(boundary).unwrap();
+            assert!(pastes.iter().all(CancellationToken::is_cancelled));
+        }
+    }
+
+    #[test]
+    fn paste_requested_while_locked_is_not_replayed_after_unlock() {
+        let (sender, mut commands) = sender();
+        sender.try_send(RdpCommand::SetLocked(true)).unwrap();
+        for command in [
+            RdpCommand::PasteRemote(RdpPasteShortcut::CtrlShiftV),
+            RdpCommand::Clipboard {
+                revision: 1,
+                action: RdpClipboardAction::PasteText(
+                    "host selection".into(),
+                    RdpPasteShortcut::CtrlV,
+                ),
+            },
+        ] {
+            assert_eq!(
+                sender.try_send(command),
+                Err(RdpError::ClipboardUnavailable)
+            );
+        }
+        sender.try_send(RdpCommand::SetLocked(false)).unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            RdpCommand::SetLocked(true)
+        ));
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            RdpCommand::SetLocked(false)
+        ));
+        sender
+            .try_send(RdpCommand::PasteRemote(RdpPasteShortcut::CtrlShiftV))
+            .unwrap();
+        assert!(!commands.try_recv().unwrap().paste.unwrap().is_cancelled());
+    }
+
+    #[test]
     fn input_overflow_cancels_paste_and_releases_without_disconnect() {
         let (sender, mut commands) = sender();
-        sender.try_send(RdpCommand::PasteRemote).unwrap();
+        sender
+            .try_send(RdpCommand::PasteRemote(RdpPasteShortcut::CtrlV))
+            .unwrap();
         let pending = commands.try_recv().unwrap().paste.unwrap();
         for scancode in 1..=4 {
             sender

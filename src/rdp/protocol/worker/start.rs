@@ -66,7 +66,6 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         let queued_paste: Option<CancellationToken> = None;
         let files = Transfers::new();
         let downloads = Downloads::new(cache_directory);
-        let remote_files: Option<(u64, Vec<rustrdp::ClipboardFile>)> = None;
         let download_deadline = None;
         let progress = BTreeMap::new();
         let progress_deadline = None;
@@ -160,7 +159,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
                 queued_paste,
                 files,
                 downloads,
-                remote_files,
+                remote_files: None,
                 download_deadline,
                 progress,
                 progress_deadline,

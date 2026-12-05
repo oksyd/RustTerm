@@ -2,7 +2,7 @@
 
 pub(crate) mod audio;
 pub(crate) mod audio_input;
-mod clipboard;
+pub(crate) mod clipboard;
 mod device;
 mod display;
 mod dynamic;

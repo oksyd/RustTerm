@@ -1,11 +1,39 @@
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
     i18n::tr,
-    rdp::{RdpClipboardEvent, RdpError},
+    rdp::{RdpClipboardEvent, RdpError, RdpPasteShortcut},
 };
 use tokio_util::sync::CancellationToken;
 
 pub(super) type ClipboardRead = Result<Option<String>, &'static str>;
+
+#[derive(PartialEq, Eq)]
+pub(super) enum TextSource {
+    Sequence(u32),
+    Text(String),
+}
+
+impl TextSource {
+    pub(super) fn capture(
+        sequence: Option<u32>,
+        files: bool,
+        local: &ClipboardRead,
+    ) -> Option<Self> {
+        match sequence {
+            Some(0) => None,
+            Some(number) => super::file_clipboard::native_text_available(files)
+                .then_some(Self::Sequence(number)),
+            None => local.as_ref().ok()?.clone().map(Self::Text),
+        }
+    }
+}
+
+pub(super) struct PendingTextPaste {
+    pub(super) source: TextSource,
+    pub(super) application: Option<u32>,
+    pub(super) input: CancellationToken,
+    pub(super) repeats: Vec<RdpPasteShortcut>,
+}
 
 #[derive(Default)]
 enum Origin {
@@ -79,6 +107,7 @@ pub(super) struct ClipboardState {
     pub(super) remote: Option<String>,
     pub(super) remote_content: Option<std::sync::Arc<rustrdp::ClipboardContent>>,
     pub(super) feedback: Option<Feedback>,
+    pub(super) pending_paste: Option<PendingTextPaste>,
     remote_offer_seen: bool,
     export: Option<Export>,
     files_ready: bool,
@@ -110,6 +139,27 @@ impl ExportStage {
 }
 
 impl ClipboardState {
+    pub(super) fn accept_read_sequence(
+        &mut self,
+        observed: Option<u32>,
+        current: Option<u32>,
+    ) -> bool {
+        if observed != current {
+            return false;
+        }
+        // Delayed rendering can advance the sequence inside the native reader's
+        // clipboard lock. Its final sequence still identifies this selection.
+        if let Some(number) = observed.filter(|number| *number != 0)
+            && let Some(PendingTextPaste {
+                source: TextSource::Sequence(sequence),
+                ..
+            }) = &mut self.pending_paste
+        {
+            *sequence = number;
+        }
+        true
+    }
+
     pub(super) fn feedback_text(&self) -> Option<String> {
         let feedback = self.feedback.as_ref()?;
         if matches!(feedback, Feedback::Message(key) if matches!(*key,
@@ -145,6 +195,7 @@ impl ClipboardState {
     }
 
     pub(super) fn begin(&mut self) -> u64 {
+        self.pending_paste = None;
         self.accepts_file_selection = false;
         self.revision = self.revision.wrapping_add(1);
         self.feedback = None;
@@ -200,6 +251,7 @@ impl ClipboardState {
         matches!(self.origin, Origin::Files { .. })
     }
 
+    #[cfg(test)]
     pub(super) fn has_selected_files(&self) -> bool {
         matches!(
             self.origin,
@@ -249,11 +301,9 @@ impl ClipboardState {
     }
 
     pub(super) fn begin_control(&mut self) {
-        // Text equality cannot detect copying the same text again in a host app.
-        // A new interaction with this desktop must use the current host text,
-        // rather than inheriting a previous remote-copy gesture. Remote files
-        // have their own native ownership token and keep that authority.
-        if matches!(self.origin, Origin::Remote { .. }) {
+        // Without a native sequence number, text equality cannot distinguish
+        // copying the same text again in another host application.
+        if matches!(self.origin, Origin::Remote { sequence: None, .. }) {
             self.origin = Origin::Unobserved;
         }
     }
@@ -275,6 +325,7 @@ impl ClipboardState {
         if revision != self.revision {
             return None;
         }
+        self.pending_paste = None;
         self.accepts_file_selection = false;
         self.clear_files();
         let requested =
@@ -317,6 +368,12 @@ impl ClipboardState {
     }
 
     pub(super) fn capture_export(&mut self, local: ClipboardRead, sequence: Option<u32>) {
+        // A new format list from the focused desktop already identifies its
+        // clipboard as the source even while we are fetching data for the host.
+        self.origin = Origin::Remote {
+            local: local.clone(),
+            sequence,
+        };
         self.export = Some(Export {
             local,
             sequence,
@@ -341,6 +398,25 @@ impl ClipboardState {
         }
     }
 
+    pub(super) fn export_sequence(&self) -> Option<u32> {
+        self.export.as_ref()?.sequence
+    }
+
+    pub(super) fn native_content(
+        &self,
+        sequence: Option<u32>,
+    ) -> Option<std::sync::Arc<rustrdp::ClipboardContent>> {
+        self.remote_content.clone().or_else(|| {
+            // Win32 can finish a plain-text copy after switching applications.
+            // Its native writer checks the copy-time sequence under the clipboard lock.
+            sequence?;
+            Some(std::sync::Arc::new(rustrdp::ClipboardContent {
+                text: Some(self.remote.clone()?),
+                ..Default::default()
+            }))
+        })
+    }
+
     pub(super) fn take_export(
         &mut self,
         local: &ClipboardRead,
@@ -361,6 +437,10 @@ impl ClipboardState {
 
     pub(super) fn remote_files(&mut self, ownership: CancellationToken) {
         self.origin = Origin::RemoteFiles(ownership);
+    }
+
+    pub(super) fn owns_remote_files(&self) -> bool {
+        matches!(&self.origin, Origin::RemoteFiles(ownership) if !ownership.is_cancelled())
     }
 
     pub(super) fn prefers_remote(&self, local: &ClipboardRead) -> bool {
@@ -463,6 +543,24 @@ impl ClipboardState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_rendering_keeps_repeat_pastes_with_the_validated_clipboard_read() {
+        let mut clipboard = ClipboardState {
+            pending_paste: Some(PendingTextPaste {
+                source: TextSource::Sequence(12),
+                application: None,
+                input: CancellationToken::new(),
+                repeats: vec![RdpPasteShortcut::CtrlShiftV],
+            }),
+            ..Default::default()
+        };
+        assert!(clipboard.accept_read_sequence(Some(13), Some(13)));
+        assert!(!clipboard.accept_read_sequence(Some(13), Some(14)));
+        let pending = clipboard.pending_paste.unwrap();
+        assert!(matches!(pending.source, TextSource::Sequence(13)));
+        assert_eq!(pending.repeats, [RdpPasteShortcut::CtrlShiftV]);
+    }
     use rustterm::rdp::RdpEvent;
     use tokio::sync::mpsc;
 
@@ -660,6 +758,29 @@ mod tests {
             Some("copied Windows 中文")
         );
         assert_eq!(clipboard.take_export(&local, None), None);
+    }
+
+    #[test]
+    fn a_remote_context_menu_copy_is_pasteable_while_its_text_is_in_flight() {
+        let original = Ok(Some("old host text".into()));
+        for sequence in [None, Some(41)] {
+            let mut clipboard = ClipboardState::default();
+            assert_eq!(clipboard.remote_offer(0), Some(false));
+            assert!(!clipboard.prefers_remote(&original));
+            assert_eq!(clipboard.remote_offer(0), Some(true));
+            clipboard.capture_export(original.clone(), sequence);
+            if sequence.is_some() {
+                clipboard.begin_control();
+                clipboard.observe_native_copy(sequence);
+            }
+            assert!(clipboard.prefers_remote(&original));
+            assert!(clipboard.accepts_remote_data());
+            assert!(!clipboard.prefers_remote(&Ok(Some("new host copy".into()))));
+            if sequence.is_some() {
+                clipboard.observe_native_copy(Some(42));
+                assert!(!clipboard.prefers_remote(&original));
+            }
+        }
     }
 
     #[test]
@@ -1014,17 +1135,17 @@ mod tests {
     }
 
     #[test]
-    fn remote_text_is_preferred_only_after_export_is_written_locally() {
+    fn remote_copy_follows_the_host_snapshot_across_publication() {
         let local = Ok(Some("Ubuntu 文本".to_owned()));
         let mut clipboard = ClipboardState::default();
         assert_eq!(clipboard.remote_offer(0), Some(false));
         assert_eq!(clipboard.remote_offer(0), Some(true));
         clipboard.capture_export(local.clone(), None);
         clipboard.receive(0, RdpClipboardEvent::Text("copied in Windows".into()));
-        assert!(!clipboard.prefers_remote(&local));
+        assert!(clipboard.prefers_remote(&local));
         let text = clipboard.take_export(&local, None).unwrap();
         assert_eq!(text, "copied in Windows");
-        assert!(!clipboard.prefers_remote(&local));
+        assert!(clipboard.prefers_remote(&local));
 
         let exported = Ok(Some(text));
         clipboard.remote_copy(exported.clone());

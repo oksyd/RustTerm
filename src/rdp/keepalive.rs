@@ -37,7 +37,7 @@ impl DesktopActivity {
                     | RdpCommand::Pointer { .. }
                     | RdpCommand::MouseButton { .. }
                     | RdpCommand::Wheel { .. }
-                    | RdpCommand::PasteRemote
+                    | RdpCommand::PasteRemote(_)
                     | RdpCommand::ReleaseAll
                     | RdpCommand::SetLocked(_)
             )

@@ -329,7 +329,7 @@ impl Staging {
     }
 }
 
-fn validate_metadata(files: &[ClipboardFile]) -> Result<u64> {
+pub(super) fn validate_metadata(files: &[ClipboardFile]) -> Result<u64> {
     if files.is_empty() || files.len() > MAX_CLIPBOARD_FILES {
         return Err(RdpError::FileSelection);
     }

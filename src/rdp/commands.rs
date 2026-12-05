@@ -248,12 +248,12 @@ fn payload_bytes(command: &RdpCommand) -> usize {
     match command {
         RdpCommand::Unicode(text)
         | RdpCommand::Clipboard {
-            action: RdpClipboardAction::SendText(text) | RdpClipboardAction::PasteText(text),
+            action: RdpClipboardAction::SendText(text) | RdpClipboardAction::PasteText(text, _),
             ..
         } => text.capacity(),
         RdpCommand::Clipboard {
             action:
-                RdpClipboardAction::SendContent(content) | RdpClipboardAction::PasteContent(content),
+                RdpClipboardAction::SendContent(content) | RdpClipboardAction::PasteContent(content, _),
             ..
         } => content
             .text
@@ -264,7 +264,7 @@ fn payload_bytes(command: &RdpCommand) -> usize {
             .saturating_add(content.png.as_ref().map_or(0, Vec::capacity))
             .saturating_add(content.dib.as_ref().map_or(0, Vec::capacity)),
         RdpCommand::Clipboard {
-            action: RdpClipboardAction::SendFiles(paths) | RdpClipboardAction::PasteFiles(paths),
+            action: RdpClipboardAction::SendFiles(paths) | RdpClipboardAction::PasteFiles(paths, _),
             ..
         } => paths.iter().fold(
             paths.capacity() * size_of::<std::path::PathBuf>(),
@@ -374,6 +374,7 @@ fn coalesce(previous: &mut RdpCommand, next: &RdpCommand) -> bool {
 mod tests {
     use super::*;
     use crate::rdp::RdpMouseButton;
+    use crate::rdp::RdpPasteShortcut;
     use std::{
         future::Future,
         sync::atomic::{AtomicUsize, Ordering},
@@ -465,7 +466,7 @@ mod tests {
             .try_send(
                 queued(RdpCommand::Clipboard {
                     revision: 1,
-                    action: RdpClipboardAction::PasteText("text".into()),
+                    action: RdpClipboardAction::PasteText("text".into(), RdpPasteShortcut::CtrlV),
                 }),
                 None,
             )
@@ -860,7 +861,10 @@ mod tests {
         let paste = CancellationToken::new();
         sender
             .try_send(
-                QueuedCommand::new(RdpCommand::PasteRemote, Some(paste.clone())),
+                QueuedCommand::new(
+                    RdpCommand::PasteRemote(RdpPasteShortcut::CtrlV),
+                    Some(paste.clone()),
+                ),
                 None,
             )
             .unwrap();

@@ -19,17 +19,40 @@ pub(super) struct Transfer {
     pub files: usize,
     pub received: u64,
     pub total: u64,
-    pub ready: bool,
-    publishing: bool,
+    stage: Stage,
     export: Option<Arc<Export>>,
     task: Option<Task<()>>,
     ownership: Option<Task<()>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Pending,
+    PublishingPaths,
+    Ready { needs_connection: bool },
+}
+
 impl Transfer {
+    pub(super) fn ready(&self) -> bool {
+        matches!(self.stage, Stage::Ready { .. })
+    }
+
+    pub(super) fn needs_remote_source(&self) -> bool {
+        match self.stage {
+            Stage::Ready { needs_connection } => needs_connection,
+            Stage::Pending | Stage::PublishingPaths => true,
+        }
+    }
+
+    pub(super) fn mark_ready(&mut self, needs_connection: bool) {
+        self.stage = Stage::Ready { needs_connection };
+    }
+
     pub fn text(&self) -> String {
-        if self.ready {
+        if self.ready() {
             rustterm::trf!(i18n_key::RDP_RECEIVED_FILE_COUNT, files = self.files)
+        } else if cfg!(windows) {
+            rustterm::i18n::tr(i18n_key::RDP_FETCHING_REMOTE_CLIPBOARD).to_owned()
         } else {
             rustterm::trf!(
                 i18n_key::RDP_RECEIVING_FILE_COUNT,
@@ -43,8 +66,8 @@ impl Transfer {
 
 impl Drop for Transfer {
     fn drop(&mut self) {
-        if !self.ready
-            && !self.publishing
+        if self.needs_remote_source()
+            && self.stage != Stage::PublishingPaths
             && let Some(export) = &self.export
         {
             export.cancel();
@@ -77,7 +100,7 @@ impl RdpView {
         self.file_export_snapshot = None;
         self.content_publication = None;
         if let Some(transfer) = self.incoming_files.take()
-            && !transfer.ready
+            && transfer.needs_remote_source()
         {
             if let Some(export) = &transfer.export {
                 export.cancel();
@@ -137,7 +160,7 @@ impl RdpView {
                         export.cancel();
                         return Err(ExportError::Changed);
                     }
-                    export.publish_content(formats)?;
+                    export.publish_content(formats, worker_cancel.clone())?;
                     if worker_cancel.is_cancelled() {
                         export.cancel();
                         return Err(ExportError::Changed);
@@ -188,8 +211,9 @@ impl RdpView {
         &mut self,
         revision: u64,
         offer_id: u64,
-        files: usize,
+        files: Arc<[rustrdp::ClipboardFile]>,
         total: u64,
+        reader: rustterm::rdp::RdpRemoteFileReader,
         cx: &mut Context<Self>,
     ) {
         if self.window_state.is_locked()
@@ -214,11 +238,10 @@ impl RdpView {
         self.clipboard.cancel_export();
         self.incoming_files = Some(Transfer {
             offer_id,
-            files,
+            files: files.len(),
             received: 0,
             total,
-            ready: false,
-            publishing: false,
+            stage: Stage::Pending,
             export: None,
             task: None,
             ownership: None,
@@ -227,6 +250,8 @@ impl RdpView {
         self.notice = None;
         self.file_transfer = None;
         self.clipboard.feedback = None;
+        #[cfg(not(windows))]
+        drop(reader);
         let task = cx.spawn(async move |this, cx| {
             let result = match snapshot.await {
                 Ok(snapshot) => {
@@ -270,7 +295,7 @@ impl RdpView {
                             let pending = this
                                 .incoming_files
                                 .as_ref()
-                                .is_some_and(|transfer| !transfer.ready);
+                                .is_some_and(|transfer| !transfer.ready());
                             this.cancel_remote_file_receive(cx);
                             if pending {
                                 this.notice = Some(
@@ -282,21 +307,78 @@ impl RdpView {
                         }
                     });
                 });
-                let transfer = this
-                    .incoming_files
-                    .as_mut()
-                    .expect("current offer was checked");
-                transfer.export = Some(export);
-                transfer.ownership = Some(ownership);
+                if let Some(transfer) = &mut this.incoming_files {
+                    transfer.export = Some(export.clone());
+                    transfer.ownership = Some(ownership);
+                }
+                #[cfg(windows)]
+                this.publish_virtual_files(offer_id, export, files, reader, cx);
+                #[cfg(not(windows))]
                 this.send(RdpCommand::ReceiveFiles { offer_id }, cx);
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             });
         });
-        self.incoming_files
-            .as_mut()
-            .expect("offer was installed")
-            .task = Some(task);
+        if let Some(transfer) = &mut self.incoming_files {
+            transfer.task = Some(task);
+        }
+    }
+
+    #[cfg(windows)]
+    fn publish_virtual_files(
+        &mut self,
+        offer_id: u64,
+        export: Arc<Export>,
+        files: Arc<[rustrdp::ClipboardFile]>,
+        reader: rustterm::rdp::RdpRemoteFileReader,
+        cx: &mut Context<Self>,
+    ) {
+        let publisher = export.clone();
+        let cancelled = export.cancellation();
+        let executor = cx.background_executor().clone();
+        let publication = cx.background_executor().spawn(async move {
+            publisher.publish_virtual_files(files, move |index, offset, length| {
+                executor.block(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => Err(ExportError::Changed),
+                        result = reader.read(index, offset, length) => result.map_err(|error| match error {
+                            rustterm::rdp::RdpError::FileCancelled => ExportError::Changed,
+                            _ => ExportError::Failed,
+                        }),
+                    }
+                })
+            })
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = publication.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(transfer) = this
+                    .incoming_files
+                    .as_mut()
+                    .filter(|t| t.offer_id == offer_id)
+                else {
+                    return;
+                };
+                match result {
+                    Ok(()) if export.is_current() => {
+                        transfer.mark_ready(true);
+                        this.clipboard.remote_files(export.cancellation());
+                        cx.default_global::<FileClipboard>().current = Some(export);
+                        cx.emit(PaneEvent::Activity);
+                        cx.notify();
+                    }
+                    result => this.remote_file_error(
+                        offer_id,
+                        result.err().unwrap_or(ExportError::Changed),
+                        cx,
+                    ),
+                }
+            });
+        });
+        if let Some(transfer) = &mut self.incoming_files {
+            transfer.task = Some(task);
+        }
     }
 
     pub(super) fn publish_remote_files(
@@ -322,7 +404,7 @@ impl RdpView {
             return;
         };
         transfer.received = transfer.total;
-        transfer.publishing = true;
+        transfer.stage = Stage::PublishingPaths;
         transfer.task = None;
         if !cx.has_global::<FileClipboard>() {
             cx.set_global(FileClipboard::default());
@@ -362,7 +444,7 @@ impl RdpView {
                 };
                 match result {
                     Ok(()) if export.is_current() => {
-                        transfer.ready = true;
+                        transfer.mark_ready(false);
                         this.clipboard.remote_files(export.cancellation());
                     }
                     result => this.remote_file_error(

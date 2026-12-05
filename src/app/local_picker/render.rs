@@ -1,4 +1,4 @@
-use super::{Control, ListingState, Picker, PickerMode, Purpose, model::PlaceKind, ui};
+use super::{Control, ListingState, Picker, PickerMode, Purpose, RowAction, model::PlaceKind, ui};
 use crate::app::{file_transfer::format_bytes, ui::escaped_name};
 use gpui::{
     AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, Render, Window, div,
@@ -206,6 +206,7 @@ impl Picker {
                 });
         div()
             .id(("picker-row", i))
+            .debug_selector(|| format!("picker-row-{i}"))
             .h(px(36.))
             .w_full()
             .px_3()
@@ -261,16 +262,25 @@ impl Picker {
                     if generation != this.generation || this.listing_state != ListingState::Ready {
                         return;
                     }
+                    let modifiers = event.modifiers();
                     if event.click_count() == 1 {
-                        this.choose(i, false, window, cx);
+                        let action = if modifiers.shift && this.purpose.selects_sources() {
+                            RowAction::Range {
+                                additive: modifiers.control || modifiers.platform,
+                            }
+                        } else {
+                            RowAction::Toggle
+                        };
+                        this.choose(i, action, window, cx);
                     } else if event.click_count() == 2
+                        && !modifiers.shift
                         && this
                             .directory
                             .as_ref()
                             .and_then(|d| d.entries.get(i))
                             .is_some_and(|entry| entry.is_dir)
                     {
-                        this.choose(i, true, window, cx);
+                        this.choose(i, RowAction::Open, window, cx);
                     }
                 }),
             )

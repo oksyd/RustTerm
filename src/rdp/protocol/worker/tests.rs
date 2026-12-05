@@ -3,19 +3,313 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Server SendDataIndication to the fixture's drdynvc channel (1005).
 fn dynamic_packet(payload: &[u8]) -> tokio_util::bytes::Bytes {
-    let mut data = vec![3, 0, 0, 0, 2, 0xf0, 0x80, 0x68, 0, 1, 3, 0xed, 0x70];
+    channel_fragment(1005, payload.len() as u32, 3, payload)
+}
+
+fn channel_fragment(
+    channel: u16,
+    total: u32,
+    flags: u32,
+    payload: &[u8],
+) -> tokio_util::bytes::Bytes {
+    let mut data = Vec::with_capacity(23 + payload.len());
+    data.extend_from_slice(&[3, 0, 0, 0, 2, 0xf0, 0x80, 0x68, 0, 1]);
+    data.extend_from_slice(&channel.to_be_bytes());
+    data.push(0x70);
     let length = (payload.len() + 8) as u16;
     if length >= 128 {
         data.extend((length | 0x8000).to_be_bytes());
     } else {
         data.push(length as u8);
     }
-    data.extend((payload.len() as u32).to_le_bytes());
-    data.extend(3u32.to_le_bytes());
-    data.extend(payload);
+    data.extend_from_slice(&total.to_le_bytes());
+    data.extend_from_slice(&flags.to_le_bytes());
+    data.extend_from_slice(payload);
     let length = (data.len() as u16).to_be_bytes();
     data[2..4].copy_from_slice(&length);
     data.into()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_paste_preserves_shift_for_local_and_remote_clipboards() {
+    let mut session = crate::rdp::input_worker::test_session();
+    for (kind, flags) in [(1u16, 0u16), (3, 1)] {
+        let mut body = kind.to_le_bytes().to_vec();
+        body.extend(flags.to_le_bytes());
+        body.extend([0; 4]);
+        session
+            .process(&channel_fragment(1004, 8, 3, &body))
+            .unwrap();
+    }
+    let (socket, peer) = tokio::io::duplex(65536);
+    let mut peer = Framed::new(peer);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, _) = watch::channel(None);
+    let (_presented, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    let command = RdpCommand::Clipboard {
+        revision: 1,
+        action: RdpClipboardAction::PasteText("terminal text".into(), RdpPasteShortcut::CtrlShiftV),
+    };
+    let queued = QueuedCommand::new(command, Some(CancellationToken::new()));
+    let Step::Outputs(offer) = worker.command(queued, Some(1)).await.unwrap() else {
+        panic!("expected clipboard format list");
+    };
+    worker.output(offer, None, Some(1), false).await.unwrap();
+    let formats = timeout(Duration::from_secs(2), peer.read_pdu())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(formats[0], 3); // TPKT clipboard format list
+    assert!(worker.clipboard.deliveries.is_empty());
+    worker.clipboard_packet(3, 1, &[]).await;
+    let expected = crate::rdp::input_worker::test_session()
+        .input(Input::PasteWithShift)
+        .unwrap();
+    for remote in [false, true] {
+        if remote {
+            let queued = QueuedCommand::new(
+                RdpCommand::PasteRemote(RdpPasteShortcut::CtrlShiftV),
+                Some(CancellationToken::new()),
+            );
+            assert!(matches!(
+                worker.command(queued, None).await.unwrap(),
+                Step::Skip
+            ));
+        }
+        let paste = timeout(Duration::from_secs(2), peer.read_pdu())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&expected[..], [Event::Send(packet)] if packet[..] == paste[..]));
+        if remote {
+            assert!(worker.clipboard.deliveries.is_empty());
+        } else {
+            assert_eq!(worker.clipboard.deliveries.len(), 1);
+            let delivered = worker.clipboard.deliveries.join_next().await;
+            worker.delivered(delivered).await.unwrap();
+        }
+    }
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_file_stream_requests_only_the_read_ranges_in_a_seven_gib_offer() {
+    exercise_large_file_offer(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "streams and verifies every byte of a 7 GiB file"]
+async fn seven_gib_clipboard_stream_matches_the_source_sha256() {
+    exercise_large_file_offer(true).await;
+}
+
+async fn exercise_large_file_offer(copy_all: bool) {
+    let fixture = include_bytes!("../../../../crates/rustrdp/examples/fixtures/server.rdp");
+    let session = crate::rdp::input_worker::fixture_with_clipboard(fixture, true).0;
+    let (socket, _peer) = tokio::io::duplex(65536);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, mut received) = mpsc::channel(16);
+    let (frames, _) = watch::channel(None);
+    let (_presented, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    let size = (7u64 << 30) + 3;
+    let descriptors = rustrdp::encode_clipboard_file_descriptors(&[rustrdp::ClipboardFile {
+        name: "large.iso".into(),
+        size,
+        directory: false,
+    }])
+    .unwrap();
+    let mut formats = 0xc001u32.to_le_bytes().to_vec();
+    formats.extend(b"FileGroupDescriptorW");
+    formats.resize(36, 0);
+    for (kind, flags, body) in [
+        (
+            7,
+            0,
+            &[1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, 0x24, 0, 0, 0][..],
+        ),
+        (1, 0, &[][..]),
+        (3, 1, &[][..]),
+        (2, 4, formats.as_slice()),
+        (5, 1, descriptors.as_slice()),
+    ] {
+        worker.clipboard_packet(kind, flags, body).await;
+    }
+    let reader = next_file_offer(&mut received, size);
+    assert!(worker.clipboard.download_deadline.is_none());
+    assert!(!worker.clipboard.downloads.is_busy());
+    if copy_all {
+        worker.verify_complete_copy(reader, size).await;
+        worker.input_worker.finish(&mut commands).await.unwrap();
+        return;
+    }
+    for (n, offset) in [(2u64 << 30) - 1, (4u64 << 30) - 1, size - 3, 2u64 << 30]
+        .into_iter()
+        .enumerate()
+    {
+        let task = tokio::spawn({
+            let reader = reader.clone();
+            async move { reader.read(0, offset, 3).await }
+        });
+        let requests = worker.next_file_request().await;
+        let index = n as u32 + 1;
+        let [Event::Send(request)] = requests.as_slice() else {
+            panic!("expected one request")
+        };
+        let body = &request[request.len() - 24..];
+        assert_eq!(body[..4], index.to_le_bytes());
+        assert_eq!(body[4..8], 0u32.to_le_bytes());
+        assert_eq!(body[8..12], 2u32.to_le_bytes()); // FILECONTENTS_RANGE
+        assert_eq!(body[12..20], offset.to_le_bytes());
+        assert_eq!(body[20..], 3u32.to_le_bytes());
+        let mut response = index.to_le_bytes().to_vec();
+        let failed = n == 3;
+        if !failed {
+            // A range may return fewer bytes than requested.
+            response.extend(b"ok");
+        }
+        worker
+            .clipboard_packet(9, if failed { 2 } else { 1 }, &response)
+            .await;
+        assert_eq!(
+            task.await.unwrap(),
+            if failed {
+                Err(RdpError::FileRangeRejected { offset })
+            } else {
+                Ok(b"ok".to_vec())
+            }
+        );
+    }
+    assert_eq!(reader.read(0, 0, 1).await, Err(RdpError::FileCancelled));
+    // A new copy can time out while reading the same file without closing the desktop.
+    worker.clipboard_packet(2, 4, &formats).await;
+    worker.clipboard_packet(5, 1, &descriptors).await;
+    let reader = next_file_offer(&mut received, size);
+    let offset = size - 1;
+    let read = tokio::spawn(async move { reader.read(0, offset, 1).await });
+    worker.next_file_request().await;
+    worker
+        .dispatch(Incoming::DownloadTimedOut, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.await.unwrap(),
+        Err(RdpError::FileRangeTimeout { offset })
+    );
+    assert!(
+        matches!(received.try_recv(), Ok(RdpEvent::RemoteFilesFailed {
+        error: RdpError::FileRangeTimeout { offset: at }, ..
+    }) if at == offset)
+    );
+    assert!(worker.session.is_active());
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+fn next_file_offer(events: &mut mpsc::Receiver<RdpEvent>, size: u64) -> RdpRemoteFileReader {
+    loop {
+        if let RdpEvent::RemoteFilesAvailable { reader, files, .. } = events.try_recv().unwrap() {
+            assert_eq!(files[0].size, size);
+            return reader;
+        }
+    }
+}
+
+impl Worker<'_, tokio::io::ReadHalf<tokio::io::DuplexStream>> {
+    async fn verify_complete_copy(&mut self, reader: RdpRemoteFileReader, size: u64) {
+        use sha2::{Digest, Sha256};
+
+        const MIB: u64 = 1 << 20;
+        let copied = tokio::spawn(async move {
+            let mut digest = Sha256::new();
+            let mut offset = 0;
+            while offset < size {
+                let length = (size - offset).min(MIB) as u32;
+                let data = reader.read(0, offset, length).await.unwrap();
+                assert!(!data.is_empty());
+                offset += data.len() as u64;
+                digest.update(data);
+            }
+            assert_eq!(offset, size);
+            format!("{:x}", digest.finalize())
+        });
+        for block in 0..size.div_ceil(MIB) {
+            let request = self.next_file_request().await;
+            let [Event::Send(packet)] = request.as_slice() else {
+                panic!("expected one file range request")
+            };
+            let body = &packet[packet.len() - 24..];
+            let offset = u64::from_le_bytes(body[12..20].try_into().unwrap());
+            let length = u32::from_le_bytes(body[20..24].try_into().unwrap()) as usize;
+            assert_eq!(offset, block * MIB);
+            assert_eq!(length as u64, (size - offset).min(MIB));
+            // In the source image each GiB has its own fill byte, and each
+            // MiB starts with its absolute little-endian u64 block number.
+            let mut response = body[..4].to_vec();
+            response.extend_from_slice(&block.to_le_bytes()[..length.min(8)]);
+            response.resize(4 + length, (offset >> 30) as u8);
+            self.clipboard_packet(9, 1, &response).await;
+        }
+        // Independent OpenSSL SHA-256 of the source, including its three-byte tail.
+        assert_eq!(
+            copied.await.unwrap(),
+            "e569989b1cdb0a11d47493a9b312d94677b987135d0506dada6958711aa08003"
+        );
+    }
+
+    async fn clipboard_packet(&mut self, kind: u16, flags: u16, body: &[u8]) {
+        let mut pdu = Vec::with_capacity(8 + body.len());
+        pdu.extend_from_slice(&kind.to_le_bytes());
+        pdu.extend_from_slice(&flags.to_le_bytes());
+        pdu.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        pdu.extend_from_slice(body);
+        let chunks = pdu.chunks(1600);
+        let count = chunks.len();
+        for (index, payload) in chunks.enumerate() {
+            let flags = u32::from(index == 0) | (u32::from(index + 1 == count) << 1);
+            let packet = channel_fragment(1004, pdu.len() as u32, flags, payload);
+            let Step::Outputs(outputs) = self.process_packet(packet, None).await.unwrap() else {
+                panic!("expected clipboard protocol events");
+            };
+            self.output(outputs, None, None, true).await.unwrap();
+        }
+    }
+
+    async fn next_file_request(&mut self) -> Vec<Event> {
+        let mut budget = InteractionBudget::new();
+        loop {
+            let incoming = self.next(&mut budget).await.unwrap().unwrap();
+            let reading = matches!(incoming, Incoming::ReadRemoteFile(_));
+            let step = self.dispatch(incoming, None).await.unwrap();
+            if reading {
+                let Step::Outputs(outputs) = step else {
+                    panic!("expected a file range request");
+                };
+                return outputs;
+            }
+        }
+    }
 }
 
 fn gfx_pdu(kind: u16, body: &[u8]) -> Vec<u8> {

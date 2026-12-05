@@ -2,6 +2,21 @@ use super::*;
 use std::net::{Ipv4Addr, TcpListener};
 use std::time::Instant;
 
+pub(super) fn file_offer(revision: u64, offer_id: u64) -> RdpEvent {
+    let size = (7 << 30) + 123;
+    RdpEvent::RemoteFilesAvailable {
+        revision,
+        offer_id,
+        files: Arc::from([rustrdp::ClipboardFile {
+            name: "image.iso".into(),
+            size,
+            directory: false,
+        }]),
+        total_bytes: size,
+        reader: rustterm::rdp::RdpRemoteFileReader::unavailable(),
+    }
+}
+
 pub(super) struct TestConnection {
     handle: rustterm::rdp::RdpHandle,
     pub(super) frames: watch::Sender<Option<Arc<RdpFrame>>>,

@@ -53,13 +53,14 @@ rdp-prevent-idle-help = After 30 seconds without input, briefly move the remote 
 rdp-connection-information = Connection information
 rdp-toolbar-metrics-help = Network round-trip time and desktop frame rate · Click for connection information
 
-rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. In full screen, Ctrl+Alt+Home focuses the connection bar. Use Tab to move between buttons and Esc to return to the desktop. Ctrl+Alt+End opens the remote Windows security screen. Ctrl+V pastes the clipboard or selected files. Ctrl+Shift+V forces the local clipboard.
+rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. In full screen, Ctrl+Alt+Home focuses the connection bar. Use Tab to move between buttons and Esc to return to the desktop. Ctrl+Alt+End opens the remote Windows security screen. Ctrl+V pastes the clipboard or selected files. In a remote Linux terminal, use Ctrl+Shift+C to copy and Ctrl+Shift+V to paste.
 
 rdp-control-release-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. Use the left Alt key; AltGr remains available for typing.
 
 rdp-controlling-remote-desktop-ctrl-alt-releases = Controlling remote desktop · Ctrl+Alt releases
 
 rdp-windows-logo-control-status = Windows key goes to the remote desktop · Ctrl+Alt releases
+rdp-windows-fullscreen-control-status = Windows key and Alt+Tab go to the remote desktop · Ctrl+Alt releases
 
 rdp-move-connection-bar = Drag to move the connection bar
 rdp-switch-or-move-bar = Click to switch desktops · Drag to move the bar
@@ -141,6 +142,10 @@ rdp-file-clipboard-is-unavailable-in-this-desktop-session = File clipboard is un
 rdp-file-clipboard-is-unavailable-use-send-files-instead = File clipboard is unavailable; use “Send files or folders…” instead
 
 rdp-file-paste-was-cancelled = File paste was cancelled
+
+rdp-file-range-timeout = Timed out waiting for the remote desktop to return file data at byte offset { $offset }.
+
+rdp-file-range-unavailable = The remote desktop did not return valid file data at byte offset { $offset }.
 
 rdp-fit = Fit
 

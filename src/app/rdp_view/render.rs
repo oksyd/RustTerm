@@ -358,6 +358,13 @@ impl Render for RdpView {
         let fullscreen = window.is_fullscreen();
         let immersive = fullscreen && self.config.remote_app.is_none();
         if self.fullscreen != immersive {
+            #[cfg(windows)]
+            if let super::control::KeyboardControl::Active(capture)
+            | super::control::KeyboardControl::Pending { capture, .. } = &self.control
+                && capture.fullscreen() != immersive
+            {
+                self.release_control(cx);
+            }
             if self.menu.is_some() {
                 self.return_from_menu(false, window, cx);
             }

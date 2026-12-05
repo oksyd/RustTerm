@@ -20,15 +20,15 @@ pub(super) enum ResumeControl {
 }
 
 #[cfg(any(windows, test))]
-fn note_logo_input(
+fn note_native_input(
     gesture: &mut crate::app::input_capture::release_gesture::ReleaseGesture,
     previous: Modifiers,
     chord_keys_held: bool,
-    logo_activity: bool,
+    native_activity: bool,
 ) {
-    // Win events arrive outside GPUI. A completed Win tap only invalidates a
+    // Captured system keys arrive outside GPUI. A completed tap invalidates a
     // release chord if that chord had already started.
-    if chord_keys_held || (previous.modified() && logo_activity) {
+    if chord_keys_held || (previous.modified() && native_activity) {
         gesture.interrupt();
     }
 }
@@ -123,9 +123,9 @@ impl RdpView {
     }
 
     #[cfg(windows)]
-    pub(super) fn observe_logo_gesture(&mut self, previous: Modifiers) {
+    pub(super) fn observe_native_gesture(&mut self, previous: Modifiers) {
         if let KeyboardControl::Active(capture) = &self.control {
-            note_logo_input(
+            note_native_input(
                 &mut self.release_gesture,
                 previous,
                 capture.chord_keys_held(),
@@ -327,7 +327,9 @@ impl RdpView {
                 ui::colors().warning,
             ),
             KeyboardControl::Active(_) => (
-                if cfg!(windows) {
+                if cfg!(windows) && self.fullscreen {
+                    i18n_key::RDP_WINDOWS_FULLSCREEN_CONTROL_STATUS
+                } else if cfg!(windows) {
                     i18n_key::RDP_WINDOWS_LOGO_CONTROL_STATUS
                 } else {
                     i18n_key::RDP_CONTROLLING_REMOTE_DESKTOP_CTRL_ALT_RELEASES
@@ -406,10 +408,10 @@ mod tests {
         ] {
             let mut gesture = ReleaseGesture::default();
             // A previous tap of Win is still pending when a fresh Ctrl press arrives.
-            note_logo_input(&mut gesture, none, logo_at_start, true);
+            note_native_input(&mut gesture, none, logo_at_start, true);
             assert!(!gesture.modifiers_changed(none, ctrl));
             assert!(!gesture.modifiers_changed(ctrl, both));
-            note_logo_input(&mut gesture, both, false, logo_tapped_during);
+            note_native_input(&mut gesture, both, false, logo_tapped_during);
             assert!(!gesture.modifiers_changed(both, ctrl));
             assert_eq!(gesture.modifiers_changed(ctrl, none), should_release);
         }

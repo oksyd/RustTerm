@@ -11,7 +11,7 @@ use rustterm::{
     i18n::{Message, tr},
     rdp::{
         RdpClient, RdpClipboardAction, RdpClipboardEvent, RdpCommand, RdpDesktopLayout, RdpEvent,
-        RdpFrame, RdpMouseButton, RdpSender,
+        RdpFrame, RdpMouseButton, RdpPasteShortcut, RdpSender,
     },
 };
 use std::{
@@ -286,7 +286,7 @@ impl RdpView {
                 // Window deactivation also emits blur; keep pending copies when
                 // switching to the local file manager without changing panes.
                 if !this.focus.is_focused(window) {
-                    this.clipboard.cancel_export();
+                    this.cancel_clipboard_export();
                 }
                 cx.notify();
             }),
@@ -622,6 +622,12 @@ impl RdpView {
         }
     }
 
+    fn cancel_clipboard_export(&mut self) {
+        self.clipboard.cancel_export();
+        self.file_export_snapshot = None;
+        self.content_publication = None;
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
@@ -635,7 +641,7 @@ impl RdpView {
                 self.suspend_metrics();
                 self.invalidate_frame_acknowledgements();
                 self.menu = None;
-                self.clipboard.cancel_export();
+                self.cancel_clipboard_export();
                 self.release_control(cx);
                 self.resize_task = None;
             } else {
@@ -776,17 +782,7 @@ impl RdpView {
         {
             return false;
         }
-        if matches!(
-            command,
-            RdpCommand::Key { pressed: true, .. }
-                | RdpCommand::MouseButton { pressed: true, .. }
-                | RdpCommand::Unicode(_)
-                | RdpCommand::Wheel { .. }
-                | RdpCommand::Resize { .. }
-                | RdpCommand::SetDesktopLayout(_)
-                | RdpCommand::ReleaseAll
-                | RdpCommand::PasteRemote
-        ) {
+        if command.interrupts_clipboard_read() || matches!(command, RdpCommand::PasteRemote(_)) {
             let pending = self.file_clipboard_read.is_some();
             self.cancel_file_clipboard_read();
             if pending {
@@ -862,7 +858,7 @@ impl RdpView {
     pub fn receiving_files(&self) -> bool {
         self.incoming_files
             .as_ref()
-            .is_some_and(|transfer| !transfer.ready)
+            .is_some_and(|transfer| !transfer.ready())
     }
 
     pub fn view_state(&self) -> RdpViewState {

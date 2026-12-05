@@ -55,7 +55,7 @@ An X11 or Wayland desktop, a working graphics driver, and system font libraries 
 
 **Windows portable ZIP.** Extract the archive or copy just `rustterm.exe` to a writable folder such as your Desktop. You can turn on **Automatically download Windows updates** in **Settings → Updates**. It is enabled by default for new configurations. RustTerm verifies each download and installs it when you quit. Choose **Restart RustTerm** to apply it immediately.
 
-Windows packages are preview builds. Full desktop runtime validation is pending. In an RDP session, click the remote desktop to send the Windows key to it. Press Ctrl and left Alt, then release both to return keyboard control to Windows. Remote audio plays through the default Windows output device. Microphone and shared-drive redirection currently require Linux. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
+Windows packages are preview builds. Full desktop runtime validation is pending. In an RDP session, click the desktop to send the Windows key to it. In full screen, Alt+Tab and Alt+Shift+Tab switch between remote apps. In a window, they switch between local apps. Press Ctrl and left Alt, then release both to return keyboard control to Windows. Remote audio plays through the default Windows output device. Microphone and shared-drive redirection currently require Linux. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
 
 ## User files
 

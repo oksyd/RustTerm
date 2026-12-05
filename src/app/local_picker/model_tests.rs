@@ -134,6 +134,49 @@ fn drive_switch_unc_and_full_paths_stay_native() {
     assert!(resolve_path(current, "D:relative").is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn explorer_quotes_wrap_exactly_one_path_and_preserve_drive_and_unc_rules() {
+    let current = Path::new(r"C:\users");
+    for path in [
+        r"D:\Team Files\release.zip",
+        r"\\server\Team Files\release.zip",
+    ] {
+        assert_eq!(
+            resolve_path(current, &format!(r#""{path}""#)).unwrap(),
+            Path::new(path)
+        );
+    }
+    for invalid in [
+        r#""""#,
+        r#""D:relative""#,
+        "\"C:\\bad\0name\"",
+        r#""D:\unterminated"#,
+        r#""D:\first" "D:\second""#,
+    ] {
+        assert_eq!(
+            resolve_path(current, invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_filename_can_contain_literal_outer_quotes() {
+    let temp = tempfile::tempdir().unwrap();
+    let name = r#""release notes""#;
+    let file = temp.path().join(name);
+    fs::write(&file, b"notes").unwrap();
+    let path = resolve_path(temp.path(), name).unwrap();
+    assert_eq!(
+        Directory::open(&path, PickerMode::Files)
+            .unwrap()
+            .selection(),
+        [file]
+    );
+}
+
 #[test]
 fn typed_directory_with_parent_returns_its_actual_ancestor() {
     let temp = tempfile::tempdir().unwrap();

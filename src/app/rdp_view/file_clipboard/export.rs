@@ -5,6 +5,8 @@ use std::{path::PathBuf, sync::Arc};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(test, windows))]
+mod virtual_files;
 #[cfg(windows)]
 mod windows;
 
@@ -63,7 +65,12 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(all(test, windows))]
     pub(crate) fn capture() -> Result<Self, ExportError> {
+        Self::capture_at(super::sequence())
+    }
+
+    pub(crate) fn capture_at(_sequence: Option<u32>) -> Result<Self, ExportError> {
         #[cfg(target_os = "linux")]
         {
             Ok(Self {
@@ -73,7 +80,7 @@ impl Snapshot {
         #[cfg(windows)]
         {
             Ok(Self {
-                sequence: super::windows::clipboard_sequence(),
+                sequence: _sequence.ok_or(ExportError::Unavailable)?,
             })
         }
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -147,7 +154,10 @@ impl Export {
         }
         #[cfg(windows)]
         {
-            self.owner.publish(windows::Content::files(&paths)?)
+            self.owner.publish(windows::Publication::Content(
+                windows::Content::files(&paths)?,
+                None,
+            ))
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -155,8 +165,26 @@ impl Export {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn publish_virtual_files(
+        &self,
+        files: Arc<[rustrdp::ClipboardFile]>,
+        read: impl Fn(u32, u64, u32) -> Result<Vec<u8>, ExportError> + Send + Sync + 'static,
+    ) -> Result<(), ExportError> {
+        self.owner.publish(windows::Publication::Files(
+            virtual_files::VirtualFiles::new(files, read),
+        ))
+    }
+
     /// Publishes all native representations under one selection ownership claim.
-    pub(crate) fn publish_content(&self, formats: Content) -> Result<(), ExportError> {
+    pub(crate) fn publish_content(
+        &self,
+        formats: Content,
+        operation: CancellationToken,
+    ) -> Result<(), ExportError> {
+        if operation.is_cancelled() {
+            return Err(ExportError::Changed);
+        }
         #[cfg(target_os = "linux")]
         {
             self.owner.publish(linux::Payload {
@@ -166,7 +194,8 @@ impl Export {
         }
         #[cfg(windows)]
         {
-            self.owner.publish(formats)
+            self.owner
+                .publish(windows::Publication::Content(formats, Some(operation)))
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {

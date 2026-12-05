@@ -130,42 +130,23 @@ async fn send_with_receipt(
     Ok(())
 }
 
-async fn send_paste(
-    session: &mut rustrdp::Session,
-    writer: &Writer,
-    input_order: &tokio::sync::Mutex<()>,
-    deliveries: &mut Deliveries,
+#[derive(Clone, Debug)]
+struct PendingPaste {
+    shortcut: RdpPasteShortcut,
     cancel: CancellationToken,
-    revision: u64,
-) -> Result<()> {
-    let _order = input_order.lock().await;
-    // The complete chord is one packet: cancellation must never leave
-    // modifiers pressed in the remote session.
-    let mut paste = session.input(Input::Paste)?;
-    let [Event::Send(packet)] = paste.as_mut_slice() else {
-        return Err(RdpError::Protocol("paste input packet count"));
-    };
-    send_with_receipt(
-        writer,
-        deliveries,
-        std::mem::take(packet),
-        Some(cancel),
-        Delivery::Paste { revision },
-    )
-    .await
 }
 
 #[derive(Clone, Debug)]
 struct ClipboardRequest {
     revision: u64,
     deadline: Instant,
-    paste: Option<CancellationToken>,
+    paste: Option<PendingPaste>,
 }
 impl ClipboardRequest {
     fn paste_cancelled(&self) -> bool {
         self.paste
             .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+            .is_some_and(|paste| paste.cancel.is_cancelled())
     }
 }
 
@@ -737,7 +718,7 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
             y,
         },
         RdpCommand::ReleaseAll => Input::ReleaseAll,
-        RdpCommand::PasteRemote => Input::Paste,
+        RdpCommand::PasteRemote(shortcut) => shortcut.input(),
         RdpCommand::Resize { .. }
         | RdpCommand::SetDesktopLayout(_)
         | RdpCommand::CancelDesktopLayout
@@ -1060,7 +1041,7 @@ mod tests {
         let mut request = None;
         let mut current_revision = 0;
         for action in [
-            RdpClipboardAction::PasteText("local text".into()),
+            RdpClipboardAction::PasteText("local text".into(), RdpPasteShortcut::CtrlV),
             RdpClipboardAction::SendText("local text".into()),
             RdpClipboardAction::RequestText,
         ] {
@@ -1126,7 +1107,10 @@ mod tests {
         let mut request = Some(ClipboardRequest {
             revision: 7,
             deadline: Instant::now() + Duration::from_secs(1),
-            paste: Some(CancellationToken::new()),
+            paste: Some(PendingPaste {
+                shortcut: RdpPasteShortcut::CtrlV,
+                cancel: CancellationToken::new(),
+            }),
         });
         let mut previous = None;
         commands
@@ -1220,7 +1204,10 @@ mod tests {
         let pending = Some(ClipboardRequest {
             revision: 1,
             deadline: Instant::now() + Duration::from_secs(1),
-            paste: Some(CancellationToken::new()),
+            paste: Some(PendingPaste {
+                shortcut: RdpPasteShortcut::CtrlV,
+                cancel: CancellationToken::new(),
+            }),
         });
         let mut request = pending.clone();
         let mut current_revision = 1;

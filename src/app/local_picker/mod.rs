@@ -114,6 +114,13 @@ enum ListingState {
     ResolvingInput,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowAction {
+    Toggle,
+    Open,
+    Range { additive: bool },
+}
+
 struct Picker {
     purpose: Purpose,
     title: String,
@@ -353,7 +360,13 @@ impl Picker {
         }
     }
 
-    fn choose(&mut self, index: usize, enter: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose(
+        &mut self,
+        index: usize,
+        action: RowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.listing_state != ListingState::Ready {
             return;
         }
@@ -363,7 +376,7 @@ impl Picker {
         let Some(entry) = dir.entries.get(index) else {
             return;
         };
-        if enter && entry.is_dir {
+        if action == RowAction::Open && entry.is_dir {
             let path = entry.path.clone();
             self.leave_path(window);
             self.navigate(path, window, cx);
@@ -374,6 +387,8 @@ impl Picker {
             if let Some(field) = &self.filename {
                 field.update(cx, |input, cx| input.set_value(&entry.name, cx));
             }
+        } else if let RowAction::Range { additive } = action {
+            dir.select_range(index, additive);
         } else {
             dir.toggle(index);
         }
@@ -525,7 +540,12 @@ impl Picker {
                 Control::Accept => self.accept(cx),
                 Control::List => {
                     if let Some(i) = self.cursor {
-                        self.choose(i, k.key != "space", window, cx)
+                        let action = if k.key == "space" {
+                            RowAction::Toggle
+                        } else {
+                            RowAction::Open
+                        };
+                        self.choose(i, action, window, cx)
                     }
                 }
                 _ => {}

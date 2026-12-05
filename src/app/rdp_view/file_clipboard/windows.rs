@@ -17,17 +17,16 @@ use windows_sys::Win32::{
             IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
         },
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_DIBV5, CF_HDROP},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
     },
     UI::Shell::CFSTR_PREFERREDDROPEFFECT,
 };
 
 mod files;
 
-enum NativeData {
+enum NativeImage {
     Png(Vec<u8>),
     Dib(Vec<u8>),
-    FileList(Vec<u8>),
 }
 
 pub(super) fn png_format() -> u32 {
@@ -51,8 +50,14 @@ fn image_formats() -> [u32; 3] {
     [png_format(), u32::from(CF_DIBV5), u32::from(CF_DIB)]
 }
 
+pub(super) fn native_text_available(files: bool) -> bool {
+    available(u32::from(CF_UNICODETEXT)) && !(files && available(u32::from(CF_HDROP)))
+}
+
 pub(super) fn native_available(files: bool) -> bool {
-    (files && available(u32::from(CF_HDROP))) || image_formats().into_iter().any(available)
+    available(u32::from(CF_UNICODETEXT))
+        || (files && available(u32::from(CF_HDROP)))
+        || image_formats().into_iter().any(available)
 }
 
 pub(super) fn read(
@@ -67,12 +72,7 @@ pub(super) fn read(
     if !native_available(files) {
         return Ok((None, sequence));
     }
-    let (data, sequence) = snapshot(&cancel, files, sequence)?;
-    let selection = match data {
-        NativeData::Png(bytes) => SelectionData::Content(content::from_png(bytes)?),
-        NativeData::Dib(bytes) => SelectionData::Content(content::from_dib(bytes)?),
-        NativeData::FileList(bytes) => SelectionData::Files(files::paths(&bytes, &cancel)?),
-    };
+    let (selection, sequence) = snapshot(&cancel, files, sequence)?;
     check_cancel(&cancel)?;
     if clipboard_sequence() != sequence {
         return Err(ReadError::Changed);
@@ -97,8 +97,8 @@ fn snapshot(
     cancel: &AtomicBool,
     files: bool,
     sequence: u32,
-) -> Result<(NativeData, u32), ReadError> {
-    let _close = open_clipboard(ptr::null_mut(), || cancel.load(Ordering::Relaxed))?;
+) -> Result<(SelectionData, u32), ReadError> {
+    let clipboard = open_clipboard(ptr::null_mut(), || cancel.load(Ordering::Relaxed))?;
     if sequence != clipboard_sequence() {
         return Err(ReadError::Changed);
     }
@@ -111,26 +111,86 @@ fn snapshot(
             files::check_copy_effect(&copy_data(effect, 64)?)?;
         }
         let bytes = copy_data(u32::from(CF_HDROP), super::MAX_LIST_BYTES)?;
-        return Ok((NativeData::FileList(bytes), clipboard_sequence()));
+        let sequence = clipboard_sequence();
+        drop(clipboard);
+        return Ok((
+            SelectionData::Files(files::paths(&bytes, cancel)?),
+            sequence,
+        ));
     }
-    for format in image_formats() {
-        if available(format) {
-            match copy_data(format, MAX_CONTENT_BYTES) {
-                // Delayed rendering can update the sequence inside GetClipboardData.
-                Ok(bytes) => {
-                    let image = if format == png_format() {
-                        NativeData::Png(bytes)
-                    } else {
-                        NativeData::Dib(bytes)
-                    };
-                    return Ok((image, clipboard_sequence()));
-                }
-                Err(ReadError::Failed) => continue,
-                Err(error) => return Err(error),
-            }
+    let unicode = u32::from(CF_UNICODETEXT);
+    let text = available(unicode)
+        .then(|| {
+            with_data(unicode, |bytes| {
+                Ok(bytes[..bytes.len().min(MAX_UNICODE_BYTES)].to_vec())
+            })
+        })
+        .transpose();
+    let image = read_image_data();
+    // Delayed rendering can advance the sequence while the clipboard is open.
+    let sequence = clipboard_sequence();
+    drop(clipboard);
+
+    let text = text.and_then(|bytes| bytes.as_deref().map(decode_unicode_text).transpose());
+    let image = image.and_then(|image| {
+        image
+            .map(|image| match image {
+                NativeImage::Png(bytes) => content::from_png(bytes),
+                NativeImage::Dib(bytes) => content::from_dib(bytes),
+            })
+            .transpose()
+    });
+    // Keep each usable representation so the remote application can choose one.
+    let content = match (image, text) {
+        (Ok(Some(mut content)), text) => {
+            content.text = text.ok().flatten();
+            content
+        }
+        (_, Ok(Some(text))) => rustrdp::ClipboardContent {
+            text: Some(text),
+            ..Default::default()
+        },
+        (Err(error), _) | (_, Err(error)) => return Err(error),
+        (Ok(None), Ok(None)) => return Err(ReadError::Failed),
+    };
+    Ok((SelectionData::Content(content), sequence))
+}
+
+fn read_image_data() -> Result<Option<NativeImage>, ReadError> {
+    for format in image_formats()
+        .into_iter()
+        .filter(|format| available(*format))
+    {
+        match copy_data(format, MAX_CONTENT_BYTES) {
+            Ok(bytes) if format == png_format() => return Ok(Some(NativeImage::Png(bytes))),
+            Ok(bytes) => return Ok(Some(NativeImage::Dib(bytes))),
+            Err(ReadError::Failed) => continue,
+            Err(error) => return Err(error),
         }
     }
-    Err(ReadError::Failed)
+    Ok(None)
+}
+
+const MAX_UNICODE_BYTES: usize = (rustterm::rdp::MAX_CLIPBOARD_BYTES + 1) * 2;
+
+fn decode_unicode_text(bytes: &[u8]) -> Result<String, ReadError> {
+    let units = bytes.as_chunks::<2>().0;
+    let end = units.iter().position(|unit| *unit == [0, 0]).ok_or(
+        if bytes.len() == MAX_UNICODE_BYTES {
+            ReadError::TextTooLarge
+        } else {
+            ReadError::Invalid
+        },
+    )?;
+    let mut text = String::new();
+    for ch in char::decode_utf16(units[..end].iter().copied().map(u16::from_le_bytes)) {
+        let ch = ch.map_err(|_| ReadError::Invalid)?;
+        if text.len() + ch.len_utf8() > rustterm::rdp::MAX_CLIPBOARD_BYTES {
+            return Err(ReadError::TextTooLarge);
+        }
+        text.push(ch);
+    }
+    Ok(text)
 }
 
 pub(super) struct ClipboardLock(std::marker::PhantomData<*mut ()>);
@@ -166,6 +226,18 @@ pub(super) fn open_clipboard(
 
 /// The caller keeps the clipboard open. All supported formats use HGLOBAL.
 fn copy_data(format: u32, limit: usize) -> Result<Vec<u8>, ReadError> {
+    with_data(format, |bytes| {
+        if bytes.len() > limit {
+            return Err(ReadError::TooLarge);
+        }
+        Ok(bytes.to_vec())
+    })
+}
+
+fn with_data<T>(
+    format: u32,
+    read: impl FnOnce(&[u8]) -> Result<T, ReadError>,
+) -> Result<T, ReadError> {
     // SAFETY: the clipboard is open on this thread. Its data is borrowed from
     // Windows and copied while locked; it is never freed or used after closing.
     unsafe {
@@ -174,7 +246,7 @@ fn copy_data(format: u32, limit: usize) -> Result<Vec<u8>, ReadError> {
             return Err(ReadError::Failed);
         }
         let size = GlobalSize(handle);
-        if size > limit {
+        if size > isize::MAX as usize {
             return Err(ReadError::TooLarge);
         }
         if size == 0 {
@@ -187,7 +259,7 @@ fn copy_data(format: u32, limit: usize) -> Result<Vec<u8>, ReadError> {
         let _unlock = DropGuard::new(handle, |handle| {
             GlobalUnlock(handle);
         });
-        Ok(std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec())
+        read(std::slice::from_raw_parts(data.cast::<u8>(), size))
     }
 }
 

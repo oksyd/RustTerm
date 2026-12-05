@@ -44,6 +44,7 @@ pub(super) struct Directory {
     pub entries: Vec<Entry>,
     mode: PickerMode,
     selected: BTreeSet<usize>,
+    anchor: Option<usize>,
     proposed: Option<PathBuf>,
 }
 
@@ -117,6 +118,7 @@ impl Directory {
             entries,
             mode,
             selected: BTreeSet::new(),
+            anchor: None,
             proposed: None,
         })
     }
@@ -142,12 +144,31 @@ impl Directory {
             return;
         }
         self.proposed = None;
+        self.anchor = Some(index);
         if !self.selected.remove(&index) {
             if matches!(self.mode, PickerMode::Directory | PickerMode::SaveFile) {
                 self.selected.clear();
             }
             self.selected.insert(index);
         }
+    }
+
+    pub(super) fn select_range(&mut self, index: usize, additive: bool) {
+        if !self
+            .entries
+            .get(index)
+            .is_some_and(|entry| self.mode.accepts(entry.is_dir))
+        {
+            return;
+        }
+        let anchor = *self.anchor.get_or_insert(index);
+        if !additive {
+            self.selected.clear();
+        }
+        self.selected.extend(
+            (anchor.min(index)..=anchor.max(index))
+                .filter(|&i| self.mode.accepts(self.entries[i].is_dir)),
+        );
     }
 
     pub(super) fn selection(&self) -> Vec<PathBuf> {
@@ -180,6 +201,18 @@ impl Directory {
 }
 
 pub(super) fn resolve_path(current: &Path, input: &str) -> io::Result<PathBuf> {
+    // Explorer's "Copy as path" encloses each path in double quotes.
+    #[cfg(windows)]
+    let input = {
+        let path = input
+            .strip_prefix('"')
+            .and_then(|path| path.strip_suffix('"'))
+            .unwrap_or(input);
+        if path.contains('"') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        path
+    };
     if input.is_empty() || input.contains('\0') {
         return Err(io::ErrorKind::InvalidInput.into());
     }

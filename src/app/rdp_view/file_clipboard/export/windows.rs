@@ -10,6 +10,7 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
+mod ole;
 mod worker;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
@@ -18,6 +19,11 @@ use windows_sys::Win32::{
 };
 
 pub(crate) struct Content(Vec<(u32, Vec<u8>)>);
+
+pub(super) enum Publication {
+    Content(Content, Option<CancellationToken>),
+    Files(super::virtual_files::VirtualFiles),
+}
 
 impl Content {
     pub(super) fn files(paths: &[PathBuf]) -> Result<Self, ExportError> {
@@ -110,7 +116,7 @@ pub(super) struct Owner {
 
 impl Owner {
     pub(super) fn begin(sequence: u32) -> Result<Self, ExportError> {
-        if sequence != clipboard_sequence() {
+        if !worker::matches_snapshot(sequence) {
             return Err(ExportError::Changed);
         }
         Ok(Self {
@@ -126,7 +132,7 @@ impl Owner {
         let current = if self.published.load(Ordering::Acquire) {
             self.publisher.owns_clipboard()
         } else {
-            self.sequence == clipboard_sequence()
+            worker::matches_snapshot(self.sequence)
         };
         if !current {
             self.cancel();
@@ -139,10 +145,13 @@ impl Owner {
     }
 
     pub(super) fn cancel(&self) {
-        self.cancelled.cancel();
+        if !self.cancelled.is_cancelled() {
+            self.cancelled.cancel();
+            self.publisher.revoke();
+        }
     }
 
-    pub(super) fn publish(&self, content: Content) -> Result<(), ExportError> {
+    pub(super) fn publish(&self, content: Publication) -> Result<(), ExportError> {
         if !self.is_current() {
             return Err(ExportError::Changed);
         }

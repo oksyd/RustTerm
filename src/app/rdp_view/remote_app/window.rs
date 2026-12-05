@@ -397,29 +397,10 @@ impl ApplicationWindow {
             return;
         }
         let key = &event.keystroke;
-        if self.clipboard
-            && key.modifiers.control
-            && !key.modifiers.alt
-            && !key.modifiers.shift
-            && matches!(key.key.as_str(), "c" | "x")
-        {
+        if self.clipboard && super::super::input::copy_shortcut(&key.key, key.modifiers) {
             let _ = self.owner.update(cx, |owner, cx| {
                 owner.applications.active = Some(self.remote.id);
-                if let Some(revision) = owner.begin_clipboard(cx) {
-                    let local = owner.read_clipboard(cx);
-                    owner.send(
-                        RdpCommand::Clipboard {
-                            revision,
-                            action: RdpClipboardAction::Cancel,
-                        },
-                        cx,
-                    );
-                    owner.clipboard.expect_remote_copy(local);
-                    owner
-                        .clipboard
-                        .remember_native_copy(super::super::file_clipboard::sequence());
-                    owner.file_export_snapshot = Some(owner.capture_clipboard_snapshot(cx));
-                }
+                owner.start_remote_copy(cx)
             });
         }
         if let Some(text) = crate::app::text_input::alt_gr_text(key) {
@@ -430,13 +411,12 @@ impl ApplicationWindow {
             return;
         }
 
-        if let Some(force_local) =
+        if let Some(shortcut) =
             super::super::input::paste_shortcut(&key.key, key.modifiers, self.clipboard)
         {
-            self.release();
             let _ = self.owner.update(cx, |owner, cx| {
                 owner.applications.active = Some(self.remote.id);
-                owner.start_clipboard_action(true, force_local, window, cx);
+                owner.start_clipboard_action(Some(shortcut), window, cx);
             });
             window.prevent_default();
             cx.stop_propagation();

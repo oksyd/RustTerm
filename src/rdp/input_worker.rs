@@ -57,6 +57,7 @@ impl InputWorker {
                         && matches!(
                             queued.command,
                             RdpCommand::Key { .. }
+                                | RdpCommand::PasteRemote(_)
                                 | RdpCommand::Unicode(_)
                                 | RdpCommand::Pointer { .. }
                                 | RdpCommand::MouseButton { .. }
@@ -80,7 +81,7 @@ impl InputWorker {
                         };
                         match result {
                             Ok(Some((batch, is_hover))) => {
-                                writer.enqueue_input(batch, is_hover).await?;
+                                writer.enqueue_input(batch, is_hover, queued.paste).await?;
                                 rejection = None;
                                 // One watch value coalesces pointer redraws and idle activity.
                                 activity_tx.send_replace(Some(Instant::now()));
@@ -168,12 +169,21 @@ pub(super) fn test_session_with_tail() -> (rustrdp::Session, &'static [u8]) {
 }
 
 #[cfg(test)]
-pub(super) fn session_from_fixture(mut bytes: &[u8]) -> (rustrdp::Session, &[u8]) {
+pub(super) fn session_from_fixture(bytes: &[u8]) -> (rustrdp::Session, &[u8]) {
+    fixture_with_clipboard(bytes, false)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_with_clipboard(
+    mut bytes: &[u8],
+    clipboard_files: bool,
+) -> (rustrdp::Session, &[u8]) {
     let config = rustrdp::ClientConfig {
         username: "offline-example".into(),
         width: 320,
         height: 200,
         graphics_pipeline: true,
+        clipboard_files,
         frame_acknowledgements: std::num::NonZeroU32::new(3),
         ..rustrdp::ClientConfig::default()
     };
@@ -228,6 +238,50 @@ mod tests {
             x: 12,
             y: 20,
         }
+    }
+
+    #[tokio::test]
+    async fn consecutive_remote_pastes_arrive_before_the_following_keystroke() {
+        let (sender, mut commands) = super::super::tests::sender();
+        for _ in 0..2 {
+            sender
+                .try_send(RdpCommand::PasteRemote(RdpPasteShortcut::CtrlShiftV))
+                .unwrap();
+        }
+        let key = || RdpCommand::Key {
+            scancode: 0x1e,
+            pressed: true,
+        };
+        sender.try_send(key()).unwrap();
+
+        let session = test_session();
+        session.resume_input();
+        let (client, peer) = tokio::io::duplex(4096);
+        let writer = transport::Writer::new(transport::Framed::new(client), Duration::from_secs(2));
+        let mut peer = transport::Framed::new(peer);
+        let mut worker = InputWorker::start(
+            &mut commands,
+            session.input_controller(),
+            writer.sender(),
+            mpsc::channel(4).0,
+        );
+        let mut reference = test_session();
+        for input in [
+            rustrdp::Input::PasteWithShift,
+            rustrdp::Input::PasteWithShift,
+            protocol::input(key()).unwrap(),
+        ] {
+            let events = reference.input(input).unwrap();
+            let [rustrdp::Event::Send(expected)] = &events[..] else {
+                panic!("expected one keyboard packet")
+            };
+            let packet = timeout(Duration::from_secs(2), peer.read_pdu())
+                .await
+                .expect("ready remote input must not wait for a clipboard acknowledgement")
+                .unwrap();
+            assert_eq!(packet.as_ref(), expected);
+        }
+        worker.finish(&mut commands).await.unwrap();
     }
 
     #[tokio::test]

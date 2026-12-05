@@ -1,16 +1,18 @@
-//! Keep the Windows logo key and the keys pressed with it in the remote desktop.
+//! Route captured Windows shortcuts to the foreground remote desktop.
 
 use crate::app::interaction::PromptGate;
 use rustterm::rdp::RdpCommand;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
 };
 use tokio_util::sync::CancellationToken;
 
 const LEFT_LOGO: u8 = 0x5b;
 const RIGHT_LOGO: u8 = 0x5c;
 const RIGHT_ALT: u8 = 0xa5;
+const TAB: u8 = 0x09;
+const TAB_SCAN: u16 = 0x0f;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
@@ -71,6 +73,51 @@ impl LogoChord {
     }
 }
 
+// WH_KEYBOARD_LL runs before GPUI receives the corresponding modifier
+// messages. A captured Tab must follow every preceding Alt/Shift change.
+#[derive(Default)]
+struct TaskSwitch {
+    keys: BTreeSet<u8>,
+    pending: VecDeque<SwitchEvent>,
+    held: bool,
+    remote_down: bool,
+    discard_held: bool,
+    forwarded: (bool, bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchEvent {
+    Modifiers(bool, bool),
+    Tab(bool),
+}
+
+impl TaskSwitch {
+    fn control(&self) -> bool {
+        self.keys.contains(&0xa2) || self.keys.contains(&0xa3)
+    }
+
+    fn modifiers(&self) -> (bool, bool) {
+        let alt = self.keys.contains(&0xa4) || (self.keys.contains(&RIGHT_ALT) && !self.control());
+        (alt, self.keys.contains(&0xa0) || self.keys.contains(&0xa1))
+    }
+
+    fn observe_modifier(&mut self, vk: u8, pressed: bool) {
+        if !(0xa0..=0xa5).contains(&vk) {
+            return;
+        }
+        let previous = self.modifiers();
+        if pressed {
+            self.keys.insert(vk);
+        } else {
+            self.keys.remove(&vk);
+        }
+        let (alt, shift) = self.modifiers();
+        if (alt, shift) != previous {
+            self.pending.push_back(SwitchEvent::Modifiers(alt, shift));
+        }
+    }
+}
+
 struct State {
     hwnd: usize,
     send: Box<dyn Fn(RdpCommand) -> bool>,
@@ -81,10 +128,94 @@ struct State {
     interrupted: Cell<bool>,
     key_press_generation: Cell<u64>,
     chord: RefCell<LogoChord>,
+    switcher: RefCell<Option<TaskSwitch>>,
 }
 
 impl State {
-    fn new(hwnd: usize, prompts: &PromptGate, send: impl Fn(RdpCommand) -> bool + 'static) -> Self {
+    fn modifiers_forwarded(&self, alt: bool, shift: bool) {
+        let mut guard = self.switcher.borrow_mut();
+        let Some(switcher) = &mut *guard else { return };
+        if self.revoked.is_cancelled() || self.composing.get() {
+            return;
+        }
+        if switcher.forwarded == (alt, shift) {
+            if !alt
+                && !shift
+                && switcher.modifiers() == (false, false)
+                && !switcher
+                    .pending
+                    .iter()
+                    .any(|edge| matches!(edge, SwitchEvent::Tab(_)))
+            {
+                switcher.pending.clear();
+            }
+            return;
+        }
+        switcher.forwarded = (alt, shift);
+        if let Some(index) = switcher
+            .pending
+            .iter()
+            .position(|edge| *edge == SwitchEvent::Modifiers(alt, shift))
+        {
+            // Some modifier notifications may be coalesced. Skip presses whose
+            // modifiers were never delivered, but always finish an owned hold.
+            if switcher
+                .pending
+                .drain(..=index)
+                .any(|edge| edge == SwitchEvent::Tab(false))
+                && switcher.remote_down
+            {
+                switcher.remote_down = false;
+                if !self.send_key(TAB_SCAN, false) {
+                    return;
+                }
+            }
+        }
+        self.flush_tabs(switcher);
+    }
+
+    fn flush_tabs(&self, switcher: &mut TaskSwitch) {
+        while let Some(SwitchEvent::Tab(pressed)) = switcher.pending.front().copied() {
+            switcher.pending.pop_front();
+            if pressed || switcher.remote_down {
+                switcher.remote_down = pressed;
+                if !self.send_key(TAB_SCAN, pressed) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn reset_task_switch(&self) {
+        if let Some(switcher) = &mut *self.switcher.borrow_mut() {
+            // ReleaseAll has reset the remote. Consume the eventual break for
+            // a still-held Tab without delivering it to a different recipient.
+            *switcher = TaskSwitch {
+                discard_held: switcher.held || switcher.discard_held,
+                ..Default::default()
+            };
+        }
+    }
+
+    fn send_key(&self, scancode: u16, pressed: bool) -> bool {
+        self.interrupted.set(true);
+        if !(self.send)(RdpCommand::Key { scancode, pressed }) {
+            self.revoke();
+            return false;
+        }
+        if pressed {
+            self.key_press_generation
+                .update(|generation| generation.wrapping_add(1));
+        }
+        true
+    }
+
+    fn new(
+        hwnd: usize,
+        fullscreen: bool,
+        prompts: &PromptGate,
+        send: impl Fn(RdpCommand) -> bool + 'static,
+    ) -> Self {
         Self {
             hwnd,
             send: Box::new(send),
@@ -95,6 +226,7 @@ impl State {
             interrupted: Cell::new(false),
             key_press_generation: Cell::new(0),
             chord: RefCell::default(),
+            switcher: RefCell::new(fullscreen.then(TaskSwitch::default)),
         }
     }
 
@@ -122,7 +254,7 @@ impl State {
         scan: u32,
         extended: bool,
         pressed: bool,
-        already_down: impl FnOnce() -> bool,
+        already_down: impl Fn() -> bool,
     ) -> bool {
         // Windows may synthesize Left Ctrl alongside Right Alt for AltGr. The
         // local Ctrl+Alt release gesture must ignore both edges of Right Alt.
@@ -132,6 +264,55 @@ impl State {
         let Ok(mut chord) = self.chord.try_borrow_mut() else {
             return false;
         };
+        let Ok(mut switcher) = self.switcher.try_borrow_mut() else {
+            return false;
+        };
+        if let Some(switcher) = &mut *switcher {
+            if vk == TAB && switcher.discard_held {
+                switcher.discard_held = pressed;
+                return true;
+            }
+            if switcher.pending.len() >= 128 {
+                // Non-forwarded modifier history alone must never evict the
+                // capture (e.g. input methods that consume modifier messages).
+                if switcher.held
+                    || switcher
+                        .pending
+                        .iter()
+                        .any(|edge| matches!(edge, SwitchEvent::Tab(_)))
+                {
+                    self.revoke();
+                    return false;
+                }
+                switcher.pending.clear();
+                let (alt, shift) = switcher.modifiers();
+                if (alt, shift) != switcher.forwarded {
+                    switcher
+                        .pending
+                        .push_back(SwitchEvent::Modifiers(alt, shift));
+                }
+            }
+            if vk == TAB
+                && !extended
+                && scan == u32::from(TAB_SCAN)
+                && (switcher.held
+                    || (pressed
+                        && !self.composing.get()
+                        && !chord.logo_held()
+                        && !chord.owned.contains(&TAB_SCAN)
+                        && switcher.modifiers().0
+                        && !switcher.control()
+                        && (!switcher.pending.is_empty()
+                            || switcher.forwarded == switcher.modifiers())
+                        && !already_down()))
+            {
+                switcher.held = pressed;
+                switcher.pending.push_back(SwitchEvent::Tab(pressed));
+                self.interrupted.set(true);
+                self.flush_tabs(switcher);
+                return true;
+            }
+        }
         match chord.route(
             vk,
             scan,
@@ -140,16 +321,17 @@ impl State {
             !self.composing.get(),
             already_down,
         ) {
-            Route::Local => false,
+            Route::Local => {
+                if !self.composing.get()
+                    && let Some(switcher) = &mut *switcher
+                {
+                    switcher.observe_modifier(vk, pressed);
+                }
+                false
+            }
             Route::Suppress => true,
             Route::Remote(scancode, pressed) => {
-                self.interrupted.set(true);
-                if !(self.send)(RdpCommand::Key { scancode, pressed }) {
-                    self.revoke();
-                } else if pressed {
-                    self.key_press_generation
-                        .update(|generation| generation.wrapping_add(1));
-                }
+                self.send_key(scancode, pressed);
                 true
             }
         }
@@ -247,9 +429,12 @@ mod native {
                 unavailable()
             );
             let sender = sender.clone();
-            let state = Rc::new(State::new(hwnd, prompts, move |cmd| {
-                sender.try_send(cmd).is_ok()
-            }));
+            let state = Rc::new(State::new(
+                hwnd,
+                window.is_fullscreen(),
+                prompts,
+                move |cmd| sender.try_send(cmd).is_ok(),
+            ));
             ensure!(
                 OWNER.with_borrow(Option::is_none),
                 Message::new(key::RDP_KEYBOARD_CAPTURE_ALREADY_REQUESTED)
@@ -283,6 +468,24 @@ mod native {
 
         pub(in crate::app::input_capture) fn chord_keys_held(&self) -> bool {
             !self.state.chord.borrow().owned.is_empty()
+                || self
+                    .state
+                    .switcher
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|switcher| switcher.held)
+        }
+
+        pub(in crate::app::input_capture) fn fullscreen(&self) -> bool {
+            self.state.switcher.borrow().is_some()
+        }
+
+        pub(in crate::app::input_capture) fn modifiers_forwarded(&self, alt: bool, shift: bool) {
+            self.state.modifiers_forwarded(alt, shift);
+        }
+
+        pub(in crate::app::input_capture) fn reset_task_switch(&self) {
+            self.state.reset_task_switch();
         }
 
         pub(in crate::app::input_capture) fn take_gesture_interruption(&self) -> bool {
@@ -321,8 +524,145 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fullscreen_task_switch_waits_for_alt_and_shift_on_the_remote() {
+        use std::rc::Rc;
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let events = delivered.clone();
+        let capture = State::new(1, true, &PromptGate::default(), move |cmd| {
+            if let RdpCommand::Key { scancode, pressed } = cmd {
+                events.borrow_mut().push((scancode, pressed));
+            }
+            true
+        });
+        // Low-level hooks can see the whole gesture before GPUI dispatches
+        // even the first modifier. Neither Tab edge may overtake its modifiers.
+        assert!(!capture.route(0xa4, 0x38, false, true, || false));
+        assert!(!capture.route(0xa0, 0x2a, false, true, || false));
+        assert!(capture.route(9, 0x0f, false, true, || false));
+        assert!(!capture.route(0xa0, 0x2a, false, false, || true));
+        assert!(capture.route(9, 0x0f, false, false, || true));
+        assert!(capture.route(9, 0x0f, false, true, || false));
+        assert!(capture.route(9, 0x0f, false, true, || true));
+        assert!(capture.route(9, 0x0f, false, false, || true));
+        assert!(!capture.route(0xa4, 0x38, false, false, || true));
+        assert!(delivered.borrow().is_empty());
+        // An earlier mouse/key event may also sync the still-idle remote
+        // modifiers before the queued keyboard messages reach the view.
+        capture.modifiers_forwarded(false, false);
+        for (alt, shift, scancode, pressed) in [
+            (true, false, 0x38, true),
+            (true, true, 0x2a, true),
+            (true, false, 0x2a, false),
+            (false, false, 0x38, false),
+        ] {
+            delivered.borrow_mut().push((scancode, pressed));
+            capture.modifiers_forwarded(alt, shift);
+        }
+        assert_eq!(
+            *delivered.borrow(),
+            [
+                (0x38, true),
+                (0x2a, true),
+                (0x0f, true),
+                (0x2a, false),
+                (0x0f, false),
+                (0x0f, true),
+                (0x0f, true),
+                (0x0f, false),
+                (0x38, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn composition_and_coalesced_modifiers_leave_each_remote_tab_released() {
+        use std::rc::Rc;
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let events = delivered.clone();
+        let capture = State::new(1, true, &PromptGate::default(), move |cmd| {
+            if let RdpCommand::Key { scancode, pressed } = cmd {
+                events.borrow_mut().push((scancode, pressed));
+            }
+            true
+        });
+        capture.composing.set(true);
+        for _ in 0..70 {
+            assert!(!capture.route(0xa4, 0x38, false, true, || false));
+            assert!(!capture.route(0xa4, 0x38, false, false, || true));
+        }
+        capture.composing.set(false);
+        assert!(capture.active_in(1));
+        assert!(!capture.route(0xa4, 0x38, false, true, || false));
+        capture.modifiers_forwarded(true, false);
+        assert!(capture.route(TAB, 0x0f, false, true, || false));
+        assert_eq!(delivered.borrow().as_slice(), [(0x0f, true)]);
+        assert!(!capture.route(0xa0, 0x2a, false, true, || false));
+        assert!(capture.route(TAB, 0x0f, false, false, || true));
+        assert!(!capture.route(0xa0, 0x2a, false, false, || true));
+        assert!(!capture.route(0xa4, 0x38, false, false, || true));
+        // GPUI reported Alt-up without ever forwarding Shift.
+        capture.modifiers_forwarded(false, false);
+        assert_eq!(delivered.borrow().as_slice(), [(0x0f, true), (0x0f, false)]);
+    }
+
+    #[test]
+    fn windowed_capture_plain_tab_altgr_and_ctrl_alt_tab_stay_local() {
+        for (full, ctrl, alt) in [
+            (false, false, 0xa4),
+            (true, false, 0),
+            (true, true, 0xa4),
+            (true, true, RIGHT_ALT),
+        ] {
+            let capture = State::new(1, full, &PromptGate::default(), |_| {
+                panic!("unexpected remote input")
+            });
+            if ctrl {
+                assert!(!capture.route(0xa2, 0x1d, false, true, || false));
+            }
+            if alt != 0 {
+                assert!(!capture.route(alt, 0x38, alt == RIGHT_ALT, true, || false));
+            }
+            assert!(!capture.route(TAB, 0x0f, false, true, || false));
+            assert!(!capture.route(TAB, 0x0f, false, false, || true));
+        }
+    }
+
+    #[test]
+    fn release_all_discards_held_tab_until_its_break_and_clears_pending_modifiers() {
+        let deliveries = std::rc::Rc::new(Cell::new(0));
+        let count = deliveries.clone();
+        let capture = State::new(1, true, &PromptGate::default(), move |_| {
+            count.set(count.get() + 1);
+            true
+        });
+        assert!(!capture.route(0xa4, 0x38, false, true, || false));
+        assert!(capture.route(TAB, 0x0f, false, true, || false));
+        capture.reset_task_switch();
+        capture.modifiers_forwarded(true, false);
+        assert!(capture.route(TAB, 0x0f, false, true, || true));
+        assert!(capture.route(TAB, 0x0f, false, false, || true));
+        assert!(!capture.route(TAB, 0x0f, false, true, || false));
+        assert_eq!(deliveries.get(), 0);
+    }
+
+    #[test]
+    fn changing_from_win_to_alt_while_tab_is_held_keeps_tab_with_its_original_owner() {
+        let capture = State::new(1, true, &PromptGate::default(), |_| true);
+        assert!(capture.route(LEFT_LOGO, 0, true, true, || false));
+        assert!(capture.route(TAB, 0x0f, false, true, || false));
+        assert!(capture.route(LEFT_LOGO, 0, true, false, || false));
+        assert!(!capture.route(0xa4, 0x38, false, true, || false));
+        capture.modifiers_forwarded(true, false);
+        assert!(capture.route(TAB, 0x0f, false, true, || false));
+        assert!(capture.route(TAB, 0x0f, false, false, || false));
+        assert!(!capture.route(0xa4, 0x38, false, false, || true));
+        capture.modifiers_forwarded(false, false);
+        assert!(!capture.route(TAB, 0x0f, false, true, || false));
+    }
+
+    #[test]
     fn windows_logo_capture_keeps_altgr_local_and_interrupts_the_release_gesture() {
-        let capture = State::new(1, &PromptGate::default(), |_| {
+        let capture = State::new(1, false, &PromptGate::default(), |_| {
             panic!("unexpected remote input")
         });
         for pressed in [true, false] {
@@ -339,7 +679,7 @@ mod tests {
             let prompts = PromptGate::default();
             let delivered = Rc::new(RefCell::new(Vec::new()));
             let events = delivered.clone();
-            let capture = State::new(1, &prompts, move |cmd| {
+            let capture = State::new(1, false, &prompts, move |cmd| {
                 let accepted = !matches!(cmd, RdpCommand::Key { scancode: 0x1e, .. });
                 events.borrow_mut().push(cmd);
                 accepted

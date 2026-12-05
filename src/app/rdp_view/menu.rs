@@ -405,7 +405,7 @@ impl RdpView {
                         || self
                             .incoming_files
                             .as_ref()
-                            .is_some_and(|transfer| !transfer.ready)
+                            .is_some_and(|transfer| !transfer.ready())
                         || self
                             .file_transfer
                             .as_ref()

@@ -8,6 +8,8 @@ pub(crate) use concurrent::SessionInput;
 pub use concurrent::{EncodedInput, InputController, InputGeneration};
 
 const MAX_PACKET_EVENTS: usize = u8::MAX as usize;
+const CONTROL: [u16; 2] = [0x1d, 0xe01d];
+const SHIFT: [u16; 2] = [0x2a, 0x36];
 
 /// Logical button independent of the client's native window system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,6 +49,11 @@ pub enum Input {
     /// Windows modifiers are temporarily released and then restored; keys
     /// introduced by the chord are released before returning.
     Paste,
+    /// Send Ctrl+Shift+V with the same clipboard and held-key guarantees as
+    /// [`Input::Paste`]. Applications such as terminals use this shortcut.
+    PasteWithShift,
+    /// Send Shift+Insert, preserving physical keys held across the gesture.
+    PasteWithShiftInsert,
     /// Move the remote pointer.
     Pointer {
         /// Horizontal coordinate in remote desktop pixels.
@@ -198,7 +205,9 @@ impl InputState {
                 events.push(key(scancode, action));
             }
             Input::Unicode(ref text) => return unicode_packets(text, info),
-            Input::Paste => self.paste(&mut events),
+            Input::Paste => self.paste(0x2f, &[CONTROL], &mut events),
+            Input::PasteWithShift => self.paste(0x2f, &[CONTROL, SHIFT], &mut events),
+            Input::PasteWithShiftInsert => self.paste(0xe052, &[SHIFT], &mut events),
             Input::Pointer { x, y } => {
                 if preceding.is_empty() {
                     let event = self.move_to(x, y, info);
@@ -301,33 +310,29 @@ impl InputState {
         }
     }
 
-    fn paste(&self, events: &mut Vec<Event>) {
+    fn paste(&self, scancode: u16, modifiers: &[[u16; 2]], events: &mut Vec<Event>) {
         use KeyAction::{Press, Release, Repeat};
-        const INCOMPATIBLE: [u16; 6] = [0x2a, 0x36, 0x38, 0xe038, 0xe05b, 0xe05c];
-        for scancode in INCOMPATIBLE {
-            if self.keys.contains(&scancode) {
-                events.push(key(scancode, Release));
-            }
-        }
-        let control_held = self.keys.contains(&0x1d) || self.keys.contains(&0xe01d);
-        if !control_held {
-            events.push(key(0x1d, Press));
-        }
-        // If V is physically held, this is one repeat, not a release/repress
-        // cycle whose restoration would generate an additional character.
-        if self.keys.contains(&0x2f) {
-            events.push(key(0x2f, Repeat));
+        const ALT: [u16; 2] = [0x38, 0xe038];
+        const LOGO: [u16; 2] = [0xe05b, 0xe05c];
+        let incompatible = [CONTROL, SHIFT, ALT, LOGO]
+            .into_iter()
+            .filter(|pair| !modifiers.contains(pair))
+            .flatten()
+            .filter(|code| self.keys.contains(code));
+        let synthetic = modifiers
+            .iter()
+            .filter(|pair| !pair.iter().any(|code| self.keys.contains(code)))
+            .map(|pair| pair[0]);
+        events.extend(incompatible.clone().map(|code| key(code, Release)));
+        events.extend(synthetic.clone().map(|code| key(code, Press)));
+        // Repeating a physically held target key keeps its real key-up paired.
+        if self.keys.contains(&scancode) {
+            events.push(key(scancode, Repeat));
         } else {
-            events.extend([key(0x2f, Press), key(0x2f, Release)]);
+            events.extend([key(scancode, Press), key(scancode, Release)]);
         }
-        if !control_held {
-            events.push(key(0x1d, Release));
-        }
-        for scancode in INCOMPATIBLE {
-            if self.keys.contains(&scancode) {
-                events.push(key(scancode, Press));
-            }
-        }
+        events.extend(synthetic.rev().map(|code| key(code, Release)));
+        events.extend(incompatible.map(|code| key(code, Press)));
     }
 }
 
@@ -645,6 +650,7 @@ mod tests {
         };
         assert_eq!(send(held_v), [0]);
         assert_eq!(send(Input::Paste), [0, 0x4000, 0xc000]);
+        assert_eq!(send(Input::PasteWithShift), [0, 0, 0x4000, 0xc000, 0xc000]);
         assert_eq!(send(Input::ReleaseAll), [0xc000]);
     }
 
@@ -978,6 +984,96 @@ mod tests {
             assert_eq!(
                 decode_keys(&state.encode(Input::ReleaseAll, &info).unwrap(), fast),
                 [(0xe01d, false)],
+            );
+        }
+    }
+
+    #[test]
+    fn shifted_paste_preserves_the_physical_modifiers_and_delivers_one_v() {
+        for fast in [false, true] {
+            let info = info(fast);
+            for (held, expected) in [
+                (
+                    &[][..],
+                    &[
+                        (0x1d, true),
+                        (0x2a, true),
+                        (0x2f, true),
+                        (0x2f, false),
+                        (0x2a, false),
+                        (0x1d, false),
+                    ][..],
+                ),
+                (&[0x1d, 0x36], &[(0x2f, true), (0x2f, false)]),
+                (&[0xe01d, 0x2a], &[(0x2f, true), (0x2f, false)]),
+                (
+                    &[0xe01d, 0x38, 0xe05c, 0x2f],
+                    &[
+                        (0x38, false),
+                        (0xe05c, false),
+                        (0x2a, true),
+                        (0x2f, true),
+                        (0x2a, false),
+                        (0x38, true),
+                        (0xe05c, true),
+                    ],
+                ),
+            ] {
+                let mut state = InputState::default();
+                for &scancode in held {
+                    state
+                        .encode(
+                            Input::Key {
+                                scancode,
+                                pressed: true,
+                            },
+                            &info,
+                        )
+                        .unwrap();
+                }
+                let packets = state.encode(Input::PasteWithShift, &info).unwrap();
+                assert_eq!(decode_keys(&packets, fast), expected);
+                let releases = state.encode(Input::ReleaseAll, &info).unwrap();
+                let mut expected_releases: Vec<_> =
+                    held.iter().map(|&code| (code, false)).collect();
+                expected_releases.sort_unstable();
+                assert_eq!(decode_keys(&releases, fast), expected_releases);
+            }
+        }
+    }
+
+    #[test]
+    fn shift_insert_preserves_the_insert_key_and_only_adds_missing_modifiers() {
+        for fast in [false, true] {
+            let info = info(fast);
+            let mut state = InputState::default();
+            assert_eq!(
+                decode_keys(
+                    &state.encode(Input::PasteWithShiftInsert, &info).unwrap(),
+                    fast
+                ),
+                [(0x2a, true), (0xe052, true), (0xe052, false), (0x2a, false)]
+            );
+            for scancode in [0xe01d, 0x36, 0xe052] {
+                state
+                    .encode(
+                        Input::Key {
+                            scancode,
+                            pressed: true,
+                        },
+                        &info,
+                    )
+                    .unwrap();
+            }
+            let packets = state.encode(Input::PasteWithShiftInsert, &info).unwrap();
+            assert_eq!(
+                decode_keys(&packets, fast),
+                [(0xe01d, false), (0xe052, true), (0xe01d, true)]
+            );
+            let releases = state.encode(Input::ReleaseAll, &info).unwrap();
+            assert_eq!(
+                decode_keys(&releases, fast),
+                [(0x36, false), (0xe01d, false), (0xe052, false)]
             );
         }
     }

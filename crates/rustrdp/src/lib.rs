@@ -89,6 +89,7 @@ pub mod wire;
 
 pub use channels::audio::{AudioEvent, AudioFormat, AudioSamples, AudioToken};
 pub use channels::audio_input::{CaptureEvent, CaptureRequest};
+pub use channels::clipboard::encode_clipboard_file_descriptors;
 pub use clipboard::{
     ClipboardContent, ClipboardFile, ClipboardFileRequest, MAX_CLIPBOARD_FILE_CHUNK,
     MAX_CLIPBOARD_FILES,

@@ -175,7 +175,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     .clipboard
                     .remote_files
                     .as_ref()
-                    .is_none_or(|(id, _)| *id != offer_id)
+                    .is_none_or(|offer| offer.id != offer_id)
                 {
                     return Ok(Step::Skip);
                 }
@@ -237,24 +237,45 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         };
         Ok(Step::Outputs(outputs))
     }
-    pub(super) async fn download_timeout(&mut self) -> Result<Step> {
-        let outputs = {
-            self.clipboard.downloads.cancel();
-            self.clipboard.download_deadline = None;
-            let Some((offer_id, _)) = self.clipboard.remote_files.take() else {
-                return Ok(Step::Skip);
-            };
-            self.clipboard.progress.remove(&(true, offer_id));
-            self.events
-                .send(RdpEvent::RemoteFilesFailed {
-                    offer_id,
-                    error: RdpError::Timeout,
-                })
-                .await
-                .map_err(|_| RdpError::Disconnected)?;
-            self.session.cancel_remote_files(offer_id)?
+    pub(super) async fn fail_remote_files(&mut self, error: RdpError) -> Result<Vec<Event>> {
+        self.clipboard.downloads.cancel();
+        self.clipboard.download_deadline = None;
+        let Some(offer) = self.clipboard.remote_files.take() else {
+            return Ok(Vec::new());
         };
-        Ok(Step::Outputs(outputs))
+        let offer_id = offer.id;
+        if let Some(read) = offer.read {
+            let _ = read.reply.send(Err(error.clone()));
+        }
+        self.clipboard.progress.remove(&(true, offer_id));
+        self.events
+            .send(RdpEvent::RemoteFilesFailed { offer_id, error })
+            .await
+            .map_err(|_| RdpError::Disconnected)?;
+        Ok(self.session.cancel_remote_files(offer_id)?)
+    }
+
+    pub(super) fn read_remote_file(&mut self, read: RemoteFileRead) -> Step {
+        let Some(offer) = &mut self.clipboard.remote_files else {
+            return Step::Skip;
+        };
+        if read.reply.is_closed() || self.media.locked.load(Ordering::Acquire) {
+            return Step::Skip;
+        }
+        match self
+            .session
+            .request_clipboard_file(offer.id, read.index, read.offset, read.length)
+        {
+            Ok(outputs) => {
+                offer.read = Some(read);
+                self.clipboard.download_deadline = Some(Instant::now() + self.duration);
+                Step::Outputs(outputs)
+            }
+            Err(error) => {
+                let _ = read.reply.send(Err(error.into()));
+                Step::Skip
+            }
+        }
     }
     pub(super) async fn publish_progress(&mut self) -> Result<Step> {
         // Coalesce byte counters and reserve UI capacity for clipboard
@@ -323,67 +344,77 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 offer_id,
                 files: offered,
             } => {
-                let Some(total_bytes) = offered
-                    .iter()
-                    .try_fold(0u64, |total, file| total.checked_add(file.size))
-                else {
-                    self.events
-                        .send(RdpEvent::RemoteFilesFailed {
-                            offer_id,
-                            error: RdpError::FileSelection,
-                        })
-                        .await
-                        .map_err(|_| RdpError::Disconnected)?;
-                    outputs.extend(self.session.cancel_remote_files(offer_id)?);
-                    return Ok(());
+                let total_bytes = match downloads::validate_metadata(&offered) {
+                    Ok(total) => total,
+                    Err(error) => {
+                        self.events
+                            .send(RdpEvent::RemoteFilesFailed { offer_id, error })
+                            .await
+                            .map_err(|_| RdpError::Disconnected)?;
+                        outputs.extend(self.session.cancel_remote_files(offer_id)?);
+                        return Ok(());
+                    }
                 };
-                let count = offered.len();
-                self.clipboard.remote_files = Some((offer_id, offered));
+                let files: Arc<[_]> = offered.into();
+                let (requests, reads) = mpsc::channel(1);
+                self.clipboard.remote_files = Some(RemoteOffer {
+                    id: offer_id,
+                    files: files.clone(),
+                    requests: reads,
+                    read: None,
+                });
                 self.events
                     .send(RdpEvent::RemoteFilesAvailable {
                         revision: self.clipboard.revision,
                         offer_id,
-                        files: count,
+                        files,
                         total_bytes,
+                        reader: RdpRemoteFileReader { requests },
                     })
                     .await
                     .map_err(|_| RdpError::Disconnected)?;
             }
             Event::ClipboardFileContents { request, data } => {
-                if self
+                let Some(offer) = self
                     .clipboard
                     .remote_files
-                    .as_ref()
-                    .is_none_or(|(id, _)| *id != request.offer_id)
-                    || self.clipboard.downloads.active_offer() != Some(request.offer_id)
+                    .as_mut()
+                    .filter(|offer| offer.id == request.offer_id)
+                else {
+                    return Ok(());
+                };
+                if offer.read.is_none()
+                    && self.clipboard.downloads.active_offer() != Some(request.offer_id)
                 {
                     return Ok(());
                 }
-                let result = if self
+                let result = if self.media.locked.load(Ordering::Acquire) {
+                    Err(RdpError::FileCancelled)
+                } else if self
                     .clipboard
                     .download_deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)
                 {
-                    Err(RdpError::Timeout)
+                    Err(RdpError::FileRangeTimeout {
+                        offset: request.offset,
+                    })
                 } else {
-                    data.ok_or(RdpError::FileDownload)
-                        .and_then(|data| self.clipboard.downloads.accept(request, data))
+                    data.ok_or(RdpError::FileRangeRejected {
+                        offset: request.offset,
+                    })
                 };
-                if let Err(error) = result {
-                    self.clipboard.downloads.cancel();
-                    self.clipboard.remote_files = None;
-                    self.clipboard.download_deadline = None;
-                    self.clipboard.progress.remove(&(true, request.offer_id));
-                    self.events
-                        .send(RdpEvent::RemoteFilesFailed {
-                            offer_id: request.offer_id,
-                            error,
-                        })
-                        .await
-                        .map_err(|_| RdpError::Disconnected)?;
-                    outputs.extend(self.session.cancel_remote_files(request.offer_id)?);
-                } else {
-                    self.clipboard.download_deadline = Some(Instant::now() + self.duration);
+                match result {
+                    Ok(data) => {
+                        if let Some(read) = offer.read.take() {
+                            self.clipboard.download_deadline = None;
+                            let _ = read.reply.send(Ok(data));
+                        } else if let Err(error) = self.clipboard.downloads.accept(request, data) {
+                            outputs.extend(self.fail_remote_files(error).await?);
+                        } else {
+                            self.clipboard.download_deadline = Some(Instant::now() + self.duration);
+                        }
+                    }
+                    Err(error) => outputs.extend(self.fail_remote_files(error).await?),
                 }
             }
             Event::ClipboardRemoteFilesCancelled { offer_id } => {
@@ -391,7 +422,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     .clipboard
                     .remote_files
                     .as_ref()
-                    .is_some_and(|(id, _)| *id == offer_id)
+                    .is_some_and(|offer| offer.id == offer_id)
                 {
                     self.clipboard.remote_files = None;
                     self.clipboard.downloads.cancel();
@@ -453,17 +484,8 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     .await?;
                 } else {
                     self.last_rejection = None;
-                    if let Some(cancel) = request.paste {
-                        self.clipboard.queued_paste = Some(cancel.clone());
-                        send_paste(
-                            &mut self.session,
-                            &self.writer,
-                            &self.input_order,
-                            &mut self.clipboard.deliveries,
-                            cancel,
-                            request.revision,
-                        )
-                        .await?;
+                    if let Some(paste) = request.paste {
+                        self.send_paste(paste, request.revision).await?;
                     } else {
                         self.events
                             .send(RdpEvent::Clipboard {

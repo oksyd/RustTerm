@@ -17,7 +17,7 @@ fn publish(
     export: &super::super::export::Export,
     content: super::super::export::Content,
 ) -> Result<(), super::super::export::ExportError> {
-    pump_until(|| export.publish_content(content))
+    pump_until(|| export.publish_content(content, tokio_util::sync::CancellationToken::new()))
 }
 
 fn pump_until<T: Send>(task: impl FnOnce() -> T + Send) -> T {
@@ -104,7 +104,7 @@ fn windows_pastes_received_files_and_folders_as_a_native_copy() {
     );
 }
 
-fn read_image(cancelled: bool) -> Result<Option<SelectionData>, ReadError> {
+fn read_content(cancelled: bool) -> Result<Option<SelectionData>, ReadError> {
     read(
         Arc::new(AtomicBool::new(cancelled)),
         false,
@@ -295,7 +295,7 @@ fn windows_bitmaps_and_png_become_browser_paste_images() {
     ] {
         clipboard.put(format, &data);
         assert!(native_available(false));
-        let Some(SelectionData::Content(content)) = read_image(false).unwrap() else {
+        let Some(SelectionData::Content(content)) = read_content(false).unwrap() else {
             panic!("native image was lost");
         };
         let image = image::load_from_memory(content.png.as_ref().expect("PNG representation"))
@@ -309,15 +309,69 @@ fn windows_bitmaps_and_png_become_browser_paste_images() {
 
     // Cancellation never consumes the clipboard; malformed image data is not
     // forwarded, and a failed read releases the OS lock for the next copy.
-    assert!(matches!(read_image(true), Err(ReadError::Cancelled)));
+    assert!(matches!(read_content(true), Err(ReadError::Cancelled)));
     clipboard.put(png_id, b"not a PNG");
-    assert!(matches!(read_image(false), Err(ReadError::Invalid)));
+    assert!(matches!(read_content(false), Err(ReadError::Invalid)));
     clipboard.put(
         u32::from(windows_sys::Win32::System::Ole::CF_UNICODETEXT),
         &[b'x', 0, 0, 0],
     );
-    assert!(!native_available(false));
-    assert!(matches!(read_image(false), Ok(None)));
+    let Some(SelectionData::Content(text)) = read_content(false).unwrap() else {
+        panic!("the new plain text should replace the previous image");
+    };
+    assert_eq!(text.text.as_deref(), Some("x"));
+}
+
+#[test]
+fn windows_terminal_paste_keeps_unicode_text_when_the_selection_also_offers_an_image() {
+    let _serial = CLIPBOARD_TEST.lock().unwrap();
+    let clipboard = Clipboard::new();
+    let selection = "第一行\r\n🦀";
+    let mut encoded: Vec<u8> = selection
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    // Win32 allocations can contain padding after the first UTF-16 terminator.
+    encoded.extend([0xab, 0xcd]);
+    let unicode = u32::from(windows_sys::Win32::System::Ole::CF_UNICODETEXT);
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[10, 20, 30, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    for (formats, image_expected) in [
+        (
+            vec![
+                (png_format(), png.as_slice()),
+                (unicode, encoded.as_slice()),
+            ],
+            true,
+        ),
+        (vec![(unicode, encoded.as_slice())], false),
+    ] {
+        clipboard.put_formats(&formats);
+        let Some(SelectionData::Content(content)) = read_content(false).unwrap() else {
+            panic!("missing clipboard text");
+        };
+        assert_eq!(content.text.as_deref(), Some(selection));
+        assert_eq!(content.png.is_some(), image_expected);
+    }
+}
+
+#[test]
+fn unicode_text_stops_at_its_terminator_and_respects_the_utf8_byte_limit() {
+    assert_eq!(decode_unicode_text(&[0, 0, 0xff]), Ok(String::new()));
+    assert_eq!(decode_unicode_text(&[0x2d, 0x4e]), Err(ReadError::Invalid));
+    assert_eq!(
+        decode_unicode_text(&[0x00, 0xd8, 0, 0]),
+        Err(ReadError::Invalid)
+    );
+    let limit = rustterm::rdp::MAX_CLIPBOARD_BYTES;
+    let mut bytes = [0x2d, 0x4e].repeat(limit / 3);
+    bytes.extend([b'x', 0, 0, 0]);
+    assert_eq!(decode_unicode_text(&bytes).unwrap().len(), limit);
+    bytes.splice(0..0, [b'x', 0]);
+    assert_eq!(decode_unicode_text(&bytes), Err(ReadError::TextTooLarge));
 }
 
 #[test]
@@ -389,7 +443,7 @@ fn remote_images_are_pasteable_locally_and_never_replace_a_newer_copy() {
         assert!(export.is_current());
         assert!(available(png_format()));
         assert!(available(u32::from(CF_DIBV5)));
-        let Some(SelectionData::Content(local)) = read_image(false).unwrap() else {
+        let Some(SelectionData::Content(local)) = read_content(false).unwrap() else {
             panic!("remote image did not reach the Windows clipboard");
         };
         assert_eq!(
@@ -422,7 +476,46 @@ fn remote_images_are_pasteable_locally_and_never_replace_a_newer_copy() {
     .unwrap();
     drop(export);
     assert!(matches!(
-        read_image(false),
+        read_content(false),
         Ok(Some(SelectionData::Content(_)))
     ));
+}
+
+#[test]
+fn windows_publishes_remote_terminal_text_only_for_the_original_host_selection() {
+    use super::super::export::{Export, ExportError, Snapshot, prepare_content};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    let _serial = CLIPBOARD_TEST.lock().unwrap();
+    let clipboard = Clipboard::new();
+    let format = u32::from(CF_UNICODETEXT);
+    let newer = "newer host copy";
+    let encoded: Vec<_> = newer
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    clipboard.put(format, &encoded);
+    let original_sequence = clipboard_sequence();
+    let stale = Export::begin(Snapshot::capture_at(Some(original_sequence)).unwrap()).unwrap();
+    clipboard.put(format, &encoded);
+    let selection = rustrdp::ClipboardContent {
+        text: Some("Ubuntu 终端 🌍\r\nline two".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        publish(&stale, prepare_content(&selection).unwrap()),
+        Err(ExportError::Changed)
+    );
+    let Some(SelectionData::Content(retained)) = read_content(false).unwrap() else {
+        panic!("expected native Unicode text");
+    };
+    assert_eq!(retained.text.as_deref(), Some(newer));
+
+    let export = Export::begin(Snapshot::capture().unwrap()).unwrap();
+    publish(&export, prepare_content(&selection).unwrap()).unwrap();
+    let Some(SelectionData::Content(received)) = read_content(false).unwrap() else {
+        panic!("expected native Unicode text from the remote terminal");
+    };
+    assert_eq!(received, selection);
 }

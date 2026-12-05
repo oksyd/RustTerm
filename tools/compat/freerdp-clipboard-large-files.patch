@@ -1,0 +1,30 @@
+--- a/winpr/libwinpr/clipboard/synthetic_file.c
++++ b/winpr/libwinpr/clipboard/synthetic_file.c
+@@ -1232,8 +1232,6 @@
+                            BYTE** actual_data, UINT32* actual_size)
+ {
+ 	UINT error = NO_ERROR;
+-	DWORD dwLow = 0;
+-	DWORD dwHigh = 0;
+ 
+ 	WINPR_ASSERT(file);
+ 	WINPR_ASSERT(actual_data);
+@@ -1298,15 +1296,13 @@
+ 			WLog_DBG(TAG, "file %p force seeking to %" PRIu64 ", current %" PRId64, file->fd,
+ 			         offset, file->offset);
+ 
+-			dwHigh = offset >> 32;
+-			dwLow = offset & 0xFFFFFFFF;
+-			if (INVALID_SET_FILE_POINTER == SetFilePointer(file->fd,
+-			                                               WINPR_ASSERTING_INT_CAST(LONG, dwLow),
+-			                                               (PLONG)&dwHigh, FILE_BEGIN))
++			const LARGE_INTEGER position = { .QuadPart = (INT64)offset };
++			if (!SetFilePointerEx(file->fd, position, nullptr, FILE_BEGIN))
+ 			{
+ 				error = GetLastError();
+ 				break;
+ 			}
++			file->offset = position.QuadPart;
+ 		}
+ 
+ 		BYTE* buffer = malloc(size);

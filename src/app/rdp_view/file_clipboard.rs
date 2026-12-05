@@ -50,6 +50,8 @@ pub(super) enum ReadError {
     Cancelled,
     Changed,
     TooLarge,
+    #[cfg(windows)]
+    TextTooLarge,
     Invalid,
     #[cfg(any(target_os = "linux", windows, test))]
     Nonlocal,
@@ -68,6 +70,8 @@ impl ReadError {
             Self::Changed => {
                 i18n_key::RDP_THE_CLIPBOARD_CHANGED_WHILE_READING_FILES_COPY_AND_PASTE_AGAIN
             }
+            #[cfg(windows)]
+            Self::TextTooLarge => i18n_key::RDP_CLIPBOARD_TEXT_IS_LIMITED_TO_1_MIB,
             Self::TooLarge => i18n_key::RDP_THE_CLIPBOARD_FILE_LIST_IS_TOO_LARGE_SELECT_FEWER_FILES,
             Self::Invalid => i18n_key::RDP_THE_CLIPBOARD_CONTAINS_AN_INVALID_FILE_LIST,
             #[cfg(any(target_os = "linux", windows, test))]
@@ -83,6 +87,17 @@ pub(super) fn native_available(_files: bool) -> bool {
     #[cfg(windows)]
     {
         windows::native_available(_files)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub(super) fn native_text_available(_files: bool) -> bool {
+    #[cfg(windows)]
+    {
+        windows::native_text_available(_files)
     }
     #[cfg(not(windows))]
     {

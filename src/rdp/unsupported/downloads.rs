@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 use super::{RdpError, Result};
 use std::{path::PathBuf, sync::Arc};
+pub(super) fn validate_metadata(_: &[rustrdp::ClipboardFile]) -> Result<u64> {
+    Err(RdpError::Unsupported("clipboard files on this platform"))
+}
 pub(super) enum Next {
     Request {
         index: u32,
