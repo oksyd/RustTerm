@@ -1,8 +1,17 @@
+## [0.1.28] - 2026-12-05
+
+### 🚀 Features
+
+- *(rdp)* Stream files on paste and preserve clipboard shortcuts
 ## [0.1.27] - 2026-12-04
 
 ### 🚀 Features
 
 - *(windows)* Support RDP audio playback and clipboard file transfers
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.27
 ## [0.1.26] - 2026-12-04
 
 ### 🐛 Bug Fixes
