@@ -30,12 +30,8 @@ impl AutoReconnectCookie {
             // A future field layout is not a usable version-1 reconnect credential.
             return Ok(None);
         }
-        // FreeRDP servers omit the four-byte cbFieldData prefixes from Length.
-        // Still require each field and the full final padding in the Share PDU.
-        if (length != bytes.len() && length + 4 * fields.count_ones() as usize != bytes.len())
-            || r.u32_le()? != 28
-        {
-            return Err(Error::Invalid("auto-reconnect logon length"));
+        if r.u32_le()? != 28 {
+            return Err(Error::Invalid("auto-reconnect field length"));
         }
         let server = r.take(28)?;
         if fields & 2 != 0 {
@@ -44,8 +40,15 @@ impl AutoReconnectCookie {
             }
             r.skip(8)?;
         }
+        let unpadded_len = bytes.len() - r.remaining_len();
         r.skip(570)?;
         r.finish()?;
+        // MS-RDPBCGR 4.3.3 excludes Pad from Length; 2.2.10.1.1.4 describes
+        // the full size. FreeRDP includes Pad but omits the cbFieldData prefixes.
+        let freerdp_len = bytes.len() - 4 * fields.count_ones() as usize;
+        if ![unpadded_len, bytes.len(), freerdp_len].contains(&length) {
+            return Err(Error::Invalid("auto-reconnect logon length"));
+        }
         if server[..4] != 28u32.to_le_bytes() {
             return Err(Error::Invalid("auto-reconnect cookie length"));
         }
@@ -80,8 +83,14 @@ mod tests {
         logon.extend_from_slice(&[1; 16]);
         logon.extend_from_slice(&8u32.to_le_bytes());
         logon.extend_from_slice(&[0; 8]);
-        logon.extend_from_slice(&[0; 570]);
-        assert!(AutoReconnectCookie::from_logon(&logon).unwrap().is_some());
+        logon.extend_from_slice(&[0xaa; 570]);
+        let cookie = AutoReconnectCookie::from_logon(&logon).unwrap().unwrap();
+        // Both the reconnect and logon error fields precede the pad.
+        logon[..2].copy_from_slice(&50u16.to_le_bytes());
+        assert_eq!(
+            AutoReconnectCookie::from_logon(&logon).unwrap(),
+            Some(cookie)
+        );
         for len in [0, 1, 2, 5, 7, 13, 32, 38, 40, 49, 619] {
             assert!(AutoReconnectCookie::from_logon(&logon[..len]).is_err());
         }

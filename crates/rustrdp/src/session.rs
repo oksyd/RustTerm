@@ -2440,12 +2440,16 @@ mod tests {
         payload.extend_from_slice(&[0x55; 16]);
         payload.extend_from_slice(&[0; 570]);
         let pdu = slow(38, &payload);
+        assert!(matches!(
+            session.process(&pdu).unwrap().as_slice(),
+            [Event::AutoReconnect(Some(_))]
+        ));
         // Verify both Enhanced RDP client responses against independent HMAC-MD5
         // vectors, including a server cookie update during reactivation.
         for (byte, length, expected) in [
             (
                 0x55,
-                608u16,
+                38u16, // MS-RDPBCGR 4.3.3 excludes the trailing pad from Length.
                 [
                     0xa3, 0xba, 0x96, 0xdd, 0x23, 0xad, 0x75, 0x02, 0x3e, 0x50, 0x89, 0x7c, 0x61,
                     0xba, 0x5b, 0x30,
