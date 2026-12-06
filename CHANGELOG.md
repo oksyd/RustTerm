@@ -3,6 +3,10 @@
 ### 🚀 Features
 
 - *(rdp)* Stream files on paste and preserve clipboard shortcuts
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.28
 ## [0.1.27] - 2026-12-04
 
 ### 🚀 Features

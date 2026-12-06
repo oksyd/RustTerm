@@ -6675,7 +6675,7 @@ dependencies = [
 
 [[package]]
 name = "rustterm"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
