@@ -560,3 +560,27 @@ workspace-retry-stop = Stop retrying
 workspace-retry-ssh-detail = Previous output stays read-only. Reconnecting starts a new shell; previous commands are not resumed or replayed.
 
 workspace-retry-rdp-detail = Previous desktop is read-only. Session restoration depends on the remote server.
+
+workspace-auth-connect-to = Connect to { $name }
+
+workspace-auth-tunnel-name = SSH tunnel · { $name }
+
+workspace-auth-using-saved-credential = Using saved credentials
+
+workspace-auth-remember-password = Remember password
+
+workspace-auth-remember-passphrase = Remember passphrase
+
+workspace-auth-remember-api-key = Remember API key
+
+workspace-auth-use-other-password = Use a different password
+
+workspace-auth-use-other-passphrase = Use a different passphrase
+
+workspace-auth-use-other-api-key = Use a different API key
+
+workspace-auth-reading-credentials = Reading saved credentials…
+
+workspace-auth-required = This field is required.
+
+workspace-auth-session-only = Used for this connection only.

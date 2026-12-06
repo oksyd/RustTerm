@@ -520,3 +520,27 @@ workspace-retry-stop = 停止重试
 workspace-retry-ssh-detail = 旧输出保留为只读。重连会新建 Shell，不会恢复或重新执行之前的命令。
 
 workspace-retry-rdp-detail = 旧画面保留为只读，能否恢复原会话由远程服务端决定。
+
+workspace-auth-connect-to = 连接到「{ $name }」
+
+workspace-auth-tunnel-name = SSH 隧道 · { $name }
+
+workspace-auth-using-saved-credential = 使用已保存的凭据
+
+workspace-auth-remember-password = 记住密码
+
+workspace-auth-remember-passphrase = 记住私钥口令
+
+workspace-auth-remember-api-key = 记住 API 密钥
+
+workspace-auth-use-other-password = 使用其他密码
+
+workspace-auth-use-other-passphrase = 使用其他私钥口令
+
+workspace-auth-use-other-api-key = 使用其他 API 密钥
+
+workspace-auth-reading-credentials = 正在读取已保存的凭据…
+
+workspace-auth-required = 此项必填。
+
+workspace-auth-session-only = 仅用于本次连接。

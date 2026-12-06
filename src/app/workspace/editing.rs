@@ -2,7 +2,7 @@
 use super::locking;
 #[cfg(test)]
 use super::persistence::profile_reference;
-use super::{LeaveAction, Modal, Workspace};
+use super::{CredentialState, LeaveAction, Modal, Workspace};
 use crate::app::forms::{
     ProfileForm, ProfileKind, RestartForUpdate, SettingsForm, SettingsSection,
 };
@@ -96,13 +96,18 @@ impl Workspace {
                 tunnel,
                 ..
             }) => {
-                let mut inputs = if matches!(profile.connection, Connection::Telnet(_)) {
-                    Vec::new()
-                } else {
-                    vec![secret.clone()]
+                let editable = |profile: &Profile, input: &Entity<TextInput>| {
+                    super::auth_fields::credential(&profile.connection).is_some()
+                        && self.credential_state(input) == CredentialState::Manual
                 };
+                let mut inputs = Vec::new();
+                if editable(profile, secret) {
+                    inputs.push(secret.clone());
+                }
                 inputs.extend(sentinel_secret.iter().cloned());
-                if let Some(tunnel) = tunnel {
+                if let Some(tunnel) = tunnel
+                    && editable(&tunnel.profile, &tunnel.secret)
+                {
                     inputs.push(tunnel.secret.clone());
                 }
                 inputs
@@ -110,6 +115,23 @@ impl Workspace {
             _ => Vec::new(),
         }
     }
+    pub(super) fn initial_modal_input(&self, cx: &App) -> Option<Entity<TextInput>> {
+        let inputs = self.modal_inputs(cx);
+        if matches!(
+            &self.modal,
+            Some(Modal::Auth {
+                auto_connect: false,
+                ..
+            })
+        ) {
+            self.missing_auth_input(cx)
+                .cloned()
+                .or_else(|| inputs.into_iter().next())
+        } else {
+            inputs.into_iter().next()
+        }
+    }
+
     pub(super) fn modal_dirty(&self, cx: &App) -> bool {
         match &self.modal {
             Some(Modal::Profile(form)) => form.read(cx).is_dirty(cx),
@@ -120,7 +142,6 @@ impl Workspace {
     }
     pub(super) fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
         self.cancel_profile_test(cx);
-        self.clear_recovery_credentials();
         // Theme selection is a visual preview. A successful save updates the
         // config first; every other dismissal restores the committed choice.
         crate::app::ui::set_theme(self.config.settings.app_theme, cx);
@@ -185,8 +206,9 @@ impl Workspace {
                         }
                         // Manual edits revoke autofill, including typing and
                         // then clearing a credential while the vault is loading.
-                        this.pending_credential_autofill.remove(&input.entity_id());
-                        this.revoke_recovery_credential(input.entity_id());
+                        if let Some(Modal::Auth { credentials, .. }) = &mut this.modal {
+                            credentials.remove(&input.entity_id());
+                        }
                         cx.notify();
                         return;
                     }
@@ -199,15 +221,34 @@ impl Workspace {
                         return;
                     }
                     if matches!(this.modal, Some(Modal::Auth { .. })) {
-                        this.authenticate(window, cx);
+                        if !this.modal_submit_enabled(cx) {
+                            return;
+                        }
+                        if let Some(missing) = this.missing_auth_input(cx) && missing != input {
+                            missing.read(cx).focus(window);
+                        } else {
+                            this.authenticate(window, cx);
+                        }
                     } else {
                         this.save_modal(window, cx);
                     }
                 },
             ));
         }
-        if newly_opened && let Some(input) = inputs.first() {
-            input.read(cx).focus(window);
+        if newly_opened && !inputs.is_empty() {
+            self.restore_focus(window, cx);
+        }
+    }
+    pub(super) fn modal_submit_enabled(&self, cx: &App) -> bool {
+        match &self.modal {
+            Some(Modal::Settings(form)) => {
+                !self.modal_saving && (self.save_failed || form.read(cx).is_dirty(cx))
+            }
+            Some(Modal::Auth { auto_connect, .. }) => {
+                !auto_connect && !self.auth_credentials_loading()
+            }
+            Some(Modal::Profile(_) | Modal::Group { .. }) => true,
+            _ => false,
         }
     }
     pub(super) fn cycle_modal_focus(&self, backwards: bool, window: &mut Window, cx: &App) {
@@ -218,14 +259,7 @@ impl Workspace {
         }
         if !self.modal_focus.contains_focused(window, cx) {
             if backwards {
-                let can_save = match &self.modal {
-                    Some(Modal::Settings(form)) => {
-                        !self.modal_saving && (self.save_failed || form.read(cx).is_dirty(cx))
-                    }
-                    Some(Modal::Profile(_) | Modal::Group { .. } | Modal::Auth { .. }) => true,
-                    _ => false,
-                };
-                if can_save {
+                if self.modal_submit_enabled(cx) {
                     self.modal_save_focus.focus(window);
                 } else {
                     self.modal_cancel_focus.focus(window);

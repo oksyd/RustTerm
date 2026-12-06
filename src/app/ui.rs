@@ -14,8 +14,8 @@ mod scrollbar;
 pub(crate) mod speed_search;
 mod theme;
 pub use components::{
-    dialog_surface, dock_footer, dock_section, dock_toolbar, empty_state, feedback, form_row,
-    panel_header, setting_row, toggle_row, toggle_row_enabled,
+    auth_heading, dialog_surface, dock_footer, dock_section, dock_toolbar, empty_state, feedback,
+    form_row, panel_header, setting_row, toggle_row, toggle_row_enabled,
 };
 pub use preferences::{preferences_item, preferences_layout, preferences_navigation};
 pub use theme::{Colors, colors, file_icon_theme, is_light_theme, set_file_icon_theme, set_theme};

@@ -67,7 +67,7 @@ impl Workspace {
             match modal {
                 Modal::Settings(form) => form.read(cx).focus(window, cx),
                 _ => {
-                    if let Some(input) = self.modal_inputs(cx).first() {
+                    if let Some(input) = self.initial_modal_input(cx) {
                         input.read(cx).focus(window);
                     } else {
                         self.modal_focus.focus(window);

@@ -262,8 +262,6 @@ redis-running-command = 正在执行命令…
 
 redis-save-or-cancel-the-current-edit-before-navigating = 请先保存或取消当前编辑，再执行此操作。
 
-redis-saved-credentials-are-still-loading-wait-before-connecting = 已保存的凭据仍在读取，请稍候再连接。
-
 redis-scan-keys-enter = 扫描键 · Enter
 
 redis-scanning-keys = 正在扫描键…

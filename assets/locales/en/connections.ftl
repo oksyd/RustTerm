@@ -753,3 +753,7 @@ connections-zmodem-files-skipped = Skipped { $count } files.
 connections-zmodem-file-size-mismatch = The received file size does not match the size announced by the sender.
 connections-zmodem-private-directory-required = ZMODEM needs a private staging directory. Select a destination that supports file permissions.
 connections-zmodem-source-changed = The local file changed during upload. Please retry.
+
+connections-auth-unencrypted-key-hint = Leave empty for an unencrypted private key.
+
+auth-challenge-response = Response

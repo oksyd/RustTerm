@@ -265,6 +265,11 @@ impl TextInput {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(super) fn validation_message(&self) -> Option<&rustterm::i18n::Message> {
+        self.validation_error.as_ref()
+    }
+
     pub fn clear_validation_error(&mut self, cx: &mut Context<Self>) {
         if self.validation_error.take().is_some() {
             cx.notify();
@@ -1253,6 +1258,7 @@ impl Render for TextInput {
                 .child(field)
                 .child(
                     div()
+                        .debug_selector(|| "input-validation-error".into())
                         .text_size(px(11.))
                         .text_color(rgb(crate::app::ui::colors().danger))
                         .child(message.render()),

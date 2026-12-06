@@ -4,9 +4,13 @@ use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, MouseButton, Window, div, px, relative, rgb, rgba};
-use rustterm::config::{Connection, ShortcutAction};
+use rustterm::config::ShortcutAction;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
+
+mod auth;
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
 
 impl Workspace {
     pub(super) fn render_modal(
@@ -15,6 +19,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let modal = self.modal.as_ref()?;
+        let connection_title;
         let (title, body, save_label) = match modal {
             Modal::Help => (
                 tr(i18n_key::WORKSPACE_ABOUT_RUSTTERM),
@@ -140,101 +145,14 @@ impl Workspace {
                     .child(div().text_color(rgb(ui::colors().muted)).child(format!("{}: {path}", tr(i18n_key::WORKSPACE_GROUP_PARENT))))
                     .child(fields.rows()).into_any_element(), Some(tr(i18n_key::COMMON_SAVE)))
             },
-            Modal::Auth { auto_connect: true, .. } => (
-                tr(i18n_key::WORKSPACE_CONNECTION_AUTHENTICATION),
-                div().child(tr(i18n_key::COMMON_LOADING)).into_any_element(),
-                None,
-            ),
-            Modal::Auth {
-                profile,
-                secret,
-                sentinel_secret,
-                remember,
-                tunnel,
-                ..
-            } => {
-                let target = match &profile.connection {
-                    Connection::Telnet(s) => format!("Telnet · {}:{}", s.host, s.port),
-                    Connection::Ssh(s) => format!("{}@{}:{}", s.username, s.host, s.port),
-                    Connection::Redis(s) => {
-                        format!("Redis · {}:{} · DB {}", s.host, s.port, s.database)
-                    }
-                    Connection::Elasticsearch(s) => format!("Elasticsearch · {}", s.endpoint),
-                    Connection::Rdp(s) => format!("RDP · {}@{}:{}", s.username, s.host, s.port),
-                    Connection::Mysql(s) | Connection::Postgres(s) | Connection::ClickHouse(s) => format!(
-                        "{} · {}@{}:{} / {}",
-                        profile.connection.sql().unwrap().0.label(),
-                        s.username,
-                        s.host,
-                        s.port,
-                        s.database
-                    ),
-                    _ => String::new(),
+            Modal::Auth { profile, secret, sentinel_secret, auto_connect, remember, tunnel, .. } => {
+                connection_title = rustterm::trf!(i18n_key::WORKSPACE_AUTH_CONNECT_TO, name = &profile.name);
+                let body = if *auto_connect {
+                    div().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS)).into_any_element()
+                } else {
+                    self.credential_fields(profile, secret, sentinel_secret.as_ref(), *remember, tunnel.as_deref(), cx)
                 };
-                (
-                    tr(i18n_key::WORKSPACE_CONNECTION_AUTHENTICATION),
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(target)
-                        .when(!matches!(profile.connection, Connection::Telnet(_)), |body| body.child(secret.clone()))
-                        .when_some(sentinel_secret.as_ref(), |body, secret| body.child(tr(i18n_key::WORKSPACE_SENTINEL_PASSWORD_THIS_CONNECTION_ONLY)).child(secret.clone()))
-                        .child(tr(match profile.connection {
-                            Connection::Telnet(_) => i18n_key::CONNECTIONS_TELNET_IS_UNENCRYPTED_ENTER_LOGIN_CREDENTIALS_IN_THE_TERMINAL_WHEN,
-                            Connection::Elasticsearch(_) => i18n_key::ES_AUTH_HELP,
-                            Connection::Redis(_) => i18n_key::REDIS_AUTHENTICATION_IS_SKIPPED_ONLY_WHEN_BOTH_USERNAME_AND_PASSWORD_ARE,
-                            Connection::Mysql(_) | Connection::Postgres(_) | Connection::ClickHouse(_) => i18n_key::DATABASE_ENTER_THE_DATABASE_PASSWORD_TLS_VERIFIES_THE_SERVER_CERTIFICATE_AND,
-                            Connection::Rdp(_) => i18n_key::RDP_RDP_USES_TLS_AND_NETWORK_LEVEL_AUTHENTICATION_NLA_CREDENTIALS_ARE,
-                            _ => i18n_key::WORKSPACE_LEAVE_BLANK_FOR_AN_UNENCRYPTED_PRIVATE_KEY_AUTHENTICATION_CREDENTIALS_ARE,
-                        }))
-                        .when(self.can_save_connection_credential(profile), |body| body.child(
-                            div()
-                                .id("remember-secret")
-                                .cursor_pointer()
-                                .tab_index(0)
-                                .focus(|style| style.bg(rgb(ui::colors().selected)))
-                                .child(rustterm::trf!(
-                                    i18n_key::WORKSPACE_MARK_SAVE_IN_THE_SYSTEM_CREDENTIAL_STORE_USE_ONCE_IF,
-                                    mark = if *remember { "✓" } else { " " }
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(Modal::Auth { remember, .. }) = &mut this.modal
-                                    {
-                                        *remember = !*remember;
-                                    }
-                                    cx.notify();
-                                })),
-                        ))
-                        .when(!matches!(profile.connection, Connection::Telnet(_)) && !self.can_save_connection_credential(profile), |body| body.child(tr(
-                            i18n_key::DATABASE_THIS_DATABASE_SELECTION_APPLIES_TO_THIS_PANE_CREDENTIALS_ARE_USED,
-                        )))
-                        .when_some(tunnel.as_ref(), |content, tunnel| {
-                            let Connection::Ssh(ssh) = &tunnel.profile.connection else {
-                                return content.child(div().text_color(rgb(ui::colors().danger)).child(tr(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE)));
-                            };
-                            content.child(div().w_full().min_w_0().border_t_1().border_color(rgb(ui::colors().border)).pt_3()
-                                .flex().flex_col().gap_3()
-                                .child(rustterm::trf!(i18n_key::REDIS_SSH_TUNNEL_VIA_NAME_USER_HOST_PORT,
-                                    name = &tunnel.profile.name, user = &ssh.username, host = &ssh.host, port = ssh.port))
-                                .child(tunnel.secret.clone())
-                                .child(tr(i18n_key::WORKSPACE_LEAVE_BLANK_FOR_AN_UNENCRYPTED_PRIVATE_KEY_AUTHENTICATION_CREDENTIALS_ARE))
-                                .child(div().id("remember-tunnel-secret").cursor_pointer().tab_index(0)
-                                    .focus(|style| style.bg(rgb(ui::colors().selected)))
-                                    .child(rustterm::trf!(i18n_key::REDIS_MARK_SAVE_THE_SSH_CREDENTIAL_IN_THE_SYSTEM_CREDENTIAL_STORE,
-                                        mark = if tunnel.remember { "✓" } else { " " }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(Modal::Auth { tunnel: Some(tunnel), .. }) = &mut this.modal {
-                                            tunnel.remember = !tunnel.remember;
-                                        }
-                                        cx.notify();
-                                    }))))
-                        })
-                        .into_any_element(),
-                    Some(tr(i18n_key::COMMON_CONNECT)),
-                )
+                (connection_title.as_str(), body, (!auto_connect).then(|| tr(i18n_key::COMMON_CONNECT)))
             }
             Modal::Loading => (
                 tr(i18n_key::WORKSPACE_LOADING_HOST_TRUST),
@@ -290,8 +208,7 @@ impl Workspace {
         let profile = matches!(modal, Modal::Profile(_));
         let preferences = settings || profile;
         let settings_dirty = matches!(modal, Modal::Settings(form) if form.read(cx).is_dirty(cx));
-        let save_enabled =
-            !settings || ((settings_dirty || self.save_failed) && !self.modal_saving);
+        let save_enabled = self.modal_submit_enabled(cx);
         let body = if preferences {
             div()
                 .size_full()
@@ -305,6 +222,13 @@ impl Workspace {
             div()
                 .id("modal-body")
                 .w_full()
+                .when(matches!(modal, Modal::Auth { .. }), |body| {
+                    // Put the scrollbar track in the dialog's right inset so the
+                    // fields keep their alignment when the form overflows.
+                    body.w_auto()
+                        .mr(px(-ui::SCROLLBAR_WIDTH))
+                        .debug_selector(|| "connection-auth-body".into())
+                })
                 .min_w_0()
                 .track_scroll(&self.modal_scroll)
                 .flex_1()
@@ -315,43 +239,59 @@ impl Workspace {
                 .map(|content| ui::scrollable(content, Some(self.modal_scroll.clone())))
                 .into_any_element()
         };
+        let auth = matches!(modal, Modal::Auth { .. });
+        let header = if let Modal::Auth { profile, .. } = modal {
+            ui::auth_heading(
+                title.to_owned(),
+                super::auth_fields::identity(&profile.connection),
+            )
+        } else {
+            div()
+                .flex_shrink_0()
+                .when(preferences, |header| {
+                    header
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(rgb(ui::colors().border))
+                })
+                .text_size(px(ui::metrics::HEADING))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(profile, |header| {
+                    if let Modal::Profile(form) = modal {
+                        header.child(ui::icon(form.read(cx).kind.icon()).size(px(18.)))
+                    } else {
+                        header
+                    }
+                })
+                .child(if profile {
+                    title.trim_end_matches(['.', '…']).to_owned()
+                } else {
+                    title.to_owned()
+                })
+        };
         let mut card = ui::dialog_surface()
-            .w(px(if preferences { 900. } else { 700. }))
+            .when(auth, |card| {
+                card.debug_selector(|| "connection-auth-dialog".into())
+            })
+            .w(px(if auth {
+                ui::metrics::AUTH_DIALOG_WIDTH
+            } else if preferences {
+                900.
+            } else {
+                700.
+            }))
             .when(preferences, |card| card.h(px(640.)).overflow_hidden())
             .max_w(relative(0.95))
             .max_h(relative(0.92))
             .flex()
             .flex_col()
             .when(!preferences, |card| card.p_4().gap_4())
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .when(preferences, |header| {
-                        header
-                            .flex_shrink_0()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(rgb(ui::colors().border))
-                    })
-                    .text_size(px(ui::metrics::HEADING))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(profile, |header| {
-                        if let Modal::Profile(form) = modal {
-                            header.child(ui::icon(form.read(cx).kind.icon()).size(px(18.)))
-                        } else {
-                            header
-                        }
-                    })
-                    .child(if profile {
-                        title.trim_end_matches(['.', '…'])
-                    } else {
-                        title
-                    }),
-            )
+            .child(header)
             .child(body);
         if let Some(error) = &self.error {
             card = card.child(
@@ -423,7 +363,7 @@ impl Workspace {
                 .child(
                     ui::text_button_enabled(
                         "cancel-modal",
-                        if save_label.is_some() {
+                        if auth || save_label.is_some() {
                             tr(i18n_key::COMMON_CANCEL)
                         } else {
                             tr(i18n_key::COMMON_CLOSE)
@@ -432,7 +372,6 @@ impl Workspace {
                         !settings || !self.modal_saving,
                     )
                     .track_focus(&self.modal_cancel_focus.clone().tab_stop(!settings || !self.modal_saving))
-                    .tab_index(0)
                     .focus(|style| style.bg(rgb(ui::colors().selected)).border_color(rgb(ui::colors().accent)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.request_leave_modal(LeaveAction::CloseModal, window, cx);
@@ -442,8 +381,8 @@ impl Workspace {
                 .when_some(save_label, |d, label| {
                     d.child(
                         ui::text_button_enabled("save-modal", label, ui::ButtonStyle::Primary, save_enabled)
+                            .when(auth, |button| button.debug_selector(|| "connection-auth-submit".into()))
                             .track_focus(&self.modal_save_focus.clone().tab_stop(save_enabled))
-                            .tab_index(0)
                             .focus(|style| style.border_color(rgb(ui::colors().accent)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if matches!(this.modal, Some(Modal::Auth { .. })) {

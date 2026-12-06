@@ -1,4 +1,5 @@
 mod activity;
+mod auth_fields;
 mod chrome;
 mod closing;
 mod command_notice;
@@ -65,6 +66,14 @@ impl Reconnect {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CredentialState {
+    #[default]
+    Manual,
+    Loading,
+    Saved,
+}
+
 enum Modal {
     Profile(Entity<ProfileForm>),
     Settings(Entity<SettingsForm>),
@@ -79,6 +88,7 @@ enum Modal {
         split: Option<(usize, Axis)>,
         secret: Entity<TextInput>,
         sentinel_secret: Option<Entity<TextInput>>,
+        credentials: HashMap<gpui::EntityId, CredentialState>,
         auto_connect: bool,
         remember: bool,
         tunnel: Option<Box<TunnelAuth>>,
@@ -153,7 +163,6 @@ pub struct Workspace {
     terminal_size: (f32, f32),
     closing: bool,
     pending_credentials: usize,
-    pending_credential_autofill: HashSet<gpui::EntityId>,
     pending_credential_writes: HashMap<Uuid, CredentialRef>,
     credential_cleanup: HashSet<CredentialRef>,
     persisted_credentials: HashSet<CredentialRef>,
@@ -372,7 +381,6 @@ impl Workspace {
             terminal_size: (0., 0.),
             closing: false,
             pending_credentials: 0,
-            pending_credential_autofill: HashSet::new(),
             pending_credential_writes: HashMap::new(),
             credential_cleanup: HashSet::new(),
             persisted_credentials,

@@ -6,7 +6,7 @@ use super::{
 };
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, Render,
-    Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
+    ScrollHandle, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{config::Secret, i18n::tr, session::AuthenticationChallenge};
@@ -16,6 +16,7 @@ pub struct AuthenticationChanged;
 struct Pending {
     challenge: AuthenticationChallenge,
     inputs: Vec<Entity<TextInput>>,
+    scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
     finished: oneshot::Sender<()>,
 }
@@ -24,6 +25,8 @@ pub struct AuthPrompt {
     pending: Option<Pending>,
     error: Option<&'static str>,
     focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    continue_focus: FocusHandle,
     _task: Task<()>,
 }
 impl EventEmitter<AuthenticationChanged> for AuthPrompt {}
@@ -41,11 +44,16 @@ impl AuthPrompt {
                 let (finished, response) = oneshot::channel();
                 if this
                     .update_in(cx, |this, window, cx| {
+                        let scroll = ScrollHandle::new();
                         let inputs: Vec<_> = challenge
                             .prompts
                             .iter()
                             .map(|prompt| {
-                                cx.new(|cx| TextInput::new(prompt.label.clone(), !prompt.echo, cx))
+                                cx.new(|cx| {
+                                    let mut input = TextInput::new("", !prompt.echo, cx);
+                                    input.set_scroll_container(scroll.clone());
+                                    input
+                                })
                             })
                             .collect();
                         let subscriptions = inputs
@@ -84,6 +92,7 @@ impl AuthPrompt {
                         this.pending = Some(Pending {
                             challenge,
                             inputs,
+                            scroll,
                             _subscriptions: subscriptions,
                             finished,
                         });
@@ -115,6 +124,8 @@ impl AuthPrompt {
             pending: None,
             error: None,
             focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle().tab_stop(true),
+            continue_focus: cx.focus_handle().tab_stop(true),
             _task: task,
         }
     }
@@ -131,7 +142,7 @@ impl AuthPrompt {
         if let Some(input) = self.pending.as_ref().and_then(|p| p.inputs.first()) {
             input.read(cx).focus(window);
         } else {
-            self.focus.focus(window);
+            self.continue_focus.focus(window);
         }
     }
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
@@ -198,72 +209,102 @@ impl Render for AuthPrompt {
         if !self.owns_focus(window, cx) {
             self.focus(window, cx);
         }
-        let mut card = div()
-            .id("ssh-authentication-card")
-            .w(px(480.))
-            .max_w_full()
-            .max_h_full()
+        let challenge = &pending.challenge;
+        let mut body = div()
+            .id("ssh-authentication-fields")
+            .min_w_0()
+            .min_h_0()
+            .w_full()
             .overflow_y_scroll()
             .map(ui::preserve_scroll_axes)
-            .p_4()
             .flex()
             .flex_col()
             .gap_3()
-            .bg(rgb(ui::colors().surface))
-            .border_1()
-            .border_color(rgb(ui::colors().border))
-            .rounded_lg()
-            .child(
+            .when(!challenge.name.is_empty(), |body| {
+                body.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .whitespace_normal()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(challenge.name.clone()),
+                )
+            })
+            .when(!challenge.instructions.is_empty(), |body| {
+                body.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .whitespace_normal()
+                        .text_color(rgb(ui::colors().muted))
+                        .child(challenge.instructions.clone()),
+                )
+            });
+        for (prompt, input) in challenge.prompts.iter().zip(&pending.inputs) {
+            let label = if prompt.label.trim().is_empty() {
+                tr(i18n_key::AUTH_CHALLENGE_RESPONSE).to_owned()
+            } else {
+                prompt.label.clone()
+            };
+            body = body.child(
                 div()
-                    .text_size(px(17.))
-                    .child(tr(i18n_key::CONNECTIONS_SSH_AUTHENTICATION)),
-            )
-            .child(format!(
-                "{}@{}",
-                pending.challenge.username, pending.challenge.host
-            ));
-        if !pending.challenge.name.is_empty() {
-            card = card.child(pending.challenge.name.clone());
-        }
-        if !pending.challenge.instructions.is_empty() {
-            card = card.child(
-                div()
-                    .text_color(rgb(ui::colors().muted))
-                    .child(pending.challenge.instructions.clone()),
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().whitespace_normal().child(label))
+                    .child(input.clone()),
             );
         }
-        for (prompt, input) in pending.challenge.prompts.iter().zip(&pending.inputs) {
-            card = card.child(div().child(prompt.label.clone()).child(input.clone()));
-        }
-        if let Some(error) = self.error {
-            card = card.child(div().text_color(rgb(ui::colors().danger)).child(tr(error)));
-        }
-        card = card.child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    ui::text_button(
-                        "cancel-ssh-auth",
-                        i18n_key::COMMON_CANCEL,
-                        ui::ButtonStyle::Neutral,
+        let card = ui::dialog_surface()
+            .id("ssh-authentication-card")
+            .w(px(ui::metrics::AUTH_DIALOG_WIDTH))
+            .max_w_full()
+            .max_h_full()
+            .p_4()
+            .gap_4()
+            .child(ui::auth_heading(
+                tr(i18n_key::CONNECTIONS_SSH_AUTHENTICATION),
+                format!("{}@{}", challenge.username, challenge.host),
+            ))
+            .child(ui::scrollable(body, Some(pending.scroll.clone())))
+            .when_some(self.error, |card, error| {
+                card.child(ui::feedback(tr(error), true))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        ui::text_button(
+                            "cancel-ssh-auth",
+                            i18n_key::COMMON_CANCEL,
+                            ui::ButtonStyle::Neutral,
+                        )
+                        .track_focus(&self.cancel_focus)
+                        .tab_index(0)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
-                    .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                )
-                .child(
-                    ui::text_button(
-                        "submit-ssh-auth",
-                        i18n_key::COMMON_CONTINUE,
-                        ui::ButtonStyle::Primary,
-                    )
-                    .tab_index(0)
-                    .on_click(cx.listener(|this, _, window, cx| this.answer(window, cx))),
-                ),
-        );
+                    .child(
+                        ui::text_button(
+                            "submit-ssh-auth",
+                            i18n_key::COMMON_CONTINUE,
+                            ui::ButtonStyle::Primary,
+                        )
+                        .debug_selector(|| "ssh-auth-continue".into())
+                        .track_focus(&self.continue_focus)
+                        .tab_index(0)
+                        .on_click(cx.listener(|this, _, window, cx| this.answer(window, cx))),
+                    ),
+            );
         div()
             .track_focus(&self.focus)
+            .tab_group()
+            .tab_stop(false)
             .absolute()
             .inset_0()
             .occlude()
@@ -271,7 +312,7 @@ impl Render for AuthPrompt {
             .items_center()
             .justify_center()
             .p_4()
-            .bg(rgba(0x101114cc))
+            .bg(rgba(0x000000aa))
             .map(|backdrop| WindowFrame::new(window).rounded(backdrop))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -285,13 +326,24 @@ impl Render for AuthPrompt {
                 match event.keystroke.key.as_str() {
                     "escape" => this.cancel(cx),
                     "tab" => {
+                        let first = this
+                            .pending
+                            .as_ref()
+                            .and_then(|pending| pending.inputs.first())
+                            .map_or_else(
+                                || this.cancel_focus.clone(),
+                                |field| field.read(cx).focus_handle(),
+                            );
                         if event.keystroke.modifiers.shift {
-                            window.focus_prev();
+                            if first.is_focused(window) {
+                                this.continue_focus.focus(window);
+                            } else {
+                                window.focus_prev();
+                            }
+                        } else if this.continue_focus.is_focused(window) {
+                            first.focus(window);
                         } else {
                             window.focus_next();
-                        }
-                        if !this.owns_focus(window, cx) {
-                            this.focus(window, cx);
                         }
                     }
                     _ => return,
@@ -299,7 +351,132 @@ impl Render for AuthPrompt {
                 window.prevent_default();
                 cx.stop_propagation();
             }))
-            .child(ui::scrollable(card, None))
+            .child(card)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustterm::{config::AppPaths, session::AuthenticationPrompt};
+
+    fn challenge(
+        instructions: String,
+        prompts: Vec<AuthenticationPrompt>,
+    ) -> (AuthenticationChallenge, oneshot::Receiver<Vec<Secret>>) {
+        let (reply, response) = oneshot::channel();
+        (
+            AuthenticationChallenge {
+                host: "server.example".into(),
+                username: "dev".into(),
+                name: "Sign in".into(),
+                instructions,
+                prompts,
+                cancelled: Default::default(),
+                reply,
+            },
+            response,
+        )
+    }
+
+    struct TestWindow(Entity<AuthPrompt>);
+
+    impl Render for TestWindow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(div().id("behind-challenge").tab_index(0).child("Workspace"))
+                .child(self.0.clone())
+        }
+    }
+
+    fn window(
+        app: &mut gpui::TestAppContext,
+    ) -> (Entity<AuthPrompt>, &mut gpui::VisualTestContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
+        let (shell, cx) = app.add_window_view(|window, cx| {
+            TestWindow(cx.new(|cx| AuthPrompt::new(WindowState::new(window, &paths), window, cx)))
+        });
+        cx.update(|window, _| window.activate_window());
+        (shell.read_with(cx, |shell, _| shell.0.clone()), cx)
+    }
+
+    #[gpui::test]
+    fn informational_round_continues_with_enter_and_no_answers(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        let (challenge, mut reply) = challenge("Read the notice before continuing.".into(), vec![]);
+        view.read_with(cx, |view, _| {
+            view.state.authentication.try_send(challenge).unwrap()
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                view.read(cx).continue_focus.is_focused(window),
+                "continue must have focus for an informational round"
+            )
+        });
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert!(
+            reply
+                .try_recv()
+                .expect("continue without an input field")
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn long_challenge_keeps_continue_visible_and_preserves_ordered_answers(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = window(app);
+        cx.simulate_resize(gpui::size(px(320.), px(240.)));
+        let (challenge, mut reply) = challenge(
+            "Server-provided instructions.\n".repeat(32),
+            vec![
+                AuthenticationPrompt {
+                    label: "Account".into(),
+                    echo: true,
+                },
+                AuthenticationPrompt {
+                    label: "One-time code".into(),
+                    echo: false,
+                },
+            ],
+        );
+        view.read_with(cx, |view, _| {
+            view.state.authentication.try_send(challenge).unwrap()
+        });
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds("ssh-auth-continue")
+            .expect("visible action");
+        assert!(
+            button.left() >= px(0.)
+                && button.right() <= px(320.)
+                && button.top() >= px(0.)
+                && button.bottom() <= px(240.),
+            "{button:?} in {:?}",
+            cx.update(|window, _| window.viewport_size())
+        );
+        cx.simulate_keystrokes("shift-tab");
+        cx.update(|window, cx| {
+            assert!(
+                view.read(cx).continue_focus.is_focused(window),
+                "backwards navigation wraps to the last action inside the challenge"
+            )
+        });
+        cx.simulate_keystrokes("tab d e v enter");
+        cx.simulate_keystrokes("1 2 3 enter");
+        let answers = reply.try_recv().unwrap();
+        assert_eq!(
+            answers.iter().map(Secret::expose).collect::<Vec<_>>(),
+            ["dev", "123"]
+        );
     }
 }

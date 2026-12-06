@@ -12,3 +12,4 @@ pub const SECTION: f32 = 16.;
 pub const RADIUS: f32 = 4.;
 pub const POPUP_RADIUS: f32 = 6.;
 pub const DIALOG_RADIUS: f32 = 8.;
+pub const AUTH_DIALOG_WIDTH: f32 = 460.;

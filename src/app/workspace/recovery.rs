@@ -26,7 +26,6 @@ pub(super) struct Recovery {
     retry_task: Option<gpui::Task<()>>,
     retries: HashMap<usize, Retry>,
     stopped: HashSet<usize>,
-    loaded_credentials: HashSet<gpui::EntityId>,
 }
 struct Restore {
     snapshot: WorkspaceSnapshot,
@@ -377,15 +376,6 @@ impl Workspace {
         }
     }
 
-    pub(super) fn note_recovery_credential(&mut self, field: gpui::EntityId) {
-        self.recovery.loaded_credentials.insert(field);
-    }
-    pub(super) fn revoke_recovery_credential(&mut self, field: gpui::EntityId) {
-        self.recovery.loaded_credentials.remove(&field);
-    }
-    pub(super) fn clear_recovery_credentials(&mut self) {
-        self.recovery.loaded_credentials.clear();
-    }
     pub(super) fn reset_reconnect(&mut self, id: usize) {
         self.recovery.retries.remove(&id);
         self.recovery.stopped.remove(&id);
@@ -428,11 +418,9 @@ impl Workspace {
             return;
         }
         let ready = |profile: &Profile, input: &Entity<TextInput>| {
-            (self
-                .recovery
-                .loaded_credentials
-                .contains(&input.entity_id())
-                || super::connections::credential_optional(profile))
+            (self.credential_state(input) == super::CredentialState::Saved
+                || (super::connections::credential_optional(profile)
+                    && input.read(cx).value().is_empty()))
                 && (!super::connections::needs_password(profile)
                     || !input.read(cx).value().is_empty())
         };

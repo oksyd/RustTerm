@@ -70,6 +70,39 @@ pub fn dock_footer() -> Div {
         .text_color(rgb(colors().muted))
 }
 
+/// Keep the connection identity visible while a long authentication form scrolls.
+pub fn auth_heading(title: impl Into<gpui::SharedString>, identity: String) -> Div {
+    let title = title.into();
+    let detail = identity.clone();
+    let full_title = title.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .flex_shrink_0()
+        .child(
+            div()
+                .id("auth-connection-name")
+                .min_w_0()
+                .line_clamp(2)
+                .tooltip(move |_, cx| cx.new(|_| super::Tooltip(full_title.to_string())).into())
+                .text_size(px(metrics::HEADING))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .id("auth-connection-identity")
+                .min_w_0()
+                .line_clamp(2)
+                .tooltip(move |_, cx| cx.new(|_| super::Tooltip(detail.clone())).into())
+                .text_size(px(metrics::BODY))
+                .text_color(rgb(colors().muted))
+                .child(identity),
+        )
+}
+
 pub fn dialog_surface() -> Div {
     div()
         .flex()

@@ -278,8 +278,6 @@ redis-running-command = Running command…
 
 redis-save-or-cancel-the-current-edit-before-navigating = Save or cancel the current edit before navigating.
 
-redis-saved-credentials-are-still-loading-wait-before-connecting = Saved credentials are still loading. Wait before connecting.
-
 redis-scan-keys-enter = Scan keys · Enter
 
 redis-scanning-keys = Scanning keys…

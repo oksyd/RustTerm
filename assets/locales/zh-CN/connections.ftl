@@ -753,3 +753,7 @@ connections-zmodem-files-skipped = 已跳过 { $count } 个文件。
 connections-zmodem-file-size-mismatch = 已接收文件的大小与发送方声明的不符。
 connections-zmodem-private-directory-required = ZMODEM 需要私有暂存目录，请选择支持文件权限的目标位置。
 connections-zmodem-source-changed = 上传期间本地文件发生变化，请重试。
+
+connections-auth-unencrypted-key-hint = 私钥未加密时可留空。
+
+auth-challenge-response = 回答
