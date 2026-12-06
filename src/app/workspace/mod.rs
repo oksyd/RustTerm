@@ -259,6 +259,55 @@ impl Workspace {
                 cx.notify();
             });
         let window_state = WindowState::new(window, &paths);
+        #[cfg(windows)]
+        {
+            let mut displays = window_state.visibility.subscribe_displays();
+            cx.spawn(async move |this, cx| {
+                while displays.changed().await.is_ok() {
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.window_placement.invalidate_displays() {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(target_os = "linux")]
+        if cx.compositor_name() == "X11" {
+            let mut failures = window_state.visibility.subscribe_fullscreen_failure();
+            cx.spawn_in(window, async move |this, cx| {
+                while failures.changed().await.is_ok() {
+                    let Some(layout) = failures.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    let updated = cx.update(|window, cx| {
+                        this.update(cx, |workspace, cx| {
+                            if window.is_fullscreen()
+                                && !workspace.lock_screen.locked
+                                && let Some(Pane::Rdp(view)) =
+                                    workspace.panes.get(&workspace.focused)
+                                && view
+                                    .read(cx)
+                                    .physical_layout()
+                                    .is_some_and(|current| std::sync::Arc::ptr_eq(current, &layout))
+                            {
+                                view.update(cx, |view, cx| view.monitor_failure(window, cx));
+                            }
+                        })
+                    });
+                    if !matches!(updated, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let authentication =
             cx.new(|cx| crate::app::auth_prompt::AuthPrompt::new(window_state.clone(), window, cx));
         let authentication_subscription =

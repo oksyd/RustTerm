@@ -143,6 +143,8 @@ pub struct Connector {
     protocol: SecurityProtocol,
     extended_client_data_supported: bool,
     pointer_composition: bool,
+    #[cfg(feature = "auto-reconnect")]
+    reconnect: Option<crate::AutoReconnectCookie>,
     info: ConnectionInfo,
     state: State,
     multitransport: crate::multitransport::State,
@@ -154,6 +156,26 @@ pub struct Connector {
 }
 
 impl Connector {
+    /// Resume a dropped connection after authenticating the same TLS peer and user.
+    /// The cookie is consumed by the first Client Info PDU. Do not persist it.
+    #[cfg(feature = "auto-reconnect")]
+    #[must_use]
+    pub fn with_reconnect_cookie(mut self, cookie: crate::AutoReconnectCookie) -> Self {
+        self.config.auto_reconnect = true;
+        self.reconnect = Some(cookie);
+        self
+    }
+
+    fn send_client_info(&mut self) -> Result<Vec<u8>> {
+        #[cfg(feature = "auto-reconnect")]
+        let cookie = self.reconnect.take();
+        #[cfg(feature = "auto-reconnect")]
+        let packet = cookie.as_ref().map(crate::AutoReconnectCookie::packet);
+        #[cfg(not(feature = "auto-reconnect"))]
+        let packet = None;
+        client_info(&self.config, &self.info, packet)
+    }
+
     /// Choose whether to draw the remote pointer into desktop pixels, including
     /// frames received during activation. Defaults to enabled. Set this before
     /// [starting the handshake](Self::start) when rendering the pointer separately.
@@ -244,6 +266,8 @@ impl Connector {
             config,
             protocol: negotiation.protocol,
             pointer_composition: true,
+            #[cfg(feature = "auto-reconnect")]
+            reconnect: None,
             extended_client_data_supported: negotiation.extended_client_data_supported,
             info,
             state: State::Ready,
@@ -444,7 +468,7 @@ impl Connector {
                 // MS-RDPBCGR 3.2.5.3.8: Attach User Confirm completes all
                 // channel joins when both peers advertised the optimization.
                 if skip_channel_join {
-                    output.packets.push(client_info(&self.config, &self.info)?);
+                    output.packets.push(self.send_client_info()?);
                     State::License
                 } else {
                     output
@@ -456,7 +480,7 @@ impl Connector {
             State::Join { channels, next } => {
                 confirm_join(packet, self.info.user_id, channels[next])?;
                 if next + 1 == channels.len() {
-                    output.packets.push(client_info(&self.config, &self.info)?);
+                    output.packets.push(self.send_client_info()?);
                     State::License
                 } else {
                     output
@@ -647,7 +671,11 @@ fn utf16z(value: &str) -> Vec<u8> {
         .collect()
 }
 
-fn client_info(config: &ClientConfig, info: &ConnectionInfo) -> Result<Vec<u8>> {
+fn client_info(
+    config: &ClientConfig,
+    info: &ConnectionInfo,
+    cookie: Option<&[u8; 28]>,
+) -> Result<Vec<u8>> {
     let domain = utf16z(&config.domain);
     let username = utf16z(&config.username);
     let mut body = vec![0x40, 0, 0, 0]; // SEC_INFO_PKT, Basic Security Header
@@ -698,7 +726,16 @@ fn client_info(config: &ClientConfig, info: &ConnectionInfo) -> Result<Vec<u8>> 
     // Font smoothing is independent of bitmap compression and color quality.
     // Omitting this opt-in can leave Windows text without ClearType rendering.
     body.extend_from_slice(&0x0000_0080u32.to_le_bytes()); // PERF_ENABLE_FONT_SMOOTHING
-    wire::mcs_send_data(info.user_id, info.io_channel_id, &body)
+    if let Some(cookie) = cookie {
+        body.extend_from_slice(&28u16.to_le_bytes());
+        body.extend_from_slice(cookie);
+    }
+    let packet = wire::mcs_send_data(info.user_id, info.io_channel_id, &body);
+    #[cfg(feature = "auto-reconnect")]
+    if cookie.is_some() {
+        zeroize::Zeroize::zeroize(&mut body);
+    }
+    packet
 }
 
 fn valid_client_license(packet: &[u8]) -> Result<()> {
@@ -848,6 +885,39 @@ pub(crate) mod tests {
         connector
     }
 
+    #[cfg(feature = "auto-reconnect")]
+    #[test]
+    fn reconnect_client_info_sends_only_the_derived_verifier_after_authentication() {
+        let mut logon = Vec::from(608u16.to_le_bytes());
+        for n in [1u32, 28, 28, 1, 42] {
+            logon.extend_from_slice(&n.to_le_bytes());
+        }
+        logon.extend_from_slice(&[0x55; 16]);
+        logon.extend_from_slice(&[0; 570]);
+        let cookie = crate::AutoReconnectCookie::from_logon(&logon)
+            .unwrap()
+            .unwrap();
+        let mut connector = Connector::new(ClientConfig::default(), SecurityProtocol::HybridEx)
+            .unwrap()
+            .with_reconnect_cookie(cookie);
+        let initial = connector.start().unwrap();
+        let response = connect_response_with_channels(Some(12), None);
+        assert_eq!(connector.advance(&response).unwrap().packets.len(), 2);
+        let out = connector
+            .advance(&wire::x224_data(&[0x2e, 0, 0, 0]).unwrap())
+            .unwrap();
+        let [info] = out.packets.as_slice() else {
+            panic!("expected Client Info")
+        };
+        let response = hex(
+            "1c 00 1c 00 00 00 01 00 00 00 2a 00 00 00 a3 ba 96 dd 23 ad 75 02 3e 50 89 7c 61 ba 5b 30",
+        );
+        assert!(info.ends_with(&response));
+        assert!(!initial.windows(16).any(|v| v == &response[14..]));
+        assert!(!info.windows(16).any(|v| v == [0x55; 16]));
+        assert!(connector.reconnect.is_none());
+    }
+
     #[test]
     fn attach_sends_client_info_without_joins_only_when_the_server_supports_skipping() {
         for (server_flags, user_offset) in [(4u32, 0u16), (12, 0), (12, 3)] {
@@ -879,7 +949,7 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(
                     attached.unwrap().packets,
-                    [client_info(&connector.config, &connector.info).unwrap()]
+                    [client_info(&connector.config, &connector.info, None).unwrap()]
                 );
                 let license = hex("80 00 00 00 ff 03 10 00 07 00 00 00 02 00 00 00 04 00 00 00");
                 assert!(
@@ -931,7 +1001,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             output.packets,
-            [client_info(&connector.config, &connector.info).unwrap()]
+            [client_info(&connector.config, &connector.info, None).unwrap()]
         );
     }
 
@@ -1129,7 +1199,7 @@ pub(crate) mod tests {
                     audio_output,
                     ..ClientConfig::default()
                 };
-                let mut packet = client_info(&config, &connector.info).unwrap();
+                let mut packet = client_info(&config, &connector.info, None).unwrap();
                 packet[7] = 0x68;
                 let data = wire::mcs_indication(&packet).unwrap().2;
                 let flags = u32::from_le_bytes(data[8..12].try_into().unwrap());
@@ -1179,7 +1249,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             attached.packets,
-            [client_info(&connector.config, &connector.info).unwrap()]
+            [client_info(&connector.config, &connector.info, None).unwrap()]
         );
         let connect_rtt = indication_frame(1002, 1006, &[0, 16, 0, 0, 6, 0, 0, 0, 1, 16]).unwrap();
         let response = wire::mcs_send_data(1001, 1006, &[0, 32, 0, 0, 6, 1, 0, 0, 0, 0]).unwrap();
@@ -1392,7 +1462,7 @@ pub(crate) mod tests {
         let mut connector = Connector::new(config.clone(), SecurityProtocol::Hybrid).unwrap();
         connector.info.user_id = 1001;
         connector.info.io_channel_id = 1003;
-        let packet = client_info(&config, &connector.info).unwrap();
+        let packet = client_info(&config, &connector.info, None).unwrap();
         let mut mcs = Reader::new(wire::x224_payload(&packet).unwrap());
         mcs.skip(6).unwrap();
         let length = wire::per_length(&mut mcs).unwrap();
@@ -1418,7 +1488,7 @@ pub(crate) mod tests {
             let mut connector = Connector::new(config.clone(), SecurityProtocol::Hybrid).unwrap();
             connector.info.user_id = 1001;
             connector.info.io_channel_id = 1003;
-            let mut packet = client_info(&config, &connector.info).unwrap();
+            let mut packet = client_info(&config, &connector.info, None).unwrap();
             packet[7] = 0x68;
             let mut reader = Reader::new(wire::mcs_indication(&packet).unwrap().2);
             assert_eq!(reader.u32_le().unwrap(), 0x40);
@@ -1452,7 +1522,7 @@ pub(crate) mod tests {
                     Connector::new(config.clone(), SecurityProtocol::Hybrid).unwrap();
                 connector.info.user_id = 1001;
                 connector.info.io_channel_id = 1003;
-                let mut packet = client_info(&config, &connector.info).unwrap();
+                let mut packet = client_info(&config, &connector.info, None).unwrap();
                 packet[7] = 0x68;
                 let mut reader = Reader::new(wire::mcs_indication(&packet).unwrap().2);
                 reader.skip(12).unwrap(); // security header, code page, info flags
@@ -1533,7 +1603,7 @@ pub(crate) mod tests {
                 allow_lossy_bitmaps: enabled,
                 ..ClientConfig::default()
             };
-            let mut client = client_info(&config, &connector.info).unwrap();
+            let mut client = client_info(&config, &connector.info, None).unwrap();
             client[7] = 0x68;
             let data = wire::mcs_indication(&client).unwrap().2;
             let flags = u32::from_le_bytes(data[8..12].try_into().unwrap());

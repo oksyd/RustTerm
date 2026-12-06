@@ -4,18 +4,18 @@ use std::collections::BTreeSet;
 
 /// Tracks evdev keys independently of layout changes, text composition and repeats.
 #[derive(Default)]
-pub(super) struct PhysicalReleaseGesture {
+pub(crate) struct PhysicalReleaseGesture {
     keys: BTreeSet<u32>,
     gesture: ReleaseGesture,
 }
 
 impl PhysicalReleaseGesture {
-    pub(super) fn has_held_keys(&self) -> bool {
+    pub(crate) fn has_held_keys(&self) -> bool {
         !self.keys.is_empty()
     }
 
     /// Recognize either Control key with left Alt. Right Alt is always excluded.
-    pub(super) fn key_changed(&mut self, code: u32, pressed: bool) -> bool {
+    pub(crate) fn key_changed(&mut self, code: u32, pressed: bool) -> bool {
         let previous = self.modifiers();
         let changed = if pressed {
             self.keys.insert(code)
@@ -42,7 +42,7 @@ impl PhysicalReleaseGesture {
     }
 
     /// Cancel a chord without making an idle pointer event block the next chord.
-    pub(super) fn interrupt(&mut self) {
+    pub(crate) fn interrupt(&mut self) {
         if self.keys.is_empty() {
             self.gesture.reset();
         } else {
@@ -51,13 +51,13 @@ impl PhysicalReleaseGesture {
     }
 
     /// Forget all input when its native keyboard loses focus or is released.
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.keys.clear();
         self.gesture.reset();
     }
 
     /// Adopt the keys held on keyboard enter without recognizing their release.
-    pub(super) fn prime(&mut self, keys: &[u32]) {
+    pub(crate) fn prime(&mut self, keys: &[u32]) {
         self.reset();
         self.keys.extend(keys);
         self.interrupt();

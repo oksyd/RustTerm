@@ -1992,6 +1992,7 @@ dependencies = [
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -6662,11 +6663,14 @@ name = "rustrdp"
 version = "0.1.2"
 dependencies = [
  "fdk-aac",
+ "hmac 0.13.0",
+ "md-5 0.11.0",
  "openh264",
  "rayon-core",
  "symphonia-codec-aac",
  "symphonia-codec-adpcm",
  "symphonia-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -6676,6 +6680,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "argon2",
+ "async-io",
  "base64 0.22.1",
  "chrono",
  "cstp",
@@ -6694,6 +6699,7 @@ dependencies = [
  "keyring",
  "libc",
  "libloading",
+ "memmap2",
  "mysql_async",
  "portable-pty",
  "proc-macro2",
@@ -6743,6 +6749,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "x509-cert",
+ "xkbcommon",
  "zeroize",
  "zip",
 ]

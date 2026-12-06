@@ -6,6 +6,8 @@ use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
 
 #[cfg(any(target_os = "linux", windows))]
 mod native;
+#[cfg(target_os = "linux")]
+pub(super) use native::Image as NativeImage;
 
 #[derive(Default)]
 pub(super) struct PaintStats {
@@ -28,6 +30,11 @@ pub(super) struct CursorOverlay {
 }
 
 impl CursorOverlay {
+    #[cfg(target_os = "linux")]
+    pub(super) fn state(&self) -> Option<&PointerState> {
+        self.state.as_ref()
+    }
+
     /// Apply the server state and report whether the desktop needs a repaint.
     pub fn update(&mut self, state: Option<PointerState>) -> bool {
         if state.is_none()
@@ -266,6 +273,51 @@ fn local_shape(
 enum OverlayBackground {
     Independent,
     Desktop(Bounds<i32>),
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct CursorSamples {
+    frame: Arc<RdpFrame>,
+    region: OverlayBackground,
+    origin: (i32, i32),
+}
+
+#[cfg(target_os = "linux")]
+impl CursorSamples {
+    pub fn new(
+        frame: &Arc<RdpFrame>,
+        shape: &rustrdp::graphics::PointerShape,
+        position: (u16, u16),
+    ) -> Self {
+        let (x, y) = shape.hotspot();
+        let origin = (
+            i32::from(position.0) - i32::from(x),
+            i32::from(position.1) - i32::from(y),
+        );
+        Self {
+            frame: frame.clone(),
+            region: OverlayBackground::new(origin, shape.background_bounds()),
+            origin,
+        }
+    }
+
+    pub fn matches(&self, next: &Self) -> bool {
+        if let OverlayBackground::Desktop(region) = self.region
+            && !Arc::ptr_eq(&self.frame, &next.frame)
+            && background_changed(region, &self.frame, &next.frame)
+        {
+            return false;
+        }
+        self.region.reusable_at(next.region, &next.frame)
+    }
+
+    fn sample(&self, x: u16, y: u16) -> [u8; 4] {
+        background(
+            &self.frame,
+            self.origin.0 + i32::from(x),
+            self.origin.1 + i32::from(y),
+        )
+    }
 }
 
 impl OverlayBackground {

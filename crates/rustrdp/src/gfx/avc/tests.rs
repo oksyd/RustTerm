@@ -1088,3 +1088,48 @@ fn auxiliary_canvas_width_is_independent_of_surface_reference_stride() {
     assert_eq!((planes[1][16], planes[2][16]), (64, 80));
     assert!(planes.iter().all(|plane| plane.len() == 16 * 16));
 }
+
+#[test]
+fn losing_a_platform_decoder_replays_reference_pictures_before_painting_the_next_damage() {
+    struct LosesDevice(bool);
+    impl crate::Avc420Decoder for LosesDevice {
+        fn decode(&mut self, _: std::sync::Arc<[u8]>, picture: &mut Vec<u8>) -> Avc420Output {
+            if std::mem::replace(&mut self.0, true) {
+                return Avc420Output::Unavailable;
+            }
+            picture.resize(32 * 32 * 3 / 2, 128);
+            Avc420Output::Picture(32, 32)
+        }
+    }
+    let mut encoder = Encoder::new().unwrap();
+    let mut platform = Avc::with_platform(
+        32,
+        32,
+        Limits::default(),
+        Some(|_| Some(Box::new(LosesDevice(false)))),
+    )
+    .unwrap();
+    let mut reference = Avc::new(32, 32, Limits::default()).unwrap();
+    let mut pixels = vec![0; 32 * 32 * 4];
+    let mut expected = pixels.clone();
+    let mut data = vec![128; 32 * 32 * 3 / 2];
+    for frame in 0..3 {
+        for x in 0..4 {
+            data[frame * 4 + x] = 200;
+        }
+        let bits = encoder
+            .encode(&YUVBuffer::from_vec(data.clone(), 32, 32))
+            .unwrap()
+            .to_vec();
+        let packet = stream(&bits, bounds());
+        reference
+            .decode(11, &packet, &mut expected, 32, 32)
+            .unwrap();
+        platform.decode(11, &packet, &mut pixels, 32, 32).unwrap();
+        if frame == 0 {
+            assert_ne!(pixels, expected, "the platform supplied the first picture");
+        } else {
+            assert_eq!(pixels, expected);
+        }
+    }
+}

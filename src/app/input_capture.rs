@@ -15,11 +15,21 @@ use rustterm::rdp::RdpSender;
 
 pub(crate) mod release_gesture;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_locks;
+
+#[cfg(windows)]
+pub(crate) fn keyboard_locks() -> Option<rustrdp::KeyboardLocks> {
+    windows::keyboard_locks()
+}
+
 #[cfg(any(windows, test))]
 mod windows;
 
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+pub(crate) use wayland::{KeyboardIndicators, PhysicalReleaseGesture};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureStatus {
@@ -123,18 +133,13 @@ impl InputCapture {
     }
 
     #[cfg(windows)]
-    pub fn fullscreen(&self) -> bool {
-        self.backend.fullscreen()
+    pub fn modifiers_forwarded(&self, modifiers: gpui::Modifiers) {
+        self.backend.modifiers_forwarded(modifiers);
     }
 
     #[cfg(windows)]
-    pub fn modifiers_forwarded(&self, alt: bool, shift: bool) {
-        self.backend.modifiers_forwarded(alt, shift);
-    }
-
-    #[cfg(windows)]
-    pub fn reset_task_switch(&self) {
-        self.backend.reset_task_switch();
+    pub fn reset_system_shortcuts(&self) {
+        self.backend.reset_system_shortcuts();
     }
 
     #[cfg(windows)]

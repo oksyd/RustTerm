@@ -4,13 +4,15 @@ use openh264::{
     formats::YUVSource,
 };
 
+mod backend;
 use super::Rect;
 use crate::{Error, Limits, Result, wire::Reader};
+pub use backend::{Avc420Decoder, Avc420Factory, Avc420Output};
 #[cfg(test)]
 mod tests;
 
 pub(super) struct Avc {
-    decoder: Decoder,
+    decoder: backend::DecoderPair,
     width: usize,
     height: usize,
     limits: Limits,
@@ -90,18 +92,19 @@ fn block_bounds(rect: Rect, size: u16) -> Rect {
 }
 
 impl Avc {
+    #[cfg(test)]
     pub(super) fn new(width: u16, height: u16, limits: Limits) -> Result<Self> {
-        let decoder = Decoder::with_api_config(
-            OpenH264API::from_source(),
-            // Each RDP bitstream comes with rectangles for that exact picture.
-            // OpenH264 buffers Main/High pictures even for I/P-only streams;
-            // retrieve them now so the next update cannot receive an older
-            // picture (or the other AVC444 view) with the wrong rectangles.
-            DecoderConfig::new().flush_after_decode(Flush::Flush),
-        )
-        .map_err(|_| Error::Unsupported("H.264 decoder initialization"))?;
+        Self::with_platform(width, height, limits, None)
+    }
+
+    pub(super) fn with_platform(
+        width: u16,
+        height: u16,
+        limits: Limits,
+        factory: Option<Avc420Factory>,
+    ) -> Result<Self> {
         Ok(Self {
-            decoder,
+            decoder: backend::DecoderPair::new(limits, factory)?,
             width: usize::from(width).div_ceil(16) * 16,
             height: usize::from(height).div_ceil(16) * 16,
             limits,
@@ -216,16 +219,13 @@ impl Avc {
         width: u16,
         defer_main: bool,
     ) -> Result<Vec<Rect>> {
-        validate_parameter_sets(stream.bytes, self.limits)?;
+        let info = validate_parameter_sets(stream.bytes, self.limits)?;
         self.audit.0 = self.audit.0.saturating_add(1);
-        let Some(frame) = self
-            .decoder
-            .decode(stream.bytes)
-            .map_err(|_| Error::Invalid("H.264 bitstream"))?
-        else {
+        let Some(picture) = self.decoder.decode(stream.bytes, info)? else {
             self.audit.1 = self.audit.1.saturating_add(1);
             return Ok(Vec::new());
         };
+        let frame = picture.as_yuv();
         let (decoded_width, decoded_height) = frame.dimensions();
         validate_canvas(decoded_width as u64, decoded_height as u64, self.limits)?;
         for rect in &stream.regions {
@@ -246,10 +246,10 @@ impl Avc {
                     .ok_or(Error::Invalid("AVC444 reconstruction state"))?;
                 if let Some((bounds, seen)) = &mut seen {
                     visit_new_macroblocks(seen, *bounds, rect, |span| {
-                        combine(planes, self.width, &frame, span, operation)
+                        combine(planes, self.width, frame, span, operation)
                     })?;
                 } else {
-                    combine(planes, self.width, &frame, rect, operation)?;
+                    combine(planes, self.width, frame, rect, operation)?;
                 }
                 if operation >= 2 {
                     paint_reconstructed::<true>(planes, self.width, rect, pixels, stride);
@@ -258,7 +258,7 @@ impl Avc {
             }
             // MS-RDPEGFX 3.3.8.3.2/.3 use AVC420 conversion for the main view.
             if !defer_main {
-                paint_420(&frame, rect, pixels, stride);
+                paint_420(frame, rect, pixels, stride);
             }
         }
         Ok(stream.regions)
@@ -298,7 +298,7 @@ fn visit_new_macroblocks(
 fn combine(
     planes: &mut [Vec<u8>; 3],
     stride: usize,
-    frame: &impl YUVSource,
+    frame: &(impl YUVSource + ?Sized),
     rect: Rect,
     operation: u8,
 ) -> Result<()> {
@@ -385,7 +385,12 @@ fn paint_reconstructed<const REVERSE_CHROMA: bool>(
     }
 }
 
-fn copy_main_view(planes: &mut [Vec<u8>; 3], stride: usize, frame: &impl YUVSource, rect: Rect) {
+fn copy_main_view(
+    planes: &mut [Vec<u8>; 3],
+    stride: usize,
+    frame: &(impl YUVSource + ?Sized),
+    rect: Rect,
+) {
     let [luma, u, v] = planes;
     let (ys, us, vs) = frame.strides();
     let source = frame.y();
@@ -414,7 +419,7 @@ fn copy_main_view(planes: &mut [Vec<u8>; 3], stride: usize, frame: &impl YUVSour
     }
 }
 
-fn paint_420(frame: &impl YUVSource, rect: Rect, pixels: &mut [u8], stride: usize) {
+fn paint_420(frame: &(impl YUVSource + ?Sized), rect: Rect, pixels: &mut [u8], stride: usize) {
     let (ys, us, vs) = frame.strides();
     let (luma, u, v) = (frame.y(), frame.u(), frame.v());
     let (left, right) = (usize::from(rect.left), usize::from(rect.right));
@@ -472,7 +477,8 @@ fn to_bgr(y: u8, chroma: [i32; 3]) -> [u8; 3] {
 
 // Validate only SPS allocation parameters before handing the stream to the
 // maintained codec. Entropy decoding, references and reconstruction remain there.
-fn validate_parameter_sets(data: &[u8], limits: Limits) -> Result<()> {
+fn validate_parameter_sets(data: &[u8], limits: Limits) -> Result<backend::Sample> {
+    let mut sample = backend::Sample::default();
     let mut found = false;
     for nal in openh264::nal_units(data) {
         found = true;
@@ -482,6 +488,7 @@ fn validate_parameter_sets(data: &[u8], limits: Limits) -> Result<()> {
             .ok_or(Error::Truncated)?
             + 1;
         let kind = *nal.get(header).ok_or(Error::Truncated)? & 0x1f;
+        sample.observe(kind);
         if kind != 7 {
             continue;
         }
@@ -570,7 +577,7 @@ fn validate_parameter_sets(data: &[u8], limits: Limits) -> Result<()> {
     if !found {
         return Err(Error::Invalid("H.264 Annex B stream"));
     }
-    Ok(())
+    Ok(sample)
 }
 
 fn validate_canvas(width: u64, height: u64, limits: Limits) -> Result<()> {

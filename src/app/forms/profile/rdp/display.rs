@@ -30,12 +30,17 @@ impl ProfileForm {
         column().gap(px(12.))
             .when(self.rdp.settings.remote_app.is_none(), |body| body.child(self.rdp_choices(
                 "rdp-display-mode", i18n_key::RDP_DESKTOP_SIZE, mode,
-                [(DisplayMode::FollowWindow, i18n_key::RDP_FOLLOW_WINDOW), (DisplayMode::Fixed, i18n_key::RDP_FIXED_RESOLUTION), (DisplayMode::VirtualMonitors, i18n_key::RDP_VIRTUAL_MONITORS)],
+                [(DisplayMode::FollowWindow, i18n_key::RDP_FOLLOW_WINDOW), (DisplayMode::Fixed, i18n_key::RDP_FIXED_RESOLUTION), (DisplayMode::VirtualMonitors, i18n_key::RDP_VIRTUAL_MONITORS)].into_iter().chain((!self.rdp_view.displays.is_empty() || mode == DisplayMode::LocalMonitors).then_some((DisplayMode::LocalMonitors, i18n_key::RDP_LOCAL_MONITORS))),
                 |this, mode, window, cx| {
-                    if mode == DisplayMode::FollowWindow && this.fields.selected_inputs(DIMENSIONS).iter()
+                    if matches!(mode, DisplayMode::FollowWindow | DisplayMode::LocalMonitors) && this.fields.selected_inputs(DIMENSIONS).iter()
                         .any(|input| input.read(cx).focus_handle().is_focused(window))
                     {
                         this.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window);
+                    }
+                    if mode == DisplayMode::LocalMonitors {
+                        this.rdp.settings.local_monitors.get_or_insert_with(Vec::new);
+                    } else {
+                        this.rdp.settings.local_monitors = None;
                     }
                     this.rdp.settings.dynamic_resolution = mode == DisplayMode::FollowWindow;
                     this.rdp.settings.monitor_count = if mode == DisplayMode::VirtualMonitors {
@@ -51,7 +56,8 @@ impl ProfileForm {
                 ))
                 .child(hint(i18n_key::RDP_EQUAL_SIZED_VIRTUAL_MONITORS_ARRANGED_HORIZONTALLY_COMBINED_WIDTH_CANNOT))
             })
-            .when(mode != DisplayMode::FollowWindow, |body| {
+            .when(mode == DisplayMode::LocalMonitors, |body| body.child(self.local_monitor_choices(cx)))
+            .when(matches!(mode, DisplayMode::VirtualMonitors | DisplayMode::Fixed), |body| {
                 body.child(self.rdp_choices(
                     "rdp-resolution", if mode == DisplayMode::VirtualMonitors { i18n_key::RDP_RESOLUTION_PER_MONITOR } else { i18n_key::RDP_RESOLUTION }, preset,
                     [(Some(RESOLUTIONS[0]), "1280 × 720"), (Some(RESOLUTIONS[1]), "1920 × 1080"), (Some(RESOLUTIONS[2]), "2560 × 1440"), (None, i18n_key::RDP_CUSTOM)],
@@ -67,7 +73,7 @@ impl ProfileForm {
                     }, cx,
                 )).when(self.rdp_view.custom_dimensions, |body| body.child(self.fields.selected_rows(DIMENSIONS)))
             })
-            .child(self.rdp_choices(
+            .when(mode != DisplayMode::LocalMonitors, |body| body.child(self.rdp_choices(
                 "rdp-desktop-scale", i18n_key::RDP_REMOTE_DESKTOP_SCALING, self.rdp.settings.desktop_scale,
                 [(None, i18n_key::RDP_AUTOMATIC), (Some(100), i18n_key::RDP_SCALE_100_PERCENT), (Some(125), "125%"), (Some(150), "150%"), (Some(200), "200%")],
                 |this, scale, _, _| this.rdp.settings.desktop_scale = scale, cx,
@@ -76,7 +82,7 @@ impl ProfileForm {
             .when_some(saved_scale, |body, scale| body.child(row(
                 i18n_key::RDP_SAVED_SCALING,
                 div().text_color(rgb(ui::colors().accent)).child(format!("{scale}%")),
-            )))
+            ))))
             .child(self.rdp_choices(
                 "rdp-quality", i18n_key::RDP_DISPLAY_QUALITY, if self.rdp_view.custom_quality { RdpQuality::Custom } else { self.rdp.settings.quality() },
                 [(RdpQuality::Clear, i18n_key::RDP_CLARITY), (RdpQuality::Smooth, i18n_key::RDP_SMOOTHNESS), (RdpQuality::Bandwidth, i18n_key::RDP_LOWER_BANDWIDTH), (RdpQuality::Custom, i18n_key::RDP_CUSTOM)],
@@ -87,6 +93,82 @@ impl ProfileForm {
             ))
             .when(self.rdp_view.custom_quality, |body| body.child(self.rdp_performance(cx)))
             .when(self.rdp.settings.quality() == RdpQuality::Smooth, |body| body.child(hint(i18n_key::RDP_SMOOTHNESS_DESCRIPTION)))
+            .into_any_element()
+    }
+
+    fn local_monitor_choices(&self, cx: &Context<Self>) -> AnyElement {
+        let selected = self
+            .rdp
+            .settings
+            .local_monitors
+            .as_deref()
+            .unwrap_or_default();
+        let mut options = div().flex().flex_wrap().gap_1().child(
+            ui::choice_button(
+                "rdp-all-displays",
+                i18n_key::RDP_ALL_DISPLAYS,
+                selected.is_empty(),
+                true,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.native_pending && !this.prompts.is_blocked() {
+                    this.rdp.settings.local_monitors = Some(Vec::new());
+                    cx.notify();
+                }
+            })),
+        );
+        for (i, display) in self.rdp_view.displays.iter().enumerate() {
+            let id = display.id.clone();
+            let [l, t, r, b] = display.bounds;
+            let active = selected.contains(&id);
+            let mut name = format!(
+                "{} · {} × {} · {}%",
+                display.name,
+                r - l,
+                b - t,
+                display.scale
+            );
+            if selected.first() == Some(&id) || (selected.is_empty() && display.primary) {
+                name.push_str(" · ");
+                name.push_str(tr(i18n_key::RDP_PRIMARY_DISPLAY));
+            }
+            options = options.child(
+                ui::text_button_control(("rdp-local-display", i), name, ButtonStyle::Neutral, true)
+                    .when(active, |button| {
+                        button
+                            .border_color(rgb(ui::colors().accent))
+                            .text_color(rgb(ui::colors().accent))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.native_pending || this.prompts.is_blocked() {
+                            return;
+                        }
+                        let ids = this
+                            .rdp
+                            .settings
+                            .local_monitors
+                            .get_or_insert_with(Vec::new);
+                        if ids.contains(&id) {
+                            ids.retain(|item| item != &id);
+                        } else {
+                            ids.push(id.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        column()
+            .child(row(i18n_key::RDP_LOCAL_MONITORS, options))
+            .child(hint(i18n_key::RDP_LOCAL_MONITORS_HELP))
+            .when(
+                cfg!(target_os = "linux") && cx.compositor_name() == "Wayland",
+                |body| body.child(hint(i18n_key::RDP_LOCAL_MONITORS_WAYLAND_HELP)),
+            )
+            .when(
+                rustterm::rdp::monitors::PhysicalLayout::resolve(&self.rdp_view.displays, selected)
+                    .is_err(),
+                |body| body.child(hint(i18n_key::RDP_LOCAL_MONITORS_INVALID)),
+            )
             .into_any_element()
     }
 

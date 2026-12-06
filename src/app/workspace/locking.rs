@@ -29,7 +29,6 @@ pub(super) struct LockState {
     pub(super) error: Option<Message>,
     failures: u32,
     retry_at: Instant,
-    last_activity: Instant,
     _subscription: Subscription,
     idle_task: Option<Task<()>>,
     retry_task: Option<Task<()>>,
@@ -76,7 +75,6 @@ impl LockState {
             error: None,
             failures: 0,
             retry_at: Instant::now(),
-            last_activity: Instant::now(),
             _subscription: subscription,
             idle_task: None,
             retry_task: None,
@@ -224,7 +222,7 @@ impl Workspace {
 
     pub(super) fn note_activity(&mut self) {
         if !self.lock_screen.locked {
-            self.lock_screen.last_activity = Instant::now();
+            self.window_state.note_input();
         }
     }
 
@@ -247,7 +245,7 @@ impl Workspace {
                                 Duration::from_secs(
                                     u64::from(this.config.app_lock.idle_minutes) * 60,
                                 )
-                                .saturating_sub(this.lock_screen.last_activity.elapsed()),
+                                .saturating_sub(this.window_state.idle_time()),
                             )
                         }
                     })

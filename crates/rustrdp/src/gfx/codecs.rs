@@ -5,9 +5,14 @@ use super::{Rect, Surface, avc::Avc};
 #[derive(Default)]
 pub(super) struct Codecs {
     avc: Option<Avc>,
+    factory: Option<crate::Avc420Factory>,
 }
 
 impl Codecs {
+    pub(super) fn new(factory: Option<crate::Avc420Factory>) -> Self {
+        Self { avc: None, factory }
+    }
+
     pub(super) fn take_avc_audit(&mut self) -> (u64, u64) {
         self.avc.as_mut().map_or((0, 0), Avc::take_audit)
     }
@@ -82,7 +87,12 @@ pub(super) fn decode(
         }
         11 | 14 | 15 => {
             if surface.codecs.avc.is_none() {
-                surface.codecs.avc = Some(Avc::new(surface.width, surface.height, limits)?);
+                surface.codecs.avc = Some(Avc::with_platform(
+                    surface.width,
+                    surface.height,
+                    limits,
+                    surface.codecs.factory,
+                )?);
             }
             let decoder = surface
                 .codecs

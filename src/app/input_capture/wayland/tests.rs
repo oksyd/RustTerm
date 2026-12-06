@@ -65,6 +65,7 @@ fn mock_server(
     mut stream: UnixStream,
     commands: mpsc::Receiver<ServerCommand>,
     initially_held: Vec<u32>,
+    purpose: Purpose,
 ) -> Vec<&'static str> {
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -91,6 +92,9 @@ fn mock_server(
                     (2, "wl_seat", 7),
                     (3, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
                 ] {
+                    if purpose == Purpose::ObserveLocks && name == 3 {
+                        continue;
+                    }
                     let mut global = words(&[name]);
                     global.extend(string(interface));
                     global.extend(words(&[version]));
@@ -115,6 +119,10 @@ fn mock_server(
                 };
                 objects.insert(new_id, interface);
                 if name == 2 {
+                    if purpose == Purpose::ObserveLocks {
+                        // A seat may first be announced without a keyboard.
+                        event(&mut stream, new_id, 0, &words(&[0]));
+                    }
                     event(&mut stream, new_id, 0, &words(&[2])); // Keyboard capability.
                 }
             }
@@ -128,7 +136,38 @@ fn mock_server(
                 assert_ne!(surface, 0);
                 let mut enter = words(&[1, surface, initially_held.len() as u32 * 4]);
                 enter.extend(words(&initially_held));
-                event(&mut stream, keyboard, 1, &enter);
+                if purpose == Purpose::ObserveLocks {
+                    use rustix::net::{
+                        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg,
+                    };
+                    use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
+                    let (file, size, keymap) = test_keymap();
+                    let payload = words(&[keyboard, 16 << 16, 1, size]);
+                    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                    let fds = [file.as_fd()];
+                    let mut control = SendAncillaryBuffer::new(&mut space);
+                    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+                    assert_eq!(
+                        sendmsg(
+                            &stream,
+                            &[IoSlice::new(&payload)],
+                            &mut control,
+                            SendFlags::empty()
+                        )
+                        .unwrap(),
+                        payload.len()
+                    );
+                    event(&mut stream, keyboard, 1, &enter);
+                    let modifier = if destroyed.is_empty() {
+                        xkbcommon::xkb::MOD_NAME_CAPS
+                    } else {
+                        xkbcommon::xkb::MOD_NAME_NUM
+                    };
+                    let caps = 1 << keymap.mod_get_index(modifier);
+                    event(&mut stream, keyboard, 4, &words(&[2, 0, 0, caps, 0]));
+                } else {
+                    event(&mut stream, keyboard, 1, &enter);
+                }
             }
             ("zwp_keyboard_shortcuts_inhibit_manager_v1", 1) => {
                 let inhibitor = word(&payload, 0);
@@ -163,7 +202,9 @@ fn mock_server(
             | ("wl_keyboard", 0)
             | ("wl_seat", 3) => {
                 destroyed.push(objects[&object]);
-                if destroyed.len() == 4 {
+                if (purpose == Purpose::ObserveLocks && objects[&object] == "wl_seat")
+                    || (purpose == Purpose::InhibitShortcuts && destroyed.len() == 4)
+                {
                     return destroyed;
                 }
             }
@@ -237,6 +278,80 @@ fn send_keys(
     assert_eq!(capture.poll_status(), CaptureStatus::Active);
 }
 
+fn foreign_keyboard(
+    client: UnixStream,
+    purpose: Purpose,
+) -> (
+    Connection,
+    EventQueue<Original>,
+    wl_surface::WlSurface,
+    Capture,
+) {
+    let original = Connection::from_socket(client).unwrap();
+    let queue = original.new_event_queue::<Original>();
+    let handle = queue.handle();
+    let registry = original.display().get_registry(&handle, ());
+    let compositor = registry.bind::<wl_compositor::WlCompositor, _, _>(1, 4, &handle, ());
+    let surface = compositor.create_surface(&handle, ());
+    // SAFETY: both native objects belong to original, which outlives capture.
+    let capture = unsafe {
+        Capture::from_handles(
+            NonNull::new(original.backend().display_ptr().cast()).unwrap(),
+            NonNull::new(surface.id().as_ptr().cast()).unwrap(),
+            purpose,
+        )
+    }
+    .unwrap();
+    (original, queue, surface, capture)
+}
+
+#[test]
+fn focused_locks_arrive_without_requesting_an_inhibitor() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let (_control, commands) = mpsc::channel();
+    let server =
+        thread::spawn(move || mock_server(server, commands, vec![], Purpose::ObserveLocks));
+    let (original, mut queue, _surface, mut observer) =
+        foreign_keyboard(client, Purpose::ObserveLocks);
+    assert!(observer.needs_lock_dispatch());
+    assert_eq!(observer.keyboard_locks(), None);
+    for (caps_lock, num_lock) in [(true, false), (false, true)] {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let snapshot = loop {
+            read_ready(&original, &mut queue, 5);
+            if let Some(locks) = observer.keyboard_locks() {
+                break locks;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "focused keyboard did not report its lock state"
+            );
+        };
+        assert_eq!(
+            snapshot,
+            rustrdp::KeyboardLocks {
+                caps_lock,
+                num_lock,
+                ..Default::default()
+            }
+        );
+        if caps_lock {
+            observer.set_observing_locks(false);
+            assert!(!observer.needs_lock_dispatch());
+            assert_eq!(observer.keyboard_locks(), None);
+            observer.set_observing_locks(true);
+            assert!(observer.needs_lock_dispatch());
+            assert_eq!(observer.keyboard_locks(), None);
+        }
+    }
+    observer.release();
+    assert!(!observer.needs_lock_dispatch());
+    assert_eq!(
+        server.join().unwrap(),
+        ["wl_keyboard", "wl_keyboard", "wl_seat"]
+    );
+}
+
 fn protocol_lifecycle(
     revoke: bool,
     initially_held: Vec<u32>,
@@ -249,21 +364,11 @@ fn protocol_lifecycle(
 ) {
     let (client, server) = UnixStream::pair().unwrap();
     let (control, request) = mpsc::channel();
-    let server = thread::spawn(move || mock_server(server, request, initially_held));
-    let original = Connection::from_socket(client).unwrap();
-    let mut queue = original.new_event_queue::<Original>();
-    let handle = queue.handle();
-    let registry = original.display().get_registry(&handle, ());
-    let compositor = registry.bind::<wl_compositor::WlCompositor, _, _>(1, 4, &handle, ());
-    let surface = compositor.create_surface(&handle, ());
-    // SAFETY: both native objects belong to original, which outlives capture.
-    let mut capture = unsafe {
-        Capture::from_handles(
-            NonNull::new(original.backend().display_ptr().cast()).unwrap(),
-            NonNull::new(surface.id().as_ptr().cast()).unwrap(),
-        )
-    }
-    .unwrap();
+    let server = thread::spawn(move || {
+        mock_server(server, request, initially_held, Purpose::InhibitShortcuts)
+    });
+    let (original, mut queue, surface, mut capture) =
+        foreign_keyboard(client, Purpose::InhibitShortcuts);
     assert_eq!(capture.state.status, CaptureStatus::Pending);
     drive_until(&original, &mut queue, &mut capture, CaptureStatus::Active);
     assert!(
@@ -347,4 +452,65 @@ fn keyboard_enter_held_modifiers_do_not_form_a_new_release_gesture() {
         send_keys(original, queue, capture, control, RELEASE_CHORD);
         assert!(capture.take_release_request());
     });
+}
+
+fn test_keymap() -> (std::fs::File, u32, xkbcommon::xkb::Keymap) {
+    use xkbcommon::xkb;
+
+    let keymap = xkb::Keymap::new_from_names(
+        &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+        "evdev",
+        "pc105",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .unwrap();
+    let mut bytes = keymap
+        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+        .into_bytes();
+    bytes.push(0);
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&bytes).unwrap();
+    (file, bytes.len() as u32, keymap)
+}
+
+#[test]
+fn keymap_and_modifiers_from_the_focused_keyboard_control_which_locks_are_sent() {
+    use xkbcommon::xkb;
+    let (file, size, keymap) = test_keymap();
+    let mut keyboard = KeyboardIndicators::default();
+    keyboard.keymap(
+        WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+        file.into(),
+        size,
+    );
+    keyboard.modifiers(0, 0, 0, 0);
+    assert_eq!(keyboard.snapshot(), None);
+    keyboard.focus(true);
+    assert_eq!(keyboard.snapshot(), None);
+    let caps = 1 << keymap.mod_get_index(xkb::MOD_NAME_CAPS);
+    let num = 1 << keymap.mod_get_index(xkb::MOD_NAME_NUM);
+    keyboard.modifiers(0, 0, num | caps, 0);
+    assert_eq!(
+        keyboard.snapshot(),
+        Some(rustrdp::KeyboardLocks {
+            num_lock: true,
+            caps_lock: true,
+            ..Default::default()
+        })
+    );
+    keyboard.focus(false);
+    assert_eq!(keyboard.snapshot(), None);
+    keyboard.focus(true);
+    keyboard.modifiers(0, 0, 0, 0);
+    assert_eq!(keyboard.snapshot(), Some(Default::default()));
+    let invalid = tempfile::tempfile().unwrap();
+    keyboard.keymap(
+        WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+        invalid.into(),
+        4,
+    );
+    assert_eq!(keyboard.snapshot(), None);
 }

@@ -64,6 +64,10 @@ impl RdpView {
         if self.closed || self.state != State::Connecting {
             return;
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.physical_layout = None;
+        }
         self.cursor.clear(window);
         self.cursor.update(None);
         self.pointer_task = None;
@@ -90,12 +94,23 @@ impl RdpView {
                 u64::from(config.height),
             ],
         );
-        let handle = match RdpClient::connect_with_initial_audio_mute(
+        let handle = match RdpClient::connect_with_recovery(
             config,
             secret,
             Some(self.window_state.cache_dir.to_path_buf()),
             ssh,
-            self.effective_audio_mute(),
+            rustterm::rdp::RdpLocalDevices {
+                audio_muted: self.effective_audio_mute(),
+                #[cfg(windows)]
+                pen_input: self.touch.has_pen(),
+                #[cfg(not(windows))]
+                pen_input: false,
+                #[cfg(windows)]
+                touch_max_contacts: self.touch.capacity(),
+                #[cfg(not(windows))]
+                touch_max_contacts: 0,
+            },
+            self.reconnect_ticket.clone(),
         ) {
             Ok(handle) => handle,
             Err(error) => {
@@ -105,6 +120,10 @@ impl RdpView {
                 return;
             }
         };
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.physical_layout = handle.physical_layout.clone();
+        }
         self.sender = Some(handle.sender());
         self.sync_display_updates();
         if self.window_state.is_locked() {
@@ -122,6 +141,8 @@ impl RdpView {
                                 return false;
                             }
                             let repaint = this.cursor.update(state);
+                            #[cfg(target_os = "linux")]
+                            this.sync_monitor_cursor();
                             this.hide_local_pointer =
                                 this.cursor.hides_platform_cursor().unwrap_or(false);
                             if repaint && this.surface_visible() {
@@ -224,6 +245,19 @@ impl RdpView {
             return;
         }
         match event {
+            RdpEvent::ReconnectTicket(ticket) => {
+                self.reconnect_ticket = ticket;
+                return;
+            }
+            RdpEvent::TouchReady {
+                channel: _channel,
+                pen: _pen,
+            } => {
+                #[cfg(windows)]
+                self.touch.set_channel(_channel, _pen, self.sender.as_ref());
+                cx.notify();
+                return;
+            }
             RdpEvent::RemoteApp(event) => self.remote_app_event(event, window, cx),
             RdpEvent::Performance(sample) => {
                 performance::record_backend(&self.window_state, self.index, &sample);
@@ -235,6 +269,9 @@ impl RdpView {
                 return;
             }
             RdpEvent::Connecting => {
+                #[cfg(target_os = "linux")]
+                self.clear_monitor_windows();
+                self.keyboard.remote = None;
                 self.stale_desktop = !self.images.is_empty();
                 self.image_acknowledgement = None;
                 self.invalidate_frame_acknowledgements();
@@ -254,14 +291,38 @@ impl RdpView {
                 self.file_transfer = None;
                 self.release_control(cx);
                 self.state = State::Connecting;
+                if self.config.remote_app.is_none()
+                    && self.surface_visible()
+                    && self.focus.is_focused(window)
+                    && window.is_window_active()
+                {
+                    let _ = self.keyboard.snapshot(&self.window_state, window);
+                }
             }
             RdpEvent::Connected => {
+                self.reconnect_ticket = None;
                 self.reconnect_policy = ReconnectPolicy::Manual;
                 self.state = State::Connected;
                 self.error = None;
+                self.refresh_keyboard_locks(window, cx);
                 self.request_resize(cx);
             }
+            RdpEvent::KeyboardSyncRequired => {
+                self.reactivate_keyboard(window, cx);
+                return;
+            }
+            RdpEvent::KeyboardIndicators(locks) => {
+                if self.keyboard.remote != Some(locks) && self.config.remote_app.is_none() {
+                    self.keyboard.remote = Some(locks);
+                    cx.notify();
+                }
+                return;
+            }
             RdpEvent::Disconnected => {
+                #[cfg(target_os = "linux")]
+                self.clear_monitor_windows();
+                self.keyboard.remote = None;
+                self.reconnect_ticket = None;
                 self.close_application_windows(cx);
                 self.content_publication = None;
                 self.performance.flush(&self.window_state, self.index);
@@ -275,10 +336,16 @@ impl RdpView {
                 self.file_transfer = None;
             }
             RdpEvent::Failed(error) => {
+                #[cfg(target_os = "linux")]
+                self.clear_monitor_windows();
+                self.keyboard.remote = None;
                 self.close_application_windows(cx);
                 self.content_publication = None;
                 self.performance.flush(&self.window_state, self.index);
                 self.reconnect_policy = ReconnectPolicy::after(&error);
+                if self.reconnect_policy != ReconnectPolicy::Automatic {
+                    self.reconnect_ticket = None;
+                }
                 self.incoming_files = None;
                 self.file_export_snapshot = None;
                 self.record_error(&error);
@@ -569,10 +636,10 @@ impl RdpView {
                     }
                 }
                 if current && received && self.clipboard.export_ready() {
-                    if let Some(content) = self
-                        .clipboard
-                        .native_content(self.clipboard.export_sequence())
-                    {
+                    if let Some(content) = self.clipboard.native_content(
+                        self.clipboard.export_sequence().is_some()
+                            || self.auxiliary_keyboard_focused(),
+                    ) {
                         self.publish_remote_content(revision, content, cx);
                     } else {
                         self.file_export_snapshot = None;
@@ -606,6 +673,33 @@ fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn reactivated_desktop_keeps_current_modifiers_and_discards_old_key_presses(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update(&mut cx.cx, |view, _| {
+            view.control = control::KeyboardControl::Limited(Message::new(
+                i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+            ));
+        });
+        cx.simulate_modifiers_change(Modifiers::control());
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-a").unwrap(),
+            is_held: false,
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.pressed_keys.contains(&0x1e));
+                view.handle_event(RdpEvent::KeyboardSyncRequired, window, cx);
+                assert_eq!(view.pressed_keys, BTreeSet::from([0x1d]));
+            })
+        });
+        cx.simulate_modifiers_change(Modifiers::default());
+        cx.update(|_, cx| assert!(view.read(cx).pressed_keys.is_empty()));
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -997,11 +1091,16 @@ mod tests {
             desktop_scale: 100,
         };
         for (width, height, device_scale, expected) in [
-            (2560., 720., 2., (3840, 1080)),
+            (2560., 720., 2., (5120, 1440)),
+            (2560., 1440., 2., (5120, 2880)),
+            (1440., 2560., 2., (2880, 5120)),
+            (7680., 4320., 1., (7680, 4320)),
+            (12800., 6400., 1., (8192, 4096)),
+            (8000., 8000., 1., (5792, 5793)),
             (2160., 3840., 1., (2160, 3840)),
             (1080., 1920., 2., (2160, 3840)),
             (720., 1600., 2., (1440, 3200)),
-            (1440., 3200., 2., (1728, 3840)),
+            (1440., 3200., 2., (2880, 6400)),
             (200., 150., 1., (320, 240)),
         ] {
             let pane = (width, height + ui::PANE_HEADER_HEIGHT);

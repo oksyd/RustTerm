@@ -1,13 +1,5 @@
+use crate::session::tests::channel_packet;
 use crate::{Channel, Event, GraphicsCodec, Input, MouseButton, Session, wire};
-
-fn channel_packet(payload: &[u8]) -> Vec<u8> {
-    let mut body = (payload.len() as u32).to_le_bytes().to_vec();
-    body.extend(3u32.to_le_bytes());
-    body.extend(payload);
-    let mut packet = wire::mcs_send_data(1002, 1004, &body).unwrap();
-    packet[7] = 0x68;
-    packet
-}
 
 fn pdu(kind: u16, body: &[u8]) -> Vec<u8> {
     let mut bytes = kind.to_le_bytes().to_vec();

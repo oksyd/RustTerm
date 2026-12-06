@@ -246,6 +246,10 @@ impl Drop for Receiver {
 
 fn payload_bytes(command: &RdpCommand) -> usize {
     match command {
+        RdpCommand::Touch { frame, .. } => frame
+            .contacts
+            .capacity()
+            .saturating_mul(size_of::<rustrdp::TouchContact>()),
         RdpCommand::Unicode(text)
         | RdpCommand::Clipboard {
             action: RdpClipboardAction::SendText(text) | RdpClipboardAction::PasteText(text, _),
@@ -325,6 +329,10 @@ fn coalesce_tail(queue: &mut VecDeque<QueuedCommand>, next: &RdpCommand) -> bool
 
 fn coalesce(previous: &mut RdpCommand, next: &RdpCommand) -> bool {
     match (previous, next) {
+        (RdpCommand::SynchronizeKeyboard(previous), RdpCommand::SynchronizeKeyboard(next)) => {
+            *previous = *next;
+            true
+        }
         (RdpCommand::SetDesktopLayout(previous), RdpCommand::SetDesktopLayout(next)) => {
             *previous = *next;
             true

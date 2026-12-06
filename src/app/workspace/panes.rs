@@ -1150,6 +1150,7 @@ mod tests {
                     this.add_rdp(
                         Profile::rdp("Desktop", config.clone()),
                         RdpLaunch {
+                            reconnect: None,
                             config,
                             ssh: None,
                             view: None,

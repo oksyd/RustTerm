@@ -41,6 +41,42 @@ struct State {
     seats: BTreeMap<u32, Seat>,
 }
 
+impl Image {
+    pub(in crate::app::rdp_view) fn install<State, Key>(
+        &self,
+        shm: &wl_shm::WlShm,
+        surface: &wl_surface::WlSurface,
+        qh: &QueueHandle<State>,
+        key: Key,
+    ) -> Result<wl_buffer::WlBuffer>
+    where
+        State: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, Key> + 'static,
+        Key: Send + Sync + 'static,
+    {
+        // Each immutable image has its own anonymous backing file. Destroying
+        // the previous buffer/pool cannot overwrite pixels still in use by the
+        // compositor; it owns the transferred fd until it releases the pool.
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&self.pixels)?;
+        let pool = shm.create_pool(file.as_fd(), self.pixels.len() as i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            self.width as i32,
+            self.height as i32,
+            self.width as i32 * 4,
+            wl_shm::Format::Argb8888,
+            qh,
+            key,
+        );
+        pool.destroy();
+        surface.set_buffer_scale(self.scale);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, self.width as i32, self.height as i32);
+        surface.commit();
+        Ok(buffer)
+    }
+}
+
 impl Cursor {
     pub fn new(window: &Window) -> Result<Self> {
         let RawDisplayHandle::Wayland(display) = window.display_handle()?.as_raw() else {
@@ -112,26 +148,7 @@ impl Cursor {
             .state
             .surface
             .get_or_insert_with(|| compositor.create_surface(&qh, ()));
-        // Each immutable image has its own anonymous backing file. Destroying
-        // the previous buffer/pool cannot overwrite pixels still in use by the
-        // compositor; it owns the transferred fd until it releases the pool.
-        let mut file = tempfile::tempfile()?;
-        file.write_all(&image.pixels)?;
-        let pool = shm.create_pool(file.as_fd(), image.pixels.len() as i32, &qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            image.width as i32,
-            image.height as i32,
-            image.width as i32 * 4,
-            wl_shm::Format::Argb8888,
-            &qh,
-            (),
-        );
-        pool.destroy();
-        surface.set_buffer_scale(image.scale);
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, image.width as i32, image.height as i32);
-        surface.commit();
+        let buffer = image.install(shm, surface, &qh, ())?;
         if let Some(previous) = self.state.buffer.replace(buffer) {
             previous.destroy();
         }

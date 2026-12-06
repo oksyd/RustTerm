@@ -18,6 +18,8 @@ pub(super) fn requested_channels(config: &ClientConfig) -> Vec<&'static str> {
     }
     if config.dynamic_resolution
         || config.audio_input
+        || config.touch_max_contacts != 0
+        || config.pen_input
         || config.graphics_pipeline
         || config.multitransport
     {
@@ -91,7 +93,7 @@ pub(super) fn connect_initial(
         for monitor in &config.monitors {
             // Physical dimensions are unknown; zero asks the server to ignore
             // them. Device scale 100 is valid independently of desktop scale.
-            for value in [0, 0, 0, monitor.scale, 100] {
+            for value in [0, 0, u32::from(monitor.orientation), monitor.scale, 100] {
                 attributes.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -169,7 +171,11 @@ fn client_core(
         .to_le_bytes(),
     );
     core[212..216].copy_from_slice(&(protocol as u32).to_le_bytes());
-    // Zero physical dimensions mean unknown; orientation zero is landscape.
+    // A single display also reports its orientation when the server does not
+    // support extended monitor data. A composite desktop has no single rotation.
+    if let [display] = config.monitors.as_slice() {
+        core[224..226].copy_from_slice(&display.orientation.to_le_bytes());
+    }
     core[226..230].copy_from_slice(&config.primary_scale().to_le_bytes());
     core[230..234].copy_from_slice(&100u32.to_le_bytes());
     core
@@ -492,6 +498,20 @@ mod tests {
     }
 
     #[test]
+    fn touch_digitizer_requests_drdynvc_even_on_a_fixed_bitmap_desktop() {
+        let mut config = ClientConfig {
+            clipboard: false,
+            dynamic_resolution: false,
+            ..ClientConfig::default()
+        };
+        assert!(requested_channels(&config).is_empty());
+        config.touch_max_contacts = 5;
+        assert_eq!(requested_channels(&config), ["drdynvc"]);
+        config.graphics_pipeline = true;
+        assert_eq!(requested_channels(&config), ["drdynvc"]);
+    }
+
+    #[test]
     fn requested_color_depth_uses_the_correct_legacy_and_32_bit_fields() {
         for (color_depth, legacy, high, want_32) in [
             (ColorDepth::Bpp16, 0xca03u16, 16u16, 0u16),
@@ -535,6 +555,19 @@ mod tests {
     }
 
     #[test]
+    fn a_single_physical_display_keeps_its_orientation_without_extended_monitor_data() {
+        let config = ClientConfig {
+            monitors: vec![crate::Monitor {
+                orientation: 270,
+                ..crate::Monitor::primary(720, 1280)
+            }],
+            ..ClientConfig::default()
+        };
+        let core = blocks(&config, false).remove(0).1;
+        assert_eq!(&core[220..222], &270u16.to_le_bytes());
+    }
+
+    #[test]
     fn extended_monitor_attributes_follow_layout_order_and_primary_scale() {
         let config = ClientConfig {
             width: 2560,
@@ -548,6 +581,7 @@ mod tests {
                     left: 1280,
                     primary: false,
                     scale: 200,
+                    orientation: 270,
                     ..crate::Monitor::primary(1280, 720)
                 },
             ],
@@ -564,7 +598,8 @@ mod tests {
         assert_eq!(&attributes[8..12], &2u32.to_le_bytes());
         for (index, scale) in [150u32, 200].into_iter().enumerate() {
             let monitor = &attributes[12 + index * 20..32 + index * 20];
-            assert_eq!(&monitor[..12], &[0; 12]);
+            assert_eq!(&monitor[..8], &[0; 8]);
+            assert_eq!(&monitor[8..12], &[0u32, 270][index].to_le_bytes());
             assert_eq!(&monitor[12..16], &scale.to_le_bytes());
             assert_eq!(&monitor[16..20], &100u32.to_le_bytes());
         }

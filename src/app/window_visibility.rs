@@ -10,18 +10,38 @@ use tokio::sync::watch;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+#[path = "window_placement/x11.rs"]
+mod fullscreen;
+
 struct State {
     visible: AtomicBool,
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
     changes: watch::Sender<bool>,
+    #[cfg(target_os = "linux")]
+    fullscreen_observer_failed: AtomicBool,
+    #[cfg(target_os = "linux")]
+    fullscreen_failure: watch::Sender<Option<Arc<rustterm::rdp::monitors::PhysicalLayout>>>,
+    #[cfg(target_os = "linux")]
+    fullscreen_layout: watch::Sender<Option<Arc<rustterm::rdp::monitors::PhysicalLayout>>>,
+    #[cfg(windows)]
+    displays_changed: watch::Sender<()>,
 }
 
 impl State {
     fn new() -> Self {
         Self {
             visible: AtomicBool::new(true),
-            stopped: AtomicBool::new(false),
+            stopped: Arc::new(AtomicBool::new(false)),
             changes: watch::channel(true).0,
+            #[cfg(target_os = "linux")]
+            fullscreen_observer_failed: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            fullscreen_failure: watch::channel(None).0,
+            #[cfg(target_os = "linux")]
+            fullscreen_layout: watch::channel(None).0,
+            #[cfg(windows)]
+            displays_changed: watch::channel(()).0,
         }
     }
 
@@ -64,13 +84,25 @@ impl WindowVisibility {
             let worker_state = state.clone();
             // Failure is conservative: a working window must never become permanently
             // frozen because its optional visibility observer could not connect.
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("rustterm-x11-visibility".into())
                 .spawn(move || {
                     if x11::observe(&worker_state).is_err() {
                         worker_state.set_visible(true);
+                        worker_state
+                            .fullscreen_observer_failed
+                            .store(true, Ordering::Release);
+                        let layout = worker_state.fullscreen_layout.borrow().clone();
+                        if layout.is_some() {
+                            worker_state.fullscreen_failure.send_replace(layout);
+                        }
                     }
                 });
+            if spawned.is_err() {
+                state
+                    .fullscreen_observer_failed
+                    .store(true, Ordering::Release);
+            }
         }
         Self {
             monitor: Arc::new(Monitor { state }),
@@ -86,25 +118,47 @@ impl WindowVisibility {
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.monitor.state.changes.subscribe()
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_fullscreen_layout(
+        &self,
+        layout: Option<&Arc<rustterm::rdp::monitors::PhysicalLayout>>,
+    ) {
+        let state = &self.monitor.state;
+        let changed = state.fullscreen_layout.send_if_modified(|current| {
+            if current.as_ref() == layout {
+                return false;
+            }
+            *current = layout.cloned();
+            true
+        });
+        if changed && layout.is_some() && state.fullscreen_observer_failed.load(Ordering::Acquire) {
+            state.fullscreen_failure.send_replace(layout.cloned());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn subscribe_fullscreen_failure(
+        &self,
+    ) -> watch::Receiver<Option<Arc<rustterm::rdp::monitors::PhysicalLayout>>> {
+        self.monitor.state.fullscreen_failure.subscribe()
+    }
+
+    #[cfg(windows)]
+    pub fn subscribe_displays(&self) -> watch::Receiver<()> {
+        self.monitor.state.displays_changed.subscribe()
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod x11 {
     use super::{Ordering, State};
-    use anyhow::{Context as _, Result, bail};
-    use rustix::{
-        event::{PollFd, PollFlags, Timespec, poll},
-        net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with},
+    use crate::app::x11_connection::{
+        self, CANCEL_INTERVAL, CancellableStream, IO_TIMEOUT, check_stopped,
     };
+    use anyhow::{Context as _, Result, bail};
     use std::{
         collections::HashSet,
-        io,
-        net::{IpAddr, SocketAddr, TcpStream},
-        os::{
-            fd::{AsFd, OwnedFd},
-            unix::net::UnixStream,
-        },
-        path::PathBuf,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -114,19 +168,10 @@ mod x11 {
             Event,
             xproto::{AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, MapState},
         },
-        reexports::x11rb_protocol::{
-            parse_display::{ConnectAddress, parse_display},
-            xauth::{Family, get_auth},
-        },
-        rust_connection::{DefaultStream, PollMode, RustConnection, Stream},
-        utils::RawFdContainer,
+        rust_connection::RustConnection,
     };
-
-    const IO_TIMEOUT: Duration = Duration::from_secs(2);
-    const CANCEL_INTERVAL: Duration = Duration::from_millis(100);
     const MAX_CLIENTS: u32 = 1024;
     const WM_CLASS: &[u8] = b"io.rustterm.RustTerm\0io.rustterm.RustTerm";
-    type ConnectedStream = (DefaultStream, (Family, Vec<u8>));
 
     fn matches_class(value: &[u8]) -> bool {
         // GPUI 0.2.2 writes instance\0class without the optional trailing NUL.
@@ -141,7 +186,7 @@ mod x11 {
     ) -> Result<Option<u32>> {
         let mut clients = HashSet::new();
         for screen in &connection.setup().roots {
-            check_stopped(state)?;
+            check_stopped(&state.stopped)?;
             let property = connection
                 .get_property(
                     false,
@@ -168,7 +213,7 @@ mod x11 {
         }
         let mut found = None;
         for window in clients {
-            check_stopped(state)?;
+            check_stopped(&state.stopped)?;
             let pid = connection
                 .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 2)?
                 .reply()?;
@@ -195,185 +240,6 @@ mod x11 {
             }
         }
         Ok(found)
-    }
-
-    fn check_stopped(state: &State) -> io::Result<()> {
-        if state.stopped.load(Ordering::Acquire) {
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "visibility observer stopped",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Every socket wait observes cancellation. Readiness wakes immediately; idle windows
-    /// generate no X requests and only a small cancellation check every 100 ms.
-    fn wait(
-        fd: &impl AsFd,
-        flags: PollFlags,
-        state: &State,
-        timeout: Duration,
-    ) -> io::Result<bool> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            check_stopped(state)?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            let slice = remaining.min(CANCEL_INTERVAL);
-            let timeout = Timespec {
-                tv_sec: slice.as_secs() as _,
-                tv_nsec: slice.subsec_nanos() as _,
-            };
-            let mut descriptors = [PollFd::new(fd, flags)];
-            match poll(&mut descriptors, Some(&timeout)) {
-                Ok(0) => {}
-                Ok(_) => return Ok(true),
-                Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-
-    struct CancellableStream {
-        stream: DefaultStream,
-        state: Arc<State>,
-    }
-
-    impl Stream for CancellableStream {
-        fn poll(&self, mode: PollMode) -> io::Result<()> {
-            let mut flags = PollFlags::empty();
-            if mode.readable() {
-                flags |= PollFlags::IN;
-            }
-            if mode.writable() {
-                flags |= PollFlags::OUT;
-            }
-            if wait(&self.stream, flags, &self.state, IO_TIMEOUT)? {
-                Ok(())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "visibility X11 request timed out",
-                ))
-            }
-        }
-        fn read(&self, buffer: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-            check_stopped(&self.state)?;
-            self.stream.read(buffer, fds)
-        }
-        fn write(&self, buffer: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-            check_stopped(&self.state)?;
-            self.stream.write(buffer, fds)
-        }
-    }
-
-    fn finish_connect(fd: &OwnedFd, result: rustix::io::Result<()>, state: &State) -> Result<()> {
-        match result {
-            Ok(()) => {}
-            Err(rustix::io::Errno::INPROGRESS) | Err(rustix::io::Errno::INTR) => {
-                if !wait(fd, PollFlags::OUT, state, IO_TIMEOUT)? {
-                    bail!("X11 connection timed out");
-                }
-                rustix::net::sockopt::socket_error(fd)??;
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
-    }
-
-    fn unix_connection(path: &str, abstract_name: bool, state: &State) -> Result<ConnectedStream> {
-        check_stopped(state)?;
-        let address = if abstract_name {
-            SocketAddrUnix::new_abstract_name(path.as_bytes())?
-        } else {
-            SocketAddrUnix::new(path)?
-        };
-        let fd = socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-            None,
-        )?;
-        finish_connect(&fd, rustix::net::connect(&fd, &address), state)?;
-        Ok(DefaultStream::from_unix_stream(UnixStream::from(fd))?)
-    }
-
-    fn tcp_connection(address: SocketAddr, state: &State) -> Result<ConnectedStream> {
-        check_stopped(state)?;
-        let family = if address.is_ipv4() {
-            AddressFamily::INET
-        } else {
-            AddressFamily::INET6
-        };
-        let fd = socket_with(
-            family,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-            None,
-        )?;
-        finish_connect(&fd, rustix::net::connect(&fd, &address), state)?;
-        Ok(DefaultStream::from_tcp_stream(TcpStream::from(fd))?)
-    }
-
-    fn connection(state: &Arc<State>) -> Result<RustConnection<CancellableStream>> {
-        let display = parse_display(None)?;
-        let mut connected = None;
-        for address in display.connect_instruction() {
-            let candidate = match address {
-                ConnectAddress::Socket(path) => unix_connection(&path, true, state)
-                    .or_else(|_| unix_connection(&path, false, state)),
-                ConnectAddress::Hostname(host, port) => {
-                    // Do not introduce an uncancellable DNS resolver into a lifetime-bound
-                    // observer. Local and numeric remote DISPLAYs work; named remote
-                    // displays conservatively retain visible=true.
-                    let ip = if host == "localhost" {
-                        Some(IpAddr::from([127, 0, 0, 1]))
-                    } else {
-                        host.parse().ok()
-                    };
-                    let Some(ip) = ip else {
-                        continue;
-                    };
-                    tcp_connection(SocketAddr::new(ip, port), state)
-                }
-                _ => continue,
-            };
-            if let Ok(stream) = candidate {
-                connected = Some(stream);
-                break;
-            }
-            check_stopped(state)?;
-        }
-        let (stream, (family, address)) =
-            connected.context("visibility X11 connection unavailable")?;
-        // Reject FIFOs/devices and oversized auth files before the upstream blocking reader.
-        let authority = std::env::var_os("XAUTHORITY")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".Xauthority"))
-            });
-        if let Some(path) = authority
-            && let Ok(metadata) = std::fs::metadata(path)
-            && (!metadata.is_file() || metadata.len() > 1024 * 1024)
-        {
-            bail!("visibility X11 authority file is not a bounded regular file");
-        }
-        let (auth_name, auth_data) = get_auth(family, &address, display.display)
-            .unwrap_or(None)
-            .unwrap_or_default();
-        Ok(RustConnection::connect_to_stream_with_auth_info(
-            CancellableStream {
-                stream,
-                state: state.clone(),
-            },
-            display.screen.into(),
-            auth_name,
-            auth_data,
-        )?)
     }
 
     fn refresh(
@@ -407,7 +273,7 @@ mod x11 {
     }
 
     pub(super) fn observe(state: &Arc<State>) -> Result<()> {
-        let connection = connection(state)?;
+        let connection = x11_connection::connect(&state.stopped)?;
         let clients_atom = connection
             .intern_atom(false, b"_NET_CLIENT_LIST")?
             .reply()?
@@ -433,7 +299,7 @@ mod x11 {
                 bail!("RustTerm window is not available for visibility observation");
             }
             // The window manager may register the new client after Workspace::new.
-            check_stopped(state)?;
+            check_stopped(&state.stopped)?;
             std::thread::sleep(CANCEL_INTERVAL);
         };
         // Subscribe before the initial read so a transition between them cannot be lost.
@@ -453,15 +319,23 @@ mod x11 {
             .reply()?
             .atom;
         refresh(&connection, window, state_atom, hidden_atom, state)?;
+        let mut layouts = state.fullscreen_layout.subscribe();
+        layouts.mark_changed();
+        let mut placement = None;
+        let mut verify_placement = None;
         while !state.stopped.load(Ordering::Acquire) {
             let mut changed = false;
             let mut identity_changed = false;
+            let mut topology_changed = false;
             // Bound a burst so continuous property traffic cannot starve cancellation.
             for _ in 0..256 {
                 let Some(event) = connection.poll_for_event()? else {
                     break;
                 };
                 match event {
+                    Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => {
+                        topology_changed = true;
+                    }
                     Event::PropertyNotify(event)
                         if event.window == window && event.atom == state_atom =>
                     {
@@ -498,14 +372,48 @@ mod x11 {
             if changed {
                 refresh(&connection, window, state_atom, hidden_atom, state)?;
             }
+            if topology_changed || layouts.has_changed()? {
+                let requested = layouts.borrow_and_update().clone();
+                if placement.is_none() && requested.is_some() {
+                    placement = super::fullscreen::Placement::new(&connection, window).ok();
+                }
+                let mut failed = requested.is_some() && placement.is_none();
+                if let Some(placement) = &mut placement {
+                    let layout = requested.as_deref().filter(|layout| {
+                        layout.matches_attached(&rustterm::rdp::monitors::attached())
+                    });
+                    failed = requested.is_some() && layout.is_none();
+                    if placement.apply(&connection, layout).is_err() {
+                        failed = true;
+                        // Don't leave a stale shape over the user's workspace.
+                        let _ = placement.apply(&connection, None);
+                    }
+                }
+                verify_placement = requested
+                    .as_ref()
+                    .filter(|_| !failed)
+                    .map(|layout| (Instant::now() + IO_TIMEOUT, layout.clone()));
+                if failed {
+                    state.fullscreen_failure.send_replace(requested);
+                }
+            }
+            // A window manager may advertise an EWMH request and still decline it.
+            // Verify once after its asynchronous fullscreen transition settles.
+            if verify_placement
+                .as_ref()
+                .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+                && let Some((_, layout)) = verify_placement.take()
+                && let Some(placement) = &mut placement
+                && !placement.matches(&connection, &layout).unwrap_or(false)
+            {
+                let _ = placement.apply(&connection, None);
+                state.fullscreen_failure.send_replace(Some(layout));
+            }
             // poll_for_event drains X11's userspace event queue before waiting on its fd.
             // A short upper bound also lets the final monitor Drop stop an idle observer.
-            let _ = wait(
-                &connection.stream().stream,
-                PollFlags::IN,
-                state,
-                Duration::from_millis(250),
-            )?;
+            let _ = connection
+                .stream()
+                .wait_readable(Duration::from_millis(250))?;
         }
         Ok(())
     }

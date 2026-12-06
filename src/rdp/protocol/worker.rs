@@ -65,6 +65,7 @@ pub(super) struct Worker<'a, R> {
     pub(super) input_worker: crate::rdp::input_worker::InputWorker,
     input_order: Arc<tokio::sync::Mutex<()>>,
     last_rejection: Option<(Option<u64>, RdpError)>,
+    touch_channel: Option<tokio_util::sync::DropGuard>,
     desktop_activity: crate::rdp::keepalive::DesktopActivity,
     activation_deadline: Option<Instant>,
     performance: RdpPerformance,

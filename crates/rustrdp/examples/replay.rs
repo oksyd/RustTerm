@@ -45,6 +45,8 @@ fn main() -> rustrdp::Result<()> {
             };
             for event in events {
                 match event {
+                    #[cfg(feature = "auto-reconnect")]
+                    Event::AutoReconnect(_) => {}
                     Event::Send(packet) => sent_bytes += packet.len(),
                     Event::Deactivated => {
                         // A renderer discards pending frames from the previous activation.
@@ -72,8 +74,10 @@ fn main() -> rustrdp::Result<()> {
                     | Event::ClipboardRemoteFilesCancelled { .. }
                     | Event::Audio(_)
                     | Event::Capture(_)
+                    | Event::TouchReady(_)
+                    | Event::KeyboardIndicators(_)
                     | Event::DriveRequest(_) => {
-                        // This headless replay does not enable files, audio or shared drives.
+                        // This headless replay has no redirected peripherals.
                     }
                     Event::RemoteApp(_) => {
                         return Err(Error::Unsupported("RemoteApp is disabled in this replay"));

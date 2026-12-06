@@ -1,5 +1,5 @@
 use crate::{
-    Error, Limits, Monitor, Result,
+    ClientConfig, Error, Limits, Result,
     multitransport::{SoftSync, TransportProtocol},
     wire::Reader,
 };
@@ -9,6 +9,7 @@ use super::{
     Action, ChannelEvent, Fragment, LayoutRequest,
     audio_input::{AudioInput, CaptureEvent},
     display::DisplayControl,
+    rdpei::{DigitizerInput, TouchInput},
 };
 
 const DISPLAY_NAME: &[u8] = b"Microsoft::Windows::RDS::DisplayControl\0";
@@ -24,6 +25,7 @@ enum Kind {
     Display,
     Audio,
     Graphics,
+    Touch,
 }
 
 struct Channel {
@@ -40,6 +42,7 @@ pub(super) struct DynamicChannels {
     channels: Vec<Channel>,
     display: DisplayControl,
     audio: AudioInput,
+    touch: Option<TouchInput>,
     display_enabled: bool,
     audio_enabled: bool,
     graphics_enabled: bool,
@@ -56,6 +59,7 @@ impl DynamicChannels {
             channels: Vec::new(),
             display: DisplayControl::new(limits),
             audio: AudioInput::default(),
+            touch: None,
             display_enabled: true,
             audio_enabled: false,
             graphics_enabled: false,
@@ -65,18 +69,17 @@ impl DynamicChannels {
         }
     }
 
-    pub(super) fn configure(
-        &mut self,
-        monitors: &[Monitor],
-        scale: u32,
-        audio: bool,
-        display: bool,
-        graphics: bool,
-    ) {
-        self.display.configure(monitors, scale);
-        self.display_enabled = display;
-        self.audio_enabled = audio;
-        self.graphics_enabled = graphics && cfg!(feature = "graphics");
+    pub(super) fn configure(&mut self, config: &ClientConfig) {
+        self.display
+            .configure(&config.monitors, config.primary_scale());
+        self.display_enabled = config.dynamic_resolution;
+        self.audio_enabled = config.audio_input;
+        self.touch = (config.touch_max_contacts != 0 || config.pen_input).then(|| {
+            let mut input = TouchInput::new(config.touch_max_contacts);
+            input.pen_enabled = config.pen_input;
+            input
+        });
+        self.graphics_enabled = config.graphics_pipeline && cfg!(feature = "graphics");
     }
 
     fn channel_id(&self, kind: Kind) -> Option<u32> {
@@ -160,7 +163,9 @@ impl DynamicChannels {
         let maximum = match channel.as_ref().map(|channel| channel.kind) {
             Some(Kind::Display) => 64 * 1024,
             Some(Kind::Audio) => 256 * 1024 + 1,
-            Some(Kind::Echo | Kind::Graphics) | None => self.limits.max_channel_message,
+            Some(Kind::Echo | Kind::Graphics | Kind::Touch) | None => {
+                self.limits.max_channel_message
+            }
         }
         .min(self.limits.max_channel_message);
         let first = if command == 2 {
@@ -206,6 +211,15 @@ impl DynamicChannels {
                 channel.outgoing,
             ),
             Kind::Audio => wrap_for(id, self.audio.receive(&message)?, maximum, channel.outgoing),
+            Kind::Touch => {
+                let touch = self.touch.as_mut().ok_or(Error::Invalid("touch channel"))?;
+                let actions = touch
+                    .receive(&message)?
+                    .into_iter()
+                    .map(Action::Send)
+                    .collect();
+                wrap_for(id, actions, maximum, channel.outgoing)
+            }
             Kind::Graphics => {
                 #[cfg(feature = "graphics")]
                 {
@@ -242,6 +256,7 @@ impl DynamicChannels {
             DISPLAY_NAME if self.display_enabled => Some(Kind::Display),
             b"AUDIO_INPUT\0" if self.audio_enabled => Some(Kind::Audio),
             GRAPHICS_NAME if self.graphics_enabled => Some(Kind::Graphics),
+            b"Microsoft::Windows::RDS::Input\0" if self.touch.is_some() => Some(Kind::Touch),
             _ => None,
         }
         .filter(|kind| self.channel_id(*kind).is_none())
@@ -262,7 +277,7 @@ impl DynamicChannels {
                 outgoing: origin.or(self.default_transport),
             });
             match kind {
-                Kind::Echo => {}
+                Kind::Echo | Kind::Touch => {}
                 Kind::Display => self.display.closed(),
                 Kind::Audio => self.audio.close(),
                 Kind::Graphics => {
@@ -283,6 +298,11 @@ impl DynamicChannels {
         match channel.kind {
             Kind::Echo => {}
             Kind::Display => self.display.closed(),
+            Kind::Touch => {
+                if let Some(touch) = &mut self.touch {
+                    touch.reset();
+                }
+            }
             Kind::Audio => {
                 self.audio.close();
                 actions.push(Action::Event(ChannelEvent::Capture(CaptureEvent::Close)));
@@ -300,6 +320,38 @@ impl DynamicChannels {
             .iter()
             .find(|channel| channel.id == id)
             .and_then(|channel| channel.outgoing)
+    }
+
+    pub(super) fn touch_ready(&self) -> bool {
+        self.touch.as_ref().is_some_and(TouchInput::ready)
+    }
+
+    pub(super) fn pen_ready(&self) -> bool {
+        self.touch.as_ref().is_some_and(TouchInput::pen_ready)
+    }
+
+    pub(super) fn digitizer_input(&mut self, frame: DigitizerInput<'_>) -> Result<Vec<Action>> {
+        let Some(id) = self.channel_id(Kind::Touch) else {
+            return Ok(Vec::new());
+        };
+        let touch = self.touch.as_mut().ok_or(Error::Invalid("touch channel"))?;
+        let release_pen = matches!(frame, DigitizerInput::CancelAll);
+        let data = match frame {
+            DigitizerInput::Touch(frame) => touch.frame(frame)?,
+            DigitizerInput::Pen(frame) => touch.pen_at(frame, std::time::Instant::now())?,
+            DigitizerInput::CancelTouch | DigitizerInput::CancelAll => touch.cancel()?,
+        };
+        let pen = if release_pen {
+            touch.cancel_pen()
+        } else {
+            None
+        };
+        wrap_for(
+            id,
+            data.into_iter().chain(pen).map(Action::Send).collect(),
+            self.limits.max_channel_message,
+            self.outgoing(id),
+        )
     }
 
     pub(super) fn reset_capture(&mut self, generation: u64) {
@@ -588,6 +640,7 @@ fn wrap_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Monitor;
 
     fn create(display: &mut DynamicChannels, id: u32) {
         display
@@ -854,7 +907,10 @@ mod tests {
     #[test]
     fn resizing_retains_desktop_scale_before_and_after_channel_negotiation() {
         let mut display = DynamicChannels::new(Limits::default());
-        display.configure(&[], 150, false, true, false);
+        display.configure(&ClientConfig {
+            desktop_scale: 150,
+            ..Default::default()
+        });
         assert!(display.resize(1280, 720).unwrap().is_empty());
         create(&mut display, 7);
         let actions = display.receive(&caps(7)).unwrap();
@@ -1009,7 +1065,10 @@ mod tests {
     fn cancelling_a_viewport_preserves_initial_monitor_validation() {
         for width in [1280, 1281] {
             let mut display = DynamicChannels::new(Limits::default());
-            display.configure(&[Monitor::primary(width, 720)], 100, false, true, false);
+            display.configure(&ClientConfig {
+                monitors: vec![Monitor::primary(width, 720)],
+                ..Default::default()
+            });
             display.cancel_viewport();
             create(&mut display, 7);
             let actions = display.receive(&caps(7)).unwrap();
@@ -1057,7 +1116,10 @@ mod tests {
     #[test]
     fn sends_two_monitors_after_capabilities_and_keeps_audio_channel_separate() {
         let mut display = DynamicChannels::new(Limits::default());
-        display.configure(&[], 100, true, true, false);
+        display.configure(&ClientConfig {
+            audio_input: true,
+            ..Default::default()
+        });
         display.receive(&[0x50, 0, 1, 0]).unwrap();
         let mut create = vec![0x10, 1];
         create.extend_from_slice(DISPLAY_NAME);
@@ -1076,6 +1138,7 @@ mod tests {
                     height: 720,
                     primary: false,
                     scale: 100,
+                    orientation: 0,
                 },
             ]))
             .unwrap();

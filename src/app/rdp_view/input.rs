@@ -229,10 +229,22 @@ fn local_pan_delta(delta: ScrollDelta, horizontal: bool) -> (f32, f32) {
 }
 
 impl RdpView {
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn auxiliary_keyboard_focused(&self) -> bool {
+        false
+    }
+
+    fn desktop_clipboard_focused(&self, window: &Window) -> bool {
+        self.auxiliary_keyboard_focused()
+            || (window.is_window_active() && self.focus.is_focused(window))
+    }
+
     pub(super) fn release_input(&mut self) {
         #[cfg(windows)]
+        self.touch.deactivate();
+        #[cfg(windows)]
         if let super::control::KeyboardControl::Active(capture) = &self.control {
-            capture.reset_task_switch();
+            capture.reset_system_shortcuts();
         }
         self.cancel_file_clipboard_read();
         // A consumed paste may still be waiting for the remote clipboard ACK
@@ -252,6 +264,30 @@ impl RdpView {
         self.wheel_remainder = (0., 0.);
         self.preedit.clear();
         self.preedit_selection = 0..0;
+    }
+
+    pub(super) fn reactivate_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.reactivate_monitor_keyboard(cx) {
+            return;
+        }
+        if !self.remote_input_enabled()
+            || !window.is_window_active()
+            || !self.focus.is_focused(window)
+        {
+            self.keyboard.reset_snapshot();
+            return;
+        }
+        // Reactivation cleared the server's pressed keys. Start an ordered input
+        // generation with the current locks and modifiers, without replaying text.
+        self.release_input();
+        let modifiers = window.modifiers();
+        self.physical_modifiers = modifiers;
+        if self.begin_keyboard_sync(window, cx) {
+            self.sync_modifiers(modifiers, cx);
+            #[cfg(windows)]
+            self.notify_forwarded_modifiers();
+        }
     }
 
     fn sync_modifiers(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) -> bool {
@@ -333,15 +369,20 @@ impl RdpView {
         }
         #[cfg(windows)]
         self.notify_forwarded_modifiers();
+        if self.remote_input_enabled() {
+            self.refresh_keyboard_locks(window, cx);
+        }
     }
 
     #[cfg(windows)]
     fn notify_forwarded_modifiers(&self) {
         if let super::control::KeyboardControl::Active(capture) = &self.control {
-            capture.modifiers_forwarded(
-                self.pressed_keys.contains(&0x38),
-                self.pressed_keys.contains(&0x2a),
-            );
+            capture.modifiers_forwarded(Modifiers {
+                alt: self.pressed_keys.contains(&0x38),
+                shift: self.pressed_keys.contains(&0x2a),
+                control: self.pressed_keys.contains(&0x1d),
+                ..Default::default()
+            });
         }
     }
 
@@ -456,6 +497,13 @@ impl RdpView {
             }
             return;
         }
+        if !self
+            .keyboard
+            .prioritize_initial_lock_edge(scancode(&key.key))
+            && !self.refresh_keyboard_locks(window, cx)
+        {
+            return;
+        }
         if mods.platform && !self.system_keys_via_gpui() {
             return;
         }
@@ -488,7 +536,11 @@ impl RdpView {
         // Ordinary typing must reach the Windows keyboard/IME pipeline. Unicode
         // injection bypasses it, so even a remote Chinese IME receives Latin
         // text when the local desktop is using an English keyboard.
-        if let Some((scancode, mods)) = key_scancode(key, window.modifiers()) {
+        let caps = self
+            .keyboard
+            .local
+            .map_or_else(|| window.capslock().on, |locks| locks.caps_lock);
+        if let Some((scancode, mods)) = key_scancode_with_caps(key, window.modifiers(), caps) {
             if self.sync_modifiers(mods, cx)
                 && self.send(
                     RdpCommand::Key {
@@ -545,6 +597,9 @@ impl RdpView {
             cx.stop_propagation();
         }
         self.modifiers_released(window.modifiers(), cx);
+        if self.remote_input_enabled() {
+            self.refresh_keyboard_locks(window, cx);
+        }
         if !is_modifier(&event.keystroke.key)
             && !window.modifiers().modified()
             && self.preedit.is_empty()
@@ -571,6 +626,7 @@ impl RdpView {
         pressed: bool,
         position: Point<Pixels>,
         modifiers: Modifiers,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         self.track_pointer_button(button, pressed);
@@ -581,6 +637,9 @@ impl RdpView {
             return;
         }
         if !pressed && !self.pressed_buttons.contains(&button) {
+            if self.remote_input_enabled() {
+                self.refresh_keyboard_locks(window, cx);
+            }
             if !modifiers.modified() && self.preedit.is_empty() && self.physical_buttons.is_empty()
             {
                 self.release_gesture.reset();
@@ -617,6 +676,9 @@ impl RdpView {
                 }
             } else {
                 self.pressed_buttons.retain(|held| *held != button);
+                if self.remote_input_enabled() {
+                    self.refresh_keyboard_locks(window, cx);
+                }
             }
         }
         if !modifiers.modified() && self.preedit.is_empty() && self.physical_buttons.is_empty() {
@@ -775,6 +837,7 @@ impl RdpView {
         let sequence = file_clipboard::sequence();
         let files_enabled = self.config.clipboard_files;
         let native = file_clipboard::native_available(files_enabled);
+        let auxiliary = self.auxiliary_keyboard_focused();
         if sequence.is_some() {
             self.clipboard.observe_native_copy(sequence);
         }
@@ -786,14 +849,19 @@ impl RdpView {
         if let Some(shortcut) = paste {
             // Pasting within the remote desktop must leave its outstanding
             // copy request alive, even when its format list has not arrived.
-            if self.clipboard.prefers_remote(&local) {
+            let remote = if auxiliary {
+                self.clipboard.prefers_bridged_remote()
+            } else {
+                self.clipboard.prefers_remote(&local)
+            };
+            if remote {
                 self.send(RdpCommand::PasteRemote(shortcut), cx);
                 self.clipboard.feedback = None;
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
                 return;
             }
-            if self.clipboard.prefers_files(&local) {
+            if !auxiliary && self.clipboard.prefers_files(&local) {
                 if self.clipboard.files_ready() {
                     self.send(RdpCommand::PasteRemote(shortcut), cx);
                 } else {
@@ -857,9 +925,12 @@ impl RdpView {
                     if input.is_cancelled()
                         || !this.input_enabled()
                         || !this.preedit.is_empty()
-                        || !window.is_window_active()
                         || this.applications.active != application
-                        || (application.is_none() && !this.focus.is_focused(window))
+                        || if application.is_none() {
+                            !this.desktop_clipboard_focused(window)
+                        } else {
+                            !window.is_window_active()
+                        }
                     {
                         this.cancel_file_clipboard_read();
                         return;
@@ -888,7 +959,7 @@ impl RdpView {
                     #[cfg(not(windows))]
                     let check_local_text = check_local_text
                         || matches!(result, Err(file_clipboard::ReadError::Unavailable));
-                    if check_local_text && this.read_clipboard(cx) != local {
+                    if !auxiliary && check_local_text && this.read_clipboard(cx) != local {
                         this.clipboard.pending_paste = None;
                         this.clipboard.feedback = Some(Feedback::Message(
                             file_clipboard::ReadError::Changed.message(),
@@ -909,17 +980,32 @@ impl RdpView {
                             }
                             this.publish_content(revision, content, paste, cx)
                         }
+                        Ok(None) if auxiliary => {
+                            this.publish_clipboard(revision, Ok(None), paste, cx)
+                        }
                         Ok(None) => this.finish_text_paste(revision, local, paste, cx),
                         // A missing Xwayland bridge must not disable ordinary text paste.
                         #[cfg(not(windows))]
                         Err(file_clipboard::ReadError::Unavailable)
-                            if matches!(local, Ok(Some(_))) =>
+                            if !auxiliary && matches!(local, Ok(Some(_))) =>
                         {
                             this.finish_text_paste(revision, local, paste, cx);
                         }
                         Err(error) => {
                             this.clipboard.pending_paste = None;
-                            this.clipboard.feedback = Some(Feedback::Message(error.message()));
+                            let message = error.message();
+                            #[cfg(target_os = "linux")]
+                            let message = if auxiliary
+                                && matches!(
+                                    error,
+                                    file_clipboard::ReadError::Unavailable
+                                        | file_clipboard::ReadError::Failed
+                                ) {
+                                i18n_key::RDP_AUXILIARY_CLIPBOARD_UNAVAILABLE
+                            } else {
+                                message
+                            };
+                            this.clipboard.feedback = Some(Feedback::Message(message));
                             cx.emit(PaneEvent::Activity);
                             cx.notify();
                         }
@@ -948,8 +1034,7 @@ impl RdpView {
             || self.applications.active != pending.application
             || !self.input_enabled()
             || !self.preedit.is_empty()
-            || (pending.application.is_none()
-                && (!window.is_window_active() || !self.focus.is_focused(window)))
+            || (pending.application.is_none() && !self.desktop_clipboard_focused(window))
         {
             return Vec::new();
         }
@@ -1168,7 +1253,8 @@ impl RdpView {
         }
         self.window_state
             .record("rdp-clipboard-read-start", self.index);
-        let result = if file_clipboard::native_available(true) {
+        let result = if self.auxiliary_keyboard_focused() || file_clipboard::native_available(true)
+        {
             Ok(None) // Keep native file lists and image decoding off the UI thread.
         } else {
             clipboard_text(cx.read_from_clipboard())
@@ -1185,10 +1271,13 @@ impl RdpView {
     }
 
     fn capture_clipboard_snapshot(
-        &self,
+        &mut self,
         sequence: Option<u32>,
         cx: &Context<Self>,
     ) -> Task<Result<file_clipboard::export::Snapshot, file_clipboard::export::ExportError>> {
+        if self.auxiliary_keyboard_focused() {
+            self.clipboard.guard_auxiliary_text();
+        }
         cx.background_executor()
             .spawn(async move { file_clipboard::export::Snapshot::capture_at(sequence) })
     }
@@ -1219,7 +1308,9 @@ impl RdpView {
             || self.state != State::Connected
             || self.menu.is_some()
             || self.window_state.prompts.is_busy()
-            || (!self.focus.is_focused(window) && !application_active)
+            || (!self.focus.is_focused(window)
+                && !self.desktop_clipboard_focused(window)
+                && !application_active)
         {
             self.clipboard.cancel_export();
             return;
@@ -1227,6 +1318,8 @@ impl RdpView {
         // Wayland may temporarily expose no text when our window is inactive.
         // In that case the retained native observer protects ownership instead.
         if self.clipboard.has_export()
+            && !self.clipboard.auxiliary_text_guarded()
+            && !self.auxiliary_keyboard_focused()
             && ((window.is_window_active() || application_active) || is_x11())
             && self
                 .clipboard
@@ -1237,7 +1330,7 @@ impl RdpView {
         }
         if explicit {
             self.file_export_snapshot = snapshot;
-        } else if window.is_window_active() || application_active {
+        } else if self.desktop_clipboard_focused(window) || application_active {
             let sequence = file_clipboard::sequence();
             let local = self.read_clipboard(cx);
             self.clipboard.capture_export(local, sequence);
@@ -1259,9 +1352,12 @@ impl RdpView {
             || self.state != State::Connected
             || self.menu.is_some()
             || self.window_state.prompts.is_busy()
-            || (!application_active
-                && (!self.focus.is_focused(window) || (!window.is_window_active() && !is_x11())))
+            || !(application_active
+                || self.desktop_clipboard_focused(window)
+                || (is_x11() && self.focus.is_focused(window)))
             || !self.clipboard.export_ready()
+            || self.clipboard.auxiliary_text_guarded()
+            || self.auxiliary_keyboard_focused()
             || self.clipboard.remote_content.is_some()
         {
             return false;
@@ -1336,7 +1432,6 @@ impl RdpView {
         let sequence = file_clipboard::sequence();
         if self.clipboard.remote_content.is_none() && self.clipboard.remote.is_none() {
             let local = self.read_clipboard(cx);
-            let snapshot = self.capture_clipboard_snapshot(sequence, cx);
             if self.send(
                 RdpCommand::Clipboard {
                     revision,
@@ -1345,7 +1440,7 @@ impl RdpView {
                 cx,
             ) {
                 self.clipboard.request_export(local, sequence);
-                self.file_export_snapshot = Some(snapshot);
+                self.file_export_snapshot = Some(self.capture_clipboard_snapshot(sequence, cx));
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             }
@@ -1360,7 +1455,10 @@ impl RdpView {
         ) {
             return;
         }
-        if let Some(content) = self.clipboard.native_content(sequence) {
+        if let Some(content) = self
+            .clipboard
+            .native_content(sequence.is_some() || self.auxiliary_keyboard_focused())
+        {
             self.file_export_snapshot = Some(self.capture_clipboard_snapshot(sequence, cx));
             self.publish_remote_content(revision, content, cx);
         } else if let Some(text) = self.clipboard.remote.clone() {
@@ -1542,6 +1640,14 @@ pub(super) fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 pub(super) fn key_scancode(key: &Keystroke, physical: Modifiers) -> Option<(u16, Modifiers)> {
+    key_scancode_with_caps(key, physical, false)
+}
+
+fn key_scancode_with_caps(
+    key: &Keystroke,
+    physical: Modifiers,
+    caps: bool,
+) -> Option<(u16, Modifiers)> {
     if alt_gr_text(key).is_some() {
         return None;
     }
@@ -1554,13 +1660,21 @@ pub(super) fn key_scancode(key: &Keystroke, physical: Modifiers) -> Option<(u16,
         && key.key_char.as_deref().is_some_and(|text| {
             // Keep local layout/compose text on the Unicode path when the key
             // cannot reproduce it. GPUI may expose an ASCII key name for a
-            // non-Latin layout, and does not forward Caps Lock on every backend.
+            // non-Latin layout.
             if text.len() != 1 || !text.is_ascii() {
                 return true;
             }
             let character = text.as_bytes()[0];
-            let shifted =
-                character.is_ascii_uppercase() || b"~!@#$%^&*()_+{}|:\"<>?".contains(&character);
+            let shifted = if character.is_ascii_alphabetic() {
+                if !key.key.eq_ignore_ascii_case(text) {
+                    return true;
+                }
+                // GPUI on Windows derives key_char from a virtual key state containing
+                // Shift, Ctrl and Alt only. XKB includes the actual Caps Lock state.
+                character.is_ascii_uppercase() ^ (caps && !cfg!(windows))
+            } else {
+                b"~!@#$%^&*()_+{}|:\"<>?".contains(&character)
+            };
             // GPUI names keypad operators (e.g. "add"); their symbols do
             // not require the Shift combination used on the main keyboard.
             key.key.len() == 1 && character != b' ' && shifted != modifiers.shift
@@ -1643,7 +1757,8 @@ fn scancode(key: &str) -> Option<u16> {
         "f9" => 0x43,
         "f10" => 0x44,
         "numlock" => 0x45,
-        "scrolllock" => 0x46,
+        "scrolllock" | "scroll_lock" => 0x46,
+        "kana_lock" => 0x70,
         "subtract" => 0x4a,
         "add" => 0x4e,
         "f11" => 0x57,
@@ -2261,6 +2376,29 @@ mod tests {
             let mut held = BTreeSet::from([code]);
             assert!(held.remove(&scancode(plain).unwrap()));
             assert_eq!(scancode(shifted), Some(code));
+        }
+    }
+
+    #[test]
+    fn synchronized_caps_lock_keeps_letters_on_the_remote_keyboard() {
+        for shift in [false, true] {
+            let text = if shift ^ !cfg!(windows) { "A" } else { "a" };
+            let physical = Modifiers {
+                shift,
+                ..Default::default()
+            };
+            let key = Keystroke {
+                key: "a".into(),
+                key_char: Some(text.into()),
+                modifiers: physical,
+            };
+            assert_eq!(
+                key_scancode_with_caps(&key, physical, true),
+                Some((0x1e, physical))
+            );
+            if !cfg!(windows) {
+                assert_eq!(key_scancode(&key, physical), None);
+            }
         }
     }
 

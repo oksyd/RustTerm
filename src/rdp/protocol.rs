@@ -1,6 +1,16 @@
 mod startup;
 mod worker;
 
+pub(super) fn desktop_limits() -> rustrdp::Limits {
+    rustrdp::Limits {
+        max_width: RdpConfig::MAX_DESKTOP_AXIS,
+        max_height: RdpConfig::MAX_DESKTOP_AXIS,
+        max_bitmap_bytes: MAX_FRAME_PIXELS * 4,
+        max_channel_message: crate::rdp::MAX_CLIPBOARD_CONTENT_BYTES + 8,
+        ..rustrdp::Limits::default()
+    }
+}
+
 use super::downloads::{Completed as DownloadCompleted, Downloads, Next as DownloadNext};
 use super::file_transfer::{Completed as FileCompleted, Transfers};
 use super::frames::{CompletedFrame, FrameClock, FrameSnapshot};
@@ -152,6 +162,9 @@ impl ClipboardRequest {
 
 #[derive(Clone)]
 pub(super) struct RedirectionState {
+    pub reconnect: Option<RdpReconnectTicket>,
+    pub physical_layout: Option<Arc<monitors::PhysicalLayout>>,
+    pub local_devices: RdpLocalDevices,
     pub tunnel: Option<Tunnel>,
     pub display_updates: watch::Receiver<bool>,
     pub pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
@@ -170,7 +183,7 @@ pub(super) async fn run(
     events: &mpsc::Sender<RdpEvent>,
     frames: watch::Sender<Option<Arc<RdpFrame>>>,
     mut presented: watch::Receiver<Option<rustrdp::FrameToken>>,
-    redirection: RedirectionState,
+    mut redirection: RedirectionState,
 ) -> Result<()> {
     let mut password = Some(password);
     let mut handoff: Option<super::handoff::Handoff> = None;
@@ -182,6 +195,7 @@ pub(super) async fn run(
             attempt_config.domain = next.domain.clone();
         }
         let attempt = ConnectionAttempt {
+            reconnect: redirection.reconnect.take(),
             config: attempt_config,
             password: password.take(),
             handoff,
@@ -210,6 +224,10 @@ pub(super) async fn run(
         presented.borrow_and_update();
         frames.send_replace(None);
         events
+            .send(RdpEvent::ReconnectTicket(None))
+            .await
+            .map_err(|_| RdpError::Disconnected)?;
+        events
             .send(RdpEvent::Connecting)
             .await
             .map_err(|_| RdpError::Disconnected)?;
@@ -218,6 +236,7 @@ pub(super) async fn run(
 }
 
 struct ConnectionAttempt {
+    reconnect: Option<RdpReconnectTicket>,
     config: RdpConfig,
     password: Option<Secret>,
     handoff: Option<super::handoff::Handoff>,
@@ -234,7 +253,15 @@ async fn run_connection(
 ) -> Result<Option<super::handoff::Handoff>> {
     let mut redirection = redirection;
     redirection.pointer.send_replace(None);
-    let ready = match startup::connect(attempt, redirection.tunnel.take(), events).await? {
+    let ready = match startup::connect(
+        attempt,
+        redirection.tunnel.take(),
+        redirection.physical_layout.as_deref(),
+        redirection.local_devices,
+        events,
+    )
+    .await?
+    {
         startup::Started::Redirect(handoff) => return Ok(Some(handoff)),
         startup::Started::Ready(ready) => ready,
     };
@@ -686,6 +713,7 @@ pub(super) fn encode_input<T: Default>(
 
 pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
     Ok(match command {
+        RdpCommand::SynchronizeKeyboard(locks) => Input::Synchronize(locks),
         RdpCommand::Key { scancode, pressed } => Input::Key { scancode, pressed },
         RdpCommand::Unicode(text) => Input::Unicode(text),
         RdpCommand::Pointer { x, y } => Input::Pointer { x, y },
@@ -719,7 +747,10 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
         },
         RdpCommand::ReleaseAll => Input::ReleaseAll,
         RdpCommand::PasteRemote(shortcut) => shortcut.input(),
-        RdpCommand::Resize { .. }
+        RdpCommand::AwaitKeyboardSnapshot(_)
+        | RdpCommand::Touch { .. }
+        | RdpCommand::Pen { .. }
+        | RdpCommand::Resize { .. }
         | RdpCommand::SetDesktopLayout(_)
         | RdpCommand::CancelDesktopLayout
         | RdpCommand::Clipboard { .. }

@@ -7,6 +7,7 @@ mod device;
 mod display;
 mod dynamic;
 mod rail;
+pub(crate) mod rdpei;
 
 use crate::{
     Channel, ClientConfig, ClipboardContent, ClipboardFile, ClipboardFileRequest, Error, Limits,
@@ -171,13 +172,7 @@ impl Channels {
             queued: Vec::new(),
             queued_bytes: 0,
         };
-        result.dynamic.configure(
-            &config.monitors,
-            config.primary_scale(),
-            config.audio_input,
-            config.dynamic_resolution,
-            config.graphics_pipeline,
-        );
+        result.dynamic.configure(config);
         result.set_chunk_size(chunk_size)?;
         Ok(result)
     }
@@ -338,6 +333,23 @@ impl Channels {
     }
     pub fn cancel_viewport(&mut self) {
         self.dynamic.cancel_viewport();
+    }
+    pub fn touch_ready(&self) -> bool {
+        !self.suspended && self.dynamic.touch_ready()
+    }
+    pub fn pen_ready(&self) -> bool {
+        !self.suspended && self.dynamic.pen_ready()
+    }
+    pub fn digitizer_input(
+        &mut self,
+        frame: rdpei::DigitizerInput<'_>,
+    ) -> Result<Vec<ChannelEvent>> {
+        if !self.touch_ready() {
+            return Ok(Vec::new());
+        }
+        let id = self.channel_id(Kind::Dynamic)?;
+        let actions = self.dynamic.digitizer_input(frame)?;
+        self.events(id, actions)
     }
     pub fn confirm_capture(
         &mut self,
@@ -565,6 +577,37 @@ mod tests {
             1600,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn touch_listener_accepts_only_when_a_digitizer_is_configured() {
+        for (capacity, status) in [(0, 0x8007_0490u32), (5, 0)] {
+            let config = ClientConfig {
+                touch_max_contacts: capacity,
+                ..ClientConfig::default()
+            };
+            let mut channels = Channels::new(
+                &[Channel {
+                    id: 1005,
+                    name: "drdynvc".into(),
+                }],
+                &config,
+                1600,
+            )
+            .unwrap();
+            channels
+                .receive_parts(1005, 4, 3, &[0x50, 0, 1, 0])
+                .unwrap();
+            let request = b"\x10\x07Microsoft::Windows::RDS::Input\0";
+            let events = channels
+                .receive_parts(1005, request.len(), 3, request)
+                .unwrap();
+            assert!(
+                matches!(events.as_slice(), [ChannelEvent::Send {channel_id: 1005, data}]
+                if data[8..10] == [0x10, 7] && data[10..] == status.to_le_bytes()),
+                "unexpected CREATE response for digitizer capacity {capacity}: {events:?}"
+            );
+        }
     }
 
     #[test]

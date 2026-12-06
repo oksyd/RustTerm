@@ -138,7 +138,13 @@ impl RdpView {
                 clipboard::ContentKind::Text
             },
         ));
-        self.clipboard.cancel_export();
+        let auxiliary =
+            self.clipboard.auxiliary_text_guarded() || self.auxiliary_keyboard_focused();
+        if auxiliary {
+            self.clipboard.guard_auxiliary_text();
+        } else {
+            self.clipboard.cancel_export();
+        }
         self.content_publication = None;
         if !cx.has_global::<FileClipboard>() {
             cx.set_global(FileClipboard::default());
@@ -183,6 +189,9 @@ impl RdpView {
                 {
                     return;
                 }
+                if auxiliary {
+                    this.clipboard.cancel_export();
+                }
                 match result {
                     Ok(export) if export.is_current() => {
                         this.clipboard.remote_content(export.cancellation(), text);
@@ -191,6 +200,11 @@ impl RdpView {
                             .record("rdp-clipboard-content-received", this.index);
                     }
                     Err(ExportError::Changed) => {}
+                    Err(ExportError::Unavailable | ExportError::Failed) if auxiliary => {
+                        this.clipboard.feedback = Some(clipboard::Feedback::Message(
+                            i18n_key::RDP_AUXILIARY_CLIPBOARD_UNAVAILABLE,
+                        ));
+                    }
                     _ => {
                         this.clipboard.feedback = Some(clipboard::Feedback::Rejected(
                             rustterm::rdp::RdpError::ClipboardUnavailable,

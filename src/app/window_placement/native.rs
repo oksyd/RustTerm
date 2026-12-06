@@ -1,15 +1,17 @@
-use rustterm::config::WindowPlacement;
+use rustterm::{
+    config::WindowPlacement,
+    rdp::monitors::windows::{device_name, enumerate},
+};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, RECT},
+    Foundation::{HWND, RECT},
     Graphics::Gdi::{
-        DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
-        MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
     },
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
-            EDD_GET_DEVICE_INTERFACE_NAME, GetWindowPlacement, IsIconic, SW_SHOWMAXIMIZED,
-            SW_SHOWNORMAL, SetWindowPlacement, WINDOWPLACEMENT,
+            GetWindowPlacement, IsIconic, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SetWindowPlacement,
+            WINDOWPLACEMENT,
         },
     },
 };
@@ -19,29 +21,6 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: the common first field points to an initialized, correctly sized MONITORINFOEXW.
     (unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } != 0).then_some(info)
-}
-
-fn device_name(adapter: &[u16; 32]) -> String {
-    let mut device = DISPLAY_DEVICEW {
-        cb: size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: adapter comes from MONITORINFOEXW and is nul terminated. The OS fills device.
-    let found = unsafe {
-        EnumDisplayDevicesW(
-            adapter.as_ptr(),
-            0,
-            &mut device,
-            EDD_GET_DEVICE_INTERFACE_NAME,
-        )
-    };
-    let name: &[u16] = if found != 0 && device.DeviceID[0] != 0 {
-        &device.DeviceID
-    } else {
-        adapter
-    };
-    let len = name.iter().position(|n| *n == 0).unwrap_or(name.len());
-    String::from_utf16_lossy(&name[..len])
 }
 
 fn placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
@@ -100,32 +79,10 @@ pub(super) fn snapshot(hwnd: HWND) -> Option<Snapshot> {
     })
 }
 
-unsafe extern "system" fn collect_monitor(
-    monitor: HMONITOR,
-    _: HDC,
-    _: *mut RECT,
-    data: LPARAM,
-) -> i32 {
-    // SAFETY: EnumDisplayMonitors invokes this callback synchronously with the live vector below.
-    unsafe { &mut *(data as *mut Vec<HMONITOR>) }.push(monitor);
-    1
-}
-
 pub(super) fn restore(hwnd: HWND, saved: &WindowPlacement) -> bool {
-    let mut monitors: Vec<HMONITOR> = Vec::new();
-    // SAFETY: the callback only appends monitor handles during this synchronous enumeration.
-    unsafe {
-        EnumDisplayMonitors(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            Some(collect_monitor),
-            (&raw mut monitors) as LPARAM,
-        )
-    };
-    let preferred = monitors.into_iter().find_map(|monitor| {
-        let info = monitor_info(monitor)?;
-        (device_name(&info.szDevice) == saved.display).then_some((monitor, info))
-    });
+    let preferred = enumerate()
+        .into_iter()
+        .find(|(_, info)| device_name(&info.szDevice) == saved.display);
     let display_found = preferred.is_some();
     let Some((monitor, info)) = preferred.or_else(|| {
         // SAFETY: the new window supplies the fallback monitor when the original display is gone.
@@ -168,6 +125,76 @@ pub(super) fn restore(hwnd: HWND, saved: &WindowPlacement) -> bool {
     unsafe { SetWindowPlacement(hwnd, &next) != 0 }
 }
 
+pub(super) fn screen_bounds(hwnd: HWND) -> Option<[i32; 4]> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let rect = monitor_info(monitor)?.monitorInfo.rcMonitor;
+    Some([rect.left, rect.top, rect.right, rect.bottom])
+}
+
+/// GPUI owns fullscreen styles and the windowed restore rectangle. Only adjust
+/// the borderless window after GPUI has completed that transition.
+pub(super) fn fullscreen_bounds(hwnd: HWND, bounds: [i32; 4]) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    };
+    let [l, t, r, b] = bounds;
+    let position = || unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            l,
+            t,
+            r - l,
+            b - t,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
+    };
+    let at_target = || {
+        let mut rect = RECT::default();
+        (unsafe { GetWindowRect(hwnd, &mut rect) != 0 })
+            && [rect.left, rect.top, rect.right, rect.bottom] == bounds
+    };
+    if !position() {
+        return false;
+    }
+    // Moving onto a display at another DPI can synchronously apply its
+    // DPI-suggested rectangle. The window now has the new DPI, so settle once.
+    at_target() || (position() && at_target())
+}
+
+pub(super) fn fullscreen_region(
+    hwnd: HWND,
+    layout: Option<&rustterm::rdp::monitors::PhysicalLayout>,
+) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, DeleteObject, RGN_ERROR, RGN_OR, SetWindowRgn,
+    };
+    let Some(layout) = layout else {
+        return unsafe { SetWindowRgn(hwnd, std::ptr::null_mut(), 1) != 0 };
+    };
+    // A rectangular bounding window alone could cover an unselected display
+    // inside a staggered/L-shaped selection. Only selected screen pixels belong to RDP.
+    let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    if region.is_null() {
+        return false;
+    }
+    let built = layout.client_rects().all(|[l, t, r, b]| {
+        let part = unsafe { CreateRectRgn(l, t, r, b) };
+        if part.is_null() {
+            return false;
+        }
+        let ok = unsafe { CombineRgn(region, region, part, RGN_OR) != RGN_ERROR };
+        unsafe { DeleteObject(part) };
+        ok
+    });
+    if built && unsafe { SetWindowRgn(hwnd, region, 1) != 0 } {
+        true // Windows owns the region after a successful transfer.
+    } else {
+        unsafe { DeleteObject(region) };
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +209,65 @@ mod tests {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    fn fullscreen_spans_selected_monitor_pixels_and_leaves_the_gap_for_other_windows() {
+        use rustterm::rdp::monitors::{Display, PhysicalLayout};
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, WS_POPUP};
+        let display = |name: &str, bounds, primary| Display {
+            id: name.into(),
+            name: name.into(),
+            bounds,
+            primary,
+            orientation: 0,
+            scale: 100,
+        };
+        let layout = PhysicalLayout::resolve(
+            &[
+                display("left", [0, 200, 200, 400], false),
+                display("right", [200, 0, 400, 400], true),
+            ],
+            &[],
+        )
+        .unwrap();
+        let window = TestWindow(unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!(""),
+                WS_POPUP,
+                30,
+                30,
+                230,
+                220,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        });
+        assert!(!window.0.is_null());
+        assert!(fullscreen_region(window.0, Some(&layout)));
+        assert!(fullscreen_bounds(window.0, layout.bounds()));
+        let mut bounds = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(window.0, &mut bounds) }, 0);
+        assert_eq!(
+            [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            layout.bounds()
+        );
+        let shape = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        assert!(!shape.is_null());
+        assert_ne!(unsafe { GetWindowRgn(window.0, shape) }, RGN_ERROR);
+        assert_ne!(unsafe { PtInRegion(shape, 40, 240) }, 0);
+        assert_ne!(unsafe { PtInRegion(shape, 240, 40) }, 0);
+        assert_eq!(unsafe { PtInRegion(shape, 40, 40) }, 0);
+        assert!(fullscreen_region(window.0, None));
+        assert_eq!(unsafe { GetWindowRgn(window.0, shape) }, RGN_ERROR);
+        unsafe { DeleteObject(shape) };
     }
 
     #[test]

@@ -173,12 +173,21 @@ impl RdpView {
     }
 
     pub(super) fn menu_anchor(&self, page: Page, cx: &Context<Self>) -> impl IntoElement + use<> {
+        self.button_bounds(
+            move |view, bounds| view.menu_anchors[page.button_index()] = Some(bounds),
+            cx,
+        )
+    }
+
+    pub(super) fn button_bounds(
+        &self,
+        record: impl FnOnce(&mut Self, Bounds<Pixels>) + 'static,
+        cx: &Context<Self>,
+    ) -> gpui::Canvas<()> {
         let entity = cx.entity();
         canvas(
             move |bounds, _, cx| {
-                entity.update(cx, |this, _| {
-                    this.menu_anchors[page.button_index()] = Some(bounds)
-                });
+                entity.update(cx, |this, _| record(this, bounds));
             },
             |_, _, _, _| {},
         )
@@ -417,7 +426,7 @@ impl RdpView {
             Action::SendClipboard | Action::CopyRemote => {
                 self.state == State::Connected && self.config.clipboard
             }
-            Action::Dynamic => self.config.remote_app.is_none() && self.config.monitor_count == 1,
+            Action::Dynamic => self.config.supports_window_resize(),
             Action::Fit | Action::Actual | Action::KeyboardHelp | Action::Disconnect => true,
         }
     }
@@ -880,6 +889,9 @@ impl RdpView {
         if let Some(quality) = &self.quality {
             rows.extend(quality.rows());
         }
+        if let Some(indicators) = self.remote_keyboard_indicators() {
+            rows.push((i18n_key::RDP_REMOTE_KEYBOARD_LOCKS, indicators));
+        }
         if self.config.remote_app.is_none() {
             rows.push((
                 i18n_key::RDP_QUALITY_NOTE,
@@ -919,11 +931,65 @@ impl RdpView {
                     .child(cell.child(value))
             }))
     }
+
+    fn remote_keyboard_indicators(&self) -> Option<String> {
+        let locks = self.keyboard.remote?;
+        let active: Vec<_> = [
+            (locks.caps_lock, "Caps Lock"),
+            (locks.num_lock, "Num Lock"),
+            (locks.scroll_lock, "Scroll Lock"),
+            (locks.kana_lock, "Kana Lock"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        Some(if active.is_empty() {
+            tr(i18n_key::RDP_KEYBOARD_LOCKS_OFF).to_owned()
+        } else {
+            active.join(" · ")
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn connection_information_tracks_server_indicators_independently_of_host_locks(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            desktop.update(cx, |view, cx| {
+                let local = rustrdp::KeyboardLocks {
+                    scroll_lock: true,
+                    ..Default::default()
+                };
+                view.keyboard.local = Some(local);
+                assert_eq!(view.remote_keyboard_indicators(), None);
+                let remote = rustrdp::KeyboardLocks {
+                    caps_lock: true,
+                    num_lock: true,
+                    ..Default::default()
+                };
+                view.handle_event(RdpEvent::KeyboardIndicators(remote), window, cx);
+                assert_eq!(
+                    view.remote_keyboard_indicators().as_deref(),
+                    Some("Caps Lock · Num Lock")
+                );
+                assert_eq!(view.keyboard.local, Some(local));
+                view.handle_event(RdpEvent::KeyboardIndicators(Default::default()), window, cx);
+                assert_eq!(
+                    view.remote_keyboard_indicators().as_deref(),
+                    Some(tr(i18n_key::RDP_KEYBOARD_LOCKS_OFF))
+                );
+                view.handle_event(RdpEvent::Connecting, window, cx);
+                assert_eq!(view.remote_keyboard_indicators(), None);
+            })
+        });
+    }
 
     #[test]
     fn connection_bar_menus_follow_the_trigger_and_fit_their_own_pane() {

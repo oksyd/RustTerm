@@ -106,6 +106,7 @@ impl Session {
             let actions = self.channels.receive_tunnel(protocol, payload)?;
             let mut events = Vec::new();
             self.channel_events_with_frames(actions, &mut events, &mut Some(&mut on_frame))?;
+            self.sync_touch_readiness(&mut events)?;
             Ok(events)
         })();
         if result.is_err() {
@@ -134,6 +135,7 @@ impl Session {
             self.multitransport.buffered_bytes -= bytes.len();
             let actions = self.channels.receive_tunnel(protocol, &bytes)?;
             self.channel_events_with_frames(actions, events, on_frame)?;
+            self.sync_touch_readiness(events)?;
         }
         Ok(())
     }

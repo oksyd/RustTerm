@@ -39,6 +39,10 @@ pub struct RdpConfig {
     pub mute_audio_in_background: bool,
     pub audio_input: bool,
     pub monitor_count: u8,
+    /// None keeps the existing window/virtual layout. Empty selects all attached
+    /// displays. Otherwise the first selected display is the remote primary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_monitors: Option<Vec<String>>,
     pub shared_folders: Vec<RdpSharedFolder>,
     pub timeout_secs: u64,
     /// TCP idle/probe interval. Zero disables network keepalive; this does not
@@ -79,6 +83,7 @@ impl Default for RdpConfig {
             mute_audio_in_background: false,
             audio_input: false,
             monitor_count: 1,
+            local_monitors: None,
             shared_folders: Vec::new(),
             timeout_secs: 15,
             keepalive_secs: 30,
@@ -128,6 +133,11 @@ pub enum RdpQuality {
 }
 
 impl RdpConfig {
+    /// Per-axis limit shared by saved profiles, viewport resizing and the decoder.
+    pub const MAX_DESKTOP_AXIS: u16 = 8192;
+    /// Pixel budget for one complete desktop, including all its monitors.
+    pub const MAX_DESKTOP_PIXELS: usize = 33_554_432;
+
     pub const CAN_RECEIVE_CLIPBOARD_FILES: bool = Self::SUPPORTS_CLIPBOARD_FILES;
     pub const SUPPORTS_CLIPBOARD_FILES: bool = cfg!(any(target_os = "linux", windows));
 
@@ -165,12 +175,17 @@ impl RdpConfig {
     /// A stored multi-monitor layout has fixed dimensions, including older profiles
     /// that also enabled automatic single-monitor resizing.
     pub fn uses_dynamic_resolution(&self) -> bool {
-        self.remote_app.is_none() && self.dynamic_resolution && self.monitor_count == 1
+        self.supports_window_resize() && self.dynamic_resolution
     }
 
-    /// Per-monitor pixel limits for a landscape or portrait desktop viewport.
-    pub const fn max_monitor_size(portrait: bool) -> (u16, u16) {
-        if portrait { (2160, 3840) } else { (3840, 2160) }
+    pub fn supports_window_resize(&self) -> bool {
+        self.remote_app.is_none() && self.local_monitors.is_none() && self.monitor_count == 1
+    }
+
+    /// Independent width and height limits. Their product is also bounded by
+    /// [`Self::MAX_DESKTOP_PIXELS`] for both landscape and portrait viewports.
+    pub const fn max_monitor_size(_portrait: bool) -> (u16, u16) {
+        (Self::MAX_DESKTOP_AXIS, Self::MAX_DESKTOP_AXIS)
     }
 
     pub fn same_server(&self, other: &Self) -> bool {
@@ -194,6 +209,17 @@ impl RdpConfig {
         }
         if self.ssh_profile.is_some_and(|id| id.is_nil()) {
             return Err(invalid(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE));
+        }
+        if let Some(displays) = &self.local_monitors
+            && (displays.len() > 16
+                || displays.iter().enumerate().any(|(i, id)| {
+                    id.is_empty()
+                        || id.len() > 1024
+                        || id.chars().any(char::is_control)
+                        || displays[..i].contains(id)
+                }))
+        {
+            return Err(invalid(i18n_key::RDP_LOCAL_MONITORS_INVALID));
         }
         if let Some(app) = &self.remote_app {
             app.validate()?;
@@ -244,31 +270,35 @@ impl RdpConfig {
         } else {
             self.monitor_count
         };
-        let (max_width, max_height) =
-            Self::max_monitor_size(self.remote_app.is_none() && self.height > self.width);
+        let (max_width, max_height) = if self.remote_app.is_some() {
+            (3840, 2160)
+        } else {
+            (Self::MAX_DESKTOP_AXIS, Self::MAX_DESKTOP_AXIS)
+        };
         let valid_width = (320..=max_width).contains(&self.width);
         let valid_height = (200..=max_height).contains(&self.height);
         if !valid_width
             || !valid_height
             || !(1..=4).contains(&self.monitor_count)
             || (monitor_count > 1 && !self.width.is_multiple_of(2))
-            || u32::from(self.width) * u32::from(monitor_count) > 8192
-            || u32::from(self.width) * u32::from(self.height) * u32::from(monitor_count)
-                > 33_554_432
+            || u32::from(self.width) * u32::from(monitor_count) > u32::from(Self::MAX_DESKTOP_AXIS)
+            || usize::from(self.width) * usize::from(self.height) * usize::from(monitor_count)
+                > Self::MAX_DESKTOP_PIXELS
         {
-            return Err(
-                invalid(i18n_key::RDP_USE_1_4_RDP_MONITORS_EACH_320_3840_BY_200).at_field(
-                    if !valid_width {
-                        i18n_key::RDP_DESKTOP_WIDTH_PIXELS
-                    } else if !valid_height {
-                        i18n_key::RDP_DESKTOP_HEIGHT_PIXELS
-                    } else if !(1..=4).contains(&self.monitor_count) {
-                        i18n_key::RDP_REMOTE_MONITORS_1_4
-                    } else {
-                        i18n_key::RDP_DESKTOP_WIDTH_PIXELS
-                    },
-                ),
-            );
+            let message = if self.remote_app.is_some() && (!valid_width || !valid_height) {
+                i18n_key::RDP_REMOTE_APP_RESOLUTION_LIMITS
+            } else {
+                i18n_key::RDP_DESKTOP_LAYOUT_LIMITS
+            };
+            return Err(invalid(message).at_field(if !valid_width {
+                i18n_key::RDP_DESKTOP_WIDTH_PIXELS
+            } else if !valid_height {
+                i18n_key::RDP_DESKTOP_HEIGHT_PIXELS
+            } else if !(1..=4).contains(&self.monitor_count) {
+                i18n_key::RDP_REMOTE_MONITORS_1_4
+            } else {
+                i18n_key::RDP_DESKTOP_WIDTH_PIXELS
+            }));
         }
         if self
             .certificate_sha256
@@ -342,6 +372,17 @@ mod tests {
     use crate::config::CredentialRef;
     use crate::i18n::messages as i18n_key;
     use uuid::Uuid;
+
+    #[test]
+    fn physical_monitor_profiles_preserve_selection_order_and_ignore_single_window_resize() {
+        let settings: RdpConfig = toml::from_str("local_monitors = ['side', 'main']").unwrap();
+        assert!(!settings.uses_dynamic_resolution());
+        assert!(
+            toml::to_string(&settings)
+                .unwrap()
+                .contains(r#"local_monitors = ["side", "main"]"#)
+        );
+    }
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
@@ -571,7 +612,7 @@ mod tests {
                 ..valid.clone()
             },
             RdpConfig {
-                width: 3841,
+                width: 8193,
                 ..valid.clone()
             },
             RdpConfig {
@@ -580,7 +621,7 @@ mod tests {
             },
             RdpConfig {
                 width: 3000,
-                height: 2161,
+                height: 8193,
                 ..valid.clone()
             },
             RdpConfig {
@@ -617,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn portrait_desktops_accept_rotated_4k_within_the_existing_monitor_budget() {
+    fn fixed_desktops_support_native_ultrawide_and_rotated_displays_within_the_frame_budget() {
         let single = RdpConfig {
             username: "operator".into(),
             width: 2160,
@@ -625,14 +666,24 @@ mod tests {
             dynamic_resolution: false,
             ..Default::default()
         };
-        single.validate().unwrap();
-        RdpConfig {
-            monitor_count: 3,
-            ..single.clone()
+        for (width, height, monitor_count) in [
+            (5120, 1440, 1),
+            (5120, 2880, 1),
+            (2880, 5120, 1),
+            (7680, 4320, 1),
+            (4096, 8192, 1),
+            (2160, 3840, 3),
+        ] {
+            RdpConfig {
+                width,
+                height,
+                monitor_count,
+                ..single.clone()
+            }
+            .validate()
+            .unwrap();
         }
-        .validate()
-        .unwrap();
-        for (width, height, monitor_count) in [(2162, 3840, 1), (2160, 3841, 1), (2160, 3840, 4)] {
+        for (width, height, monitor_count) in [(8192, 4097, 1), (4097, 8192, 1), (2160, 3840, 4)] {
             assert!(
                 RdpConfig {
                     width,

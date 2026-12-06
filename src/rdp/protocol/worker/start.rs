@@ -34,7 +34,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             startup_tunnels,
             mut last_rejection,
             startup_audio,
-            startup_files,
+            startup_events,
             frame_snapshot,
             completed_frame,
         } = ready;
@@ -92,6 +92,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         } else {
             None
         };
+        session.resume_input();
         events
             .send(RdpEvent::Connected)
             .await
@@ -100,7 +101,10 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         let acknowledgements = session.acknowledge_all_graphics_output()?;
         performance.acknowledged_frames += acknowledgements.len() as u64;
         initial_outputs.extend(acknowledgements);
-        initial_outputs.extend(startup_files);
+        if session.touch_ready() {
+            initial_outputs.push_back(Event::TouchReady(true));
+        }
+        initial_outputs.extend(startup_events);
         for event in startup_audio {
             initial_outputs.extend(handle_audio(event, &mut playback, &mut session)?);
         }
@@ -113,7 +117,6 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             )
             .await?;
         }
-        session.resume_input();
         let input_worker = crate::rdp::input_worker::InputWorker::start(
             commands,
             session.input_controller(),
@@ -133,6 +136,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             input_worker,
             input_order,
             last_rejection,
+            touch_channel: None,
             desktop_activity,
             activation_deadline,
             performance,

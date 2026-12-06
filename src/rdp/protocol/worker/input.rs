@@ -1,6 +1,23 @@
 use super::*;
 
 impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
+    fn digitizer(
+        &mut self,
+        channel: &CancellationToken,
+        encode: impl FnOnce(&mut rustrdp::Session) -> rustrdp::Result<Vec<Event>>,
+    ) -> rustrdp::Result<Vec<Event>> {
+        if channel.is_cancelled() || self.media.locked.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        match encode(&mut self.session) {
+            // Native input can outlive a release barrier. End the gesture
+            // locally without treating it as a malformed server message.
+            Err(rustrdp::Error::Invalid(_) | rustrdp::Error::Limit("touch contact count")) => {
+                self.session.cancel_digitizers()
+            }
+            result => result,
+        }
+    }
     pub(super) async fn command(
         &mut self,
         queued: QueuedCommand,
@@ -36,6 +53,15 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             .zip(paste)
             .map(|(shortcut, cancel)| PendingPaste { shortcut, cancel });
         let result = match command {
+            RdpCommand::Pen { frame, channel } => self.digitizer(&channel, |s| s.pen_frame(&frame)),
+            RdpCommand::Touch { frame, channel } => {
+                self.digitizer(&channel, |s| s.touch_frame(&frame))
+            }
+            RdpCommand::ReleaseAll => {
+                let mut events = self.session.cancel_digitizers()?;
+                events.extend(self.session.input(Input::ReleaseAll)?);
+                Ok(events)
+            }
             RdpCommand::ReceiveFiles { offer_id } => {
                 let Some(offer) = &self.clipboard.remote_files else {
                     return Ok(Step::Skip);
@@ -99,7 +125,11 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 if let Some(device) = &self.media.capture {
                     device.refresh();
                 }
-                return Ok(Step::Skip);
+                if matches!(command, RdpCommand::SetLocked(true)) {
+                    self.session.cancel_digitizers()
+                } else {
+                    return Ok(Step::Skip);
+                }
             }
             RdpCommand::SetAudioMuted(_) => {
                 if let Some(device) = &self.media.playback {

@@ -26,12 +26,51 @@ pub enum MouseButton {
     Forward,
 }
 
+/// Toggle-key state shared by input synchronization and keyboard LED reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardLocks {
+    /// Scroll Lock is on.
+    pub scroll_lock: bool,
+    /// Num Lock is on.
+    pub num_lock: bool,
+    /// Caps Lock is on.
+    pub caps_lock: bool,
+    /// Kana Lock is on.
+    pub kana_lock: bool,
+}
+
+impl KeyboardLocks {
+    pub(crate) fn from_flags(flags: u16) -> Self {
+        Self {
+            scroll_lock: flags & 1 != 0,
+            num_lock: flags & 2 != 0,
+            caps_lock: flags & 4 != 0,
+            kana_lock: flags & 8 != 0,
+        }
+    }
+
+    fn flags(self) -> u8 {
+        u8::from(self.scroll_lock)
+            | (u8::from(self.num_lock) << 1)
+            | (u8::from(self.caps_lock) << 2)
+            | (u8::from(self.kana_lock) << 3)
+    }
+}
+
 /// One local input operation in remote desktop coordinates.
 ///
 /// Coordinates are clamped to the current desktop. Keyboard events preserve
 /// press/release ordering; use [`Input::ReleaseAll`] on local focus loss.
 #[derive(Clone, Debug)]
 pub enum Input {
+    /// Synchronize the host toggle keys on acquiring keyboard focus.
+    ///
+    /// A synchronization resets the server's pressed state. While a key or
+    /// button is held, the latest snapshot waits for its release. A new key
+    /// press can change the operating system's toggles and invalidates a
+    /// deferred snapshot; sample again when input is idle. Focus loss cancels
+    /// deferred synchronization through [`Input::ReleaseAll`].
+    Synchronize(KeyboardLocks),
     /// Set-1 scan code, optionally prefixed by E0 or E1.
     Key {
         /// Scan code in the low byte; optional prefix in the high byte.
@@ -91,6 +130,7 @@ pub enum Input {
 pub(crate) struct InputState {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<MouseButton>,
+    pending_locks: Option<KeyboardLocks>,
     position: (u16, u16),
     wheel_positioned: bool,
 }
@@ -103,6 +143,7 @@ enum KeyAction {
 }
 
 enum Event {
+    Synchronize(KeyboardLocks),
     Key {
         code: u8,
         extended: u8,
@@ -192,12 +233,16 @@ impl InputState {
         }
         let mut events = Vec::new();
         match *input {
+            Input::Synchronize(locks) => self.pending_locks = Some(locks),
             Input::Key { scancode, pressed } => {
                 if !matches!(scancode >> 8, 0 | 0xe0 | 0xe1) {
                     return Err(Error::Invalid("keyboard scan code"));
                 }
                 let action = match pressed {
-                    true if self.keys.insert(scancode) => KeyAction::Press,
+                    true if self.keys.insert(scancode) => {
+                        self.pending_locks = None;
+                        KeyAction::Press
+                    }
                     true => KeyAction::Repeat,
                     false if self.keys.remove(&scancode) => KeyAction::Release,
                     false => return Ok(Vec::new()),
@@ -282,6 +327,7 @@ impl InputState {
                 }
             }
             Input::ReleaseAll => {
+                self.pending_locks = None;
                 events.extend(
                     std::mem::take(&mut self.keys)
                         .into_iter()
@@ -293,6 +339,15 @@ impl InputState {
                         .map(|button| mouse_button(button, false, self.position)),
                 );
             }
+        }
+        // MS-RDPBCGR 3.2.5.8.1.1: syncing with all keys/buttons up avoids
+        // replaying a held character, hotkey or drag after the state reset.
+        if let Some(locks) = self.pending_locks
+            && self.keys.is_empty()
+            && self.buttons.is_empty()
+        {
+            self.pending_locks = None;
+            events.push(Event::Synchronize(locks));
         }
         events
             .chunks(MAX_PACKET_EVENTS)
@@ -406,6 +461,7 @@ fn fast_path(events: &[Event]) -> Result<Vec<u8>> {
     let event_bytes: usize = events
         .iter()
         .map(|event| match event {
+            Event::Synchronize(_) => 1,
             Event::Key { .. } => 2,
             Event::Unicode { .. } => 3,
             Event::Mouse { .. } => 7,
@@ -421,6 +477,7 @@ fn fast_path(events: &[Event]) -> Result<Vec<u8>> {
     }
     for event in events {
         match *event {
+            Event::Synchronize(locks) => packet.push(0x60 | locks.flags()),
             Event::Key {
                 code,
                 extended,
@@ -456,6 +513,7 @@ fn slow_path(events: &[Event], info: &ConnectionInfo) -> Result<Vec<u8>> {
     body.extend_from_slice(&[0, 0]);
     for event in events {
         let (kind, flags, first, second) = match *event {
+            Event::Synchronize(locks) => (0, 0, u16::from(locks.flags()), 0),
             Event::Key {
                 code,
                 extended,
@@ -583,6 +641,100 @@ mod tests {
             message_channel_id: None,
             multitransport_flags: 0,
         }
+    }
+
+    #[test]
+    fn keyboard_lock_snapshot_encodes_each_indicator_on_both_paths() {
+        for mask in 0..16u8 {
+            let locks = KeyboardLocks {
+                scroll_lock: mask & 1 != 0,
+                num_lock: mask & 2 != 0,
+                caps_lock: mask & 4 != 0,
+                kana_lock: mask & 8 != 0,
+            };
+            for fast in [true, false] {
+                let info = info(fast);
+                let controller = SessionInput::new(&info);
+                assert!(
+                    controller
+                        .encode(Input::Synchronize(locks))
+                        .unwrap()
+                        .is_none()
+                );
+                controller.resume(&info);
+                let batch = controller
+                    .encode(Input::Synchronize(locks))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(batch.packets.len(), 1);
+                let packet = &batch.packets[0];
+                if fast {
+                    assert_eq!(packet, &[4, 3, 0x60 | mask]);
+                } else {
+                    assert_eq!(
+                        &packet[packet.len() - 16..],
+                        &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, mask, 0, 0, 0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_lock_snapshot_waits_for_released_input_and_is_cancelled_on_blur() {
+        let info = info(true);
+        let mut state = InputState::default();
+        let button = |pressed| Input::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+            x: 0,
+            y: 0,
+        };
+        let key = |pressed| Input::Key {
+            scancode: 0x3a,
+            pressed,
+        };
+        let locks = KeyboardLocks {
+            caps_lock: true,
+            ..Default::default()
+        };
+        state.encode(key(true), &info).unwrap();
+        state.encode(button(true), &info).unwrap();
+        assert!(
+            state
+                .encode(Input::Synchronize(KeyboardLocks::default()), &info)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .encode(Input::Synchronize(locks), &info)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            state.encode(key(false), &info).unwrap(),
+            [vec![4, 4, 1, 0x3a]]
+        );
+        assert_eq!(
+            state.encode(button(false), &info).unwrap(),
+            [vec![8, 10, 0x20, 0, 0x10, 0, 0, 0, 0, 0x64]]
+        );
+        state.encode(key(true), &info).unwrap();
+        state.encode(Input::Synchronize(locks), &info).unwrap();
+        assert_eq!(
+            state.encode(Input::ReleaseAll, &info).unwrap(),
+            [vec![4, 4, 1, 0x3a]]
+        );
+
+        state.encode(button(true), &info).unwrap();
+        state.encode(Input::Synchronize(locks), &info).unwrap();
+        state.encode(key(true), &info).unwrap();
+        state.encode(key(false), &info).unwrap();
+        assert_eq!(
+            state.encode(button(false), &info).unwrap(),
+            [vec![4, 9, 0x20, 0, 0x10, 0, 0, 0, 0]]
+        );
     }
 
     #[test]

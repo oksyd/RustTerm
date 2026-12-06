@@ -34,6 +34,8 @@ impl DesktopActivity {
                 command,
                 RdpCommand::Key { .. }
                     | RdpCommand::Unicode(_)
+                    | RdpCommand::Touch { .. }
+                    | RdpCommand::Pen { .. }
                     | RdpCommand::Pointer { .. }
                     | RdpCommand::MouseButton { .. }
                     | RdpCommand::Wheel { .. }

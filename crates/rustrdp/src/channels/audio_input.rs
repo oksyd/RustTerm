@@ -88,7 +88,7 @@ impl AudioInput {
                 r.finish()?;
                 self.open(index, frames, false)
             }
-            7 if self.request.is_some() && self.version == Some(2) => {
+            7 if self.ready && self.version == Some(2) => {
                 let index = r.u32_le()?;
                 r.finish()?;
                 let frames = self
@@ -250,6 +250,21 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn a_format_change_cannot_replace_a_pending_open_or_bypass_its_refusal() {
+        let mut input = negotiated();
+        let pending = input.open(0, 320, false).unwrap();
+        let Action::Event(ChannelEvent::Capture(CaptureEvent::Open(request))) = pending[0] else {
+            panic!("capture request")
+        };
+        assert!(input.receive(&packet(7, 0)).unwrap().is_empty());
+        assert!(matches!(
+            input.confirm(request.generation, false).unwrap().last(),
+            Some(Action::Send(reply)) if reply == &packet(4, 0x80004005)
+        ));
+        assert!(input.receive(&packet(7, 0)).unwrap().is_empty());
+    }
+
     #[test]
     fn microphone_packet_counts_and_format_indices_are_bounded() {
         let mut input = negotiated();

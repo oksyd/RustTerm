@@ -28,6 +28,7 @@ impl Capture {
         _: Arc<AtomicBool>,
         _: Arc<AtomicBool>,
         _: Arc<Mutex<CancellationToken>>,
+        _: bool,
     ) -> Result<Self> {
         Err(RdpError::MicrophoneUnavailable)
     }

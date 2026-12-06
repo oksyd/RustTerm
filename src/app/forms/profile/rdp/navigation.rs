@@ -25,6 +25,7 @@ impl RdpPage {
 pub(in crate::app::forms::profile) struct RdpFormView {
     pub page: RdpPage,
     pub custom_dimensions: bool,
+    pub displays: Vec<rustterm::rdp::monitors::Display>,
     pub custom_quality: bool,
     pub launch_options: bool,
     scroll: ScrollHandle,
@@ -35,6 +36,7 @@ impl RdpFormView {
     pub fn new(state: &RdpFormState, cx: &App) -> Self {
         Self {
             page: RdpPage::Connection,
+            displays: Vec::new(),
             custom_dimensions: !display::RESOLUTIONS
                 .contains(&(state.settings.width, state.settings.height)),
             custom_quality: state.settings.quality() == RdpQuality::Custom,
@@ -72,7 +74,10 @@ impl ProfileForm {
             }
             RdpPage::Display
                 if self.rdp_view.custom_dimensions
-                    && self.rdp.display_mode() != DisplayMode::FollowWindow =>
+                    && matches!(
+                        self.rdp.display_mode(),
+                        DisplayMode::VirtualMonitors | DisplayMode::Fixed
+                    ) =>
             {
                 self.fields.selected_inputs(DIMENSIONS)
             }
@@ -84,6 +89,9 @@ impl ProfileForm {
     fn select_rdp_page(&mut self, page: RdpPage, window: &mut Window, cx: &mut Context<Self>) {
         if self.native_pending || self.prompts.is_blocked() {
             return;
+        }
+        if page == RdpPage::Display {
+            self.rdp_view.displays = rustterm::rdp::monitors::attached();
         }
         self.rdp_view.page = page;
         self.rdp_view.scroll.set_offset(gpui::Point::default());

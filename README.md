@@ -21,7 +21,7 @@ A native desktop workspace for terminals, remote desktops, and databases, built 
 - **Development ports** — visual SSH forwarding, automatic Linux service discovery, Compose published ports, and optional LAN links with QR codes. Forwarding is shared across tabs of the same connection profile.
 - **Resource monitoring** — open the Resources panel to see CPU, memory, and network usage for the active Linux SSH host or container. Enable status bar monitoring to keep sampling while the panel is closed.
 - **File transfers** — browse, upload and download over SFTP, with read-only text previews. Built-in ZMODEM supports remote `rz` / `sz`.
-- **Remote desktops** — embedded RDP with TLS/NLA, clipboard integration, display controls, and RemoteApp windows.
+- **Remote desktops** — embedded RDP with TLS/NLA, clipboard integration, RemoteApp windows, and automatic reconnection to an existing session when the server supports it. Select adjacent local displays for full screen on Windows or Ubuntu (Wayland and X11). The first selected display becomes the remote primary. Fixed and window-sized sessions support ultrawide and 5K resolutions up to 8192 pixels per axis and 32 megapixels overall. On Ubuntu Wayland, Ctrl+Alt+Break on a secondary fullscreen display returns to the workspace. Windows also supports touch, pen input and H.264 decoding on supported GPUs.
 - **Data tools** — native Redis, Elasticsearch, MySQL, PostgreSQL, ClickHouse, and SQLite clients alongside your terminals.
 - **Desktop integration** — saved connection profiles, system credential storage, and English / Simplified Chinese interfaces.
 
@@ -55,7 +55,7 @@ An X11 or Wayland desktop, a working graphics driver, and system font libraries 
 
 **Windows portable ZIP.** Extract the archive or copy just `rustterm.exe` to a writable folder such as your Desktop. You can turn on **Automatically download Windows updates** in **Settings → Updates**. It is enabled by default for new configurations. RustTerm verifies each download and installs it when you quit. Choose **Restart RustTerm** to apply it immediately.
 
-Windows packages are preview builds. Full desktop runtime validation is pending. In an RDP session, click the desktop to send the Windows key to it. In full screen, Alt+Tab and Alt+Shift+Tab switch between remote apps. In a window, they switch between local apps. Press Ctrl and left Alt, then release both to return keyboard control to Windows. Remote audio plays through the default Windows output device. Microphone and shared-drive redirection currently require Linux. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
+Windows packages are preview builds. Full desktop runtime validation is pending. Click the RDP desktop to give it keyboard control. In both windowed and full-screen sessions, Alt+Tab switches remote apps and the Windows key goes to the remote desktop. Press Ctrl and left Alt together, then release both to return control to Windows. Remote audio plays through the default Windows output device. Windows supports microphone redirection through its default communications input. Shared-drive redirection currently requires Linux. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
 
 ## User files
 

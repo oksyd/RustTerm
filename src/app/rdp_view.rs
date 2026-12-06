@@ -32,17 +32,27 @@ mod cursor;
 mod file_clipboard;
 mod fullscreen;
 mod input;
+mod keyboard;
 mod menu;
+#[cfg(target_os = "linux")]
+mod monitor_windows;
 mod performance;
 mod remote_app;
 mod remote_files;
 mod render;
 mod switcher;
+#[cfg(any(windows, test))]
+mod touch;
+#[cfg(target_os = "linux")]
+mod wayland_span;
+#[cfg(any(windows, test))]
+mod win_touch;
 use switcher::DesktopSession;
 #[cfg(all(test, not(windows)))]
 mod test_support;
 
 pub struct RdpLaunch {
+    pub reconnect: Option<rustterm::rdp::RdpReconnectTicket>,
     pub ssh: Option<rustterm::session::SshOptions>,
     pub config: RdpConfig,
     pub view: Option<RdpViewState>,
@@ -168,6 +178,7 @@ pub struct RdpView {
     menu_keys_down: BTreeSet<String>,
     menu_page: menu::Page,
     menu_anchors: [Option<Bounds<Pixels>>; 4],
+    windowed_fullscreen_button: Option<Bounds<Pixels>>,
     desktop_sessions: Vec<DesktopSession>,
     menu_index: usize,
     menu_scroll: gpui::ScrollHandle,
@@ -187,6 +198,8 @@ pub struct RdpView {
     quality: Option<performance::Quality>,
     hide_local_pointer: bool,
     cursor: cursor::CursorOverlay,
+    #[cfg(windows)]
+    touch: touch::DesktopTouch,
     desktop_size: (u16, u16),
     negotiated_color_depth: Option<u16>,
     desktop_scale: u32,
@@ -202,6 +215,12 @@ pub struct RdpView {
     toolbar_position: fullscreen::ToolbarPosition,
     toolbar_focus: fullscreen::ToolbarFocus,
     fullscreen: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    physical_layout: Option<Arc<rustterm::rdp::monitors::PhysicalLayout>>,
+    #[cfg(target_os = "linux")]
+    monitor_windows: Option<monitor_windows::Presentation>,
+    #[cfg(target_os = "linux")]
+    monitor_transition: monitor_windows::FullscreenTransition,
     toolbar_visible: bool,
     toolbar_hovered: bool,
     toolbar_task: Option<Task<()>>,
@@ -220,7 +239,9 @@ pub struct RdpView {
     audio_muted: bool,
     microphone_enabled: bool,
     reconnect_policy: ReconnectPolicy,
+    reconnect_ticket: Option<rustterm::rdp::RdpReconnectTicket>,
     control: control::KeyboardControl,
+    keyboard: keyboard::KeyboardState,
     capture_task: Option<Task<()>>,
     release_gesture: super::input_capture::release_gesture::ReleaseGesture,
     physical_modifiers: Modifiers,
@@ -295,6 +316,13 @@ impl RdpView {
                     this.release_control(cx);
                     return;
                 }
+                #[cfg(target_os = "linux")]
+                if window.is_window_active()
+                    && this.monitor_transition == monitor_windows::FullscreenTransition::Minimized
+                {
+                    this.monitor_transition = monitor_windows::FullscreenTransition::Ready;
+                    cx.notify();
+                }
                 this.physical_modifiers = window.modifiers();
                 if !window.is_window_active() {
                     if this.menu_focus.is_focused(window)
@@ -329,6 +357,8 @@ impl RdpView {
                 }
             }),
             cx.on_release_in(window, |this: &mut Self, window, cx| {
+                #[cfg(target_os = "linux")]
+                this.clear_monitor_windows();
                 this.close_application_windows(cx);
                 this.drop_control();
                 if let Some(sender) = this.sender.take() {
@@ -388,6 +418,12 @@ impl RdpView {
             ),
             device_scale: window.scale_factor(),
             negotiated_color_depth: None,
+            #[cfg(windows)]
+            touch: touch::DesktopTouch::new(
+                window,
+                &window_state,
+                launch.config.remote_app.is_none(),
+            ),
             window_state,
             focus,
             menu_focus,
@@ -395,6 +431,7 @@ impl RdpView {
             menu_keys_down: BTreeSet::new(),
             menu_page: menu::Page::Actions,
             menu_anchors: [None; 4],
+            windowed_fullscreen_button: None,
             desktop_sessions: Vec::new(),
             menu_index: 0,
             menu_scroll: gpui::ScrollHandle::new(),
@@ -420,10 +457,7 @@ impl RdpView {
             zoom: launch
                 .view
                 .map(|view| view.mode)
-                .filter(|mode| {
-                    *mode != Zoom::Dynamic
-                        || (launch.config.remote_app.is_none() && launch.config.monitor_count == 1)
-                })
+                .filter(|mode| *mode != Zoom::Dynamic || launch.config.supports_window_resize())
                 .unwrap_or_else(|| {
                     if launch.config.uses_dynamic_resolution() {
                         Zoom::Dynamic
@@ -438,6 +472,12 @@ impl RdpView {
             toolbar_position: fullscreen::ToolbarPosition::default(),
             toolbar_focus: fullscreen::ToolbarFocus::new(cx),
             fullscreen: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            physical_layout: None,
+            #[cfg(target_os = "linux")]
+            monitor_windows: None,
+            #[cfg(target_os = "linux")]
+            monitor_transition: Default::default(),
             toolbar_visible: true,
             toolbar_hovered: false,
             toolbar_task: None,
@@ -455,7 +495,9 @@ impl RdpView {
             audio_muted,
             microphone_enabled: launch.config.audio_input,
             reconnect_policy: ReconnectPolicy::Manual,
+            reconnect_ticket: launch.reconnect,
             control: control::KeyboardControl::Released,
+            keyboard: Default::default(),
             capture_task: None,
             release_gesture: super::input_capture::release_gesture::ReleaseGesture::default(),
             physical_modifiers: window.modifiers(),
@@ -501,6 +543,20 @@ impl RdpView {
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    pub fn reconnect_ticket(
+        &self,
+        config: &RdpConfig,
+    ) -> Option<rustterm::rdp::RdpReconnectTicket> {
+        if self.may_auto_reconnect()
+            && self.config.same_auth_identity(config)
+            && self.config.remote_app == config.remote_app
+        {
+            self.reconnect_ticket.clone()
+        } else {
+            None
+        }
     }
 
     pub fn may_auto_reconnect(&self) -> bool {
@@ -636,6 +692,8 @@ impl RdpView {
                 self.sync_audio_mute(cx);
             }
             if !visible {
+                #[cfg(target_os = "linux")]
+                self.clear_monitor_windows();
                 self.desktop_sessions = Vec::new();
                 self.toolbar_focus.reset_return();
                 self.suspend_metrics();
@@ -656,6 +714,8 @@ impl RdpView {
         self.notify_application_lock(locked, cx);
         self.send(RdpCommand::SetLocked(locked), cx);
         if locked {
+            #[cfg(target_os = "linux")]
+            self.clear_monitor_windows();
             self.toolbar_focus.reset_return();
             self.suspend_metrics();
             self.invalidate_frame_acknowledgements();
@@ -751,6 +811,15 @@ impl RdpView {
         }
     }
 
+    fn toggle_desktop_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.toggle_monitor_windows(window, cx) {
+            return;
+        }
+        let _ = cx;
+        window.toggle_fullscreen();
+    }
+
     fn surface_visible(&self) -> bool {
         self.visible && self.window_state.content_visible()
     }
@@ -834,6 +903,9 @@ impl RdpView {
     }
 
     fn disconnect(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.clear_monitor_windows();
+        self.reconnect_ticket = None;
         self.content_publication = None;
         self.invalidate_frame_acknowledgements();
         self.performance.flush(&self.window_state, self.index);
@@ -849,6 +921,13 @@ impl RdpView {
         self.file_transfer = None;
         self.incoming_files = None;
         self.file_export_snapshot = None;
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::app) fn physical_layout(
+        &self,
+    ) -> Option<&Arc<rustterm::rdp::monitors::PhysicalLayout>> {
+        self.physical_layout.as_ref()
     }
 
     pub fn has_desktop(&self) -> bool {
@@ -909,8 +988,7 @@ impl RdpView {
         // still waiting in the debounce timer.
         self.resize_task = None;
         if self.zoom != Zoom::Dynamic
-            || self.config.remote_app.is_some()
-            || self.config.monitor_count > 1
+            || !self.config.supports_window_resize()
             || self.state != State::Connected
             || !self.visible
             || self.window_state.is_locked()
@@ -997,15 +1075,22 @@ fn resize_request(
 fn resize_dimensions((width, height): (f32, f32), device_scale: f32) -> Option<(u16, u16)> {
     let height = height - ui::PANE_HEADER_HEIGHT;
     (width > 0. && height > 0. && width.is_finite() && height.is_finite()).then(|| {
+        let (width, height) = (f64::from(width), f64::from(height));
         let min_scale = (320. / width).max(200. / height);
-        let (max_width, max_height) = RdpConfig::max_monitor_size(height > width);
-        let max_scale = (f32::from(max_width) / width).min(f32::from(max_height) / height);
-        let scale = device_scale.max(min_scale).min(max_scale);
-        // Only extreme aspect ratios cannot fit both minimums at the same scale.
-        (
-            (width * scale).round().max(320.) as u16 & !1,
-            (height * scale).round().max(200.) as u16,
-        )
+        let max_axis = f64::from(RdpConfig::MAX_DESKTOP_AXIS);
+        let max_area_scale = (RdpConfig::MAX_DESKTOP_PIXELS as f64 / (width * height)).sqrt();
+        let scale = f64::from(device_scale)
+            .max(min_scale)
+            .min(max_axis / width.max(height))
+            .min(max_area_scale);
+        // MS-RDPEDISP requires even widths. Cap height using the final width so
+        // rounding either axis cannot put the frame over the allocation budget.
+        let width = (width * scale).round().clamp(320., max_axis) as u16 & !1;
+        let max_height = RdpConfig::MAX_DESKTOP_PIXELS / usize::from(width);
+        let height = (height * scale)
+            .round()
+            .clamp(200., max_axis.min(max_height as f64));
+        (width, height as u16)
     })
 }
 
@@ -1123,7 +1208,7 @@ mod tests {
         assert_eq!(resize_dimensions((1281., height), 1.25), Some((1600, 900)));
         assert_eq!(
             resize_dimensions((2560., 1440. + ui::PANE_HEADER_HEIGHT), 2.),
-            Some((3840, 2160))
+            Some((5120, 2880))
         );
     }
 }

@@ -27,6 +27,7 @@ mod frames;
 mod handoff;
 mod input_worker;
 mod keepalive;
+pub mod monitors;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod shared_drives;
@@ -35,6 +36,8 @@ mod shared_drives;
 mod shared_drives;
 mod tls;
 mod transport;
+#[cfg(any(windows, test))]
+mod video;
 
 pub use connection_error::{ConnectionFailure, ConnectionStage};
 
@@ -46,7 +49,7 @@ use std::sync::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-pub const MAX_FRAME_PIXELS: usize = 33_554_432;
+pub const MAX_FRAME_PIXELS: usize = RdpConfig::MAX_DESKTOP_PIXELS;
 // Leave room for the renderer's one-pixel sampling border in a 512px atlas slot.
 pub const RDP_TILE_SIZE: u16 = 510;
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -66,6 +69,8 @@ pub enum RdpError {
     },
     #[error("{}", crate::i18n::tr(i18n_key::RDP_INVALID_RDP_CONNECTION_SETTINGS))]
     InvalidConfig,
+    #[error("{}", crate::i18n::tr(i18n_key::RDP_LOCAL_MONITORS_INVALID))]
+    MonitorSelection,
     #[error(
         "{}",
         crate::i18n::tr(i18n_key::RDP_COULD_NOT_CONNECT_TO_THE_RDP_SERVER)
@@ -188,6 +193,7 @@ impl RdpError {
         match self {
             Self::Ssh { .. } => "rdp-error-ssh",
             Self::Vpn(_) => "rdp-error-vpn",
+            Self::MonitorSelection => "rdp-error-monitor-selection",
             Self::InvalidConfig => "rdp-error-invalid-config",
             Self::Connection => "rdp-error-connection",
             Self::Network { failure, .. } => failure.code(),
@@ -297,7 +303,22 @@ impl RdpFrame {
         if !latest.has_changed() {
             return None;
         }
-        let frame = latest.as_ref()?;
+        Some(Self::claim(latest.as_ref()?, renderer))
+    }
+
+    /// Claims the current publication for a renderer, including the initial
+    /// snapshot or a revision for which the renderer already awaited `changed`.
+    pub fn current_for_presentation(
+        frames: &mut watch::Receiver<Option<Arc<Self>>>,
+        renderer: &RdpSender,
+    ) -> Option<Arc<Self>> {
+        Some(Self::claim(
+            frames.borrow_and_update().as_ref()?,
+            Some(renderer),
+        ))
+    }
+
+    fn claim(frame: &Arc<Self>, renderer: Option<&RdpSender>) -> Arc<Self> {
         if let Some(renderer) = renderer {
             let mut presentation = renderer
                 .control
@@ -308,7 +329,7 @@ impl RdpFrame {
                 presentation.unclaimed = None;
             }
         }
-        Some(frame.clone())
+        frame.clone()
     }
 }
 
@@ -381,10 +402,18 @@ pub enum CertificateDecision {
 }
 
 pub enum RdpEvent {
+    ReconnectTicket(Option<RdpReconnectTicket>),
+    TouchReady {
+        channel: Option<CancellationToken>,
+        pen: bool,
+    },
     SshHostKey(crate::session::HostKeyChallenge),
     RemoteApp(rustrdp::remote_app::RemoteAppEvent),
     Connecting,
     Connected,
+    /// A new input generation is ready after desktop reactivation.
+    KeyboardSyncRequired,
+    KeyboardIndicators(rustrdp::KeyboardLocks),
     Disconnected,
     Failed(RdpError),
     Performance(RdpPerformance),
@@ -540,6 +569,15 @@ pub struct RdpDesktopLayout {
 }
 
 pub enum RdpCommand {
+    /// The readiness token expires when this RDPEI channel is suspended or closed.
+    Pen {
+        frame: rustrdp::PenFrame,
+        channel: CancellationToken,
+    },
+    Touch {
+        frame: rustrdp::TouchFrame,
+        channel: CancellationToken,
+    },
     RemoteApp(rustrdp::remote_app::RemoteAppCommand),
     ReceiveFiles {
         offer_id: u64,
@@ -551,6 +589,9 @@ pub enum RdpCommand {
     SetMicrophoneEnabled(bool),
     SetLocked(bool),
     PasteRemote(RdpPasteShortcut),
+    SynchronizeKeyboard(rustrdp::KeyboardLocks),
+    /// Order the first asynchronous host keyboard snapshot before later input.
+    AwaitKeyboardSnapshot(oneshot::Receiver<rustrdp::KeyboardLocks>),
     /// Set-1 scan code; extended keys carry the 0xE000 or 0xE100 prefix.
     Key {
         scancode: u16,
@@ -622,6 +663,8 @@ impl RdpCommand {
             return *pressed && !matches!(scancode, 0x1d | 0xe01d | 0x2a | 0x36);
         }
         self.changes_paste_target()
+            || matches!(self, Self::Pen { frame,.. } if frame.phase == rustrdp::PenPhase::Down)
+            || matches!(self, Self::Touch { frame, .. } if frame.contacts.iter().any(|contact| contact.phase == rustrdp::TouchPhase::Down))
             || matches!(
                 self,
                 Self::MouseButton { pressed: true, .. } | Self::Unicode(_) | Self::Wheel { .. }
@@ -819,6 +862,11 @@ impl RdpSender {
 
     pub fn try_send(&self, command: RdpCommand) -> Result<()> {
         match &command {
+            RdpCommand::Touch { frame, .. }
+                if frame.contacts.is_empty() || frame.contacts.len() > usize::from(u8::MAX) =>
+            {
+                return Err(RdpError::InvalidConfig);
+            }
             RdpCommand::Unicode(text) if text.len() > MAX_TEXT_BYTES => {
                 return Err(RdpError::Limit("unicode input text"));
             }
@@ -921,6 +969,7 @@ impl RdpSender {
 }
 
 pub struct RdpHandle {
+    pub physical_layout: Option<Arc<monitors::PhysicalLayout>>,
     pub events: mpsc::Receiver<RdpEvent>,
     pub frames: watch::Receiver<Option<Arc<RdpFrame>>>,
     /// Cursor updates independent of complete desktop frames; None for RemoteApp.
@@ -939,7 +988,42 @@ impl RdpHandle {
     }
 }
 
+/// Volatile automatic reconnection credential bound to one authenticated session.
+#[derive(Clone)]
+pub struct RdpReconnectTicket {
+    cookie: rustrdp::AutoReconnectCookie,
+    config: Arc<RdpConfig>,
+    fingerprint: String,
+}
+
+impl std::fmt::Debug for RdpReconnectTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RdpReconnectTicket([REDACTED])")
+    }
+}
+
+impl RdpReconnectTicket {
+    fn for_peer(
+        self,
+        config: &RdpConfig,
+        fingerprint: &str,
+    ) -> Option<rustrdp::AutoReconnectCookie> {
+        (self.fingerprint == fingerprint
+            && self.config.same_auth_identity(config)
+            && self.config.remote_app == config.remote_app)
+            .then_some(self.cookie)
+    }
+}
+
 pub struct RdpClient;
+
+/// Locally available devices and their initial state, scoped to this connection.
+#[derive(Clone, Copy, Default)]
+pub struct RdpLocalDevices {
+    pub audio_muted: bool,
+    pub touch_max_contacts: u8,
+    pub pen_input: bool,
+}
 impl RdpClient {
     pub fn connect(config: RdpConfig, password: Secret) -> Result<RdpHandle> {
         Self::connect_with_cache_directory(config, password, crate::config::cache_dir().ok())
@@ -971,6 +1055,38 @@ impl RdpClient {
         ssh: Option<crate::session::SshOptions>,
         initially_muted: bool,
     ) -> Result<RdpHandle> {
+        Self::connect_with_devices(
+            config,
+            password,
+            cache_directory,
+            ssh,
+            RdpLocalDevices {
+                audio_muted: initially_muted,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn connect_with_devices(
+        config: RdpConfig,
+        password: Secret,
+        cache_directory: Option<std::path::PathBuf>,
+        ssh: Option<crate::session::SshOptions>,
+        devices: RdpLocalDevices,
+    ) -> Result<RdpHandle> {
+        Self::connect_with_recovery(config, password, cache_directory, ssh, devices, None)
+    }
+
+    /// A ticket may only be supplied when recovering the same interrupted pane.
+    /// CredSSP and the normal certificate validation still run on the new transport.
+    pub fn connect_with_recovery(
+        config: RdpConfig,
+        password: Secret,
+        cache_directory: Option<std::path::PathBuf>,
+        ssh: Option<crate::session::SshOptions>,
+        devices: RdpLocalDevices,
+        reconnect: Option<RdpReconnectTicket>,
+    ) -> Result<RdpHandle> {
         let connection = crate::connection_route::Prepared::resolve(config, ssh)
             .map_err(|_| RdpError::InvalidConfig)?;
         let (mut config, route) = connection.into_parts();
@@ -978,6 +1094,14 @@ impl RdpClient {
         config.host = crate::config::known_hosts::normalize_host(&config.host)
             .map_err(|_| RdpError::InvalidConfig)?;
         check_dimensions(config.width, config.height)?;
+        let physical_layout = config
+            .local_monitors
+            .as_deref()
+            .filter(|_| config.remote_app.is_none())
+            .map(|selected| {
+                monitors::PhysicalLayout::resolve(&monitors::attached(), selected).map(Arc::new)
+            })
+            .transpose()?;
         static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, std::io::Error>> =
             OnceLock::new();
         let runtime = RUNTIME
@@ -991,7 +1115,7 @@ impl RdpClient {
         let (presented_tx, presented) = watch::channel(None);
         let (display_tx, display_updates) = watch::channel(true);
         let stop = CancellationToken::new();
-        let audio_muted = Arc::new(AtomicBool::new(initially_muted));
+        let audio_muted = Arc::new(AtomicBool::new(devices.audio_muted));
         let microphone_enabled = Arc::new(AtomicBool::new(config.audio_input));
         let locked = Arc::new(AtomicBool::new(false));
         let capture_transmission = Arc::new(Mutex::new(stop.child_token()));
@@ -1011,6 +1135,9 @@ impl RdpClient {
             }),
         };
         let mut redirection = protocol::RedirectionState {
+            reconnect,
+            physical_layout: physical_layout.clone(),
+            local_devices: devices,
             tunnel: config
                 .vpn
                 .clone()
@@ -1044,6 +1171,7 @@ impl RdpClient {
             let _ = events_tx.send(event).await;
         });
         Ok(RdpHandle {
+            physical_layout,
             events,
             frames,
             pointer,
@@ -1076,8 +1204,8 @@ pub(crate) async fn probe(
 fn check_dimensions(width: u16, height: u16) -> Result<()> {
     if width < 320
         || height < 200
-        || width > 8192
-        || height > 8192
+        || width > RdpConfig::MAX_DESKTOP_AXIS
+        || height > RdpConfig::MAX_DESKTOP_AXIS
         || usize::from(width) * usize::from(height) > MAX_FRAME_PIXELS
     {
         Err(RdpError::Limit("desktop dimensions"))

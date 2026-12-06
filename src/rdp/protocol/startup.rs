@@ -37,7 +37,7 @@ pub(super) struct Ready<S = TlsStream<NetworkStream>> {
     )>,
     pub last_rejection: Option<(Option<u64>, RdpError)>,
     pub startup_audio: Vec<rustrdp::AudioEvent>,
-    pub startup_files: Vec<Event>,
+    pub startup_events: Vec<Event>,
     pub frame_snapshot: FrameSnapshot,
     pub completed_frame: Option<CompletedFrame>,
 }
@@ -55,7 +55,7 @@ struct Handshake<'a> {
     startup_tunnel_limit: usize,
     last_rejection: Option<(Option<u64>, RdpError)>,
     startup_audio: Vec<rustrdp::AudioEvent>,
-    startup_files: Vec<Event>,
+    startup_events: Vec<Event>,
     frame_snapshot: FrameSnapshot,
     completed_frame: Option<CompletedFrame>,
 }
@@ -65,9 +65,30 @@ enum Advance {
     Output(Box<rustrdp::HandshakeOutput>),
 }
 
-fn client_config(config: &RdpConfig, tunneled: bool) -> Result<ClientConfig> {
+fn client_config(
+    config: &RdpConfig,
+    tunneled: bool,
+    physical_layout: Option<&monitors::PhysicalLayout>,
+    devices: RdpLocalDevices,
+) -> Result<ClientConfig> {
     let desktop_scale = config.desktop_scale.unwrap_or(100);
+    let virtual_count = if config.remote_app.is_some() {
+        1
+    } else {
+        config.monitor_count
+    };
+    let size = physical_layout.map_or_else(
+        || (config.width * u16::from(virtual_count), config.height),
+        |layout| layout.size,
+    );
     let client_config = ClientConfig {
+        auto_reconnect: true,
+        pen_input: config.remote_app.is_none() && devices.pen_input,
+        touch_max_contacts: if config.remote_app.is_none() {
+            devices.touch_max_contacts
+        } else {
+            0
+        },
         username: config.username.clone(),
         domain: config.domain.clone().unwrap_or_default(),
         client_name: "RustTerm".into(),
@@ -80,13 +101,8 @@ fn client_config(config: &RdpConfig, tunneled: bool) -> Result<ClientConfig> {
                 working_directory: app.working_directory.clone(),
                 local_move_size: cfg!(target_os = "linux"),
             }),
-        width: config.width
-            * u16::from(if config.remote_app.is_some() {
-                1
-            } else {
-                config.monitor_count
-            }),
-        height: config.height,
+        width: size.0,
+        height: size.1,
         color_depth: match config.color_depth {
             16 => ColorDepth::Bpp16,
             32 => ColorDepth::Bpp32,
@@ -97,18 +113,24 @@ fn client_config(config: &RdpConfig, tunneled: bool) -> Result<ClientConfig> {
         clipboard_files: config.clipboard && config.clipboard_files,
         audio_output: config.audio_output,
         // Capability is independent of the current local display mode.
-        dynamic_resolution: config.remote_app.is_none() && config.monitor_count == 1,
+        dynamic_resolution: config.supports_window_resize(),
         bulk_compression: config.compression.then_some(BulkCompression::Rdp5),
         allow_lossy_bitmaps: config.allow_lossy_bitmaps,
         // GNOME requires RDPGFX even when AVC/lossy bitmap decoding is disabled.
         graphics_pipeline: uses_graphics_pipeline(config),
+        #[cfg(windows)]
+        avc_decoder: Some(crate::rdp::video::create),
+        #[cfg(not(windows))]
+        avc_decoder: None,
         multitransport: !tunneled,
         frame_acknowledgements: if config.remote_app.is_some() {
             None
         } else {
             std::num::NonZeroU32::new(3)
         },
-        monitors: if config.monitor_count > 1 && config.remote_app.is_none() {
+        monitors: if let Some(layout) = physical_layout {
+            layout.monitors.clone()
+        } else if virtual_count > 1 {
             (0..config.monitor_count)
                 .map(|index| rustrdp::Monitor {
                     left: i32::from(config.width) * i32::from(index),
@@ -116,6 +138,7 @@ fn client_config(config: &RdpConfig, tunneled: bool) -> Result<ClientConfig> {
                     width: config.width,
                     height: config.height,
                     primary: index == 0,
+                    orientation: 0,
                     scale: desktop_scale,
                 })
                 .collect()
@@ -128,13 +151,7 @@ fn client_config(config: &RdpConfig, tunneled: bool) -> Result<ClientConfig> {
             .iter()
             .map(|folder| folder.name.clone())
             .collect(),
-        limits: rustrdp::Limits {
-            max_width: 8192,
-            max_height: 8192,
-            max_bitmap_bytes: MAX_FRAME_PIXELS * 4,
-            max_channel_message: crate::rdp::MAX_CLIPBOARD_CONTENT_BYTES + 8,
-            ..rustrdp::Limits::default()
-        },
+        limits: desktop_limits(),
     };
     client_config
         .validate()
@@ -144,14 +161,20 @@ fn client_config(config: &RdpConfig, tunneled: bool) -> Result<ClientConfig> {
 pub(super) async fn connect(
     attempt: ConnectionAttempt,
     tunnel: Option<Tunnel>,
+    physical_layout: Option<&monitors::PhysicalLayout>,
+    devices: RdpLocalDevices,
     events: &mpsc::Sender<RdpEvent>,
 ) -> Result<Started> {
     let ConnectionAttempt {
+        reconnect,
         config,
         password,
         handoff,
     } = attempt;
-    let client_config = client_config(&config, tunnel.is_some())?;
+    let mut client_config = client_config(&config, tunnel.is_some(), physical_layout, devices)?;
+    // Broker handoffs can end at a different security identity. Resume only a
+    // direct session with a ticket issued by its authenticated endpoint.
+    client_config.auto_reconnect = handoff.is_none();
     let duration = Duration::from_secs(config.timeout_secs);
     let (mut framed, negotiation, public_key) = if let Some(handoff) = &handoff {
         // The authenticated source supplied the destination certificate. It is
@@ -206,6 +229,11 @@ pub(super) async fn connect(
     let connector = Connector::from_negotiation(client_config, negotiation)?
         .with_pointer_composition(!separate_pointer)
         .with_standard_graphics_cache();
+    let connector =
+        match reconnect.and_then(|ticket| ticket.for_peer(&config, sidebands.fingerprint())) {
+            Some(cookie) => connector.with_reconnect_cookie(cookie),
+            None => connector,
+        };
     let handshake = Handshake {
         framed,
         sidebands,
@@ -217,7 +245,7 @@ pub(super) async fn connect(
         startup_tunnel_limit,
         last_rejection: None,
         startup_audio: Vec::new(),
-        startup_files: Vec::new(),
+        startup_events: Vec::new(),
         frame_snapshot: FrameSnapshot::with_audit(
             std::env::var_os("RUSTTERM_RDP_AUDIT_DAMAGE").is_some_and(|v| v == "1"),
         )
@@ -282,7 +310,7 @@ impl Handshake<'_> {
                     startup_tunnels: self.startup_tunnels,
                     last_rejection: self.last_rejection,
                     startup_audio: self.startup_audio,
-                    startup_files: self.startup_files,
+                    startup_events: self.startup_events,
                     frame_snapshot: self.frame_snapshot,
                     completed_frame: self.completed_frame,
                 })));
@@ -325,6 +353,26 @@ impl Handshake<'_> {
     }
     async fn event(&mut self, event: Event) -> Result<()> {
         match event {
+            // The active worker publishes the negotiated state after Connected.
+            Event::TouchReady(_) => {}
+            Event::KeyboardIndicators(_) => {
+                self.startup_events
+                    .retain(|event| !matches!(event, Event::KeyboardIndicators(_)));
+                self.startup_events.push(event);
+            }
+            Event::AutoReconnect(_) => {
+                // Only the newest ticket is usable. Publish it after Connected.
+                self.startup_events
+                    .retain(|event| !matches!(event, Event::AutoReconnect(_)));
+                if matches!(event, Event::AutoReconnect(None)) {
+                    self.events
+                        .send(RdpEvent::ReconnectTicket(None))
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                } else {
+                    self.startup_events.push(event);
+                }
+            }
             Event::RemoteApp(event) => self
                 .events
                 .send(RdpEvent::RemoteApp(event))
@@ -367,10 +415,10 @@ impl Handshake<'_> {
             }
             Event::Disconnected { .. } => return Err(RdpError::Disconnected),
             event @ (Event::Capture(_) | Event::DriveRequest(_)) => {
-                if self.startup_files.len() >= 128 {
+                if self.startup_events.len() >= 128 {
                     return Err(RdpError::Limit("startup redirection request count"));
                 }
-                self.startup_files.push(event);
+                self.startup_events.push(event);
             }
             Event::Audio(event) => {
                 if self.startup_audio.len() >= 128 {
@@ -382,10 +430,10 @@ impl Handshake<'_> {
             event @ (Event::ClipboardFiles { .. }
             | Event::ClipboardFileContents { .. }
             | Event::ClipboardRemoteFilesCancelled { .. }) => {
-                if self.startup_files.len() >= 32 {
+                if self.startup_events.len() >= 32 {
                     return Err(RdpError::Limit("startup clipboard file event count"));
                 }
-                self.startup_files.push(event);
+                self.startup_events.push(event);
             }
             Event::Send(packet) => self.framed.write(&packet).await?,
             Event::MultitransportRequest(request) => {
@@ -407,6 +455,8 @@ impl Handshake<'_> {
                 self.framed.write_packets(packets).await?;
             }
             Event::Deactivated => {
+                self.startup_events
+                    .retain(|event| !matches!(event, Event::KeyboardIndicators(_)));
                 self.completed_frame = None;
                 self.frame_snapshot.invalidate();
             }
@@ -426,11 +476,120 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_monitor_selection_drives_session_geometry_including_an_external_primary() {
+        let displays = [
+            monitors::Display {
+                id: "internal".into(),
+                name: String::new(),
+                bounds: [0, 0, 1920, 1080],
+                scale: 150,
+                orientation: 0,
+                primary: true,
+            },
+            monitors::Display {
+                id: "portrait".into(),
+                name: String::new(),
+                bounds: [-1440, -400, 0, 2160],
+                scale: 125,
+                orientation: 90,
+                primary: false,
+            },
+        ];
+        let settings = RdpConfig {
+            local_monitors: Some(vec!["portrait".into(), "internal".into()]),
+            ..Default::default()
+        };
+        let layout = monitors::PhysicalLayout::resolve(
+            &displays,
+            settings.local_monitors.as_deref().unwrap(),
+        )
+        .unwrap();
+        let client =
+            client_config(&settings, false, Some(&layout), RdpLocalDevices::default()).unwrap();
+        assert_eq!((client.width, client.height), (3360, 2560));
+        assert_eq!(
+            (
+                client.monitors[0].left,
+                client.monitors[0].top,
+                client.monitors[0].orientation
+            ),
+            (0, 0, 90)
+        );
+        assert_eq!(
+            (
+                client.monitors[1].left,
+                client.monitors[1].top,
+                client.monitors[1].scale
+            ),
+            (1440, 400, 150)
+        );
+        assert!(!client.dynamic_resolution);
+    }
+
+    #[test]
     fn graphics_pool_leaves_capacity_for_the_decoder_and_ui() {
         for (cpus, helpers) in [(1, 0), (2, 0), (3, 1), (4, 2), (32, 3)] {
             let pool = build_graphics_thread_pool(cpus);
             assert_eq!(pool.map_or(0, |pool| pool.current_num_threads()), helpers);
         }
+    }
+
+    #[test]
+    fn touch_channel_uses_the_attached_desktop_digitizer_capacity() {
+        let desktop = RdpConfig::default();
+        assert_eq!(
+            client_config(
+                &desktop,
+                false,
+                None,
+                RdpLocalDevices {
+                    touch_max_contacts: 0,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .touch_max_contacts,
+            0
+        );
+        assert_eq!(
+            client_config(
+                &desktop,
+                true,
+                None,
+                RdpLocalDevices {
+                    touch_max_contacts: 10,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .touch_max_contacts,
+            10
+        );
+    }
+
+    #[test]
+    fn remote_app_does_not_advertise_a_desktop_touch_surface() {
+        let config = RdpConfig {
+            remote_app: Some(crate::config::RdpRemoteApp {
+                program: "||notepad".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            client_config(
+                &config,
+                false,
+                None,
+                RdpLocalDevices {
+                    touch_max_contacts: 10,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .touch_max_contacts,
+            0
+        );
     }
 
     #[test]
@@ -440,11 +599,32 @@ mod tests {
             ..Default::default()
         };
         let initial = (config.width, config.height);
-        let negotiated = client_config(&config, false).unwrap();
+        let negotiated = client_config(
+            &config,
+            false,
+            None,
+            RdpLocalDevices {
+                touch_max_contacts: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(negotiated.dynamic_resolution);
         assert_eq!((negotiated.width, negotiated.height), initial);
         assert!(!config.uses_dynamic_resolution());
         config.monitor_count = 2;
-        assert!(!client_config(&config, false).unwrap().dynamic_resolution);
+        assert!(
+            !client_config(
+                &config,
+                false,
+                None,
+                RdpLocalDevices {
+                    touch_max_contacts: 0,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .dynamic_resolution
+        );
     }
 }

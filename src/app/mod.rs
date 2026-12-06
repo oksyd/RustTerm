@@ -34,6 +34,8 @@ mod window_frame;
 mod window_placement;
 mod window_visibility;
 mod workspace;
+#[cfg(target_os = "linux")]
+use rustterm::x11_connection;
 
 use anyhow::{Context as _, Result, bail};
 use gpui::{

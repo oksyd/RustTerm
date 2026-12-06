@@ -5,7 +5,8 @@ use windows_sys::Win32::{
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            IsIconic, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, WM_NCDESTROY, WM_SIZE,
+            IsIconic, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, WM_DISPLAYCHANGE,
+            WM_NCDESTROY, WM_SIZE,
         },
     },
 };
@@ -36,6 +37,12 @@ unsafe extern "system" fn window_message(
             // the message, since a later handler may destroy the window.
             unsafe { &*(data as *const State) }.set_visible(size != SIZE_MINIMIZED);
         }
+    } else if message == WM_DISPLAYCHANGE {
+        // Wake the workspace after dispatch, outside the native callback. A
+        // detached secondary screen need not resize or move this HWND.
+        unsafe { &*(data as *const State) }
+            .displays_changed
+            .send_replace(());
     } else if message == WM_NCDESTROY {
         unsafe {
             RemoveWindowSubclass(hwnd, Some(window_message), id);
@@ -85,6 +92,18 @@ mod tests {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    fn changing_the_display_topology_wakes_the_workspace_without_a_window_resize() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let window = TestWindow::new();
+        let state = Arc::new(State::new());
+        observe(window.0, &state);
+        let events = state.displays_changed.subscribe();
+        assert!(!events.has_changed().unwrap());
+        unsafe { SendMessageW(window.0, WM_DISPLAYCHANGE, 32, 0) };
+        assert!(events.has_changed().unwrap());
     }
 
     #[test]

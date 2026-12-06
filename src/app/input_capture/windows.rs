@@ -1,6 +1,7 @@
 //! Route captured Windows shortcuts to the foreground remote desktop.
 
 use crate::app::interaction::PromptGate;
+use gpui::Modifiers;
 use rustterm::rdp::RdpCommand;
 use std::{
     cell::{Cell, RefCell},
@@ -12,7 +13,17 @@ const LEFT_LOGO: u8 = 0x5b;
 const RIGHT_LOGO: u8 = 0x5c;
 const RIGHT_ALT: u8 = 0xa5;
 const TAB: u8 = 0x09;
-const TAB_SCAN: u16 = 0x0f;
+
+// One virtual key can represent different physical keys, e.g. both Enter keys.
+// Only the scan code identifies a make/break pair across layout changes.
+fn physical_scancode(vk: u8, scan: u32, extended: bool) -> Option<u16> {
+    match vk {
+        LEFT_LOGO | RIGHT_LOGO => Some(0xe000 | u16::from(vk)),
+        0xe7 | 0x13 => None, // VK_PACKET carries Unicode; Pause has a multibyte E1 sequence.
+        _ if (1..=0x7f).contains(&scan) => Some((if extended { 0xe000 } else { 0 }) | scan as u16),
+        _ => None,
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
@@ -42,14 +53,8 @@ impl LogoChord {
         already_down: impl FnOnce() -> bool,
     ) -> Route {
         let logo = matches!(vk, LEFT_LOGO | RIGHT_LOGO);
-        // The same virtual key can identify different physical keys, including
-        // the main and keypad Enter. Track the scan code through its release.
-        let scancode = match vk {
-            LEFT_LOGO | RIGHT_LOGO => 0xe000 | u16::from(vk),
-            // VK_PACKET carries Unicode. Pause has a multibyte E1 sequence.
-            0xe7 | 0x13 => return Route::Local,
-            _ if (1..=0x7f).contains(&scan) => (if extended { 0xe000 } else { 0 }) | scan as u16,
-            _ => return Route::Local,
+        let Some(scancode) = physical_scancode(vk, scan, extended) else {
+            return Route::Local;
         };
         if !pressed {
             return if self.owned.remove(&scancode) {
@@ -73,32 +78,45 @@ impl LogoChord {
     }
 }
 
-// WH_KEYBOARD_LL runs before GPUI receives the corresponding modifier
-// messages. A captured Tab must follow every preceding Alt/Shift change.
+// The low-level hook sees a shortcut before GPUI dispatches its modifiers.
+// Deliver its physical key edges only after those modifiers have reached RDP.
 #[derive(Default)]
-struct TaskSwitch {
+struct SystemShortcuts {
     keys: BTreeSet<u8>,
-    pending: VecDeque<SwitchEvent>,
-    held: bool,
-    remote_down: bool,
-    discard_held: bool,
-    forwarded: (bool, bool),
+    pending: VecDeque<ShortcutEvent>,
+    held: BTreeSet<u16>,
+    remote_down: BTreeSet<u16>,
+    discard_held: BTreeSet<u16>,
+    forwarded: Modifiers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SwitchEvent {
-    Modifiers(bool, bool),
-    Tab(bool),
+enum ShortcutEvent {
+    Modifiers(Modifiers),
+    Key(u16, bool),
 }
 
-impl TaskSwitch {
-    fn control(&self) -> bool {
-        self.keys.contains(&0xa2) || self.keys.contains(&0xa3)
+impl SystemShortcuts {
+    fn modifiers(&self) -> Modifiers {
+        let control = self.keys.contains(&0xa2) || self.keys.contains(&0xa3);
+        Modifiers {
+            control,
+            alt: self.keys.contains(&0xa4) || (self.keys.contains(&RIGHT_ALT) && !control),
+            shift: self.keys.contains(&0xa0) || self.keys.contains(&0xa1),
+            ..Default::default()
+        }
     }
 
-    fn modifiers(&self) -> (bool, bool) {
-        let alt = self.keys.contains(&0xa4) || (self.keys.contains(&RIGHT_ALT) && !self.control());
-        (alt, self.keys.contains(&0xa0) || self.keys.contains(&0xa1))
+    fn reserved(&self, vk: u8, scan: u16) -> bool {
+        let mods = self.modifiers();
+        if mods.control && self.keys.contains(&RIGHT_ALT) {
+            return false; // AltGr belongs to the keyboard layout.
+        }
+        match (vk, scan) {
+            (TAB, 0x0f) | (0x20, 0x39) | (0x73, 0x3e) => mods.alt, // Tab, Space, F4
+            (0x1b, 0x01) => mods.alt || mods.control,              // Escape
+            _ => false,
+        }
     }
 
     fn observe_modifier(&mut self, vk: u8, pressed: bool) {
@@ -111,10 +129,16 @@ impl TaskSwitch {
         } else {
             self.keys.remove(&vk);
         }
-        let (alt, shift) = self.modifiers();
-        if (alt, shift) != previous {
-            self.pending.push_back(SwitchEvent::Modifiers(alt, shift));
+        let current = self.modifiers();
+        if previous != current {
+            self.pending.push_back(ShortcutEvent::Modifiers(current));
         }
+    }
+
+    fn pending_key(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|edge| matches!(edge, ShortcutEvent::Key(..)))
     }
 }
 
@@ -128,73 +152,86 @@ struct State {
     interrupted: Cell<bool>,
     key_press_generation: Cell<u64>,
     chord: RefCell<LogoChord>,
-    switcher: RefCell<Option<TaskSwitch>>,
+    shortcuts: RefCell<SystemShortcuts>,
+    lock_keys: RefCell<BTreeSet<u16>>,
 }
 
 impl State {
-    fn modifiers_forwarded(&self, alt: bool, shift: bool) {
-        let mut guard = self.switcher.borrow_mut();
-        let Some(switcher) = &mut *guard else { return };
+    fn modifiers_forwarded(&self, current: Modifiers) {
+        let mut shortcuts = self.shortcuts.borrow_mut();
         if self.revoked.is_cancelled() || self.composing.get() {
             return;
         }
-        if switcher.forwarded == (alt, shift) {
-            if !alt
-                && !shift
-                && switcher.modifiers() == (false, false)
-                && !switcher
-                    .pending
-                    .iter()
-                    .any(|edge| matches!(edge, SwitchEvent::Tab(_)))
+        if shortcuts.forwarded == current {
+            if !current.modified() && !shortcuts.modifiers().modified() && !shortcuts.pending_key()
             {
-                switcher.pending.clear();
+                shortcuts.pending.clear();
             }
             return;
         }
-        switcher.forwarded = (alt, shift);
-        if let Some(index) = switcher
+        shortcuts.forwarded = current;
+        if let Some(index) = shortcuts
             .pending
             .iter()
-            .position(|edge| *edge == SwitchEvent::Modifiers(alt, shift))
+            .position(|edge| *edge == ShortcutEvent::Modifiers(current))
         {
-            // Some modifier notifications may be coalesced. Skip presses whose
-            // modifiers were never delivered, but always finish an owned hold.
-            if switcher
-                .pending
-                .drain(..=index)
-                .any(|edge| edge == SwitchEvent::Tab(false))
-                && switcher.remote_down
-            {
-                switcher.remote_down = false;
-                if !self.send_key(TAB_SCAN, false) {
+            // GPUI can coalesce modifier notifications. Skip shortcuts whose
+            // modifiers were never forwarded, while finishing every owned key.
+            for _ in 0..=index {
+                if let Some(ShortcutEvent::Key(scan, false)) = shortcuts.pending.pop_front()
+                    && shortcuts.remote_down.remove(&scan)
+                    && !self.send_key(scan, false)
+                {
                     return;
                 }
             }
         }
-        self.flush_tabs(switcher);
+        self.flush_shortcuts(&mut shortcuts);
     }
 
-    fn flush_tabs(&self, switcher: &mut TaskSwitch) {
-        while let Some(SwitchEvent::Tab(pressed)) = switcher.pending.front().copied() {
-            switcher.pending.pop_front();
-            if pressed || switcher.remote_down {
-                switcher.remote_down = pressed;
-                if !self.send_key(TAB_SCAN, pressed) {
-                    break;
-                }
+    fn flush_shortcuts(&self, shortcuts: &mut SystemShortcuts) {
+        while let Some(ShortcutEvent::Key(scan, pressed)) = shortcuts.pending.front().copied() {
+            shortcuts.pending.pop_front();
+            if pressed {
+                shortcuts.remote_down.insert(scan);
+            } else if !shortcuts.remote_down.remove(&scan) {
+                continue;
+            }
+            if !self.send_key(scan, pressed) {
+                break;
             }
         }
     }
 
-    fn reset_task_switch(&self) {
-        if let Some(switcher) = &mut *self.switcher.borrow_mut() {
-            // ReleaseAll has reset the remote. Consume the eventual break for
-            // a still-held Tab without delivering it to a different recipient.
-            *switcher = TaskSwitch {
-                discard_held: switcher.held || switcher.discard_held,
-                ..Default::default()
-            };
+    fn reset_system_shortcuts(&self) {
+        self.lock_keys.borrow_mut().clear();
+        let mut shortcuts = self.shortcuts.borrow_mut();
+        let mut discard_held = std::mem::take(&mut shortcuts.discard_held);
+        discard_held.append(&mut shortcuts.held);
+        // ReleaseAll cleared the remote. Consume breaks for keys still held
+        // locally without delivering them to a new recipient.
+        *shortcuts = SystemShortcuts {
+            discard_held,
+            ..Default::default()
+        };
+    }
+
+    fn lock_key(&self, scancode: u16, pressed: bool, already_down: bool) -> bool {
+        let mut held = self.lock_keys.borrow_mut();
+        if pressed {
+            if held.contains(&scancode) {
+                return true;
+            }
+            if already_down || self.composing.get() {
+                return false;
+            }
+            held.insert(scancode);
+        } else if !held.remove(&scancode) {
+            return false;
         }
+        drop(held);
+        self.send_key(scancode, pressed);
+        true
     }
 
     fn send_key(&self, scancode: u16, pressed: bool) -> bool {
@@ -210,12 +247,7 @@ impl State {
         true
     }
 
-    fn new(
-        hwnd: usize,
-        fullscreen: bool,
-        prompts: &PromptGate,
-        send: impl Fn(RdpCommand) -> bool + 'static,
-    ) -> Self {
+    fn new(hwnd: usize, prompts: &PromptGate, send: impl Fn(RdpCommand) -> bool + 'static) -> Self {
         Self {
             hwnd,
             send: Box::new(send),
@@ -226,7 +258,8 @@ impl State {
             interrupted: Cell::new(false),
             key_press_generation: Cell::new(0),
             chord: RefCell::default(),
-            switcher: RefCell::new(fullscreen.then(TaskSwitch::default)),
+            shortcuts: RefCell::default(),
+            lock_keys: RefCell::default(),
         }
     }
 
@@ -264,54 +297,57 @@ impl State {
         let Ok(mut chord) = self.chord.try_borrow_mut() else {
             return false;
         };
-        let Ok(mut switcher) = self.switcher.try_borrow_mut() else {
+        let Ok(mut shortcuts) = self.shortcuts.try_borrow_mut() else {
             return false;
         };
-        if let Some(switcher) = &mut *switcher {
-            if vk == TAB && switcher.discard_held {
-                switcher.discard_held = pressed;
-                return true;
+        // Use only physical make/break pairs of the system shortcut keys;
+        // pause, Unicode input, and extended keypad keys keep their normal route.
+        let shortcut_scancode = physical_scancode(vk, scan, extended);
+        if let Some(key) = shortcut_scancode
+            && shortcuts.discard_held.contains(&key)
+        {
+            if !pressed {
+                shortcuts.discard_held.remove(&key);
             }
-            if switcher.pending.len() >= 128 {
-                // Non-forwarded modifier history alone must never evict the
-                // capture (e.g. input methods that consume modifier messages).
-                if switcher.held
-                    || switcher
-                        .pending
-                        .iter()
-                        .any(|edge| matches!(edge, SwitchEvent::Tab(_)))
-                {
-                    self.revoke();
-                    return false;
-                }
-                switcher.pending.clear();
-                let (alt, shift) = switcher.modifiers();
-                if (alt, shift) != switcher.forwarded {
-                    switcher
-                        .pending
-                        .push_back(SwitchEvent::Modifiers(alt, shift));
-                }
+            return true;
+        }
+        if shortcuts.pending.len() >= 128 {
+            // Non-forwarded modifier history alone must never evict capture
+            // (e.g. input methods that consume modifier messages).
+            if !shortcuts.held.is_empty() || shortcuts.pending_key() {
+                self.revoke();
+                return false;
             }
-            if vk == TAB
-                && !extended
-                && scan == u32::from(TAB_SCAN)
-                && (switcher.held
-                    || (pressed
-                        && !self.composing.get()
-                        && !chord.logo_held()
-                        && !chord.owned.contains(&TAB_SCAN)
-                        && switcher.modifiers().0
-                        && !switcher.control()
-                        && (!switcher.pending.is_empty()
-                            || switcher.forwarded == switcher.modifiers())
-                        && !already_down()))
-            {
-                switcher.held = pressed;
-                switcher.pending.push_back(SwitchEvent::Tab(pressed));
-                self.interrupted.set(true);
-                self.flush_tabs(switcher);
-                return true;
+            shortcuts.pending.clear();
+            let current = shortcuts.modifiers();
+            if current != shortcuts.forwarded {
+                shortcuts
+                    .pending
+                    .push_back(ShortcutEvent::Modifiers(current));
             }
+        }
+        if let Some(key) = shortcut_scancode
+            && (shortcuts.held.contains(&key)
+                || (pressed
+                    && !self.composing.get()
+                    && !chord.logo_held()
+                    && !chord.owned.contains(&key)
+                    && shortcuts.reserved(vk, key)
+                    && (!shortcuts.pending.is_empty()
+                        || shortcuts.forwarded == shortcuts.modifiers())
+                    && !already_down()))
+        {
+            if pressed {
+                shortcuts.held.insert(key);
+            } else {
+                shortcuts.held.remove(&key);
+            }
+            shortcuts
+                .pending
+                .push_back(ShortcutEvent::Key(key, pressed));
+            self.interrupted.set(true);
+            self.flush_shortcuts(&mut shortcuts);
+            return true;
         }
         match chord.route(
             vk,
@@ -322,10 +358,8 @@ impl State {
             already_down,
         ) {
             Route::Local => {
-                if !self.composing.get()
-                    && let Some(switcher) = &mut *switcher
-                {
-                    switcher.observe_modifier(vk, pressed);
+                if !self.composing.get() {
+                    shortcuts.observe_modifier(vk, pressed);
                 }
                 false
             }
@@ -340,7 +374,7 @@ impl State {
 
 #[cfg(windows)]
 mod native {
-    use super::State;
+    use super::{State, physical_scancode};
     use crate::app::interaction::PromptGate;
     use anyhow::{Context as _, Result, ensure};
     use gpui::Window;
@@ -355,13 +389,17 @@ mod native {
         rc::Rc,
     };
     use windows_sys::Win32::{
-        Foundation::{LPARAM, LRESULT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::GetAsyncKeyState,
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, GetKeyboardState, VK_CAPITAL, VK_KANA, VK_NUMLOCK, VK_SCROLL,
+            },
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 CallNextHookEx, GetForegroundWindow, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
                 LLKHF_EXTENDED, LLKHF_UP, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+                WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_SYSKEYDOWN, WM_SYSKEYUP,
             },
         },
     };
@@ -371,32 +409,100 @@ mod native {
         static OWNER: RefCell<Option<Rc<State>>> = const { RefCell::new(None) };
     }
 
-    unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code == HC_ACTION as i32 && lparam != 0 {
-            let owner = OWNER
-                .try_with(|owner| owner.try_borrow().ok()?.clone())
-                .ok()
-                .flatten();
-            if let Some(owner) = owner
-                // SAFETY: only compare the foreground HWND. Read key data only
-                // while this guard owns the foreground RDP window.
-                && owner.active_in(unsafe { GetForegroundWindow() } as usize)
+    fn current_owner() -> Option<Rc<State>> {
+        OWNER
+            .try_with(|owner| owner.try_borrow().ok()?.clone())
+            .ok()
+            .flatten()
+    }
+
+    pub(in crate::app::input_capture) fn keyboard_locks() -> Option<rustrdp::KeyboardLocks> {
+        let mut keys = [0u8; 256];
+        // SAFETY: the current UI thread owns the input queue and the output has 256 entries.
+        (unsafe { GetKeyboardState(keys.as_mut_ptr()) } != 0).then(|| {
+            let on = |key: u16| keys[usize::from(key)] & 1 != 0;
+            rustrdp::KeyboardLocks {
+                scroll_lock: on(VK_SCROLL),
+                num_lock: on(VK_NUMLOCK),
+                caps_lock: on(VK_CAPITAL),
+                kana_lock: on(VK_KANA),
+            }
+        })
+    }
+
+    fn is_lock_key(vk: u16) -> bool {
+        matches!(vk, VK_CAPITAL | VK_NUMLOCK | VK_SCROLL | VK_KANA)
+    }
+
+    fn lock_scancode(vk: u16, lparam: LPARAM) -> Option<u16> {
+        if !is_lock_key(vk) {
+            return None;
+        }
+        // Windows marks Num Lock extended, but its RDP make code is plain 0x45.
+        let extended = lparam & (1 << 24) != 0 && vk != VK_NUMLOCK;
+        physical_scancode(vk as u8, ((lparam >> 16) & 0xff) as u32, extended)
+    }
+
+    unsafe extern "system" fn lock_message(
+        hwnd: HWND,
+        message: u32,
+        vk: WPARAM,
+        key: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        if message == WM_NCDESTROY {
+            if let Some(owner) = current_owner()
+                && Rc::as_ptr(&owner) as usize == id
             {
-                // SAFETY: for HC_ACTION lParam points to this hook's event.
-                let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-                if let Ok(vk) = u8::try_from(key.vkCode)
-                    && owner.route(
-                        vk,
-                        key.scanCode,
-                        key.flags & LLKHF_EXTENDED != 0,
-                        key.flags & LLKHF_UP == 0,
-                        // Windows has not updated the asynchronous key state for
-                        // this event yet. A previously delivered make stays local.
-                        || unsafe { GetAsyncKeyState(i32::from(vk)) } < 0,
-                    )
-                {
-                    return 1;
-                }
+                owner.revoke();
+            }
+            // SAFETY: this subclass is running on its live HWND's thread.
+            unsafe { RemoveWindowSubclass(hwnd, Some(lock_message), id) };
+        } else if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+            && let Some(scan) = u16::try_from(vk).ok().and_then(|vk| lock_scancode(vk, key))
+            && let Some(owner) = current_owner()
+            && Rc::as_ptr(&owner) as usize == id
+            && owner.active_in(unsafe { GetForegroundWindow() } as usize)
+            && owner.lock_key(
+                scan,
+                matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN),
+                key & (1 << 30) != 0,
+            )
+            // GPUI handles Caps Lock solely as a modifier notification. Keep
+            // its cached Caps Lock state current for subsequent text input.
+            && vk != usize::from(VK_CAPITAL)
+        {
+            return 0;
+        }
+        // SAFETY: forward all unowned messages unchanged through the window's subclass chain.
+        unsafe { DefSubclassProc(hwnd, message, vk, key) }
+    }
+
+    unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32
+            && lparam != 0
+            && let Some(owner) = current_owner()
+            // SAFETY: only compare the foreground HWND. Read key data only
+            // while this guard owns the foreground RDP window.
+            && owner.active_in(unsafe { GetForegroundWindow() } as usize)
+        {
+            // SAFETY: for HC_ACTION lParam points to this hook's event.
+            let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            if let Ok(vk) = u8::try_from(key.vkCode)
+                // Lock keys must reach the UI queue to update the host toggle state.
+                && !is_lock_key(u16::from(vk))
+                && owner.route(
+                    vk,
+                    key.scanCode,
+                    key.flags & LLKHF_EXTENDED != 0,
+                    key.flags & LLKHF_UP == 0,
+                    // Windows has not updated the asynchronous key state for
+                    // this event yet. A previously delivered make stays local.
+                    || unsafe { GetAsyncKeyState(i32::from(vk)) } < 0,
+                )
+            {
+                return 1;
             }
         }
         // SAFETY: the original hook arguments are valid. hhk is ignored.
@@ -429,12 +535,9 @@ mod native {
                 unavailable()
             );
             let sender = sender.clone();
-            let state = Rc::new(State::new(
-                hwnd,
-                window.is_fullscreen(),
-                prompts,
-                move |cmd| sender.try_send(cmd).is_ok(),
-            ));
+            let state = Rc::new(State::new(hwnd, prompts, move |cmd| {
+                sender.try_send(cmd).is_ok()
+            }));
             ensure!(
                 OWNER.with_borrow(Option::is_none),
                 Message::new(key::RDP_KEYBOARD_CAPTURE_ALREADY_REQUESTED)
@@ -447,6 +550,13 @@ mod native {
             };
             if hook.is_null() {
                 return Err(std::io::Error::last_os_error()).context(unavailable());
+            }
+            // GPUI omits raw lock-key edges. Dispatch them from the foreground HWND
+            // in queue order, after earlier modifier messages and the OS lock update.
+            let id = Rc::as_ptr(&state) as usize;
+            if unsafe { SetWindowSubclass(hwnd as HWND, Some(lock_message), id, 0) } == 0 {
+                unsafe { UnhookWindowsHookEx(hook) };
+                anyhow::bail!(unavailable());
             }
             OWNER.set(Some(state.clone()));
             Ok(Self { hook, state })
@@ -468,24 +578,16 @@ mod native {
 
         pub(in crate::app::input_capture) fn chord_keys_held(&self) -> bool {
             !self.state.chord.borrow().owned.is_empty()
-                || self
-                    .state
-                    .switcher
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|switcher| switcher.held)
+                || !self.state.shortcuts.borrow().held.is_empty()
+                || !self.state.lock_keys.borrow().is_empty()
         }
 
-        pub(in crate::app::input_capture) fn fullscreen(&self) -> bool {
-            self.state.switcher.borrow().is_some()
+        pub(in crate::app::input_capture) fn modifiers_forwarded(&self, current: gpui::Modifiers) {
+            self.state.modifiers_forwarded(current);
         }
 
-        pub(in crate::app::input_capture) fn modifiers_forwarded(&self, alt: bool, shift: bool) {
-            self.state.modifiers_forwarded(alt, shift);
-        }
-
-        pub(in crate::app::input_capture) fn reset_task_switch(&self) {
-            self.state.reset_task_switch();
+        pub(in crate::app::input_capture) fn reset_system_shortcuts(&self) {
+            self.state.reset_system_shortcuts();
         }
 
         pub(in crate::app::input_capture) fn take_gesture_interruption(&self) -> bool {
@@ -510,25 +612,114 @@ mod native {
             if !self.hook.is_null() {
                 self.state.revoked.cancel();
                 OWNER.set(None);
+                let id = Rc::as_ptr(&self.state) as usize;
                 // SAFETY: the handle belongs to this guard on this UI thread.
-                unsafe { UnhookWindowsHookEx(std::mem::replace(&mut self.hook, null_mut())) };
+                unsafe {
+                    RemoveWindowSubclass(self.state.hwnd as HWND, Some(lock_message), id);
+                    UnhookWindowsHookEx(std::mem::replace(&mut self.hook, null_mut()));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetKeyboardState, VK_PAUSE};
+
+        #[test]
+        fn snapshot_reads_toggle_bits_from_the_ui_queue() {
+            // SetKeyboardState affects only the calling thread's keyboard table.
+            // Give the test its own queue so no runner input state needs restoring.
+            std::thread::spawn(|| {
+                let mut keys = [0; 256];
+                assert_ne!(unsafe { GetKeyboardState(keys.as_mut_ptr()) }, 0);
+                for mask in 0u8..16 {
+                    for (index, key) in [VK_SCROLL, VK_NUMLOCK, VK_CAPITAL, VK_KANA]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let on = (mask >> index) & 1;
+                        keys[usize::from(key)] = if on == 1 { 1 } else { 0x80 };
+                    }
+                    assert_ne!(unsafe { SetKeyboardState(keys.as_ptr()) }, 0);
+                    assert_eq!(
+                        keyboard_locks(),
+                        Some(rustrdp::KeyboardLocks {
+                            scroll_lock: mask & 1 != 0,
+                            num_lock: mask & 2 != 0,
+                            caps_lock: mask & 4 != 0,
+                            kana_lock: mask & 8 != 0,
+                        })
+                    );
+                }
+            })
+            .join()
+            .unwrap();
+        }
+
+        #[test]
+        fn windows_lock_messages_use_rdp_scan_codes_and_leave_pause_to_its_own_handler() {
+            for (key, scan, expected) in [
+                (VK_NUMLOCK, 0x145, Some(0x45)),
+                (VK_PAUSE, 0x45, None),
+                (VK_SCROLL, 0x46, Some(0x46)),
+                (VK_CAPITAL, 0x3a, Some(0x3a)),
+                (VK_KANA, 0x70, Some(0x70)),
+                (VK_KANA, 0, None),
+            ] {
+                assert_eq!(lock_scancode(key, scan << 16), expected);
             }
         }
     }
 }
 #[cfg(windows)]
-pub(super) use native::Capture;
+pub(super) use native::{Capture, keyboard_locks};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn fullscreen_task_switch_waits_for_alt_and_shift_on_the_remote() {
+    fn captured_lock_keys_forward_one_physical_pair_without_toggling_on_repeats() {
+        let events = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let keys = events.clone();
+        let capture = State::new(1, &PromptGate::default(), move |cmd| {
+            if let RdpCommand::Key { scancode, pressed } = cmd {
+                keys.borrow_mut().push((scancode, pressed));
+            }
+            true
+        });
+        for scan in [0x3a, 0x45, 0x46, 0x70] {
+            assert!(!capture.lock_key(scan, true, true));
+            assert!(!capture.lock_key(scan, false, true));
+            assert!(capture.lock_key(scan, true, false));
+            assert!(capture.lock_key(scan, true, true));
+            assert!(capture.lock_key(scan, false, true));
+            assert!(!capture.lock_key(scan, false, true));
+            assert_eq!(*events.borrow(), [(scan, true), (scan, false)]);
+            events.borrow_mut().clear();
+        }
+        capture.composing.set(true);
+        assert!(!capture.lock_key(0x70, true, false));
+        assert!(events.borrow().is_empty());
+        capture.composing.set(false);
+        assert!(capture.lock_key(0x70, true, false));
+        capture.composing.set(true);
+        assert!(capture.lock_key(0x70, false, true));
+        capture.composing.set(false);
+        assert!(capture.lock_key(0x45, true, false));
+        capture.reset_system_shortcuts();
+        assert!(!capture.lock_key(0x45, true, true));
+        assert!(!capture.lock_key(0x45, false, true));
+    }
+
+    #[test]
+    fn captured_task_switch_waits_for_alt_and_shift_on_the_remote() {
         use std::rc::Rc;
         let delivered = Rc::new(RefCell::new(Vec::new()));
         let events = delivered.clone();
-        let capture = State::new(1, true, &PromptGate::default(), move |cmd| {
+        let capture = State::new(1, &PromptGate::default(), move |cmd| {
             if let RdpCommand::Key { scancode, pressed } = cmd {
                 events.borrow_mut().push((scancode, pressed));
             }
@@ -548,7 +739,7 @@ mod tests {
         assert!(delivered.borrow().is_empty());
         // An earlier mouse/key event may also sync the still-idle remote
         // modifiers before the queued keyboard messages reach the view.
-        capture.modifiers_forwarded(false, false);
+        capture.modifiers_forwarded(Modifiers::none());
         for (alt, shift, scancode, pressed) in [
             (true, false, 0x38, true),
             (true, true, 0x2a, true),
@@ -556,7 +747,11 @@ mod tests {
             (false, false, 0x38, false),
         ] {
             delivered.borrow_mut().push((scancode, pressed));
-            capture.modifiers_forwarded(alt, shift);
+            capture.modifiers_forwarded(Modifiers {
+                alt,
+                shift,
+                ..Default::default()
+            });
         }
         assert_eq!(
             *delivered.borrow(),
@@ -579,7 +774,7 @@ mod tests {
         use std::rc::Rc;
         let delivered = Rc::new(RefCell::new(Vec::new()));
         let events = delivered.clone();
-        let capture = State::new(1, true, &PromptGate::default(), move |cmd| {
+        let capture = State::new(1, &PromptGate::default(), move |cmd| {
             if let RdpCommand::Key { scancode, pressed } = cmd {
                 events.borrow_mut().push((scancode, pressed));
             }
@@ -593,7 +788,7 @@ mod tests {
         capture.composing.set(false);
         assert!(capture.active_in(1));
         assert!(!capture.route(0xa4, 0x38, false, true, || false));
-        capture.modifiers_forwarded(true, false);
+        capture.modifiers_forwarded(Modifiers::alt());
         assert!(capture.route(TAB, 0x0f, false, true, || false));
         assert_eq!(delivered.borrow().as_slice(), [(0x0f, true)]);
         assert!(!capture.route(0xa0, 0x2a, false, true, || false));
@@ -601,19 +796,14 @@ mod tests {
         assert!(!capture.route(0xa0, 0x2a, false, false, || true));
         assert!(!capture.route(0xa4, 0x38, false, false, || true));
         // GPUI reported Alt-up without ever forwarding Shift.
-        capture.modifiers_forwarded(false, false);
+        capture.modifiers_forwarded(Modifiers::none());
         assert_eq!(delivered.borrow().as_slice(), [(0x0f, true), (0x0f, false)]);
     }
 
     #[test]
-    fn windowed_capture_plain_tab_altgr_and_ctrl_alt_tab_stay_local() {
-        for (full, ctrl, alt) in [
-            (false, false, 0xa4),
-            (true, false, 0),
-            (true, true, 0xa4),
-            (true, true, RIGHT_ALT),
-        ] {
-            let capture = State::new(1, full, &PromptGate::default(), |_| {
+    fn plain_keys_and_altgr_stay_with_normal_input() {
+        for (ctrl, alt) in [(false, 0), (true, RIGHT_ALT)] {
+            let capture = State::new(1, &PromptGate::default(), |_| {
                 panic!("unexpected remote input")
             });
             if ctrl {
@@ -622,47 +812,99 @@ mod tests {
             if alt != 0 {
                 assert!(!capture.route(alt, 0x38, alt == RIGHT_ALT, true, || false));
             }
-            assert!(!capture.route(TAB, 0x0f, false, true, || false));
-            assert!(!capture.route(TAB, 0x0f, false, false, || true));
+            for (key, scan) in [(TAB, 0x0f), (0x1b, 0x01), (0x20, 0x39), (0x73, 0x3e)] {
+                assert!(!capture.route(key, scan, false, true, || false));
+                assert!(!capture.route(key, scan, false, false, || true));
+            }
         }
     }
 
     #[test]
-    fn release_all_discards_held_tab_until_its_break_and_clears_pending_modifiers() {
+    fn captured_system_shortcuts_stay_in_the_remote_desktop() {
+        for (ctrl, alt, shift, vk, scan) in [
+            (true, true, false, TAB, 0x0f),
+            (false, true, false, 0x1b, 0x01), // Alt+Esc switches windows
+            (true, false, false, 0x1b, 0x01), // Ctrl+Esc opens Start
+            (true, false, true, 0x1b, 0x01),  // Ctrl+Shift+Esc opens Task Manager
+            (false, true, false, 0x73, 0x3e), // Alt+F4 closes a window
+            (false, true, false, 0x20, 0x39), // Alt+Space opens the window menu
+        ] {
+            let delivered = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let events = delivered.clone();
+            let capture = State::new(1, &PromptGate::default(), move |cmd| {
+                if let RdpCommand::Key { scancode, pressed } = cmd {
+                    events.borrow_mut().push((scancode, pressed));
+                }
+                true
+            });
+            for (down, modifier, code) in
+                [(ctrl, 0xa2, 0x1d), (alt, 0xa4, 0x38), (shift, 0xa0, 0x2a)]
+            {
+                if down {
+                    assert!(!capture.route(modifier, code, false, true, || false));
+                }
+            }
+            assert!(
+                capture.route(vk, scan, false, true, || false),
+                "shortcut {vk:#x}"
+            );
+            assert!(capture.route(vk, scan, false, false, || true));
+            assert!(delivered.borrow().is_empty());
+            capture.modifiers_forwarded(Modifiers {
+                alt,
+                shift,
+                control: ctrl,
+                ..Default::default()
+            });
+            assert_eq!(
+                delivered.borrow().as_slice(),
+                [(scan as u16, true), (scan as u16, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn release_all_discards_each_held_shortcut_through_its_own_break() {
         let deliveries = std::rc::Rc::new(Cell::new(0));
         let count = deliveries.clone();
-        let capture = State::new(1, true, &PromptGate::default(), move |_| {
+        let capture = State::new(1, &PromptGate::default(), move |_| {
             count.set(count.get() + 1);
             true
         });
         assert!(!capture.route(0xa4, 0x38, false, true, || false));
         assert!(capture.route(TAB, 0x0f, false, true, || false));
-        capture.reset_task_switch();
-        capture.modifiers_forwarded(true, false);
+        assert!(capture.route(0x73, 0x3e, false, true, || false));
+        capture.reset_system_shortcuts();
+        capture.modifiers_forwarded(Modifiers::alt());
         assert!(capture.route(TAB, 0x0f, false, true, || true));
-        assert!(capture.route(TAB, 0x0f, false, false, || true));
+        // A layout or remapper may change the VK during a hold. Its physical
+        // break still belongs to the shortcut that consumed the make.
+        assert!(capture.route(0x41, 0x0f, false, false, || true));
         assert!(!capture.route(TAB, 0x0f, false, true, || false));
+        assert!(capture.route(0x73, 0x3e, false, true, || true));
+        assert!(capture.route(0x73, 0x3e, false, false, || true));
+        assert!(!capture.route(0x73, 0x3e, false, true, || false));
         assert_eq!(deliveries.get(), 0);
     }
 
     #[test]
     fn changing_from_win_to_alt_while_tab_is_held_keeps_tab_with_its_original_owner() {
-        let capture = State::new(1, true, &PromptGate::default(), |_| true);
+        let capture = State::new(1, &PromptGate::default(), |_| true);
         assert!(capture.route(LEFT_LOGO, 0, true, true, || false));
         assert!(capture.route(TAB, 0x0f, false, true, || false));
         assert!(capture.route(LEFT_LOGO, 0, true, false, || false));
         assert!(!capture.route(0xa4, 0x38, false, true, || false));
-        capture.modifiers_forwarded(true, false);
+        capture.modifiers_forwarded(Modifiers::alt());
         assert!(capture.route(TAB, 0x0f, false, true, || false));
         assert!(capture.route(TAB, 0x0f, false, false, || false));
         assert!(!capture.route(0xa4, 0x38, false, false, || true));
-        capture.modifiers_forwarded(false, false);
+        capture.modifiers_forwarded(Modifiers::none());
         assert!(!capture.route(TAB, 0x0f, false, true, || false));
     }
 
     #[test]
     fn windows_logo_capture_keeps_altgr_local_and_interrupts_the_release_gesture() {
-        let capture = State::new(1, false, &PromptGate::default(), |_| {
+        let capture = State::new(1, &PromptGate::default(), |_| {
             panic!("unexpected remote input")
         });
         for pressed in [true, false] {
@@ -679,7 +921,7 @@ mod tests {
             let prompts = PromptGate::default();
             let delivered = Rc::new(RefCell::new(Vec::new()));
             let events = delivered.clone();
-            let capture = State::new(1, false, &prompts, move |cmd| {
+            let capture = State::new(1, &prompts, move |cmd| {
                 let accepted = !matches!(cmd, RdpCommand::Key { scancode: 0x1e, .. });
                 events.borrow_mut().push(cmd);
                 accepted

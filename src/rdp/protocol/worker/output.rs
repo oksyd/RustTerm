@@ -11,6 +11,35 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         let mut outputs = std::collections::VecDeque::from(outputs);
         while let Some(output) = outputs.pop_front() {
             match output {
+                Event::KeyboardIndicators(locks) => {
+                    self.events
+                        .send(RdpEvent::KeyboardIndicators(locks))
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
+                Event::AutoReconnect(cookie) => {
+                    self.events
+                        .send(RdpEvent::ReconnectTicket(cookie.map(|cookie| {
+                            RdpReconnectTicket {
+                                cookie,
+                                config: Arc::new(self.config.clone()),
+                                fingerprint: self.sidebands.fingerprint().to_owned(),
+                            }
+                        })))
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
+                Event::TouchReady(ready) => {
+                    let channel = ready.then(CancellationToken::new);
+                    self.touch_channel = channel.clone().map(CancellationToken::drop_guard);
+                    self.events
+                        .send(RdpEvent::TouchReady {
+                            channel,
+                            pen: self.session.pen_ready(),
+                        })
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
                 Event::RemoteApp(event) => {
                     self.events
                         .send(RdpEvent::RemoteApp(event))
@@ -18,12 +47,13 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         .map_err(|_| RdpError::Disconnected)?;
                 }
                 Event::Capture(rustrdp::CaptureEvent::Open(request)) => {
-                    self.media.capture = None;
+                    let changing_format = self.media.capture.take().is_some();
                     match audio::Capture::new(
                         request,
                         self.media.microphone_enabled.clone(),
                         self.media.locked.clone(),
                         self.media.capture_transmission.clone(),
+                        changing_format,
                     ) {
                         Ok(worker) => self.media.capture = Some(worker),
                         Err(error) => {
@@ -75,6 +105,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         .map_err(|_| RdpError::Connection)??;
                 }
                 Event::Deactivated => {
+                    self.input_worker.desktop_deactivated();
+                    // The same MCS packet can also finish the next activation.
+                    self.activation_deadline
+                        .get_or_insert_with(|| Instant::now() + self.duration);
                     self.graphics
                         .presentation
                         .lock()

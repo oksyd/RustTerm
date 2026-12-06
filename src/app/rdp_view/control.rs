@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::input_capture::{CaptureStatus, InputCapture};
 use rustterm::i18n::messages as i18n_key;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 pub(super) enum KeyboardControl {
@@ -17,6 +18,47 @@ pub(super) enum KeyboardControl {
 pub(super) enum ResumeControl {
     Exclusive,
     Limited(Message),
+}
+
+enum ControlWake {
+    Revoked(tokio_util::sync::CancellationToken),
+    #[cfg(target_os = "linux")]
+    X11(watch::Receiver<Option<rustrdp::KeyboardLocks>>),
+    #[cfg(target_os = "linux")]
+    Wayland,
+}
+
+impl ControlWake {
+    fn for_view(view: &RdpView) -> Option<Self> {
+        if let KeyboardControl::Pending { capture, .. } | KeyboardControl::Active(capture) =
+            &view.control
+            && let Some(revoked) = capture.revocation_signal()
+        {
+            return Some(Self::Revoked(revoked));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let lease = view.keyboard.observer.as_ref();
+            if let Some(changes) = lease.and_then(|lease| lease.subscribe()) {
+                return Some(Self::X11(changes));
+            }
+            if view.has_native_capture() || lease.is_some_and(|lease| lease.needs_dispatch()) {
+                return Some(Self::Wayland);
+            }
+        }
+        None
+    }
+
+    async fn wait(&mut self, _executor: &gpui::BackgroundExecutor) -> bool {
+        match self {
+            Self::Revoked(signal) => signal.cancelled().await,
+            #[cfg(target_os = "linux")]
+            Self::X11(changes) => return changes.changed().await.is_ok(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland => _executor.timer(Duration::from_millis(50)).await,
+        }
+        true
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -50,14 +92,13 @@ impl RdpView {
             && self
                 .toolbar_position
                 .visible_controls_contain(event.position);
-        // Fullscreen controls decide when to release or resume remote input.
-        // The pin and the drag handle must work even above a letterboxed desktop.
         if on_bar
             || (!self.fullscreen
                 && self
                     .menu_anchors
                     .iter()
                     .flatten()
+                    .chain(self.windowed_fullscreen_button.iter())
                     .any(|bounds| !bounds.is_empty() && bounds.contains(&event.position)))
         {
             return event.button == gpui::MouseButton::Left;
@@ -82,6 +123,7 @@ impl RdpView {
     }
 
     pub(super) fn drop_control(&mut self) {
+        self.keyboard.release();
         self.toolbar_position.release();
         self.cursor.suspend_native();
         self.control = KeyboardControl::Released;
@@ -204,6 +246,11 @@ impl RdpView {
         self.physical_modifiers = window.modifiers();
         self.release_gesture.reset();
         self.notice = None;
+        self.keyboard.acquire(&self.window_state, window);
+        // Queue the snapshot before the Windows native hook can forward a key.
+        if !self.begin_keyboard_sync(window, cx) {
+            return;
+        }
         let Some(sender) = &self.sender else {
             return;
         };
@@ -225,23 +272,14 @@ impl RdpView {
         self.update_release_gate();
         cx.emit(PaneEvent::Activity);
         cx.notify();
-        let KeyboardControl::Pending { capture, .. } = &self.control else {
-            return;
-        };
-        let revoked = capture.revocation_signal();
         if !self.poll_control(window, cx) {
             return;
         }
+        let Some(mut wake) = ControlWake::for_view(self) else {
+            return;
+        };
         self.capture_task = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                match &revoked {
-                    Some(signal) => signal.cancelled().await,
-                    None => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(50))
-                            .await
-                    }
-                }
+            while wake.wait(cx.background_executor()).await {
                 let keep = cx
                     .update(|window, cx| this.update(cx, |this, cx| this.poll_control(window, cx)));
                 if !matches!(keep, Ok(Ok(true))) {
@@ -256,9 +294,13 @@ impl RdpView {
             self.release_control(cx);
             return false;
         }
+        if self.remote_input_enabled() {
+            self.refresh_keyboard_locks(window, cx);
+        }
         let (previous, capture) = match &mut self.control {
             KeyboardControl::Pending { capture, .. } => (CaptureStatus::Pending, capture),
             KeyboardControl::Active(capture) => (CaptureStatus::Active, capture),
+            KeyboardControl::Limited(_) => return ControlWake::for_view(self).is_some(),
             _ => return false,
         };
         let status = capture.poll_status();
@@ -278,7 +320,7 @@ impl RdpView {
             }
             (_, CaptureStatus::Denied) => {
                 self.capture_denied(previous, cx);
-                return false;
+                return self.remote_input_enabled() && ControlWake::for_view(self).is_some();
             }
             _ => {}
         }
@@ -286,18 +328,14 @@ impl RdpView {
     }
 
     fn capture_denied(&mut self, previous: CaptureStatus, cx: &mut Context<Self>) {
-        if previous == CaptureStatus::Pending && self.remote_input_enabled() {
-            // Only ordinary input could have been sent while resuming. Let the
-            // physical key/button releases finish it after the guard is dropped.
-            self.capture_task = None;
-        } else {
-            self.drop_control();
-        }
         if previous == CaptureStatus::Active {
+            self.drop_control();
             self.notice = Some(
                 i18n_key::RDP_THE_DESKTOP_RELEASED_KEYBOARD_CONTROL_CLICK_THE_REMOTE_DESKTOP_TO,
             );
         } else {
+            // Ordinary input may already be live while resuming. Preserve its
+            // matching releases and keep observing host locks in limited mode.
             self.control = KeyboardControl::Limited(Message::new(
                 i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
             ));
@@ -327,13 +365,7 @@ impl RdpView {
                 ui::colors().warning,
             ),
             KeyboardControl::Active(_) => (
-                if cfg!(windows) && self.fullscreen {
-                    i18n_key::RDP_WINDOWS_FULLSCREEN_CONTROL_STATUS
-                } else if cfg!(windows) {
-                    i18n_key::RDP_WINDOWS_LOGO_CONTROL_STATUS
-                } else {
-                    i18n_key::RDP_CONTROLLING_REMOTE_DESKTOP_CTRL_ALT_RELEASES
-                },
+                i18n_key::RDP_CONTROLLING_REMOTE_DESKTOP_CTRL_ALT_RELEASES,
                 ui::colors().accent,
             ),
             KeyboardControl::Limited(_) => (

@@ -411,7 +411,7 @@ fn ready(
         startup_tunnels: Default::default(),
         last_rejection: None,
         startup_audio: Vec::new(),
-        startup_files: Vec::new(),
+        startup_events: Vec::new(),
         frame_snapshot: FrameSnapshot::with_audit(true).with_separate_pointer(true),
         completed_frame: None,
     }
@@ -421,6 +421,9 @@ fn redirection(
     pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
 ) -> RedirectionState {
     RedirectionState {
+        reconnect: None,
+        physical_layout: None,
+        local_devices: Default::default(),
         tunnel: None,
         display_updates: watch::channel(true).1,
         pointer,
@@ -591,7 +594,7 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
             tokio_util::bytes::Bytes::from(rustrdp::multitransport::data_pdu(&next_frame).unwrap());
         ready.startup_tunnels.push_back((tunnel, pending.clone()));
         let (_source, mut commands) = commands::channel(16, 65536);
-        let (events, _received) = mpsc::channel(16);
+        let (events, mut received) = mpsc::channel(16);
         let (frames, displayed) = watch::channel(None);
         let (_presented_sender, mut presented) = watch::channel(None);
         let (pointer, _) = watch::channel(None);
@@ -603,7 +606,13 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
             frame_sequence: &mut sequence,
             redirection: redirection(pointer),
         };
+        let locks = rustrdp::KeyboardLocks {
+            caps_lock: true,
+            ..Default::default()
+        };
+        ready.startup_events.push(Event::KeyboardIndicators(locks));
         let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
+        assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
         let mut budget = InteractionBudget::new();
         let Some(Incoming::Outputs(outgoing)) = worker.next(&mut budget).await.unwrap() else {
             panic!(
@@ -611,10 +620,13 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
             );
         };
         assert!(
-            matches!(&outgoing[..], [Event::Send(packet)] if packet.ends_with(&expected_ack(1, 1))),
+            matches!(&outgoing[..], [Event::Send(packet), Event::KeyboardIndicators(_)] if packet.ends_with(&expected_ack(1, 1))),
             "missing startup GFX ACK (GFX first: {gfx_first})"
         );
         worker.output(outgoing, None, None, false).await.unwrap();
+        assert!(
+            matches!(received.try_recv(), Ok(RdpEvent::KeyboardIndicators(state)) if state == locks)
+        );
         let mut peer = Framed::new(&mut peer);
         assert!(
             timeout(Duration::from_secs(2), peer.read_pdu())
@@ -689,6 +701,12 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
                 );
             }
         }
+        assert!(matches!(
+            received.try_recv(),
+            Ok(RdpEvent::KeyboardSyncRequired)
+        ));
+        worker.activation().await.unwrap();
+        assert!(received.try_recv().is_err());
         // A pending image from the preceding activation was discarded. The
         // identical pixels received during reactivation must still be deliverable.
         assert!(
@@ -1049,6 +1067,9 @@ async fn an_unclaimed_desktop_slot_shows_the_last_complete_frame_without_another
         presented: &mut presented,
         frame_sequence: &mut sequence,
         redirection: RedirectionState {
+            reconnect: None,
+            physical_layout: None,
+            local_devices: Default::default(),
             presentation: renderer.control.presentation.clone(),
             ..redirection(watch::channel(None).0)
         },
@@ -1062,16 +1083,21 @@ async fn an_unclaimed_desktop_slot_shows_the_last_complete_frame_without_another
     notifications.changed().await.unwrap();
     let slot = notifications.borrow().as_ref().unwrap().sequence;
     worker.process_packet(packet(2, 99), None).await.unwrap();
+    // The second output has already awaited changed(). Its first draw must
+    // claim the same snapshot the main output will paint, even if a newer RDP
+    // packet arrives before the main output enters its own paint callback.
+    let auxiliary = RdpFrame::current_for_presentation(&mut notifications, &renderer).unwrap();
+    worker.process_packet(packet(3, 77), None).await.unwrap();
     let current = RdpFrame::take_latest(&mut displayed, Some(&renderer)).unwrap();
+    assert!(Arc::ptr_eq(&current, &auxiliary));
     assert_eq!(
         current.tiles[0].pixels[0], 99,
         "new pixels must reach the pending draw"
     );
     assert_eq!(current.sequence, slot);
     assert_eq!(current.acknowledgement.as_ref().unwrap().frame_id(), 2);
-    assert_eq!(worker.performance.acknowledged_frames, 2);
+    assert_eq!(worker.performance.acknowledged_frames, 3);
     assert!(!notifications.has_changed().unwrap(), "one redraw per slot");
-    worker.process_packet(packet(3, 77), None).await.unwrap();
     assert!(RdpFrame::take_latest(&mut displayed, Some(&renderer)).is_none());
     assert_eq!(displayed.borrow().as_ref().unwrap().tiles[0].pixels[0], 99);
     assert!(worker.graphics.completed.is_some());
@@ -1148,6 +1174,9 @@ async fn hidden_desktops_remote_apps_and_legacy_receipts_keep_the_published_fram
             presented: &mut presented,
             frame_sequence: &mut sequence,
             redirection: RedirectionState {
+                reconnect: None,
+                physical_layout: None,
+                local_devices: Default::default(),
                 presentation: renderer.control.presentation.clone(),
                 ..redirection(watch::channel(None).0)
             },
@@ -1710,6 +1739,9 @@ async fn hidden_desktop_finishes_in_flight_graphics_and_resumes_the_current_outp
         presented: &mut presented,
         frame_sequence: &mut sequence,
         redirection: RedirectionState {
+            reconnect: None,
+            physical_layout: None,
+            local_devices: Default::default(),
             display_updates,
             ..redirection(pointer)
         },
@@ -2019,4 +2051,252 @@ async fn desktop_input_reaches_the_wire_without_waking_the_graphics_worker() {
     assert!(worker.desktop_activity.deadline().unwrap() > Instant::now());
     assert_eq!(worker.session.graphics().pointer().position, (12, 20));
     worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_ticket_is_returned_only_to_the_original_verified_endpoint_and_account() {
+    let session = crate::rdp::input_worker::test_session();
+    let (socket, _peer) = tokio::io::duplex(65536);
+    let (_source, mut commands) = commands::channel(8, 4096);
+    let (events, mut received) = mpsc::channel(16);
+    let (frames, _) = watch::channel(None);
+    let (_, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let mut desktop = ready(session, socket);
+    desktop.config.username = "first".into();
+    desktop.config.host = "offline.test".into();
+    desktop.sidebands = Sidebands::new(
+        None,
+        "offline.test".into(),
+        "original-cert".into(),
+        Duration::from_secs(2),
+    );
+    let config = desktop.config.clone();
+    let mut worker = Worker::start(desktop, &mut commands, frontend)
+        .await
+        .unwrap();
+    assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
+    // MCS Send Data Indication on the fixture's global channel, Save Session
+    // Info / INFOTYPE_LOGON_EXTENDED_INFO containing ARC_SC_PRIVATE_PACKET.
+    let mut pdu = vec![
+        3, 0, 2, 0x85, 2, 0xf0, 0x80, 0x68, 0, 1, 3, 0xeb, 0x70, 0x82, 0x76, 0x76, 2, 0x17, 0,
+        0xea, 3, 1, 0, 0, 0, 0, 1, 0x68, 2, 38, 0, 0, 0, 3, 0, 0, 0, 0x60, 2, 1, 0, 0, 0, 28, 0, 0,
+        0, 28, 0, 0, 0, 1, 0, 0, 0, 42, 0, 0, 0,
+    ];
+    pdu.extend_from_slice(&[0x55; 16]);
+    pdu.extend_from_slice(&[0; 570]);
+    let outputs = worker.session.process(&pdu).unwrap();
+    worker.output(outputs, None, None, true).await.unwrap();
+    let Ok(RdpEvent::ReconnectTicket(Some(ticket))) = received.try_recv() else {
+        panic!("expected session ticket")
+    };
+    assert!(ticket.clone().for_peer(&config, "new-cert").is_none());
+    for change in [
+        RdpConfig {
+            username: "other".into(),
+            ..config.clone()
+        },
+        RdpConfig {
+            host: "other.test".into(),
+            ..config.clone()
+        },
+        RdpConfig {
+            port: 3390,
+            ..config.clone()
+        },
+    ] {
+        assert!(ticket.clone().for_peer(&change, "original-cert").is_none());
+    }
+    assert!(ticket.for_peer(&config, "original-cert").is_some());
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digitizer_frames_and_release_barriers_reach_the_negotiated_wire_in_order() {
+    use rustrdp::{TouchContact, TouchFrame, TouchPhase};
+    let session = crate::rdp::input_worker::test_session();
+    let (socket, peer) = tokio::io::duplex(65536);
+    let mut peer = Framed::new(peer);
+    // One contact fits, two contacts in a single frame will trigger queue recovery.
+    let (sender, mut commands) = commands::channel(8, size_of::<TouchContact>());
+    let (events, mut received) = mpsc::channel(16);
+    let (frames, _displayed) = watch::channel(None);
+    let (presented_tx, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
+    let (finished, completion) = oneshot::channel();
+    let run = async {
+        let result = worker.run().await;
+        let _ = finished.send(());
+        worker.input_worker.finish(&mut commands).await.unwrap();
+        assert!(matches!(result, Ok(None)));
+    };
+    let drive = async {
+        for (payload, prefix) in [
+            (&[0x50, 0, 1, 0][..], &[0x50, 0, 1, 0][..]),
+            (
+                b"\x10\x07Microsoft::Windows::RDS::Input\0",
+                &[0x10, 7, 0, 0, 0, 0],
+            ),
+            (&[0x30, 7, 1, 0, 10, 0, 0, 0, 0, 0, 2, 0], &[0x30, 7, 2, 0]),
+        ] {
+            peer.write(&dynamic_packet(payload)).await.unwrap();
+            let response = peer.read_pdu().await.unwrap();
+            // TPKT, MCS SendDataRequest with one-byte PER length, static channel header.
+            assert_eq!(response[10..12], 1005u16.to_be_bytes());
+            assert!(
+                response[22..].starts_with(prefix),
+                "unexpected DVC response: {response:?}"
+            );
+        }
+        let Some(RdpEvent::TouchReady {
+            channel: Some(first),
+            pen: true,
+        }) = received.recv().await
+        else {
+            panic!("expected negotiated touch availability");
+        };
+        let send = |command| sender.try_send(QueuedCommand::new(command, None), None);
+        let finger = |id, x, phase| TouchContact {
+            id,
+            x,
+            y: 9,
+            phase,
+            attributes: Default::default(),
+        };
+        let touch = |channel: &CancellationToken, contacts| RdpCommand::Touch {
+            frame: TouchFrame {
+                captured_at: std::time::Instant::now(),
+                contacts,
+            },
+            channel: channel.clone(),
+        };
+        async fn check_touch(peer: &mut Framed<tokio::io::DuplexStream>, x: u8, flags: u8) {
+            let packet = peer.read_pdu().await.unwrap();
+            assert_eq!(packet[10..12], 1005u16.to_be_bytes());
+            assert_eq!(packet[22..26], [0x30, 7, 3, 0]);
+            assert!(
+                packet.ends_with(&[0, 0, x, 9, flags]),
+                "unexpected contact: {packet:?}"
+            );
+        }
+        let pen = |phase| RdpCommand::Pen {
+            channel: first.clone(),
+            frame: rustrdp::PenFrame {
+                captured_at: std::time::Instant::now(),
+                x: 5,
+                y: 6,
+                phase,
+                attributes: rustrdp::PenAttributes {
+                    pressure: Some(512),
+                    ..Default::default()
+                },
+            },
+        };
+        send(pen(rustrdp::PenPhase::Hover)).unwrap();
+        send(pen(rustrdp::PenPhase::Down)).unwrap();
+        send(RdpCommand::ReleaseAll).unwrap();
+        for flags in [0x0a, 0x19, 0x24] {
+            let packet = peer.read_pdu().await.unwrap();
+            assert_eq!(&packet[22..26], &[0x30, 7, 8, 0]);
+            assert!(packet.ends_with(&[0, 3, 5, 6, flags, 0, 0x42, 0]));
+        }
+        for overflow in [false, true] {
+            send(touch(&first, vec![finger(0, 11, TouchPhase::Down)])).unwrap();
+            check_touch(&mut peer, 11, 0x19).await;
+            send(touch(&first, vec![finger(0, 12, TouchPhase::Update)])).unwrap();
+            check_touch(&mut peer, 12, 0x1a).await;
+            if overflow {
+                assert_eq!(
+                    send(touch(
+                        &first,
+                        vec![
+                            finger(0, 12, TouchPhase::Update),
+                            finger(1, 14, TouchPhase::Down)
+                        ]
+                    )),
+                    Err(commands::SendError::Full)
+                );
+            } else {
+                send(RdpCommand::ReleaseAll).unwrap();
+            }
+            check_touch(&mut peer, 12, 0x24).await;
+        }
+        // An extra native finger exceeds this digitizer's advertised capacity.
+        // It must release the previous finger so the next gesture starts cleanly.
+        send(touch(&first, vec![finger(0, 12, TouchPhase::Down)])).unwrap();
+        check_touch(&mut peer, 12, 0x19).await;
+        send(touch(&first, vec![finger(1, 14, TouchPhase::Down)])).unwrap();
+        check_touch(&mut peer, 12, 0x24).await;
+        peer.write(&dynamic_packet(&[0x30, 7, 4, 0, 6, 0, 0, 0]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            received.recv().await,
+            Some(RdpEvent::TouchReady { channel: None, .. })
+        ));
+        assert!(first.is_cancelled());
+        peer.write(&dynamic_packet(&[0x30, 7, 5, 0, 6, 0, 0, 0]))
+            .await
+            .unwrap();
+        let Some(RdpEvent::TouchReady {
+            channel: Some(current),
+            ..
+        }) = received.recv().await
+        else {
+            panic!("expected fresh touch availability after resume");
+        };
+        send(touch(&first, vec![finger(0, 15, TouchPhase::Down)])).unwrap();
+        let mut reference = crate::rdp::input_worker::test_session();
+        for (command, input) in [
+            (
+                RdpCommand::Pointer { x: 17, y: 20 },
+                Input::Pointer { x: 17, y: 20 },
+            ),
+            (
+                RdpCommand::Key {
+                    scancode: 0x1e,
+                    pressed: true,
+                },
+                Input::Key {
+                    scancode: 0x1e,
+                    pressed: true,
+                },
+            ),
+        ] {
+            send(command).unwrap();
+            let packet = peer.read_pdu().await.unwrap();
+            assert!(
+                matches!(reference.input(input).unwrap().as_slice(), [Event::Send(bytes), ..] if bytes[..] == packet[..])
+            );
+        }
+        send(touch(&current, vec![finger(0, 18, TouchPhase::Down)])).unwrap();
+        check_touch(&mut peer, 18, 0x19).await;
+        send(touch(&current, vec![finger(0, 18, TouchPhase::Up)])).unwrap();
+        check_touch(&mut peer, 18, 0x04).await;
+        drop(presented_tx);
+        completion.await.unwrap();
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(run, drive);
+    })
+    .await
+    .unwrap();
 }

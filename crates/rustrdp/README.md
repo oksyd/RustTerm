@@ -8,7 +8,7 @@ A Sans-I/O RDP client protocol library. Applications provide networking, verifie
 TLS authentication (CredSSP or RDSTLS handoffs), rendering and operating-system integration.
 
 Default builds use only the standard library. Optional features add CAL exchange
-(`licensing`), the graphics pipeline (`graphics`) and AAC/ADPCM audio (`audio-codecs`).
+(`licensing`), session recovery (`auto-reconnect`), the graphics pipeline (`graphics`) and AAC/ADPCM audio (`audio-codecs`).
 
 ## Protocol coverage
 
@@ -20,10 +20,10 @@ permitted on the connection. Unsupported extensions must stay unadvertised.
 | --- | --- |
 | Connection | NLA/HYBRID_EX and explicit RDSTLS negotiation; GCC, MCS channel joins, licensing completion, activation and reactivation. The caller supplies verified TLS and authentication. |
 | Desktop settings | Color depth, desktop scale, monitor layout, font smoothing, independent audio playback and microphone flags. Extended Info uses an unnamed UTC time zone; local time-zone redirection is not implemented. |
-| Session | Coalesced Share PDUs, startup status/error notifications, fast-path fragmentation, disconnects and frame acknowledgements. Packet errors terminate the state machine. |
+| Session | Coalesced Share PDUs, startup status/error notifications, fast-path fragmentation, disconnects and frame acknowledgements. Optional automatic reconnection uses a volatile cookie bound to the authenticated session. |
 | Bitmap graphics | Raw 8/15/16/24/32-bit, interleaved RLE, planar, NSCodec, palettes, surface commands and pointers. NSCodec and lossy planar modes are opt-in. |
-| Graphics pipeline | RemoteFX, Progressive, ClearCodec, planar, alpha, AVC420 and AVC444/v2; surface copies, bitmap cache, reset and output mapping. AVC follows the confirmed version and flags. Scaled mapping and RemoteApp window mapping are not advertised. |
-| Input | Fast/slow-path scancodes, Unicode, mouse buttons and wheels, with capability checks and release of tracked keys/buttons. Local lock-key synchronization and server IME/LED integration are not implemented. |
+| Graphics pipeline | RemoteFX, Progressive, ClearCodec, planar, alpha, AVC420 and AVC444/v2; surface copies, bitmap cache, reset and output mapping. AVC follows the confirmed version and flags. Callers may provide a platform H.264 decoder; OpenH264 handles unsupported devices and formats. Scaled mapping and RemoteApp window mapping are not advertised. |
+| Input | Fast/slow-path scancodes, Unicode, mouse buttons and wheels, with capability checks and release of tracked keys/buttons. Hosts can synchronize Caps, Num, Scroll and Kana Lock on focus and receive server keyboard indicator updates. MS-RDPEI sends native multitouch frames and negotiates version 2.0 for single-pen hover, tip contact, buttons, pressure, twist and tilt. Server IME integration remains unsupported. |
 | Virtual channels | Bounded static-channel reassembly and dynamic-channel versions 1/2. When `drdynvc` is negotiated, the client accepts one ECHO channel opened over TCP or reliable UDP for server-initiated network probes (MS-RDPEECO). Unsupported listeners are declined. Dynamic-channel version 3 compression is not negotiated. |
 | RemoteApp | Standard RAIL handshake, application execution, launch results, window/desktop orders, focus, system commands and local move/resize messages. The caller owns native windows and input. Enhanced RemoteApp/GFX window mapping and notification-area integration are not implemented. |
 | Clipboard | Unicode text, image/HTML formats, file streaming and locking, subject to caller policy and peer capabilities. |
@@ -34,8 +34,8 @@ permitted on the connection. Unsupported extensions must stay unadvertised.
 
 Server-redirection payloads are exposed to the caller for authenticated handoffs.
 RustTerm currently follows same-endpoint RDSTLS handoffs; general connection-broker
-redirection is not implemented. Gateway, Enhanced RemoteApp, GDI drawing orders, Standard
-RDP Security and automatic reconnect cookies are also outside the current scope.
+redirection is not implemented. Gateway, Enhanced RemoteApp, GDI drawing orders and Standard
+RDP Security are also outside the current scope.
 
 ## Verification
 

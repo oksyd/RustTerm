@@ -1,0 +1,198 @@
+//! Observe the native keyboard independently of shortcut-inhibitor permission.
+use super::wayland;
+use gpui::Window;
+use rustrdp::KeyboardLocks;
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
+use tokio::sync::watch;
+use xkbcommon::xkb;
+
+mod x11;
+
+pub(super) const INDICATOR_NAMES: [&str; 4] = [
+    xkb::LED_NAME_SCROLL,
+    xkb::LED_NAME_NUM,
+    xkb::LED_NAME_CAPS,
+    "Kana",
+];
+
+pub(super) fn from_indicators(
+    [scroll_lock, num_lock, caps_lock, kana_lock]: [bool; 4],
+) -> KeyboardLocks {
+    KeyboardLocks {
+        scroll_lock,
+        num_lock,
+        caps_lock,
+        kana_lock,
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Source(Rc<RefCell<Shared>>);
+
+#[derive(Default)]
+struct Shared {
+    backend: Option<Backend>,
+    owner: Weak<()>,
+}
+
+enum Backend {
+    Wayland(Box<wayland::Capture>),
+    X11(Option<x11::Observer>),
+    Unavailable,
+}
+
+impl Backend {
+    fn for_window(window: &Window) -> Self {
+        // GPUI synthetic test windows have no native handles.
+        if cfg!(test) {
+            return Self::Unavailable;
+        }
+        match gpui::guess_compositor() {
+            "Wayland" => wayland::Capture::observe_locks(window)
+                .map(|source| Self::Wayland(Box::new(source)))
+                .unwrap_or(Self::Unavailable),
+            "X11" => Self::X11(None),
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn set_active(&mut self, active: bool) {
+        match self {
+            Self::Wayland(source) => source.set_observing_locks(active),
+            Self::X11(source) if active && source.is_none() => *source = x11::Observer::new(),
+            Self::X11(source) if !active => *source = None,
+            _ => {}
+        }
+    }
+}
+
+impl Source {
+    pub(crate) fn acquire(&self, window: &Window) -> Lease {
+        self.lease(|| Backend::for_window(window))
+    }
+
+    fn lease(&self, open: impl FnOnce() -> Backend) -> Lease {
+        let token = Rc::new(());
+        let mut shared = self.0.borrow_mut();
+        shared.backend.get_or_insert_with(open).set_active(true);
+        shared.owner = Rc::downgrade(&token);
+        Lease {
+            source: self.clone(),
+            token,
+        }
+    }
+}
+
+enum Updates {
+    Dispatch,
+    Watch,
+}
+
+pub(crate) struct Lease {
+    source: Source,
+    token: Rc<()>,
+}
+
+impl Lease {
+    fn owns(&self, shared: &Shared) -> bool {
+        shared.owner.ptr_eq(&Rc::downgrade(&self.token))
+    }
+
+    fn updates(&self) -> Option<Updates> {
+        let shared = self.source.0.borrow();
+        if !self.owns(&shared) {
+            return None;
+        }
+        match shared.backend.as_ref()? {
+            Backend::Wayland(source) if source.needs_lock_dispatch() => Some(Updates::Dispatch),
+            Backend::X11(Some(source)) if source.is_running() => Some(Updates::Watch),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn needs_dispatch(&self) -> bool {
+        matches!(self.updates(), Some(Updates::Dispatch))
+    }
+
+    pub(crate) fn can_observe(&self) -> bool {
+        self.updates().is_some()
+    }
+
+    pub(crate) fn subscribe(&self) -> Option<watch::Receiver<Option<KeyboardLocks>>> {
+        let shared = self.source.0.borrow();
+        if self.owns(&shared)
+            && let Some(Backend::X11(Some(source))) = &shared.backend
+        {
+            return Some(source.subscribe());
+        }
+        None
+    }
+
+    pub(crate) fn snapshot(&mut self) -> Option<KeyboardLocks> {
+        let mut shared = self.source.0.borrow_mut();
+        if !self.owns(&shared) {
+            return None;
+        }
+        match shared.backend.as_mut()? {
+            Backend::Wayland(source) => source.keyboard_locks(),
+            Backend::X11(Some(source)) => source.snapshot(),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut shared = self.source.0.borrow_mut();
+        if self.owns(&shared)
+            && let Some(source) = &mut shared.backend
+        {
+            source.set_active(false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_keyboard_source_needs_no_timer() {
+        let source = Source::default();
+        let lease = source.lease(|| Backend::Unavailable);
+        assert!(!lease.needs_dispatch());
+        assert!(!lease.can_observe());
+    }
+
+    #[test]
+    fn switching_panes_transfers_the_existing_observer_and_only_its_current_owner_can_suspend_it() {
+        let source = Source::default();
+        let locks = KeyboardLocks {
+            num_lock: true,
+            ..Default::default()
+        };
+        let (observer, sender) = x11::Observer::for_test(locks);
+        let mut first = source.lease(|| Backend::X11(Some(observer)));
+        assert!(first.can_observe());
+        assert_eq!(first.snapshot(), Some(locks));
+        let mut second = source.lease(|| panic!("a second native observer was opened"));
+        assert_eq!(first.snapshot(), None);
+        assert!(first.subscribe().is_none());
+        assert!(!first.can_observe());
+        drop(first);
+        assert_eq!(second.snapshot(), Some(locks));
+        assert!(second.subscribe().is_some());
+        assert!(!second.needs_dispatch());
+        assert!(second.can_observe());
+        drop(sender);
+        assert!(!second.can_observe());
+        drop(second);
+        assert!(matches!(
+            source.0.borrow().backend,
+            Some(Backend::X11(None))
+        ));
+    }
+}

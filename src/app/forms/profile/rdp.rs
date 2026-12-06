@@ -39,6 +39,7 @@ enum DisplayMode {
     FollowWindow,
     Fixed,
     VirtualMonitors,
+    LocalMonitors,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,8 @@ impl RdpFormState {
     fn display_mode(&self) -> DisplayMode {
         if self.settings.remote_app.is_some() {
             DisplayMode::Fixed
+        } else if self.settings.local_monitors.is_some() {
+            DisplayMode::LocalMonitors
         } else if self.settings.monitor_count > 1 {
             DisplayMode::VirtualMonitors
         } else if self.settings.dynamic_resolution {
@@ -148,7 +151,10 @@ impl ProfileForm {
         if settings.remote_app.is_none() {
             settings.dynamic_resolution = self.rdp.display_mode() == DisplayMode::FollowWindow;
         }
-        if self.rdp.display_mode() != DisplayMode::FollowWindow {
+        if matches!(
+            self.rdp.display_mode(),
+            DisplayMode::VirtualMonitors | DisplayMode::Fixed
+        ) {
             settings.width = parse_value(
                 i18n_key::RDP_DESKTOP_WIDTH_PIXELS,
                 &get(i18n_key::RDP_DESKTOP_WIDTH_PIXELS),
@@ -173,6 +179,17 @@ impl ProfileForm {
             self.rdp.clear_certificate,
         );
         settings.validate()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(ids) = settings
+            .local_monitors
+            .as_deref()
+            .filter(|_| settings.remote_app.is_none())
+        {
+            rustterm::rdp::monitors::PhysicalLayout::resolve(
+                &rustterm::rdp::monitors::attached(),
+                ids,
+            )?;
+        }
         Ok(settings)
     }
 

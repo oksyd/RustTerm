@@ -25,7 +25,9 @@ use windows_sys::Win32::{
 
 mod playback;
 pub(super) use playback::{Completion, Playback};
-#[path = "../unsupported/capture.rs"]
+mod microphone;
+use microphone::CaptureDevice;
+#[path = "capture.rs"]
 mod capture;
 pub(super) use capture::{Capture, Captured};
 

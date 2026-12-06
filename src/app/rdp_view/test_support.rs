@@ -95,6 +95,7 @@ pub(super) fn connected_desktop(
     published.send_replace(Some(desktop_frame(1, 255, app.background_executor.now())));
     let (view, cx) = app.add_window_view(|window, cx| {
         let launch = RdpLaunch {
+            reconnect: None,
             config,
             secret: Secret::new(String::new()),
             ssh: None,

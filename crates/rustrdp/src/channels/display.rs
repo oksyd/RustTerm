@@ -170,7 +170,7 @@ impl DisplayControl {
                 u32::from(monitor.height),
                 0,
                 0,
-                0,
+                u32::from(monitor.orientation),
                 monitor.scale,
                 100,
             ] {

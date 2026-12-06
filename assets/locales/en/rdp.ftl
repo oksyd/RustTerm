@@ -44,6 +44,9 @@ rdp-confirm-the-server-certificate-to-continue = Confirm the server certificate 
 
 rdp-connection = Connection
 
+rdp-remote-keyboard-locks = Remote lock keys
+rdp-keyboard-locks-off = All off
+
 rdp-network-keepalive-seconds = Network keepalive (s, 0 = off)
 rdp-network-keepalive-help = Default: 30 seconds. TCP probes help maintain idle network connections and detect an unresponsive peer. This does not prevent remote screen blanking, locking, sleep, or server session limits. Reconnect after saving to apply.
 rdp-keepalive-invalid = Use a network keepalive interval of 1–3600 seconds, or 0 to disable it.
@@ -55,12 +58,9 @@ rdp-toolbar-metrics-help = Network round-trip time and desktop frame rate · Cli
 
 rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. In full screen, Ctrl+Alt+Home focuses the connection bar. Use Tab to move between buttons and Esc to return to the desktop. Ctrl+Alt+End opens the remote Windows security screen. Ctrl+V pastes the clipboard or selected files. In a remote Linux terminal, use Ctrl+Shift+C to copy and Ctrl+Shift+V to paste.
 
-rdp-control-release-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. Use the left Alt key; AltGr remains available for typing.
+rdp-control-release-help = Click the remote desktop to take control. Alt+Tab switches remote apps in either window mode. Press and release Ctrl and left Alt alone to return to this computer. Right Alt (AltGr) remains available for typing.
 
 rdp-controlling-remote-desktop-ctrl-alt-releases = Controlling remote desktop · Ctrl+Alt releases
-
-rdp-windows-logo-control-status = Windows key goes to the remote desktop · Ctrl+Alt releases
-rdp-windows-fullscreen-control-status = Windows key and Alt+Tab go to the remote desktop · Ctrl+Alt releases
 
 rdp-move-connection-bar = Drag to move the connection bar
 rdp-switch-or-move-bar = Click to switch desktops · Drag to move the bar
@@ -138,6 +138,7 @@ rdp-exclusive-keyboard-control-is-unavailable-ordinary-input-goes-to-the = Exclu
 rdp-exclusive-keyboard-control-requires-a-native-wayland-session = Exclusive keyboard control requires a native Wayland session.
 
 rdp-file-clipboard-is-unavailable-in-this-desktop-session = File clipboard is unavailable in this desktop session
+rdp-auxiliary-clipboard-unavailable = Clipboard access on this display requires XWayland. Use the main RustTerm window to copy or paste.
 
 rdp-file-clipboard-is-unavailable-use-send-files-instead = File clipboard is unavailable; use “Send files or folders…” instead
 
@@ -228,7 +229,7 @@ rdp-rdp-port-must-be-between-1-and-65535 = RDP port must be between 1 and 65535
 
 rdp-rdp-requires-network-level-authentication-nla = RDP requires Network Level Authentication (NLA)
 
-rdp-rdp-resolution-must-be-320-3840-pixels-wide-and-200 = RDP resolution must be at least 320 × 200 pixels. The maximum is 3840 × 2160, or 2160 × 3840 for a portrait desktop.
+rdp-remote-app-resolution-limits = RemoteApp desktops must be 320–3840 pixels wide and 200–2160 pixels high.
 
 rdp-rdp-returned-an-invalid-or-unsupported-protocol-message = RDP returned an invalid or unsupported protocol message
 
@@ -398,7 +399,7 @@ rdp-trust-once = Trust once
 
 rdp-trusted-certificate-sha-256 = Trusted certificate SHA-256
 
-rdp-use-1-4-rdp-monitors-each-320-3840-by-200 = Use 1–4 monitors of at least 320 × 200 pixels each. The maximum is 3840 × 2160, or 2160 × 3840 for a portrait desktop. Multiple monitors require even widths and a combined width of at most 8192 pixels.
+rdp-desktop-layout-limits = Use 1–4 monitors of at least 320 × 200 pixels each. The entire desktop can span up to 8192 pixels on either axis and 33,554,432 pixels in total. Multiple monitors require even widths.
 
 rdp-use-copy-instead-of-cut-to-send-files-to-the = Use Copy instead of Cut to send files to the remote desktop
 
@@ -522,6 +523,8 @@ rdp-previous-desktop-read-only = Previous desktop · Read-only
 
 rdp-pin-connection-bar = Pin connection bar
 
+rdp-show-connection-bar = Show connection bar
+
 rdp-show-toolbar-metrics = Show RTT and FPS on the connection bar
 
 rdp-unpin-connection-bar = Unpin connection bar
@@ -529,3 +532,15 @@ rdp-unpin-connection-bar = Unpin connection bar
 rdp-release-keyboard-control = Release keyboard · Ctrl+Alt
 
 rdp-mute-background-audio = Mute audio when this desktop is in the background
+
+rdp-local-monitors-invalid = Select connected, adjacent displays that fit the session size limit (8192 × 8192, up to 32 megapixels).
+
+rdp-local-monitors = Local displays
+rdp-all-displays = All displays
+rdp-local-monitors-help = Choose adjacent displays in order. The first selected is the remote primary. Enter full screen to use them at native resolution.
+
+rdp-primary-display = Primary
+
+rdp-local-monitors-unavailable = Selected displays are unavailable or the remote desktop size changed. Check the display selection and reconnect.
+
+rdp-local-monitors-wayland-help = On a secondary fullscreen display, press Ctrl+Alt+Break to return to the workspace.

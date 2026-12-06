@@ -177,7 +177,12 @@ impl Workspace {
                 self.add_redis(profile, launch, Some(id), None, window, cx);
             }
             Connection::Rdp(config) => {
+                let reconnect = self.panes.get(&id).and_then(|pane| match pane {
+                    crate::app::pane::Pane::Rdp(view) => view.read(cx).reconnect_ticket(config),
+                    _ => None,
+                });
                 let launch = RdpLaunch {
+                    reconnect,
                     view: self.config.rdp_views.get(&profile.id).copied(),
                     ssh,
                     config: config.clone(),
@@ -601,6 +606,7 @@ impl Workspace {
             }
             Connection::Rdp(config) => {
                 let launch = RdpLaunch {
+                    reconnect: None,
                     view: self.config.rdp_views.get(&profile.id).copied(),
                     ssh,
                     config: config.clone(),

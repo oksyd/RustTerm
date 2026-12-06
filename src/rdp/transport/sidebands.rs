@@ -71,6 +71,10 @@ pub(in crate::rdp) struct Sidebands {
 }
 
 impl Sidebands {
+    pub(in crate::rdp) fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     pub fn new(
         peer: Option<SocketAddr>,
         name: String,

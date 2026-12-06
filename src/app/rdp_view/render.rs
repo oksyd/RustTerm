@@ -356,15 +356,10 @@ impl Render for RdpView {
         }
         let index = self.index;
         let fullscreen = window.is_fullscreen();
+        #[cfg(target_os = "linux")]
+        self.observe_monitor_fullscreen(fullscreen, window, cx);
         let immersive = fullscreen && self.config.remote_app.is_none();
         if self.fullscreen != immersive {
-            #[cfg(windows)]
-            if let super::control::KeyboardControl::Active(capture)
-            | super::control::KeyboardControl::Pending { capture, .. } = &self.control
-                && capture.fullscreen() != immersive
-            {
-                self.release_control(cx);
-            }
             if self.menu.is_some() {
                 self.return_from_menu(false, window, cx);
             }
@@ -373,6 +368,7 @@ impl Render for RdpView {
             }
             self.toolbar_focus.reset_return();
             self.menu_anchors.fill(None);
+            self.windowed_fullscreen_button = None;
             self.fullscreen = immersive;
             self.cancel_toolbar_drag();
             self.toolbar_hovered = false;
@@ -387,6 +383,8 @@ impl Render for RdpView {
                 || self.menu.is_some()
                 || self.toolbar_focus.focused(window).is_some());
         self.sync_live_metrics(bar_visible && self.show_toolbar_metrics(window), cx);
+        #[cfg(target_os = "linux")]
+        let fullscreen = fullscreen || self.monitor_windows.is_some();
         let header = ui::panel_header()
             .min_w_0()
             .when(self.menu.is_some(), |header| {
@@ -422,6 +420,10 @@ impl Render for RdpView {
                         },
                     )
                     .debug_selector(|| "rdp-enter-fullscreen".into())
+                    .child(self.button_bounds(
+                        |view, bounds| view.windowed_fullscreen_button = Some(bounds),
+                        cx,
+                    ))
                     .when(fullscreen, |button| button.bg(rgb(ui::colors().selected)))
                     .tab_index(0)
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -430,8 +432,7 @@ impl Render for RdpView {
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.display_action_available(window) {
-                            this.release_control(cx);
-                            window.toggle_fullscreen();
+                            this.toggle_desktop_fullscreen(window, cx);
                             this.focus.focus(window);
                             cx.emit(PaneEvent::Activity);
                             cx.notify();
@@ -484,19 +485,40 @@ impl Render for RdpView {
                                 cx.stop_propagation();
                                 return;
                             }
-                            this.mouse_button(button, true, event.position, event.modifiers, cx);
+                            this.mouse_button(
+                                button,
+                                true,
+                                event.position,
+                                event.modifiers,
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .on_mouse_up(
                         local,
-                        cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                            this.mouse_button(button, false, event.position, event.modifiers, cx);
+                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                            this.mouse_button(
+                                button,
+                                false,
+                                event.position,
+                                event.modifiers,
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .on_mouse_up_out(
                         local,
-                        cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                            this.mouse_button(button, false, event.position, event.modifiers, cx);
+                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                            this.mouse_button(
+                                button,
+                                false,
+                                event.position,
+                                event.modifiers,
+                                window,
+                                cx,
+                            );
                         }),
                     );
             }
@@ -522,16 +544,7 @@ impl Render for RdpView {
                                     && this.remote_input_enabled()
                                     && !this.images.is_empty()
                                     && this.hide_local_pointer)
-                                    .then(|| {
-                                        desktop_bounds(
-                                            bounds,
-                                            this.image_size,
-                                            this.zoom,
-                                            this.pan,
-                                            this.device_scale,
-                                        )
-                                        .intersect(&bounds)
-                                    })
+                                    .then(|| this.visible_desktop_bounds(bounds).intersect(&bounds))
                             });
                             // Scope the cursor request to actual desktop pixels.
                             // GPUI updates hit-testing on mouse movement, so the
@@ -620,8 +633,13 @@ impl RdpView {
         dimensions: (u16, u16),
         scale: f32,
     ) -> bool {
+        let desktop = desktop_device_bounds(bounds, dimensions, self.zoom, self.pan, scale);
+        #[cfg(target_os = "linux")]
+        let desktop = self.monitor_region().map_or(desktop, |rect| {
+            monitor_desktop_bounds(bounds, rect, dimensions, scale).to_device_pixels(scale)
+        });
         self.device_scale == scale
-            && desktop_device_bounds(bounds, dimensions, self.zoom, self.pan, scale).size
+            && desktop.size
                 == size(
                     DevicePixels(i32::from(dimensions.0)),
                     DevicePixels(i32::from(dimensions.1)),
@@ -644,15 +662,7 @@ impl RdpView {
                 && !this.images.is_empty())
             .then_some(this.bounds)
             .flatten()
-            .map(|bounds| {
-                desktop_bounds(
-                    bounds,
-                    this.image_size,
-                    this.zoom,
-                    this.pan,
-                    this.device_scale,
-                )
-            });
+            .map(|bounds| this.visible_desktop_bounds(bounds));
             let visible = desktop
                 .zip(this.bounds)
                 .map(|(desktop, bounds)| desktop.intersect(&bounds));
@@ -854,17 +864,13 @@ impl RdpView {
     }
 
     fn paint_desktop(&mut self, viewport: Bounds<Pixels>, window: &mut Window, cx: &Context<Self>) {
+        #[cfg(windows)]
+        self.sync_touch_surface(viewport, window);
         if self.images.is_empty() || !self.surface_visible() {
             self.invalidate_frame_acknowledgements();
             return;
         }
-        let desktop = desktop_bounds(
-            viewport,
-            self.image_size,
-            self.zoom,
-            self.pan,
-            self.device_scale,
-        );
+        let desktop = self.visible_desktop_bounds(viewport);
         let visible = desktop.intersect(&viewport);
         let device_scale = window.scale_factor();
         let native = self.native_desktop_pixels(viewport, self.image_size, device_scale);
@@ -947,6 +953,10 @@ impl RdpView {
     }
 
     fn acknowledge_consumed_frame(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.native_monitor_renders_desktop() {
+            return;
+        }
         let Some(token) = &self.image_acknowledgement else {
             return;
         };
@@ -962,8 +972,12 @@ impl RdpView {
         // Legacy Surface frames require presentation (MS-RDPRFX 2.2.3.1).
         // Graphics pipeline frames were already acknowledged when their output
         // bitmap was copied. GPU image retirement has its own frame callbacks.
-        sender.frame_presented(token.clone());
         self.consumed_acknowledgement = Some(token.clone());
+        #[cfg(target_os = "linux")]
+        if self.report_monitor_presentation() {
+            return;
+        }
+        sender.frame_presented(token.clone());
     }
 
     pub(super) fn invalidate_frame_acknowledgements(&mut self) {
@@ -974,10 +988,13 @@ impl RdpView {
         if !self.surface_visible() {
             return;
         }
+        let renderer = self.sender.as_ref();
+        #[cfg(target_os = "linux")]
+        let renderer = renderer.filter(|_| !self.native_monitor_renders_desktop());
         let frame = self
             .frames
             .as_mut()
-            .and_then(|frames| RdpFrame::take_latest(frames, self.sender.as_ref()));
+            .and_then(|frames| RdpFrame::take_latest(frames, renderer));
         let Some(frame) = frame else {
             return;
         };
@@ -1119,8 +1136,43 @@ impl RdpView {
         }
     }
 
+    fn visible_desktop_bounds(&self, viewport: Bounds<Pixels>) -> Bounds<Pixels> {
+        #[cfg(target_os = "linux")]
+        if let Some(region) = self.monitor_region() {
+            return monitor_desktop_bounds(viewport, region, self.image_size, self.device_scale);
+        }
+        desktop_bounds(
+            viewport,
+            self.image_size,
+            self.zoom,
+            self.pan,
+            self.device_scale,
+        )
+    }
+
     pub(super) fn remote_position(&self, point: Point<Pixels>, clamp: bool) -> Option<(u16, u16)> {
         let viewport = self.bounds?;
+        #[cfg(target_os = "linux")]
+        if let Some([left, top, right, bottom]) = self.monitor_region() {
+            if clamp
+                && let Some(position) = self
+                    .monitor_windows
+                    .as_ref()
+                    .and_then(|monitors| monitors.main_drag_position(point))
+            {
+                return Some(position);
+            }
+            let (x, y) = map_desktop_position(
+                point,
+                viewport,
+                ((right - left) as u16, (bottom - top) as u16),
+                Zoom::Fit,
+                (0., 0.),
+                self.device_scale,
+                clamp,
+            )?;
+            return Some((x + left as u16, y + top as u16));
+        }
         // The frame watcher and rendering consume independent revisions. Hit
         // testing must use the displayed frame, just like painting and the
         // cursor, rather than a desktop size reported before/after that frame.
@@ -1134,6 +1186,27 @@ impl RdpView {
             clamp,
         )
     }
+}
+
+#[cfg(target_os = "linux")]
+fn monitor_desktop_bounds(
+    viewport: Bounds<Pixels>,
+    [left, top, right, bottom]: [i32; 4],
+    desktop: (u16, u16),
+    device_scale: f32,
+) -> Bounds<Pixels> {
+    let (width, height) = ((right - left) as u16, (bottom - top) as u16);
+    let visible =
+        fitted_desktop_bounds(viewport, (width, height), device_scale).to_pixels(device_scale);
+    let dx = visible.size.width / f32::from(width);
+    let dy = visible.size.height / f32::from(height);
+    Bounds::new(
+        point(
+            visible.left() - dx * left as f32,
+            visible.top() - dy * top as f32,
+        ),
+        size(dx * f32::from(desktop.0), dy * f32::from(desktop.1)),
+    )
 }
 
 pub(super) fn frame_needs_redraw(
@@ -1176,7 +1249,7 @@ pub(super) fn desktop_bounds(
     desktop_device_bounds(viewport, desktop, zoom, pan, device_scale).to_pixels(device_scale)
 }
 
-fn desktop_device_bounds(
+pub(super) fn desktop_device_bounds(
     viewport: Bounds<Pixels>,
     desktop: (u16, u16),
     zoom: Zoom,
@@ -1362,7 +1435,7 @@ pub(super) fn desktop_tile_image_bounds(
     Bounds::new(point(x, y), size(width, height))
 }
 
-fn map_desktop_position(
+pub(super) fn map_desktop_position(
     position: Point<Pixels>,
     viewport: Bounds<Pixels>,
     dimensions: (u16, u16),
@@ -1458,6 +1531,20 @@ pub(super) fn map_position(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_monitor_uses_the_same_offset_for_pixels_and_pointer() {
+        use gpui::{Bounds, point, px, size};
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+        let desktop =
+            super::monitor_desktop_bounds(viewport, [1920, 0, 3840, 1080], (3840, 1080), 1.5);
+        assert_eq!(desktop.origin, point(px(-1280.), px(0.)));
+        assert_eq!(desktop.size, size(px(2560.), px(720.)));
+        assert_eq!(
+            super::map_position(viewport.center(), viewport, desktop, (3840, 1080), false),
+            Some((2880, 540))
+        );
+    }
     use super::*;
 
     fn frame(sequence: u8, hide_local_pointer: bool) -> Arc<RdpFrame> {
@@ -1492,6 +1579,7 @@ mod tests {
         sender.send_replace(Some(frame(1, false)));
         let (view, cx) = app.add_window_view(|window, cx| {
             let launch = RdpLaunch {
+                reconnect: None,
                 config: RdpConfig::default(),
                 secret: Secret::new(String::new()),
                 ssh: None,

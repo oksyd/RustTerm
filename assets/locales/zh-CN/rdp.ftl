@@ -44,6 +44,9 @@ rdp-confirm-the-server-certificate-to-continue = 确认服务器证书后继续�
 
 rdp-connection = 连接
 
+rdp-remote-keyboard-locks = 远程键盘锁定状态
+rdp-keyboard-locks-off = 全部关闭
+
 rdp-network-keepalive-seconds = 网络保活（秒，0 关闭）
 rdp-network-keepalive-help = 默认 30 秒。TCP 探测帮助维持空闲网络连接并检测连接失效，不阻止远端息屏、锁屏、休眠或服务器的会话时限。保存后重新连接生效。
 rdp-keepalive-invalid = 网络保活间隔须为 1–3600 秒，设为 0 可关闭。
@@ -55,12 +58,9 @@ rdp-toolbar-metrics-help = 网络往返延迟和桌面帧率 · 单击查看连�
 
 rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。全屏时按 Ctrl+Alt+Home 聚焦连接栏，用 Tab 切换按钮，按 Esc 返回桌面。Ctrl+Alt+End 打开远程 Windows 安全屏幕。Ctrl+V 粘贴剪贴板或选中的文件。在远程 Linux 终端中，用 Ctrl+Shift+C 复制、Ctrl+Shift+V 粘贴。
 
-rdp-control-release-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+左 Alt 返回本机。右 Alt（AltGr）仍用于输入字符。
+rdp-control-release-help = 点击远程桌面取得键盘控制权。窗口和全屏模式下，Alt+Tab 都切换远程应用。单独按下 Ctrl 和左 Alt，再松开两键返回本机。右 Alt（AltGr）可用于输入字符。
 
 rdp-controlling-remote-desktop-ctrl-alt-releases = 正在控制远程桌面 · Ctrl+Alt 释放
-
-rdp-windows-logo-control-status = Win 键发送到远程桌面 · Ctrl+Alt 释放
-rdp-windows-fullscreen-control-status = Win 键和 Alt+Tab 发送到远程桌面 · Ctrl+Alt 释放
 
 rdp-move-connection-bar = 左右拖动连接栏
 rdp-switch-or-move-bar = 单击切换远程桌面，拖动可移动连接栏
@@ -138,6 +138,7 @@ rdp-exclusive-keyboard-control-is-unavailable-ordinary-input-goes-to-the = 当�
 rdp-exclusive-keyboard-control-requires-a-native-wayland-session = 独占键盘控制需要原生 Wayland 会话。
 
 rdp-file-clipboard-is-unavailable-in-this-desktop-session = 当前桌面会话不支持文件剪贴板
+rdp-auxiliary-clipboard-unavailable = 此显示器的剪贴板需要 XWayland。请在 RustTerm 主窗口中复制或粘贴。
 
 rdp-file-clipboard-is-unavailable-use-send-files-instead = 当前无法读取文件剪贴板，请使用“发送文件或文件夹…”
 
@@ -228,7 +229,7 @@ rdp-rdp-port-must-be-between-1-and-65535 = RDP 端口必须在 1 到 65535 之�
 
 rdp-rdp-requires-network-level-authentication-nla = RDP 要求网络级别身份验证（NLA）
 
-rdp-rdp-resolution-must-be-320-3840-pixels-wide-and-200 = RDP 分辨率至少为 320 × 200 像素，最大为 3840 × 2160，竖屏桌面最大为 2160 × 3840。
+rdp-remote-app-resolution-limits = RemoteApp 桌面的宽度须为 320–3840 像素，高度须为 200–2160 像素。
 
 rdp-rdp-returned-an-invalid-or-unsupported-protocol-message = RDP 返回了无效或不支持的协议消息
 
@@ -386,7 +387,7 @@ rdp-trust-once = 仅信任本次
 
 rdp-trusted-certificate-sha-256 = 已信任证书 SHA-256
 
-rdp-use-1-4-rdp-monitors-each-320-3840-by-200 = 可使用 1–4 台显示器，每台至少为 320 × 200 像素，最大为 3840 × 2160，竖屏桌面最大为 2160 × 3840。多屏时，每台宽度须为偶数，总宽度不得超过 8192 像素。
+rdp-desktop-layout-limits = 可使用 1–4 台显示器，每台至少为 320 × 200 像素。整个桌面的宽度和高度均不得超过 8192 像素，总像素数不得超过 33,554,432。多屏时，每台显示器的宽度须为偶数。
 
 rdp-use-copy-instead-of-cut-to-send-files-to-the = 发送文件到远程桌面时请使用“复制”，而非“剪切”
 
@@ -510,6 +511,8 @@ rdp-previous-desktop-read-only = 上次的远程画面 · 只读
 
 rdp-pin-connection-bar = 固定连接栏
 
+rdp-show-connection-bar = 展开连接栏
+
 rdp-show-toolbar-metrics = 在连接栏显示延迟和帧率
 
 rdp-unpin-connection-bar = 取消固定连接栏
@@ -517,3 +520,15 @@ rdp-unpin-connection-bar = 取消固定连接栏
 rdp-release-keyboard-control = 释放键盘 · Ctrl+Alt
 
 rdp-mute-background-audio = 远程桌面切到后台时静音
+
+rdp-local-monitors-invalid = 请选择相邻且已连接的显示器；会话最大宽高为 8192 × 8192，总像素上限为 3200 万。
+
+rdp-local-monitors = 本机显示器
+rdp-all-displays = 全部显示器
+rdp-local-monitors-help = 按顺序选择相邻显示器，首先选中的为远程主屏。进入全屏后按各屏幕的原生分辨率显示。
+
+rdp-primary-display = 主屏
+
+rdp-local-monitors-unavailable = 所选显示器不可用，或远程桌面的分辨率已变化。请检查显示器选择并重新连接。
+
+rdp-local-monitors-wayland-help = 在副屏全屏时，按 Ctrl+Alt+Break 可返回工作区。

@@ -1,7 +1,7 @@
 //! Graphics Pipeline Extension, MS-RDPEGFX. The channel owns no OS resources.
 
 mod alpha;
-mod avc;
+pub(crate) mod avc;
 mod clear;
 mod codecs;
 mod progressive;
@@ -409,6 +409,7 @@ impl GraphicsFrameTiming {
 }
 
 pub(crate) struct Gfx {
+    pub(super) avc_decoder: Option<crate::Avc420Factory>,
     limits: Limits,
     allow_avc: bool,
     version: Option<u32>,
@@ -440,6 +441,7 @@ impl Gfx {
         Self {
             limits,
             allow_avc,
+            avc_decoder: None,
             version: None,
             confirmed_flags: 0,
             reset: false,
@@ -776,7 +778,7 @@ impl Gfx {
                             pixels,
                             mapping: None,
                             damage: DamageRegions::default(),
-                            codecs: codecs::Codecs::default(),
+                            codecs: codecs::Codecs::new(self.avc_decoder),
                         },
                     );
                     self.surface_bytes += bytes;

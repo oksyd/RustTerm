@@ -26,6 +26,19 @@ impl gpui::Render for Workspace {
         self.sync_tools(cx);
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let layout = self.panes.get(&self.focused).and_then(|pane| match pane {
+                Pane::Rdp(view) if window.is_fullscreen() && !self.lock_screen.locked => {
+                    view.read(cx).physical_layout()
+                }
+                _ => None,
+            });
+            #[cfg(windows)]
+            self.window_placement.sync_fullscreen(layout, window, cx);
+            #[cfg(target_os = "linux")]
+            self.window_state.visibility.set_fullscreen_layout(layout);
+        }
         if self.lock_screen.locked {
             self.command_notice = None;
             return frame.wrap(self.render_locked(window, cx), window);

@@ -1,6 +1,7 @@
 //! Ordered input delivery independent of graphics decoding. Non-input commands
 //! form barriers: the next input waits until their protocol outputs are queued.
 use super::{commands, protocol, transport::WriterSender, *};
+use std::time::Duration;
 use tokio::{task::JoinHandle, time::Instant};
 
 pub(super) struct CommandCompletion(Option<oneshot::Sender<()>>);
@@ -20,6 +21,7 @@ pub(super) struct InputWorker {
     // Graphics decoding never takes this lock.
     pub order: Arc<tokio::sync::Mutex<()>>,
     latency: Arc<Mutex<RdpLatency>>,
+    deactivated: watch::Sender<Option<std::time::Instant>>,
     stop: CancellationToken,
     task: Option<JoinHandle<commands::Receiver>>,
 }
@@ -41,10 +43,14 @@ impl InputWorker {
         let cancelled = stop.clone();
         let order = Arc::new(tokio::sync::Mutex::new(()));
         let input_order = order.clone();
+        let (deactivated, mut generation) = watch::channel(None::<std::time::Instant>);
         let task = tokio::spawn(async move {
             let work = async {
                 let mut rejection = None;
                 let mut burst = 0;
+                // Touch is ordered on the DVC worker. Its next release barrier
+                // must also cancel contacts there, including after a mailbox overflow.
+                let mut touched = false;
                 while let Some(mut queued) = source.recv().await {
                     // The mailbox and writer may both stay ready during a burst.
                     // Give the transport a chance to flush accepted input.
@@ -53,10 +59,43 @@ impl InputWorker {
                         burst = 0;
                     }
                     burst += 1;
+                    let awaiting_snapshot =
+                        matches!(queued.command, RdpCommand::AwaitKeyboardSnapshot(_));
+                    if let RdpCommand::AwaitKeyboardSnapshot(snapshot) = queued.command {
+                        if generation
+                            .borrow_and_update()
+                            .is_some_and(|at| at >= queued.queued_at)
+                        {
+                            continue;
+                        }
+                        // Allow two UI dispatch intervals for Wayland's initial modifiers.
+                        // Bound the wait from admission, including time already spent queued.
+                        let deadline =
+                            Instant::from_std(queued.queued_at) + Duration::from_millis(100);
+                        let locks = tokio::select! {
+                            biased;
+                            _ = generation.changed() => continue,
+                            result = tokio::time::timeout_at(deadline, snapshot) => match result {
+                                Ok(Ok(locks)) => locks,
+                                _ => continue,
+                            },
+                        };
+                        queued.command = RdpCommand::SynchronizeKeyboard(locks);
+                    }
+                    let release_touches = matches!(queued.command, RdpCommand::ReleaseAll)
+                        && std::mem::take(&mut touched);
+                    if matches!(
+                        queued.command,
+                        RdpCommand::Touch { .. } | RdpCommand::Pen { .. }
+                    ) {
+                        touched = true;
+                    }
                     if !queued.synchronize
+                        && !release_touches
                         && matches!(
                             queued.command,
                             RdpCommand::Key { .. }
+                                | RdpCommand::SynchronizeKeyboard(_)
                                 | RdpCommand::PasteRemote(_)
                                 | RdpCommand::Unicode(_)
                                 | RdpCommand::Pointer { .. }
@@ -81,6 +120,9 @@ impl InputWorker {
                         };
                         match result {
                             Ok(Some((batch, is_hover))) => {
+                                if awaiting_snapshot && generation.has_changed().unwrap_or(true) {
+                                    continue;
+                                }
                                 writer.enqueue_input(batch, is_hover, queued.paste).await?;
                                 rejection = None;
                                 // One watch value coalesces pointer redraws and idle activity.
@@ -124,9 +166,15 @@ impl InputWorker {
             failures,
             order,
             latency,
+            deactivated,
             stop,
             task: Some(task),
         }
+    }
+
+    pub fn desktop_deactivated(&self) {
+        self.deactivated
+            .send_replace(Some(std::time::Instant::now()));
     }
 
     pub fn take_latency(&self) -> RdpLatency {
@@ -180,6 +228,9 @@ pub(super) fn fixture_with_clipboard(
 ) -> (rustrdp::Session, &[u8]) {
     let config = rustrdp::ClientConfig {
         username: "offline-example".into(),
+        auto_reconnect: true,
+        touch_max_contacts: 1,
+        pen_input: true,
         width: 320,
         height: 200,
         graphics_pipeline: true,
@@ -213,7 +264,6 @@ pub(super) fn fixture_with_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::{io::AsyncReadExt, time::timeout};
 
     fn packets(session: &mut rustrdp::Session, command: RdpCommand) -> Vec<u8> {
@@ -278,6 +328,148 @@ mod tests {
             let packet = timeout(Duration::from_secs(2), peer.read_pdu())
                 .await
                 .expect("ready remote input must not wait for a clipboard acknowledgement")
+                .unwrap();
+            assert_eq!(packet.as_ref(), expected);
+        }
+        worker.finish(&mut commands).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_keyboard_snapshot_precedes_queued_edges_and_always_releases_input() {
+        for source in ["ready", "closed", "timeout"] {
+            let (sender, mut commands) = super::super::tests::sender();
+            let (snapshot, pending) = oneshot::channel();
+            sender
+                .try_send(RdpCommand::AwaitKeyboardSnapshot(pending))
+                .unwrap();
+            sender
+                .try_send(RdpCommand::Key {
+                    scancode: 0x47,
+                    pressed: true,
+                })
+                .unwrap();
+            sender.try_send(RdpCommand::ReleaseAll).unwrap();
+            let session = test_session();
+            session.resume_input();
+            let (client, peer) = tokio::io::duplex(4096);
+            let writer =
+                transport::Writer::new(transport::Framed::new(client), Duration::from_secs(2));
+            let mut peer = transport::Framed::new(peer);
+            let mut worker = InputWorker::start(
+                &mut commands,
+                session.input_controller(),
+                writer.sender(),
+                mpsc::channel(4).0,
+            );
+            tokio::task::yield_now().await;
+            let mut snapshot = Some(snapshot);
+            if source == "ready" {
+                snapshot
+                    .take()
+                    .unwrap()
+                    .send(rustrdp::KeyboardLocks {
+                        num_lock: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let packet = timeout(Duration::from_secs(2), peer.read_pdu())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(packet.as_ref(), &[4, 3, 0x62]);
+            } else if source == "closed" {
+                drop(snapshot.take());
+            }
+            for flags in [0, 1] {
+                let packet = timeout(Duration::from_secs(2), peer.read_pdu())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(packet.as_ref(), &[4, 4, flags, 0x47]);
+            }
+            if let Some(late) = snapshot {
+                assert!(late.send(Default::default()).is_err());
+            }
+            worker.finish(&mut commands).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reactivated_input_rejects_a_previous_focus_snapshot() {
+        let (sender, mut commands) = super::super::tests::sender();
+        let session = test_session();
+        session.resume_input();
+        let (client, peer) = tokio::io::duplex(4096);
+        let writer = transport::Writer::new(transport::Framed::new(client), Duration::from_secs(2));
+        let mut peer = transport::Framed::new(peer);
+        let mut worker = InputWorker::start(
+            &mut commands,
+            session.input_controller(),
+            writer.sender(),
+            mpsc::channel(4).0,
+        );
+        let (mut stale, pending) = oneshot::channel();
+        sender
+            .try_send(RdpCommand::AwaitKeyboardSnapshot(pending))
+            .unwrap();
+        tokio::task::yield_now().await;
+        worker.desktop_deactivated();
+        timeout(Duration::from_secs(2), stale.closed())
+            .await
+            .unwrap();
+        assert!(stale.send(Default::default()).is_err());
+        let (current, pending) = oneshot::channel();
+        sender
+            .try_send(RdpCommand::AwaitKeyboardSnapshot(pending))
+            .unwrap();
+        current
+            .send(rustrdp::KeyboardLocks {
+                scroll_lock: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let packet = timeout(Duration::from_secs(2), peer.read_pdu())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.as_ref(), &[4, 3, 0x61]);
+        worker.finish(&mut commands).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acquiring_the_keyboard_sends_the_lock_snapshot_before_the_first_key() {
+        let (sender, mut commands) = super::super::tests::sender();
+        sender
+            .try_send(RdpCommand::SynchronizeKeyboard(Default::default()))
+            .unwrap();
+        sender
+            .try_send(RdpCommand::SynchronizeKeyboard(rustrdp::KeyboardLocks {
+                caps_lock: true,
+                num_lock: true,
+                ..Default::default()
+            }))
+            .unwrap();
+        sender
+            .try_send(RdpCommand::Key {
+                scancode: 0x1e,
+                pressed: true,
+            })
+            .unwrap();
+        let session = test_session();
+        session.resume_input();
+        let (client, peer) = tokio::io::duplex(4096);
+        let writer = transport::Writer::new(transport::Framed::new(client), Duration::from_secs(2));
+        let mut peer = transport::Framed::new(peer);
+        let mut worker = InputWorker::start(
+            &mut commands,
+            session.input_controller(),
+            writer.sender(),
+            mpsc::channel(4).0,
+        );
+        for expected in [&[4, 3, 0x66][..], &[4, 4, 0, 0x1e][..]] {
+            let packet = timeout(Duration::from_secs(2), peer.read_pdu())
+                .await
+                .unwrap()
                 .unwrap();
             assert_eq!(packet.as_ref(), expected);
         }

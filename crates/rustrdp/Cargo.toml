@@ -18,12 +18,14 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 default = []
+auto-reconnect = ["dep:hmac", "dep:md-5", "dep:zeroize"]
 graphics = ["dep:openh264"]
 parallel = ["graphics", "dep:rayon-core"]
 audio-codecs = ["dep:symphonia-core", "dep:symphonia-codec-aac", "dep:symphonia-codec-adpcm", "dep:fdk-aac"]
 licensing = ["dep:rsa", "dep:md-5", "dep:sha1", "dep:sha2", "dep:rc4", "dep:x509-cert", "dep:zeroize", "dep:subtle"]
 
 [dependencies]
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"], optional = true }
 fdk-aac = { version = "0.8.0", default-features = false, optional = true }
 openh264 = { version = "0.9.9", default-features = false, features = ["source"], optional = true }
 rayon-core = { version = "1.13.0", optional = true }

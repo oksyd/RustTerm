@@ -9,13 +9,17 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             }) => {
                 if !available {
                     self.media.capture = None;
-                    notify_rejection(
-                        RdpError::MicrophoneUnavailable,
-                        None,
-                        self.events,
-                        &mut self.last_rejection,
-                    )
-                    .await?;
+                    if self.media.microphone_enabled.load(Ordering::Acquire)
+                        && !self.media.locked.load(Ordering::Acquire)
+                    {
+                        notify_rejection(
+                            RdpError::MicrophoneUnavailable,
+                            None,
+                            self.events,
+                            &mut self.last_rejection,
+                        )
+                        .await?;
+                    }
                 }
                 self.session.confirm_capture(generation, available)?
             }

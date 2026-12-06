@@ -263,7 +263,12 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
     pub(super) async fn activation(&mut self) -> Result<()> {
         self.session.resume_input();
         if self.session.is_active() {
-            self.activation_deadline = None;
+            if self.activation_deadline.take().is_some() {
+                self.events
+                    .send(RdpEvent::KeyboardSyncRequired)
+                    .await
+                    .map_err(|_| RdpError::Disconnected)?;
+            }
             if self.session.graphics_frame_in_progress() && self.graphics.completed.is_none() {
                 self.graphics.clock.suspend();
             }

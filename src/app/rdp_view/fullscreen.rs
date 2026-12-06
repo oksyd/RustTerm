@@ -10,6 +10,7 @@ const BAR_PADDING: f32 = 8.;
 const BAR_GAP: f32 = 6.;
 const TRIGGER_WIDTH: f32 = 48.;
 const TRIGGER_HEIGHT: f32 = 3.;
+const TOUCH_TARGET: f32 = 40.;
 const METRICS_WIDTH: f32 = 138.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +117,11 @@ impl Default for ToolbarPosition {
 }
 
 impl ToolbarPosition {
+    #[cfg(windows)]
+    pub(super) fn touch_bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+
     pub(super) fn visible_controls_contain(&self, point: Point<Pixels>) -> bool {
         self.bounds.size.height > px(TRIGGER_HEIGHT) && self.bounds.contains(&point)
     }
@@ -171,7 +177,7 @@ impl RdpView {
         self.toolbar_metrics && window.viewport_size().width >= px(BAR_WIDTH)
     }
 
-    fn render_toolbar_pin(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar_pin(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let (glyph, label) = if self.toolbar_pinned {
             (ui::Icon::PinFilled, i18n_key::RDP_UNPIN_CONNECTION_BAR)
         } else {
@@ -191,7 +197,7 @@ impl RdpView {
             }))
     }
 
-    fn render_toolbar_metrics(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar_metrics(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id(("rdp-toolbar-metrics", self.index))
             .debug_selector(|| "rdp-toolbar-metrics".into())
@@ -248,7 +254,7 @@ impl RdpView {
             }))
     }
 
-    fn render_session_title(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_session_title(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let can_switch = self.can_switch_desktop();
         let title = self.title.clone();
         let dragged = self
@@ -413,12 +419,46 @@ impl RdpView {
             return None;
         }
         let index = self.index;
+        #[cfg(windows)]
+        let touch = self.touch.capacity() > 0;
+        #[cfg(not(windows))]
+        let touch = false;
+        #[cfg(test)]
+        let touch = touch || cx.has_global::<tests::Touchscreen>();
         let bar = div()
             .id(("rdp-fullscreen-bar", index))
             .relative()
             .min_w_0()
             .max_w_full();
         if !visible {
+            if touch {
+                // Windows promotes touches on local controls to normal button clicks.
+                // Wait for release so the same tap cannot activate an expanded action.
+                let tab = ui::icon_button(
+                    ("rdp-toolbar-reveal", index),
+                    ui::Icon::ChevronDown,
+                    i18n_key::RDP_SHOW_CONNECTION_BAR,
+                )
+                .w(px(TRIGGER_WIDTH))
+                .h(px(TOUCH_TARGET))
+                .tab_stop(false)
+                .occlude()
+                .rounded_t_none()
+                .border_t_0()
+                .border_color(rgb(ui::colors().border))
+                .bg(rgb(ui::colors().raised))
+                .active(|s| s.bg(rgb(ui::colors().selected)))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_fullscreen_bar(cx);
+                    this.hide_fullscreen_bar_later(cx);
+                    cx.stop_propagation();
+                }));
+                return Some(self.place_fullscreen_bar(tab, false, window, cx));
+            }
             let tab = bar
                 .w(px(TRIGGER_WIDTH))
                 .h(px(TRIGGER_HEIGHT))
@@ -427,13 +467,16 @@ impl RdpView {
                 .border_b_1()
                 .border_color(rgb(ui::colors().raised))
                 .child(self.toolbar_trigger(cx));
-            return Some(self.place_fullscreen_bar(tab, false, cx));
+            return Some(self.place_fullscreen_bar(tab, false, window, cx));
         }
         let view = cx.weak_entity();
+        let touch_button = |button: gpui::Stateful<gpui::Div>| button.size(px(TOUCH_TARGET));
+        let touch_height = |button: gpui::Stateful<gpui::Div>| button.h(px(TOUCH_TARGET));
         let controls = div()
             .w(px(BAR_WIDTH))
             .max_w_full()
             .h(px(ui::PANE_HEADER_HEIGHT))
+            .when(touch, |bar| bar.h(px(TOUCH_TARGET + 1.)))
             .px(px(BAR_PADDING))
             .flex()
             .items_center()
@@ -463,10 +506,10 @@ impl RdpView {
                 cx.stop_propagation();
             })
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.render_toolbar_pin(cx))
-            .child(self.render_session_title(cx))
+            .child(self.render_toolbar_pin(cx).when(touch, touch_button))
+            .child(self.render_session_title(cx).when(touch, touch_height))
             .when(self.show_toolbar_metrics(window), |bar| {
-                bar.child(self.render_toolbar_metrics(cx))
+                bar.child(self.render_toolbar_metrics(cx).when(touch, touch_height))
             });
         let actions = div()
             .flex_shrink_0()
@@ -475,6 +518,7 @@ impl RdpView {
             .gap(px(BAR_GAP))
             .child(
                 self.render_menu_button(cx)
+                    .when(touch, touch_button)
                     .track_focus(self.toolbar_focus.handle(ToolbarButton::Actions)),
             );
         let window_controls = div()
@@ -489,8 +533,11 @@ impl RdpView {
                         i18n_key::WORKSPACE_MINIMIZE,
                     )
                     .debug_selector(|| "rdp-toolbar-minimize".into())
+                    .when(touch, touch_button)
                     .track_focus(self.toolbar_focus.handle(ToolbarButton::Minimize))
                     .on_click(cx.listener(|this, _, window, cx| {
+                        #[cfg(target_os = "linux")]
+                        this.minimize_monitor_windows();
                         this.release_control(cx);
                         this.focus.focus(window);
                         cx.emit(PaneEvent::MinimizeWindow);
@@ -504,11 +551,12 @@ impl RdpView {
                     i18n_key::WORKSPACE_EXIT_FULLSCREEN,
                 )
                 .debug_selector(|| "rdp-exit-fullscreen".into())
+                .when(touch, touch_button)
                 .track_focus(self.toolbar_focus.handle(ToolbarButton::Exit))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.release_control(cx);
                     this.focus.focus(window);
-                    window.toggle_fullscreen();
+                    this.toggle_desktop_fullscreen(window, cx);
                     cx.emit(PaneEvent::Activity);
                     cx.notify();
                 })),
@@ -526,13 +574,14 @@ impl RdpView {
             .occlude()
             .child(controls.child(actions))
             .child(self.toolbar_drag_listener(cx));
-        Some(self.place_fullscreen_bar(bar, true, cx))
+        Some(self.place_fullscreen_bar(bar, true, window, cx))
     }
 
     fn place_fullscreen_bar(
         &self,
         bar: impl IntoElement,
         visible: bool,
+        _window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let view = cx.weak_entity();
@@ -541,11 +590,29 @@ impl RdpView {
             spacer.style().flex_grow = Some(weight);
             spacer
         };
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
+        let track = div().absolute().top_0().left_0().right_0();
+        #[cfg(any(windows, target_os = "linux"))]
+        let track = {
+            let scale = _window.scale_factor();
+            let viewport = _window.viewport_size();
+            let pixels = (
+                (f32::from(viewport.width) * scale).round() as u32,
+                (f32::from(viewport.height) * scale).round() as u32,
+            );
+            if let Some([left, top, right, _]) = self
+                .physical_layout()
+                .and_then(|layout| layout.primary_viewport(pixels))
+            {
+                // The middle of an irregular desktop may be a gap.
+                track
+                    .top(px(top as f32 / scale))
+                    .left(px(left as f32 / scale))
+                    .w(px((right - left) as f32 / scale))
+            } else {
+                track
+            }
+        };
+        track
             .flex()
             .on_children_prepainted(move |children, _, cx| {
                 if let [leading, bar, trailing] = children.as_slice() {
@@ -694,6 +761,69 @@ impl RdpView {
 mod tests {
     use super::*;
 
+    pub(super) struct Touchscreen;
+    impl gpui::Global for Touchscreen {}
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_touchscreen_can_tap_the_hidden_bar_without_clicking_the_desktop(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            cx.set_global(Touchscreen);
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.fullscreen = true;
+                view.toolbar_visible = false;
+                view.toolbar_pinned = false;
+                view.control = control::KeyboardControl::Limited(Message::new(
+                    i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+                ));
+                cx.notify();
+            });
+        });
+        let tab = cx.update(|_, cx| view.read(cx).toolbar_position.bounds);
+        assert!(
+            tab.size.width >= px(40.) && tab.size.height >= px(40.),
+            "{tab:?}"
+        );
+        let tap = gpui::point(tab.center().x, tab.bottom() - px(2.));
+        let outside = tap + gpui::point(px(0.), px(60.));
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_mouse_down(outside, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(tap, MouseButton::Left, modifiers);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.pressed_buttons.as_slice(), &[RdpMouseButton::Left]);
+            let position = view.remote_position(tap, true).unwrap();
+            assert!(!view.cursor.needs_local_move(position));
+        });
+        cx.simulate_mouse_up(tap, MouseButton::Left, modifiers);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(!view.toolbar_visible);
+            assert!(view.pressed_buttons.is_empty());
+        });
+        cx.simulate_mouse_down(tap, MouseButton::Left, modifiers);
+        cx.update(|_, cx| assert!(view.read(cx).pressed_buttons.is_empty()));
+        cx.simulate_mouse_up(tap, MouseButton::Left, modifiers);
+        cx.update(|_, cx| assert!(view.read(cx).toolbar_visible));
+        for selector in [
+            "rdp-toolbar-pin",
+            "rdp-session-title",
+            "rdp-toolbar-metrics",
+            "rdp-toolbar-minimize",
+            "rdp-exit-fullscreen",
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            assert!(
+                bounds.size.width >= px(40.) && bounds.size.height >= px(40.),
+                "{selector}: {bounds:?}"
+            );
+        }
+    }
+
     #[cfg(not(windows))]
     #[gpui::test]
     fn window_controls_follow_session_menus_in_both_rdp_headers(app: &mut gpui::TestAppContext) {
@@ -730,6 +860,49 @@ mod tests {
         assert!(minimize.right() <= exit.left());
         cx.simulate_click(exit.center(), gpui::Modifiers::default());
         cx.update(|window, _| assert!(!window.is_fullscreen()));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn changing_display_mode_keeps_the_current_keyboard_owner(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| {
+                view.focus.focus(window);
+                view.control = control::KeyboardControl::Limited(Message::new(
+                    i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+                ));
+            });
+        });
+        for captured in [true, false] {
+            if !captured {
+                let ctrl = gpui::Modifiers::control();
+                let alt = gpui::Modifiers::alt();
+                for modifiers in [ctrl, ctrl | alt, alt] {
+                    cx.simulate_modifiers_change(modifiers);
+                    cx.update(|_, cx| assert!(view.read(cx).captures_keyboard()));
+                }
+                cx.simulate_modifiers_change(gpui::Modifiers::none());
+                cx.update(|_, cx| assert!(!view.read(cx).captures_keyboard()));
+            }
+            for selector in ["rdp-enter-fullscreen", "rdp-exit-fullscreen"] {
+                let position = cx.debug_bounds(selector).unwrap().center();
+                cx.update(|_, cx| {
+                    assert!(
+                        view.read(cx).keeps_control_on_press(&gpui::MouseDownEvent {
+                            position,
+                            button: MouseButton::Left,
+                            ..Default::default()
+                        }),
+                        "{selector} must pass the workspace capture check"
+                    );
+                });
+                cx.simulate_click(position, gpui::Modifiers::default());
+                cx.update(|_, cx| {
+                    assert_eq!(view.read(cx).captures_keyboard(), captured, "{selector}")
+                });
+            }
+        }
     }
 
     #[cfg(not(windows))]

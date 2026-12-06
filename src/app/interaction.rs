@@ -143,6 +143,9 @@ mod tests {
 #[derive(Clone)]
 pub struct WindowState {
     pub prompts: PromptGate,
+    #[cfg(target_os = "linux")]
+    pub keyboard_source: super::input_capture::linux_locks::Source,
+    last_input: std::rc::Rc<std::cell::Cell<std::time::Instant>>,
     pub visibility: crate::app::window_visibility::WindowVisibility,
     diagnostics_dir: Arc<std::path::Path>,
     pub cache_dir: Arc<std::path::Path>,
@@ -158,12 +161,23 @@ impl WindowState {
         let (authentication, receiver) = tokio::sync::mpsc::channel(8);
         Self {
             prompts: PromptGate::default(),
+            #[cfg(target_os = "linux")]
+            keyboard_source: Default::default(),
+            last_input: std::rc::Rc::new(std::cell::Cell::new(std::time::Instant::now())),
             visibility: crate::app::window_visibility::WindowVisibility::new(window),
             diagnostics_dir: paths.logs().into(),
             cache_dir: paths.cache.clone().into(),
             authentication,
             authentication_receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
         }
+    }
+
+    pub fn note_input(&self) {
+        self.last_input.set(std::time::Instant::now());
+    }
+
+    pub fn idle_time(&self) -> std::time::Duration {
+        self.last_input.get().elapsed()
     }
 
     pub fn take_authentication_receiver(

@@ -14,10 +14,10 @@ mod windows;
 #[cfg(windows)]
 use windows::Cursor as Backend;
 
-pub(super) struct Image {
+pub(in crate::app::rdp_view) struct Image {
     width: u32,
     height: u32,
-    hotspot: (i32, i32),
+    pub(in crate::app::rdp_view) hotspot: (i32, i32),
     scale: i32,
     pixels: Vec<u8>,
 }
@@ -31,6 +31,18 @@ struct Geometry {
 }
 
 impl Geometry {
+    #[cfg(target_os = "linux")]
+    fn for_output(
+        size: (u16, u16),
+        hotspot: (u16, u16),
+        logical: [i32; 2],
+        pixels: [i32; 2],
+    ) -> Option<Self> {
+        let x = logical[0] as f32 / pixels[0] as f32;
+        let y = logical[1] as f32 / pixels[1] as f32;
+        Self::new(size, hotspot, (x, y), x.min(y).recip())
+    }
+
     fn new(
         size: (u16, u16),
         hotspot: (u16, u16),
@@ -98,6 +110,68 @@ fn image(shape: &PointerShape, geometry: Geometry) -> Option<Image> {
         image::RgbaImage::from_raw(u32::from(width), u32::from(height), pixels)?,
         geometry,
     ))
+}
+
+#[cfg(target_os = "linux")]
+impl Image {
+    pub(in crate::app::rdp_view) fn for_output(
+        shape: &PointerShape,
+        logical: [i32; 2],
+        pixels: [i32; 2],
+        samples: Option<&super::CursorSamples>,
+    ) -> Option<Self> {
+        let geometry = Geometry::for_output(shape.size(), shape.hotspot(), logical, pixels)?;
+        if !shape.requires_background() {
+            return image(shape, geometry);
+        }
+        let samples = samples?;
+        let (width, height) = shape.size();
+        let pixels = shape.render_overlay(|x, y| samples.sample(x, y));
+        let buffer = image::RgbaImage::from_raw(width.into(), height.into(), pixels)?;
+        Some(prepare_image(buffer, geometry))
+    }
+
+    // Core Wayland has no default-cursor request. Keep a visible arrow on
+    // compositors predating wp_cursor_shape_manager_v1.
+    pub(in crate::app::rdp_view) fn fallback_arrow() -> Self {
+        let rows: &[&[u8]] = &[
+            b"#",
+            b"##",
+            b"#.#",
+            b"#..#",
+            b"#...#",
+            b"#....#",
+            b"#.....#",
+            b"#......#",
+            b"#.......#",
+            b"#........#",
+            b"#.........#",
+            b"#.....#####",
+            b"#..#..#",
+            b"#.# #..#",
+            b"##  #..#",
+            b"#    ##",
+        ];
+        let mut pixels = vec![0; 12 * rows.len() * 4];
+        for (y, row) in rows.iter().enumerate() {
+            for (x, color) in row.iter().enumerate() {
+                let offset = (y * 12 + x) * 4;
+                let argb = match color {
+                    b'#' => 0xff000000u32,
+                    b'.' => 0xffffffff,
+                    _ => continue,
+                };
+                pixels[offset..offset + 4].copy_from_slice(&argb.to_ne_bytes());
+            }
+        }
+        Self {
+            width: 12,
+            height: rows.len() as u32,
+            hotspot: (0, 0),
+            scale: 1,
+            pixels,
+        }
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -272,6 +346,18 @@ impl Cursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_span_cursor_tracks_the_focused_outputs_fractional_scale() {
+        let geometry = Geometry::for_output((25, 30), (5, 10), [2048, 1152], [2560, 1440]).unwrap();
+        assert_eq!(
+            (geometry.width, geometry.height, geometry.scale),
+            (40, 48, 2)
+        );
+        assert_eq!(geometry.hotspot, (4, 8));
+        assert!(Geometry::for_output((25, 30), (5, 10), [0, 0], [2560, 1440]).is_none());
+    }
 
     #[test]
     fn only_a_local_shape_can_start_an_untried_cursor_backend() {

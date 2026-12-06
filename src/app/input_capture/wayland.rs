@@ -22,8 +22,10 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor,
 };
 
+mod keyboard_indicators;
+pub(crate) use keyboard_indicators::KeyboardIndicators;
 mod physical_gesture;
-use physical_gesture::PhysicalReleaseGesture;
+pub(crate) use physical_gesture::PhysicalReleaseGesture;
 
 // A compositor may ask the user to approve the request. Do not leave the RDP
 // click waiting indefinitely when that request is ignored or never answered.
@@ -81,10 +83,26 @@ pub(super) struct Capture {
 
 struct Seat {
     proxy: wl_seat::WlSeat,
+    has_keyboard: bool,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    indicators: KeyboardIndicators,
+}
+
+impl Seat {
+    fn update_keyboard(&mut self, id: u32, enabled: bool, handle: &QueueHandle<State>) {
+        if self.has_keyboard && enabled {
+            self.keyboard
+                .get_or_insert_with(|| self.proxy.get_keyboard(handle, id));
+        } else if let Some(keyboard) = self.keyboard.take() {
+            keyboard.release();
+            self.indicators = KeyboardIndicators::default();
+        }
+    }
 }
 
 struct State {
+    purpose: Purpose,
+    keyboards_enabled: bool,
     surface: wl_surface::WlSurface,
     manager: Option<(u32, manager::ZwpKeyboardShortcutsInhibitManagerV1)>,
     seats: BTreeMap<u32, Seat>,
@@ -97,8 +115,22 @@ struct State {
     release_blocked: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    InhibitShortcuts,
+    ObserveLocks,
+}
+
 impl Capture {
     pub(super) fn request(window: &Window) -> Result<Self> {
+        Self::for_window(window, Purpose::InhibitShortcuts)
+    }
+
+    pub(super) fn observe_locks(window: &Window) -> Result<Self> {
+        Self::for_window(window, Purpose::ObserveLocks)
+    }
+
+    fn for_window(window: &Window, purpose: Purpose) -> Result<Self> {
         let RawDisplayHandle::Wayland(display) = window.display_handle()?.as_raw() else {
             bail!(Message::new(i18n_key::RDP_NATIVE_DISPLAY_NOT_WAYLAND));
         };
@@ -108,7 +140,7 @@ impl Capture {
         };
         // SAFETY: these are live handles from the same GPUI window. Its owner
         // releases the guard before destroying the native window/display.
-        unsafe { Self::from_handles(display.display, surface.surface) }
+        unsafe { Self::from_handles(display.display, surface.surface, purpose) }
     }
 
     /// The display and surface must belong to the same connection and outlive
@@ -117,11 +149,18 @@ impl Capture {
     unsafe fn from_handles(
         display: NonNull<std::ffi::c_void>,
         surface: NonNull<std::ffi::c_void>,
+        purpose: Purpose,
     ) -> Result<Self> {
         // The protocol treats a second inhibitor on the same seat/surface as a
         // fatal error for the entire display. Protect against overlapping pane
         // requests, including while the first one is still awaiting approval.
-        let lease = SurfaceLease::acquire(display.as_ptr() as usize, surface.as_ptr() as usize)?;
+        let lease = match purpose {
+            Purpose::InhibitShortcuts => Some(SurfaceLease::acquire(
+                display.as_ptr() as usize,
+                surface.as_ptr() as usize,
+            )?),
+            Purpose::ObserveLocks => None,
+        };
 
         // SAFETY: GPUI owns this display and surface. The view releases this
         // guard before destroying its window. from_foreign_display creates a
@@ -142,10 +181,14 @@ impl Capture {
         let registry = connection.display().get_registry(&handle, ());
         // Asynchronous completion identifies unsupported compositors without a
         // blocking registry roundtrip on the UI thread.
-        connection.display().sync(&handle, ());
+        if purpose == Purpose::InhibitShortcuts {
+            connection.display().sync(&handle, ());
+        }
         let capture = Self {
             queue,
             state: State {
+                purpose,
+                keyboards_enabled: true,
                 surface,
                 manager: None,
                 seats: BTreeMap::new(),
@@ -161,7 +204,7 @@ impl Capture {
             connection,
             requested_at: Instant::now(),
             released: false,
-            lease: Some(lease),
+            lease,
             _ui_thread: PhantomData,
         };
         capture
@@ -175,6 +218,52 @@ impl Capture {
             Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(()),
             result => result,
         }
+    }
+
+    pub(super) fn needs_lock_dispatch(&self) -> bool {
+        !self.released
+            && self.state.keyboards_enabled
+            && self.state.purpose == Purpose::ObserveLocks
+    }
+
+    pub(super) fn set_observing_locks(&mut self, enabled: bool) {
+        if self.released || self.state.keyboards_enabled == enabled {
+            return;
+        }
+        // Keep the registry across focus changes: Wayland retains get_registry
+        // resources on the server until the entire display disconnects.
+        self.state.keyboards_enabled = enabled;
+        if self.queue.dispatch_pending(&mut self.state).is_err() {
+            self.release();
+            return;
+        }
+        let handle = self.queue.handle();
+        for (&id, seat) in &mut self.state.seats {
+            seat.update_keyboard(id, enabled, &handle);
+        }
+        if self.flush().is_err() {
+            self.release();
+        }
+    }
+
+    pub(super) fn keyboard_locks(&mut self) -> Option<rustrdp::KeyboardLocks> {
+        if self.released {
+            return None;
+        }
+        if self.queue.dispatch_pending(&mut self.state).is_err() || self.flush().is_err() {
+            self.release();
+            return None;
+        }
+        let mut focused = self
+            .state
+            .seats
+            .values()
+            .filter(|seat| seat.indicators.focused);
+        let keyboard = &focused.next()?.indicators;
+        if focused.next().is_some() {
+            return None;
+        }
+        keyboard.snapshot()
     }
 
     pub(super) fn poll_status(&mut self) -> CaptureStatus {
@@ -297,7 +386,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 interface,
                 version,
             } => {
-                if interface == manager::ZwpKeyboardShortcutsInhibitManagerV1::interface().name {
+                if state.purpose == Purpose::InhibitShortcuts
+                    && interface == manager::ZwpKeyboardShortcutsInhibitManagerV1::interface().name
+                {
                     state.manager = Some((name, registry.bind(name, version.min(1), handle, ())));
                     state.maybe_inhibit(handle);
                 } else if interface == wl_seat::WlSeat::interface().name && version >= 5 {
@@ -309,7 +400,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         name,
                         Seat {
                             proxy,
+                            has_keyboard: false,
                             keyboard: None,
+                            indicators: KeyboardIndicators::default(),
                         },
                     );
                 }
@@ -366,15 +459,10 @@ impl Dispatch<wl_seat::WlSeat, u32> for State {
             let Some(seat) = state.seats.get_mut(id) else {
                 return;
             };
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
-                if seat.keyboard.is_none() {
-                    seat.keyboard = Some(seat.proxy.get_keyboard(handle, *id));
-                }
-            } else if let Some(keyboard) = seat.keyboard.take() {
-                keyboard.release();
-                if state.focused_seat == Some(*id) {
-                    state.deny();
-                }
+            seat.has_keyboard = capabilities.contains(wl_seat::Capability::Keyboard);
+            seat.update_keyboard(*id, state.keyboards_enabled, handle);
+            if !seat.has_keyboard && state.focused_seat == Some(*id) {
+                state.deny();
             }
         }
     }
@@ -383,13 +471,40 @@ impl Dispatch<wl_seat::WlSeat, u32> for State {
 impl Dispatch<wl_keyboard::WlKeyboard, u32> for State {
     fn event(
         state: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
+        proxy: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         id: &u32,
         _: &Connection,
         handle: &QueueHandle<Self>,
     ) {
         if state.stopped {
+            return;
+        }
+        if state.purpose == Purpose::ObserveLocks {
+            if let Some(seat) = state.seats.get_mut(id)
+                && seat.keyboard.as_ref() == Some(proxy)
+            {
+                match event {
+                    wl_keyboard::Event::Enter { surface, .. } => {
+                        seat.indicators.focus(surface == state.surface)
+                    }
+                    wl_keyboard::Event::Leave { .. } => seat.indicators.focus(false),
+                    wl_keyboard::Event::Keymap { format, fd, size } => {
+                        seat.indicators.keymap(format, fd, size)
+                    }
+                    wl_keyboard::Event::Modifiers {
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        group,
+                        ..
+                    } => {
+                        seat.indicators
+                            .modifiers(mods_depressed, mods_latched, mods_locked, group)
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         match event {

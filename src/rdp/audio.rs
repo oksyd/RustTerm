@@ -8,13 +8,11 @@ use std::{
     os::{fd::AsRawFd, unix::net::UnixStream},
     ptr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 #[path = "audio/playback.rs"]
 mod playback;
@@ -535,157 +533,29 @@ impl Drop for Pulse {
 
 unsafe extern "C" fn writable(_: *mut c_void, _: usize, _: *mut c_void) {}
 
-pub(super) enum Captured {
-    Opened {
-        generation: u64,
-        available: bool,
-    },
-    Samples {
-        generation: u64,
-        data: Vec<u8>,
-        transmission: CancellationToken,
-        discontinuity: bool,
-    },
-    Failed,
-}
-pub(super) struct Capture {
-    stopped: Arc<AtomicBool>,
-    wake: UnixStream,
-    pub events: mpsc::Receiver<Captured>,
-}
-impl Capture {
-    pub fn new(
-        request: rustrdp::CaptureRequest,
-        allowed: Arc<AtomicBool>,
-        locked: Arc<AtomicBool>,
-        transmission: Arc<Mutex<CancellationToken>>,
-    ) -> Result<Self, RdpError> {
-        let (wake_socket, reader) =
-            UnixStream::pair().map_err(|_| RdpError::MicrophoneUnavailable)?;
-        wake_socket
-            .set_nonblocking(true)
-            .map_err(|_| RdpError::MicrophoneUnavailable)?;
-        reader
-            .set_nonblocking(true)
-            .map_err(|_| RdpError::MicrophoneUnavailable)?;
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = stopped.clone();
-        let (tx, events) = mpsc::channel(8);
-        std::thread::Builder::new()
-            .name("rustterm-rdp-microphone".into())
-            .spawn(move || {
-                let mut poll = PollState {
-                    reader,
-                    stopped: stop.clone(),
-                    deadline: None,
-                    fds: Vec::new(),
-                };
-                let mut opened = false;
-                let mut discontinuity = true;
-                let mut pulse: Option<Pulse> = None;
-                let mut bytes = Vec::new();
-                let mut buffered_epoch = transmission
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                let packet_bytes =
-                    request.frames as usize * usize::from(request.format.channels) * 2;
-                if packet_bytes == 0 || packet_bytes > 256 * 1024 {
-                    let _ = tx.blocking_send(Captured::Opened {
-                        generation: request.generation,
-                        available: false,
-                    });
-                    return;
-                }
-                let result = (|| -> Result<(), ()> {
-                    while !stop.load(Ordering::Acquire) {
-                        if locked.load(Ordering::Acquire) || !allowed.load(Ordering::Acquire) {
-                            if let Some(pulse) = &mut pulse {
-                                pulse.disconnect_stream();
-                            }
-                            bytes.clear();
-                            discontinuity = true;
-                            poll.wait()?;
-                            continue;
-                        }
-                        if pulse.is_none() {
-                            pulse = Some(Pulse::connect(&mut poll)?);
-                        }
-                        let Some(pulse) = &mut pulse else {
-                            return Err(());
-                        };
-                        if pulse.stream.is_null() {
-                            pulse.open_capture(request.format, &mut poll)?;
-                        }
-                        if !opened {
-                            tx.blocking_send(Captured::Opened {
-                                generation: request.generation,
-                                available: true,
-                            })
-                            .map_err(|_| ())?;
-                            opened = true;
-                        }
-                        if buffered_epoch.is_cancelled() {
-                            bytes.clear();
-                            discontinuity = true;
-                        }
-                        let epoch = transmission
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .clone();
-                        buffered_epoch = epoch.clone();
-                        pulse.capture(&mut bytes, &mut poll)?;
-                        if epoch.is_cancelled()
-                            || locked.load(Ordering::Acquire)
-                            || !allowed.load(Ordering::Acquire)
-                        {
-                            bytes.clear();
-                            discontinuity = true;
-                            continue;
-                        }
-                        while bytes.len() >= packet_bytes {
-                            let remaining = bytes.split_off(packet_bytes);
-                            let data = std::mem::replace(&mut bytes, remaining);
-                            match tx.try_send(Captured::Samples {
-                                generation: request.generation,
-                                data,
-                                transmission: epoch.clone(),
-                                discontinuity,
-                            }) {
-                                Ok(()) => discontinuity = false,
-                                Err(mpsc::error::TrySendError::Full(_)) => discontinuity = true,
-                                Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-                if result.is_err() && !stop.load(Ordering::Acquire) {
-                    let event = if opened {
-                        Captured::Failed
-                    } else {
-                        Captured::Opened {
-                            generation: request.generation,
-                            available: false,
-                        }
-                    };
-                    let _ = tx.blocking_send(event);
-                }
-            })
-            .map_err(|_| RdpError::Runtime)?;
-        Ok(Self {
-            stopped,
-            wake: wake_socket,
-            events,
-        })
+type CaptureDevice = Device;
+
+impl Device {
+    fn open_microphone(&mut self, format: AudioFormat) -> Result<(), ()> {
+        if self.pulse.is_none() {
+            let mut pulse = Pulse::connect(&mut self.poll)?;
+            pulse.open_capture(format, &mut self.poll)?;
+            self.pulse = Some(pulse);
+        }
+        Ok(())
     }
-    pub fn refresh(&self) {
-        wake(&self.wake);
+    fn read_microphone(&mut self, bytes: &mut Vec<u8>) -> Result<bool, ()> {
+        self.pulse
+            .as_mut()
+            .ok_or(())?
+            .capture(bytes, &mut self.poll)?;
+        Ok(false)
+    }
+    fn wait_for_capture_control(&mut self) -> Result<(), ()> {
+        self.poll.wait()
     }
 }
-impl Drop for Capture {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        wake(&self.wake);
-    }
-}
+
+#[path = "audio/capture.rs"]
+mod capture;
+pub(super) use capture::{Capture, Captured};

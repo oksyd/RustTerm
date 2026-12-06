@@ -50,7 +50,7 @@
 //!
 //! # Protocol scope
 //!
-//! Supports bitmap desktops, keyboard/mouse input, clipboard, audio, monitor
+//! Supports bitmap desktops, keyboard, mouse and multitouch input, clipboard, audio, monitor
 //! layouts and drive-redirection messages. Device I/O belongs to the caller.
 //! The optional `graphics` feature adds the graphics pipeline with RemoteFX,
 //! ClearCodec and H.264 AVC420/AVC444. Enable it explicitly through
@@ -80,16 +80,24 @@ mod drive;
 mod gfx;
 pub mod graphics;
 mod input;
-mod monitor;
+pub mod monitor;
 pub mod multitransport;
+#[cfg(feature = "auto-reconnect")]
+mod reconnect;
 pub mod remote_app;
 mod session;
 pub mod udp;
 pub mod wire;
 
+#[cfg(feature = "auto-reconnect")]
+pub use reconnect::AutoReconnectCookie;
+
 pub use channels::audio::{AudioEvent, AudioFormat, AudioSamples, AudioToken};
 pub use channels::audio_input::{CaptureEvent, CaptureRequest};
 pub use channels::clipboard::encode_clipboard_file_descriptors;
+pub use channels::rdpei::{
+    PenAttributes, PenFrame, PenPhase, TouchAttributes, TouchContact, TouchFrame, TouchPhase,
+};
 pub use clipboard::{
     ClipboardContent, ClipboardFile, ClipboardFileRequest, MAX_CLIPBOARD_FILE_CHUNK,
     MAX_CLIPBOARD_FILES,
@@ -99,7 +107,11 @@ pub use connection::{Connector, HandshakeOutput, NegotiationResponse, SecurityPr
 pub use drive::{DriveCompletion, DriveRequest};
 #[cfg(feature = "graphics")]
 pub use gfx::GraphicsFrameTiming;
-pub use input::{EncodedInput, Input, InputController, InputGeneration, MouseButton};
+#[cfg(feature = "graphics")]
+pub use gfx::avc::{Avc420Decoder, Avc420Factory, Avc420Output};
+pub use input::{
+    EncodedInput, Input, InputController, InputGeneration, KeyboardLocks, MouseButton,
+};
 pub use monitor::Monitor;
 pub use session::{Event, FrameToken, GraphicsFrame, Session};
 
@@ -276,6 +288,13 @@ pub struct ClientConfig {
     pub monitors: Vec<Monitor>,
     /// Permit microphone capture requests; default false.
     pub audio_input: bool,
+    /// Local touch digitizer contact capacity. Zero disables the MS-RDPEI listener.
+    pub touch_max_contacts: u8,
+    /// Offer single active-pen redirection when the local client can provide pen samples.
+    pub pen_input: bool,
+    /// Advertise auto-reconnect and return session-bound cookies to the caller.
+    #[cfg(feature = "auto-reconnect")]
+    pub auto_reconnect: bool,
     /// Explicitly shared device names. The caller supplies all filesystem access.
     pub shared_drives: Vec<String>,
     /// Request the Display Control channel; default true.
@@ -284,6 +303,9 @@ pub struct ClientConfig {
     /// `graphics` feature and presentation-driven acknowledgements.
     /// Disabled by default.
     pub graphics_pipeline: bool,
+    /// Optional platform H.264 decoder for negotiated AVC420 and AVC444 updates.
+    #[cfg(feature = "graphics")]
+    pub avc_decoder: Option<Avc420Factory>,
     /// Offer additional reliable and lossy transports. Disabled by default.
     pub multitransport: bool,
     /// Maximum server-to-client bulk compression package. Disabled by default.
@@ -320,9 +342,15 @@ impl Default for ClientConfig {
             audio_output: false,
             dynamic_resolution: true,
             graphics_pipeline: false,
+            #[cfg(feature = "graphics")]
+            avc_decoder: None,
             multitransport: false,
             monitors: Vec::new(),
             audio_input: false,
+            touch_max_contacts: 0,
+            pen_input: false,
+            #[cfg(feature = "auto-reconnect")]
+            auto_reconnect: false,
             shared_drives: Vec::new(),
             bulk_compression: None,
             allow_lossy_bitmaps: false,

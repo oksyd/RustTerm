@@ -31,3 +31,6 @@ pub mod update;
 #[cfg(windows)]
 mod windows_directory;
 mod windows_filename;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod x11_connection;

@@ -16,6 +16,8 @@ pub struct Monitor {
     pub primary: bool,
     /// Desktop scaling percentage, between 100 and 500.
     pub scale: u32,
+    /// Clockwise rotation in degrees (0, 90, 180 or 270).
+    pub orientation: u16,
 }
 impl Monitor {
     /// Create an unscaled primary monitor at the desktop origin.
@@ -27,11 +29,14 @@ impl Monitor {
             height,
             primary: true,
             scale: 100,
+            orientation: 0,
         }
     }
 }
 
-pub(crate) fn validate(monitors: &[Monitor], limits: Limits) -> Result<(u16, u16)> {
+/// Return the bounding desktop dimensions after checking the monitor origins,
+/// adjacency, per-monitor attributes and the caller's allocation limits.
+pub fn validate(monitors: &[Monitor], limits: Limits) -> Result<(u16, u16)> {
     if monitors.is_empty()
         || monitors.len() > 16
         || monitors.iter().filter(|m| m.primary).count() != 1
@@ -46,6 +51,7 @@ pub(crate) fn validate(monitors: &[Monitor], limits: Limits) -> Result<(u16, u16
         if !(200..=8192).contains(&monitor.width)
             || !(200..=8192).contains(&monitor.height)
             || !monitor.width.is_multiple_of(2)
+            || !matches!(monitor.orientation, 0 | 90 | 180 | 270)
             || !(100..=500).contains(&monitor.scale)
             || (monitor.primary && (monitor.left != 0 || monitor.top != 0))
         {
@@ -117,6 +123,7 @@ mod tests {
                 height: 720,
                 primary: false,
                 scale: 100,
+                orientation: 0,
             },
         ];
         assert_eq!(validate(&monitors, Limits::default()).unwrap(), (2560, 720));

@@ -309,7 +309,10 @@ fn confirm_active(
     // Microsoft servers require LONG_CREDENTIALS_SUPPORTED together with
     // FASTPATH_OUTPUT_SUPPORTED (MS-RDPBCGR 6, notes 24–25). Save Session Info
     // already accepts the long logon form during activation and active sessions.
-    general[10..12].copy_from_slice(&0x0405u16.to_le_bytes());
+    let flags = 0x0405u16;
+    #[cfg(feature = "auto-reconnect")]
+    let flags = flags | if config.auto_reconnect { 0x0008 } else { 0 };
+    general[10..12].copy_from_slice(&flags.to_le_bytes());
     capability(&mut caps, &mut count, 1, &general);
 
     let mut bitmap = [0; 24];
@@ -473,14 +476,6 @@ impl ActivationFinalizer {
         }
         if share_id != self.share_id {
             return Err(Error::Invalid("activation share identifier"));
-        }
-        if kind == 38 {
-            // Login metadata is not exposed and reconnect cookies are not
-            // retained. Its enclosing Share PDU already bounds the payload.
-            if reader.u32_le()? > 3 {
-                return Err(Error::Invalid("Save Session Info type"));
-            }
-            return Ok(false);
         }
         if kind == 55 {
             let count = reader.u32_le()? as usize;
@@ -820,42 +815,5 @@ mod tests {
         let general = &caps.iter().find(|(kind, _)| *kind == 1).unwrap().1;
         assert_eq!(general.len(), 20);
         assert_eq!(u16::from_le_bytes([general[10], general[11]]), 0x0405);
-    }
-
-    #[test]
-    fn long_logon_notification_preserves_the_finalization_sequence() {
-        let mut finalizer = ActivationFinalizer {
-            share_id: 1,
-            stage: 0,
-        };
-        // TS_LOGON_INFO_VERSION_2 with a user name beyond the v1 fixed field.
-        let name: Vec<u8> = "a"
-            .repeat(300)
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let mut logon = 1u32.to_le_bytes().to_vec();
-        logon.extend_from_slice(&1u16.to_le_bytes());
-        for value in [576, 1, 2, name.len() as u32] {
-            logon.extend_from_slice(&value.to_le_bytes());
-        }
-        logon.extend_from_slice(&[0; 558]);
-        logon.extend_from_slice(&[0; 2]);
-        logon.extend_from_slice(&name);
-        assert!(!finalizer.advance_data(1, 38, &logon).unwrap());
-        assert!(!finalizer.advance_data(1, 31, &[1, 0, 0, 0]).unwrap());
-        assert!(
-            !finalizer
-                .advance_data(1, 20, &[4, 0, 0, 0, 0, 0, 0, 0])
-                .unwrap()
-        );
-        assert!(!finalizer.advance_data(1, 38, &logon).unwrap());
-        assert!(
-            !finalizer
-                .advance_data(1, 20, &[2, 0, 0, 0, 0, 0, 0, 0])
-                .unwrap()
-        );
-        assert!(finalizer.advance_data(1, 40, &[0; 8]).unwrap());
     }
 }

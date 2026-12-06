@@ -60,6 +60,12 @@ impl GraphicsFrame<'_> {
 /// graphics change; the caller decides how to present clipboard text or errors.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    /// The server requested that these keyboard lock indicators be shown locally.
+    KeyboardIndicators(crate::KeyboardLocks),
+    /// A new auto-reconnect verifier, or None when the server rejects the old one.
+    /// Replace any earlier cookie and keep it only in volatile memory.
+    #[cfg(feature = "auto-reconnect")]
+    AutoReconnect(Option<crate::AutoReconnectCookie>),
     /// RemoteApp launch status or a remote window lifecycle change.
     RemoteApp(crate::remote_app::RemoteAppEvent),
     /// Write this complete packet to the existing authenticated transport.
@@ -84,6 +90,8 @@ pub enum Event {
     GraphicsChanged,
     /// Deactivate All ended this activation. Discard its unpublished frames.
     Deactivated,
+    /// Whether the active session can currently receive native digitizer frames.
+    TouchReady(bool),
     /// The server started a logical graphics frame; defer presentation.
     GraphicsFrameBegin {
         /// Server-assigned frame identifier.
@@ -190,6 +198,7 @@ pub struct Session {
     graphics: Graphics,
     input: SessionInput,
     channels: Channels,
+    reported_touch_ready: bool,
     remote_windows: crate::remote_app::Windows,
     bulk: Option<(BulkCompression, BulkDecoder)>,
     fragment: Option<Fragment>,
@@ -234,6 +243,7 @@ impl Session {
             graphics_cache: crate::gfx::BitmapCacheSize::Small,
             graphics: Graphics::new(info.width, info.height, config.limits)?,
             channels: Channels::new(&info.channels, &config, info.vc_chunk_size)?,
+            reported_touch_ready: false,
             remote_windows: crate::remote_app::Windows::default(),
             bulk: config
                 .bulk_compression
@@ -491,6 +501,7 @@ impl Session {
                         payload,
                     )?;
                     self.channel_events_with_frames(actions, &mut events, on_frame)?;
+                    self.sync_touch_readiness(&mut events)?;
                 }
             }
         }
@@ -826,6 +837,71 @@ impl Session {
     pub fn cancel_viewport(&mut self) {
         self.channels.cancel_viewport();
     }
+
+    /// True after the MS-RDPEI handshake, while both the desktop and input channel are active.
+    pub fn touch_ready(&self) -> bool {
+        self.is_active() && self.channels.touch_ready()
+    }
+
+    /// Sends one native digitizer sample on the negotiated input dynamic channel.
+    /// Samples arriving while touch is unavailable are discarded.
+    pub fn touch_frame(&mut self, frame: &crate::TouchFrame) -> Result<Vec<Event>> {
+        if !self.touch_ready() {
+            return Ok(Vec::new());
+        }
+        self.channel_operation(|channels| {
+            channels.digitizer_input(crate::channels::rdpei::DigitizerInput::Touch(frame))
+        })
+    }
+
+    /// Ends all active remote contacts as canceled, for example when local touch capture is lost.
+    pub fn cancel_touch(&mut self) -> Result<Vec<Event>> {
+        if !self.touch_ready() {
+            return Ok(Vec::new());
+        }
+        self.channel_operation(|channels| {
+            channels.digitizer_input(crate::channels::rdpei::DigitizerInput::CancelTouch)
+        })
+    }
+
+    /// Whether native single-pen redirection was negotiated for this desktop.
+    pub fn pen_ready(&self) -> bool {
+        self.is_active() && self.channels.pen_ready()
+    }
+
+    /// Send one digitizer pen sample while the input channel permits it.
+    pub fn pen_frame(&mut self, frame: &crate::PenFrame) -> Result<Vec<Event>> {
+        if !self.pen_ready() {
+            return Ok(Vec::new());
+        }
+        self.channel_operation(|channels| {
+            channels.digitizer_input(crate::channels::rdpei::DigitizerInput::Pen(frame))
+        })
+    }
+
+    /// Cancel all active fingers, pen tips and pen hover when local input is released.
+    pub fn cancel_digitizers(&mut self) -> Result<Vec<Event>> {
+        if !self.touch_ready() {
+            return Ok(Vec::new());
+        }
+        self.channel_operation(|channels| {
+            channels.digitizer_input(crate::channels::rdpei::DigitizerInput::CancelAll)
+        })
+    }
+
+    fn sync_touch_readiness(&mut self, events: &mut Vec<Event>) -> Result<()> {
+        let ready = self.touch_ready();
+        if ready != self.reported_touch_ready {
+            self.reported_touch_ready = ready;
+            if ready {
+                // Static channel suspension and desktop deactivation can prevent
+                // a local release from reaching the server until input resumes.
+                events.extend(self.cancel_digitizers()?);
+            }
+            events.push(Event::TouchReady(ready));
+        }
+        Ok(())
+    }
     /// Report whether the requested local microphone stream could be opened.
     pub fn confirm_capture(&mut self, generation: u64, available: bool) -> Result<Vec<Event>> {
         self.channel_operation(|channels| channels.confirm_capture(generation, available))
@@ -913,11 +989,12 @@ impl Session {
                 ChannelEvent::DisplayReady => {} // Channels sends any pending latest size itself.
                 #[cfg(feature = "graphics")]
                 ChannelEvent::GraphicsOpened => {
-                    let gfx = crate::gfx::Gfx::new(
+                    let mut gfx = crate::gfx::Gfx::new(
                         self.config.limits,
                         self.config.allow_lossy_bitmaps,
                         self.graphics_cache,
                     );
+                    gfx.avc_decoder = self.config.avc_decoder;
                     let actions = self.channels.send_graphics(gfx.capabilities())?;
                     self.gfx = Some(gfx);
                     #[cfg(feature = "parallel")]
@@ -990,6 +1067,7 @@ impl Session {
                 self.frame_acknowledgements.reset(false);
                 self.fragment = None;
                 events.push(Event::Deactivated);
+                self.sync_touch_readiness(events)?;
                 Ok(false)
             }
             7 => self.share_data(reader.remaining(), events),
@@ -1038,11 +1116,30 @@ impl Session {
         if payload.len().saturating_add(18) > self.config.limits.max_pdu {
             return Err(Error::Limit("Share Data payload"));
         }
+        if kind == 38 {
+            if share_id != self.info.share_id {
+                return Err(Error::Invalid("logon share identifier"));
+            }
+            let mut logon = Reader::new(payload);
+            match logon.u32_le()? {
+                #[cfg(feature = "auto-reconnect")]
+                3 if self.config.auto_reconnect => {
+                    if let Some(cookie) = crate::AutoReconnectCookie::from_logon(logon.remaining())?
+                    {
+                        events.push(Event::AutoReconnect(Some(cookie)));
+                    }
+                }
+                0..=3 => {}
+                _ => return Err(Error::Invalid("logon information type")),
+            }
+            return Ok(false);
+        }
         if let State::Activating(finalizer) = &mut self.state
-            && matches!(kind, 20 | 31 | 38 | 40 | 47 | 54 | 55)
+            && matches!(kind, 20 | 31 | 40 | 47 | 54 | 55)
         {
             if finalizer.advance_data(share_id, kind, payload)? {
                 self.state = State::Active;
+                self.sync_touch_readiness(events)?;
                 events.extend(
                     self.input
                         .release_after_activation(&self.info)?
@@ -1115,14 +1212,26 @@ impl Session {
                     Err(Error::Disconnect(code))
                 }
             }
-            // These notifications carry no desktop pixels. Hardware LEDs, local
-            // IME state, beeps and auto-reconnect cookies are deliberately unused.
             20 | 34 | 40 => {
                 reader.skip(8)?;
                 reader.finish()?;
                 Ok(false)
             }
-            31 | 41 | 50 | 54 => {
+            #[cfg(feature = "auto-reconnect")]
+            50 if self.config.auto_reconnect => {
+                reader.skip(4)?;
+                reader.finish()?;
+                events.push(Event::AutoReconnect(None));
+                Ok(false)
+            }
+            41 => {
+                reader.skip(2)?; // UnitId is ignored per MS-RDPBCGR 2.2.8.2.1.1.
+                let locks = crate::KeyboardLocks::from_flags(reader.u16_le()?);
+                reader.finish()?;
+                events.push(Event::KeyboardIndicators(locks));
+                Ok(false)
+            }
+            31 | 50 | 54 => {
                 reader.skip(4)?;
                 reader.finish()?;
                 Ok(false)
@@ -1130,13 +1239,6 @@ impl Session {
             45 => {
                 reader.skip(10)?;
                 reader.finish()?;
-                Ok(false)
-            }
-            38 => {
-                if reader.u32_le()? > 3 {
-                    return Err(Error::Invalid("logon information type"));
-                }
-                // No reconnect cookie or identity from this payload is retained.
                 Ok(false)
             }
             55 => {
@@ -1362,6 +1464,127 @@ fn server_pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn channel_packet(payload: &[u8]) -> Vec<u8> {
+        let mut body = (payload.len() as u32).to_le_bytes().to_vec();
+        body.extend(3u32.to_le_bytes());
+        body.extend(payload);
+        let mut packet = wire::mcs_send_data(1002, 1004, &body).unwrap();
+        packet[7] = 0x68;
+        packet
+    }
+
+    #[test]
+    fn touch_releases_contacts_across_suspend_reactivation_and_channel_reopen() {
+        use crate::{TouchContact, TouchFrame, TouchPhase};
+        let base = session();
+        let mut config = base.config;
+        config.touch_max_contacts = 5;
+        let mut info = base.info;
+        info.channels.push(crate::Channel {
+            id: 1004,
+            name: "drdynvc".into(),
+        });
+        let mut session = Session::new(config, info).unwrap();
+        let sample = |phase| TouchFrame {
+            captured_at: std::time::Instant::now(),
+            contacts: vec![TouchContact {
+                attributes: Default::default(),
+                id: 0,
+                x: 1,
+                y: 1,
+                phase,
+            }],
+        };
+        let create = b"\x10\x07Microsoft::Windows::RDS::Input\0";
+        let ready = [0x30, 7, 1, 0, 10, 0, 0, 0, 0, 0, 1, 0];
+        let send = |session: &mut Session, payload: &[u8]| {
+            session.process(&channel_packet(payload)).unwrap()
+        };
+        send(&mut session, &[0x50, 0, 1, 0]);
+        send(&mut session, create);
+        assert!(
+            session
+                .touch_frame(&sample(TouchPhase::Down))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            send(&mut session, &ready).as_slice(),
+            [Event::Send(_), Event::TouchReady(true)]
+        ));
+        let down = session.touch_frame(&sample(TouchPhase::Down)).unwrap();
+        let [Event::Send(packet)] = down.as_slice() else {
+            panic!("expected touch DVC data")
+        };
+        let mut packet = packet.clone();
+        packet[7] = 0x68;
+        let (_, channel, payload) = wire::mcs_indication(&packet).unwrap();
+        assert_eq!(channel, 1004);
+        assert_eq!(&payload[8..12], &[0x30, 7, 3, 0]);
+
+        assert_eq!(
+            send(&mut session, &[0x30, 7, 4, 0, 6, 0, 0, 0]),
+            [Event::TouchReady(false)]
+        );
+        assert!(session.cancel_touch().unwrap().is_empty());
+        assert!(matches!(
+            send(&mut session, &[0x30, 7, 5, 0, 6, 0, 0, 0]).as_slice(),
+            [Event::Send(_), Event::TouchReady(true)]
+        ));
+        assert!(
+            session
+                .touch_frame(&sample(TouchPhase::Up))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            session
+                .touch_frame(&sample(TouchPhase::Down))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let deactivate = wire::share_control(1002, 6, &[1, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(
+            session.process(&share_packet(&deactivate)).unwrap(),
+            [Event::Deactivated, Event::TouchReady(false)]
+        );
+        assert!(
+            session
+                .touch_frame(&sample(TouchPhase::Up))
+                .unwrap()
+                .is_empty()
+        );
+        session
+            .process(&share_packet(&crate::connection::tests::demand_active()))
+            .unwrap();
+        for (kind, body) in [
+            (31, vec![1, 0, 0, 0]),
+            (20, vec![4, 0, 0, 0, 0, 0, 0, 0]),
+            (20, vec![2, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            session.process(&slow(kind, &body)).unwrap();
+        }
+        let reactivated = session.process(&slow(40, &[0; 8])).unwrap();
+        assert!(
+            reactivated
+                .windows(2)
+                .any(|pair| matches!(pair, [Event::Send(_), Event::TouchReady(true)]))
+        );
+        assert!(session.cancel_touch().unwrap().is_empty());
+        assert!(matches!(
+            send(&mut session, &[0x40, 7]).as_slice(),
+            [Event::Send(_), Event::TouchReady(false)]
+        ));
+        send(&mut session, create);
+        assert!(!session.touch_ready());
+        assert!(matches!(
+            send(&mut session, &ready).as_slice(),
+            [Event::Send(_), Event::TouchReady(true)]
+        ));
+    }
 
     #[test]
     fn concurrent_input_encodes_while_graphics_callback_is_blocked() {
@@ -2170,6 +2393,95 @@ mod tests {
         packet
     }
 
+    #[test]
+    fn long_logon_notification_preserves_the_finalization_sequence() {
+        let mut session = session();
+        session.state = State::Activating(ActivationFinalizer::new(&session.info));
+        // TS_LOGON_INFO_VERSION_2 with a user name beyond the v1 fixed field.
+        let name: Vec<u8> = "a"
+            .repeat(300)
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut logon = 1u32.to_le_bytes().to_vec();
+        logon.extend_from_slice(&1u16.to_le_bytes());
+        for value in [576, 1, 2, name.len() as u32] {
+            logon.extend_from_slice(&value.to_le_bytes());
+        }
+        logon.extend_from_slice(&[0; 558]);
+        logon.extend_from_slice(&[0; 2]);
+        logon.extend_from_slice(&name);
+        for (kind, payload) in [
+            (38, logon.as_slice()),
+            (31, &[1, 0, 0, 0]),
+            (20, &[4, 0, 0, 0, 0, 0, 0, 0]),
+            (38, &logon),
+            (20, &[2, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            assert!(session.process(&slow(kind, payload)).unwrap().is_empty());
+            assert!(!session.is_active());
+        }
+        session.process(&slow(40, &[0; 8])).unwrap();
+        assert!(session.is_active());
+    }
+
+    #[cfg(feature = "auto-reconnect")]
+    #[test]
+    fn extended_logon_hands_the_cookie_to_the_connection_owner() {
+        let mut session = session();
+        session.config.auto_reconnect = true;
+        let mut payload = 3u32.to_le_bytes().to_vec();
+        payload.extend_from_slice(&608u16.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        for n in [28u32, 28, 1, 42] {
+            payload.extend_from_slice(&n.to_le_bytes());
+        }
+        payload.extend_from_slice(&[0x55; 16]);
+        payload.extend_from_slice(&[0; 570]);
+        let pdu = slow(38, &payload);
+        // Verify both Enhanced RDP client responses against independent HMAC-MD5
+        // vectors, including a server cookie update during reactivation.
+        for (byte, length, expected) in [
+            (
+                0x55,
+                608u16,
+                [
+                    0xa3, 0xba, 0x96, 0xdd, 0x23, 0xad, 0x75, 0x02, 0x3e, 0x50, 0x89, 0x7c, 0x61,
+                    0xba, 0x5b, 0x30,
+                ],
+            ),
+            (
+                0x56,
+                604,
+                [
+                    0x40, 0x55, 0x34, 0x4b, 0xba, 0xae, 0xab, 0xc9, 0xab, 0xa0, 0xfd, 0xa6, 0xfb,
+                    0x91, 0x80, 0x50,
+                ],
+            ),
+        ] {
+            payload[4..6].copy_from_slice(&length.to_le_bytes());
+            payload[26..42].fill(byte);
+            let events = session.process(&slow(38, &payload)).unwrap();
+            let [Event::AutoReconnect(Some(cookie))] = events.as_slice() else {
+                panic!("expected a cookie")
+            };
+            assert_eq!(
+                &cookie.packet()[..12],
+                &[28, 0, 0, 0, 1, 0, 0, 0, 42, 0, 0, 0]
+            );
+            assert_eq!(&cookie.packet()[12..], &expected);
+            assert_eq!(format!("{cookie:?}"), "AutoReconnectCookie([REDACTED])");
+            session.state = State::Activating(ActivationFinalizer::new(&session.info));
+        }
+        // Even during activation the server can decline the old ticket while
+        // continuing with its ordinary logon flow.
+        let failed = session.process(&slow(50, &[0; 4])).unwrap();
+        assert_eq!(failed, [Event::AutoReconnect(None)]);
+        session.config.auto_reconnect = false;
+        assert!(session.process(&pdu).unwrap().is_empty());
+    }
+
     fn single_pixel_bitmap() -> Vec<u8> {
         let mut payload = Vec::new();
         for field in [1_u16, 1, 0, 0, 0, 0, 1, 1, 24, 0, 4] {
@@ -2275,6 +2587,27 @@ mod tests {
         assert_eq!(session.graphics().pixels(), pixels);
         session.state = State::Closed;
         assert!(session.keep_awake().is_err());
+    }
+
+    #[test]
+    fn server_keyboard_indicators_decode_the_four_leds_independently_of_unit_id() {
+        for mask in 0..16u8 {
+            let events = session()
+                .process(&slow(41, &[0x34, 0x12, mask, 0x80]))
+                .unwrap();
+            assert_eq!(
+                events,
+                [Event::KeyboardIndicators(crate::KeyboardLocks {
+                    scroll_lock: mask & 1 != 0,
+                    num_lock: mask & 2 != 0,
+                    caps_lock: mask & 4 != 0,
+                    kana_lock: mask & 8 != 0,
+                })]
+            );
+        }
+        for payload in [&[0; 3][..], &[0; 5][..]] {
+            assert!(session().process(&slow(41, payload)).is_err());
+        }
     }
 
     #[test]
