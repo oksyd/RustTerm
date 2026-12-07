@@ -1,9 +1,18 @@
+## [0.1.33] - 2026-12-07
+
+### 🐛 Bug Fixes
+
+- Ci
 ## [0.1.32] - 2026-12-07
 
 ### 🚀 Features
 
 - Sync encrypted settings, connections, and credentials via Git
 - Detach and reattach live session tabs by dragging
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.32
 ## [0.1.31] - 2026-12-07
 
 ### 🐛 Bug Fixes
