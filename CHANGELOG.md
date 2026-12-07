@@ -1,3 +1,18 @@
+## [0.1.30] - 2026-12-07
+
+### 🚀 Features
+
+- Show per-field credential states in connection dialogs
+- Add Proxmox VE connections with VM power controls and VNC consoles
+
+### 🐛 Bug Fixes
+
+- *(rdp)* Accept logon info lengths that exclude padding
+## [0.1.29] - 2026-12-06
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.29
 ## [0.1.28] - 2026-12-05
 
 ### 🚀 Features
