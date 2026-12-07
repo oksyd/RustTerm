@@ -1,12 +1,10 @@
 //! A tab belongs to the session workspace throughout a gesture. Transferring
 //! it on release keeps cancellation independent of the terminal/RDP lifecycle.
 mod drop_site;
-#[cfg(any(windows, target_os = "linux"))]
-mod preview;
-#[cfg(any(windows, target_os = "linux"))]
-use preview::PreviewImage;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(windows, target_os = "linux"))]
+mod preview;
 #[cfg(windows)]
 mod windows;
 

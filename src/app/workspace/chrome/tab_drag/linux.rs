@@ -1,3 +1,4 @@
+use super::preview::PreviewImage;
 use super::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
