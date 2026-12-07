@@ -1,12 +1,13 @@
 //! Embedded Fluent catalogs for application text. Terminal output, filenames and
 //! user input are values, never translation identifiers.
 
+mod catalog;
 mod language;
 mod message;
 
-use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
-use std::{collections::BTreeMap, sync::OnceLock};
-use unic_langid::{CharacterDirection, LanguageIdentifier};
+use catalog::Catalog;
+use fluent_bundle::FluentArgs;
+use std::sync::OnceLock;
 
 pub use language::{Language, current_language, set_language};
 pub use message::{Argument, Message};
@@ -14,61 +15,20 @@ pub use message::{Argument, Message};
 struct LocaleDefinition {
     code: &'static str,
     native_name: &'static str,
-    resources: &'static [&'static str],
+    plain: &'static [Option<&'static str>],
+    runtime: &'static str,
+    #[cfg(test)]
+    sources: &'static [&'static str],
+    catalog: OnceLock<Catalog>,
 }
 
 include!(concat!(env!("OUT_DIR"), "/i18n_catalogs.rs"));
 
-struct Catalog {
-    bundle: FluentBundle<FluentResource>,
-    plain: BTreeMap<String, String>,
-}
-
-impl Catalog {
-    fn new(code: &str, resources: &[&str], static_messages: &[&str]) -> Self {
-        let locale: LanguageIdentifier = code.parse().expect("validated locale identifier");
-        let isolate = locale.character_direction() == CharacterDirection::RTL;
-        let mut bundle = FluentBundle::new_concurrent(vec![locale]);
-        bundle.add_builtins().expect("unique Fluent builtin names");
-        // Keep technical values free of invisible marks in LTR interfaces while
-        // isolating embedded values when a right-to-left catalog is selected.
-        bundle.set_use_isolating(isolate);
-        for source in resources {
-            let resource = FluentResource::try_new((*source).to_owned())
-                .expect("validated embedded Fluent resource");
-            bundle
-                .add_resource(resource)
-                .expect("unique embedded Fluent identifiers");
-        }
-        let mut catalog = Self {
-            bundle,
-            plain: BTreeMap::new(),
-        };
-        for id in static_messages {
-            if let Some(text) = catalog.format(id, None) {
-                catalog.plain.insert((*id).to_owned(), text);
-            }
-        }
-        catalog
+impl LocaleDefinition {
+    fn catalog(&self) -> &Catalog {
+        self.catalog
+            .get_or_init(|| Catalog::new(self.code, [self.runtime.to_owned()]))
     }
-
-    fn format(&self, id: &str, arguments: Option<&FluentArgs<'_>>) -> Option<String> {
-        let message = self.bundle.get_message(id)?;
-        let pattern = message.value()?;
-        let mut errors = Vec::new();
-        let text = self.bundle.format_pattern(pattern, arguments, &mut errors);
-        errors.is_empty().then(|| text.into_owned())
-    }
-}
-
-fn catalog(language: Language) -> &'static Catalog {
-    static CATALOGS: OnceLock<Vec<OnceLock<Catalog>>> = OnceLock::new();
-    let catalogs = CATALOGS.get_or_init(|| LOCALES.iter().map(|_| OnceLock::new()).collect());
-    let index = language.locale_index();
-    catalogs[index].get_or_init(|| {
-        let locale = &LOCALES[index];
-        Catalog::new(locale.code, locale.resources, STATIC_MESSAGES)
-    })
 }
 
 /// Translate an identifier without arguments. Untranslated messages use the
@@ -78,11 +38,13 @@ pub fn tr(id: &str) -> &str {
 }
 
 fn text_in(language: Language, id: &str) -> &str {
-    catalog(language)
-        .plain
-        .get(id)
-        .or_else(|| catalog(Language::English).plain.get(id))
-        .map_or(id, String::as_str)
+    static_text(language, id).unwrap_or(id)
+}
+
+fn static_text(language: Language, id: &str) -> Option<&'static str> {
+    let index = STATIC_MESSAGES.binary_search(&id).ok()?;
+    LOCALES[language.locale_index()].plain[index]
+        .or_else(|| LOCALES[Language::English.locale_index()].plain[index])
 }
 
 /// Format a message with typed Fluent arguments. Numeric arguments retain their
@@ -92,13 +54,24 @@ pub fn format(id: &str, arguments: &[(&str, Argument)]) -> String {
 }
 
 fn format_in(language: Language, id: &str, arguments: &[(&str, Argument)]) -> String {
+    if let Some(text) = static_text(language, id) {
+        return text.to_owned();
+    }
+    if DYNAMIC_MESSAGES.binary_search(&id).is_err() {
+        return id.to_owned();
+    }
     let mut values = FluentArgs::with_capacity(arguments.len());
     for (name, argument) in arguments {
         values.set(*name, argument.value_in(language));
     }
-    catalog(language)
+    LOCALES[language.locale_index()]
+        .catalog()
         .format(id, Some(&values))
-        .or_else(|| catalog(Language::English).format(id, Some(&values)))
+        .or_else(|| {
+            LOCALES[Language::English.locale_index()]
+                .catalog()
+                .format(id, Some(&values))
+        })
         .unwrap_or_else(|| id.to_owned())
 }
 
@@ -130,8 +103,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compiled_translations_match_the_complete_fluent_resources() {
+        for language in Language::available().skip(1) {
+            let locale = &LOCALES[language.locale_index()];
+            let original =
+                Catalog::new(locale.code, locale.sources.iter().map(|s| (*s).to_owned()));
+            for id in STATIC_MESSAGES {
+                assert_eq!(
+                    static_text(language, id),
+                    original.format(id, None).as_deref(),
+                    "{} {id}",
+                    locale.code
+                );
+            }
+            for count in [0, 1, 2] {
+                let mut args = FluentArgs::new();
+                for name in TEST_ARGUMENTS {
+                    args.set(*name, count);
+                }
+                for id in DYNAMIC_MESSAGES {
+                    let expected = original.format(id, Some(&args));
+                    assert!(expected.is_some(), "{} {id}", locale.code);
+                    assert_eq!(
+                        locale.catalog().format(id, Some(&args)),
+                        expected,
+                        "{} {id}",
+                        locale.code
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_message_arguments_fall_back_without_panicking() {
-        let catalog = Catalog::new("en", &["message = { $required }"], &[]);
+        let catalog = Catalog::new("en", ["message = { $required }".into()]);
         assert!(catalog.format("message", None).is_none());
         assert_eq!(
             format_in(Language::English, messages::COMMON_TIME_MINUTES_AGO, &[]),
@@ -142,8 +148,8 @@ mod tests {
     #[test]
     fn fluent_uses_locale_plural_rules_and_literal_parameter_values() {
         let source = "count = { $count ->\n    [one] one\n    [few] few\n   *[other] other\n}\npath = { $path }";
-        let english = Catalog::new("en", &[source], &[]);
-        let russian = Catalog::new("ru", &[source], &[]);
+        let english = Catalog::new("en", [source.into()]);
+        let russian = Catalog::new("ru", [source.into()]);
         for (catalog, count, expected) in [
             (&english, 1, "one"),
             (&english, 2, "other"),
@@ -164,22 +170,24 @@ mod tests {
     }
 
     #[test]
-    fn static_messages_resolve_terms_once() {
+    fn static_messages_resolve_terms() {
         let catalog = Catalog::new(
             "en",
-            &["-app = RustTerm\nwelcome = Welcome to { -app }"],
-            &["welcome"],
+            ["-app = RustTerm\nwelcome = Welcome to { -app }".into()],
         );
-        assert_eq!(catalog.plain["welcome"], "Welcome to RustTerm");
-        assert!(!catalog.plain.contains_key("unknown"));
+        assert_eq!(
+            catalog.format("welcome", None).as_deref(),
+            Some("Welcome to RustTerm")
+        );
+        assert!(catalog.format("unknown", None).is_none());
         assert_eq!(text_in(Language::English, "unknown"), "unknown");
     }
 
     #[test]
     fn number_function_is_available_in_cached_and_parameterized_messages() {
         let source = "fixed = { NUMBER(1) }\nrank = { NUMBER($count, type: \"ordinal\") ->\n    [two] { $count }nd\n   *[other] { $count }th\n}";
-        let catalog = Catalog::new("en", &[source], &["fixed"]);
-        assert_eq!(catalog.plain["fixed"], "1");
+        let catalog = Catalog::new("en", [source.into()]);
+        assert_eq!(catalog.format("fixed", None).as_deref(), Some("1"));
         for (count, expected) in [(12, "12th"), (22, "22nd")] {
             let mut arguments = FluentArgs::new();
             arguments.set("count", count);

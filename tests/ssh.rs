@@ -1277,6 +1277,8 @@ async fn multiple_jump_hosts_authenticate_each_hop_and_reach_target_shell() {
                 port,
                 username: "alice".into(),
                 identity_file: Some(identity.clone()),
+                managed_key: None,
+                unbound_identity: false,
                 agent_socket: None,
             })
             .collect();

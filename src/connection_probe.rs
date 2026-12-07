@@ -656,6 +656,8 @@ mod tests {
                         port,
                         username: "jump-user".into(),
                         identity_file: None,
+                        managed_key: None,
+                        unbound_identity: false,
                         agent_socket: None,
                     });
                 }

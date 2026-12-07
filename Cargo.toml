@@ -36,10 +36,12 @@ include = [
 cstp = { version = "0.1.0", path = "crates/cstp", default-features = false }
 rustrdp = { version = "0.1.2", path = "crates/rustrdp", default-features = false, features = ["auto-reconnect", "graphics", "parallel"] }
 
+age = { version = "0.13.0", default-features = false }
 alacritty_terminal = { version = "0.26.0", default-features = false }
 anyhow = { version = "1.0.104", default-features = false, features = ["std"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dirs = { version = "5.0.1", default-features = false }
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
@@ -54,6 +56,7 @@ image = { version = "0.25.9", default-features = false, features = ["png", "bmp"
 keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 percent-encoding = "2.3.2"
+pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption", "pem"] }
 portable-pty = { version = "0.9.0", default-features = false }
 qrcodegen = { version = "1.8.0", default-features = false }
 rayon-core = { version = "1.13.0", default-features = false }
@@ -120,13 +123,14 @@ windows-sys = { version = "0.61.2", default-features = false, features = ["Wdk_F
 
 [build-dependencies]
 embed-resource = { version = "3.0.12", default-features = false }
+fluent-bundle = { version = "0.16.0", default-features = false }
 fluent-syntax = { version = "0.12.0", default-features = false }
 proc-macro2 = { version = "1.0.107", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
 toml = { version = "1.1.8", default-features = false, features = ["serde", "parse"] }
-unic-langid = { version = "0.9.6", default-features = false }
+unic-langid = { version = "0.9.6", default-features = false, features = ["likelysubtags"] }
 
 [dev-dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["test-support"] }

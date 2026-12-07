@@ -2,6 +2,9 @@ use rustterm::i18n::Message;
 use rustterm::i18n::messages as i18n_key;
 mod pages;
 mod security;
+mod sync;
+pub use sync::SyncAction;
+pub(crate) use sync::SyncForm;
 mod shortcuts;
 mod updates;
 mod word_selection;
@@ -57,15 +60,17 @@ pub enum SettingsSection {
     Terminal,
     Shortcuts,
     Security,
+    Sync,
     Updates,
 }
 impl SettingsSection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Appearance,
         Self::Terminal,
         Self::Shortcuts,
         Self::Security,
+        Self::Sync,
         Self::Updates,
     ];
 
@@ -76,6 +81,7 @@ impl SettingsSection {
             Self::Appearance => i18n_key::CONNECTIONS_APPEARANCE,
             Self::Terminal => i18n_key::CONNECTIONS_TERMINAL,
             Self::Security => i18n_key::CONNECTIONS_SECURITY,
+            Self::Sync => i18n_key::SYNC_TITLE,
             Self::Updates => i18n_key::UPDATES_TITLE,
         }
     }
@@ -138,6 +144,7 @@ pub struct SettingsForm {
     updates: Entity<Updates>,
     _subscriptions: Vec<Subscription>,
     lock: LockFields,
+    pub(crate) sync: SyncForm,
 }
 impl SettingsForm {
     fn section_count() -> usize {
@@ -223,6 +230,7 @@ impl SettingsForm {
             section_focus: std::array::from_fn(|_| cx.focus_handle()),
             scroll_handles: std::array::from_fn(|_| ScrollHandle::new()),
             _subscriptions: Vec::new(),
+            sync: SyncForm::new(cx),
             lock: LockFields {
                 configured,
                 initial_idle: lock.idle_minutes,
@@ -244,6 +252,7 @@ impl SettingsForm {
             },
         };
         let mut inputs = form.fields.inputs();
+        inputs.extend(form.sync.all_inputs());
         inputs.extend([
             form.lock.current.clone(),
             form.lock.password.clone(),
@@ -306,6 +315,7 @@ impl SettingsForm {
             }
             SettingsSection::Terminal => self.fields.selected_inputs(TERMINAL_FIELDS),
             SettingsSection::Security => self.security_inputs(cx),
+            SettingsSection::Sync => self.sync_inputs(),
             SettingsSection::Updates => self.fields.selected_inputs(&[i18n_key::UPDATES_PROXY]),
         }
     }
@@ -324,6 +334,9 @@ impl SettingsForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.section == SettingsSection::Sync && self.sync.busy {
+            return;
+        }
         if self
             .inputs(cx)
             .iter()
@@ -440,6 +453,7 @@ impl Render for SettingsForm {
             SettingsSection::Appearance => self.appearance(cx),
             SettingsSection::Terminal => self.terminal(cx),
             SettingsSection::Security => self.security(cx),
+            SettingsSection::Sync => self.sync_page(cx),
             SettingsSection::Updates => self.updates_page(cx),
         };
         let navigation =
@@ -452,6 +466,7 @@ impl Render for SettingsForm {
                         SettingsSection::Appearance => Icon::Eye,
                         SettingsSection::Terminal => Icon::Terminal,
                         SettingsSection::Security => Icon::Shield,
+                        SettingsSection::Sync => Icon::Link,
                         SettingsSection::Updates => Icon::Refresh,
                     };
                     ui::preferences_item(
@@ -552,8 +567,11 @@ fn parse_mib(label: &'static str, text: &str) -> anyhow::Result<usize> {
     })
 }
 
-pub struct RestartForUpdate;
-impl gpui::EventEmitter<RestartForUpdate> for SettingsForm {}
+pub enum SettingsAction {
+    RestartForUpdate,
+    Sync(SyncAction),
+}
+impl gpui::EventEmitter<SettingsAction> for SettingsForm {}
 
 fn parse_color(value: &str) -> Option<u32> {
     let value = value.trim();
@@ -566,6 +584,25 @@ fn parse_color(value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn git_sync_is_reachable_without_changing_preferences(app: &mut gpui::TestAppContext) {
+        let (form, cx) = app.add_window_view(|_, cx| {
+            let settings = Settings::default();
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+        });
+        let sync = SettingsSection::ALL
+            .into_iter()
+            .find(|section| section.label() == i18n_key::SYNC_TITLE)
+            .expect("settings navigation must expose Git configuration sync");
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.select_section(sync, window, cx);
+                assert!(!form.is_dirty(cx));
+            });
+        });
+    }
 
     #[test]
     fn history_budget_preserves_sub_mib_values() {

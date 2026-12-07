@@ -759,3 +759,30 @@ connections-auth-unencrypted-key-hint = Leave empty for an unencrypted private k
 auth-challenge-response = Response
 
 pve-auth-challenge-title = Proxmox VE two-factor authentication
+
+connections-managed-key-missing = The managed SSH key is missing. Restore it or choose another key.
+
+connections-key-bind-required = Choose a private key on this device.
+
+connections-managed-key = Managed private key
+
+connections-import-private-key = Import private key…
+
+connections-export-private-key = Export private key…
+
+connections-export-original = Export original
+
+connections-export-unencrypted = Export without passphrase
+
+connections-enable-lock-to-export = Set an application lock password in Settings before exporting a private key.
+
+connections-use-external-key = Use external file
+
+connections-key-exported = Private key exported.
+
+connections-export-key-hint = The original keeps its SSH passphrase. Exporting without one requires the original passphrase. Choose a new file.
+
+connections-choose-managed-key = Use a saved key…
+
+connections-managed-key-invalid = The managed SSH key is invalid or does not match its identifier.
+connections-managed-key-device-error = Could not access this device’s managed SSH key store. If the device key was lost, restore into a new configuration directory.

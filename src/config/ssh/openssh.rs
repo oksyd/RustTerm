@@ -391,6 +391,8 @@ fn resolve(
                 port: hop.port,
                 username: hop.username,
                 identity_file,
+                managed_key: None,
+                unbound_identity: false,
                 agent_socket,
             });
         }

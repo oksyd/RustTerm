@@ -63,7 +63,11 @@ impl SshConfig {
                 (AuthMethod::Agent { socket: left }, AuthMethod::Agent { socket: right }) => {
                     left == right
                 }
-                (AuthMethod::KeyboardInteractive, AuthMethod::KeyboardInteractive) => true,
+                (AuthMethod::KeyboardInteractive, AuthMethod::KeyboardInteractive)
+                | (AuthMethod::UnboundPrivateKey, AuthMethod::UnboundPrivateKey) => true,
+                (AuthMethod::ManagedKey { id: a, .. }, AuthMethod::ManagedKey { id: b, .. }) => {
+                    a == b
+                }
                 (
                     AuthMethod::PrivateKey { path: left, .. },
                     AuthMethod::PrivateKey { path: right, .. },
@@ -111,7 +115,13 @@ impl SshConfig {
                     )?;
                 }
             }
-            AuthMethod::KeyboardInteractive => {}
+            AuthMethod::ManagedKey { id, passphrase } => {
+                if id.is_nil() {
+                    return Err(invalid(i18n_key::CONNECTIONS_INVALID_CREDENTIAL_REFERENCE));
+                }
+                validate_reference(passphrase)?;
+            }
+            AuthMethod::UnboundPrivateKey | AuthMethod::KeyboardInteractive => {}
         }
         if self.jump_hosts.len() > 8 {
             return Err(
@@ -139,6 +149,11 @@ pub enum AuthMethod {
         path: PathBuf,
         passphrase: Option<CredentialRef>,
     },
+    ManagedKey {
+        id: super::Uuid,
+        passphrase: Option<CredentialRef>,
+    },
+    UnboundPrivateKey,
     Agent {
         socket: Option<PathBuf>,
     },
@@ -159,6 +174,10 @@ pub struct SshJumpHost {
     pub port: u16,
     pub username: String,
     pub identity_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_key: Option<super::Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbound_identity: bool,
     pub agent_socket: Option<PathBuf>,
 }
 impl SshJumpHost {
@@ -167,7 +186,12 @@ impl SshJumpHost {
             .map_err(|error| error.at_field(i18n_key::WORKSPACE_HOST))?;
         validate_text(&self.username, 256, i18n_key::CONNECTIONS_SSH_USERNAME)
             .map_err(|error| error.at_field(i18n_key::WORKSPACE_USERNAME))?;
-        if self.port == 0 {
+        if self.port == 0
+            || self.managed_key.is_some_and(|id| id.is_nil())
+            || (self.managed_key.is_some() && self.identity_file.is_some())
+            || (self.unbound_identity
+                && (self.managed_key.is_some() || self.identity_file.is_some()))
+        {
             return Err(invalid(i18n_key::CONNECTIONS_INVALID_SSH_JUMP_HOST));
         }
         for path in [&self.identity_file, &self.agent_socket]
@@ -375,6 +399,8 @@ pub fn parse_jump_hosts(text: &str, username: &str) -> Result<Vec<SshJumpHost>> 
             port,
             username: user.into(),
             identity_file: None,
+            managed_key: None,
+            unbound_identity: false,
             agent_socket: None,
         };
         hop.validate()
@@ -495,6 +521,17 @@ mod tests {
             .validate()
             .unwrap();
         }
+    }
+
+    #[test]
+    fn managed_private_key_reference_round_trips_without_a_local_path() {
+        let id = Uuid::new_v4();
+        let raw = format!("method = 'managed_key'\nid = '{id}'\n");
+        let auth: AuthMethod = toml::from_str(&raw).unwrap();
+        let serialized = toml::to_string(&auth).unwrap();
+        assert!(serialized.contains(&id.to_string()));
+        assert!(!serialized.contains("path"));
+        assert_eq!(auth, toml::from_str(&serialized).unwrap());
     }
 
     #[test]

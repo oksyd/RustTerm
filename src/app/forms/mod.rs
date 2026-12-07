@@ -4,7 +4,7 @@ pub(crate) use probe::{ProbeScope, ProfileTest};
 mod profile;
 mod settings;
 pub use profile::{CredentialChange, ProfileForm, ProfileKind};
-pub use settings::{LockChange, RestartForUpdate, SettingsForm, SettingsSection};
+pub use settings::{LockChange, SettingsAction, SettingsForm, SettingsSection, SyncAction};
 
 use crate::app::{text_input::TextInput, ui};
 use gpui::{AnyElement, App, Context, Div, Entity, Window, div, prelude::*, px, rgb};

@@ -50,6 +50,10 @@ pub(super) fn initial_fields(
             ssh_auth = SshAuthentication::PrivateKey;
             path.display().to_string()
         }
+        AuthMethod::ManagedKey { .. } | AuthMethod::UnboundPrivateKey => {
+            ssh_auth = SshAuthentication::PrivateKey;
+            String::new()
+        }
         AuthMethod::Agent { .. } => {
             ssh_auth = SshAuthentication::Agent;
             String::new()
@@ -256,7 +260,14 @@ impl ProfileForm {
             host: get(i18n_key::WORKSPACE_HOST),
             port: parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?,
             username: get(i18n_key::WORKSPACE_USERNAME),
-            auth: if self.ssh_auth == SshAuthentication::PrivateKey {
+            auth: if self.ssh_auth == SshAuthentication::PrivateKey
+                && let Some(id) = self.managed.id
+            {
+                AuthMethod::ManagedKey {
+                    id,
+                    passphrase: None,
+                }
+            } else if self.ssh_auth == SshAuthentication::PrivateKey {
                 let text = get(i18n_key::CONNECTIONS_PRIVATE_KEY_PATH);
                 // Preserve a pre-existing non-UTF-8 path when its displayed text
                 // was not edited, instead of silently replacing its bytes.
@@ -267,9 +278,23 @@ impl ProfileForm {
                     }) => Some(path),
                     _ => None,
                 });
-                AuthMethod::PrivateKey {
-                    path: preserved_path(&text, original_path),
-                    passphrase: None,
+                if text.is_empty()
+                    && self.original.as_ref().is_some_and(|p| {
+                        matches!(
+                            &p.connection,
+                            Connection::Ssh(SshConfig {
+                                auth: AuthMethod::UnboundPrivateKey,
+                                ..
+                            })
+                        )
+                    })
+                {
+                    AuthMethod::UnboundPrivateKey
+                } else {
+                    AuthMethod::PrivateKey {
+                        path: preserved_path(&text, original_path),
+                        passphrase: None,
+                    }
                 }
             } else {
                 match self.ssh_auth {
@@ -450,6 +475,9 @@ impl ProfileForm {
                                 path.display().to_string(),
                                 String::new(),
                             ),
+                            AuthMethod::ManagedKey { .. } | AuthMethod::UnboundPrivateKey => {
+                                (SshAuthentication::PrivateKey, String::new(), String::new())
+                            }
                             AuthMethod::Agent { socket } => (
                                 SshAuthentication::Agent,
                                 String::new(),
@@ -465,6 +493,7 @@ impl ProfileForm {
                             ),
                         };
                         this.credentials.reset(cx);
+                        this.managed.id = None;
                         this.ssh_auth = auth;
                         for (label, value) in [
                             (i18n_key::WORKSPACE_HOST, config.host.clone()),
@@ -553,11 +582,14 @@ impl ProfileForm {
                                     return;
                                 }
                                 if this.ssh_auth != auth {
+                                    this.managed.close_actions();
                                     this.credentials.reset(cx);
                                 }
                                 this.ssh_auth = auth;
                                 this.picker_error = None;
-                                if auth == SshAuthentication::PrivateKey {
+                                if auth == SshAuthentication::PrivateKey
+                                    && this.managed.id.is_none()
+                                {
                                     this.fields
                                         .field(i18n_key::CONNECTIONS_PRIVATE_KEY_PATH)
                                         .read(cx)
@@ -579,37 +611,43 @@ impl ProfileForm {
                         .selected_rows(&[i18n_key::CONNECTIONS_SSH_AGENT_SOCKET_OPTIONAL]),
                 )
             })
-            .when(self.ssh_auth == SshAuthentication::PrivateKey, |body| {
-                body.child(row(
-                    i18n_key::CONNECTIONS_PRIVATE_KEY_PATH,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                self.fields
-                                    .field(i18n_key::CONNECTIONS_PRIVATE_KEY_PATH)
-                                    .clone(),
-                            ),
-                        )
-                        .child(
-                            ui::text_button_enabled(
-                                "choose-private-key",
-                                if self.native_pending {
-                                    i18n_key::CONNECTIONS_SELECTING
-                                } else {
-                                    i18n_key::COMMON_BROWSE_DIALOG
-                                },
-                                ButtonStyle::Neutral,
-                                !self.native_pending,
+            .when(
+                self.ssh_auth == SshAuthentication::PrivateKey && self.managed.id.is_none(),
+                |body| {
+                    body.child(row(
+                        i18n_key::CONNECTIONS_PRIVATE_KEY_PATH,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    self.fields
+                                        .field(i18n_key::CONNECTIONS_PRIVATE_KEY_PATH)
+                                        .clone(),
+                                ),
                             )
-                            .border_1()
-                            .border_color(rgb(ui::colors().border))
-                            .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                            .on_click(cx.listener(|this, _, _, cx| this.choose_key(cx))),
-                        ),
-                ))
+                            .child(
+                                ui::text_button_enabled(
+                                    "choose-private-key",
+                                    if self.native_pending {
+                                        i18n_key::CONNECTIONS_SELECTING
+                                    } else {
+                                        i18n_key::COMMON_BROWSE_DIALOG
+                                    },
+                                    ButtonStyle::Neutral,
+                                    !self.native_pending,
+                                )
+                                .border_1()
+                                .border_color(rgb(ui::colors().border))
+                                .focus(|style| style.border_color(rgb(ui::colors().accent)))
+                                .on_click(cx.listener(|this, _, _, cx| this.choose_key(cx))),
+                            ),
+                    ))
+                },
+            )
+            .when(self.ssh_auth == SshAuthentication::PrivateKey, |body| {
+                body.child(self.managed_key_controls(cx))
             })
             .when_some(self.picker_error, |body, error| {
                 body.child(div().text_color(rgb(ui::colors().danger)).child(tr(error)))

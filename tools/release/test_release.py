@@ -8,6 +8,7 @@ from itertools import takewhile
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import struct
 import subprocess
@@ -159,6 +160,22 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn('strip=symbols', flags)
             self.assertIn('link-arg=/PDBALTPATH:rustterm.pdb', flags)
             self.assertNotIn('RUSTFLAGS', environment)
+
+    @unittest.skipUnless(platform.system() == 'Linux' and platform.machine() == 'x86_64'
+                         and shutil.which('cargo') and shutil.which('readelf'), 'Ubuntu release build')
+    def test_ubuntu_release_uses_packed_relative_relocations(self):
+        (self.directory / 'Cargo.toml').write_text(
+            '[package]\nname = "rustterm"\nversion = "1.0.0"\nedition = "2024"\n')
+        (self.directory / 'src').mkdir()
+        (self.directory / 'src/main.rs').write_text('fn main() { println!("ready"); }')
+        subprocess.run(['cargo', 'generate-lockfile', '--offline'], cwd=self.directory, check=True)
+        target = self.directory / 'target'
+        with patch.object(artifacts, 'ROOT', self.directory), patch.dict(os.environ, {'CARGO_TARGET_DIR': str(target)}):
+            artifacts.build_release()
+        binary = target / 'release/rustterm'
+        dynamic = subprocess.check_output(['readelf', '-dW', binary], text=True)
+        self.assertIn('(RELR)', dynamic)
+        self.assertEqual(subprocess.check_output([binary], text=True).strip(), 'ready')
 
     def test_embedded_build_paths_are_rejected_in_utf8_and_utf16(self):
         for encoding in ['utf-8', 'utf-16-le']:

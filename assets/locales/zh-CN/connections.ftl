@@ -759,3 +759,30 @@ connections-auth-unencrypted-key-hint = 私钥未加密时可留空。
 auth-challenge-response = 回答
 
 pve-auth-challenge-title = Proxmox VE 双因素认证
+
+connections-managed-key-missing = 托管的 SSH 私钥不存在。请恢复或选择其他私钥。
+
+connections-key-bind-required = 请在本设备上选择私钥。
+
+connections-managed-key = 托管私钥
+
+connections-import-private-key = 导入私钥…
+
+connections-export-private-key = 导出私钥…
+
+connections-export-original = 导出原始私钥
+
+connections-export-unencrypted = 导出无口令私钥
+
+connections-enable-lock-to-export = 导出私钥前，请先在设置中启用锁屏密码。
+
+connections-use-external-key = 使用外部文件
+
+connections-key-exported = 私钥已导出。
+
+connections-export-key-hint = 原始文件会保留 SSH 口令。导出无口令私钥时需输入原口令。请选择新的文件名。
+
+connections-choose-managed-key = 使用已托管的私钥…
+
+connections-managed-key-invalid = 托管 SSH 私钥无效，或与其标识不符。
+connections-managed-key-device-error = 无法访问本设备的托管 SSH 私钥存储。若设备密钥已丢失，请在新的配置目录中恢复。

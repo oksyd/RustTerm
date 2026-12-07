@@ -8,6 +8,7 @@ mod connections;
 mod dialogs;
 mod docker;
 mod editing;
+mod git_sync;
 mod layout;
 mod locking;
 mod menus;
@@ -206,6 +207,7 @@ pub struct Workspace {
     modal_observer: Option<Subscription>,
     modal_saving: bool,
     lock_screen: locking::LockState,
+    git_sync: git_sync::GitSync,
     authentication: Entity<crate::app::auth_prompt::AuthPrompt>,
     _authentication_subscription: Subscription,
     recovery: recovery::Recovery,
@@ -424,6 +426,7 @@ impl Workspace {
             modal_observer: None,
             modal_saving: false,
             lock_screen,
+            git_sync: git_sync::GitSync::default(),
             authentication,
             _authentication_subscription: authentication_subscription,
             recovery: recovery::Recovery::default(),

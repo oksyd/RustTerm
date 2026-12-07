@@ -912,8 +912,11 @@ fn attach_credential(
     match &mut profile.connection {
         Connection::Ssh(config) => match &mut config.auth {
             AuthMethod::Password { credential } => *credential = Some(reference),
-            AuthMethod::PrivateKey { passphrase, .. } => *passphrase = Some(reference),
-            AuthMethod::Agent { .. } | AuthMethod::KeyboardInteractive => return false,
+            AuthMethod::PrivateKey { passphrase, .. }
+            | AuthMethod::ManagedKey { passphrase, .. } => *passphrase = Some(reference),
+            AuthMethod::Agent { .. }
+            | AuthMethod::KeyboardInteractive
+            | AuthMethod::UnboundPrivateKey => return false,
         },
         Connection::Redis(config) => config.credential = Some(reference),
         Connection::Pve(config) => config.credential = Some(reference),
@@ -976,7 +979,11 @@ pub(super) fn credential_optional(profile: &Profile) -> bool {
                 auth: AuthMethod::PrivateKey {
                     passphrase: None,
                     ..
-                } | AuthMethod::Agent { .. }
+                } | AuthMethod::ManagedKey {
+                    passphrase: None,
+                    ..
+                } | AuthMethod::UnboundPrivateKey
+                    | AuthMethod::Agent { .. }
                     | AuthMethod::KeyboardInteractive,
                 ..
             }) | Connection::Redis(rustterm::config::RedisConfig {

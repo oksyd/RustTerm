@@ -13,7 +13,7 @@ use std::{
 
 static TRUST_WRITE: Mutex<()> = Mutex::new(());
 
-fn lock_trust_writer() -> Result<MutexGuard<'static, ()>> {
+pub(super) fn lock_trust_writer() -> Result<MutexGuard<'static, ()>> {
     TRUST_WRITE.lock().map_err(|_| {
         invalid(i18n_key::CONNECTIONS_THE_HOST_TRUST_WRITER_FAILED_RESTART_THE_APPLICATION)
     })

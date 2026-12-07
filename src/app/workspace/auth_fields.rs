@@ -22,13 +22,15 @@ pub(super) fn credential(connection: &Connection) -> Option<CredentialField> {
     Some(match connection {
         Connection::Ssh(ssh) => match ssh.auth {
             AuthMethod::Password { .. } => password(key::WORKSPACE_PASSWORD),
-            AuthMethod::PrivateKey { .. } => CredentialField {
+            AuthMethod::PrivateKey { .. } | AuthMethod::ManagedKey { .. } => CredentialField {
                 label: key::CONNECTIONS_PRIVATE_KEY_PASSPHRASE,
                 hint: Some(key::CONNECTIONS_AUTH_UNENCRYPTED_KEY_HINT),
                 remember_label: key::WORKSPACE_AUTH_REMEMBER_PASSPHRASE,
                 change_label: key::WORKSPACE_AUTH_USE_OTHER_PASSPHRASE,
             },
-            AuthMethod::Agent { .. } | AuthMethod::KeyboardInteractive => return None,
+            AuthMethod::Agent { .. }
+            | AuthMethod::KeyboardInteractive
+            | AuthMethod::UnboundPrivateKey => return None,
         },
         Connection::Elasticsearch(es) => match es.auth {
             ElasticsearchAuth::Basic => password(key::WORKSPACE_PASSWORD),

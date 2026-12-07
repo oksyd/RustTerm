@@ -64,7 +64,7 @@ impl ConfigLock {
     }
 }
 
-pub(super) fn read_optional(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file()
@@ -108,7 +108,7 @@ pub(super) fn read_optional(path: &Path) -> Result<Option<String>> {
     Ok(Some(source))
 }
 
-pub(super) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     if contents.len() as u64 > MAX_FILE_BYTES {
         return Err(super::invalid(
             i18n_key::CONNECTIONS_THE_CONFIGURATION_FILE_IS_TOO_LARGE,

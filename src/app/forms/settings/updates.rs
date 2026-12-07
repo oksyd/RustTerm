@@ -75,7 +75,7 @@ impl SettingsForm {
                     ui::ButtonStyle::Primary,
                     !self.is_dirty(cx),
                 )
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(RestartForUpdate))),
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsAction::RestartForUpdate))),
             );
         }
         column()

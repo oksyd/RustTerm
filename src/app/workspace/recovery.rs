@@ -65,7 +65,8 @@ fn reconnect_credential(connection: &Connection) -> Option<ReconnectCredential> 
             connection.credential_ref().map(ReconnectCredential::Stored)
         }
         Connection::Ssh(SshConfig {
-            auth: AuthMethod::Agent { .. } | AuthMethod::PrivateKey { .. },
+            auth:
+                AuthMethod::Agent { .. } | AuthMethod::PrivateKey { .. } | AuthMethod::ManagedKey { .. },
             ..
         })
         | Connection::Telnet(_)

@@ -53,7 +53,9 @@ impl ProfileForm {
             ProfileKind::Ssh => {
                 keys.push(key::WORKSPACE_USERNAME);
                 match self.ssh_auth {
-                    SshAuthentication::PrivateKey => keys.push(key::CONNECTIONS_PRIVATE_KEY_PATH),
+                    SshAuthentication::PrivateKey if self.managed.id.is_none() => {
+                        keys.push(key::CONNECTIONS_PRIVATE_KEY_PATH)
+                    }
                     SshAuthentication::Agent => {
                         keys.push(key::CONNECTIONS_SSH_AGENT_SOCKET_OPTIONAL)
                     }
@@ -81,6 +83,9 @@ impl ProfileForm {
             _ => {}
         }
         let mut inputs = self.fields.selected_inputs(&keys);
+        if self.kind == ProfileKind::Ssh && self.ssh_auth == SshAuthentication::PrivateKey {
+            inputs.extend(self.managed.inputs());
+        }
         if self.credential_input_visible(cx) {
             inputs.push(self.credentials.input.clone());
         }

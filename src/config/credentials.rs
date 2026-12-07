@@ -75,35 +75,48 @@ pub trait CredentialStore {
 }
 
 #[derive(Default)]
-pub struct SystemCredentialStore;
+pub struct SystemCredentialStore {
+    pub(super) scope: StoreScope,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StoreScope {
+    #[default]
+    Connection,
+    ManagedKeys,
+}
 
 impl SystemCredentialStore {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
-    fn entry(reference: CredentialRef) -> Result<keyring::Entry, CredentialError> {
+    fn entry(&self, reference: CredentialRef) -> Result<keyring::Entry, CredentialError> {
         if reference.0.is_nil() {
             return Err(CredentialError::InvalidReference);
         }
-        keyring::Entry::new("io.rustterm.credentials.v1", &reference.0.to_string())
-            .map_err(map_error)
+        let service = match self.scope {
+            StoreScope::Connection => "io.rustterm.credentials.v1",
+            StoreScope::ManagedKeys => "io.rustterm.managed-ssh-keys.v1",
+        };
+        keyring::Entry::new(service, &reference.0.to_string()).map_err(map_error)
     }
 }
 
 impl CredentialStore for SystemCredentialStore {
     fn get(&self, reference: CredentialRef) -> Result<Secret, CredentialError> {
-        Self::entry(reference)?
+        self.entry(reference)?
             .get_password()
             .map(Secret::new)
             .map_err(map_error)
     }
     fn set(&self, reference: CredentialRef, secret: &Secret) -> Result<(), CredentialError> {
-        Self::entry(reference)?
+        self.entry(reference)?
             .set_password(secret.expose())
             .map_err(map_error)
     }
     fn delete(&self, reference: CredentialRef) -> Result<(), CredentialError> {
-        match Self::entry(reference)?.delete_credential() {
+        match self.entry(reference)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(map_error(error)),
         }

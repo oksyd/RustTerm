@@ -3,7 +3,7 @@
 //! data travels only over bounded anonymous pipes, never arguments, environment or files.
 
 use super::credentials::{
-    CredentialError, CredentialRef, CredentialStore, Secret, SystemCredentialStore,
+    CredentialError, CredentialRef, CredentialStore, Secret, StoreScope, SystemCredentialStore,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -15,6 +15,7 @@ const MAX_SECRET_BYTES: usize = 65_536;
 const MAX_WIRE_BYTES: usize = MAX_SECRET_BYTES * 6 + 1024;
 
 pub struct ProcessCredentialStore {
+    scope: StoreScope,
     timeout: Duration,
 }
 
@@ -28,6 +29,14 @@ impl ProcessCredentialStore {
     pub fn new() -> Self {
         Self {
             timeout: Duration::from_secs(30),
+            scope: StoreScope::Connection,
+        }
+    }
+
+    pub(super) fn for_managed_keys() -> Self {
+        Self {
+            scope: StoreScope::ManagedKeys,
+            ..Self::new()
         }
     }
 
@@ -44,6 +53,7 @@ impl ProcessCredentialStore {
             return Err(CredentialError::Unavailable);
         }
         let request = Request {
+            scope: self.scope,
             operation,
             reference,
             secret: secret.map(|value| value.expose().to_owned()),
@@ -105,6 +115,8 @@ impl Operation {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default)]
+    scope: StoreScope,
     operation: Operation,
     reference: CredentialRef,
     secret: Option<String>,
@@ -158,14 +170,14 @@ pub fn run_credential_worker() -> Result<(), CredentialError> {
     worker_io(
         &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
-        &SystemCredentialStore::new(),
+        |scope| SystemCredentialStore { scope },
     )
 }
 
-fn worker_io(
+fn worker_io<S: CredentialStore>(
     input: &mut impl Read,
     output: &mut impl Write,
-    store: &impl CredentialStore,
+    store: impl FnOnce(StoreScope) -> S,
 ) -> Result<(), CredentialError> {
     let mut bytes = Zeroizing::new(Vec::new());
     input
@@ -177,6 +189,7 @@ fn worker_io(
     }
     let mut request: Request =
         serde_json::from_slice(&bytes).map_err(|_| CredentialError::Unavailable)?;
+    let store = store(request.scope);
     if request.reference.0.is_nil() {
         return Err(CredentialError::InvalidReference);
     }
@@ -407,6 +420,7 @@ mod tests {
     #[test]
     fn worker_keeps_opaque_secrets_and_reports_uncertain_writes() {
         let mut request = Request {
+            scope: StoreScope::Connection,
             operation: Operation::Get,
             reference: CredentialRef::new(),
             secret: None,
@@ -415,7 +429,7 @@ mod tests {
         worker_io(
             &mut serde_json::to_vec(&request).unwrap().as_slice(),
             &mut output,
-            &FakeStore,
+            |_| FakeStore,
         )
         .unwrap();
         let reply: Reply = serde_json::from_slice(&output).unwrap();
@@ -427,7 +441,7 @@ mod tests {
         worker_io(
             &mut serde_json::to_vec(&request).unwrap().as_slice(),
             &mut output,
-            &FakeStore,
+            |_| FakeStore,
         )
         .unwrap();
         let reply: Reply = serde_json::from_slice(&output).unwrap();
@@ -439,7 +453,7 @@ mod tests {
         let error = worker_io(
             &mut b"{\"secret\":\"do-not-echo\"}".as_slice(),
             &mut output,
-            &FakeStore,
+            |_| FakeStore,
         )
         .unwrap_err();
         assert!(!format!("{error:?} {error}").contains("do-not-echo"));

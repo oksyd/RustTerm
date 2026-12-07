@@ -73,6 +73,12 @@ Use `rustterm --config-dir <directory>` for an isolated profile: its configurati
 
 Use a separate `--config-dir` for development builds: newer settings may not be readable by older releases. Startup errors show a desktop dialog; Ubuntu packages include Zenity for this purpose.
 
+## Personal Git sync
+
+In **Settings → Security**, set an application lock password. Then open **Settings → Git configuration sync**, enter an existing personal repository and synchronize. Git must be installed and already able to access the repository using your SSH agent or HTTPS credential helper. RustTerm writes encrypted snapshots to its own `rustterm-sync` branch. Save the recovery key somewhere outside the repository.
+
+On another device, set its local lock password and connect to the same repository. Use the original sync password or recovery key if the device passwords differ. Saved connection passwords and imported SSH private keys each have a separate opt-in. To move a file-based SSH key between devices, choose **Import private key** in the SSH connection first. External key files, local shells, SQLite files, and device-specific paths stay on their respective devices. Disconnecting sync keeps the current configuration and the remote backup. Changing the lock password rewraps the same sync key. A previous password together with repository history can still recover that key. If it was exposed, use a fresh repository to create a new sync key and rotate any exposed connection credentials.
+
 ## License
 
 Licensed under [Apache-2.0](LICENSE).

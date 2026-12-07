@@ -44,6 +44,11 @@ pub enum SshAuth {
         path: PathBuf,
         passphrase: Option<String>,
     },
+    ManagedKey {
+        id: crate::config::Uuid,
+        passphrase: Option<String>,
+    },
+    UnboundPrivateKey,
     Agent {
         socket: Option<PathBuf>,
     },
@@ -53,12 +58,12 @@ impl Drop for SshAuth {
     fn drop(&mut self) {
         match self {
             Self::Password(value) => value.zeroize(),
-            Self::PrivateKey { passphrase, .. } => {
+            Self::PrivateKey { passphrase, .. } | Self::ManagedKey { passphrase, .. } => {
                 if let Some(value) = passphrase {
                     value.zeroize();
                 }
             }
-            Self::Agent { .. } | Self::KeyboardInteractive => {}
+            Self::UnboundPrivateKey | Self::Agent { .. } | Self::KeyboardInteractive => {}
         }
     }
 }
@@ -89,6 +94,11 @@ impl SshOptions {
                 path: path.clone(),
                 passphrase: (!secret.expose().is_empty()).then(|| secret.expose().to_owned()),
             },
+            AuthMethod::ManagedKey { id, .. } => SshAuth::ManagedKey {
+                id: *id,
+                passphrase: (!secret.expose().is_empty()).then(|| secret.expose().to_owned()),
+            },
+            AuthMethod::UnboundPrivateKey => SshAuth::UnboundPrivateKey,
             AuthMethod::Agent { socket } => SshAuth::Agent {
                 socket: socket.clone(),
             },

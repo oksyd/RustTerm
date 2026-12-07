@@ -10,6 +10,7 @@ mod elasticsearch;
 mod groups;
 pub mod known_hosts;
 mod local;
+pub(crate) mod managed_keys;
 mod paths;
 mod profiles;
 mod pve;
@@ -19,7 +20,8 @@ mod redis;
 mod settings;
 mod sql;
 pub mod ssh;
-mod storage;
+pub(crate) mod storage;
+pub mod sync;
 mod telnet;
 #[cfg(any(windows, test))]
 mod window_placement;
@@ -32,6 +34,7 @@ pub use elasticsearch::{ElasticsearchAuth, ElasticsearchConfig};
 pub use groups::GroupNode;
 pub use known_hosts::{HostKey, HostKeyStatus, KnownHosts};
 pub use local::{LocalConfig, LocalProfile};
+pub use managed_keys::{KeyExport, ManagedKeys};
 pub use paths::{AppPaths, cache_dir, config_dir};
 pub use profiles::{Connection, Group, Profile};
 pub use pve::{PveAuth, PveConfig, PveVmConnection};
@@ -62,8 +65,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Version 4 adds Proxmox VE profiles. Older readers reject unknown connection types.
-pub const SCHEMA_VERSION: u32 = 4;
+// Version 5 adds managed and unbound SSH identities, including jump-host identities.
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

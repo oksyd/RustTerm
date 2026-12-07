@@ -160,8 +160,11 @@ impl Connection {
         match self {
             Self::Ssh(config) => match &config.auth {
                 AuthMethod::Password { credential } => *credential,
-                AuthMethod::PrivateKey { passphrase, .. } => *passphrase,
-                AuthMethod::Agent { .. } | AuthMethod::KeyboardInteractive => None,
+                AuthMethod::PrivateKey { passphrase, .. }
+                | AuthMethod::ManagedKey { passphrase, .. } => *passphrase,
+                AuthMethod::Agent { .. }
+                | AuthMethod::KeyboardInteractive
+                | AuthMethod::UnboundPrivateKey => None,
             },
             Self::Redis(config) => config.credential,
             Self::Elasticsearch(config) => config.credential,
@@ -178,8 +181,11 @@ impl Connection {
         let slot = match self {
             Self::Ssh(config) => match &mut config.auth {
                 AuthMethod::Password { credential } => credential,
-                AuthMethod::PrivateKey { passphrase, .. } => passphrase,
-                AuthMethod::Agent { .. } | AuthMethod::KeyboardInteractive => return false,
+                AuthMethod::PrivateKey { passphrase, .. }
+                | AuthMethod::ManagedKey { passphrase, .. } => passphrase,
+                AuthMethod::Agent { .. }
+                | AuthMethod::KeyboardInteractive
+                | AuthMethod::UnboundPrivateKey => return false,
             },
             Self::Redis(config) => &mut config.credential,
             Self::Elasticsearch(config) => &mut config.credential,

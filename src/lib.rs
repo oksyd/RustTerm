@@ -16,6 +16,7 @@
 pub mod app_lock;
 pub mod color;
 pub mod config;
+pub mod config_sync;
 pub mod connection_probe;
 mod connection_route;
 pub mod database;

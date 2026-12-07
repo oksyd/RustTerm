@@ -1490,3 +1490,38 @@ fn pve_route_credentials_and_guest_links_round_trip_and_reject_dangling_referenc
     pve.set_vm_connection(101, Some(cluster));
     assert!(config.validate().is_err());
 }
+
+#[test]
+fn managed_ssh_auth_marks_saved_profiles_as_newer_than_the_path_only_reader() {
+    let dir = private_directory();
+    let path = dir.path().join("config.toml");
+    let mut config = AppConfig::default();
+    config.profiles.push(Profile::ssh(
+        "imported",
+        SshConfig {
+            host: "example.invalid".into(),
+            username: "operator".into(),
+            auth: AuthMethod::ManagedKey {
+                id: Uuid::new_v4(),
+                passphrase: None,
+            },
+            ..Default::default()
+        },
+    ));
+    config.save(&path).unwrap();
+    let source = std::fs::read_to_string(&path).unwrap();
+    let saved: toml::Value = toml::from_str(&source).unwrap();
+    assert!(saved["schema_version"].as_integer().unwrap() > 4);
+    assert!(matches!(
+        AppConfig::load(&path)
+            .unwrap()
+            .profiles
+            .last()
+            .unwrap()
+            .connection,
+        Connection::Ssh(SshConfig {
+            auth: AuthMethod::ManagedKey { .. },
+            ..
+        })
+    ));
+}

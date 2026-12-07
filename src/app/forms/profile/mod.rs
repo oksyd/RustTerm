@@ -5,6 +5,7 @@ mod elasticsearch;
 mod group;
 mod layout;
 mod local;
+mod managed_keys;
 mod pve;
 mod pve_certificate;
 mod rdp;
@@ -85,6 +86,7 @@ struct ProfileDraft {
     environment: Vec<(String, String)>,
     group: Option<Uuid>,
     ssh_auth: SshAuthentication,
+    managed_id: Option<Uuid>,
     shell_integration: bool,
     production_protection: bool,
     forwards: Vec<rustterm::config::PortForward>,
@@ -115,6 +117,7 @@ pub struct ProfileForm {
     group_focus: FocusHandle,
     group_scroll: ScrollHandle,
     ssh_auth: SshAuthentication,
+    managed: managed_keys::ManagedKeyFields,
     shell_integration: bool,
     production_protection: bool,
     forwards: Vec<rustterm::config::PortForward>,
@@ -418,6 +421,7 @@ impl ProfileForm {
             group_cursor: 0,
             group_focus: cx.focus_handle().tab_stop(true),
             group_scroll: ScrollHandle::new(),
+            managed: managed_keys::ManagedKeyFields::new(&ssh_config.auth),
             ssh_auth,
             shell_integration,
             production_protection,
@@ -505,6 +509,7 @@ impl ProfileForm {
                 .collect(),
             group: self.group,
             ssh_auth: self.ssh_auth,
+            managed_id: self.managed.id,
             shell_integration: self.shell_integration,
             production_protection: self.production_protection,
             forwards: self.forwards.clone(),

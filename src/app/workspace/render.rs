@@ -54,6 +54,7 @@ impl gpui::Render for Workspace {
         {
             self.focus_active_tool(window, cx);
         }
+        self.schedule_git_sync(window, cx);
         self.schedule_workspace_persistence(cx);
         self.bind_modal(window, cx);
         let immersive = window.is_fullscreen()

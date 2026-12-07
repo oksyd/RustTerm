@@ -7,6 +7,7 @@ const MAX_CACHED_CELLS: usize = 32_768;
 #[derive(Default)]
 pub(super) struct Cache {
     style: Option<Style>,
+    blank: Option<Arc<Vec<Cell>>>,
     rows: HashMap<u64, CachedRow>,
 }
 struct CachedRow {
@@ -56,10 +57,12 @@ impl Terminal {
         let mut old = if cache.style.as_ref() == Some(&style) {
             std::mem::take(&mut cache.rows)
         } else {
+            cache.blank = None;
             HashMap::new()
         };
         let mut reused = Vec::with_capacity(viewport.lines.len());
         let mut raw_rows = Vec::with_capacity(viewport.lines.len());
+        let default_cell = GridCell::default();
         for (row, &line) in viewport.lines.iter().enumerate() {
             let selection_columns = if selection.is_some() {
                 self.selection_columns(line)
@@ -104,9 +107,21 @@ impl Terminal {
                                 )
                     })
             });
-            reused.push(cached.is_some());
+            let grid_row = &grid[line][..];
+            // Plain, unwrapped spaces have no semantic highlighting. Per-line
+            // metadata (including the cursor and timestamps) lives outside cells.
+            let plain_blank = cached.is_none()
+                && !linked
+                && grid_row.iter().enumerate().all(|(col, cell)| {
+                    cell == &default_cell && overlay(col) == (false, None, false)
+                });
+            reused.push(cached.is_some() || plain_blank);
             let (cells, raw) = if let Some(cached) = cached {
-                (cached.cells, cached.raw)
+                (cached.cells, Some(cached.raw))
+            } else if plain_blank
+                && let Some(cells) = cache.blank.as_ref().filter(|cells| cells.len() == columns)
+            {
+                (cells.clone(), None)
             } else {
                 let mut cells = Vec::with_capacity(columns);
                 for col in 0..self.size.columns as usize {
@@ -133,12 +148,13 @@ impl Terminal {
                     if flags.contains(Flags::DIM) {
                         foreground = dim(foreground);
                     }
+                    let (selected, search_highlight, selection_match) = overlay(col);
                     cells.push(Cell {
                         default_foreground: matches!(cell.fg, Color::Named(NamedColor::Foreground))
                             && !flags.intersects(Flags::INVERSE | Flags::HIDDEN),
-                        selected: overlay(col).0,
-                        search_highlight: overlay(col).1,
-                        selection_match: overlay(col).2,
+                        selected,
+                        search_highlight,
+                        selection_match,
                         text,
                         width: if spacer {
                             0
@@ -156,12 +172,14 @@ impl Terminal {
                         strikeout: flags.contains(Flags::STRIKEOUT),
                     });
                 }
-                (
-                    Arc::new(cells),
-                    (0..columns)
-                        .map(|col| grid[line][Column(col)].clone())
-                        .collect(),
-                )
+                let cells = Arc::new(cells);
+                let raw = if plain_blank {
+                    cache.blank = Some(cells.clone());
+                    None
+                } else {
+                    Some(grid_row.to_vec())
+                };
+                (cells, raw)
             };
             raw_rows.push((raw, linked));
             let received_at = (!alternate)
@@ -226,7 +244,10 @@ impl Terminal {
         cache.rows.clear();
         let mut remaining = MAX_CACHED_CELLS;
         for (line, (raw, linked)) in snapshot.lines.iter().zip(raw_rows) {
-            if line.id != 0 && raw.len() <= remaining {
+            if let Some(raw) = raw
+                && line.id != 0
+                && raw.len() <= remaining
+            {
                 remaining -= raw.len();
                 cache.rows.insert(
                     line.id,
@@ -247,6 +268,34 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_terminal_shares_plain_rows_and_preserves_individual_row_content() {
+        let mut term = Terminal::new(160, 50, 1000);
+        term.feed(b"prompt\r\n\r\n");
+        let screen = term.snapshot();
+        let blank = &screen.lines[1];
+        assert!(blank.number.is_some());
+        assert!(screen.lines[3].number.is_none());
+        assert!(
+            screen.lines[1..]
+                .iter()
+                .all(|line| Arc::ptr_eq(&blank.cells, &line.cells))
+        );
+        assert_eq!(blank.cells.len(), 160);
+        assert_ne!(screen.lines[0].cells[0].text, blank.cells[0].text);
+
+        term.feed(b"\x1b[44m\x1b[2K\x1b[0m");
+        let styled = term.snapshot();
+        assert_ne!(
+            styled.lines[2].cells[0].background,
+            blank.cells[0].background
+        );
+        assert!(Arc::ptr_eq(&styled.lines[3].cells, &blank.cells));
+        term.resize(80, 24);
+        let resized = term.snapshot();
+        assert!(resized.lines.iter().all(|line| line.cells.len() == 80));
+    }
 
     fn matches_uncached(term: &Terminal) {
         let cached = term.snapshot();

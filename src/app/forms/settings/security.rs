@@ -4,6 +4,7 @@ use rustterm::i18n::messages as i18n_key;
 
 impl SettingsForm {
     pub fn clear_lock_secrets(&mut self, cx: &mut App) {
+        self.sync.clear_secrets(cx);
         self.lock.password_pending |= !self.lock.password.read(cx).value().is_empty()
             || !self.lock.confirm.read(cx).value().is_empty();
         for input in [&self.lock.current, &self.lock.password, &self.lock.confirm] {

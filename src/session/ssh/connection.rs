@@ -16,10 +16,10 @@ use crate::session::{
     AuthenticationChallenge, AuthenticationPrompt, AuthenticationService, FailureKind,
     HostKeyFingerprint, state::Shared,
 };
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use russh::{
     client,
-    keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key},
+    keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
 };
 use std::{
     future::Future,
@@ -381,14 +381,23 @@ pub(super) async fn connect_authenticated(
         } else {
             None
         };
-        let auth = match &hop.identity_file {
-            Some(path) => SshAuth::PrivateKey {
-                path: path.clone(),
+        let auth = if hop.unbound_identity {
+            SshAuth::UnboundPrivateKey
+        } else if let Some(id) = hop.managed_key {
+            SshAuth::ManagedKey {
+                id,
                 passphrase: None,
-            },
-            None => SshAuth::Agent {
-                socket: hop.agent_socket.clone(),
-            },
+            }
+        } else {
+            match &hop.identity_file {
+                Some(path) => SshAuth::PrivateKey {
+                    path: path.clone(),
+                    passphrase: None,
+                },
+                None => SshAuth::Agent {
+                    socket: hop.agent_socket.clone(),
+                },
+            }
         };
         let hop_options = SshOptions {
             host: hop.host.clone(),
@@ -574,75 +583,48 @@ async fn connect_one(
             .await?
         }
         SshAuth::PrivateKey { path, passphrase } => {
-            let path = path.clone();
-            let supplied = passphrase.take().map(Zeroizing::new);
-            let read_path = path.clone();
-            let key = stage(
-                tokio::task::spawn_blocking(move || {
-                    read_private_key(&read_path, supplied.as_deref().map(String::as_str))
-                }),
+            let source = KeySource::External(path.clone());
+            let passphrase = passphrase.take().map(Zeroizing::new);
+            authenticate_key(
+                source,
+                passphrase,
+                &mut handle,
+                &options,
+                &verification.ui,
                 timeout,
-                FailureKind::PrivateKey,
                 &stop,
             )
-            .await?;
-            let key = match key {
-                Ok(key) => key,
-                Err(error)
-                    if options.authentication.is_some()
-                        && matches!(
-                            error.downcast_ref::<russh::keys::Error>(),
-                            Some(russh::keys::Error::KeyIsEncrypted)
-                        ) =>
-                {
-                    let answers = request_authentication(
-                        &options,
-                        &verification.ui,
-                        crate::i18n::tr(i18n_key::CONNECTIONS_PRIVATE_KEY_PASSPHRASE).into(),
-                        path.display().to_string(),
-                        vec![AuthenticationPrompt {
-                            label: crate::i18n::tr(i18n_key::CONNECTIONS_PRIVATE_KEY_PASSPHRASE)
-                                .into(),
-                            echo: false,
-                        }],
-                        &stop,
-                    )
-                    .await?;
-                    let secret = answers
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| (FailureKind::Authentication, error.to_string()))?;
-                    stage(
-                        tokio::task::spawn_blocking(move || {
-                            read_private_key(&path, Some(secret.expose()))
-                        }),
-                        timeout,
+            .await?
+        }
+        SshAuth::ManagedKey { id, passphrase } => {
+            let directory = options
+                .known_hosts_path
+                .parent()
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| {
+                    (
                         FailureKind::PrivateKey,
-                        &stop,
+                        crate::i18n::tr(i18n_key::CONNECTIONS_MANAGED_KEY_MISSING).into(),
                     )
-                    .await?
-                    .map_err(|e| (FailureKind::PrivateKey, e.to_string()))?
-                }
-                Err(error) => return Err((FailureKind::PrivateKey, error.to_string())),
-            };
-            let hash = stage(
-                handle.best_supported_rsa_hash(),
+                })?;
+            let source = KeySource::Managed(crate::config::ManagedKeys::new(directory), *id);
+            let passphrase = passphrase.take().map(Zeroizing::new);
+            authenticate_key(
+                source,
+                passphrase,
+                &mut handle,
+                &options,
+                &verification.ui,
                 timeout,
-                FailureKind::Authentication,
                 &stop,
             )
             .await?
-            .flatten();
-            stage(
-                handle.authenticate_publickey(
-                    &options.username,
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                ),
-                timeout,
-                FailureKind::Authentication,
-                &stop,
-            )
-            .await?
+        }
+        SshAuth::UnboundPrivateKey => {
+            return Err((
+                FailureKind::PrivateKey,
+                crate::i18n::tr(i18n_key::CONNECTIONS_KEY_BIND_REQUIRED).into(),
+            ));
         }
         SshAuth::Agent { socket } => {
             authenticate_agent(
@@ -1020,53 +1002,94 @@ async fn keyboard_authenticate(
     ))
 }
 
-const MAX_PRIVATE_KEY_BYTES: u64 = 1024 * 1024;
-fn read_private_key(
-    path: &std::path::Path,
-    passphrase: Option<&str>,
-) -> Result<russh::keys::PrivateKey> {
-    use std::io::Read;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A FIFO must not pin a blocking-pool worker before metadata validation.
-        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let file = options.open(path).context(crate::i18n::tr(
-        i18n_key::CONNECTIONS_CANNOT_OPEN_THE_PRIVATE_KEY_FILE,
-    ))?;
-    let metadata = file.metadata().context(crate::i18n::tr(
-        i18n_key::CONNECTIONS_CANNOT_INSPECT_THE_PRIVATE_KEY_FILE,
-    ))?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        crate::i18n::tr(i18n_key::CONNECTIONS_THE_PRIVATE_KEY_MUST_BE_A_REGULAR_FILE)
-    );
-    anyhow::ensure!(
-        metadata.len() <= MAX_PRIVATE_KEY_BYTES,
-        crate::i18n::tr(i18n_key::CONNECTIONS_THE_PRIVATE_KEY_FILE_EXCEEDS_THE_1_MIB_LIMIT)
-    );
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take(MAX_PRIVATE_KEY_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context(crate::i18n::tr(
-            i18n_key::CONNECTIONS_CANNOT_READ_THE_PRIVATE_KEY_FILE,
-        ))?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_PRIVATE_KEY_BYTES,
-        crate::i18n::tr(i18n_key::CONNECTIONS_THE_PRIVATE_KEY_FILE_EXCEEDS_THE_1_MIB_LIMIT)
-    );
-    let text = std::str::from_utf8(&bytes).context(crate::i18n::tr(
-        i18n_key::CONNECTIONS_INVALID_PRIVATE_KEY_FILE_ENCODING,
-    ))?;
-    if passphrase.is_none() && text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
-        return Err(russh::keys::Error::KeyIsEncrypted.into());
-    }
-    decode_secret_key(text, passphrase).context(crate::i18n::tr(
-        i18n_key::CONNECTIONS_INVALID_PRIVATE_KEY_FORMAT_OR_PASSPHRASE,
-    ))
+enum KeySource {
+    External(std::path::PathBuf),
+    Managed(crate::config::ManagedKeys, crate::config::Uuid),
+}
+
+async fn authenticate_key(
+    source: KeySource,
+    supplied: Option<Zeroizing<String>>,
+    handle: &mut client::Handle<HostVerifier>,
+    options: &SshOptions,
+    ui: &Ui,
+    timeout: Duration,
+    stop: &CancellationToken,
+) -> SshResult<client::AuthResult> {
+    use crate::config::managed_keys::{decode_key, read_key_file};
+    let label = match &source {
+        KeySource::External(path) => path.display().to_string(),
+        KeySource::Managed(..) => crate::i18n::tr(i18n_key::CONNECTIONS_MANAGED_KEY).to_owned(),
+    };
+    let (bytes, decoded) = stage(
+        tokio::task::spawn_blocking(move || {
+            let bytes = match source {
+                KeySource::External(path) => read_key_file(&path),
+                KeySource::Managed(store, id) => store.read(id),
+            }?;
+            let decoded = decode_key(&bytes, supplied.as_deref().map(String::as_str));
+            anyhow::Ok((bytes, decoded))
+        }),
+        timeout,
+        FailureKind::PrivateKey,
+        stop,
+    )
+    .await?
+    .map_err(|e| (FailureKind::PrivateKey, e.to_string()))?;
+    let key = match decoded {
+        Ok(key) => key,
+        Err(error)
+            if options.authentication.is_some()
+                && matches!(
+                    error.downcast_ref::<russh::keys::Error>(),
+                    Some(russh::keys::Error::KeyIsEncrypted)
+                ) =>
+        {
+            let prompt = crate::i18n::tr(i18n_key::CONNECTIONS_PRIVATE_KEY_PASSPHRASE);
+            let secret = request_authentication(
+                options,
+                ui,
+                prompt.into(),
+                label,
+                vec![AuthenticationPrompt {
+                    label: prompt.into(),
+                    echo: false,
+                }],
+                stop,
+            )
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| (FailureKind::Authentication, error.to_string()))?;
+            stage(
+                tokio::task::spawn_blocking(move || decode_key(&bytes, Some(secret.expose()))),
+                timeout,
+                FailureKind::PrivateKey,
+                stop,
+            )
+            .await?
+            .map_err(|e| (FailureKind::PrivateKey, e.to_string()))?
+        }
+        Err(error) => return Err((FailureKind::PrivateKey, error.to_string())),
+    };
+    let hash = stage(
+        handle.best_supported_rsa_hash(),
+        timeout,
+        FailureKind::Authentication,
+        stop,
+    )
+    .await?
+    .flatten();
+    stage(
+        handle.authenticate_publickey(
+            &options.username,
+            PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+        ),
+        timeout,
+        FailureKind::Authentication,
+        stop,
+    )
+    .await
 }
 
 /// Cancellation is part of the underlying socket's readiness, so dropping a
@@ -1486,8 +1509,10 @@ mod tests {
     #[test]
     fn private_key_loader_rejects_large_files_without_reading_them() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        file.as_file().set_len(MAX_PRIVATE_KEY_BYTES + 1).unwrap();
-        let error = read_private_key(file.path(), None).unwrap_err();
+        file.as_file()
+            .set_len(crate::config::managed_keys::MAX_KEY_BYTES + 1)
+            .unwrap();
+        let error = crate::config::managed_keys::read_key_file(file.path()).unwrap_err();
         assert!(error.to_string().contains("1 MiB"));
     }
     #[cfg(unix)]
@@ -1499,7 +1524,7 @@ mod tests {
         let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: path_c is a valid NUL-terminated path in our private test directory.
         assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
-        let error = read_private_key(&path, None).unwrap_err();
+        let error = crate::config::managed_keys::read_key_file(&path).unwrap_err();
         assert!(error.to_string().contains(crate::i18n::tr(
             i18n_key::CONNECTIONS_THE_PRIVATE_KEY_MUST_BE_A_REGULAR_FILE
         )));

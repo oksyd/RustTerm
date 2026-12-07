@@ -41,6 +41,7 @@ impl Workspace {
                             .flat_map(Profile::credential_references)
                             .collect();
                         this.cleanup_credentials(cx);
+                        this.note_git_config_saved();
                     }
                     Err(error) => {
                         if error.was_committed() {

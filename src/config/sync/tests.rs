@@ -1,0 +1,493 @@
+use super::*;
+use crate::config::{Connection, Group, Profile, SshConfig, SystemCredentialStore};
+
+fn machine() -> (tempfile::TempDir, AppPaths) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::discover(Some(dir.path().join("config"))).unwrap();
+    (dir, paths)
+}
+
+fn capture(config: &AppConfig, paths: &AppPaths) -> Snapshot {
+    Snapshot::capture(config, paths, &SystemCredentialStore::new(), false, false).unwrap()
+}
+
+fn ssh() -> Profile {
+    Profile::ssh(
+        "development",
+        SshConfig {
+            host: "dev.example".into(),
+            username: "user".into(),
+            ..SshConfig::default()
+        },
+    )
+}
+
+#[test]
+fn separate_devices_merge_independent_edits_and_keep_local_only_state() {
+    let (_temp, paths) = machine();
+    let mut config = AppConfig::default();
+    let profile = ssh();
+    let id = profile.id;
+    config.profiles.push(profile);
+    let base = capture(&config, &paths);
+    let mut local = config.clone();
+    local.settings.window_width = 900.;
+    local.profiles[1].name = "updated".into();
+    let Connection::Ssh(remote) = &mut config.profiles[1].connection else {
+        unreachable!()
+    };
+    remote.port = 2222;
+    let merged = Snapshot::merge(
+        Some(&base),
+        &capture(&local, &paths),
+        &capture(&config, &paths),
+        None,
+    )
+    .unwrap();
+    let restored = merged
+        .restore(&local, &paths, &SystemCredentialStore::new(), false, false)
+        .unwrap();
+    assert_eq!(restored.settings.window_width, 900.);
+    let entry = restored.profiles.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(entry.name, "updated");
+    assert!(matches!(&entry.connection, Connection::Ssh(c) if c.port == 2222));
+    assert_eq!(restored.profiles.len(), 2);
+    let mut third = local.clone();
+    third.profiles[1].name = "other".into();
+    let conflict = Snapshot::merge(
+        Some(&base),
+        &capture(&local, &paths),
+        &capture(&third, &paths),
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(conflict.paths.iter().any(|path| path.contains("name")));
+}
+
+#[test]
+fn workspace_and_local_shell_are_not_part_of_a_portable_snapshot() {
+    let (_temp, paths) = machine();
+    let mut config = AppConfig::default();
+    let original = capture(&config, &paths);
+    config.settings.window_width = 1490.;
+    let Connection::Local(local) = &mut config.profiles[0].connection else {
+        unreachable!()
+    };
+    local.shell = "/machine/private/shell".into();
+    assert!(original == capture(&config, &paths));
+    let serialized = serde_json::to_string(&original).unwrap();
+    assert!(!serialized.contains("password_hash"));
+    assert!(!serialized.contains("window_width"));
+    assert!(!serialized.contains("/machine/private"));
+    config.groups.push(Group::new("Lab"));
+    assert!(original != capture(&config, &paths));
+}
+
+#[derive(Default)]
+struct TestVault(std::cell::RefCell<BTreeMap<Uuid, String>>);
+impl CredentialStore for TestVault {
+    fn get(
+        &self,
+        id: crate::config::CredentialRef,
+    ) -> Result<crate::config::Secret, CredentialError> {
+        self.0
+            .borrow()
+            .get(&id.0)
+            .cloned()
+            .map(crate::config::Secret::new)
+            .ok_or(CredentialError::Missing)
+    }
+    fn set(
+        &self,
+        id: crate::config::CredentialRef,
+        secret: &crate::config::Secret,
+    ) -> Result<(), CredentialError> {
+        self.0.borrow_mut().insert(id.0, secret.expose().into());
+        Ok(())
+    }
+    fn delete(&self, id: crate::config::CredentialRef) -> Result<(), CredentialError> {
+        self.0.borrow_mut().remove(&id.0);
+        Ok(())
+    }
+}
+
+#[test]
+fn opting_in_on_a_second_device_recovers_password_and_later_clear_propagates() {
+    use crate::config::{CredentialRef, Secret};
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let (va, vb) = (TestVault::default(), TestVault::default());
+    let mut config = AppConfig::default();
+    let mut account = ssh();
+    let id = CredentialRef::new();
+    va.set(id, &Secret::new("example-secret".into())).unwrap();
+    account.connection.set_credential(Some(id));
+    let profile_id = account.id;
+    config.profiles.push(account);
+    let remote = Snapshot::capture(&config, &pa, &va, true, false).unwrap();
+    let mut b = AppConfig::default();
+    let local = Snapshot::capture(&b, &pb, &vb, false, false).unwrap();
+    let first = Snapshot::merge(None, &local, &remote, None).unwrap();
+    b = first.restore(&b, &pb, &vb, false, false).unwrap();
+    assert!(
+        !b.profiles
+            .iter()
+            .any(|p| p.connection.credential_ref().is_some())
+    );
+    let opted_out = Snapshot::capture(&b, &pb, &vb, false, false).unwrap();
+    assert!(first.same_for_restore(&opted_out, false, false));
+    let mut base = first.clone();
+    base.limit_secret_categories(false, false);
+    let opted_in = Snapshot::capture(&b, &pb, &vb, true, false).unwrap();
+    let latest = Snapshot::merge(Some(&base), &opted_in, &remote, None).unwrap();
+    b = latest.restore(&b, &pb, &vb, true, false).unwrap();
+    let account = b.profiles.iter_mut().find(|p| p.id == profile_id).unwrap();
+    let restored = account.connection.credential_ref().unwrap();
+    assert_eq!(vb.get(restored).unwrap().expose(), "example-secret");
+    assert_ne!(restored, id);
+    account.connection.set_credential(None);
+    let cleared = Snapshot::capture(&b, &pb, &vb, true, false).unwrap();
+    let newest = Snapshot::merge(Some(&latest), &cleared, &remote, None).unwrap();
+    assert!(newest.data.credentials.unwrap().is_empty());
+}
+
+#[test]
+fn unavailable_local_secret_follows_a_password_rotation_on_the_other_device() {
+    let (_a, paths) = machine();
+    let vault = TestVault::default();
+    let mut config = AppConfig::default();
+    let mut account = ssh();
+    let reference = crate::config::CredentialRef::new();
+    account.connection.set_credential(Some(reference));
+    config.profiles.push(account);
+    let snapshot = || Snapshot::capture(&config, &paths, &vault, true, false).unwrap();
+    vault
+        .set(reference, &crate::config::Secret::new("old".into()))
+        .unwrap();
+    let base = snapshot();
+    vault
+        .set(reference, &crate::config::Secret::new("rotated".into()))
+        .unwrap();
+    let remote = snapshot();
+    vault.delete(reference).unwrap();
+    let local = snapshot();
+    let merged = Snapshot::merge(Some(&base), &local, &remote, None).unwrap();
+    assert!(merged == remote);
+}
+
+#[test]
+fn deleting_an_account_on_an_opted_out_device_removes_its_encrypted_secret() {
+    let (_a, paths) = machine();
+    let vault = TestVault::default();
+    let mut config = AppConfig::default();
+    let mut p = ssh();
+    let reference = crate::config::CredentialRef::new();
+    p.connection.set_credential(Some(reference));
+    vault
+        .set(reference, &crate::config::Secret::new("saved".into()))
+        .unwrap();
+    config.profiles.push(p);
+    let remote = Snapshot::capture(&config, &paths, &vault, true, false).unwrap();
+    config.profiles.pop();
+    let removed = Snapshot::capture(&config, &paths, &vault, false, false).unwrap();
+    let merged = Snapshot::merge(Some(&remote), &removed, &remote, None).unwrap();
+    assert!(merged.data.credentials.as_ref().unwrap().is_empty());
+}
+
+#[test]
+fn a_verified_host_key_requires_review_even_if_only_the_remote_changed_it() {
+    const OLD: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+    const NEW: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFhmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZm";
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let current = AppConfig::default();
+    let local_file = pa.config.join("known_hosts.toml");
+    KnownHosts::trust_and_save(&local_file, "test.example", 22, "ssh-ed25519", OLD).unwrap();
+    KnownHosts::trust_and_save(
+        pb.config.join("known_hosts.toml"),
+        "test.example",
+        22,
+        "ssh-ed25519",
+        NEW,
+    )
+    .unwrap();
+    let old = capture(&current, &pa);
+    let new = capture(&current, &pb);
+    let conflict = Snapshot::merge(Some(&old), &old, &new, None).err().unwrap();
+    assert!(conflict.paths[0].contains("test.example"));
+    let selected = Snapshot::merge(Some(&old), &old, &new, Some(Side::Remote)).unwrap();
+    KnownHosts::remove_and_save(&local_file, "test.example", 22).unwrap();
+    assert!(
+        selected
+            .restore(&current, &pa, &TestVault::default(), false, false)
+            .is_err()
+    );
+    assert!(KnownHosts::load(&local_file).unwrap().entries().is_empty());
+}
+
+#[test]
+fn replacing_a_pinned_connection_requires_review_and_shows_both_fingerprints() {
+    use crate::config::{PveAuth, PveConfig, RdpConfig};
+    let (_a, paths) = machine();
+    let mut config = AppConfig::default();
+    let old_pin = "ab".repeat(32);
+    let new_pin = "cd".repeat(32);
+    let profile = Profile::rdp(
+        "desktop",
+        RdpConfig {
+            certificate_sha256: Some(old_pin.clone()),
+            ..RdpConfig::default()
+        },
+    );
+    config.profiles.push(profile);
+    let old = capture(&config, &paths);
+    config.profiles[1].connection = Connection::Pve(PveConfig {
+        auth: PveAuth::Password("user@pam".into()),
+        certificate_sha256: Some(new_pin.clone()),
+        ..PveConfig::default()
+    });
+    let modified = capture(&config, &paths);
+    let messages = Snapshot::merge(Some(&old), &old, &modified, None)
+        .err()
+        .unwrap()
+        .paths
+        .join("\n");
+    assert!(messages.contains(&old_pin) && messages.contains(&new_pin));
+    let accepted = Snapshot::merge(Some(&old), &old, &modified, Some(Side::Remote)).unwrap();
+    assert!(accepted == modified);
+}
+
+#[test]
+fn independently_valid_edits_cannot_publish_a_dangling_group_reference() {
+    let (_temp, paths) = machine();
+    let mut config = AppConfig::default();
+    let g = Group::new("group");
+    let id = g.id;
+    config.groups.push(g);
+    let base = capture(&config, &paths);
+    let mut local = config.clone();
+    local.groups.clear();
+    let mut profile = ssh();
+    profile.group = Some(id);
+    config.profiles.push(profile);
+    let merged = Snapshot::merge(
+        Some(&base),
+        &capture(&local, &paths),
+        &capture(&config, &paths),
+        None,
+    )
+    .unwrap();
+    assert!(merged.validate_for(&local).is_err());
+}
+
+#[test]
+fn external_ssh_identity_never_becomes_a_private_file_on_another_device() {
+    let (_temp, paths) = machine();
+    let mut config = AppConfig::default();
+    let mut profile = ssh();
+    let Connection::Ssh(c) = &mut profile.connection else {
+        unreachable!()
+    };
+    c.auth = AuthMethod::PrivateKey {
+        path: "/private/device/key".into(),
+        passphrase: None,
+    };
+    config.profiles.push(profile);
+    let snapshot = capture(&config, &paths);
+    let encoded = serde_json::to_string(&snapshot).unwrap();
+    assert!(!encoded.contains("/private/device/key"));
+    let new = snapshot
+        .restore(
+            &AppConfig::default(),
+            &paths,
+            &TestVault::default(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(
+        matches!(&new.profiles[1].connection,Connection::Ssh(ssh) if matches!(ssh.auth,AuthMethod::UnboundPrivateKey))
+    );
+}
+
+#[test]
+fn opting_into_managed_keys_fetches_a_missing_local_key_and_detects_an_invalid_payload() {
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+    let source = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+    let id = crate::config::managed_keys::content_id(source.as_bytes());
+    let mut config = AppConfig::default();
+    let mut target = ssh();
+    let Connection::Ssh(c) = &mut target.connection else {
+        unreachable!()
+    };
+    c.auth = AuthMethod::ManagedKey {
+        id,
+        passphrase: None,
+    };
+    config.profiles.push(target);
+    let mut remote = capture(&config, &pa);
+    remote.data.keys = Some([(id, Sensitive(STANDARD.encode(source.as_bytes())))].into());
+    let mut b = AppConfig::default();
+    let empty = capture(&b, &pb);
+    let merged = Snapshot::merge(None, &empty, &remote, None).unwrap();
+    b = merged
+        .restore(&b, &pb, &TestVault::default(), false, false)
+        .unwrap();
+    let missing = Snapshot::capture(&b, &pb, &TestVault::default(), false, true).unwrap();
+    assert!(missing.data.keys.as_ref().unwrap().is_empty());
+    let mut base = merged;
+    base.limit_secret_categories(false, false);
+    let mut result = Snapshot::merge(Some(&base), &missing, &remote, None).unwrap();
+    result.validate_for(&b).unwrap();
+    assert!(result == remote);
+    assert!(!result.same_for_restore(&missing, false, true));
+    result
+        .data
+        .keys
+        .as_mut()
+        .unwrap()
+        .insert(id, Sensitive(STANDARD.encode(b"not the key")));
+    assert!(result.validate_for(&b).is_err());
+}
+
+#[test]
+fn conflicts_show_ordinary_field_values_but_never_saved_secrets() {
+    let (_a, paths) = machine();
+    let mut config = AppConfig::default();
+    let mut p = ssh();
+    let id = crate::config::CredentialRef::new();
+    p.connection.set_credential(Some(id));
+    config.profiles.push(p);
+    let vault = TestVault::default();
+    let snap = |config: &AppConfig, secret: &str| {
+        vault
+            .set(id, &crate::config::Secret::new(secret.into()))
+            .unwrap();
+        Snapshot::capture(config, &paths, &vault, true, false).unwrap()
+    };
+    let base = snap(&config, "old-secret");
+    config.profiles[1].name = "alpha".into();
+    let a = snap(&config, "private-local-value");
+    config.profiles[1].name = "beta".into();
+    let b = snap(&config, "private-remote-value");
+    let messages = Snapshot::merge(Some(&base), &a, &b, None)
+        .err()
+        .unwrap()
+        .paths
+        .join("\n");
+    assert!(messages.contains("alpha") && messages.contains("beta"));
+    assert!(!messages.contains("private-") && !messages.contains("old-secret"));
+}
+
+#[test]
+fn a_changed_route_cannot_receive_another_servers_secret() {
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let vault = TestVault::default();
+    let route = ssh();
+    let mut config = AppConfig::default();
+    let route_id = route.id;
+    config.profiles.push(route);
+    let id = crate::config::CredentialRef::new();
+    let db = Profile::mysql(
+        "db",
+        crate::config::SqlConfig {
+            host: "db.example".into(),
+            ssh_profile: Some(route_id),
+            credential: Some(id),
+            ..crate::config::SqlConfig::mysql()
+        },
+    );
+    config.profiles.push(db);
+    vault
+        .set(id, &crate::config::Secret::new("old-secret".into()))
+        .unwrap();
+    let original = Snapshot::capture(&config, &pa, &vault, true, false).unwrap();
+    let mut target = config.clone();
+    let Connection::Ssh(route) = &mut target.profiles[1].connection else {
+        unreachable!()
+    };
+    route.host = "another.example".into();
+    let changed_route = capture(&target, &pb);
+    let merged = Snapshot::merge(Some(&original), &original, &changed_route, None).unwrap();
+    let saved = merged.restore(&config, &pa, &vault, false, false).unwrap();
+    assert!(
+        saved
+            .profiles
+            .iter()
+            .all(|p| p.connection.credential_ref().is_none())
+    );
+    assert!(merged.data.credentials.unwrap().is_empty());
+}
+
+#[test]
+fn changing_a_preference_back_to_its_omitted_default_resets_other_devices() {
+    let (_a, paths) = machine();
+    let mut local = AppConfig::default();
+    local.settings.tab_switch_order = crate::config::TabSwitchOrder::RecentlyUsed;
+    let before = capture(&local, &paths);
+    let after = capture(&AppConfig::default(), &paths);
+    let merged = Snapshot::merge(Some(&before), &before, &after, None).unwrap();
+    let restored = merged
+        .restore(&local, &paths, &TestVault::default(), false, false)
+        .unwrap();
+    assert_eq!(
+        restored.settings.tab_switch_order,
+        crate::config::TabSwitchOrder::TabBar
+    );
+}
+
+#[test]
+fn live_edits_rebased_after_sync_cannot_retarget_a_restored_credential() {
+    let mut original = AppConfig::default();
+    original.profiles.push(ssh());
+    let mut received = original.clone();
+    received.profiles[1]
+        .connection
+        .set_credential(Some(crate::config::CredentialRef::new()));
+    let mut live = original.clone();
+    let Connection::Ssh(c) = &mut live.profiles[1].connection else {
+        unreachable!()
+    };
+    c.host = "different.example".into();
+    let result = rebase_local_edits(&original, &live, received).unwrap();
+    assert!(
+        matches!(&result.profiles[1].connection,Connection::Ssh(c) if c.host=="different.example")
+    );
+    assert!(result.profiles[1].connection.credential_ref().is_none());
+}
+
+#[test]
+fn failed_restore_rolls_back_only_the_newly_staged_secrets() {
+    use crate::config::{CredentialRef, Secret};
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let (source, destination) = (TestVault::default(), TestVault::default());
+    let untouched = CredentialRef::new();
+    destination
+        .set(untouched, &Secret::new("untouched".into()))
+        .unwrap();
+    let mut config = AppConfig::default();
+    let mut account = ssh();
+    let password = CredentialRef::new();
+    account.connection.set_credential(Some(password));
+    source
+        .set(password, &Secret::new("new secret".into()))
+        .unwrap();
+    config.profiles.push(account);
+    let synced = Snapshot::capture(&config, &pa, &source, true, false).unwrap();
+    let target = AppConfig::default();
+    std::fs::create_dir_all(pb.config.join("config.toml")).unwrap();
+    assert!(
+        synced
+            .restore(&target, &pb, &destination, true, false)
+            .is_err()
+    );
+    assert_eq!(destination.0.borrow().len(), 1);
+    assert_eq!(destination.get(untouched).unwrap().expose(), "untouched");
+}

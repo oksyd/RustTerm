@@ -96,9 +96,16 @@ def release_environment(target=None):
 
 
 def build_release(target=None):
-    command = ['cargo', 'build', '--release', '--locked', '--bin', 'rustterm']
+    pack_relocations = target == 'x86_64-unknown-linux-gnu' or (
+        target is None and platform.system() == 'Linux' and platform.machine() == 'x86_64'
+    )
+    command = ['cargo', 'rustc' if pack_relocations else 'build', '--release', '--locked', '--bin', 'rustterm']
     if target:
         command.extend(['--target', target])
+    if pack_relocations:
+        # Both supported Ubuntu releases can load RELR. Apply it only when
+        # linking the executable so dependencies keep their cached build flags.
+        command.extend(['--', '-C', 'link-arg=-Wl,-z,pack-relative-relocs'])
     subprocess.run(command, cwd=ROOT, env=release_environment(target), check=True)
 
 

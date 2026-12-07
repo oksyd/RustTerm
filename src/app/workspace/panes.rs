@@ -1393,6 +1393,8 @@ mod tests {
                 port: 22,
                 username: "jump".into(),
                 identity_file: None,
+                managed_key: None,
+                unbound_identity: false,
                 agent_socket: None,
             }],
             ..Default::default()

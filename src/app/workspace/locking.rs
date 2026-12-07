@@ -271,6 +271,7 @@ impl Workspace {
             return;
         };
         self.persist_workspace(cx);
+        self.lock_git_sync();
         self.lock_screen.locked = true;
         self.palette.hide();
         self.authentication
@@ -371,9 +372,9 @@ impl Workspace {
         self.lock_screen.error = None;
         let task = cx
             .background_executor()
-            .spawn(async move { app_lock::verify(password.expose(), &hash) });
+            .spawn(async move { (app_lock::verify(password.expose(), &hash), password) });
         self.lock_screen.operation = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let (result, password) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.lock_screen
                     .password
@@ -387,6 +388,7 @@ impl Workspace {
                         this.lock_screen.retry_at = Instant::now();
                         this.lock_screen.retry_task = None;
                         this.window_state.set_locked(false);
+                        this.unlock_git_sync(password, cx);
                         for pane in this.panes.values() {
                             pane.set_locked(false, cx);
                         }
@@ -676,7 +678,7 @@ pub(super) enum LockChangeError {
 
 pub(super) fn resolve_lock_change(
     previous: &AppLockConfig,
-    change: LockChange,
+    change: &LockChange,
 ) -> Result<AppLockConfig, LockChangeError> {
     if let Some(hash) = &previous.password_hash
         && !app_lock::verify(change.current.expose(), hash)?
@@ -731,13 +733,13 @@ mod tests {
             idle_minutes,
         };
         assert!(matches!(
-            resolve_lock_change(&previous, change("incorrect", false, 0)),
+            resolve_lock_change(&previous, &change("incorrect", false, 0)),
             Err(LockChangeError::IncorrectPassword)
         ));
-        let updated = resolve_lock_change(&previous, change(password, true, 20)).unwrap();
+        let updated = resolve_lock_change(&previous, &change(password, true, 20)).unwrap();
         assert_eq!(updated.password_hash, previous.password_hash);
         assert_eq!(updated.idle_minutes, 20);
-        let removed = resolve_lock_change(&updated, change(password, false, 0)).unwrap();
+        let removed = resolve_lock_change(&updated, &change(password, false, 0)).unwrap();
         assert!(removed.password_hash.is_none());
         assert_eq!(removed.idle_minutes, 0);
     }

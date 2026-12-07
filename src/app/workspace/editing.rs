@@ -3,9 +3,7 @@ use super::locking;
 #[cfg(test)]
 use super::persistence::profile_reference;
 use super::{CredentialState, LeaveAction, Modal, Workspace};
-use crate::app::forms::{
-    ProfileForm, ProfileKind, RestartForUpdate, SettingsForm, SettingsSection,
-};
+use crate::app::forms::{ProfileForm, ProfileKind, SettingsAction, SettingsForm, SettingsSection};
 use crate::app::text_input::{InputEvent, TextInput};
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, PromptLevel, Window};
@@ -35,7 +33,7 @@ impl Workspace {
         if let Some(Modal::Settings(form)) = &self.modal {
             if matches!(
                 section,
-                SettingsSection::Security | SettingsSection::Updates
+                SettingsSection::Security | SettingsSection::Sync | SettingsSection::Updates
             ) {
                 form.update(cx, |form, cx| form.select_section(section, window, cx));
             } else {
@@ -57,11 +55,16 @@ impl Workspace {
                 cx,
             )
         });
+        self.bind_sync_settings(&form, cx);
         form.update(cx, |form, cx| form.select_section(section, window, cx));
         self.modal_action_subscription = Some(cx.subscribe_in(
             &form,
             window,
-            |this, _, _: &RestartForUpdate, window, cx| {
+            |this, form, action: &SettingsAction, window, cx| {
+                if let SettingsAction::Sync(action) = action {
+                    this.git_sync_action(form.clone(), *action, window, cx);
+                    return;
+                }
                 if !matches!(
                     this.updates.read(cx).status,
                     crate::app::updates::Status::Installed | crate::app::updates::Status::Ready
@@ -79,6 +82,87 @@ impl Workspace {
         self.modal = Some(Modal::Settings(form));
         self.error = self.last_save_error.clone();
         cx.notify();
+    }
+
+    pub(super) fn adopt_committed_config(
+        &mut self,
+        candidate: AppConfig,
+        durable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for reference in self
+            .config
+            .profiles
+            .iter()
+            .flat_map(Profile::credential_references)
+        {
+            if !candidate.uses_credential(reference) {
+                self.credential_cleanup.insert(reference);
+            }
+        }
+        let current_size = (
+            self.config.settings.window_width,
+            self.config.settings.window_height,
+        );
+        let workspace = self.config.workspace.clone();
+        let recent_connections = std::mem::take(&mut self.config.recent_connections);
+        self.config = candidate;
+        self.refresh_pve_links(cx);
+        self.palette.invalidate_connections();
+        self.config.workspace = workspace;
+        self.config.recent_connections = recent_connections;
+        self.config.settings.window_width = current_size.0;
+        self.config.settings.window_height = current_size.1;
+        if durable {
+            self.persisted_credentials = self
+                .config
+                .profiles
+                .iter()
+                .flat_map(Profile::credential_references)
+                .collect();
+        } else {
+            // The rename happened. Keep that state and protect both sets of
+            // references until a later save confirms directory durability.
+            self.persisted_credentials.extend(
+                self.config
+                    .profiles
+                    .iter()
+                    .flat_map(Profile::credential_references),
+            );
+        }
+        self.updates.update(cx, |updates, cx| {
+            updates.configure(&self.config.settings, cx)
+        });
+        set_language(self.config.settings.language);
+        crate::app::ui::set_theme(self.config.settings.app_theme, cx);
+        crate::app::ui::set_file_icon_theme(self.config.settings.sftp_icon_theme, cx);
+        Session::set_global_history_budget(self.config.settings.global_history_bytes);
+        for (id, pane) in &self.panes {
+            let saved = self.pane_profiles.get(id).and_then(|original| {
+                self.config
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == original.id)
+            });
+            match (pane, saved.map(|profile| &profile.connection)) {
+                (crate::app::pane::Pane::Terminal(view), Some(Connection::Ssh(config))) => {
+                    view.update(cx, |view, cx| {
+                        view.set_configured_production(config.production_protection, cx)
+                    });
+                }
+                (crate::app::pane::Pane::Rdp(view), Some(Connection::Rdp(config))) => {
+                    view.update(cx, |view, cx| {
+                        view.set_background_audio_mute(config.mute_audio_in_background, cx)
+                    });
+                }
+                _ => {}
+            }
+            pane.apply_settings(&self.config.settings, cx);
+        }
+        for files in self.files.values() {
+            files.update(cx, |files, cx| files.apply_settings(cx));
+        }
+        self.session_filter.update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn modal_inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
@@ -220,7 +304,12 @@ impl Workspace {
                     {
                         return;
                     }
-                    if matches!(this.modal, Some(Modal::Auth { .. })) {
+                    if let Some(Modal::Settings(form)) = &this.modal
+                        && form.read(cx).git_sync_selected()
+                    {
+                        let action = form.read(cx).sync.submit_action();
+                        this.git_sync_action(form.clone(), action, window, cx);
+                    } else if matches!(this.modal, Some(Modal::Auth { .. })) {
                         if !this.modal_submit_enabled(cx) {
                             return;
                         }
@@ -288,7 +377,7 @@ impl Workspace {
         self.remember_popup_focus(window, cx);
         let default_group = self.selected_library_group();
         let form = cx.new(|cx| {
-            ProfileForm::new(
+            let mut form = ProfileForm::new(
                 profile,
                 kind,
                 self.config.groups.clone(),
@@ -296,7 +385,9 @@ impl Workspace {
                 default_group,
                 self.window_state.prompts.clone(),
                 cx,
-            )
+            );
+            form.set_key_storage(&self.path, self.config.app_lock.password_hash.clone());
+            form
         });
         self.modal_action_subscription = Some(cx.subscribe_in(
             &form,
@@ -486,6 +577,12 @@ impl Workspace {
             }
         };
         let changing_lock = lock_change.is_some();
+        let sync_session = self.git_sync.session.clone();
+        if changing_lock && self.git_sync.busy {
+            self.error = Some(i18n_key::SYNC_WAIT_FOR_OPERATION.into());
+            cx.notify();
+            return;
+        }
         if changing_lock && !self.can_change_lock_settings(cx) {
             return;
         }
@@ -527,26 +624,31 @@ impl Workspace {
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(change) = lock_change {
+                    if let Some(change) = &lock_change {
                         candidate.app_lock =
                             locking::resolve_lock_change(&candidate.app_lock, change)?;
                     }
-                    Ok::<_, locking::LockChangeError>(credential_commit::save(
-                        candidate,
-                        credential_change,
-                        &path,
-                    ))
+                    let binding = lock_change.map(|change| {
+                        super::git_sync::LockBindingChange::prepare(sync_session, &path, &change)
+                    });
+                    let saved = credential_commit::save(candidate, credential_change, &path);
+                    let binding = binding.and_then(|change| {
+                        if saved.result.is_err() {
+                            return None;
+                        }
+                        match change {
+                            Ok(change) => change.map(|change| change.apply(&path)),
+                            Err(err) => Some(Err(err)),
+                        }
+                    });
+                    Ok::<_, locking::LockChangeError>((saved, binding))
                 })
                 .await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     this.modal_saving = false;
                     this.saving = false;
-                    let credential_commit::SaveOutcome {
-                        config: candidate,
-                        result,
-                        unused_credentials,
-                    } = match prepared {
+                    let (saved, binding) = match prepared {
                         Ok(prepared) => prepared,
                         Err(error) => {
                             this.reject_lock_change(error);
@@ -563,6 +665,12 @@ impl Workspace {
                             return;
                         }
                     };
+                    let credential_commit::SaveOutcome {
+                        config: candidate,
+                        result,
+                        unused_credentials,
+                    } = saved;
+                    let sync_error = this.apply_git_lock_change(binding, cx);
                     let committed = result
                         .as_ref()
                         .map_or_else(|error| error.was_committed(), |_| true);
@@ -575,97 +683,10 @@ impl Workspace {
                         }
                     }
                     if committed {
-                        for reference in this
-                            .config
-                            .profiles
-                            .iter()
-                            .flat_map(Profile::credential_references)
-                        {
-                            if !candidate.uses_credential(reference) {
-                                this.credential_cleanup.insert(reference);
-                            }
-                        }
-                        let current_size = (
-                            this.config.settings.window_width,
-                            this.config.settings.window_height,
-                        );
-                        let workspace = this.config.workspace.clone();
-                        let recent_connections =
-                            std::mem::take(&mut this.config.recent_connections);
-                        this.config = candidate;
-                        this.refresh_pve_links(cx);
-                        this.palette.invalidate_connections();
-                        this.config.workspace = workspace;
-                        this.config.recent_connections = recent_connections;
-                        this.config.settings.window_width = current_size.0;
-                        this.config.settings.window_height = current_size.1;
+                        this.adopt_committed_config(candidate, result.is_ok(), cx);
                         if result.is_ok() {
-                            this.persisted_credentials = this
-                                .config
-                                .profiles
-                                .iter()
-                                .flat_map(Profile::credential_references)
-                                .collect();
-                        } else {
-                            // The rename happened. Keep that state and protect both sets of
-                            // references until a later save confirms directory durability.
-                            this.persisted_credentials.extend(
-                                this.config
-                                    .profiles
-                                    .iter()
-                                    .flat_map(Profile::credential_references),
-                            );
+                            this.note_git_config_saved();
                         }
-                        this.updates.update(cx, |updates, cx| {
-                            updates.configure(&this.config.settings, cx)
-                        });
-                        set_language(this.config.settings.language);
-                        crate::app::ui::set_theme(this.config.settings.app_theme, cx);
-                        crate::app::ui::set_file_icon_theme(
-                            this.config.settings.sftp_icon_theme,
-                            cx,
-                        );
-                        Session::set_global_history_budget(
-                            this.config.settings.global_history_bytes,
-                        );
-                        for (id, pane) in &this.panes {
-                            let saved = this.pane_profiles.get(id).and_then(|original| {
-                                this.config
-                                    .profiles
-                                    .iter()
-                                    .find(|profile| profile.id == original.id)
-                            });
-                            match (pane, saved.map(|profile| &profile.connection)) {
-                                (
-                                    crate::app::pane::Pane::Terminal(view),
-                                    Some(Connection::Ssh(config)),
-                                ) => {
-                                    view.update(cx, |view, cx| {
-                                        view.set_configured_production(
-                                            config.production_protection,
-                                            cx,
-                                        )
-                                    });
-                                }
-                                (
-                                    crate::app::pane::Pane::Rdp(view),
-                                    Some(Connection::Rdp(config)),
-                                ) => {
-                                    view.update(cx, |view, cx| {
-                                        view.set_background_audio_mute(
-                                            config.mute_audio_in_background,
-                                            cx,
-                                        )
-                                    });
-                                }
-                                _ => {}
-                            }
-                            pane.apply_settings(&this.config.settings, cx);
-                        }
-                        for files in this.files.values() {
-                            files.update(cx, |files, cx| files.apply_settings(cx));
-                        }
-                        this.session_filter.update(cx, |_, cx| cx.notify());
                     }
                     this.credential_cleanup.extend(unused_credentials);
                     match result {
@@ -705,6 +726,9 @@ impl Workspace {
                                 input.read(cx).focus(window);
                             }
                         }
+                    }
+                    if let Some(error) = sync_error {
+                        this.error = Some(error);
                     }
                     // No automatic writes can supersede an uncertain form commit.
                     this.save_again = false;
