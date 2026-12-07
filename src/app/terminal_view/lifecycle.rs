@@ -74,6 +74,11 @@ async fn session_changed(changes: &mut SessionChanges) {
     }
 }
 
+pub(super) struct WindowBindings {
+    _subscriptions: [gpui::Subscription; 4],
+    _poll: gpui::Task<()>,
+}
+
 impl TerminalView {
     pub fn new(
         index: usize,
@@ -134,7 +139,121 @@ impl TerminalView {
             cx.notify();
         });
         let focus = cx.focus_handle();
-        let on_focus = cx.on_focus(&focus, window, |this, window, cx| {
+        let menu_focus = cx.focus_handle();
+        let poll_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let host = Self::bind_window(
+            &focus,
+            &menu_focus,
+            &window_state,
+            poll_wake.clone(),
+            window,
+            cx,
+        );
+        let output_activity = super::activity::OutputActivity::new(
+            session
+                .as_ref()
+                .map(|run| (run.id(), run.output_revision())),
+            true,
+        );
+        let mut view = Self {
+            runs: session.into_iter().collect(),
+            viewed_run: 0,
+            awaiting_reconnect: false,
+            retry_progress: None,
+            generation: 0,
+            settings: settings.clone(),
+            unread: false,
+            output_activity,
+            observed_view_revision: 0,
+            observed_insert_ready: false,
+            observed_directory: None,
+            sftp_follow_override: None,
+            trust_prompt: None,
+            zmodem_prompt: None,
+            zmodem: None,
+            transfer_feedback: Default::default(),
+            window_state,
+            selection_drag: None,
+            selection_pointer: None,
+            search_input,
+            search_seed_task: None,
+            search_open: false,
+            search_case: false,
+            search_scope: Default::default(),
+            show_final_alternate: false,
+            _search_subscription: search_subscription,
+            snapshot,
+            snapshot_task: None,
+            row_cache: Default::default(),
+            gutter_cache: Default::default(),
+            command_task: None,
+            focus,
+            menu_focus,
+            menu_open: false,
+            context_menu_position: None,
+            context_block: None,
+            selected_pane_action: super::chrome::PaneMenuAction::Split(
+                crate::app::layout::Axis::Horizontal,
+            ),
+            context_menu_index: 0,
+            menu_scroll: ScrollHandle::default(),
+            index,
+            configured_production: false,
+            display_name: shell.clone(),
+            shell,
+            target: None,
+            local_shell: None,
+            kind: TerminalKind::Local,
+            active_tool: None,
+            header_external: false,
+            compact_header: true,
+            external_header: None,
+            manually_disconnected: false,
+            previous_directory: None,
+            font,
+            metrics_font_size: None,
+            font_size,
+            initial_font_size: font_size,
+            cell_width: px(font_size * 0.6),
+            line_height: px(font_size * 1.4),
+            bounds: None,
+            header_bounds: None,
+            resize: ResizeScheduler::new((80, 24)),
+            resize_receipt: None,
+            requested_revision: 0,
+            state: i18n_key::COMMON_CONNECTING.into(),
+            error,
+            dismissed_feedback: None,
+            visible: true,
+            surface_visible: true,
+            preedit: String::new(),
+            preedit_selection: 0..0,
+            hovered_link: None,
+            link_press: None,
+            paste_preview: None,
+            copy_task: None,
+            primary_copy_task: None,
+            mouse_button: None,
+            last_mouse: (0, 0),
+            wheel: Default::default(),
+            frame_motion: Default::default(),
+            poll_wake,
+            host,
+        };
+        view.watch_snapshot(cx);
+        view.watch_command_completions(cx);
+        view
+    }
+
+    fn bind_window(
+        focus: &gpui::FocusHandle,
+        menu_focus: &gpui::FocusHandle,
+        window_state: &WindowState,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WindowBindings {
+        let on_focus = cx.on_focus(focus, window, |this, window, cx| {
             this.poll_wake.notify_one();
             cx.emit(PaneEvent::Focused(this.index));
             if this.visible && window.is_window_active() {
@@ -142,7 +261,7 @@ impl TerminalView {
             }
             cx.notify();
         });
-        let on_blur = cx.on_blur(&focus, window, |this: &mut Self, _, cx| {
+        let on_blur = cx.on_blur(focus, window, |this: &mut Self, _, cx| {
             this.release_input();
             this.report_focus(false);
             cx.notify();
@@ -158,16 +277,13 @@ impl TerminalView {
             }
             cx.notify();
         });
-        let menu_focus = cx.focus_handle();
-        let menu_blur = cx.on_blur(&menu_focus, window, |this: &mut Self, _, cx| {
+        let menu_blur = cx.on_blur(menu_focus, window, |this: &mut Self, _, cx| {
             if this.menu_open {
                 this.menu_open = false;
                 this.context_menu_position = None;
                 cx.notify();
             }
         });
-        let poll_wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let wake = poll_wake.clone();
         let mut visibility = window_state.visibility.subscribe();
         let poll = cx.spawn_in(window, async move |this, cx| {
             let mut viewed_changes = None;
@@ -220,104 +336,39 @@ impl TerminalView {
                 }
             }
         });
-        let output_activity = super::activity::OutputActivity::new(
-            session
-                .as_ref()
-                .map(|run| (run.id(), run.output_revision())),
-            true,
-        );
-        let mut view = Self {
-            runs: session.into_iter().collect(),
-            viewed_run: 0,
-            awaiting_reconnect: false,
-            retry_progress: None,
-            generation: 0,
-            settings: settings.clone(),
-            unread: false,
-            output_activity,
-            observed_view_revision: 0,
-            observed_insert_ready: false,
-            observed_directory: None,
-            sftp_follow_override: None,
-            trust_prompt: None,
-            zmodem_prompt: None,
-            zmodem: None,
-            transfer_feedback: Default::default(),
-            window_state,
-            selection_drag: None,
-            selection_pointer: None,
-            search_input,
-            search_seed_task: None,
-            search_open: false,
-            search_case: false,
-            search_scope: Default::default(),
-            show_final_alternate: false,
-            _search_subscription: search_subscription,
-            snapshot,
-            snapshot_task: None,
-            row_cache: Default::default(),
-            gutter_cache: Default::default(),
-            command_task: None,
-            focus,
-            menu_focus,
-            menu_open: false,
-            context_menu_position: None,
-            context_block: None,
-            selected_pane_action: super::chrome::PaneMenuAction::Split(
-                crate::app::layout::Axis::Horizontal,
-            ),
-            context_menu_index: 0,
-            menu_scroll: ScrollHandle::default(),
-            _menu_blur: menu_blur,
-            index,
-            configured_production: false,
-            display_name: shell.clone(),
-            shell,
-            target: None,
-            local_shell: None,
-            kind: TerminalKind::Local,
-            active_tool: None,
-            header_external: false,
-            compact_header: true,
-            external_header: None,
-            manually_disconnected: false,
-            previous_directory: None,
-            font,
-            metrics_font_size: None,
-            font_size,
-            initial_font_size: font_size,
-            cell_width: px(font_size * 0.6),
-            line_height: px(font_size * 1.4),
-            bounds: None,
-            header_bounds: None,
-            resize: ResizeScheduler::new((80, 24)),
-            resize_receipt: None,
-            requested_revision: 0,
-            state: i18n_key::COMMON_CONNECTING.into(),
-            error,
-            dismissed_feedback: None,
-            visible: true,
-            surface_visible: true,
-            preedit: String::new(),
-            preedit_selection: 0..0,
-            hovered_link: None,
-            link_press: None,
-            paste_preview: None,
-            copy_task: None,
-            primary_copy_task: None,
-            mouse_button: None,
-            last_mouse: (0, 0),
-            wheel: Default::default(),
-            frame_motion: Default::default(),
-            poll_wake,
+        WindowBindings {
             _poll: poll,
-            _focus: on_focus,
-            _blur: on_blur,
-            _activation: activation,
-        };
-        view.watch_snapshot(cx);
-        view.watch_command_completions(cx);
-        view
+            _subscriptions: [on_focus, on_blur, activation, menu_blur],
+        }
+    }
+
+    pub(in crate::app) fn leave_window(&mut self) {
+        self.release_input();
+        self.report_focus(false);
+        self.menu_open = false;
+        self.context_menu_position = None;
+    }
+
+    pub(in crate::app) fn rehost(
+        &mut self,
+        state: &WindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_state = state.clone();
+        self.host = Self::bind_window(
+            &self.focus,
+            &self.menu_focus,
+            state,
+            self.poll_wake.clone(),
+            window,
+            cx,
+        );
+        self.bounds = None;
+        self.header_bounds = None;
+        self.metrics_font_size = None;
+        self.poll_wake.notify_one();
+        cx.notify();
     }
 
     pub fn sftp_client(&self) -> Option<rustterm::session::SftpClient> {
@@ -1264,6 +1315,77 @@ pub(super) fn state_label(state: SessionState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn moving_a_terminal_preserves_its_run_and_rebinds_focus(app: &mut gpui::TestAppContext) {
+        use std::net::{Ipv4Addr, TcpListener};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let session = Session::spawn_telnet(
+            rustterm::session::TelnetOptions {
+                host: Ipv4Addr::LOCALHOST.to_string(),
+                port: listener.local_addr().unwrap().port(),
+                timeout_secs: 5,
+            },
+            80,
+            24,
+            100,
+        )
+        .unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let id = session.id();
+        let source = app.add_window(|window, cx| {
+            TerminalView::new(
+                2,
+                "Terminal".into(),
+                Ok(session),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        let pane = source.entity(app).unwrap();
+        let events = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = events.clone();
+        let _sub = app.update(|cx| {
+            cx.subscribe(&pane, move |_, event: &PaneEvent, _| {
+                if matches!(event, PaneEvent::Focused(2)) {
+                    seen.set(seen.get() + 1);
+                }
+            })
+        });
+        let target = app.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                pane.update(cx, |view, cx| {
+                    view.rehost(&WindowState::new(window, &paths), window, cx)
+                });
+                pane.clone()
+            })
+            .unwrap()
+        });
+        source
+            .update(app, |_, window, _| window.remove_window())
+            .unwrap();
+        app.run_until_parked();
+        target
+            .update(app, |view, window, _| {
+                window.activate_window();
+                view.focus.focus(window);
+                window.refresh();
+            })
+            .unwrap();
+        app.run_until_parked();
+        assert!(events.get() > 0);
+        target
+            .update(app, |view, _, _| {
+                assert_eq!(view.runs[0].id(), id);
+                assert!(view.is_running());
+                view.runs[0].close();
+            })
+            .unwrap();
+    }
 
     #[test]
     fn status_bar_only_names_shell_modes_that_change_what_the_user_can_do() {

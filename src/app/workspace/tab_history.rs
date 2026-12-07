@@ -59,7 +59,7 @@ impl TabHistory {
         }
     }
 
-    fn step(&mut self, current: usize, reverse: bool) -> Option<usize> {
+    pub(super) fn step(&mut self, current: usize, reverse: bool) -> Option<usize> {
         let index = self.recent.iter().position(|&id| id == current)?;
         let next = adjacent(index, self.recent.len(), reverse)?;
         self.pending = Some(self.recent[next]);
@@ -67,7 +67,7 @@ impl TabHistory {
     }
 }
 
-fn adjacent(index: usize, count: usize, reverse: bool) -> Option<usize> {
+pub(super) fn adjacent(index: usize, count: usize, reverse: bool) -> Option<usize> {
     if count < 2 || index >= count {
         return None;
     }

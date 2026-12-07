@@ -255,6 +255,8 @@ pub struct RdpView {
     preedit_selection: Range<usize>,
     _subscriptions: Vec<Subscription>,
     _visibility_task: Task<()>,
+    event_window: std::rc::Rc<std::cell::Cell<gpui::AnyWindowHandle>>,
+    pending_launch: Option<(Secret, Option<rustterm::session::SshOptions>)>,
     event_task: Option<Task<()>>,
     frame_task: Option<Task<()>>,
     pointer_task: Option<Task<()>>,
@@ -277,126 +279,8 @@ impl RdpView {
         input::win32_wheel::install(window);
         let focus = cx.focus_handle();
         let menu_focus = cx.focus_handle();
-        let subscriptions = vec![
-            cx.on_app_quit(|this: &mut Self, _| {
-                this.drop_control();
-                async {}
-            }),
-            cx.on_blur(&menu_focus, window, |this: &mut Self, _, cx| {
-                if this.menu.take().is_some() {
-                    cx.emit(PaneEvent::Activity);
-                    cx.notify();
-                }
-            }),
-            cx.on_focus(&focus, window, |this: &mut Self, window, cx| {
-                this.toolbar_focus.reset_return();
-                if this.window_state.is_locked() {
-                    return;
-                }
-                this.physical_modifiers = window.modifiers();
-                this.set_unread(false);
-                cx.emit(PaneEvent::Focused(this.index));
-                cx.notify();
-            }),
-            cx.on_blur(&focus, window, |this: &mut Self, window, cx| {
-                // Opening our menu has already released all remote input. Keep
-                // its return destination only while this menu owns the focus.
-                if this.menu.is_none() || !this.menu_focus.is_focused(window) {
-                    this.release_control(cx);
-                }
-                this.physical_buttons.clear();
-                // Window deactivation also emits blur; keep pending copies when
-                // switching to the local file manager without changing panes.
-                if !this.focus.is_focused(window) {
-                    this.cancel_clipboard_export();
-                }
-                cx.notify();
-            }),
-            cx.observe_window_activation(window, |this: &mut Self, window, cx| {
-                if this.window_state.is_locked() {
-                    this.release_control(cx);
-                    return;
-                }
-                #[cfg(target_os = "linux")]
-                if window.is_window_active()
-                    && this.monitor_transition == monitor_windows::FullscreenTransition::Minimized
-                {
-                    this.monitor_transition = monitor_windows::FullscreenTransition::Ready;
-                    cx.notify();
-                }
-                this.physical_modifiers = window.modifiers();
-                if !window.is_window_active() {
-                    if this.menu_focus.is_focused(window)
-                        || this.toolbar_focus.focused(window).is_some()
-                    {
-                        this.focus.focus(window);
-                    }
-                    this.menu = None;
-                    this.release_control(cx);
-                    this.physical_buttons.clear();
-                } else {
-                    // Let Wayland deliver the new selection offer before reading
-                    // it; a clipboard result that arrived while inactive stays cached.
-                    cx.on_next_frame(window, |this, window, cx| {
-                        if this.sync_remote_clipboard(window, cx) {
-                            cx.emit(PaneEvent::Activity);
-                        }
-                    });
-                }
-                // Restoring a window presents the latest snapshot even when the
-                // server has become idle since the window was hidden.
-                if this.visible {
-                    cx.notify();
-                }
-            }),
-            cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
-                let scale = window.scale_factor();
-                if this.device_scale != scale {
-                    this.device_scale = scale;
-                    this.request_resize(cx);
-                    cx.notify();
-                }
-            }),
-            cx.on_release_in(window, |this: &mut Self, window, cx| {
-                #[cfg(target_os = "linux")]
-                this.clear_monitor_windows();
-                this.close_application_windows(cx);
-                this.drop_control();
-                if let Some(sender) = this.sender.take() {
-                    sender.close();
-                }
-                this.clear_images(window);
-                this.performance.flush(&this.window_state, this.index);
-            }),
-        ];
-        let mut visibility = window_state.visibility.subscribe();
-        let visibility_task = cx.spawn(async move |this, cx| {
-            while visibility.changed().await.is_ok() {
-                let visible = *visibility.borrow_and_update();
-                if this
-                    .update(cx, |this, cx| {
-                        if this.closed {
-                            return false;
-                        }
-                        if !visible {
-                            this.suspend_metrics();
-                        }
-                        this.invalidate_frame_acknowledgements();
-                        this.sync_display_updates();
-                        // Repaint the retained desktop on restore even if the
-                        // server is waiting for outstanding frame ACKs.
-                        if visible && this.surface_visible() {
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .ok()
-                    != Some(true)
-                {
-                    break;
-                }
-            }
-        });
+        let (subscriptions, visibility_task) =
+            Self::bind_window(&focus, &menu_focus, &window_state, window, cx);
         let locked = window_state.is_locked();
         let preferences = launch.view.unwrap_or_default();
         let mut view = Self {
@@ -511,6 +395,8 @@ impl RdpView {
             preedit_selection: 0..0,
             _subscriptions: subscriptions,
             _visibility_task: visibility_task,
+            event_window: std::rc::Rc::new(std::cell::Cell::new(window.window_handle())),
+            pending_launch: None,
             event_task: None,
             frame_task: None,
             pointer_task: None,
@@ -539,6 +425,184 @@ impl RdpView {
         self.images = preview.images;
         self.image_size = preview.size;
         self.stale_desktop = true;
+        cx.notify();
+    }
+
+    fn bind_window(
+        focus: &FocusHandle,
+        menu_focus: &FocusHandle,
+        window_state: &WindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Vec<Subscription>, Task<()>) {
+        let subscriptions = vec![
+            cx.on_app_quit(|this: &mut Self, _| {
+                this.drop_control();
+                async {}
+            }),
+            cx.on_blur(menu_focus, window, |this: &mut Self, _, cx| {
+                if this.menu.take().is_some() {
+                    cx.emit(PaneEvent::Activity);
+                    cx.notify();
+                }
+            }),
+            cx.on_focus(focus, window, |this: &mut Self, window, cx| {
+                this.toolbar_focus.reset_return();
+                if this.window_state.is_locked() {
+                    return;
+                }
+                this.physical_modifiers = window.modifiers();
+                this.set_unread(false);
+                cx.emit(PaneEvent::Focused(this.index));
+                cx.notify();
+            }),
+            cx.on_blur(focus, window, |this: &mut Self, window, cx| {
+                // Opening our menu has already released all remote input. Keep
+                // its return destination only while this menu owns the focus.
+                if this.menu.is_none() || !this.menu_focus.is_focused(window) {
+                    this.release_control(cx);
+                }
+                this.physical_buttons.clear();
+                // Window deactivation also emits blur; keep pending copies when
+                // switching to the local file manager without changing panes.
+                if !this.focus.is_focused(window) {
+                    this.cancel_clipboard_export();
+                }
+                cx.notify();
+            }),
+            cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                if this.window_state.is_locked() {
+                    this.release_control(cx);
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if window.is_window_active()
+                    && this.monitor_transition == monitor_windows::FullscreenTransition::Minimized
+                {
+                    this.monitor_transition = monitor_windows::FullscreenTransition::Ready;
+                    cx.notify();
+                }
+                this.physical_modifiers = window.modifiers();
+                if !window.is_window_active() {
+                    if this.menu_focus.is_focused(window)
+                        || this.toolbar_focus.focused(window).is_some()
+                    {
+                        this.focus.focus(window);
+                    }
+                    this.menu = None;
+                    this.release_control(cx);
+                    this.physical_buttons.clear();
+                } else {
+                    // Let Wayland deliver the new selection offer before reading
+                    // it; a clipboard result that arrived while inactive stays cached.
+                    cx.on_next_frame(window, |this, window, cx| {
+                        if this.event_window.get() == window.window_handle()
+                            && this.sync_remote_clipboard(window, cx)
+                        {
+                            cx.emit(PaneEvent::Activity);
+                        }
+                    });
+                }
+                // Restoring a window presents the latest snapshot even when the
+                // server has become idle since the window was hidden.
+                if this.visible {
+                    cx.notify();
+                }
+            }),
+            cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
+                let scale = window.scale_factor();
+                if this.device_scale != scale {
+                    this.device_scale = scale;
+                    this.request_resize(cx);
+                    cx.notify();
+                }
+            }),
+            cx.on_release_in(window, |this: &mut Self, window, cx| {
+                #[cfg(target_os = "linux")]
+                this.clear_monitor_windows();
+                this.close_application_windows(cx);
+                this.drop_control();
+                if let Some(sender) = this.sender.take() {
+                    sender.close();
+                }
+                this.clear_images(window);
+                this.performance.flush(&this.window_state, this.index);
+            }),
+        ];
+        let mut visibility = window_state.visibility.subscribe();
+        let visibility_task = cx.spawn(async move |this, cx| {
+            while visibility.changed().await.is_ok() {
+                let visible = *visibility.borrow_and_update();
+                if this
+                    .update(cx, |this, cx| {
+                        if this.closed {
+                            return false;
+                        }
+                        if !visible {
+                            this.suspend_metrics();
+                        }
+                        this.invalidate_frame_acknowledgements();
+                        this.sync_display_updates();
+                        // Repaint the retained desktop on restore even if the
+                        // server is waiting for outstanding frame ACKs.
+                        if visible && this.surface_visible() {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        });
+        (subscriptions, visibility_task)
+    }
+
+    pub(in crate::app) fn leave_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_control(cx);
+        #[cfg(target_os = "linux")]
+        self.clear_monitor_windows();
+        #[cfg(windows)]
+        self.touch.deactivate();
+        self.toolbar_task = None;
+        self.toolbar_focus.reset_return();
+        self.menu = None;
+        self.fullscreen = false;
+        self.clear_images(window);
+        self.cadence = Default::default();
+    }
+
+    pub(in crate::app) fn rehost(
+        &mut self,
+        state: &WindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_state = state.clone();
+        self.event_window.set(window.window_handle());
+        if let Some(frames) = &mut self.frames {
+            // The previous window already consumed this revision. The new window
+            // needs its own textures even when the remote desktop stays idle.
+            frames.mark_changed();
+        }
+        self.applications.parent = Some(window.window_handle());
+        self.device_scale = window.scale_factor();
+        self.physical_modifiers = window.modifiers();
+        #[cfg(windows)]
+        {
+            input::win32_wheel::install(window);
+            self.touch
+                .rehost(window, state, self.config.remote_app.is_none());
+        }
+        (self._subscriptions, self._visibility_task) =
+            Self::bind_window(&self.focus, &self.menu_focus, state, window, cx);
+        if let Some((secret, ssh)) = self.pending_launch.take() {
+            self.connect_after_layout(secret, ssh, window, cx);
+        }
+        self.sync_display_updates();
+        self.request_resize(cx);
         cx.notify();
     }
 
@@ -745,6 +809,7 @@ impl RdpView {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.pending_launch = None;
         self.close_application_windows(cx);
         self.disconnect();
         self.closed = true;

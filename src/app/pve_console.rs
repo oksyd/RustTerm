@@ -17,6 +17,7 @@ use rustterm::{
 use std::{collections::BTreeMap, sync::Arc};
 
 pub struct PveConsoleView {
+    index: usize,
     vm: Vm,
     client: Arc<PveClient>,
     state: WindowState,
@@ -57,21 +58,6 @@ impl PveConsoleView {
         let display = frames.borrow_and_update().clone();
         let focus = cx.focus_handle();
         let locked = state.is_locked();
-        let subscriptions = vec![
-            cx.on_focus(&focus, window, move |_, _, cx| {
-                cx.emit(PaneEvent::Focused(index))
-            }),
-            cx.on_blur(&focus, window, |this: &mut Self, _, _| this.release()),
-            cx.observe_window_activation(window, |this: &mut Self, window, _| {
-                if !window.is_window_active() {
-                    this.release();
-                }
-            }),
-            cx.on_release_in(window, |this: &mut Self, window, _| {
-                this.session.close();
-                retire_images(window, this.image.take().into_iter().collect());
-            }),
-        ];
         let watcher = cx.spawn(async move |this, cx| {
             while frames.changed().await.is_ok() {
                 let display = frames.borrow_and_update().clone();
@@ -99,7 +85,8 @@ impl PveConsoleView {
         if locked {
             session.send(Input::Visible(false));
         }
-        Self {
+        let mut view = Self {
+            index,
             client,
             vm,
             state,
@@ -116,9 +103,47 @@ impl PveConsoleView {
             buttons: 0,
             pointer: (0, 0),
             scroll: (0., 0.),
-            _subscriptions: subscriptions,
+            _subscriptions: Vec::new(),
             watcher: Some(watcher),
-        }
+        };
+        view.bind_window(window, cx);
+        view
+    }
+
+    fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subscriptions = vec![
+            cx.on_focus(&self.focus, window, |this, _, cx| {
+                cx.emit(PaneEvent::Focused(this.index))
+            }),
+            cx.on_blur(&self.focus, window, |this: &mut Self, _, _| this.release()),
+            cx.observe_window_activation(window, |this: &mut Self, window, _| {
+                if !window.is_window_active() {
+                    this.release();
+                }
+            }),
+            cx.on_release_in(window, |this: &mut Self, window, _| {
+                this.session.close();
+                retire_images(window, this.image.take().into_iter().collect());
+            }),
+        ];
+    }
+
+    pub(in crate::app) fn leave_window(&mut self, window: &mut Window) {
+        self.release();
+        retire_images(window, self.image.take().into_iter().collect());
+        self.pending_image = true;
+        self.area = None;
+    }
+
+    pub(in crate::app) fn rehost(
+        &mut self,
+        state: &WindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state = state.clone();
+        self.bind_window(window, cx);
+        cx.notify();
     }
 
     pub fn matches_target(&self, client: &Arc<PveClient>, vm_id: u32) -> bool {

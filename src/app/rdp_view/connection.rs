@@ -16,8 +16,12 @@ impl RdpView {
             self.connect(secret, ssh, window, cx);
             return;
         }
+        self.pending_launch = Some((secret, ssh));
         cx.on_next_frame(window, move |this, window, cx| {
-            if this.closed || this.state != State::Connecting {
+            if this.closed
+                || this.state != State::Connecting
+                || this.event_window.get() != window.window_handle()
+            {
                 return;
             }
             if this.visible
@@ -27,16 +31,24 @@ impl RdpView {
                 // before the handshake; background or zero-sized panes retain
                 // their configured fallback and synchronize when shown.
                 cx.on_next_frame(window, move |this, window, cx| {
-                    this.connect(secret, ssh, window, cx);
+                    this.connect_pending(window, cx);
                 });
                 // This callback runs outside drawing. Animation requests need
                 // a current rendered view; refreshing the window does not.
                 window.refresh();
             } else {
-                this.connect(secret, ssh, window, cx);
+                this.connect_pending(window, cx);
             }
         });
         window.refresh();
+    }
+
+    fn connect_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.event_window.get() == window.window_handle()
+            && let Some((secret, ssh)) = self.pending_launch.take()
+        {
+            self.connect(secret, ssh, window, cx);
+        }
     }
 
     fn record_error(&self, error: &rustterm::rdp::RdpError) {
@@ -213,10 +225,12 @@ impl RdpView {
             }
         }));
         let mut events = handle.events;
-        self.event_task = Some(cx.spawn_in(window, async move |this, cx| {
+        let event_window = self.event_window.clone();
+        self.event_task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
-                if cx
-                    .update(|window, cx| {
+                if event_window
+                    .get()
+                    .update(cx, |_, window, cx| {
                         this.update(cx, |this, cx| {
                             if this.closed {
                                 return false;
@@ -378,7 +392,8 @@ impl RdpView {
                 let prompts = self.window_state.prompts.clone();
                 let target = self.config.host.clone();
                 let target_port = self.config.port;
-                cx.spawn_in(window, async move |this, cx| {
+                let prompt_window = self.event_window.clone();
+                cx.spawn(async move |this, cx| {
                     let permit = loop {
                         if challenge.reply.is_closed() {
                             return;
@@ -402,7 +417,7 @@ impl RdpView {
                         }
                         Timer::after(Duration::from_millis(100)).await;
                     };
-                    let response = cx.update(|window, cx| {
+                    let response = prompt_window.get().update(cx, |_, window, cx| {
                         ui::prompt::confirm_ssh_host(
                             &challenge,
                             ui::prompt::SshHostContext::Rdp(&target, target_port),
@@ -445,7 +460,8 @@ impl RdpView {
                 let prompts = self.window_state.prompts.clone();
                 // Only a pending trust challenge waits on a timer. An idle
                 // desktop has no polling or redraw timer.
-                cx.spawn_in(window, async move |this, cx| {
+                let prompt_window = self.event_window.clone();
+                cx.spawn(async move |this, cx| {
                     let permit = loop {
                         if reply.is_closed() {
                             return;
@@ -475,7 +491,7 @@ impl RdpView {
                             host = host, port = port, fingerprint = fingerprint
                         ),
                     };
-                    let response = cx.update(|window, cx| window.prompt(
+                    let response = prompt_window.get().update(cx, |_, window, cx| window.prompt(
                         PromptLevel::Warning,
                         tr(i18n_key::RDP_VERIFY_RDP_SERVER_CERTIFICATE),
                         Some(&detail),

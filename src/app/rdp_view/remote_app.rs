@@ -22,7 +22,7 @@ pub(super) struct Applications {
     native: BTreeMap<u32, WindowHandle<ApplicationWindow>>,
     limits: BTreeMap<u32, SizeLimits>,
     pub(super) active: Option<u32>,
-    parent: Option<gpui::AnyWindowHandle>,
+    pub(super) parent: Option<gpui::AnyWindowHandle>,
     launched: bool,
     suspended: bool,
 }

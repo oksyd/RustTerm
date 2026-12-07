@@ -1,4 +1,4 @@
-use super::{PADDING, TerminalView};
+use super::{PADDING, SessionTool, TerminalView};
 use crate::app::{layout::Axis, pane::PaneEvent, text_input::alt_gr_text};
 use gpui::{
     Bounds, Context, DispatchPhase, EntityInputHandler, KeyDownEvent, Modifiers, MouseButton,
@@ -562,7 +562,7 @@ impl TerminalView {
                     return;
                 }
                 "s" => {
-                    cx.emit(PaneEvent::Files);
+                    cx.emit(PaneEvent::Tool(SessionTool::Files));
                     cx.stop_propagation();
                     return;
                 }

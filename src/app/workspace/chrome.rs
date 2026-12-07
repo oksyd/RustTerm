@@ -1,3 +1,5 @@
+pub(in crate::app::workspace) mod tab_drag;
+
 use super::menus::{Menu, MenuAction};
 use super::sidebar::{rdp_target, telnet_target};
 use super::{Tab, Workspace};
@@ -161,7 +163,7 @@ impl Workspace {
             })
     }
 
-    fn caption_mouse_down(
+    pub(super) fn caption_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
@@ -384,55 +386,72 @@ impl Workspace {
             if show_settings {
                 actions = actions.child(div().w(px(WINDOW_CONTROL_GAP)).h_full().flex_shrink_0());
             }
-            if show_minimize {
-                actions = actions.child(
-                    titlebar_button(
-                        "window-minimize",
-                        Icon::Minimize,
-                        i18n_key::WORKSPACE_MINIMIZE,
-                        false,
-                    )
-                    .map(|button| native_window_control(button, WindowControlArea::Min))
-                    .on_click(|_, window, cx| {
-                        cx.stop_propagation();
-                        window.minimize_window();
-                    }),
-                );
-            }
-            if show_maximize {
-                let (glyph, label) = if window.is_fullscreen() {
-                    (Icon::ExitFullscreen, i18n_key::WORKSPACE_EXIT_FULLSCREEN)
-                } else if window.is_maximized() {
-                    (Icon::Restore, i18n_key::WORKSPACE_RESTORE_WINDOW)
-                } else {
-                    (Icon::Maximize, i18n_key::WORKSPACE_MAXIMIZE_WINDOW)
-                };
-                actions = actions.child(
-                    titlebar_button("window-maximize", glyph, label, false)
-                        .map(|button| native_window_control(button, WindowControlArea::Max))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            if !window_controls::toggle_size(window) {
-                                this.window_state.record("window-size-request-failed", 0);
-                            }
-                        })),
-                );
-            }
-            actions = actions.child(
-                titlebar_button(
-                    "window-close",
-                    Icon::Close,
-                    i18n_key::WORKSPACE_CLOSE_WINDOW,
-                    true,
-                )
-                .map(|button| native_window_control(button, WindowControlArea::Close))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.request_exit(window, cx);
-                })),
-            );
+            actions = self.add_window_controls(actions, window, cx);
         }
         bar.child(actions).into_any_element()
+    }
+    pub(super) fn add_window_controls(
+        &self,
+        mut actions: Stateful<Div>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let controls = window.window_controls();
+        let show_minimize = controls.minimize;
+        let show_maximize = controls.maximize || window.is_fullscreen();
+        if show_minimize {
+            actions = actions.child(
+                titlebar_button(
+                    "window-minimize",
+                    Icon::Minimize,
+                    i18n_key::WORKSPACE_MINIMIZE,
+                    false,
+                )
+                .map(|button| native_window_control(button, WindowControlArea::Min))
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.minimize_window();
+                }),
+            );
+        }
+        if show_maximize {
+            let (glyph, label) = if window.is_fullscreen() {
+                (Icon::ExitFullscreen, i18n_key::WORKSPACE_EXIT_FULLSCREEN)
+            } else if window.is_maximized() {
+                (Icon::Restore, i18n_key::WORKSPACE_RESTORE_WINDOW)
+            } else {
+                (Icon::Maximize, i18n_key::WORKSPACE_MAXIMIZE_WINDOW)
+            };
+            actions = actions.child(
+                titlebar_button("window-maximize", glyph, label, false)
+                    .map(|button| native_window_control(button, WindowControlArea::Max))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        if !window_controls::toggle_size(window) {
+                            this.window_state.record("window-size-request-failed", 0);
+                        }
+                    })),
+            );
+        }
+        actions = actions.child(
+            titlebar_button(
+                "window-close",
+                Icon::Close,
+                i18n_key::WORKSPACE_CLOSE_WINDOW,
+                true,
+            )
+            .map(|button| native_window_control(button, WindowControlArea::Close))
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                let id = window.window_handle().window_id();
+                if id == this.main_window.window_id() {
+                    this.request_exit(window, cx);
+                } else if this.request_detached_close(id, window, cx) {
+                    window.remove_window();
+                }
+            })),
+        );
+        actions
     }
     pub(super) fn workspace_tab_title(&self, tab: &Tab) -> String {
         let names: Vec<_> = tab
@@ -515,14 +534,14 @@ impl Workspace {
         label.into_any_element()
     }
 
-    fn render_workspace_tab(
+    pub(super) fn render_workspace_tab(
         &self,
         tab: &Tab,
         group: Option<rustterm::config::Uuid>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = tab.id;
-        let active = self.tabs.get(self.active).is_some_and(|tab| tab.id == id);
+        let active = self.tab_is_active(id);
         let leaves = tab.layout.leaves();
         let close_ids = leaves.clone();
         let unread = leaves
@@ -555,7 +574,7 @@ impl Workspace {
                 count = leaves.len()
             )
         };
-        div()
+        let element = div()
             .id(("tab", id))
             .group("workspace-tab")
             .relative()
@@ -602,25 +621,17 @@ impl Workspace {
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
-                    this.set_active(index, window, cx);
-                }
+                this.select_hosted_tab(id, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.open_tab_menu(id, event.position, window, cx);
+                    if this.tabs.iter().any(|tab| tab.id == id) {
+                        this.open_tab_menu(id, event.position, window, cx);
+                    }
                     window.prevent_default();
                     cx.stop_propagation();
                 }),
-            )
-            .on_drag(
-                TabDrag {
-                    id,
-                    title,
-                    whole_group: false,
-                },
-                |drag, _, _, cx| cx.new(|_| drag.clone()),
             )
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                 this.reorder_tab(drag.id, id, drag.whole_group, cx);
@@ -665,7 +676,7 @@ impl Workspace {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.confirm_close(close_ids.clone(), window, cx);
+                        this.confirm_hosted_close(close_ids.clone(), window, cx);
                     })),
                 )
             })
@@ -688,8 +699,8 @@ impl Workspace {
                         .h(px(2.))
                         .bg(rgb(self.tab_group_colors.color(profile))),
                 )
-            })
-            .into_any_element()
+            });
+        tab_drag::tab(element, id, title, cx.weak_entity()).into_any_element()
     }
 
     fn render_tab_group(
@@ -738,7 +749,7 @@ impl Workspace {
             count = group.tabs.len()
         );
         let color = self.tab_group_colors.color(profile);
-        div()
+        let element = div()
             .id(gpui::SharedString::from(format!("ssh-tab-group-{profile}")))
             .relative()
             .h_full()
@@ -832,8 +843,8 @@ impl Workspace {
             )
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                 this.reorder_tab(drag.id, first, drag.whole_group, cx);
-            }))
-            .into_any_element()
+            }));
+        tab_drag::drop_slot(element, first).into_any_element()
     }
 
     pub(super) fn render_tabs(&self, available: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -892,7 +903,7 @@ impl Workspace {
                 strip = strip.child(self.render_workspace_tab(tab, entry.profile, cx));
             }
         }
-        strip
+        let strip = strip
             .child(
                 icon_button(
                     "new-workspace-tab",
@@ -926,8 +937,8 @@ impl Workspace {
                         })),
                     )
                 },
-            )
-            .into_any_element()
+            );
+        tab_drag::strip(strip).into_any_element()
     }
     pub(super) fn render_statusbar(
         &self,

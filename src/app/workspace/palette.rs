@@ -36,7 +36,7 @@ impl PaletteScope {
     }
 }
 
-fn is_reconnect_shortcut(key: &gpui::Keystroke) -> bool {
+pub(super) fn is_reconnect_shortcut(key: &gpui::Keystroke) -> bool {
     key.key.eq_ignore_ascii_case("r")
         && key.modifiers.control
         && key.modifiers.shift

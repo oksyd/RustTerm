@@ -130,3 +130,93 @@ pub(super) fn connected_desktop(
         },
     )
 }
+
+#[gpui::test]
+fn moving_the_desktop_repaints_the_current_frame_with_the_same_connection(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, source, connection) = connected_desktop(app);
+    let handle = source.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.image_size, (128, 96));
+            view.leave_window(window, cx);
+        });
+        window.window_handle()
+    });
+    let paths = rustterm::config::AppPaths::discover(Some(connection._directory.path().to_owned()))
+        .unwrap();
+    let app = &mut source.cx;
+    let target = app.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            view.update(cx, |view, cx| {
+                view.rehost(&WindowState::new(window, &paths), window, cx)
+            });
+            view.clone()
+        })
+        .unwrap()
+    });
+    handle
+        .update(app, |_, window, _| window.remove_window())
+        .unwrap();
+    app.run_until_parked();
+    target
+        .update(app, |view, _, _| {
+            assert_eq!(view.image_size, (128, 96));
+            assert!(view.is_running());
+            assert!(view.sender.is_some());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_pending_certificate_is_reviewed_in_the_window_that_received_the_desktop(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, source, _connection) = connected_desktop(app);
+    let (reply, mut decision) = tokio::sync::oneshot::channel();
+    let target = source.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.handle_event(
+                RdpEvent::CertificateChallenge {
+                    host: "test.local".into(),
+                    port: 3389,
+                    fingerprint: "11:22".into(),
+                    previous_fingerprint: None,
+                    reply,
+                },
+                window,
+                cx,
+            );
+            view.leave_window(window, cx);
+        });
+        let state = view.read(cx).window_state.clone();
+        let target = cx
+            .open_window(Default::default(), |window, cx| {
+                view.update(cx, |pane, cx| {
+                    pane.rehost(&state.for_window(window), window, cx)
+                });
+                view.clone()
+            })
+            .unwrap();
+        window.remove_window();
+        target
+    });
+    source.cx.run_until_parked();
+    assert!(
+        source.cx.has_pending_prompt(),
+        "the trust challenge must follow its pane"
+    );
+    source
+        .cx
+        .simulate_prompt_answer(tr(i18n_key::RDP_TRUST_ONCE));
+    source.cx.run_until_parked();
+    assert_eq!(
+        decision.try_recv(),
+        Ok(rustterm::rdp::CertificateDecision::Once)
+    );
+    target
+        .update(&mut source.cx, |pane, _, _| {
+            assert!(pane.state == State::Connecting)
+        })
+        .unwrap();
+}

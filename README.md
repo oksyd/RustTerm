@@ -16,7 +16,7 @@ A native desktop workspace for terminals, remote desktops, and databases, built 
 ## Features
 
 - **Terminal sessions** — local shells and SSH, searchable scrollback, output and selection-match highlighting, optional line numbers and timestamps.
-- **Organized workspaces** — draggable tabs, automatic SSH tab groups, and split panes.
+- **Organized workspaces** — automatic SSH tab groups and split panes. Drag a tab out of the tab bar to open it in its own window, or drop it onto another window’s tab bar to merge. The session stays connected.
 - **Docker over SSH** — Compose project grouping, container details, bounded streaming logs, on-demand statistics, lifecycle controls, and container terminals.
 - **Development ports** — visual SSH forwarding, automatic Linux service discovery, Compose published ports, and optional LAN links with QR codes. Forwarding is shared across tabs of the same connection profile.
 - **Resource monitoring** — open the Resources panel to see CPU, memory, and network usage for the active Linux SSH host or container. Enable status bar monitoring to keep sampling while the panel is closed.

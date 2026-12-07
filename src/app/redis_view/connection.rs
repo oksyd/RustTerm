@@ -13,13 +13,12 @@ impl RedisView {
         secret: Option<Secret>,
         sentinel_secret: Option<Secret>,
         ssh: Option<SshOptions>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let config = self.config.clone();
         self.busy = Some(i18n_key::COMMON_CONNECTING_PROGRESS);
         let generation = self.generation;
-        let tunnel = ssh.map(|ssh| (ssh, self.trust_channel(window, cx)));
+        let tunnel = ssh.map(|ssh| (ssh, self.trust_channel(cx)));
         let task = cx.background_executor().spawn(async move {
             RedisClient::connect_authenticated(config, secret, sentinel_secret, tunnel).await
         });
@@ -54,15 +53,11 @@ impl RedisView {
         }));
     }
 
-    fn trust_channel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> mpsc::Sender<HostKeyChallenge> {
+    fn trust_channel(&mut self, cx: &mut Context<Self>) -> mpsc::Sender<HostKeyChallenge> {
         let (sender, mut receiver) = mpsc::channel::<HostKeyChallenge>(1);
         let generation = self.generation;
         let prompts = self.window_state.prompts.clone();
-        self.trust_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.trust_task = Some(cx.spawn(async move |this, cx| {
             while let Some(challenge) = receiver.recv().await {
                 loop {
                     if challenge.reply.is_closed() {
@@ -79,15 +74,18 @@ impl RedisView {
                                 cx.emit(PaneEvent::Activity);
                                 cx.notify();
                             }
-                            Some(this.visible && this.window_state.visibility.is_visible())
+                            Some((
+                                this.window_state.handle,
+                                this.visible && this.window_state.content_visible(),
+                            ))
                         })
                         .ok()
                         .flatten();
                     match current {
-                        Some(true) => {
+                        Some((host, true)) => {
                             if let Some(permit) = prompts.acquire() {
-                                let done = cx
-                                    .update(|window, cx| {
+                                let done = host
+                                    .update(cx, |_, window, cx| {
                                         this.update(cx, |this, cx| {
                                             this.prompt_host_key(
                                                 challenge, permit, generation, window, cx,
@@ -103,7 +101,7 @@ impl RedisView {
                                 break;
                             }
                         }
-                        Some(false) => {}
+                        Some((_, false)) => {}
                         None => return,
                     }
                     // Only wait while an actual SSH handshake needs the exclusive

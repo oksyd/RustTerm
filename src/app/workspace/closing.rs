@@ -1,6 +1,6 @@
 use super::Workspace;
 use crate::app::pane::Pane;
-use gpui::{App, Context, PromptLevel, Window};
+use gpui::{App, Context, PromptLevel, Window, WindowId};
 use rustterm::config::Connection;
 use rustterm::i18n::{messages as key, tr};
 
@@ -132,6 +132,55 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_pane_loss(ids, window, cx, |this, ids, window, cx| {
+            this.remove_hosted_panes(ids, window, cx);
+        });
+    }
+
+    /// The native close button and the title bar use the same transaction.
+    /// Confirm only the sessions that will end in this window.
+    pub(super) fn request_detached_close(
+        &mut self,
+        id: WindowId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(host) = self.detached.get(&id) else {
+            return true;
+        };
+        if self.lock_screen.locked || self.closing {
+            return false;
+        }
+        let ids = host
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.layout.leaves())
+            .collect();
+        self.confirm_pane_loss(ids, window, cx, move |this, expected, window, cx| {
+            let Some(host) = this.detached.get(&id) else {
+                return;
+            };
+            // A modal response cannot grant permission to close a different set
+            // of sessions if tabs changed while the dialog was open.
+            if host
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .eq(expected.iter().copied())
+            {
+                this.remove_hosted_panes(expected, window, cx);
+            }
+        });
+        false
+    }
+
+    fn confirm_pane_loss(
+        &mut self,
+        ids: Vec<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        finish: impl FnOnce(&mut Self, &[usize], &mut Window, &mut Context<Self>) + 'static,
+    ) {
         if self.confirming_close {
             return;
         }
@@ -140,7 +189,7 @@ impl Workspace {
             .filter_map(|id| self.closing_pane(*id, cx))
             .collect();
         let Some(prompt) = ClosePrompt::for_panes(&panes) else {
-            self.remove_panes(&ids, window, cx);
+            finish(self, &ids, window, cx);
             return;
         };
         let Some(permit) = self.window_state.prompts.acquire() else {
@@ -162,7 +211,7 @@ impl Workspace {
                     drop(permit);
                     this.confirming_close = false;
                     if yes && valid {
-                        this.remove_panes(&ids, window, cx);
+                        finish(this, &ids, window, cx);
                     }
                     cx.notify();
                 })

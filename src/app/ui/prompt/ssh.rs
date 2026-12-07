@@ -133,7 +133,6 @@ fn review_fields(
 /// Serialize trust prompts with the window's other prompts and reject stale answers.
 pub fn tunnel_trust<V: 'static>(
     context: SshHostContext<'static>,
-    window: &mut Window,
     cx: &mut gpui::Context<V>,
     state: impl for<'a> Fn(
         &'a mut V,
@@ -144,9 +143,9 @@ pub fn tunnel_trust<V: 'static>(
     + 'static,
 ) -> (tokio::sync::mpsc::Sender<HostKeyChallenge>, gpui::Task<()>) {
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<HostKeyChallenge>(1);
-    let task = cx.spawn_in(window, async move |view, cx| {
+    let task = cx.spawn(async move |view, cx| {
         while let Some(challenge) = receiver.recv().await {
-            let permit = loop {
+            let (host, permit) = loop {
                 if challenge.reply.is_closed() {
                     return;
                 }
@@ -154,7 +153,7 @@ pub fn tunnel_trust<V: 'static>(
                     .update(cx, |view, cx| {
                         state(view, true, cx).map(|(state, visible)| {
                             if visible && state.content_visible() {
-                                state.prompts.acquire()
+                                state.prompts.acquire().map(|permit| (state.handle, permit))
                             } else {
                                 None
                             }
@@ -170,9 +169,9 @@ pub fn tunnel_trust<V: 'static>(
                     None => return,
                 }
             };
-            let Ok(answer) =
-                cx.update(|window, cx| confirm_ssh_host(&challenge, context, window, cx))
-            else {
+            let Ok(answer) = host.update(cx, |_, window, cx| {
+                confirm_ssh_host(&challenge, context, window, cx)
+            }) else {
                 return;
             };
             let view = view.clone();

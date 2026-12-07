@@ -672,13 +672,7 @@ impl TerminalView {
                     return;
                 }
                 cx.emit(PaneEvent::Focused(this.index));
-                cx.emit(match tool {
-                    SessionTool::Files => PaneEvent::Files,
-                    SessionTool::Commands => PaneEvent::Commands,
-                    SessionTool::Resources => PaneEvent::Resources,
-                    SessionTool::Docker => PaneEvent::Docker,
-                    SessionTool::Ports => PaneEvent::Ports,
-                });
+                cx.emit(PaneEvent::Tool(tool));
             }))
             .into_any_element()
     }

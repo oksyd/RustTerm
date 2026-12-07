@@ -79,8 +79,10 @@ impl Workspace {
             .map(|target| {
                 pve_certificate_prompt(
                     CertificateUse::ProfileTest,
-                    self.window_state.clone(),
-                    move |this: &Self, cx| this.profile_test_current(id, cx).then_some(true),
+                    move |this: &Self, cx| {
+                        this.profile_test_current(id, cx)
+                            .then(|| (this.window_state.clone(), true))
+                    },
                     move |this, challenge, cx| {
                         let Some(Modal::Profile(form)) = &this.modal else {
                             return false;
@@ -94,7 +96,6 @@ impl Workspace {
                             )
                         })
                     },
-                    window,
                     cx,
                 )
             });

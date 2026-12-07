@@ -168,6 +168,23 @@ impl DesktopTouch {
         }
     }
 
+    pub(in crate::app::rdp_view) fn rehost(
+        &mut self,
+        window: &Window,
+        state: &WindowState,
+        desktop: bool,
+    ) {
+        self.deactivate();
+        let next = Self::new(window, state, desktop);
+        {
+            let mut target = self.target.borrow_mut();
+            let mut moved = next.target.borrow_mut();
+            moved.session = target.session.take();
+            moved.pen_ready = target.pen_ready;
+        }
+        *self = next;
+    }
+
     pub(in crate::app::rdp_view) fn capacity(&self) -> u8 {
         self.capacity
     }

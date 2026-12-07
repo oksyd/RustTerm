@@ -71,6 +71,35 @@ pub struct ElasticsearchView {
 
 impl EventEmitter<PaneEvent> for ElasticsearchView {}
 impl ElasticsearchView {
+    pub(in crate::app) fn rehost(
+        &mut self,
+        state: &WindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_state = state.clone();
+        self.bind_window(window, cx);
+        cx.notify();
+    }
+
+    fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subscriptions = vec![
+            cx.on_focus_in(&self.focus, window, |this, _, cx| {
+                cx.emit(PaneEvent::Focused(this.index))
+            }),
+            cx.subscribe(&self.filter, |_, _, _, cx| cx.notify()),
+            cx.subscribe(&self.query, |this, _, event, cx| {
+                if matches!(event, InputEvent::Submit) {
+                    this.run(false, cx);
+                }
+                if let InputEvent::Rejected(message) = event {
+                    this.error = Some((*message).into());
+                    cx.notify();
+                }
+            }),
+        ];
+    }
+
     pub fn new(
         index: usize,
         title: String,
@@ -91,21 +120,6 @@ impl ElasticsearchView {
             input
         });
         let focus = cx.focus_handle();
-        let subscriptions = vec![
-            cx.on_focus_in(&focus, window, |this, _, cx| {
-                cx.emit(PaneEvent::Focused(this.index))
-            }),
-            cx.subscribe(&filter, |_, _, _, cx| cx.notify()),
-            cx.subscribe(&query, |this, _, event, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.run(false, cx);
-                }
-                if let InputEvent::Rejected(message) = event {
-                    this.error = Some((*message).into());
-                    cx.notify();
-                }
-            }),
-        ];
         let mut view = Self {
             index,
             title,
@@ -117,7 +131,7 @@ impl ElasticsearchView {
             client: None,
             task: None,
             trust_task: None,
-            _subscriptions: subscriptions,
+            _subscriptions: Vec::new(),
             connecting: true,
             waiting_host_key: false,
             error: None,
@@ -136,8 +150,9 @@ impl ElasticsearchView {
             pane_close_visible: true,
             viewport_size: (800., 600.),
         };
+        view.bind_window(window, cx);
         let config = view.config.clone();
-        let ssh = launch.ssh.map(|ssh| (ssh, view.trust_channel(window, cx)));
+        let ssh = launch.ssh.map(|ssh| (ssh, view.trust_channel(cx)));
         let task = cx
             .background_executor()
             .spawn(async move { ElasticsearchClient::connect(config, launch.secret, ssh).await });
@@ -458,14 +473,9 @@ impl ElasticsearchView {
         }
     }
 
-    fn trust_channel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> mpsc::Sender<HostKeyChallenge> {
+    fn trust_channel(&mut self, cx: &mut Context<Self>) -> mpsc::Sender<HostKeyChallenge> {
         let (sender, task) = ui::prompt::tunnel_trust(
             ui::prompt::SshHostContext::Elasticsearch,
-            window,
             cx,
             |this, waiting, cx| {
                 if this.closed || !this.connecting {

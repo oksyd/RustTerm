@@ -30,6 +30,8 @@ mod text_input;
 mod tunnel_panel;
 mod ui;
 mod updates;
+#[cfg(target_os = "linux")]
+mod wayland_bitmap;
 mod window_controls;
 mod window_frame;
 #[cfg(windows)]
@@ -171,6 +173,23 @@ pub(crate) fn run() -> Result<()> {
     result
 }
 
+fn workspace_window_options(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
+    WindowOptions {
+        app_id: Some("io.rustterm.RustTerm".into()),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        titlebar: Some(TitlebarOptions {
+            title: Some("RustTerm".into()),
+            // Windows uses this flag instead of window_decorations.
+            appears_transparent: cfg!(target_os = "windows"),
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(700.), px(460.))),
+        ..Default::default()
+    }
+}
+
 fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
     if std::env::args().skip(1).eq(["--version"]) {
         println!("RustTerm {}", env!("CARGO_PKG_VERSION"));
@@ -294,29 +313,13 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
                 ),
                 cx,
             );
-            let result = cx.open_window(
-                WindowOptions {
-                    app_id: Some("io.rustterm.RustTerm".into()),
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_decorations: Some(gpui::WindowDecorations::Client),
-                    window_background: gpui::WindowBackgroundAppearance::Transparent,
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("RustTerm".into()),
-                        // Windows uses this flag instead of window_decorations.
-                        appears_transparent: cfg!(target_os = "windows"),
-                        ..Default::default()
-                    }),
-                    window_min_size: Some(size(px(700.), px(460.))),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    #[cfg(windows)]
-                    if let Some(placement) = saved_window {
-                        window_placement::restore(placement, window, cx);
-                    }
-                    cx.new(|cx| workspace::Workspace::new(config, paths, lock, startup, window, cx))
-                },
-            );
+            let result = cx.open_window(workspace_window_options(bounds), |window, cx| {
+                #[cfg(windows)]
+                if let Some(placement) = saved_window {
+                    window_placement::restore(placement, window, cx);
+                }
+                cx.new(|cx| workspace::Workspace::new(config, paths, lock, startup, window, cx))
+            });
             if let Err(error) = result {
                 *window_error.borrow_mut() = Some(error.to_string());
                 cx.quit();

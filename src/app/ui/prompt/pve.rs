@@ -93,27 +93,25 @@ fn confirm(
 /// Only the initiating pane or profile test can authorize this handshake.
 pub(crate) fn pve_certificate_prompt<V: 'static>(
     usage: CertificateUse,
-    state: WindowState,
-    visible: impl Fn(&V, &App) -> Option<bool> + 'static,
+    host: impl Fn(&V, &App) -> Option<(WindowState, bool)> + 'static,
     remember: impl FnOnce(&mut V, &CertificateChallenge, &mut Context<V>) -> bool + 'static,
-    window: &mut Window,
     cx: &mut Context<V>,
 ) -> mpsc::Sender<CertificateChallenge> {
     let (sender, mut receiver) = mpsc::channel::<CertificateChallenge>(1);
-    cx.spawn_in(window, async move |view, cx| {
+    cx.spawn(async move |view, cx| {
         let Some(challenge) = receiver.recv().await else {
             return;
         };
-        let permit = loop {
+        let (window, permit) = loop {
             if challenge.reply.is_closed() || challenge.cancelled.is_cancelled() {
                 return;
             }
-            let current = view.update(cx, |view, cx| visible(view, cx)).ok().flatten();
+            let current = view.update(cx, |view, cx| host(view, cx)).ok().flatten();
             match current {
                 None => return,
-                Some(true) if state.content_visible() => {
+                Some((state, true)) if state.content_visible() => {
                     if let Some(permit) = state.prompts.acquire() {
-                        break permit;
+                        break (state.handle, permit);
                     }
                 }
                 _ => {}
@@ -124,7 +122,7 @@ pub(crate) fn pve_certificate_prompt<V: 'static>(
             }
         };
         let endpoint = rustterm::config::ssh::endpoint(&challenge.host, challenge.port);
-        let Ok(answer) = cx.update(|window, cx| {
+        let Ok(answer) = window.update(cx, |_, window, cx| {
             confirm(
                 &endpoint,
                 challenge.previous_fingerprint.as_deref(),
@@ -139,7 +137,7 @@ pub(crate) fn pve_certificate_prompt<V: 'static>(
         let decision = tokio::select! {
             biased;
             _ = challenge.cancelled.cancelled() => {
-                let _ = cx.update(|window, cx| super::dismiss(window, cx));
+                let _ = window.update(cx, |_, window, cx| super::dismiss(window, cx));
                 return;
             },
             decision = answer => decision,
@@ -147,8 +145,9 @@ pub(crate) fn pve_certificate_prompt<V: 'static>(
         let accepted = view
             .update(cx, |view, cx| {
                 if !permit.is_valid()
-                    || !state.content_visible()
-                    || visible(view, cx) != Some(true)
+                    || !host(view, cx).is_some_and(|(state, visible)| {
+                        visible && state.content_visible() && state.handle == window
+                    })
                     || challenge.reply.is_closed()
                     || challenge.cancelled.is_cancelled()
                 {
@@ -224,18 +223,17 @@ mod tests {
             ("end enter", false, true, true),
             ("end enter", true, false, false),
         ] {
-            let (owner, sender) = cx.update(|window, cx| {
+            let (owner, sender) = cx.update(|_, cx| {
+                let prompt_state = state.clone();
                 let owner = cx.new(|_| false);
                 let sender = owner.update(cx, |_, cx| {
                     pve_certificate_prompt(
                         CertificateUse::ProfileTest,
-                        state.clone(),
-                        |_, _| Some(true),
+                        move |_, _| Some((prompt_state.clone(), true)),
                         |saved, _, _| {
                             *saved = true;
                             true
                         },
-                        window,
                         cx,
                     )
                 });

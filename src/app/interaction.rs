@@ -94,6 +94,34 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn detached_windows_share_the_lock_activity_and_authentication(app: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(directory.path().into())).unwrap();
+        let owner = app
+            .add_empty_window()
+            .update(|window, _| WindowState::new(window, &paths));
+        let detached = app
+            .add_empty_window()
+            .update(|window, _| owner.for_window(window));
+        assert!(
+            !owner
+                .visibility
+                .subscribe()
+                .same_channel(&detached.visibility.subscribe())
+        );
+        let pending = detached.prompts.acquire().unwrap();
+        owner.set_locked(true);
+        assert!(!pending.is_valid());
+        assert!(!detached.content_visible());
+        owner.set_locked(false);
+        assert!(detached.content_visible());
+        detached.note_input();
+        assert_eq!(owner.last_input.get(), detached.last_input.get());
+        assert!(owner.take_authentication_receiver().is_some());
+        assert!(detached.take_authentication_receiver().is_none());
+    }
+
     #[test]
     fn prompts_cannot_replace_each_other_and_cancellation_releases_the_gate() {
         let gate = PromptGate::default();
@@ -142,6 +170,7 @@ mod tests {
 
 #[derive(Clone)]
 pub struct WindowState {
+    pub handle: gpui::AnyWindowHandle,
     pub prompts: PromptGate,
     #[cfg(target_os = "linux")]
     pub keyboard_source: super::input_capture::linux_locks::Source,
@@ -157,9 +186,18 @@ pub struct WindowState {
     >,
 }
 impl WindowState {
+    pub fn for_window(&self, window: &mut gpui::Window) -> Self {
+        Self {
+            handle: window.window_handle(),
+            visibility: crate::app::window_visibility::WindowVisibility::detached(window),
+            ..self.clone()
+        }
+    }
+
     pub fn new(window: &gpui::Window, paths: &rustterm::config::AppPaths) -> Self {
         let (authentication, receiver) = tokio::sync::mpsc::channel(8);
         Self {
+            handle: window.window_handle(),
             prompts: PromptGate::default(),
             #[cfg(target_os = "linux")]
             keyboard_source: Default::default(),

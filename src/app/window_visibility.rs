@@ -72,6 +72,25 @@ pub struct WindowVisibility {
 
 impl WindowVisibility {
     pub fn new(_window: &gpui::Window) -> Self {
+        Self::observe(_window, None)
+    }
+
+    pub fn detached(window: &mut gpui::Window) -> Self {
+        #[cfg(target_os = "linux")]
+        if gpui::guess_compositor() == "X11" {
+            // GPUI has no public XID. Give this window an identifiable instance
+            // before the worker binds to it and restores the shared application class.
+            let instance = format!(
+                "io.rustterm.RustTerm.tab-{}",
+                window.window_handle().window_id().as_u64()
+            );
+            window.set_app_id(&instance);
+            return Self::observe(window, Some(instance));
+        }
+        Self::new(window)
+    }
+
+    fn observe(_window: &gpui::Window, _x11_instance: Option<String>) -> Self {
         let state = Arc::new(State::new());
         // GPUI's synthetic test windows have no native handle. Native tests
         // exercise the same observer on real top-level HWNDs.
@@ -87,7 +106,7 @@ impl WindowVisibility {
             let spawned = std::thread::Builder::new()
                 .name("rustterm-x11-visibility".into())
                 .spawn(move || {
-                    if x11::observe(&worker_state).is_err() {
+                    if x11::observe(&worker_state, _x11_instance.as_deref()).is_err() {
                         worker_state.set_visible(true);
                         worker_state
                             .fullscreen_observer_failed
@@ -144,6 +163,11 @@ impl WindowVisibility {
         self.monitor.state.fullscreen_failure.subscribe()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::app) fn has_fullscreen_layout(&self) -> bool {
+        self.monitor.state.fullscreen_layout.borrow().is_some()
+    }
+
     #[cfg(windows)]
     pub fn subscribe_displays(&self) -> watch::Receiver<()> {
         self.monitor.state.displays_changed.subscribe()
@@ -171,11 +195,17 @@ mod x11 {
         rust_connection::RustConnection,
     };
     const MAX_CLIENTS: u32 = 1024;
-    const WM_CLASS: &[u8] = b"io.rustterm.RustTerm\0io.rustterm.RustTerm";
+    const APP_CLASS: &str = "io.rustterm.RustTerm";
 
-    fn matches_class(value: &[u8]) -> bool {
+    fn matches_class(value: &[u8], instance: &str) -> bool {
         // GPUI 0.2.2 writes instance\0class without the optional trailing NUL.
-        value == WM_CLASS || value.strip_suffix(b"\0") == Some(WM_CLASS)
+        let pair = value.strip_suffix(b"\0").unwrap_or(value);
+        let Some(at) = pair.iter().position(|byte| *byte == 0) else {
+            return false;
+        };
+        let class = &pair[at + 1..];
+        &pair[..at] == instance.as_bytes()
+            && (class == instance.as_bytes() || class == APP_CLASS.as_bytes())
     }
 
     fn find_window(
@@ -183,6 +213,7 @@ mod x11 {
         clients_atom: u32,
         pid_atom: u32,
         state: &State,
+        instance: &str,
     ) -> Result<Option<u32>> {
         let mut clients = HashSet::new();
         for screen in &connection.setup().roots {
@@ -233,7 +264,7 @@ mod x11 {
             if class.bytes_after == 0
                 && class.type_ == u32::from(AtomEnum::STRING)
                 && class.format == 8
-                && matches_class(&class.value)
+                && matches_class(&class.value, instance)
                 && found.replace(window).is_some()
             {
                 bail!("multiple RustTerm windows share this process identity");
@@ -272,7 +303,7 @@ mod x11 {
         Ok(())
     }
 
-    pub(super) fn observe(state: &Arc<State>) -> Result<()> {
+    pub(super) fn observe(state: &Arc<State>, instance: Option<&str>) -> Result<()> {
         let connection = x11_connection::connect(&state.stopped)?;
         let clients_atom = connection
             .intern_atom(false, b"_NET_CLIENT_LIST")?
@@ -292,7 +323,13 @@ mod x11 {
         }
         let deadline = Instant::now() + IO_TIMEOUT;
         let window = loop {
-            if let Some(window) = find_window(&connection, clients_atom, pid_atom, state)? {
+            if let Some(window) = find_window(
+                &connection,
+                clients_atom,
+                pid_atom,
+                state,
+                instance.unwrap_or(APP_CLASS),
+            )? {
                 break window;
             }
             if Instant::now() >= deadline {
@@ -302,6 +339,18 @@ mod x11 {
             check_stopped(&state.stopped)?;
             std::thread::sleep(CANCEL_INTERVAL);
         };
+        if let Some(instance) = instance {
+            use x11rb::{protocol::xproto::PropMode, wrapper::ConnectionExt as _};
+            connection
+                .change_property8(
+                    PropMode::REPLACE,
+                    window,
+                    AtomEnum::WM_CLASS,
+                    AtomEnum::STRING,
+                    format!("{instance}\0{APP_CLASS}\0").as_bytes(),
+                )?
+                .check()?;
+        }
         // Subscribe before the initial read so a transition between them cannot be lost.
         connection
             .change_window_attributes(
@@ -365,7 +414,13 @@ mod x11 {
                 }
             }
             if identity_changed
-                && find_window(&connection, clients_atom, pid_atom, state)? != Some(window)
+                && find_window(
+                    &connection,
+                    clients_atom,
+                    pid_atom,
+                    state,
+                    instance.unwrap_or(APP_CLASS),
+                )? != Some(window)
             {
                 bail!("RustTerm visibility window identity changed");
             }
@@ -416,6 +471,30 @@ mod x11 {
                 .wait_readable(Duration::from_millis(250))?;
         }
         Ok(())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::{APP_CLASS, matches_class};
+
+        #[test]
+        fn primary_and_detached_windows_match_only_their_own_x11_instance() {
+            let second = "io.rustterm.RustTerm.tab-7";
+            let third = "io.rustterm.RustTerm.tab-8";
+            for (instance, class) in [
+                (APP_CLASS, APP_CLASS),
+                (second, second),
+                (second, APP_CLASS),
+            ] {
+                let property = format!("{instance}\0{class}");
+                assert!(matches_class(property.as_bytes(), instance));
+                assert!(matches_class(format!("{property}\0").as_bytes(), instance));
+                assert_eq!(
+                    matches_class(property.as_bytes(), APP_CLASS),
+                    instance == APP_CLASS
+                );
+                assert!(!matches_class(property.as_bytes(), third));
+            }
+        }
     }
 }
 

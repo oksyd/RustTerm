@@ -84,7 +84,6 @@ pub struct TerminalView {
     selected_pane_action: chrome::PaneMenuAction,
     context_menu_index: usize,
     menu_scroll: ScrollHandle,
-    _menu_blur: Subscription,
     index: usize,
     shell: String,
     display_name: String,
@@ -126,10 +125,7 @@ pub struct TerminalView {
     wheel: input::WheelState,
     frame_motion: input::FrameMotion,
     poll_wake: Arc<tokio::sync::Notify>,
-    _poll: Task<()>,
-    _focus: Subscription,
-    _blur: Subscription,
-    _activation: Subscription,
+    host: lifecycle::WindowBindings,
 }
 
 impl TerminalView {

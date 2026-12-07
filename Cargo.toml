@@ -110,7 +110,7 @@ raw-window-handle = { version = "0.6.2", default-features = false, features = ["
 wayland-backend = { version = "0.3.17", default-features = false, features = ["client_system"] }
 wayland-client = { version = "0.31.15", default-features = false, features = ["system"] }
 wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
-x11rb = { version = "0.13.2", default-features = false, features = ["randr", "resource_manager", "shape", "xfixes", "xinerama", "xkb"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["image", "randr", "resource_manager", "shape", "xfixes", "xinerama", "xkb"] }
 xkbcommon = { version = "0.8.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]

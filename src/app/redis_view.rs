@@ -266,6 +266,51 @@ impl Focusable for RedisView {
 }
 
 impl RedisView {
+    pub(in crate::app) fn rehost(
+        &mut self,
+        state: &WindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_state = state.clone();
+        self.bind_window(window, cx);
+        cx.notify();
+    }
+
+    fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subscriptions = vec![
+            cx.subscribe_in(&self.database_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Submit) {
+                    this.change_database(cx);
+                }
+            }),
+            cx.subscribe_in(&self.filter_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Submit) {
+                    this.search(cx);
+                }
+            }),
+            cx.subscribe_in(
+                &self.command_input,
+                window,
+                |this, _, event, _, cx| match event {
+                    InputEvent::Changed => {
+                        this.command_revision = this.command_revision.wrapping_add(1);
+                    }
+                    InputEvent::Submit => this.execute(cx),
+                    InputEvent::Rejected(message) => {
+                        this.error = Some((*message).into());
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.on_focus_in(&self.focus, window, |this, _, cx| {
+                this.unread = false;
+                cx.emit(PaneEvent::Focused(this.index));
+                cx.notify();
+            }),
+        ];
+    }
+
     pub fn new(
         index: usize,
         title: String,
@@ -289,37 +334,6 @@ impl RedisView {
         let filter_input = input(i18n_key::REDIS_FILTER_KEYS_E_G_USER, "*", cx);
         let command_input = input(i18n_key::REDIS_REDIS_COMMAND_E_G_GET_USER_1, "", cx);
         let focus = cx.focus_handle();
-        let subscriptions = vec![
-            cx.subscribe_in(&database_input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.change_database(cx);
-                }
-            }),
-            cx.subscribe_in(&filter_input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.search(cx);
-                }
-            }),
-            cx.subscribe_in(
-                &command_input,
-                window,
-                |this, _, event, _, cx| match event {
-                    InputEvent::Changed => {
-                        this.command_revision = this.command_revision.wrapping_add(1);
-                    }
-                    InputEvent::Submit => this.execute(cx),
-                    InputEvent::Rejected(message) => {
-                        this.error = Some((*message).into());
-                        cx.notify();
-                    }
-                },
-            ),
-            cx.on_focus_in(&focus, window, |this, _, cx| {
-                this.unread = false;
-                cx.emit(PaneEvent::Focused(this.index));
-                cx.notify();
-            }),
-        ];
         let mut view = Self {
             ops: operations::Operations::new(cx),
             index,
@@ -334,7 +348,7 @@ impl RedisView {
             retryable_failure: true,
             window_state,
             focus,
-            _subscriptions: subscriptions,
+            _subscriptions: Vec::new(),
             database_input,
             filter_input,
             command_input,
@@ -392,7 +406,8 @@ impl RedisView {
             unread: false,
             closed: false,
         };
-        view.connect(secret, sentinel_secret, ssh, window, cx);
+        view.bind_window(window, cx);
+        view.connect(secret, sentinel_secret, ssh, cx);
         view
     }
 

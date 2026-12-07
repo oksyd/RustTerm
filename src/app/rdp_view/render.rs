@@ -531,7 +531,7 @@ impl Render for RdpView {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let hidden_bounds = entity.update(cx, |this, _| {
+                            let hidden_bounds = entity.update(cx, |this, cx| {
                                 this.bounds = Some(bounds);
                                 if refresh_in_prepaint {
                                     this.refresh_images(window);
@@ -540,10 +540,7 @@ impl Render for RdpView {
                                     }
                                 }
                                 this.clamp_pan(bounds);
-                                (this.state == State::Connected
-                                    && this.remote_input_enabled()
-                                    && !this.images.is_empty()
-                                    && this.hide_local_pointer)
+                                this.desktop_owns_pointer(cx)
                                     .then(|| this.visible_desktop_bounds(bounds).intersect(&bounds))
                             });
                             // Scope the cursor request to actual desktop pixels.
@@ -650,16 +647,22 @@ impl RdpView {
         self.state == State::Connected && !self.images.is_empty() && !self.stale_desktop
     }
 
+    fn desktop_owns_pointer(&self, cx: &App) -> bool {
+        !cx.has_active_drag()
+            && self.state == State::Connected
+            && self.remote_input_enabled()
+            && !self.images.is_empty()
+            && self.hide_local_pointer
+    }
+
     pub(super) fn defer_native_cursor(&self, window: &Window, cx: &mut Context<Self>) {
         if !self.cursor.needs_native_sync() {
             return;
         }
         cx.defer_in(window, |this, window, cx| {
-            let desktop = (this.remote_input_enabled()
+            let desktop = (this.desktop_owns_pointer(cx)
                 && !this.toolbar_hovered
-                && !this.toolbar_position.is_pressed()
-                && this.hide_local_pointer
-                && !this.images.is_empty())
+                && !this.toolbar_position.is_pressed())
             .then_some(this.bounds)
             .flatten()
             .map(|bounds| this.visible_desktop_bounds(bounds));
@@ -1546,6 +1549,34 @@ mod tests {
         );
     }
     use super::*;
+
+    #[gpui::test]
+    fn desktop_cursor_yields_to_a_local_drag_and_returns_after_cancel(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, connection) = super::super::test_support::connected_desktop(app);
+        connection.paint_frame(&view, cx, 1, 77);
+        let point = cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.control = control::KeyboardControl::Limited(Message::new(
+                    i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+                ));
+                view.hide_local_pointer = true;
+                assert!(view.desktop_owns_pointer(cx));
+                view.bounds.unwrap().center()
+            })
+        });
+        cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: point,
+            paths: Default::default(),
+        });
+        cx.update(|_, cx| {
+            assert!(cx.has_active_drag());
+            assert!(!view.read(cx).desktop_owns_pointer(cx));
+        });
+        cx.simulate_event(gpui::FileDropEvent::Exited);
+        cx.update(|_, cx| assert!(view.read(cx).desktop_owns_pointer(cx)));
+    }
 
     fn frame(sequence: u8, hide_local_pointer: bool) -> Arc<RdpFrame> {
         Arc::new(RdpFrame {

@@ -151,6 +151,13 @@ impl Recovery {
 }
 
 impl Workspace {
+    pub(super) fn all_tabs(&self) -> impl Iterator<Item = &super::Tab> {
+        let mut hosts: Vec<_> = self.detached.iter().collect();
+        hosts.sort_unstable_by_key(|(id, _)| id.as_u64());
+        self.tabs
+            .iter()
+            .chain(hosts.into_iter().flat_map(|(_, host)| &host.tabs))
+    }
     pub(super) fn stop_pane_retry(&mut self, id: usize, cx: &mut Context<Self>) {
         let Some(retry) = self.recovery.retries.get(&id) else {
             return;
@@ -721,7 +728,7 @@ impl Workspace {
             .retain(|id, _| self.config.profiles.iter().any(|p| p.id == *id));
         let mut panes = Vec::new();
         let mut positions = HashMap::new();
-        for tab in &self.tabs {
+        for tab in self.all_tabs() {
             for id in tab.layout.leaves() {
                 let Some(profile) = self.pane_profiles.get(&id) else {
                     continue;
@@ -761,8 +768,7 @@ impl Workspace {
             }
         }
         let tabs: Vec<_> = self
-            .tabs
-            .iter()
+            .all_tabs()
             .filter_map(|tab| {
                 save_layout(&tab.layout, &positions).map(|layout| SavedTab {
                     title: tab.title.clone(),
@@ -1002,6 +1008,51 @@ fn rebuild_layout(
 mod tests {
     use super::*;
     use rustterm::config::LocalConfig;
+
+    #[gpui::test]
+    fn detached_tabs_are_saved_once_and_remain_protected_by_the_workspace_lock(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::Startup;
+        use rustterm::config::{AppConfig, AppPaths, ConfigLock};
+
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(directory.path().join("config"))).unwrap();
+        let lock = ConfigLock::acquire(&paths.config).unwrap();
+        let profile = Profile::local("Terminal", LocalConfig::default());
+        let mut config = AppConfig::default();
+        config.profiles.push(profile.clone());
+        let (workspace, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(
+                config,
+                paths,
+                lock,
+                Startup {
+                    profile: profile.clone(),
+                    panes: 1,
+                    restore: false,
+                    exit_update: Default::default(),
+                },
+                window,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |ws, window, cx| {
+            let detached = ws.tabs[0].id;
+            ws.open_profile(profile, None, window, cx);
+            ws.move_dragged_tab(detached, None, None, window, cx);
+            assert_eq!((ws.tabs.len(), ws.detached.len()), (1, 1));
+            ws.capture_workspace(cx);
+            assert_eq!(ws.config.workspace.layout.tabs.len(), 2);
+            assert_eq!(ws.config.workspace.panes.len(), 2);
+            ws.config.app_lock.password_hash =
+                Some(rustterm::app_lock::create("fixture password").unwrap());
+            ws.lock_workspace(window, cx);
+            let host = ws.detached.values().next().unwrap();
+            assert!(!host.state.content_visible());
+            assert!(host.state.prompts.acquire().is_none());
+        });
+    }
 
     #[test]
     fn retry_progress_tracks_countdown_attempts_and_explicit_stop() {

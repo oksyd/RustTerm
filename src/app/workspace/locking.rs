@@ -270,6 +270,7 @@ impl Workspace {
             self.open_settings(SettingsSection::Security, window, cx);
             return;
         };
+        cx.stop_active_drag(window);
         self.persist_workspace(cx);
         self.lock_git_sync();
         self.lock_screen.locked = true;
@@ -282,6 +283,17 @@ impl Workspace {
             .password
             .update(cx, |input, cx| input.clear(cx));
         self.window_state.set_locked(true);
+        for host in self.detached.values() {
+            let handle = host.handle;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    crate::app::ui::prompt::dismiss(window, cx);
+                    window
+                        .set_window_title(&format!("RustTerm — {}", tr(i18n_key::SETTINGS_LOCKED)));
+                    window.refresh();
+                });
+            });
+        }
         if crate::app::ui::prompt::dismiss(window, cx) {
             // GPUI restores the focus that preceded a prompt when it closes.
             cx.defer_in(window, |this, window, cx| {
@@ -419,6 +431,15 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn is_lock_shortcut(event: &KeyDownEvent) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        event.keystroke.key == "l"
+            && modifiers.control
+            && modifiers.shift
+            && !modifiers.alt
+            && !modifiers.platform
+    }
+
     pub(super) fn lock_key(
         &mut self,
         event: &KeyDownEvent,
@@ -432,14 +453,7 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        let modifiers = event.keystroke.modifiers;
-        if !self.lock_screen.locked
-            && event.keystroke.key == "l"
-            && modifiers.control
-            && modifiers.shift
-            && !modifiers.alt
-            && !modifiers.platform
-        {
+        if Self::is_lock_shortcut(event) {
             self.lock_workspace(window, cx);
             window.prevent_default();
             cx.stop_propagation();

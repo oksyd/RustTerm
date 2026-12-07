@@ -168,15 +168,28 @@ impl Workspace {
             .unwrap_or((360., 200.))
     }
     pub(super) fn sync_visibility(&self, cx: &mut Context<Self>) {
-        let ids = self.visible_ids();
+        let mut visible = if self.utility_overlay {
+            Vec::new()
+        } else {
+            self.visible_ids()
+        };
+        for host in self.detached.values() {
+            if let Some(tab) = host.tabs.get(host.active) {
+                if let Some(id) = host.zoomed {
+                    visible.push(id)
+                } else {
+                    visible.extend(tab.layout.leaves());
+                }
+            }
+        }
         for (id, pane) in &self.panes {
-            pane.set_visible(
-                !self.lock_screen.locked && !self.utility_overlay && ids.contains(id),
-                cx,
-            );
+            pane.set_visible(!self.lock_screen.locked && visible.contains(id), cx);
         }
     }
     pub(super) fn focus_pane(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_detached_pane(id, cx) {
+            return;
+        }
         let Some(tab) = self
             .tabs
             .iter()
@@ -411,7 +424,13 @@ impl Workspace {
                 }
             };
             let leaf = |id| self.panes[&id].minimum_size(cx);
-            if let Some(tab) = self.tabs.get_mut(self.active) {
+            let host = window.window_handle().window_id();
+            let tab = if let Some(host) = self.detached.get_mut(&host) {
+                host.tabs.get_mut(host.active)
+            } else {
+                self.tabs.get_mut(self.active)
+            };
+            if let Some(tab) = tab {
                 let extent = f32::from(match axis {
                     Axis::Horizontal => bounds.size.width,
                     Axis::Vertical => bounds.size.height,
@@ -420,7 +439,10 @@ impl Workspace {
             }
             cx.notify();
         }
-        if let Some(Pane::Terminal(p)) = self.panes.get(&self.focused) {
+        let focused = self
+            .detached_active_pane(window.window_handle().window_id())
+            .unwrap_or(self.focused);
+        if let Some(Pane::Terminal(p)) = self.panes.get(&focused) {
             p.update(cx, |p, cx| {
                 p.drag_selection(event.position, false, window, cx)
             });

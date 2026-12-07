@@ -2,12 +2,7 @@ use super::Image;
 use anyhow::{Result, bail};
 use gpui::{Bounds, Pixels, Window, point, px};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use std::{
-    collections::BTreeMap,
-    io::{ErrorKind, Write},
-    os::fd::AsFd,
-    ptr::NonNull,
-};
+use std::{collections::BTreeMap, io::ErrorKind, ptr::NonNull};
 use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
@@ -53,27 +48,13 @@ impl Image {
         State: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, Key> + 'static,
         Key: Send + Sync + 'static,
     {
-        // Each immutable image has its own anonymous backing file. Destroying
-        // the previous buffer/pool cannot overwrite pixels still in use by the
-        // compositor; it owns the transferred fd until it releases the pool.
-        let mut file = tempfile::tempfile()?;
-        file.write_all(&self.pixels)?;
-        let pool = shm.create_pool(file.as_fd(), self.pixels.len() as i32, qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            self.width as i32,
-            self.height as i32,
-            self.width as i32 * 4,
-            wl_shm::Format::Argb8888,
-            qh,
-            key,
-        );
-        pool.destroy();
-        surface.set_buffer_scale(self.scale);
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, self.width as i32, self.height as i32);
-        surface.commit();
-        Ok(buffer)
+        crate::app::wayland_bitmap::Argb8888 {
+            pixels: &self.pixels,
+            width: self.width,
+            height: self.height,
+            scale: self.scale,
+        }
+        .attach(shm, surface, qh, key)
     }
 }
 

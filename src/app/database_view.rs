@@ -139,6 +139,37 @@ impl Focusable for DatabaseView {
 }
 
 impl DatabaseView {
+    pub(in crate::app) fn rehost(
+        &mut self,
+        state: &WindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_state = state.clone();
+        self.bind_window(window, cx);
+        cx.notify();
+    }
+
+    fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subscriptions = vec![
+            cx.subscribe_in(&self.database_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Submit) {
+                    this.change_database(cx);
+                }
+            }),
+            cx.subscribe(&self.table_filter, |this, _, event, cx| {
+                if matches!(event, InputEvent::Changed) {
+                    this.filter_tables(cx);
+                }
+            }),
+            cx.on_focus_in(&self.focus, window, |this, _, cx| {
+                this.unread = false;
+                cx.emit(PaneEvent::Focused(this.index));
+                cx.notify();
+            }),
+        ];
+    }
+
     pub fn new(
         index: usize,
         launch: DatabaseLaunch,
@@ -167,23 +198,6 @@ impl DatabaseView {
         let database_input = make(i18n_key::DATABASE_DATABASE_NAME, database, cx);
         let table_filter = make(i18n_key::DATABASE_FILTER_TABLES_OR_SCHEMAS, "", cx);
         let focus = cx.focus_handle();
-        let subscriptions = vec![
-            cx.subscribe_in(&database_input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.change_database(cx);
-                }
-            }),
-            cx.subscribe(&table_filter, |this, _, event, cx| {
-                if matches!(event, InputEvent::Changed) {
-                    this.filter_tables(cx);
-                }
-            }),
-            cx.on_focus_in(&focus, window, |this, _, cx| {
-                this.unread = false;
-                cx.emit(PaneEvent::Focused(this.index));
-                cx.notify();
-            }),
-        ];
         let ssh_route = ssh.as_ref().map(|ssh| format!("{}:{}", ssh.host, ssh.port));
         let document = Document::new(
             1,
@@ -218,7 +232,7 @@ impl DatabaseView {
             task: None,
             watch_task: None,
             trust_task: None,
-            _subscriptions: subscriptions,
+            _subscriptions: Vec::new(),
             database_input,
             table_filter,
             databases: Vec::new(),
@@ -247,7 +261,8 @@ impl DatabaseView {
             results_only: false,
             result_search_open: false,
         };
-        this.connect(secret, ssh, window, cx);
+        this.bind_window(window, cx);
+        this.connect(secret, ssh, cx);
         this
     }
 

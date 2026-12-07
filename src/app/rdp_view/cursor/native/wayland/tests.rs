@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::Read,
+    io::{Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     time::{Duration, Instant},
 };

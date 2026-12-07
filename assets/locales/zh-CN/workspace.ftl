@@ -544,3 +544,7 @@ workspace-auth-reading-credentials = 正在读取已保存的凭据…
 workspace-auth-required = 此项必填。
 
 workspace-auth-session-only = 仅用于本次连接。
+
+workspace-tool-main-window = 在主窗口打开此工具？
+workspace-tool-main-window-detail = 此工具位于主窗口。打开工具会将当前标签移回主窗口，连接会保持。
+workspace-tool-move-open = 移回主窗口并打开

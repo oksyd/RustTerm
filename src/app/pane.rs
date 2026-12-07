@@ -54,11 +54,7 @@ pub enum PaneEvent {
     NewTab,
     Split(Axis),
     NextPane,
-    Files,
-    Commands,
-    Resources,
-    Docker,
-    Ports,
+    Tool(SessionTool),
     Zoom,
     MinimizeWindow,
     SwitchDesktop {
@@ -120,6 +116,32 @@ pub enum Pane {
 }
 
 impl Pane {
+    pub(in crate::app) fn leave_window(&self, window: &mut gpui::Window, cx: &mut App) {
+        match self {
+            Self::PveConsole(view) => view.update(cx, |view, _| view.leave_window(window)),
+            Self::Rdp(view) => view.update(cx, |view, cx| view.leave_window(window, cx)),
+            Self::Terminal(view) => view.update(cx, |view, _| view.leave_window()),
+            _ => {}
+        }
+    }
+
+    pub(in crate::app) fn rehost(
+        &self,
+        state: &super::interaction::WindowState,
+        window: &mut gpui::Window,
+        cx: &mut App,
+    ) {
+        match self {
+            Self::Pve(view) => view.update(cx, |view, cx| view.rehost(state, window, cx)),
+            Self::PveConsole(view) => view.update(cx, |view, cx| view.rehost(state, window, cx)),
+            Self::Terminal(view) => view.update(cx, |view, cx| view.rehost(state, window, cx)),
+            Self::Redis(view) => view.update(cx, |view, cx| view.rehost(state, window, cx)),
+            Self::Elasticsearch(view) => view.update(cx, |view, cx| view.rehost(state, window, cx)),
+            Self::Database(view) => view.update(cx, |view, cx| view.rehost(state, window, cx)),
+            Self::Rdp(view) => view.update(cx, |view, cx| view.rehost(state, window, cx)),
+        }
+    }
+
     pub fn set_pane_close_visible(&self, visible: bool, cx: &mut App) {
         match self {
             Self::Pve(view) => view.update(cx, |view, cx| view.set_pane_close_visible(visible, cx)),

@@ -584,3 +584,7 @@ workspace-auth-reading-credentials = Reading saved credentials…
 workspace-auth-required = This field is required.
 
 workspace-auth-session-only = Used for this connection only.
+
+workspace-tool-main-window = Open this tool in the main window?
+workspace-tool-main-window-detail = The tool panel is in the main window. Opening it will move this tab there and keep your session connected.
+workspace-tool-move-open = Move tab and open tool
