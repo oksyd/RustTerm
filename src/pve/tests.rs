@@ -464,7 +464,17 @@ pub(super) async fn exchange(
     data: &str,
 ) -> ApiRequest {
     let (socket, _) = listener.accept().await.unwrap();
-    let mut stream = BufReader::new(acceptor.accept(socket).await.unwrap());
+    let tls = acceptor.accept(socket).await.unwrap();
+    exchange_on(tls, route, status, data).await
+}
+
+pub(super) async fn exchange_on(
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    route: &str,
+    status: &str,
+    data: &str,
+) -> ApiRequest {
+    let mut stream = BufReader::new(tls);
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
         assert_ne!(stream.read_line(&mut head).await.unwrap(), 0);
@@ -620,6 +630,19 @@ async fn serve_console_frame(
 pub(super) const FIXTURE_SHA256: &str =
     "834f7ab2ffd3db9ba6a7a82b883304eaa240ef4b087a688d1823c0b65a8c3277";
 
+pub(super) async fn assert_closed_without_http(
+    mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+) {
+    use std::io::ErrorKind::{ConnectionReset, UnexpectedEof};
+    match tls.read(&mut [0; 1]).await {
+        Ok(bytes) => assert_eq!(bytes, 0, "received HTTP data before certificate approval"),
+        Err(error) => assert!(
+            matches!(error.kind(), UnexpectedEof | ConnectionReset),
+            "unexpected TLS read error after certificate rejection: {error}"
+        ),
+    }
+}
+
 #[tokio::test]
 async fn private_ca_can_complete_tls_before_requesting_permission_to_send_credentials() {
     for previous in [None, Some("ab".repeat(32))] {
@@ -653,7 +676,7 @@ async fn private_ca_can_complete_tls_before_requesting_permission_to_send_creden
         );
         challenge.reply.send(false).unwrap();
         assert!(matches!(login.await.unwrap(), Err(PveError::Cancelled)));
-        assert_eq!(server.read(&mut byte).await.unwrap_or(0), 0);
+        assert_closed_without_http(server).await;
         assert!(challenge.cancelled.is_cancelled());
     }
 }

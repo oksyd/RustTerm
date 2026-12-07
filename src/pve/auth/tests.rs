@@ -37,7 +37,7 @@ fn only_methods_in_the_signed_challenge_are_offered() {
 use crate::connection_probe::{self, ProbeKind, ProbeRequest};
 use crate::pve::{
     PveClient,
-    tests::{ApiRequest, endpoint, exchange},
+    tests::{ApiRequest, assert_closed_without_http, endpoint, exchange, exchange_on},
 };
 use tokio::sync::mpsc;
 
@@ -235,7 +235,6 @@ async fn concurrent_reads_renew_once_then_a_rejected_write_expires_the_session_w
 #[tokio::test]
 async fn password_probe_checks_the_private_node_certificate_before_sending_credentials() {
     use crate::connection_probe::{ProbeError, ProbePrompts};
-    use tokio::io::AsyncReadExt;
     for trust in [false, true] {
         let (mut config, listener, acceptor) = endpoint().await;
         config.auth = PveAuth::Password(USER.into());
@@ -258,7 +257,9 @@ async fn password_probe_checks_the_private_node_certificate_before_sending_crede
             },
             CancellationToken::new(),
         );
-        let operator = async {
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
             let challenge = challenges
                 .recv()
                 .await
@@ -271,17 +272,8 @@ async fn password_probe_checks_the_private_node_certificate_before_sending_crede
                 "834f7ab2ffd3db9ba6a7a82b883304eaa240ef4b087a688d1823c0b65a8c3277"
             );
             challenge.reply.send(trust).unwrap();
-        };
-        let server = async {
             if trust {
-                let login = exchange(
-                    &listener,
-                    &acceptor,
-                    TICKET_PATH,
-                    "200 OK",
-                    &session(TICKET),
-                )
-                .await;
+                let login = exchange_on(tls, TICKET_PATH, "200 OK", &session(TICKET)).await;
                 assert_eq!(login_form(&login)["password"], PASSWORD);
                 let get = exchange(
                     &listener,
@@ -293,21 +285,11 @@ async fn password_probe_checks_the_private_node_certificate_before_sending_crede
                 .await;
                 verify_read(&get, TICKET);
             } else {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let mut tls = acceptor.accept(tcp).await.unwrap();
-                let mut received = Vec::new();
-                match tls.read_to_end(&mut received).await {
-                    Ok(_) => {}
-                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof),
-                }
-                assert!(
-                    received.is_empty(),
-                    "HTTP data was sent before trust was granted"
-                );
+                assert_closed_without_http(tls).await;
             }
         };
-        let (result, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(probe, operator, server)
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(probe, server)
         })
         .await
         .unwrap();
