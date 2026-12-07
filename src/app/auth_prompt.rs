@@ -9,8 +9,25 @@ use gpui::{
     ScrollHandle, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 use rustterm::i18n::messages as i18n_key;
-use rustterm::{config::Secret, i18n::tr, session::AuthenticationChallenge};
+use rustterm::{
+    config::Secret,
+    i18n::tr,
+    session::{AuthenticationChallenge, AuthenticationService},
+};
 use tokio::sync::oneshot;
+
+fn challenge_heading(challenge: &AuthenticationChallenge) -> (&'static str, String) {
+    match challenge.service {
+        AuthenticationService::Ssh => (
+            tr(i18n_key::CONNECTIONS_SSH_AUTHENTICATION),
+            format!("{}@{}", challenge.username, challenge.host),
+        ),
+        AuthenticationService::Pve => (
+            tr(i18n_key::PVE_AUTH_CHALLENGE_TITLE),
+            format!("{} · {}", challenge.username, challenge.host),
+        ),
+    }
+}
 
 pub struct AuthenticationChanged;
 struct Pending {
@@ -167,8 +184,7 @@ impl AuthPrompt {
                 .iter()
                 .any(|input| input.read(cx).value().len() > 4096)
         }) {
-            self.error =
-                Some(i18n_key::CONNECTIONS_SSH_AUTHENTICATION_RESPONSES_MUST_NOT_EXCEED_4096_BYTES);
+            self.error = Some(i18n_key::AUTH_CHALLENGE_RESPONSE_TOO_LONG);
             cx.notify();
             return;
         }
@@ -211,7 +227,7 @@ impl Render for AuthPrompt {
         }
         let challenge = &pending.challenge;
         let mut body = div()
-            .id("ssh-authentication-fields")
+            .id("authentication-fields")
             .min_w_0()
             .min_h_0()
             .w_full()
@@ -258,17 +274,15 @@ impl Render for AuthPrompt {
                     .child(input.clone()),
             );
         }
+        let (title, identity) = challenge_heading(challenge);
         let card = ui::dialog_surface()
-            .id("ssh-authentication-card")
+            .id("authentication-card")
             .w(px(ui::metrics::AUTH_DIALOG_WIDTH))
             .max_w_full()
             .max_h_full()
             .p_4()
             .gap_4()
-            .child(ui::auth_heading(
-                tr(i18n_key::CONNECTIONS_SSH_AUTHENTICATION),
-                format!("{}@{}", challenge.username, challenge.host),
-            ))
+            .child(ui::auth_heading(title, identity))
             .child(ui::scrollable(body, Some(pending.scroll.clone())))
             .when_some(self.error, |card, error| {
                 card.child(ui::feedback(tr(error), true))
@@ -281,7 +295,7 @@ impl Render for AuthPrompt {
                     .gap_2()
                     .child(
                         ui::text_button(
-                            "cancel-ssh-auth",
+                            "cancel-authentication",
                             i18n_key::COMMON_CANCEL,
                             ui::ButtonStyle::Neutral,
                         )
@@ -291,11 +305,11 @@ impl Render for AuthPrompt {
                     )
                     .child(
                         ui::text_button(
-                            "submit-ssh-auth",
+                            "submit-authentication",
                             i18n_key::COMMON_CONTINUE,
                             ui::ButtonStyle::Primary,
                         )
-                        .debug_selector(|| "ssh-auth-continue".into())
+                        .debug_selector(|| "auth-continue".into())
                         .track_focus(&self.continue_focus)
                         .tab_index(0)
                         .on_click(cx.listener(|this, _, window, cx| this.answer(window, cx))),
@@ -368,6 +382,7 @@ mod tests {
         let (reply, response) = oneshot::channel();
         (
             AuthenticationChallenge {
+                service: AuthenticationService::Ssh,
                 host: "server.example".into(),
                 username: "dev".into(),
                 name: "Sign in".into(),
@@ -402,6 +417,53 @@ mod tests {
         });
         cx.update(|window, _| window.activate_window());
         (shell.read_with(cx, |shell, _| shell.0.clone()), cx)
+    }
+
+    #[gpui::test]
+    fn pve_factor_identifies_the_account_and_discards_a_cancelled_challenge(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = window(app);
+        let (mut factor, mut reply) = challenge(
+            String::new(),
+            vec![AuthenticationPrompt {
+                label: "One-time code".into(),
+                echo: false,
+            }],
+        );
+        factor.service = AuthenticationService::Pve;
+        factor.username = "operator@pve".into();
+        assert_eq!(
+            challenge_heading(&factor).1,
+            "operator@pve · server.example"
+        );
+        let cancelled = factor.cancelled.clone();
+        view.read_with(cx, |view, _| {
+            view.state.authentication.try_send(factor).unwrap()
+        });
+        cx.run_until_parked();
+        cx.simulate_input("12");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let input = view.pending.as_ref().unwrap().inputs[0].clone();
+                assert_eq!(input.read(cx).value(), "12");
+                view.state.set_locked(true);
+                view.suspend(cx);
+                assert!(input.read(cx).value().is_empty());
+                view.answer(window, cx);
+                assert!(matches!(
+                    reply.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+            })
+        });
+        cancelled.cancel();
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.is_active()));
+        assert!(matches!(
+            reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[gpui::test]
@@ -453,9 +515,7 @@ mod tests {
             view.state.authentication.try_send(challenge).unwrap()
         });
         cx.run_until_parked();
-        let button = cx
-            .debug_bounds("ssh-auth-continue")
-            .expect("visible action");
+        let button = cx.debug_bounds("auth-continue").expect("visible action");
         assert!(
             button.left() >= px(0.)
                 && button.right() <= px(320.)

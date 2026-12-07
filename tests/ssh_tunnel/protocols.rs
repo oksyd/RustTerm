@@ -23,6 +23,22 @@ fn ssh(fixture: &Fixture, directory: &Path) -> SshOptions {
     fixture.ssh(&path, SshAuth::Password("ssh-secret".into()))
 }
 
+fn fixture_tls() -> tokio_rustls::TlsAcceptor {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let cert =
+        CertificateDer::from_pem_slice(include_bytes!("../fixtures/elasticsearch/server.pem"))
+            .unwrap();
+    let key =
+        PrivateKeyDer::from_pem_slice(include_bytes!("../fixtures/elasticsearch/server-key.pem"))
+            .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap(),
+    ))
+}
+
 #[tokio::test]
 async fn telnet_routes_session_and_probe_without_local_dns_or_a_remote_shell() {
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -163,20 +179,7 @@ async fn mysql_packet(stream: &mut tokio::net::TcpStream, sequence: u8, body: &[
 #[tokio::test]
 async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_credssp_status() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let cert =
-            CertificateDer::from_pem_slice(include_bytes!("../fixtures/elasticsearch/server.pem"))
-                .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-            "../fixtures/elasticsearch/server-key.pem"
-        ))
-        .unwrap();
-        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap(),
-        ));
+        let tls = fixture_tls();
         let fixture = Fixture::new(None, false).await;
         let directory = private_directory();
         let desktop_port = 3390;
@@ -585,4 +588,161 @@ async fn sql_sessions_and_mysql_monitor_use_ssh_channels_on_every_platform() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn pve_tunnels_verified_https_to_the_destination_for_every_api_request() {
+    use rustterm::{
+        config::{PveAuth, PveConfig},
+        pve::{PveClient, PveError},
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let fixture = Fixture::new(None, false).await;
+    let directory = private_directory();
+    // Both names reach the TLS fixture through SSH. Only the IP is a certificate SAN.
+    for (host, auth, secret) in [
+        (
+            "127.0.0.1",
+            PveAuth::ApiToken("console@pve!test".into()),
+            "fixture-token",
+        ),
+        (
+            "127.0.0.1",
+            PveAuth::Password("reader@pam".into()),
+            " 边 +&=% ",
+        ),
+        (
+            "pve.internal.invalid",
+            PveAuth::Password("reader@pam".into()),
+            "private",
+        ),
+    ] {
+        let account = matches!(&auth, PveAuth::Password(_));
+        let listener = target(&fixture, host, 8006).await;
+        let server = tokio::spawn(async move {
+            let tls = fixture_tls();
+            let login = (
+                "POST /api2/json/access/ticket",
+                r#"{"username":"reader@pam","ticket":"PVE:reader@pam:1234::abc","CSRFPreventionToken":"sample-csrf"}"#,
+            );
+            for (request, data) in account.then_some(login).into_iter().chain([
+                ("GET /api2/json/version", r#"{"version":"9.1"}"#),
+                (
+                    "GET /api2/json/cluster/resources?type=vm",
+                    r#"[{"type":"qemu","vmid":101,"name":"tunneled","node":"alpha","status":"running"}]"#,
+                ),
+            ]) {
+                let (socket, _) = listener.accept().await.unwrap();
+                let secured = tls.accept(socket).await;
+                if host != "127.0.0.1" {
+                    assert!(secured.is_err());
+                    return;
+                }
+                let mut secure = BufReader::new(secured.unwrap());
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(secure.read_line(&mut headers).await.unwrap(), 0);
+                }
+                assert_eq!(
+                    headers.lines().next().unwrap(),
+                    format!("{request} HTTP/1.1")
+                );
+                let fields: std::collections::HashMap<_, _> = headers
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.trim()))
+                    .collect();
+                assert_eq!(fields["host"], "127.0.0.1:8006");
+                if request == login.0 {
+                    assert!(!fields.contains_key("authorization") && !fields.contains_key("cookie"));
+                    let mut body = vec![0; fields["content-length"].parse().unwrap()];
+                    secure.read_exact(&mut body).await.unwrap();
+                    let form: std::collections::HashMap<_, _> =
+                        url::form_urlencoded::parse(&body).collect();
+                    assert_eq!(form["username"], "reader@pam");
+                    assert_eq!(form["password"], secret);
+                } else if account {
+                    let value = fields["cookie"].strip_prefix("PVEAuthCookie=").unwrap();
+                    assert_eq!(
+                        percent_encoding::percent_decode_str(value).decode_utf8().unwrap(),
+                        "PVE:reader@pam:1234::abc"
+                    );
+                    assert!(!fields.contains_key("authorization"));
+                } else {
+                    assert_eq!(
+                        fields["authorization"],
+                        "PVEAPIToken=console@pve!test=fixture-token"
+                    );
+                }
+                let json = format!(r#"{{"data":{data}}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len(),
+                );
+                secure.write_all(response.as_bytes()).await.unwrap();
+                secure.shutdown().await.unwrap();
+            }
+        });
+        let config = PveConfig {
+            endpoint: format!("https://{host}:8006"),
+            auth,
+            ca_file: (!account).then(|| "tests/fixtures/elasticsearch/ca.pem".into()),
+            timeout_secs: 3,
+            ssh_profile: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let (certificates, mut challenges) =
+            mpsc::channel::<rustterm::pve::CertificateChallenge>(1);
+        let approve = tokio::spawn(async move {
+            if account && host == "127.0.0.1" {
+                let challenge = tokio::time::timeout(Duration::from_secs(5), challenges.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(challenge.host, host);
+                assert_eq!(challenge.port, 8006);
+                assert_eq!(challenge.fingerprint.len(), 64);
+                assert!(challenge.previous_fingerprint.is_none());
+                challenge.reply.send(true).unwrap();
+            }
+            assert!(challenges.recv().await.is_none());
+        });
+        let result = PveClient::connect_with_prompts(
+            config,
+            Secret::new(secret.into()),
+            Some((ssh(&fixture, directory.path()), mpsc::channel(1).0)),
+            mpsc::channel(1).0,
+            Some(certificates),
+        )
+        .await;
+        if host == "127.0.0.1" {
+            let client = result.unwrap();
+            let vms = client.vms().await.unwrap();
+            assert_eq!(
+                vms.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+                ["tunneled"]
+            );
+        } else {
+            assert!(matches!(result, Err(PveError::CertificateName)));
+        }
+        tokio::time::timeout(Duration::from_secs(5), approve)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let destinations = fixture.events.destinations.lock().unwrap().clone();
+    assert_eq!(destinations.len(), 6);
+    assert!(
+        destinations[..5]
+            .iter()
+            .all(|(host, port)| host == "127.0.0.1" && *port == 8006)
+    );
+    assert_eq!(destinations[5], ("pve.internal.invalid".into(), 8006));
+    assert_eq!(fixture.events.shell_channels.load(Ordering::SeqCst), 0);
 }

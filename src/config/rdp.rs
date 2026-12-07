@@ -51,10 +51,7 @@ pub struct RdpConfig {
     /// Periodically move and restore the remote pointer to prevent desktop idle.
     /// Separate from TCP keepalive because this synthesizes remote input.
     pub prevent_idle: bool,
-    #[serde(
-        deserialize_with = "deserialize_rdp_certificate_sha256",
-        serialize_with = "serialize_rdp_certificate_sha256"
-    )]
+    #[serde(with = "super::certificate_sha256")]
     pub certificate_sha256: Option<String>,
 }
 
@@ -303,7 +300,7 @@ impl RdpConfig {
         if self
             .certificate_sha256
             .as_ref()
-            .is_some_and(|pin| pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .is_some_and(|pin| !super::certificate_sha256::valid(pin))
         {
             return Err(invalid(i18n_key::RDP_RDP_CERTIFICATE_FINGERPRINT_MUST_CONTAIN_EXACTLY_64_HEXADECIMAL_CHARACTERS));
         }
@@ -342,28 +339,6 @@ pub struct RdpSharedFolder {
 }
 fn default_read_only_share() -> bool {
     true
-}
-
-fn deserialize_rdp_certificate_sha256<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.map(|value| value.to_ascii_lowercase()))
-}
-
-fn serialize_rdp_certificate_sha256<S>(
-    value: &Option<String>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    value
-        .as_ref()
-        .map(|value| value.to_ascii_lowercase())
-        .serialize(serializer)
 }
 
 #[cfg(test)]

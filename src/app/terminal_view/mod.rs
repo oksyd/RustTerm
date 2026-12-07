@@ -267,7 +267,8 @@ impl TerminalView {
                 self.local_shell = Some(local.shell.clone());
                 self.shell = profile.name.clone();
             }
-            Connection::Elasticsearch(_)
+            Connection::Pve(_)
+            | Connection::Elasticsearch(_)
             | Connection::Redis(_)
             | Connection::Rdp(_)
             | Connection::Mysql(_)

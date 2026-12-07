@@ -1,6 +1,10 @@
 //! One themed renderer for every existing window.prompt call on every platform.
+mod pve;
 mod ssh;
-pub use ssh::{SshHostContext, changed_ssh_host_title, confirm_ssh_host, review_ssh_host_key};
+pub(crate) use pve::{CertificateUse, pve_certificate_prompt};
+pub use ssh::{
+    SshHostContext, changed_ssh_host_title, confirm_ssh_host, review_ssh_host_key, tunnel_trust,
+};
 
 use super::{ButtonStyle, colors, metrics, scrollable};
 use gpui::{
@@ -105,20 +109,35 @@ fn confirm_with_fields(
     window: &mut Window,
     cx: &mut App,
 ) -> impl Future<Output = bool> + use<> {
-    // GPUI constructs the view synchronously. Only this prompt owns the fingerprint rows.
-    install_with_fields(fields, cx);
-    let answer = window.prompt(
+    let answer = prompt_with_fields(
         PromptLevel::Critical,
         title,
-        Some(detail),
+        detail,
+        fields,
         &[
             PromptButton::cancel(tr(key::COMMON_CANCEL)),
             PromptButton::new(tr(confirm)),
         ],
+        window,
         cx,
     );
+    async move { answer.await == Some(1) }
+}
+
+fn prompt_with_fields(
+    level: PromptLevel,
+    title: &str,
+    detail: &str,
+    fields: Vec<CopyField>,
+    actions: &[PromptButton],
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = Option<usize>> + use<> {
+    // GPUI constructs the view synchronously. Only this prompt owns the fingerprint rows.
+    install_with_fields(fields, cx);
+    let answer = window.prompt(level, title, Some(detail), actions, cx);
     install(cx);
-    async move { answer.await == Ok(1) }
+    async move { answer.await.ok() }
 }
 
 fn cancel_index(actions: &[PromptButton]) -> Option<usize> {

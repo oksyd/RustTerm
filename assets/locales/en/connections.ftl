@@ -386,7 +386,7 @@ connections-ssh-authentication = SSH authentication
 
 connections-ssh-authentication-failed = SSH authentication failed
 
-connections-ssh-authentication-responses-must-not-exceed-4096-bytes = SSH authentication responses must not exceed 4096 bytes
+auth-challenge-response-too-long = Authentication responses must not exceed 4096 bytes.
 
 connections-ssh-channel-requests-are-busy-please-retry-later = SSH channel requests are busy; please retry later
 
@@ -757,3 +757,5 @@ connections-zmodem-source-changed = The local file changed during upload. Please
 connections-auth-unencrypted-key-hint = Leave empty for an unencrypted private key.
 
 auth-challenge-response = Response
+
+pve-auth-challenge-title = Proxmox VE two-factor authentication

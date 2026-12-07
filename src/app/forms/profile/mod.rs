@@ -5,6 +5,8 @@ mod elasticsearch;
 mod group;
 mod layout;
 mod local;
+mod pve;
+mod pve_certificate;
 mod rdp;
 mod redis;
 mod sql;
@@ -34,6 +36,7 @@ pub enum ProfileKind {
     Telnet,
     Redis,
     Elasticsearch,
+    Pve,
     Mysql,
     ClickHouse,
     Postgres,
@@ -43,7 +46,7 @@ pub enum ProfileKind {
 
 impl ProfileKind {
     fn supports_vpn(self) -> bool {
-        matches!(self, Self::Ssh | Self::Rdp)
+        matches!(self, Self::Ssh | Self::Rdp | Self::Pve)
     }
 
     pub fn icon(self) -> ui::Icon {
@@ -51,6 +54,7 @@ impl ProfileKind {
             Self::Local => ui::Icon::Local,
             Self::Ssh => ui::Icon::Ssh,
             Self::Telnet => ui::Icon::Telnet,
+            Self::Pve => ui::Icon::Pve,
             Self::Redis => ui::Icon::Redis,
             Self::Elasticsearch => ui::Icon::Elasticsearch,
             Self::Mysql => ui::Icon::Mysql,
@@ -88,6 +92,7 @@ struct ProfileDraft {
     forward_draft: Option<Vec<String>>,
     database_tls: bool,
     es_auth: rustterm::config::ElasticsearchAuth,
+    pve_auth: pve::AuthMode,
     sqlite_read_only: bool,
     redis_topology: rustterm::config::RedisTopology,
     ssh_profile: Option<Uuid>,
@@ -96,6 +101,7 @@ struct ProfileDraft {
 }
 
 pub struct ProfileForm {
+    pve_certificate: Option<Box<pve_certificate::DraftPin>>,
     pub(crate) test: Option<super::ProfileTest>,
     id: Uuid,
     pub original: Option<Profile>,
@@ -118,6 +124,7 @@ pub struct ProfileForm {
     forward_error: Option<String>,
     database_tls: bool,
     es_auth: rustterm::config::ElasticsearchAuth,
+    pve_auth: pve::AuthMode,
     sqlite_read_only: bool,
     sqlite_error: Option<Message>,
     sqlite_notice: Option<Message>,
@@ -187,6 +194,7 @@ impl ProfileForm {
             matches!(&profile.connection, Connection::Ssh(config) if config.production_protection)
         });
         let mut database_tls = false;
+        let mut pve_auth = pve::AuthMode::default();
         let mut es_auth = rustterm::config::ElasticsearchAuth::None;
         let mut sqlite_read_only = true;
         let mut redis_topology = rustterm::config::RedisTopology::Standalone;
@@ -264,6 +272,7 @@ impl ProfileForm {
                     next_row += 1;
                 }
             }
+            ProfileKind::Pve => pve_auth = pve::initial_fields(profile.as_ref(), &mut values),
             ProfileKind::Elasticsearch => {
                 (es_auth, ssh_profile) =
                     elasticsearch::initial_fields(profile.as_ref(), &mut values);
@@ -389,6 +398,7 @@ impl ProfileForm {
             })
             .unwrap_or_default();
         let mut form = Self {
+            pve_certificate: None,
             test: None,
             forwards: ssh_config.forwards,
             auto_forward: ssh_config.auto_forward,
@@ -413,6 +423,7 @@ impl ProfileForm {
             production_protection,
             database_tls,
             es_auth,
+            pve_auth,
             sqlite_read_only,
             sqlite_error: None,
             sqlite_notice: None,
@@ -450,6 +461,16 @@ impl ProfileForm {
             input_subscriptions: Vec::new(),
             name_suggestion: String::new(),
         };
+        if kind == ProfileKind::Pve {
+            form.fields
+                .field(i18n_key::PVE_USERNAME)
+                .update(cx, |input, cx| input.set_placeholder("root", cx));
+            form.fields
+                .field(i18n_key::PVE_TOKEN_ID)
+                .update(cx, |input, cx| {
+                    input.set_placeholder("user@realm!token", cx)
+                });
+        }
         // Parent summaries and the suggested name follow edits without changing
         // the stored draft or overwriting a name supplied by the user.
         for (_, input) in &form.fields.0 {
@@ -494,6 +515,7 @@ impl ProfileForm {
                 .map(|editor| editor.read(cx).draft(cx)),
             database_tls: self.database_tls,
             es_auth: self.es_auth,
+            pve_auth: self.pve_auth,
             sqlite_read_only: self.sqlite_read_only,
             redis_topology: self.redis_topology,
             ssh_profile: self.ssh_profile,
@@ -504,6 +526,7 @@ impl ProfileForm {
 
     pub fn is_dirty(&self, cx: &App) -> bool {
         self.draft(cx) != self.initial
+            || self.pve_certificate.is_some()
             || self.credential_dirty(cx)
             || (self.vpn_enabled
                 && (self.vpn_password_cleared || !self.vpn_password.read(cx).value().is_empty()))
@@ -539,6 +562,7 @@ impl ProfileForm {
                 Connection::Telnet(config)
             }
             ProfileKind::Local => Connection::Local(self.local_config(cx)?),
+            ProfileKind::Pve => Connection::Pve(self.pve_config(current_profiles, cx)?),
             ProfileKind::Elasticsearch => {
                 Connection::Elasticsearch(self.elasticsearch_config(current_profiles, cx)?)
             }
@@ -589,6 +613,7 @@ impl Render for ProfileForm {
                 ProfileKind::Telnet => column().child(self.host_port())
                     .child(hint(i18n_key::CONNECTIONS_TELNET_IS_UNENCRYPTED_ENTER_LOGIN_CREDENTIALS_IN_THE_TERMINAL_WHEN))
                     .into_any_element(),
+                ProfileKind::Pve => self.pve_body(cx),
                 ProfileKind::Redis => self.redis_body(cx),
                 ProfileKind::Elasticsearch => self.elasticsearch_body(cx),
                 ProfileKind::Mysql | ProfileKind::Postgres | ProfileKind::ClickHouse => self.sql_body(cx),

@@ -60,6 +60,7 @@ fn profile_matches(profile: &Profile, group: &str, query: &str) -> bool {
         Connection::Local(s) => s.shell.clone(),
         Connection::Ssh(s) => format!("{} {} {}", s.host, s.username, s.port),
         Connection::Telnet(s) => format!("Telnet {} {}", s.host, s.port),
+        Connection::Pve(config) => format!("Proxmox VE {}", config.endpoint),
         Connection::Elasticsearch(config) => format!("Elasticsearch {}", config.endpoint),
         Connection::Redis(s) => format!(
             "Redis {} {} {}",
@@ -872,6 +873,7 @@ impl Workspace {
                     Connection::Ssh(ssh) => {
                         format!("SSH  {}@{}:{}", ssh.username, ssh.host, ssh.port)
                     }
+                    Connection::Pve(config) => format!("Proxmox VE {}", config.endpoint),
                     Connection::Elasticsearch(config) => {
                         format!("Elasticsearch {}", config.endpoint)
                     }

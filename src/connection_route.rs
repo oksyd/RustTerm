@@ -1,7 +1,9 @@
 //! Resolve persisted gateway references at the connection boundary. Workers only
 //! receive an owned destination paired with a complete route; credentials and
 //! destination configuration cannot subsequently drift apart.
-use crate::config::{DatabaseConfig, ElasticsearchConfig, RdpConfig, RedisConfig, TelnetConfig};
+use crate::config::{
+    DatabaseConfig, ElasticsearchConfig, PveConfig, RdpConfig, RedisConfig, TelnetConfig,
+};
 
 pub(crate) enum Route<T> {
     Direct,
@@ -23,7 +25,13 @@ macro_rules! destination {
         }
     )+};
 }
-destination!(RdpConfig, RedisConfig, ElasticsearchConfig, TelnetConfig);
+destination!(
+    RdpConfig,
+    RedisConfig,
+    ElasticsearchConfig,
+    PveConfig,
+    TelnetConfig
+);
 impl Destination for DatabaseConfig {
     fn requires_ssh(&self) -> bool {
         self.server()
@@ -97,6 +105,13 @@ mod tests {
     #[test]
     fn route_mismatches_are_rejected_at_the_boundary_for_every_remote_protocol() {
         let id = Some(Uuid::new_v4());
+        check(
+            PveConfig::default(),
+            PveConfig {
+                ssh_profile: id,
+                ..Default::default()
+            },
+        );
         check(
             RdpConfig::default(),
             RdpConfig {

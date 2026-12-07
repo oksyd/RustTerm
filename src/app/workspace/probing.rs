@@ -1,7 +1,9 @@
 use super::connections;
 use super::{Modal, Workspace};
 use crate::app::forms::{ProbeScope, ProfileForm, ProfileTest};
-use crate::app::ui::prompt::{SshHostContext, confirm_ssh_host};
+use crate::app::ui::prompt::{
+    CertificateUse, SshHostContext, confirm_ssh_host, pve_certificate_prompt,
+};
 use futures_util::future::Either;
 use gpui::{App, Context, PromptLevel, Window};
 use rustterm::config::CredentialStore;
@@ -12,7 +14,7 @@ use std::time::Duration;
 
 use gpui::Timer;
 use rustterm::{
-    connection_probe::{self, ProbeOutcome, ProbeRequest},
+    connection_probe::{self, ProbeOutcome, ProbePrompts, ProbeRequest},
     rdp::{CertificateDecision, RdpEvent},
     session::HostKeyChallenge,
 };
@@ -71,13 +73,42 @@ impl Workspace {
         let worker_cancel = cancel.clone();
         let (host_keys, mut hosts) = mpsc::channel(1);
         let (certificates, mut certificate_events) = mpsc::channel(4);
+        let pve_certificates = (scope == ProbeScope::Destination)
+            .then(|| form.read(cx).pve_trust_target(&self.config.profiles, cx))
+            .flatten()
+            .map(|target| {
+                pve_certificate_prompt(
+                    CertificateUse::ProfileTest,
+                    self.window_state.clone(),
+                    move |this: &Self, cx| this.profile_test_current(id, cx).then_some(true),
+                    move |this, challenge, cx| {
+                        let Some(Modal::Profile(form)) = &this.modal else {
+                            return false;
+                        };
+                        form.update(cx, |form, cx| {
+                            form.remember_pve_certificate(
+                                &this.config.profiles,
+                                target,
+                                challenge,
+                                cx,
+                            )
+                        })
+                    },
+                    window,
+                    cx,
+                )
+            });
         let started = Instant::now();
         let prepared = self.start_probe(
             scope,
             form.read(cx),
             worker_cancel,
-            host_keys,
-            certificates,
+            ProbePrompts {
+                host_keys,
+                rdp_certificates: certificates,
+                pve_certificates,
+                authentication: Some(self.window_state.authentication.clone()),
+            },
             cx,
         );
         let mut test = match prepared {
@@ -139,8 +170,7 @@ impl Workspace {
         scope: ProbeScope,
         form: &ProfileForm,
         cancel: CancellationToken,
-        host_keys: mpsc::Sender<HostKeyChallenge>,
-        certificates: mpsc::Sender<RdpEvent>,
+        prompts: ProbePrompts,
         cx: &App,
     ) -> anyhow::Result<gpui::Task<Result<ProbeOutcome, Message>>> {
         if scope == ProbeScope::Gateway {
@@ -164,7 +194,6 @@ impl Workspace {
             profile.connection.set_credential(None);
         }
         let known_hosts = self.path.join("known_hosts.toml");
-        let authentication = self.window_state.authentication.clone();
         Ok(cx.background_executor().spawn(async move {
             let secret = resolve_secret(credentials)?;
             if connections::needs_password(&profile) && secret.expose().is_empty() {
@@ -183,12 +212,11 @@ impl Workspace {
                 Some(rustterm::session::SshOptions::from_config(config, &secret, known_hosts))
             } else { None };
             if let Some(options) = &mut ssh {
-                options.authentication = Some(authentication);
+                options.authentication = prompts.authentication.clone();
             }
-            connection_probe::test(
+            connection_probe::test_with_prompts(
                 ProbeRequest { profile, secret, vpn_secret, sentinel_secret: None, ssh },
-                host_keys,
-                certificates,
+                prompts,
                 cancel,
             ).await.map_err(Message::from_error)
         }))

@@ -53,6 +53,7 @@ if-addrs = { version = "0.15.0", default-features = false }
 image = { version = "0.25.9", default-features = false, features = ["png", "bmp"] }
 keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
+percent-encoding = "2.3.2"
 portable-pty = { version = "0.9.0", default-features = false }
 qrcodegen = { version = "1.8.0", default-features = false }
 rayon-core = { version = "1.13.0", default-features = false }
@@ -79,6 +80,7 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-th
 tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
 toml = { version = "1.1.8", default-features = false, features = ["serde", "parse", "display"] }
 unic-langid = { version = "0.9.6", default-features = false, features = ["likelysubtags"] }
@@ -86,6 +88,7 @@ unicode-segmentation = { version = "1.13.3", default-features = false }
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 url = { version = "2.5.8", default-features = false, features = ["std"] }
 uuid = { version = "1.26.1", default-features = false, features = ["v4", "v5", "serde"] }
+vnc = { package = "vnc-rs", version = "0.6.1", default-features = false }
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }

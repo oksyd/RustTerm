@@ -83,6 +83,7 @@ fn success_message(outcome: &ProbeOutcome, elapsed: Duration) -> String {
         ProbeKind::VpnGateway => i18n_key::CONNECTIONS_VPN_GATEWAY_TEST_SUCCEEDED,
         ProbeKind::Authenticated => i18n_key::CONNECTIONS_SSH_HOST_VERIFICATION_AND_AUTHENTICATION_SUCCEEDED,
         ProbeKind::DatabaseReady => i18n_key::CONNECTIONS_DATABASE_AUTHENTICATION_AND_QUERY_SUCCEEDED,
+        ProbeKind::PveReady => i18n_key::PVE_TEST_OK,
         ProbeKind::ElasticsearchReady => i18n_key::ES_CONNECT_OK,
         ProbeKind::SqliteReady => i18n_key::DATABASE_DATABASE_ACCESS_CHECK_SUCCEEDED,
         ProbeKind::TelnetReachable => i18n_key::CONNECTIONS_TELNET_PORT_IS_REACHABLE_LOGIN_WAS_NOT_TESTED,

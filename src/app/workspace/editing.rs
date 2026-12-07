@@ -593,6 +593,7 @@ impl Workspace {
                         let recent_connections =
                             std::mem::take(&mut this.config.recent_connections);
                         this.config = candidate;
+                        this.refresh_pve_links(cx);
                         this.palette.invalidate_connections();
                         this.config.workspace = workspace;
                         this.config.recent_connections = recent_connections;
@@ -730,6 +731,11 @@ fn apply_profile(config: &mut AppConfig, profile: Profile) {
                         config.certificate_sha256 = None;
                     }
                     Connection::Redis(config) => config.credential = None,
+                    Connection::Pve(config) => {
+                        config.certificate_sha256 = None;
+                        config.credential = None;
+                        config.vm_connections.clear();
+                    }
                     Connection::Elasticsearch(config) => config.credential = None,
                     Connection::Mysql(config)
                     | Connection::Postgres(config)
@@ -781,21 +787,18 @@ impl Workspace {
                 if !valid {
                     return;
                 }
-                if this.config.uses_ssh_profile(id) {
-                    this.error = Some(i18n_key::CONNECTIONS_SSH_ROUTE_IN_USE.into());
-                    cx.notify();
-                    return;
-                }
-                let removed = this
-                    .config
-                    .profiles
-                    .iter()
-                    .position(|profile| profile.id == id)
-                    .map(|index| this.config.profiles.remove(index));
-                this.config.recent_connections.forget(id);
+                let removed = match this.config.remove_profile(id) {
+                    Ok(removed) => removed,
+                    Err(error) => {
+                        this.error = Some(rustterm::i18n::Message::from_error(error));
+                        cx.notify();
+                        return;
+                    }
+                };
                 if this.selected_library_profile() == Some(id) {
                     this.library_selection = None;
                 }
+                this.refresh_pve_links(cx);
                 this.pending_credential_writes.remove(&id);
                 if answer == 2 {
                     this.credential_cleanup
@@ -914,6 +917,15 @@ mod tests {
                 },
             ),
         ]);
+        let mut pve = rustterm::config::PveConfig {
+            certificate_sha256: Some("ab".repeat(32)),
+            auth: rustterm::config::PveAuth::ApiToken("operator@pve!desktop".into()),
+            ssh_profile: Some(gateway.id),
+            credential: Some(reference),
+            ..Default::default()
+        };
+        pve.set_vm_connection(101, Some(config.profiles[7].id));
+        config.profiles.push(Profile::pve("Private cluster", pve));
         gateway.name = "Renamed gateway".into();
         apply_profile(&mut config, gateway.clone());
         for profile in &config.profiles[1..] {
@@ -939,5 +951,11 @@ mod tests {
         };
         assert_eq!(tunneled.credential, None);
         assert_eq!(tunneled.certificate_sha256, None);
+        let Connection::Pve(tunneled) = &config.profiles[9].connection else {
+            unreachable!()
+        };
+        assert!(tunneled.credential.is_none());
+        assert!(tunneled.vm_connections.is_empty());
+        assert!(tunneled.certificate_sha256.is_none());
     }
 }

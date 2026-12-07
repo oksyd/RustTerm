@@ -23,6 +23,7 @@ pub mod docker;
 pub mod elasticsearch;
 mod http_transport;
 pub mod i18n;
+pub mod pve;
 pub mod rdp;
 pub mod redis;
 pub mod session;

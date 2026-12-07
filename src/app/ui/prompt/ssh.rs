@@ -5,12 +5,14 @@ use rustterm::{
     session::{HostKeyChallenge, HostKeyFingerprint},
 };
 
+#[derive(Clone, Copy)]
 pub enum SshHostContext<'a> {
     Probe,
     Rdp(&'a str, u16),
     Database(&'a str, u16),
     Redis(&'a str, u16),
     Elasticsearch,
+    Pve,
 }
 
 pub fn confirm_ssh_host(
@@ -49,6 +51,7 @@ pub fn confirm_ssh_host(
             key::CONNECTIONS_SSH_FINGERPRINT_REDIS_TUNNEL,
             Some((host, port)),
         ),
+        SshHostContext::Pve => (key::PVE_TUNNEL_FINGERPRINT, None),
         SshHostContext::Elasticsearch => (key::ES_TUNNEL_FINGERPRINT, None),
     };
     let mut arguments = vec![
@@ -125,6 +128,67 @@ fn review_fields(
         key::TERMINAL_SSH_TRUST_AND_CONNECT
     };
     (fields, confirm)
+}
+
+/// Serialize trust prompts with the window's other prompts and reject stale answers.
+pub fn tunnel_trust<V: 'static>(
+    context: SshHostContext<'static>,
+    window: &mut Window,
+    cx: &mut gpui::Context<V>,
+    state: impl for<'a> Fn(
+        &'a mut V,
+        bool,
+        &mut gpui::Context<V>,
+    ) -> Option<(&'a crate::app::interaction::WindowState, bool)>
+    + Copy
+    + 'static,
+) -> (tokio::sync::mpsc::Sender<HostKeyChallenge>, gpui::Task<()>) {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<HostKeyChallenge>(1);
+    let task = cx.spawn_in(window, async move |view, cx| {
+        while let Some(challenge) = receiver.recv().await {
+            let permit = loop {
+                if challenge.reply.is_closed() {
+                    return;
+                }
+                let result = view
+                    .update(cx, |view, cx| {
+                        state(view, true, cx).map(|(state, visible)| {
+                            if visible && state.content_visible() {
+                                state.prompts.acquire()
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .ok()
+                    .flatten();
+                match result {
+                    Some(Some(permit)) => break permit,
+                    Some(None) => {
+                        gpui::Timer::after(std::time::Duration::from_millis(100)).await;
+                    }
+                    None => return,
+                }
+            };
+            let Ok(answer) =
+                cx.update(|window, cx| confirm_ssh_host(&challenge, context, window, cx))
+            else {
+                return;
+            };
+            let view = view.clone();
+            cx.spawn(async move |cx| {
+                let trusted = answer.await;
+                let current = view
+                    .update(cx, |view, cx| state(view, false, cx).is_some())
+                    .unwrap_or(false);
+                let _ = challenge
+                    .reply
+                    .send(trusted && current && permit.is_valid());
+            })
+            .detach();
+        }
+    });
+    (sender, task)
 }
 
 #[cfg(test)]

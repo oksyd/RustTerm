@@ -3,9 +3,10 @@ use crate::i18n::messages as i18n_key;
 use crate::{
     config::{Connection, CstpGateway, Profile, Secret, SqlEngine},
     database::{DatabaseClient, DatabaseError, QueryOutput},
+    pve::CertificateChallenge,
     rdp::{RdpError, RdpEvent},
     redis::{RedisClient, RedisError, RedisValue},
-    session::{FailureKind, HostKeyChallenge, SshOptions},
+    session::{AuthenticationChallenge, FailureKind, HostKeyChallenge, SshOptions},
 };
 use std::{sync::OnceLock, time::Duration};
 use tokio::{
@@ -23,11 +24,19 @@ pub struct ProbeRequest {
     pub ssh: Option<SshOptions>,
 }
 
+pub struct ProbePrompts {
+    pub host_keys: mpsc::Sender<HostKeyChallenge>,
+    pub rdp_certificates: mpsc::Sender<RdpEvent>,
+    pub authentication: Option<mpsc::Sender<AuthenticationChallenge>>,
+    pub pve_certificates: Option<mpsc::Sender<CertificateChallenge>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeKind {
     Authenticated,
     DatabaseReady,
     ElasticsearchReady,
+    PveReady,
     SqliteReady,
     TelnetReachable,
     RdpAuthenticated,
@@ -138,6 +147,8 @@ pub enum ProbeError {
     Rdp(#[from] RdpError),
     #[error(transparent)]
     Elasticsearch(#[from] crate::elasticsearch::ElasticsearchError),
+    #[error(transparent)]
+    Pve(#[from] crate::pve::PveError),
 }
 
 /// Tests an unsaved connection draft without storing credentials or starting a
@@ -148,12 +159,37 @@ pub async fn test(
     certificate_events: mpsc::Sender<RdpEvent>,
     cancel: CancellationToken,
 ) -> Result<ProbeOutcome, ProbeError> {
-    let stop = cancel.child_token();
-    on_probe_runtime(
-        stop.clone(),
-        run(request, host_keys, certificate_events, stop),
+    test_with_authentication(request, host_keys, certificate_events, None, cancel).await
+}
+
+/// Uses the window's challenge queue when the destination requests a second factor.
+pub async fn test_with_authentication(
+    request: ProbeRequest,
+    host_keys: mpsc::Sender<HostKeyChallenge>,
+    certificate_events: mpsc::Sender<RdpEvent>,
+    authentication: Option<mpsc::Sender<AuthenticationChallenge>>,
+    cancel: CancellationToken,
+) -> Result<ProbeOutcome, ProbeError> {
+    test_with_prompts(
+        request,
+        ProbePrompts {
+            host_keys,
+            rdp_certificates: certificate_events,
+            authentication,
+            pve_certificates: None,
+        },
+        cancel,
     )
     .await
+}
+
+pub async fn test_with_prompts(
+    request: ProbeRequest,
+    prompts: ProbePrompts,
+    cancel: CancellationToken,
+) -> Result<ProbeOutcome, ProbeError> {
+    let stop = cancel.child_token();
+    on_probe_runtime(stop.clone(), run(request, prompts, stop)).await
 }
 
 /// Authenticate to a VPN gateway and establish a fresh CSTP session. No destination socket is opened.
@@ -192,10 +228,15 @@ async fn on_probe_runtime(
 
 async fn run(
     request: ProbeRequest,
-    host_keys: mpsc::Sender<HostKeyChallenge>,
-    certificate_events: mpsc::Sender<RdpEvent>,
+    prompts: ProbePrompts,
     stop: CancellationToken,
 ) -> Result<ProbeOutcome, ProbeError> {
+    let ProbePrompts {
+        host_keys,
+        rdp_certificates,
+        authentication,
+        pve_certificates,
+    } = prompts;
     let ProbeRequest {
         profile,
         secret,
@@ -254,6 +295,22 @@ async fn run(
             drop(socket);
             Ok(ProbeOutcome::new(ProbeKind::TelnetReachable))
         }
+        Connection::Pve(config) => {
+            let client = crate::pve::PveClient::connect_for_probe(
+                config,
+                secret,
+                ssh.map(|options| (options, host_keys)),
+                vpn_secret,
+                authentication,
+                pve_certificates,
+            )
+            .await?;
+            Ok(ProbeOutcome::with_server(
+                ProbeKind::PveReady,
+                "Proxmox VE",
+                Some(client.server_version()),
+            ))
+        }
         Connection::Rdp(config) => {
             let connection = crate::connection_route::Prepared::resolve(config, ssh)
                 .map_err(|_| ProbeError::InvalidConfig)?;
@@ -264,7 +321,7 @@ async fn run(
                         .map_err(|(kind, message)| ProbeError::Ssh { kind, message })
                 })
                 .await?;
-            crate::rdp::probe(connection, secret, vpn_secret, &certificate_events).await?;
+            crate::rdp::probe(connection, secret, vpn_secret, &rdp_certificates).await?;
             Ok(ProbeOutcome::new(ProbeKind::RdpAuthenticated))
         }
         Connection::Redis(config) => {
@@ -546,9 +603,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssh_first_hop_and_rdp_probes_use_the_vpn_gateway() {
+    async fn ssh_first_hop_rdp_and_pve_probes_use_the_vpn_gateway() {
         use crate::config::{CstpGateway, SshConfig, SshJumpHost};
-        for protocol in ["ssh", "ssh-with-jump", "rdp"] {
+        for protocol in ["ssh", "ssh-with-jump", "rdp", "pve"] {
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = target.local_addr().unwrap().port();
             let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -557,8 +614,21 @@ mod tests {
                 username: "vpn-user".into(),
                 credential: None,
             });
-            let secret = Secret::new("target password".into());
-            let (profile, options) = if protocol == "rdp" {
+            let secret = Secret::new("target-secret".into());
+            let (profile, options) = if protocol == "pve" {
+                (
+                    Profile::pve(
+                        "Datacenter",
+                        crate::config::PveConfig {
+                            endpoint: format!("https://127.0.0.1:{port}"),
+                            auth: crate::config::PveAuth::ApiToken("operator@pve!client".into()),
+                            vpn,
+                            ..Default::default()
+                        },
+                    ),
+                    None,
+                )
+            } else if protocol == "rdp" {
                 (
                     Profile::rdp(
                         "Desktop",
@@ -620,7 +690,9 @@ mod tests {
             assert!(
                 matches!(
                     failure,
-                    ProbeError::Ssh { .. } | ProbeError::Rdp(RdpError::Vpn(_))
+                    ProbeError::Ssh { .. }
+                        | ProbeError::Rdp(RdpError::Vpn(_))
+                        | ProbeError::Pve(crate::pve::PveError::Gateway(_))
                 ),
                 "{failure}"
             );

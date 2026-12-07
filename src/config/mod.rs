@@ -2,6 +2,7 @@
 
 use crate::i18n::{Message, messages as i18n_key};
 
+mod certificate_sha256;
 mod credential_process;
 pub mod credentials;
 mod cstp;
@@ -11,6 +12,7 @@ pub mod known_hosts;
 mod local;
 mod paths;
 mod profiles;
+mod pve;
 mod rdp;
 mod recents;
 mod redis;
@@ -32,6 +34,7 @@ pub use known_hosts::{HostKey, HostKeyStatus, KnownHosts};
 pub use local::{LocalConfig, LocalProfile};
 pub use paths::{AppPaths, cache_dir, config_dir};
 pub use profiles::{Connection, Group, Profile};
+pub use pve::{PveAuth, PveConfig, PveVmConnection};
 pub use rdp::{RdpConfig, RdpQuality, RdpRemoteApp, RdpSharedFolder};
 pub use recents::RecentConnections;
 pub use redis::{RedisConfig, RedisEndpoint, RedisTopology};
@@ -59,8 +62,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Version 3 adds per-connection VPN routes. Older readers reject unknown fields.
-pub const SCHEMA_VERSION: u32 = 3;
+// Version 4 adds Proxmox VE profiles. Older readers reject unknown connection types.
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -264,6 +267,25 @@ impl AppConfig {
             .any(|profile| profile.connection.ssh_profile() == Some(id))
     }
 
+    /// Forget the profile and any optional VM links. Required SSH routes block removal.
+    pub fn remove_profile(&mut self, id: Uuid) -> Result<Option<Profile>> {
+        if self.uses_ssh_profile(id) {
+            return Err(invalid(i18n_key::CONNECTIONS_SSH_ROUTE_IN_USE));
+        }
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
+            return Ok(None);
+        };
+        let removed = self.profiles.remove(index);
+        for profile in &mut self.profiles {
+            if let Connection::Pve(config) = &mut profile.connection {
+                config.remove_vm_connection(id);
+            }
+        }
+        self.recent_connections.forget(id);
+        self.rdp_views.remove(&id);
+        Ok(Some(removed))
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(ConfigError::FutureVersion {
@@ -296,6 +318,12 @@ impl AppConfig {
             .filter(|profile| matches!(profile.connection, Connection::Ssh(_)))
             .map(|profile| profile.id)
             .collect();
+        let guest_ids: HashSet<_> = self
+            .profiles
+            .iter()
+            .filter(|p| matches!(p.connection, Connection::Ssh(_) | Connection::Rdp(_)))
+            .map(|p| p.id)
+            .collect();
         for profile in &self.profiles {
             validate_name(&profile.name)?;
             if profile.id.is_nil() || !ids.insert(profile.id) {
@@ -316,6 +344,16 @@ impl AppConfig {
                 return Err(invalid(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE));
             }
             match &profile.connection {
+                Connection::Pve(config) => {
+                    config.validate()?;
+                    if config
+                        .vm_connections
+                        .iter()
+                        .any(|link| !guest_ids.contains(&link.profile))
+                    {
+                        return Err(invalid(i18n_key::PVE_INVALID_VM_LINK));
+                    }
+                }
                 Connection::Local(config) => config.validate()?,
                 Connection::Ssh(config) => config.validate()?,
                 Connection::Telnet(config) => config.validate()?,

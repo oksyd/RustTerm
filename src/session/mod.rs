@@ -38,9 +38,8 @@ pub use sftp::{
     SftpTransferProgress, SftpTransferState, local_transfer_path, sftp_filename_parts,
 };
 pub use ssh::{
-    AuthenticationChallenge, AuthenticationPrompt, DiscoveredService, DiscoveryStatus,
-    ForwardController, ForwardRegistry, ForwardSettings, ForwardState, ForwardStatus,
-    HostKeyChallenge, SshAuth, SshOptions,
+    DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
+    ForwardState, ForwardStatus, HostKeyChallenge, SshAuth, SshOptions,
 };
 pub(crate) use ssh::{TunnelConnector, connect_tunnel};
 pub use telnet::TelnetOptions;
@@ -66,6 +65,27 @@ use tokio::{
 
 const COMMAND_CAPACITY: usize = 64;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+
+pub struct AuthenticationPrompt {
+    pub label: String,
+    pub echo: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthenticationService {
+    Ssh,
+    Pve,
+}
+
+pub struct AuthenticationChallenge {
+    pub service: AuthenticationService,
+    pub host: String,
+    pub username: String,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<AuthenticationPrompt>,
+    pub reply: oneshot::Sender<Vec<crate::config::Secret>>,
+    pub cancelled: tokio_util::sync::CancellationToken,
+}
 
 /// A published local download that can be shown in the system file manager.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -895,7 +915,7 @@ fn map_send_error<T>(error: mpsc::error::TrySendError<T>) -> SendError {
         mpsc::error::TrySendError::Closed(_) => SendError::Closed,
     }
 }
-fn runtime() -> Result<&'static Runtime> {
+pub(crate) fn runtime() -> Result<&'static Runtime> {
     static RUNTIME: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {

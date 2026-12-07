@@ -12,7 +12,10 @@ use super::{
 use crate::config::{HostKey, HostKeyStatus, KnownHosts};
 #[cfg(test)]
 use crate::session::SessionState;
-use crate::session::{FailureKind, HostKeyFingerprint, state::Shared};
+use crate::session::{
+    AuthenticationChallenge, AuthenticationPrompt, AuthenticationService, FailureKind,
+    HostKeyFingerprint, state::Shared,
+};
 use anyhow::{Context as _, Result};
 use russh::{
     client,
@@ -46,20 +49,6 @@ pub struct HostKeyChallenge {
     pub algorithm: String,
     pub fingerprint: String,
     pub reply: oneshot::Sender<bool>,
-}
-
-pub struct AuthenticationPrompt {
-    pub label: String,
-    pub echo: bool,
-}
-pub struct AuthenticationChallenge {
-    pub host: String,
-    pub username: String,
-    pub name: String,
-    pub instructions: String,
-    pub prompts: Vec<AuthenticationPrompt>,
-    pub reply: oneshot::Sender<Vec<crate::config::Secret>>,
-    pub cancelled: CancellationToken,
 }
 
 // Keep network credit separate from queued application output. The library's
@@ -951,6 +940,7 @@ async fn request_authentication(
         instructions
     };
     let challenge = AuthenticationChallenge {
+        service: AuthenticationService::Ssh,
         host: options.host.clone(),
         username: options.username.clone(),
         name,

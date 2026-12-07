@@ -2,7 +2,8 @@
 //! remain on their concrete views rather than pretending every connection is a PTY.
 use super::{
     database_view::DatabaseView, elasticsearch_view::ElasticsearchView, layout::Axis,
-    rdp_view::RdpView, redis_view::RedisView, terminal_view::TerminalView,
+    pve_console::PveConsoleView, pve_view::PveView, rdp_view::RdpView, redis_view::RedisView,
+    terminal_view::TerminalView,
 };
 use gpui::{AnyElement, App, Entity, FocusHandle, IntoElement};
 use rustterm::config::Settings;
@@ -85,6 +86,23 @@ pub enum PaneEvent {
         index: usize,
         fingerprint: String,
     },
+    PveCertificateTrusted {
+        index: usize,
+        fingerprint: String,
+    },
+    PveConsole {
+        index: usize,
+        vm_id: u32,
+    },
+    PveLink {
+        index: usize,
+        vm_id: u32,
+        profile: Option<rustterm::config::Uuid>,
+    },
+    PveOpenLinked {
+        index: usize,
+        vm_id: u32,
+    },
     DatabaseChanged {
         index: usize,
         database: String,
@@ -92,6 +110,8 @@ pub enum PaneEvent {
 }
 
 pub enum Pane {
+    Pve(Entity<PveView>),
+    PveConsole(Entity<PveConsoleView>),
     Terminal(Entity<TerminalView>),
     Redis(Entity<RedisView>),
     Elasticsearch(Entity<ElasticsearchView>),
@@ -102,6 +122,8 @@ pub enum Pane {
 impl Pane {
     pub fn set_pane_close_visible(&self, visible: bool, cx: &mut App) {
         match self {
+            Self::Pve(view) => view.update(cx, |view, cx| view.set_pane_close_visible(visible, cx)),
+            Self::PveConsole(_) => {}
             Self::Terminal(_) => {}
             Self::Redis(view) => {
                 view.update(cx, |view, cx| view.set_pane_close_visible(visible, cx));
@@ -120,6 +142,11 @@ impl Pane {
 
     pub fn element(&self, size: (f32, f32), cx: &mut App) -> AnyElement {
         match self {
+            Self::Pve(view) => {
+                view.update(cx, |view, cx| view.set_layout_width(size.0, cx));
+                view.clone().into_any_element()
+            }
+            Self::PveConsole(view) => view.clone().into_any_element(),
             Self::Terminal(view) => view.clone().into_any_element(),
             Self::Rdp(view) => {
                 view.update(cx, |view, cx| view.set_layout_size(size, cx));
@@ -142,6 +169,8 @@ impl Pane {
 
     pub fn focus_handle<'a>(&'a self, cx: &'a App) -> &'a FocusHandle {
         match self {
+            Self::Pve(view) => view.read(cx).focus_handle(),
+            Self::PveConsole(view) => view.read(cx).focus_handle(),
             Self::Terminal(view) => view.read(cx).focus_handle(),
             Self::Redis(view) => view.read(cx).focus_handle(),
             Self::Elasticsearch(view) => view.read(cx).focus_handle(),
@@ -152,6 +181,8 @@ impl Pane {
 
     pub fn is_running(&self, cx: &App) -> bool {
         match self {
+            Self::Pve(view) => view.read(cx).is_running(),
+            Self::PveConsole(view) => view.read(cx).is_running(),
             Self::Terminal(view) => view.read(cx).is_running(),
             Self::Redis(view) => view.read(cx).is_running(),
             Self::Elasticsearch(view) => view.read(cx).is_running(),
@@ -162,6 +193,7 @@ impl Pane {
 
     pub fn has_unread(&self, cx: &App) -> bool {
         match self {
+            Self::Pve(_) | Self::PveConsole(_) => false,
             Self::Terminal(view) => view.read(cx).has_unread(),
             Self::Redis(view) => view.read(cx).has_unread(),
             Self::Elasticsearch(view) => view.read(cx).has_unread(),
@@ -181,6 +213,8 @@ impl Pane {
 
     pub fn status_text(&self, cx: &App) -> String {
         match self {
+            Self::Pve(view) => view.read(cx).status_text(),
+            Self::PveConsole(view) => view.read(cx).status_text(),
             Self::Terminal(view) => view.read(cx).status_text(),
             Self::Redis(view) => view.read(cx).status_text(),
             Self::Elasticsearch(view) => view.read(cx).status_text(),
@@ -191,6 +225,13 @@ impl Pane {
 
     pub fn status_color(&self, cx: &App) -> u32 {
         match self {
+            Self::Pve(_) | Self::PveConsole(_) => {
+                if self.is_running(cx) {
+                    super::ui::colors().success
+                } else {
+                    super::ui::colors().muted
+                }
+            }
             Self::Terminal(view) => view.read(cx).status_color(),
             Self::Redis(view) => view.read(cx).status_color(),
             Self::Elasticsearch(view) => view.read(cx).status_color(),
@@ -201,6 +242,7 @@ impl Pane {
 
     pub fn status_details(&self, cx: &App) -> String {
         match self {
+            Self::Pve(_) | Self::PveConsole(_) => self.status_text(cx),
             Self::Terminal(view) => view.read(cx).status_details(),
             Self::Redis(view) => view.read(cx).status_details(),
             Self::Elasticsearch(view) => view.read(cx).status_details(),
@@ -211,6 +253,13 @@ impl Pane {
 
     pub fn diagnostic_state(&self, cx: &App) -> &'static str {
         match self {
+            Self::Pve(_) | Self::PveConsole(_) => {
+                if self.is_running(cx) {
+                    "connected"
+                } else {
+                    "inactive"
+                }
+            }
             Self::Terminal(view) => view.read(cx).diagnostic_state(),
             Self::Redis(view) => view.read(cx).diagnostic_state(),
             Self::Elasticsearch(view) => view.read(cx).diagnostic_state(),
@@ -221,6 +270,8 @@ impl Pane {
 
     pub fn input_composing(&self, cx: &App) -> bool {
         match self {
+            Self::Pve(view) => view.read(cx).input_composing(cx),
+            Self::PveConsole(_) => false,
             Self::Terminal(view) => view.read(cx).input_composing(cx),
             Self::Redis(view) => view.read(cx).input_composing(cx),
             Self::Elasticsearch(view) => view.read(cx).input_composing(cx),
@@ -231,6 +282,7 @@ impl Pane {
 
     pub fn minimum_size(&self, cx: &App) -> (f32, f32) {
         match self {
+            Self::Pve(_) | Self::PveConsole(_) => (400., 240.),
             Self::Terminal(view) => view.read(cx).minimum_size(),
             Self::Redis(view) => view.read(cx).minimum_size(),
             Self::Elasticsearch(view) => view.read(cx).minimum_size(),
@@ -244,6 +296,7 @@ impl Pane {
     pub fn preferred_size(&self, cx: &App) -> (f32, f32) {
         let minimum = self.minimum_size(cx);
         match self {
+            Self::Pve(_) | Self::PveConsole(_) => (720., minimum.1),
             Self::Redis(_) => (super::redis_view::BROWSER_MIN_WIDTH, minimum.1),
             Self::Elasticsearch(_) => (760., minimum.1),
             Self::Database(_) => (super::database_view::BROWSER_MIN_WIDTH, minimum.1),
@@ -253,6 +306,7 @@ impl Pane {
 
     pub fn can_split(&self, axis: Axis, cx: &App) -> bool {
         match self {
+            Self::Pve(_) | Self::PveConsole(_) => false,
             Self::Terminal(view) => view.read(cx).can_split(axis),
             Self::Redis(view) => view.read(cx).can_split(axis),
             Self::Elasticsearch(view) => view.read(cx).can_split(axis),
@@ -263,6 +317,8 @@ impl Pane {
 
     pub fn set_visible(&self, visible: bool, cx: &mut App) {
         match self {
+            Self::Pve(view) => view.update(cx, |view, cx| view.set_visible(visible, cx)),
+            Self::PveConsole(view) => view.update(cx, |view, cx| view.set_visible(visible, cx)),
             Self::Terminal(view) => view.update(cx, |view, cx| view.set_visible(visible, cx)),
             Self::Redis(view) => view.update(cx, |view, cx| view.set_visible(visible, cx)),
             Self::Elasticsearch(view) => view.update(cx, |view, cx| view.set_visible(visible, cx)),
@@ -272,6 +328,9 @@ impl Pane {
     }
 
     pub fn set_locked(&self, locked: bool, cx: &mut App) {
+        if let Self::PveConsole(view) = self {
+            view.update(cx, |view, cx| view.set_locked(locked, cx));
+        }
         if let Self::Rdp(view) = self {
             view.update(cx, |view, cx| view.set_locked(locked, cx));
         }
@@ -279,6 +338,7 @@ impl Pane {
 
     pub fn apply_settings(&self, settings: &Settings, cx: &mut App) {
         match self {
+            Self::Pve(_) | Self::PveConsole(_) => {}
             Self::Terminal(view) => view.update(cx, |view, cx| view.apply_settings(settings, cx)),
             Self::Redis(view) => view.update(cx, |view, cx| view.apply_settings(settings, cx)),
             Self::Elasticsearch(view) => {
@@ -291,6 +351,8 @@ impl Pane {
 
     pub fn close(&self, cx: &mut App) {
         match self {
+            Self::Pve(view) => view.update(cx, |view, cx| view.close(cx)),
+            Self::PveConsole(view) => view.update(cx, |view, cx| view.close(cx)),
             Self::Terminal(view) => view.update(cx, |view, cx| view.close(cx)),
             Self::Redis(view) => view.update(cx, |view, cx| view.close(cx)),
             Self::Elasticsearch(view) => view.update(cx, |view, cx| view.close(cx)),

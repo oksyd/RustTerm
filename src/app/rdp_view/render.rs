@@ -1223,7 +1223,7 @@ pub(super) fn frame_needs_redraw(
 // reuses texture IDs after drop_image. Removing an image immediately can make
 // those queued uploads target a different texture. Keep every retired batch
 // alive through an intervening submission, including consecutive redraws.
-pub(super) fn retire_images(window: &Window, images: Vec<Arc<RenderImage>>) {
+pub(in crate::app) fn retire_images(window: &Window, images: Vec<Arc<RenderImage>>) {
     if images.is_empty() {
         return;
     }

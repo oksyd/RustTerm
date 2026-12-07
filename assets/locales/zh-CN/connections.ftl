@@ -386,7 +386,7 @@ connections-ssh-authentication = SSH 认证
 
 connections-ssh-authentication-failed = SSH 认证失败
 
-connections-ssh-authentication-responses-must-not-exceed-4096-bytes = SSH 认证回答不能超过 4096 字节
+auth-challenge-response-too-long = 认证回答不能超过 4096 字节。
 
 connections-ssh-channel-requests-are-busy-please-retry-later = SSH 通道请求繁忙，请稍后重试
 
@@ -757,3 +757,5 @@ connections-zmodem-source-changed = 上传期间本地文件发生变化，请�
 connections-auth-unencrypted-key-hint = 私钥未加密时可留空。
 
 auth-challenge-response = 回答
+
+pve-auth-challenge-title = Proxmox VE 双因素认证

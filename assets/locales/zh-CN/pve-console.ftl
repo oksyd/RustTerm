@@ -1,0 +1,11 @@
+pve-console-connecting = 正在打开控制台…
+pve-console-connected = 控制台已连接
+pve-console-closed = 控制台已断开
+pve-console-secure-attention = 发送 Ctrl+Alt+Del
+pve-console-fullscreen = 全屏
+pve-console-exit-fullscreen = 退出全屏
+pve-console-handshake-failed = 无法打开 Proxmox VE 控制台的 WebSocket 连接。
+pve-console-timeout = 控制台握手超时。
+pve-console-rfb-failed = 虚拟机未接受控制台握手。
+pve-console-stream-failed = 控制台连接已中断。
+pve-console-invalid-display = 虚拟机返回了无效或不支持的画面数据。

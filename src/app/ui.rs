@@ -89,6 +89,7 @@ icons! {
     Connections => "connections",
     Database => "database" for "db" in teal,
     Redis => "redis",
+    Pve => "pve",
     Elasticsearch => "elasticsearch",
     Mysql => "mysql",
     ClickHouse => "clickhouse",
@@ -206,6 +207,7 @@ impl Icon {
     pub fn for_connection(connection: &Connection) -> Self {
         match connection {
             Connection::Redis(_) => Self::Redis,
+            Connection::Pve(_) => Self::Pve,
             Connection::Elasticsearch(_) => Self::Elasticsearch,
             Connection::Mysql(_) => Self::Mysql,
             Connection::ClickHouse(_) => Self::ClickHouse,

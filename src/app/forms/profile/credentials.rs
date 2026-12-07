@@ -72,7 +72,8 @@ impl ProfileForm {
         }
         matches!(
             self.kind,
-            ProfileKind::Redis
+            ProfileKind::Pve
+                | ProfileKind::Redis
                 | ProfileKind::Mysql
                 | ProfileKind::Postgres
                 | ProfileKind::ClickHouse
@@ -185,7 +186,11 @@ impl ProfileForm {
             return div().into_any_element();
         }
         let saved = self.saved_credential(cx).is_some();
-        let label = if self.kind == ProfileKind::Elasticsearch
+        let label = if self.kind == ProfileKind::Pve
+            && self.pve_auth == super::pve::AuthMode::ApiToken
+        {
+            i18n_key::PVE_TOKEN_SECRET
+        } else if self.kind == ProfileKind::Elasticsearch
             && self.es_auth == rustterm::config::ElasticsearchAuth::ApiKey
         {
             i18n_key::ES_ENCODED_API_KEY

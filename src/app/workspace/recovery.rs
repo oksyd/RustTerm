@@ -857,7 +857,7 @@ impl Workspace {
             let retryable = match pane {
                 Pane::Terminal(view) => view.read(cx).may_auto_reconnect(),
                 Pane::Redis(view) => view.read(cx).may_auto_reconnect(),
-                Pane::Elasticsearch(_) => false,
+                Pane::Elasticsearch(_) | Pane::Pve(_) | Pane::PveConsole(_) => false,
                 Pane::Database(view) => view.read(cx).may_auto_reconnect(),
                 Pane::Rdp(view) => view.read(cx).may_auto_reconnect(),
             };

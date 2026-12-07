@@ -46,6 +46,7 @@ pub(super) enum MenuAction {
     NewSsh,
     NewTelnet,
     NewRedis,
+    NewPve,
     NewElasticsearch,
     NewMysql,
     NewClickHouse,
@@ -229,6 +230,7 @@ impl Menu {
                         MenuItem::new(i18n_key::WORKSPACE_ADD_SSH_PROFILE, "", NewSsh),
                         MenuItem::new(i18n_key::CONNECTIONS_ADD_TELNET_CONNECTION, "", NewTelnet),
                         MenuItem::new(i18n_key::REDIS_ADD_REDIS_CONNECTION, "", NewRedis),
+                        MenuItem::new(i18n_key::PVE_ADD_CONNECTION, "", NewPve),
                         MenuItem::new(i18n_key::ES_ADD_CONNECTION, "", NewElasticsearch),
                         MenuItem::new(i18n_key::DATABASE_ADD_MYSQL_CONNECTION, "", NewMysql),
                         MenuItem::new(
@@ -659,7 +661,12 @@ impl Workspace {
         if matches!(action, LineNumbers | LineTimestamps | Highlight) {
             return matches!(self.panes.get(&self.focused), Some(Pane::Terminal(_)));
         }
-        if matches!(action, Search) && matches!(self.panes.get(&self.focused), Some(Pane::Rdp(_))) {
+        if matches!(action, Search)
+            && matches!(
+                self.panes.get(&self.focused),
+                Some(Pane::Rdp(_) | Pane::PveConsole(_))
+            )
+        {
             return false;
         }
         if matches!(action, Zoom) {
@@ -764,6 +771,7 @@ impl Workspace {
                             Connection::Ssh(_) => ProfileKind::Ssh,
                             Connection::Telnet(_) => ProfileKind::Telnet,
                             Connection::Redis(_) => ProfileKind::Redis,
+                            Connection::Pve(_) => ProfileKind::Pve,
                             Connection::Elasticsearch(_) => ProfileKind::Elasticsearch,
                             Connection::Mysql(_) => ProfileKind::Mysql,
                             Connection::ClickHouse(_) => ProfileKind::ClickHouse,
@@ -788,6 +796,7 @@ impl Workspace {
             NewLocal => self.edit_profile(None, ProfileKind::Local, window, cx),
             NewSsh => self.edit_profile(None, ProfileKind::Ssh, window, cx),
             NewTelnet => self.edit_profile(None, ProfileKind::Telnet, window, cx),
+            NewPve => self.edit_profile(None, ProfileKind::Pve, window, cx),
             NewElasticsearch => self.edit_profile(None, ProfileKind::Elasticsearch, window, cx),
             NewRedis => self.edit_profile(None, ProfileKind::Redis, window, cx),
             NewMysql => self.edit_profile(None, ProfileKind::Mysql, window, cx),
@@ -824,6 +833,15 @@ impl Workspace {
                     Search => p.open_search(window, cx),
                     _ => p.disconnect_or_reconnect(cx),
                 }),
+                Some(Pane::Pve(pane)) => pane.update(cx, |p, cx| match action {
+                    Search => p.focus_filter(window, cx),
+                    Disconnect => p.disconnect_or_reconnect(cx),
+                    _ => {}
+                }),
+                Some(Pane::PveConsole(_)) if matches!(action, Disconnect) => {
+                    self.confirm_close(vec![self.focused], window, cx)
+                }
+                Some(Pane::PveConsole(_)) => {}
                 Some(Pane::Elasticsearch(pane)) => pane.update(cx, |p, cx| match action {
                     Copy => p.copy_json(cx),
                     Paste => p.paste_query(window, cx),

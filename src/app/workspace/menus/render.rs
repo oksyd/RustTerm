@@ -191,6 +191,9 @@ impl Workspace {
                 }
                 (MenuAction::Copy, Some(Pane::Elasticsearch(_))) => i18n_key::ES_COPY,
                 (MenuAction::Paste, Some(Pane::Elasticsearch(_))) => i18n_key::ES_PASTE,
+                (MenuAction::Disconnect, Some(Pane::Pve(view))) if !view.read(cx).is_running() => {
+                    i18n_key::COMMON_RECONNECT
+                }
                 (MenuAction::Disconnect, Some(Pane::Terminal(view))) => {
                     if view.read(cx).is_running() {
                         i18n_key::COMMON_DISCONNECT

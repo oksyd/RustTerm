@@ -12,7 +12,7 @@ const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
 #[cfg(test)]
 mod isolation_tests;
 
-pub use connection::{AuthenticationChallenge, AuthenticationPrompt, HostKeyChallenge};
+pub use connection::HostKeyChallenge;
 pub(crate) use connection::{TunnelConnector, connect_tunnel};
 pub use forwarding::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
@@ -20,7 +20,7 @@ pub use forwarding::{
 };
 
 use super::{
-    ActorCommand, FailureKind, SessionState, actor,
+    ActorCommand, AuthenticationChallenge, FailureKind, SessionState, actor,
     state::Shared,
     transport::{
         IO_TIMEOUT, OUTPUT_CAPACITY, Output, Transport, WRITE_CAPACITY, WRITE_STALL_TIMEOUT,

@@ -1,0 +1,11 @@
+pve-console-connecting = Opening console…
+pve-console-connected = Console connected
+pve-console-closed = Console disconnected
+pve-console-secure-attention = Send Ctrl+Alt+Del
+pve-console-fullscreen = Full screen
+pve-console-exit-fullscreen = Exit full screen
+pve-console-handshake-failed = Proxmox VE could not open the console WebSocket.
+pve-console-timeout = The console handshake timed out.
+pve-console-rfb-failed = The virtual machine did not accept the console handshake.
+pve-console-stream-failed = The console connection was interrupted.
+pve-console-invalid-display = The virtual machine sent an invalid or unsupported framebuffer.

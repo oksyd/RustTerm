@@ -19,6 +19,7 @@ use super::menus::APPLICATION_MENUS;
 fn pane_icon(pane: Option<&Pane>, cx: &App) -> Icon {
     match pane {
         Some(Pane::Redis(_)) => Icon::Redis,
+        Some(Pane::Pve(_) | Pane::PveConsole(_)) => Icon::Pve,
         Some(Pane::Elasticsearch(_)) => Icon::Elasticsearch,
         Some(Pane::Database(view)) => Icon::for_sql_engine(view.read(cx).engine()),
         Some(Pane::Rdp(_)) => Icon::Desktop,
@@ -949,6 +950,7 @@ impl Workspace {
             .map(|profile| match &profile.connection {
                 Connection::Ssh(ssh) => format!("SSH  {}@{}:{}", ssh.username, ssh.host, ssh.port),
                 Connection::Local(_) => tr(i18n_key::COMMON_LOCAL_TERMINAL).into(),
+                Connection::Pve(config) => format!("Proxmox VE {}", config.endpoint),
                 Connection::Elasticsearch(config) => format!("Elasticsearch {}", config.endpoint),
                 Connection::Redis(redis) => format!("Redis  {}:{}", redis.host, redis.port),
                 Connection::ClickHouse(sql) => {
@@ -984,6 +986,7 @@ impl Workspace {
                 Connection::Telnet(_) => "Telnet",
                 Connection::Local(_) => tr(i18n_key::TERMINAL_LOCAL),
                 Connection::Redis(_) => "Redis",
+                Connection::Pve(_) => "Proxmox VE",
                 Connection::Elasticsearch(_) => "Elasticsearch",
                 Connection::Mysql(_) => "MySQL",
                 Connection::ClickHouse(_) => "ClickHouse",

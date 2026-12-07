@@ -8,6 +8,7 @@ pub(super) enum ConnectionKind {
     Ssh,
     Telnet,
     Rdp,
+    Pve,
     Redis,
     Elasticsearch,
     Mysql,
@@ -16,9 +17,10 @@ pub(super) enum ConnectionKind {
     Sqlite,
 }
 impl ConnectionKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Ssh,
         Self::Rdp,
+        Self::Pve,
         Self::Mysql,
         Self::Postgres,
         Self::Redis,
@@ -36,6 +38,7 @@ impl ConnectionKind {
             Connection::Rdp(_) => Self::Rdp,
             Connection::Redis(_) => Self::Redis,
             Connection::Elasticsearch(_) => Self::Elasticsearch,
+            Connection::Pve(_) => Self::Pve,
             Connection::Mysql(_) => Self::Mysql,
             Connection::ClickHouse(_) => Self::ClickHouse,
             Connection::Postgres(_) => Self::Postgres,
@@ -50,6 +53,7 @@ impl ConnectionKind {
             Self::Rdp => "RDP",
             Self::Redis => "Redis",
             Self::Elasticsearch => "Elasticsearch",
+            Self::Pve => "Proxmox VE",
             Self::Mysql => "MySQL",
             Self::ClickHouse => "ClickHouse",
             Self::Postgres => "PostgreSQL",
@@ -65,6 +69,7 @@ impl ConnectionKind {
             Self::Rdp => ProfileKind::Rdp,
             Self::Redis => ProfileKind::Redis,
             Self::Elasticsearch => ProfileKind::Elasticsearch,
+            Self::Pve => ProfileKind::Pve,
             Self::Mysql => ProfileKind::Mysql,
             Self::ClickHouse => ProfileKind::ClickHouse,
             Self::Postgres => ProfileKind::Postgres,
@@ -79,6 +84,7 @@ impl ConnectionKind {
             Self::Rdp => Icon::Desktop,
             Self::Redis => Icon::Redis,
             Self::Elasticsearch => Icon::Elasticsearch,
+            Self::Pve => Icon::Pve,
             Self::Mysql => Icon::Mysql,
             Self::ClickHouse => Icon::ClickHouse,
             Self::Postgres => Icon::Postgres,
@@ -106,6 +112,10 @@ pub(super) fn target(connection: &Connection) -> String {
             host(&c.host, c.port)
         }
         Connection::Sqlite(c) => c.path.display().to_string(),
+        Connection::Pve(c) => c
+            .url()
+            .map(|url| url[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
+            .unwrap_or_default(),
         Connection::Elasticsearch(c) => c
             .endpoint
             .split("://")

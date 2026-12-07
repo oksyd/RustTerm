@@ -35,6 +35,11 @@ impl ProfileForm {
         let mut keys = match self.kind {
             ProfileKind::Local => vec![key::WORKSPACE_SHELL, key::COMMON_WORKING_DIRECTORY],
             ProfileKind::Sqlite => vec![key::DATABASE_DATABASE_FILE],
+            ProfileKind::Pve => {
+                let mut keys = vec![key::PVE_ENDPOINT];
+                keys.extend_from_slice(self.pve_auth.identity_fields());
+                keys
+            }
             ProfileKind::Elasticsearch => {
                 let mut keys = vec![key::ES_ENDPOINT];
                 if self.es_auth == ElasticsearchAuth::Basic {
@@ -93,6 +98,7 @@ impl ProfileForm {
         match self.kind {
             ProfileKind::Ssh => SSH_ADVANCED.to_vec(),
             ProfileKind::Sqlite => vec![key::DATABASE_QUERY_TIMEOUT_SECONDS],
+            ProfileKind::Pve => vec![key::PVE_CA_FILE, key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS],
             ProfileKind::Elasticsearch => vec![
                 key::ES_CA_FILE,
                 key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
@@ -176,6 +182,7 @@ impl ProfileForm {
                 | ProfileKind::ClickHouse
                 | ProfileKind::Redis
                 | ProfileKind::Elasticsearch
+                | ProfileKind::Pve
         );
         column()
             .gap(px(16.))
@@ -213,6 +220,7 @@ impl ProfileForm {
             ProfileKind::Local => key::WORKSPACE_SHELL,
             ProfileKind::Sqlite => key::DATABASE_DATABASE_FILE,
             ProfileKind::Elasticsearch => key::ES_ENDPOINT,
+            ProfileKind::Pve => key::PVE_ENDPOINT,
             _ => key::WORKSPACE_HOST,
         };
         suggested_name(self.kind, &self.fields.get(field, cx))
@@ -241,7 +249,7 @@ impl ProfileForm {
 fn suggested_name(kind: ProfileKind, value: &str) -> String {
     let value = value.trim();
     let suggestion = match kind {
-        ProfileKind::Elasticsearch => url::Url::parse(value)
+        ProfileKind::Elasticsearch | ProfileKind::Pve => url::Url::parse(value)
             .ok()
             .and_then(|url| {
                 url.host_str().map(|host| match url.port() {

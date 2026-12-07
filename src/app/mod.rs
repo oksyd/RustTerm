@@ -17,6 +17,8 @@ mod layout;
 mod local_picker;
 mod pane;
 mod port_editor;
+mod pve_console;
+mod pve_view;
 mod rdp_view;
 mod redis_view;
 mod resize;

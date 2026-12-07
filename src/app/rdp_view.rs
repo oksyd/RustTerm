@@ -40,6 +40,7 @@ mod performance;
 mod remote_app;
 mod remote_files;
 mod render;
+pub(super) use render::retire_images;
 mod switcher;
 #[cfg(any(windows, test))]
 mod touch;

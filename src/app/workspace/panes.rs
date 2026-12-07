@@ -1,3 +1,4 @@
+mod pve;
 use super::{Reconnect, Tab, Workspace};
 use crate::app::database_view::{DatabaseLaunch, DatabaseView};
 use crate::app::elasticsearch_view::{ElasticsearchLaunch, ElasticsearchView};
@@ -294,6 +295,7 @@ impl Workspace {
                     Connection::Local(_) | Connection::Ssh(_) | Connection::Telnet(_),
                     Some(Pane::Terminal(_))
                 ) | (Connection::Redis(_), Some(Pane::Redis(_)))
+                    | (Connection::Pve(_), Some(Pane::Pve(_)))
                     | (Connection::Elasticsearch(_), Some(Pane::Elasticsearch(_)))
                     | (Connection::Rdp(_), Some(Pane::Rdp(_)))
                     | (
@@ -342,6 +344,7 @@ impl Workspace {
         let title = match &profile.connection {
             Connection::Local(_)
             | Connection::Redis(_)
+            | Connection::Pve(_)
             | Connection::Elasticsearch(_)
             | Connection::Rdp(_)
             | Connection::Mysql(_)
@@ -907,6 +910,17 @@ impl Workspace {
                     self.open_profile_at(profile, Some(retry), None, window, cx);
                 }
             }
+            PaneEvent::PveConsole { index, vm_id } => {
+                self.open_pve_console(*index, *vm_id, window, cx)
+            }
+            PaneEvent::PveLink {
+                index,
+                vm_id,
+                profile,
+            } => self.set_pve_link(*index, *vm_id, *profile, cx),
+            PaneEvent::PveOpenLinked { index, vm_id } => {
+                self.open_pve_link(*index, *vm_id, window, cx)
+            }
             PaneEvent::DatabaseChanged { index, database } => {
                 if let Some(mut profile) = self.profile_for_pane(*index, cx) {
                     let config = match &mut profile.connection {
@@ -932,8 +946,9 @@ impl Workspace {
                     self.mark_workspace_dirty(cx);
                 }
             }
-            PaneEvent::RdpCertificateTrusted { index, fingerprint } => {
-                self.remember_rdp_certificate(*index, fingerprint, cx);
+            PaneEvent::RdpCertificateTrusted { index, fingerprint }
+            | PaneEvent::PveCertificateTrusted { index, fingerprint } => {
+                self.remember_server_certificate(*index, fingerprint, cx);
             }
             PaneEvent::Close(id) => self.confirm_close(vec![*id], window, cx),
             PaneEvent::Activity => {

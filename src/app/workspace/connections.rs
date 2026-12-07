@@ -5,6 +5,7 @@ use super::{CredentialState, Modal, Reconnect, TunnelAuth, Workspace};
 use crate::app::database_view::DatabaseLaunch;
 use crate::app::elasticsearch_view::ElasticsearchLaunch;
 use crate::app::layout::Axis;
+use crate::app::pve_view::PveLaunch;
 use crate::app::rdp_view::RdpLaunch;
 use crate::app::redis_view::RedisLaunch;
 use crate::app::text_input::TextInput;
@@ -39,7 +40,7 @@ impl Workspace {
             if credentials.values().any(|state| *state == CredentialState::Loading))
     }
 
-    pub(super) fn remember_rdp_certificate(
+    pub(super) fn remember_server_certificate(
         &mut self,
         index: usize,
         fingerprint: &str,
@@ -73,7 +74,7 @@ impl Workspace {
                             if this.save_failed {
                                 return false;
                             }
-                            this.remember_rdp_certificate(index, &fingerprint, cx);
+                            this.remember_server_certificate(index, &fingerprint, cx);
                             false
                         })
                         .unwrap_or(false);
@@ -85,21 +86,31 @@ impl Workspace {
             .detach();
             return;
         }
-        let accepted = self.pane_profiles.get(&index).is_some_and(|original| {
-            self.config
-                .profiles
-                .iter_mut()
-                .any(|current| trust_rdp_certificate(original, current, fingerprint))
-        });
+        let pve_route_matches = match self.panes.get(&index) {
+            Some(crate::app::pane::Pane::Pve(view)) => {
+                route_matches(view.read(cx).gateway.as_ref(), &self.config.profiles)
+            }
+            _ => true,
+        };
+        let original = self.pane_profiles.get(&index);
+        let accepted = pve_route_matches
+            && original.is_some_and(|original| {
+                self.config
+                    .profiles
+                    .iter_mut()
+                    .any(|current| trust_server_certificate(original, current, fingerprint))
+            });
         if accepted {
             // The normal save path reports persistence errors; the view must not
             // claim durable trust until that asynchronous write has succeeded.
             self.save(cx);
         } else {
-            self.error = Some(
+            let message = if original.is_some_and(|p| matches!(p.connection, Connection::Pve(_))) {
+                i18n_key::PVE_CERTIFICATE_PROFILE_CHANGED
+            } else {
                 i18n_key::RDP_THE_RDP_CONNECTION_CHANGED_WHILE_CONFIRMING_ITS_CERTIFICATE_TRUST_WAS
-                    .into(),
-            );
+            };
+            self.error = Some(message.into());
         }
         cx.notify();
     }
@@ -174,6 +185,15 @@ impl Workspace {
                     ssh,
                 };
                 self.add_elasticsearch(profile, launch, Some(id), None, window, cx);
+            }
+            Connection::Pve(config) => {
+                let launch = PveLaunch {
+                    interactive: false,
+                    config: config.clone(),
+                    secret,
+                    ssh,
+                };
+                self.add_pve(profile, launch, Some(id), None, window, cx);
             }
             Connection::Redis(config) => {
                 let launch = RedisLaunch {
@@ -644,6 +664,15 @@ impl Workspace {
                 };
                 self.add_elasticsearch(profile, launch, reconnect, split, window, cx);
             }
+            Connection::Pve(config) => {
+                let launch = PveLaunch {
+                    interactive: true,
+                    config: config.clone(),
+                    secret: value,
+                    ssh,
+                };
+                self.add_pve(profile, launch, reconnect, split, window, cx);
+            }
             Connection::Redis(config) => {
                 let launch = RedisLaunch {
                     config: config.clone(),
@@ -864,6 +893,7 @@ fn attach_credential(
         | (Connection::ClickHouse(current), Connection::ClickHouse(before)) => {
             current.same_auth_identity(before)
         }
+        (Connection::Pve(current), Connection::Pve(before)) => current.same_auth_identity(before),
         (Connection::Elasticsearch(current), Connection::Elasticsearch(before)) => {
             current.same_auth_identity(before)
         }
@@ -886,6 +916,7 @@ fn attach_credential(
             AuthMethod::Agent { .. } | AuthMethod::KeyboardInteractive => return false,
         },
         Connection::Redis(config) => config.credential = Some(reference),
+        Connection::Pve(config) => config.credential = Some(reference),
         Connection::Elasticsearch(config) => config.credential = Some(reference),
         Connection::Mysql(config)
         | Connection::Postgres(config)
@@ -896,25 +927,32 @@ fn attach_credential(
     true
 }
 
-fn trust_rdp_certificate(original: &Profile, current: &mut Profile, fingerprint: &str) -> bool {
+fn trust_server_certificate(original: &Profile, current: &mut Profile, fingerprint: &str) -> bool {
     if original.id != current.id {
         return false;
     }
-    let (Connection::Rdp(before), Connection::Rdp(after)) =
-        (&original.connection, &mut current.connection)
-    else {
-        return false;
+    let (previous, saved) = match (&original.connection, &mut current.connection) {
+        (Connection::Rdp(before), Connection::Rdp(after)) if before.same_server(after) => {
+            (&before.certificate_sha256, &mut after.certificate_sha256)
+        }
+        (Connection::Pve(before), Connection::Pve(after)) if before.same_platform(after) => {
+            (&before.certificate_sha256, &mut after.certificate_sha256)
+        }
+        _ => return false,
     };
-    if !before.same_server(after) || before.certificate_sha256 != after.certificate_sha256 {
+    if saved.as_deref() == Some(fingerprint) {
+        return true;
+    }
+    if previous != saved {
         return false;
     }
-    after.certificate_sha256 = Some(fingerprint.to_owned());
+    *saved = Some(fingerprint.to_owned());
     true
 }
 
 pub(super) fn needs_password(profile: &Profile) -> bool {
     matches!(&profile.connection, Connection::Ssh(config) if matches!(config.auth, AuthMethod::Password { .. }))
-        || matches!(profile.connection, Connection::Rdp(_))
+        || matches!(profile.connection, Connection::Rdp(_) | Connection::Pve(_))
         || matches!(&profile.connection, Connection::Elasticsearch(config) if config.auth != rustterm::config::ElasticsearchAuth::None)
 }
 
@@ -949,7 +987,7 @@ pub(super) fn credential_optional(profile: &Profile) -> bool {
         )
 }
 
-fn route_matches(route: Option<&(Uuid, Connection)>, profiles: &[Profile]) -> bool {
+pub(super) fn route_matches(route: Option<&(Uuid, Connection)>, profiles: &[Profile]) -> bool {
     let Some((id, Connection::Ssh(original))) = route else {
         return route.is_none();
     };
@@ -1294,6 +1332,13 @@ mod tests {
     #[test]
     fn saved_passwords_start_connections_without_an_extra_authentication_form() {
         let mut profiles = [
+            Profile::pve(
+                "PVE",
+                rustterm::config::PveConfig {
+                    auth: rustterm::config::PveAuth::Password("reader@pam".into()),
+                    ..Default::default()
+                },
+            ),
             Profile::rdp("RDP", RdpConfig::default()),
             Profile::ssh(
                 "SSH",
@@ -1635,12 +1680,55 @@ mod tests {
     }
 
     #[test]
+    fn pve_trust_only_follows_the_same_node_and_route_and_preserves_credentials() {
+        use rustterm::config::{PveAuth, PveConfig};
+        let original = Profile::pve(
+            "Cluster",
+            PveConfig {
+                auth: PveAuth::Password("root@pam".into()),
+                ..Default::default()
+            },
+        );
+        let pin = "ab".repeat(32);
+        let mut current = original.clone();
+        let reference = CredentialRef::new();
+        assert!(attach_credential(
+            &mut current,
+            &original.connection,
+            reference
+        ));
+        assert!(trust_server_certificate(&original, &mut current, &pin));
+        assert_eq!(profile_reference(&current), Some(reference));
+        assert!(!trust_server_certificate(
+            &original,
+            &mut current,
+            &"bc".repeat(32)
+        ));
+        for changed in ["port", "ssh", "ca"] {
+            let mut current = original.clone();
+            let Connection::Pve(config) = &mut current.connection else {
+                unreachable!()
+            };
+            match changed {
+                "port" => config.endpoint = "https://127.0.0.1:8007".into(),
+                "ssh" => config.ssh_profile = Some(Uuid::new_v4()),
+                _ => config.ca_file = Some("other.pem".into()),
+            }
+            assert!(!trust_server_certificate(&original, &mut current, &pin));
+        }
+    }
+
+    #[test]
     fn rdp_trust_and_credential_writes_preserve_each_other() {
         let original = Profile::rdp("Desktop", rustterm::config::RdpConfig::default());
         let fingerprint = "ab".repeat(32);
         let reference = CredentialRef::new();
         let mut current = original.clone();
-        assert!(trust_rdp_certificate(&original, &mut current, &fingerprint));
+        assert!(trust_server_certificate(
+            &original,
+            &mut current,
+            &fingerprint
+        ));
         assert!(attach_credential(
             &mut current,
             &original.connection,
@@ -1661,7 +1749,11 @@ mod tests {
             &original.connection,
             reference
         ));
-        assert!(trust_rdp_certificate(&original, &mut current, &fingerprint));
+        assert!(trust_server_certificate(
+            &original,
+            &mut current,
+            &fingerprint
+        ));
         assert_eq!(profile_reference(&current), Some(reference));
     }
 
@@ -1673,7 +1765,7 @@ mod tests {
             unreachable!()
         };
         config.host = "other-server".into();
-        assert!(!trust_rdp_certificate(
+        assert!(!trust_server_certificate(
             &original,
             &mut current,
             &"ab".repeat(32)
@@ -1685,12 +1777,12 @@ mod tests {
         ));
 
         let mut current = original.clone();
-        assert!(trust_rdp_certificate(
+        assert!(trust_server_certificate(
             &original,
             &mut current,
             &"ab".repeat(32)
         ));
-        assert!(!trust_rdp_certificate(
+        assert!(!trust_server_certificate(
             &original,
             &mut current,
             &"cd".repeat(32)

@@ -11,7 +11,7 @@ use super::{
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent,
-    Subscription, Task, Timer, Window,
+    Subscription, Task, Window,
 };
 use rustterm::{
     config::{ElasticsearchConfig, Secret, Settings},
@@ -19,7 +19,7 @@ use rustterm::{
     i18n::{Message, messages as msg, tr},
     session::{HostKeyChallenge, SshOptions},
 };
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc;
 
 pub struct ElasticsearchLaunch {
@@ -463,72 +463,23 @@ impl ElasticsearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> mpsc::Sender<HostKeyChallenge> {
-        let (sender, mut receiver) = mpsc::channel::<HostKeyChallenge>(1);
-        self.trust_task = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Some(challenge) = receiver.recv().await {
-                let permit = loop {
-                    if challenge.reply.is_closed() {
-                        return;
-                    }
-                    let state = this
-                        .update(cx, |this, cx| {
-                            if this.closed || !this.connecting {
-                                return None;
-                            }
-                            if !this.waiting_host_key {
-                                this.waiting_host_key = true;
-                                cx.emit(PaneEvent::Activity);
-                                cx.notify();
-                            }
-                            Some(
-                                if this.visible
-                                    && this.window_state.visibility.is_visible()
-                                    && !this.window_state.is_locked()
-                                {
-                                    this.window_state.prompts.acquire()
-                                } else {
-                                    None
-                                },
-                            )
-                        })
-                        .ok()
-                        .flatten();
-                    match state {
-                        None => return,
-                        Some(Some(permit)) => break permit,
-                        Some(None) => {
-                            Timer::after(Duration::from_millis(100)).await;
-                        }
-                    }
-                };
-                let response = cx.update(|window, cx| {
-                    ui::prompt::confirm_ssh_host(
-                        &challenge,
-                        ui::prompt::SshHostContext::Elasticsearch,
-                        window,
-                        cx,
-                    )
-                });
-                let Ok(response) = response else {
-                    return;
-                };
-                // The native prompt owns its permit until answered, even if this pane closes.
-                let this = this.clone();
-                cx.spawn(async move |cx| {
-                    let trusted = response.await;
-                    let current = this
-                        .update(cx, |this, cx| {
-                            this.waiting_host_key = false;
-                            cx.notify();
-                            !this.closed && this.connecting && permit.is_valid()
-                        })
-                        .unwrap_or(false);
-                    let _ = challenge.reply.send(trusted && current);
-                    drop(permit);
-                })
-                .detach();
-            }
-        }));
+        let (sender, task) = ui::prompt::tunnel_trust(
+            ui::prompt::SshHostContext::Elasticsearch,
+            window,
+            cx,
+            |this, waiting, cx| {
+                if this.closed || !this.connecting {
+                    return None;
+                }
+                if this.waiting_host_key != waiting {
+                    this.waiting_host_key = waiting;
+                    cx.emit(PaneEvent::Activity);
+                    cx.notify();
+                }
+                Some((&this.window_state, this.visible))
+            },
+        );
+        self.trust_task = Some(task);
         sender
     }
 }

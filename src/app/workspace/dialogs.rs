@@ -117,6 +117,7 @@ impl Workspace {
                         ProfileKind::Telnet => tr(i18n_key::CONNECTIONS_ADD_TELNET_CONNECTION),
                         ProfileKind::Local => tr(i18n_key::WORKSPACE_ADD_LOCAL_PROFILE),
                         ProfileKind::Redis => tr(i18n_key::REDIS_ADD_REDIS_CONNECTION),
+                        ProfileKind::Pve => tr(i18n_key::PVE_ADD_CONNECTION),
                         ProfileKind::Elasticsearch => tr(i18n_key::ES_ADD_CONNECTION),
                         ProfileKind::Mysql => tr(i18n_key::DATABASE_ADD_MYSQL_CONNECTION),
                         ProfileKind::ClickHouse => tr(i18n_key::DATABASE_ADD_CLICKHOUSE_CONNECTION),

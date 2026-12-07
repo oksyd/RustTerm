@@ -1,6 +1,6 @@
 use super::{
-    AuthMethod, CredentialRef, DatabaseConfig, ElasticsearchConfig, LocalConfig, RdpConfig,
-    RedisConfig, SqlConfig, SqlEngine, SqliteConfig, SshConfig, TelnetConfig,
+    AuthMethod, CredentialRef, DatabaseConfig, ElasticsearchConfig, LocalConfig, PveConfig,
+    RdpConfig, RedisConfig, SqlConfig, SqlEngine, SqliteConfig, SshConfig, TelnetConfig,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -43,6 +43,14 @@ impl Profile {
         )
     }
 
+    pub fn pve(name: impl Into<String>, config: PveConfig) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            group: None,
+            connection: Connection::Pve(config),
+        }
+    }
     pub fn elasticsearch(name: impl Into<String>, config: ElasticsearchConfig) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -138,6 +146,7 @@ pub enum Connection {
     Telnet(TelnetConfig),
     Redis(RedisConfig),
     Elasticsearch(ElasticsearchConfig),
+    Pve(PveConfig),
     Mysql(SqlConfig),
     #[serde(rename = "clickhouse")]
     ClickHouse(SqlConfig),
@@ -156,6 +165,7 @@ impl Connection {
             },
             Self::Redis(config) => config.credential,
             Self::Elasticsearch(config) => config.credential,
+            Self::Pve(config) => config.credential,
             Self::Mysql(config) | Self::Postgres(config) | Self::ClickHouse(config) => {
                 config.credential
             }
@@ -173,6 +183,7 @@ impl Connection {
             },
             Self::Redis(config) => &mut config.credential,
             Self::Elasticsearch(config) => &mut config.credential,
+            Self::Pve(config) => &mut config.credential,
             Self::Mysql(config) | Self::Postgres(config) | Self::ClickHouse(config) => {
                 &mut config.credential
             }
@@ -206,6 +217,7 @@ impl Connection {
         match self {
             Self::Ssh(c) => c.vpn.as_ref(),
             Self::Rdp(c) => c.vpn.as_ref(),
+            Self::Pve(c) => c.vpn.as_ref(),
             _ => None,
         }
     }
@@ -214,6 +226,7 @@ impl Connection {
         match self {
             Self::Ssh(c) => c.vpn.as_mut(),
             Self::Rdp(c) => c.vpn.as_mut(),
+            Self::Pve(c) => c.vpn.as_mut(),
             _ => None,
         }
     }
@@ -224,6 +237,7 @@ impl Connection {
             Self::Telnet(config) => config.ssh_profile,
             Self::Redis(config) => config.ssh_profile,
             Self::Elasticsearch(config) => config.ssh_profile,
+            Self::Pve(config) => config.ssh_profile,
             Self::Mysql(config) | Self::Postgres(config) | Self::ClickHouse(config) => {
                 config.ssh_profile
             }

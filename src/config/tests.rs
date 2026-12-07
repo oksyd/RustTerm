@@ -1333,3 +1333,160 @@ fn vpn_gateway_changes_reset_target_identity_and_reject_ambiguous_routes() {
         .is_err()
     );
 }
+
+#[test]
+fn pve_api_connection_can_be_loaded_without_storing_an_api_secret() {
+    let profile: Connection = toml::from_str(
+        "type='pve'\n[options]\nendpoint='https://pve.example:8006'\ntoken_id='operator@pve!desktop'",
+    )
+    .unwrap();
+    assert!(profile.credential_ref().is_none());
+    let saved = toml::to_string(&profile).unwrap();
+    assert!(saved.contains("operator@pve!desktop"));
+    assert!(!saved.contains("secret"));
+    for partial in [
+        "token_id='operator@pve!desktop'",
+        "endpoint='https://pve.example:8006'",
+    ] {
+        assert!(
+            toml::from_str::<Connection>(&format!("type='pve'\n[options]\n{partial}")).is_err()
+        );
+    }
+}
+
+#[test]
+fn pve_account_and_token_profiles_use_distinct_identities_and_reject_ambiguous_credentials() {
+    let origin = "type='pve'\n[options]\nendpoint='https://pve.example:8006'\n";
+    for identity in [
+        "username='dev@example.org@pam'",
+        "token_id='admin@pve!desk'",
+    ] {
+        let source = format!("{origin}{identity}");
+        let Connection::Pve(config) = toml::from_str(&source).expect("valid PVE identity") else {
+            panic!("expected PVE")
+        };
+        config.validate().unwrap();
+        let stored = toml::to_string(&Connection::Pve(config.clone())).unwrap();
+        let restored: Connection = toml::from_str(&stored).unwrap();
+        assert_eq!(restored, Connection::Pve(config));
+    }
+    for invalid in [
+        "",
+        "username='admin@pam'\ntoken_id='admin@pam!desk'",
+        "username='admin@pam'\npassword='plain'",
+        "username='admin@pam'\nother='typo'",
+    ] {
+        assert!(toml::from_str::<Connection>(&format!("{origin}{invalid}")).is_err());
+    }
+}
+
+#[test]
+fn pve_certificate_fingerprints_survive_reopening_and_reject_malformed_values() {
+    let profile = |pin: &str| {
+        let source = format!(
+            "endpoint='https://node:8006'\nusername='root@pam'\ncertificate_sha256='{pin}'"
+        );
+        toml::from_str::<PveConfig>(&source).expect("PVE certificate fingerprint")
+    };
+    let pin = "AB".repeat(32);
+    let config = profile(&pin);
+    config.validate().unwrap();
+    assert!(
+        toml::to_string(&config)
+            .unwrap()
+            .contains(&pin.to_ascii_lowercase())
+    );
+    assert!(profile("not-a-sha256-fingerprint").validate().is_err());
+}
+
+#[test]
+fn pve_guest_links_survive_group_removal_and_are_detached_when_the_target_is_deleted() {
+    let mut config = AppConfig::default();
+    let group = Group::new("Guests");
+    let mut guest = Profile::rdp(
+        "Guest desktop",
+        RdpConfig {
+            username: "guest".into(),
+            ..Default::default()
+        },
+    );
+    let id = guest.id;
+    guest.group = Some(group.id);
+    config.groups.push(group.clone());
+    let mut pve = PveConfig {
+        auth: PveAuth::ApiToken("admin@pve!desktop".into()),
+        ..Default::default()
+    };
+    pve.set_vm_connection(101, Some(id));
+    pve.set_vm_connection(102, Some(id));
+    config.profiles = vec![guest, Profile::pve("Cluster", pve)];
+    config.remove_group(group.id);
+    config.validate().unwrap();
+    let guest = config.remove_profile(id).unwrap().unwrap();
+    assert_eq!(guest.id, id);
+    let Connection::Pve(pve) = &config.profiles[0].connection else {
+        panic!("expected PVE")
+    };
+    assert_eq!(pve.vm_connection(101), None);
+    assert_eq!(pve.vm_connection(102), None);
+    config.validate().unwrap();
+}
+
+#[test]
+fn pve_route_credentials_and_guest_links_round_trip_and_reject_dangling_references() {
+    let gateway = Profile::ssh(
+        "SSH gateway",
+        SshConfig {
+            host: "gateway.example".into(),
+            username: "operator".into(),
+            ..Default::default()
+        },
+    );
+    let token = CredentialRef::new();
+    let vpn_password = CredentialRef::new();
+    let mut tunnelled = PveConfig {
+        auth: PveAuth::ApiToken("operator@pve!desktop".into()),
+        ssh_profile: Some(gateway.id),
+        credential: Some(token),
+        ..Default::default()
+    };
+    tunnelled.set_vm_connection(101, Some(gateway.id));
+    let vpn = PveConfig {
+        ssh_profile: None,
+        vpn: Some(CstpGateway {
+            url: "https://vpn.example".into(),
+            username: "operator".into(),
+            credential: Some(vpn_password),
+        }),
+        ..tunnelled.clone()
+    };
+    let mut config = AppConfig {
+        profiles: vec![
+            gateway.clone(),
+            Profile::pve("Tunneled cluster", tunnelled),
+            Profile::pve("VPN cluster", vpn),
+        ],
+        ..Default::default()
+    };
+    let dir = private_directory();
+    let path = dir.path().join("profiles.toml");
+    config.save(&path).unwrap();
+    let restored = AppConfig::load(&path).unwrap();
+    assert!(restored.uses_credential(token));
+    assert!(restored.uses_credential(vpn_password));
+    assert_eq!(
+        restored.profiles[1].connection,
+        config.profiles[1].connection
+    );
+    assert_eq!(
+        restored.profiles[2].connection,
+        config.profiles[2].connection
+    );
+    assert!(config.remove_profile(gateway.id).is_err());
+    let cluster = config.profiles[2].id;
+    let Connection::Pve(pve) = &mut config.profiles[1].connection else {
+        panic!("expected PVE")
+    };
+    pve.set_vm_connection(101, Some(cluster));
+    assert!(config.validate().is_err());
+}

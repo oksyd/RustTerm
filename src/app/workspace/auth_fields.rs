@@ -1,5 +1,7 @@
 use super::connection_kind::{ConnectionKind, target};
-use rustterm::config::{AuthMethod, Connection, ElasticsearchAuth, RedisConfig, RedisTopology};
+use rustterm::config::{
+    AuthMethod, Connection, ElasticsearchAuth, PveAuth, RedisConfig, RedisTopology,
+};
 use rustterm::i18n::{messages as key, tr};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +40,15 @@ pub(super) fn credential(connection: &Connection) -> Option<CredentialField> {
             },
             ElasticsearchAuth::None => return None,
         },
+        Connection::Pve(pve) => match &pve.auth {
+            PveAuth::Password(_) => password(key::WORKSPACE_PASSWORD),
+            PveAuth::ApiToken(_) => CredentialField {
+                label: key::PVE_TOKEN_SECRET,
+                hint: None,
+                remember_label: key::WORKSPACE_AUTH_REMEMBER_API_KEY,
+                change_label: key::WORKSPACE_AUTH_USE_OTHER_API_KEY,
+            },
+        },
         Connection::Redis(_) => password(key::REDIS_REDIS_PASSWORD),
         Connection::Rdp(_) => password(key::RDP_RDP_PASSWORD),
         Connection::ClickHouse(_) | Connection::Mysql(_) | Connection::Postgres(_) => {
@@ -50,6 +61,10 @@ pub(super) fn credential(connection: &Connection) -> Option<CredentialField> {
 pub(super) fn identity(connection: &Connection) -> String {
     let protocol = ConnectionKind::of(connection).label();
     let address = match connection {
+        Connection::Pve(pve) => match pve.url() {
+            Ok(endpoint) => endpoint.to_string(),
+            Err(_) => return protocol.to_owned(),
+        },
         Connection::Elasticsearch(es) => match es.url() {
             Ok(endpoint) => endpoint.to_string(),
             Err(_) => return protocol.to_owned(),
@@ -76,6 +91,7 @@ pub(super) fn identity(connection: &Connection) -> String {
         Connection::Elasticsearch(es) if es.auth == ElasticsearchAuth::Basic => {
             format!("{} · {address}", es.username)
         }
+        Connection::Pve(pve) => format!("{} · {address}", pve.auth.identity()),
         Connection::Redis(redis) => redis_identity(redis, &address),
         Connection::Elasticsearch(_)
         | Connection::Telnet(_)
@@ -168,6 +184,33 @@ mod tests {
         ] {
             assert!(credential(&connection).is_none());
         }
+    }
+
+    #[test]
+    fn proxmox_prompts_for_the_selected_identity_and_secret_kind() {
+        let profile = |field: &str| {
+            toml::from_str::<Connection>(&format!(
+                "type='pve'\n[options]\nendpoint='https://cluster.example:8006'\n{field}"
+            ))
+            .unwrap()
+        };
+        let account = profile("username='operator@pam'");
+        let field = credential(&account).unwrap();
+        assert_eq!(field.label, key::WORKSPACE_PASSWORD);
+        assert_eq!(field.remember_label, key::WORKSPACE_AUTH_REMEMBER_PASSWORD);
+        assert_eq!(field.change_label, key::WORKSPACE_AUTH_USE_OTHER_PASSWORD);
+        assert_eq!(
+            identity(&account),
+            "Proxmox VE · operator@pam · https://cluster.example:8006/"
+        );
+        let token = profile("token_id='operator@pam!desktop'");
+        let field = credential(&token).unwrap();
+        assert_eq!(field.label, key::PVE_TOKEN_SECRET);
+        assert_eq!(field.remember_label, key::WORKSPACE_AUTH_REMEMBER_API_KEY);
+        assert_eq!(
+            identity(&token),
+            "Proxmox VE · operator@pam!desktop · https://cluster.example:8006/"
+        );
     }
 
     #[test]
