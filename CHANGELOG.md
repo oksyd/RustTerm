@@ -1,3 +1,8 @@
+## [0.1.31] - 2026-12-07
+
+### 🐛 Bug Fixes
+
+- Ci
 ## [0.1.30] - 2026-12-07
 
 ### 🚀 Features
@@ -8,6 +13,10 @@
 ### 🐛 Bug Fixes
 
 - *(rdp)* Accept logon info lengths that exclude padding
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.30
 ## [0.1.29] - 2026-12-06
 
 ### ⚙️ Miscellaneous Tasks
