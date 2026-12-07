@@ -2,6 +2,7 @@ use super::*;
 use std::net::{Ipv4Addr, TcpListener};
 use std::time::Instant;
 
+#[cfg(not(windows))]
 pub(super) fn file_offer(revision: u64, offer_id: u64) -> RdpEvent {
     let size = (7 << 30) + 123;
     RdpEvent::RemoteFilesAvailable {

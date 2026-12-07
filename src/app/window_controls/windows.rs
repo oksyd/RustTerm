@@ -12,6 +12,11 @@ use windows_sys::Win32::{
 };
 
 pub(in crate::app) fn native_handle(window: &Window) -> Option<HWND> {
+    // GPUI's TestWindow panics if asked for a raw handle. Native Win32 tests
+    // create their own HWND and pass it directly to the corresponding hook.
+    if cfg!(test) {
+        return None;
+    }
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
     else {
         return None;

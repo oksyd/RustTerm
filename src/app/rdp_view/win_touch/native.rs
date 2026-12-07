@@ -5,8 +5,8 @@ use super::{
     pen::{NativePen, PenRoute},
 };
 mod stylus;
+use crate::app::window_controls::native_handle;
 use gpui::Window;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -52,12 +52,9 @@ impl TouchHook {
         send: impl Fn(Instant, &[NativeTouch]) -> bool + 'static,
         send_pen: impl Fn(NativePen, bool) -> bool + 'static,
     ) -> Option<Self> {
-        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
-        else {
-            return None;
-        };
+        let hwnd = native_handle(window)?;
         // SAFETY: GPUI owns this live HWND on our UI thread.
-        unsafe { Self::from_handle(handle.hwnd.get() as HWND, hit, send, send_pen) }
+        unsafe { Self::from_handle(hwnd, hit, send, send_pen) }
     }
 
     unsafe fn from_handle(

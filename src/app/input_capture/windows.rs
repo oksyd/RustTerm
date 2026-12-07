@@ -376,9 +376,9 @@ impl State {
 mod native {
     use super::{State, physical_scancode};
     use crate::app::interaction::PromptGate;
+    use crate::app::window_controls::native_handle;
     use anyhow::{Context as _, Result, ensure};
     use gpui::Window;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use rustterm::{
         i18n::{Message, messages as key},
         rdp::RdpSender,
@@ -522,11 +522,7 @@ mod native {
         ) -> Result<Self> {
             let unavailable =
                 || Message::new(key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL);
-            let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)?.as_raw()
-            else {
-                anyhow::bail!(unavailable());
-            };
-            let hwnd = handle.hwnd.get() as usize;
+            let hwnd = native_handle(window).with_context(unavailable)? as usize;
             // SAFETY: the HWND is only compared with the live GPUI window's handle.
             ensure!(
                 !prompts.is_blocked()

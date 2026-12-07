@@ -49,7 +49,7 @@ mod wayland_span;
 #[cfg(any(windows, test))]
 mod win_touch;
 use switcher::DesktopSession;
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 mod test_support;
 
 pub struct RdpLaunch {

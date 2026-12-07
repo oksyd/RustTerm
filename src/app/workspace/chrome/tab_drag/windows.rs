@@ -7,15 +7,8 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, WindowFromPoint},
 };
 
-pub(super) fn handle(_window: &Window) -> usize {
-    #[cfg(not(test))]
-    {
-        crate::app::window_controls::native_handle(_window).unwrap_or_default() as usize
-    }
-    #[cfg(test)]
-    {
-        0
-    } // GPUI test windows have no HWND.
+pub(super) fn handle(window: &Window) -> usize {
+    crate::app::window_controls::native_handle(window).unwrap_or_default() as usize
 }
 
 pub(super) fn target(

@@ -1,8 +1,8 @@
 //! A window-scoped native cursor. Windows moves it without repainting GPUI.
 use super::{Geometry, Image};
-use anyhow::{Result, bail, ensure};
+use crate::app::window_controls::native_handle;
+use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{Bounds, Pixels, Window, point, px};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::{Cell, RefCell},
     ptr,
@@ -41,12 +41,9 @@ struct State {
 
 impl Cursor {
     pub fn new(window: &Window) -> Result<Self> {
-        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)?.as_raw()
-        else {
-            bail!("cursor window is not Win32");
-        };
+        let hwnd = native_handle(window).context("native cursor requires a Win32 window")?;
         // SAFETY: GPUI provides its live HWND on the owning UI thread.
-        unsafe { Self::from_handle(handle.hwnd.get() as HWND) }
+        unsafe { Self::from_handle(hwnd) }
     }
 
     unsafe fn from_handle(window: HWND) -> Result<Self> {

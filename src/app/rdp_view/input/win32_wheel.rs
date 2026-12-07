@@ -51,8 +51,8 @@ pub(super) fn dispatch<T>(
 
 #[cfg(windows)]
 mod native {
+    use crate::app::window_controls::native_handle;
     use gpui::Window;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::{
@@ -65,10 +65,7 @@ mod native {
     };
 
     pub(in crate::app::rdp_view::input) fn hwnd(window: &Window) -> Option<usize> {
-        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as usize),
-            _ => None,
-        }
+        native_handle(window).map(|hwnd| hwnd as usize)
     }
 
     pub(in crate::app::rdp_view) fn install(window: &Window) {
