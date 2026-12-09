@@ -105,6 +105,113 @@ async fn terminal_paste_preserves_shift_for_local_and_remote_clipboards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pasting_a_single_image_file_offers_pixels_and_the_original_file_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clipboard-image");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 1, image::Rgba([0, 45, 230, 128]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    std::fs::write(&path, &png).unwrap();
+
+    let fixture = include_bytes!("../../../../crates/rustrdp/examples/fixtures/server.rdp");
+    let mut session = crate::rdp::input_worker::fixture_with_clipboard(fixture, true).0;
+    for (kind, flags, body) in [
+        (
+            7u16,
+            0u16,
+            &[1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, 6, 0, 0, 0][..],
+        ),
+        (1, 0, &[][..]),
+        (3, 1, &[][..]),
+    ] {
+        let mut pdu = kind.to_le_bytes().to_vec();
+        pdu.extend(flags.to_le_bytes());
+        pdu.extend((body.len() as u32).to_le_bytes());
+        pdu.extend(body);
+        session
+            .process(&channel_fragment(1004, pdu.len() as u32, 3, &pdu))
+            .unwrap();
+    }
+    let (socket, peer) = tokio::io::duplex(65536);
+    let mut peer = Framed::new(peer);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (frames, _) = watch::channel(None);
+    let (_, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let mut connection = ready(session, socket);
+    connection.config.clipboard_files = true;
+    let mut worker = Worker::start(connection, &mut commands, frontend)
+        .await
+        .unwrap();
+    let command = RdpCommand::Clipboard {
+        revision: 1,
+        action: RdpClipboardAction::PasteFiles(vec![path].into(), RdpPasteShortcut::CtrlV),
+    };
+    let queued = QueuedCommand::new(command, Some(CancellationToken::new()));
+    assert!(matches!(
+        worker.command(queued, Some(1)).await.unwrap(),
+        Step::Skip
+    ));
+    let prepared = worker.clipboard.files.next().await;
+    let Step::Outputs(offer) = worker.file_completed(prepared).await.unwrap() else {
+        panic!("expected a local clipboard offer");
+    };
+    worker.output(offer, None, Some(1), false).await.unwrap();
+    let formats = timeout(Duration::from_secs(2), peer.read_pdu())
+        .await
+        .unwrap()
+        .unwrap();
+    let format_id = |name: &str| {
+        let name: Vec<u8> = name
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let offset = formats
+            .windows(name.len())
+            .position(|value| value == name)?;
+        Some(u32::from_le_bytes(
+            formats
+                .get(offset.checked_sub(4)?..offset)?
+                .try_into()
+                .ok()?,
+        ))
+    };
+    assert!(format_id("FileGroupDescriptorW").is_some());
+    let png_id = format_id("PNG").expect("Chrome must also be offered the image");
+    assert!(
+        formats.windows(6).any(|bytes| bytes == [17, 0, 0, 0, 0, 0]),
+        "expected CF_DIBV5"
+    );
+    worker.clipboard_packet(3, 1, &[]).await;
+    let paste = timeout(Duration::from_secs(2), peer.read_pdu())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(worker.session.input(Input::Paste).unwrap().as_slice(),
+        [Event::Send(packet)] if packet[..] == paste[..])
+    );
+    worker.clipboard_packet(4, 0, &png_id.to_le_bytes()).await;
+    let data = timeout(Duration::from_secs(2), peer.read_pdu())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(data.ends_with(&png));
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_file_stream_requests_only_the_read_ranges_in_a_seven_gib_offer() {
     exercise_large_file_offer(false).await;
 }

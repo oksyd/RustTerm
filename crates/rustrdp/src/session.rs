@@ -706,6 +706,11 @@ impl Session {
         self.is_active() && self.channels.clipboard_ready()
     }
 
+    /// Whether the open clipboard channel is ready and both peers enabled file streaming.
+    pub fn clipboard_file_streams_available(&self) -> bool {
+        !matches!(self.state, State::Closed) && self.channels.clipboard_file_streams_available()
+    }
+
     /// Publish caller-supplied clipboard representations without accessing the OS.
     pub fn set_clipboard_content(&mut self, content: ClipboardContent) -> Result<Vec<Event>> {
         self.channel_operation(|channels| channels.set_clipboard_content(content))
@@ -718,7 +723,19 @@ impl Session {
         offer_id: u64,
         files: Vec<ClipboardFile>,
     ) -> Result<Vec<Event>> {
-        self.channel_operation(|channels| channels.set_clipboard_files(offer_id, files))
+        self.set_clipboard_files_with_content(offer_id, files, ClipboardContent::default())
+    }
+
+    /// Publish files and alternative representations of the same selection in one format list.
+    /// For an image file, the peer can request either its file contents or clipboard image data.
+    /// File ranges retain the lifetime described by [`Self::set_clipboard_files`].
+    pub fn set_clipboard_files_with_content(
+        &mut self,
+        offer_id: u64,
+        files: Vec<ClipboardFile>,
+        content: ClipboardContent,
+    ) -> Result<Vec<Event>> {
+        self.channel_operation(|channels| channels.set_clipboard_files(offer_id, files, content))
     }
 
     /// Answer a file range request, or send failure with `None`.

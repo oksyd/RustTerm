@@ -600,7 +600,9 @@ mod linux {
                 incr: atom(b"INCR")?,
                 formats: super::super::MIME_TYPES
                     .into_iter()
-                    .chain(super::super::CONTENT_MIME_TYPES)
+                    .chain(super::super::RICH_TEXT_MIME_TYPES)
+                    .chain(super::super::TEXT_MIME_TYPES)
+                    .chain(["image/png"])
                     .map(|mime| atom(mime.as_bytes()).map(|id| (mime, id)))
                     .collect::<Result<_>>()?,
             };

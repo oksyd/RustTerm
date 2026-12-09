@@ -64,6 +64,30 @@ impl OpenFiles {
         self.sources.len()
     }
 
+    /// Offer both the original file stream and pixels for a single supported image.
+    pub(super) fn clipboard_image(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<rustrdp::ClipboardContent>> {
+        check_cancelled(cancel)?;
+        let [source] = self.sources.as_slice() else {
+            return Ok(None);
+        };
+        if source.description.directory
+            || source.stamp.size > super::MAX_CLIPBOARD_CONTENT_BYTES as u64
+        {
+            return Ok(None);
+        }
+        let size = source.stamp.size as usize;
+        let header = source.read_range(0, size.min(16), cancel)?;
+        if super::clipboard_image::supported_format(&header).is_none() {
+            return Ok(None);
+        }
+        let image = super::clipboard_content_from_image(source.read_range(0, size, cancel)?);
+        check_cancelled(cancel)?;
+        Ok(image)
+    }
+
     /// Read from the retained file descriptor, never by reopening a clipboard path.
     pub(super) fn read(
         &self,
@@ -75,31 +99,10 @@ impl OpenFiles {
             .sources
             .get(request.index as usize)
             .ok_or(RdpError::FileUnavailable)?;
-        let file = source.file.as_ref().ok_or(RdpError::FileUnavailable)?;
-        if request.length > MAX_CLIPBOARD_FILE_CHUNK
-            || request
-                .offset
-                .checked_add(u64::from(request.length))
-                .is_none_or(|end| end > source.stamp.size)
-        {
+        if request.length > MAX_CLIPBOARD_FILE_CHUNK {
             return Err(RdpError::FileUnavailable);
         }
-        source.verify()?;
-        let mut data = vec![0; request.length as usize];
-        let mut copied = 0;
-        while copied < data.len() {
-            check_cancelled(cancel)?;
-            let end = data.len().min(copied + READ_CHUNK);
-            match platform::read_at(file, &mut data[copied..end], request.offset + copied as u64) {
-                Ok(0) => return Err(RdpError::FileChanged),
-                Ok(count) => copied += count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(RdpError::FileUnavailable),
-            }
-        }
-        source.verify()?;
-        check_cancelled(cancel)?;
-        Ok(data)
+        source.read_range(request.offset, request.length as usize, cancel)
     }
 }
 
@@ -170,6 +173,37 @@ fn collect(
 }
 
 impl Source {
+    fn read_range(
+        &self,
+        offset: u64,
+        length: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let file = self.file.as_ref().ok_or(RdpError::FileUnavailable)?;
+        if offset
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.stamp.size)
+        {
+            return Err(RdpError::FileUnavailable);
+        }
+        self.verify()?;
+        let mut data = vec![0; length];
+        let mut copied = 0;
+        while copied < data.len() {
+            check_cancelled(cancel)?;
+            let end = data.len().min(copied + READ_CHUNK);
+            match platform::read_at(file, &mut data[copied..end], offset + copied as u64) {
+                Ok(0) => return Err(RdpError::FileChanged),
+                Ok(count) => copied += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(RdpError::FileUnavailable),
+            }
+        }
+        self.verify()?;
+        check_cancelled(cancel)?;
+        Ok(data)
+    }
+
     fn verify(&self) -> Result<()> {
         let metadata = self
             .file
@@ -214,6 +248,72 @@ mod tests {
             index,
             offset,
             length,
+        }
+    }
+
+    #[test]
+    fn copying_one_image_file_offers_browser_pixels_and_the_original_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = image::RgbImage::from_pixel(2, 3, image::Rgb([23, 85, 142]));
+        let cancel = CancellationToken::new();
+        // Clipboard owners may supply an extensionless temporary file.
+        let path = directory.path().join("selection");
+        for format in [
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+            image::ImageFormat::Bmp,
+        ] {
+            image.save_with_format(&path, format).unwrap();
+            let original = fs::read(&path).unwrap();
+            let files = OpenFiles::open(vec![path.clone()], cancel.clone()).unwrap();
+            let expected = image::load_from_memory(&original).unwrap().to_rgba8();
+            let image = files
+                .clipboard_image(&cancel)
+                .unwrap()
+                .expect("clipboard image");
+            let dib = image.dib.unwrap();
+            assert_eq!(&dib[0..4], &124u32.to_le_bytes());
+            assert_eq!(
+                &dib[124..128],
+                &[
+                    expected[(0, 0)][2],
+                    expected[(0, 0)][1],
+                    expected[(0, 0)][0],
+                    255
+                ]
+            );
+            let png = image.png.expect("browser PNG");
+            assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+            assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), expected);
+            assert_eq!(
+                files
+                    .read(&request(0, 0, original.len() as u32), &cancel)
+                    .unwrap(),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn copying_multiple_files_or_nonimages_keeps_an_ordinary_file_offer() {
+        let directory = tempfile::tempdir().unwrap();
+        let picture = directory.path().join("picture.png");
+        let broken = directory.path().join("partial.png");
+        let document = directory.path().join("document");
+        image::RgbaImage::new(1, 1).save(&picture).unwrap();
+        fs::write(&broken, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&document, b"plain text").unwrap();
+        let cancel = CancellationToken::new();
+        for paths in [
+            vec![broken.clone()],
+            vec![document],
+            vec![picture, broken],
+            vec![directory.path().to_owned()],
+        ] {
+            let files = OpenFiles::open(paths, cancel.clone()).unwrap();
+            assert!(files.clipboard_image(&cancel).unwrap().is_none());
+            assert!(files.file_count() > 0);
         }
     }
 
@@ -329,6 +429,10 @@ mod tests {
         let sources = OpenFiles::open(vec![path.clone()], CancellationToken::new()).unwrap();
         fs::write(&path, b"1").unwrap();
         assert_eq!(
+            sources.clipboard_image(&CancellationToken::new()),
+            Err(RdpError::FileChanged)
+        );
+        assert_eq!(
             sources.read(&request(0, 0, 4), &CancellationToken::new()),
             Err(RdpError::FileChanged)
         );
@@ -391,6 +495,10 @@ mod tests {
         let path = directory.path().join("file");
         fs::write(&path, [0; 128]).unwrap();
         let sources = OpenFiles::open(vec![path], CancellationToken::new()).unwrap();
+        assert_eq!(
+            sources.clipboard_image(&cancel),
+            Err(RdpError::FileCancelled)
+        );
         assert_eq!(
             sources.read(&request(0, 0, 128), &cancel),
             Err(RdpError::FileCancelled)

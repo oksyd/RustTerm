@@ -7,29 +7,25 @@ pub(super) mod export;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub(super) use content::from_mime;
+use rustterm::rdp::clipboard_content_from_image;
 
 pub(super) enum SelectionData {
     #[cfg(any(target_os = "linux", windows))]
-    Files(Vec<PathBuf>),
+    Files(rustterm::rdp::RdpClipboardFiles),
     Content(rustrdp::ClipboardContent),
 }
 
+#[cfg(target_os = "linux")]
+const IMAGE_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/bmp"];
+#[cfg(target_os = "linux")]
+const RICH_TEXT_MIME_TYPES: [&str; 3] = ["text/html", "text/rtf", "application/rtf"];
 #[cfg(any(not(windows), test))]
-pub(super) const CONTENT_MIME_TYPES: [&str; 7] = [
-    "text/html",
-    "text/rtf",
-    "application/rtf",
-    "image/png",
-    "text/plain;charset=utf-8",
-    "UTF8_STRING",
-    "text/plain",
-];
+const TEXT_MIME_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 const MAX_CONTENT_BYTES: usize = rustterm::rdp::MAX_CLIPBOARD_CONTENT_BYTES;
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::HashSet;
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", test))]
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -588,37 +584,26 @@ mod x11 {
                 .value32()
                 .context("invalid target list")?
                 .collect::<HashSet<_>>();
-            for mime in MIME_TYPES.into_iter().filter(|_| files) {
-                let target = self
-                    .connection
-                    .intern_atom(false, mime.as_bytes())?
-                    .reply()?
-                    .atom;
-                if !targets.contains(&target) {
-                    continue;
-                }
-                let reply = self.request(target, target, 8)?.ok_or(ReadError::Changed)?;
-                if reply.type_ != target || reply.format != 8 {
-                    return Err(ReadError::Invalid.into());
-                }
-                self.verify_owner(owner)?;
-                return parse(mime, &reply.value)
-                    .map(SelectionData::Files)
-                    .map(Some)
-                    .map_err(Into::into);
-            }
-            let mut representations = Vec::new();
+            self.verify_owner(owner)?;
             let mut total = 0usize;
-            for mime in CONTENT_MIME_TYPES {
+            let fetch = |mime: &str| -> Result<Option<Vec<u8>>> {
                 let target = self
                     .connection
                     .intern_atom(false, mime.as_bytes())?
                     .reply()?
                     .atom;
                 if !targets.contains(&target) {
-                    continue;
+                    return Ok(None);
                 }
-                let reply = self.request(target, target, 8)?.ok_or(ReadError::Changed)?;
+                let reply = self.request(target, target, 8);
+                // Validate each native snapshot before any CPU-bound image processing.
+                self.verify_owner(owner)?;
+                let Some(reply) = reply? else {
+                    if IMAGE_MIME_TYPES.contains(&mime) {
+                        return Ok(None);
+                    }
+                    return Err(ReadError::Changed.into());
+                };
                 if reply.type_ != target || reply.format != 8 {
                     return Err(ReadError::Invalid.into());
                 }
@@ -626,11 +611,9 @@ mod x11 {
                 if total > MAX_CONTENT_BYTES {
                     return Err(ReadError::TooLarge.into());
                 }
-                representations.push((mime, reply.value));
-            }
-            self.verify_owner(owner)?;
-            let content = from_mime(representations)?;
-            Ok((!content.is_empty()).then_some(SelectionData::Content(content)))
+                Ok(Some(reply.value))
+            };
+            read_selection(files, fetch)
         }
 
         fn verify_owner(&self, owner: u32) -> Result<()> {
@@ -653,6 +636,75 @@ mod x11 {
             }
             Ok(())
         }
+    }
+
+    fn read_image(
+        fetch: &mut impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Option<rustrdp::ClipboardContent>> {
+        let mut error = None;
+        for mime in IMAGE_MIME_TYPES {
+            if let Some(bytes) = fetch(mime)? {
+                if let Some(image) = clipboard_content_from_image(bytes) {
+                    return Ok(Some(image));
+                }
+                error = Some(ReadError::Invalid);
+            }
+        }
+        match error {
+            Some(error) => Err(error.into()),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn read_selection(
+        files: bool,
+        mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Option<SelectionData>> {
+        for mime in MIME_TYPES.into_iter().filter(|_| files) {
+            let Some(bytes) = fetch(mime)? else { continue };
+            match parse(mime, &bytes) {
+                Ok(paths) => {
+                    let mut selection = rustterm::rdp::RdpClipboardFiles::from(paths);
+                    if selection.paths.len() == 1 {
+                        selection.image = match read_image(&mut fetch) {
+                            Ok(image) => image.map(Box::new),
+                            // A broken optional representation must not discard a file.
+                            Err(e)
+                                if matches!(
+                                    e.downcast_ref::<ReadError>(),
+                                    Some(ReadError::Invalid | ReadError::TooLarge)
+                                ) =>
+                            {
+                                None
+                            }
+                            Err(e) => return Err(e),
+                        };
+                    }
+                    return Ok(Some(SelectionData::Files(selection)));
+                }
+                Err(ReadError::Nonlocal) if mime == "text/uri-list" => {
+                    // A browser can attach the source URL to the pixels it copied.
+                    // Consume only the clipboard's image; never open that URL.
+                    let image = read_image(&mut fetch)?.ok_or(ReadError::Nonlocal)?;
+                    return Ok(Some(SelectionData::Content(image)));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut content = rustrdp::ClipboardContent::default();
+        for mime in RICH_TEXT_MIME_TYPES.into_iter().chain(TEXT_MIME_TYPES) {
+            if let Some(bytes) = fetch(mime)? {
+                content::add_text_format(&mut content, mime, bytes)?;
+            }
+        }
+        if let Some(image) = read_image(&mut fetch)? {
+            content.png = image.png;
+            content.dib = image.dib;
+        }
+        if content.len() > MAX_CONTENT_BYTES {
+            return Err(ReadError::TooLarge.into());
+        }
+        Ok((!content.is_empty()).then_some(SelectionData::Content(content)))
     }
 
     pub(super) fn read(
@@ -688,6 +740,44 @@ impl std::error::Error for ReadError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_lists_keep_their_copy_semantics_when_an_image_is_also_offered() {
+        for names in ["cut\nfile:///a", "copy\nfile:///a\nfile:///b"] {
+            let selection = x11::read_selection(true, |mime| {
+                assert_eq!(
+                    mime, MIME_TYPES[0],
+                    "do not request pixels for a cut or multiple files"
+                );
+                Ok(Some(names.as_bytes().into()))
+            });
+            if names.starts_with("cut") {
+                assert_eq!(
+                    selection.err().unwrap().downcast_ref::<ReadError>(),
+                    Some(&ReadError::Cut)
+                );
+            } else {
+                let Some(SelectionData::Files(files)) = selection.unwrap() else {
+                    panic!("lost multiple files");
+                };
+                assert_eq!(files.paths, [PathBuf::from("/a"), PathBuf::from("/b")]);
+                assert!(files.image.is_none());
+            }
+        }
+        let Some(SelectionData::Files(files)) = x11::read_selection(true, |mime| {
+            Ok(match mime {
+                "text/uri-list" => Some(b"file:///a".to_vec()),
+                "image/png" => Some(b"invalid image".to_vec()),
+                _ => None,
+            })
+        })
+        .unwrap() else {
+            panic!("lost file when optional image is invalid")
+        };
+        assert_eq!(files.paths, [PathBuf::from("/a")]);
+        assert!(files.image.is_none());
+    }
 
     #[test]
     fn parses_escaped_local_files_and_preserves_order() {

@@ -1,8 +1,8 @@
 //! Bounded background file work; the protocol driver remains responsive during disk I/O.
 
-use super::{RdpError, RdpEvent, Result, files::OpenFiles};
-use rustrdp::ClipboardFileRequest;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use super::{RdpClipboardFiles, RdpError, RdpEvent, Result, files::OpenFiles};
+use rustrdp::{ClipboardContent, ClipboardFileRequest};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -11,12 +11,66 @@ const MAX_JOBS: usize = 16;
 pub(super) enum Completed {
     Prepared {
         revision: u64,
-        result: Result<Arc<OpenFiles>>,
+        result: Result<Prepared>,
     },
     Read {
         request: ClipboardFileRequest,
         result: Result<Vec<u8>>,
     },
+}
+
+pub(super) enum Prepared {
+    Files {
+        sources: Arc<OpenFiles>,
+        image: ClipboardContent,
+    },
+    Image(ClipboardContent),
+}
+
+impl Prepared {
+    fn open(selection: RdpClipboardFiles, cancel: CancellationToken) -> Result<Self> {
+        let image = selection.image.map(|content| *content);
+        let sources = match OpenFiles::open(selection.paths, cancel.clone()) {
+            Ok(sources) => sources,
+            Err(error) => {
+                // A clipboard owner may offer pixels even after its temporary file is gone.
+                return match image {
+                    Some(image) if !cancel.is_cancelled() => Ok(Self::Image(image)),
+                    _ => Err(error),
+                };
+            }
+        };
+        let image = match image {
+            Some(image) => Some(image),
+            None => sources.clipboard_image(&cancel)?,
+        };
+        Ok(Self::Files {
+            sources: Arc::new(sources),
+            image: image.unwrap_or_default(),
+        })
+    }
+
+    pub fn publish(
+        self,
+        session: &mut rustrdp::Session,
+        revision: u64,
+    ) -> rustrdp::Result<(Vec<rustrdp::Event>, Option<Arc<OpenFiles>>)> {
+        match self {
+            Self::Files { sources, image }
+                if session.clipboard_file_streams_available() || image.is_empty() =>
+            {
+                let events = session.set_clipboard_files_with_content(
+                    revision,
+                    sources.descriptions(),
+                    image,
+                )?;
+                Ok((events, Some(sources)))
+            }
+            Self::Files { image, .. } | Self::Image(image) => {
+                Ok((session.set_clipboard_content(image)?, None))
+            }
+        }
+    }
 }
 
 struct Offer {
@@ -58,7 +112,7 @@ impl Transfers {
         }
     }
 
-    pub fn prepare(&mut self, revision: u64, paths: Vec<PathBuf>) -> Result<()> {
+    pub fn prepare(&mut self, revision: u64, selection: RdpClipboardFiles) -> Result<()> {
         self.cancel_preparation();
         if self.jobs.len() >= MAX_JOBS {
             return Err(RdpError::FileUnavailable);
@@ -67,7 +121,7 @@ impl Transfers {
         self.preparing = Some(cancel.clone());
         self.jobs.spawn_blocking(move || Completed::Prepared {
             revision,
-            result: OpenFiles::open(paths, cancel).map(Arc::new),
+            result: Prepared::open(selection, cancel),
         });
         Ok(())
     }
@@ -189,6 +243,43 @@ mod tests {
         let path = directory.path().join("file");
         std::fs::write(&path, b"123456789").unwrap();
         Arc::new(OpenFiles::open(vec![path], CancellationToken::new()).unwrap())
+    }
+
+    #[test]
+    fn clipboard_owner_pixels_remain_available_after_its_temporary_file_disappears() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo");
+        let mut pixels = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1)
+            .write_to(&mut pixels, image::ImageFormat::Png)
+            .unwrap();
+        let image = super::super::clipboard_content_from_image(pixels.into_inner()).unwrap();
+        let selection = || RdpClipboardFiles {
+            paths: vec![path.clone()],
+            image: Some(Box::new(image.clone())),
+        };
+        let cancel = CancellationToken::new();
+        std::fs::write(&path, b"original file bytes").unwrap();
+        let Prepared::Files {
+            sources,
+            image: supplied,
+        } = Prepared::open(selection(), cancel.clone()).unwrap()
+        else {
+            panic!("expected both formats");
+        };
+        assert_eq!(supplied, image);
+        assert_eq!(sources.file_count(), 1);
+        drop(sources);
+        std::fs::remove_file(&path).unwrap();
+        let Prepared::Image(supplied) = Prepared::open(selection(), cancel.clone()).unwrap() else {
+            panic!("expected the owner's image");
+        };
+        assert_eq!(supplied, image);
+        cancel.cancel();
+        assert!(matches!(
+            Prepared::open(selection(), cancel),
+            Err(RdpError::FileCancelled)
+        ));
     }
 
     #[test]

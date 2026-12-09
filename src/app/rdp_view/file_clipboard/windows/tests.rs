@@ -140,13 +140,13 @@ fn explorer_files_are_offered_only_when_local_file_sharing_is_enabled() {
         super::super::read(cancel.clone(), false, before),
         Ok((None, _))
     ));
-    let (Some(SelectionData::Files(paths)), sequence) =
+    let (Some(SelectionData::Files(files)), sequence) =
         super::super::read(cancel.clone(), true, before).unwrap()
     else {
         panic!("Explorer selection was lost");
     };
     assert_eq!(
-        paths,
+        files.paths,
         [
             PathBuf::from(r"C:\Team Files\报告.txt"),
             PathBuf::from(r"C:\Team Files\images")
@@ -282,7 +282,7 @@ fn windows_bitmaps_and_png_become_browser_paste_images() {
     dib[12..14].copy_from_slice(&1u16.to_le_bytes());
     dib[14..16].copy_from_slice(&24u16.to_le_bytes());
     dib.extend_from_slice(&[255, 0, 0, 0, 0, 0, 255, 0]); // BGR, bottom-up, padded rows
-    let dib_v5 = super::super::content::from_mime(vec![("image/png", png.clone())])
+    let dib_v5 = super::super::content::from_png(png.clone())
         .unwrap()
         .dib
         .unwrap();

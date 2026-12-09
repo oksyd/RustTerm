@@ -10,6 +10,7 @@ mod audio;
 #[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported/audio.rs"]
 mod audio;
+mod clipboard_image;
 mod commands;
 mod connection_error;
 #[cfg(any(target_os = "linux", windows))]
@@ -39,6 +40,9 @@ mod transport;
 #[cfg(any(windows, test))]
 mod video;
 
+pub use clipboard_image::{
+    MAX_CLIPBOARD_IMAGE_PIXELS, clipboard_content_from_image, clipboard_dib_from_rgba,
+};
 pub use connection_error::{ConnectionFailure, ConnectionStage};
 
 use crate::config::{RdpConfig, Secret};
@@ -539,14 +543,27 @@ impl RdpPasteShortcut {
 }
 
 #[derive(Debug)]
+pub struct RdpClipboardFiles {
+    pub paths: Vec<std::path::PathBuf>,
+    /// Image representations supplied by the owner of a single-file selection.
+    pub image: Option<Box<rustrdp::ClipboardContent>>,
+}
+
+impl From<Vec<std::path::PathBuf>> for RdpClipboardFiles {
+    fn from(paths: Vec<std::path::PathBuf>) -> Self {
+        Self { paths, image: None }
+    }
+}
+
+#[derive(Debug)]
 pub enum RdpClipboardAction {
     SendText(String),
     SendContent(rustrdp::ClipboardContent),
     PasteContent(rustrdp::ClipboardContent, RdpPasteShortcut),
     /// Publish local text and paste after the server confirms its availability.
     PasteText(String, RdpPasteShortcut),
-    SendFiles(Vec<std::path::PathBuf>),
-    PasteFiles(Vec<std::path::PathBuf>, RdpPasteShortcut),
+    SendFiles(RdpClipboardFiles),
+    PasteFiles(RdpClipboardFiles, RdpPasteShortcut),
     CancelFiles,
     RequestText,
     Cancel,
@@ -886,11 +903,15 @@ impl RdpSender {
             }
             RdpCommand::Clipboard {
                 action:
-                    RdpClipboardAction::SendFiles(paths) | RdpClipboardAction::PasteFiles(paths, _),
+                    RdpClipboardAction::SendFiles(files) | RdpClipboardAction::PasteFiles(files, _),
                 ..
-            } if paths.is_empty()
-                || paths.len() > rustrdp::MAX_CLIPBOARD_FILES
-                || paths
+            } if files.paths.is_empty()
+                || files.paths.len() > rustrdp::MAX_CLIPBOARD_FILES
+                || files.image.as_ref().is_some_and(|image| {
+                    files.paths.len() != 1 || image.len() > MAX_CLIPBOARD_CONTENT_BYTES
+                })
+                || files
+                    .paths
                     .iter()
                     .map(|path| path.as_os_str().len())
                     .sum::<usize>()
@@ -1669,7 +1690,7 @@ mod tests {
             RdpCommand::Clipboard {
                 revision: 1,
                 action: RdpClipboardAction::PasteFiles(
-                    vec!["/tmp/example.txt".into()],
+                    vec!["/tmp/example.txt".into()].into(),
                     RdpPasteShortcut::CtrlV,
                 ),
             },

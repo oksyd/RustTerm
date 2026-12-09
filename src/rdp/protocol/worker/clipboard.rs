@@ -45,6 +45,12 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             _ => Err(RdpError::Runtime),
         }
     }
+    async fn reject_file_offer(&mut self, revision: u64, error: RdpError) -> Result<Step> {
+        self.clipboard.request = None;
+        notify_rejection(error, Some(revision), self.events, &mut self.last_rejection).await?;
+        Ok(Step::Skip)
+    }
+
     pub(super) async fn file_completed(
         &mut self,
         value: Option<std::result::Result<FileCompleted, tokio::task::JoinError>>,
@@ -60,48 +66,29 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 {
                     return Ok(Step::Skip);
                 }
-                match result {
-                    Ok(sources) => match self
-                        .session
-                        .set_clipboard_files(revision, sources.descriptions())
-                    {
-                        Ok(outputs) => {
-                            let event = self.clipboard.files.retain(revision, sources);
-                            self.events
-                                .send(event)
-                                .await
-                                .map_err(|_| RdpError::Disconnected)?;
-                            outputs
-                        }
-                        Err(
-                            error @ (rustrdp::Error::Unsupported(_)
-                            | rustrdp::Error::Limit(_)
-                            | rustrdp::Error::Invalid(_)),
-                        ) => {
-                            self.clipboard.request = None;
-                            notify_rejection(
-                                error,
-                                Some(revision),
-                                self.events,
-                                &mut self.last_rejection,
-                            )
-                            .await?;
-                            return Ok(Step::Skip);
-                        }
-                        Err(error) => return Err(error.into()),
-                    },
-                    Err(error) => {
-                        self.clipboard.request = None;
-                        notify_rejection(
-                            error,
-                            Some(revision),
-                            self.events,
-                            &mut self.last_rejection,
-                        )
-                        .await?;
-                        return Ok(Step::Skip);
+                let prepared = match result {
+                    Ok(prepared) => prepared,
+                    Err(error) => return self.reject_file_offer(revision, error).await,
+                };
+                let (outputs, sources) = match prepared.publish(&mut self.session, revision) {
+                    Ok(offer) => offer,
+                    Err(
+                        error @ (rustrdp::Error::Unsupported(_)
+                        | rustrdp::Error::Limit(_)
+                        | rustrdp::Error::Invalid(_)),
+                    ) => {
+                        return self.reject_file_offer(revision, error.into()).await;
                     }
+                    Err(error) => return Err(error.into()),
+                };
+                if let Some(sources) = sources {
+                    let event = self.clipboard.files.retain(revision, sources);
+                    self.events
+                        .send(event)
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
                 }
+                outputs
             }
             Some(Ok(FileCompleted::Read { request, result })) => {
                 if !self.clipboard.files.contains(request.offer_id) {

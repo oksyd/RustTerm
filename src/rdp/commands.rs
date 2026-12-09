@@ -259,23 +259,31 @@ fn payload_bytes(command: &RdpCommand) -> usize {
             action:
                 RdpClipboardAction::SendContent(content) | RdpClipboardAction::PasteContent(content, _),
             ..
-        } => content
-            .text
-            .as_ref()
-            .map_or(0, String::capacity)
-            .saturating_add(content.html.as_ref().map_or(0, String::capacity))
-            .saturating_add(content.rtf.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(content.png.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(content.dib.as_ref().map_or(0, Vec::capacity)),
+        } => content_capacity(content),
         RdpCommand::Clipboard {
-            action: RdpClipboardAction::SendFiles(paths) | RdpClipboardAction::PasteFiles(paths, _),
+            action: RdpClipboardAction::SendFiles(files) | RdpClipboardAction::PasteFiles(files, _),
             ..
-        } => paths.iter().fold(
-            paths.capacity() * size_of::<std::path::PathBuf>(),
+        } => files.paths.iter().fold(
+            (files.paths.capacity() * size_of::<std::path::PathBuf>()).saturating_add(
+                files.image.as_deref().map_or(0, |image| {
+                    size_of::<rustrdp::ClipboardContent>() + content_capacity(image)
+                }),
+            ),
             |bytes, path| bytes.saturating_add(path.capacity()),
         ),
         _ => 0,
     }
+}
+
+fn content_capacity(content: &rustrdp::ClipboardContent) -> usize {
+    content
+        .text
+        .as_ref()
+        .map_or(0, String::capacity)
+        .saturating_add(content.html.as_ref().map_or(0, String::capacity))
+        .saturating_add(content.rtf.as_ref().map_or(0, Vec::capacity))
+        .saturating_add(content.png.as_ref().map_or(0, Vec::capacity))
+        .saturating_add(content.dib.as_ref().map_or(0, Vec::capacity))
 }
 
 fn coalesce_tail(queue: &mut VecDeque<QueuedCommand>, next: &RdpCommand) -> bool {
@@ -789,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn payload_budget_counts_allocated_text_and_file_paths() {
+    fn payload_budget_counts_allocated_text_file_paths_and_clipboard_images() {
         let (sender, mut receiver) = channel(8, 32);
         let mut text = String::with_capacity(64);
         text.push('a');
@@ -802,15 +810,33 @@ mod tests {
             sender.try_send(
                 queued(RdpCommand::Clipboard {
                     revision: 1,
-                    action: RdpClipboardAction::SendFiles(vec![std::path::PathBuf::with_capacity(
-                        64
-                    )]),
+                    action: RdpClipboardAction::SendFiles(
+                        vec![std::path::PathBuf::with_capacity(64)].into()
+                    ),
                 }),
                 None
             ),
             Err(SendError::Full)
         );
         assert_eq!(receiver.len(), 1);
+        receiver.try_recv().unwrap();
+        let image_file = super::super::RdpClipboardFiles {
+            paths: vec!["x".into()],
+            image: Some(Box::new(rustrdp::ClipboardContent {
+                png: Some(Vec::with_capacity(64)),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(
+            sender.try_send(
+                queued(RdpCommand::Clipboard {
+                    revision: 2,
+                    action: RdpClipboardAction::SendFiles(image_file),
+                }),
+                None,
+            ),
+            Err(SendError::Full)
+        );
     }
 
     #[derive(Default)]

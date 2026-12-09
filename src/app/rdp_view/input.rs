@@ -970,9 +970,9 @@ impl RdpView {
                     }
                     match result {
                         #[cfg(any(target_os = "linux", windows))]
-                        Ok(Some(file_clipboard::SelectionData::Files(paths))) => {
+                        Ok(Some(file_clipboard::SelectionData::Files(files))) => {
                             this.clipboard.pending_paste = None;
-                            this.publish_files(revision, paths, paste, false, cx)
+                            this.publish_files(revision, files, paste, false, cx)
                         }
                         Ok(Some(file_clipboard::SelectionData::Content(content))) => {
                             if content.text.is_none() {
@@ -1124,7 +1124,7 @@ impl RdpView {
     fn publish_files(
         &mut self,
         revision: u64,
-        paths: Vec<std::path::PathBuf>,
+        files: rustterm::rdp::RdpClipboardFiles,
         paste: Option<RdpPasteShortcut>,
         selected: bool,
         cx: &mut Context<Self>,
@@ -1132,14 +1132,14 @@ impl RdpView {
         if self.window_state.is_locked()
             || !self.config.clipboard
             || !self.config.clipboard_files
-            || paths.is_empty()
+            || files.paths.is_empty()
         {
             return;
         }
         let action = if let Some(shortcut) = paste {
-            RdpClipboardAction::PasteFiles(paths, shortcut)
+            RdpClipboardAction::PasteFiles(files, shortcut)
         } else {
-            RdpClipboardAction::SendFiles(paths)
+            RdpClipboardAction::SendFiles(files)
         };
         if self.send(RdpCommand::Clipboard { revision, action }, cx) {
             let local = selected.then(|| self.read_clipboard(cx));
@@ -1176,7 +1176,7 @@ impl RdpView {
                     && let Some(paths) = paths
                     && let Some(revision) = this.begin_clipboard(cx)
                 {
-                    this.publish_files(revision, paths, None, true, cx);
+                    this.publish_files(revision, paths.into(), None, true, cx);
                 }
             });
         })

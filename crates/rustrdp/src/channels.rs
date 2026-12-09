@@ -248,6 +248,10 @@ impl Channels {
         self.clipboard.local_ready()
     }
 
+    pub fn clipboard_file_streams_available(&self) -> bool {
+        self.channel_id(Kind::Clipboard).is_ok() && self.clipboard.file_streams_available()
+    }
+
     pub fn set_clipboard_content(
         &mut self,
         content: ClipboardContent,
@@ -261,9 +265,10 @@ impl Channels {
         &mut self,
         offer_id: u64,
         files: Vec<ClipboardFile>,
+        content: ClipboardContent,
     ) -> Result<Vec<ChannelEvent>> {
         let id = self.channel_id(Kind::Clipboard)?;
-        let actions = self.clipboard.set_files(offer_id, files)?;
+        let actions = self.clipboard.set_files(offer_id, files, content)?;
         self.events(id, actions)
     }
 

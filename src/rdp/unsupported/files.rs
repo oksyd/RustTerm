@@ -12,6 +12,12 @@ impl OpenFiles {
     pub fn file_count(&self) -> usize {
         0
     }
+    pub fn clipboard_image(
+        &self,
+        _: &CancellationToken,
+    ) -> Result<Option<rustrdp::ClipboardContent>> {
+        Ok(None)
+    }
     pub fn read(
         &self,
         _: &rustrdp::ClipboardFileRequest,

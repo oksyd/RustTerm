@@ -75,15 +75,17 @@ pub(super) struct Clipboard {
 enum LocalData {
     Empty,
     Text(Vec<u8>),
-    Content(Vec<Representation>),
-    Files(u64),
+    Formats {
+        file_id: Option<u64>,
+        content: Vec<Representation>,
+    },
 }
 
 impl LocalData {
     fn file_id(&self) -> Option<u64> {
         match self {
-            Self::Files(id) => Some(*id),
-            Self::Empty | Self::Text(_) | Self::Content(_) => None,
+            Self::Formats { file_id, .. } => *file_id,
+            Self::Empty | Self::Text(_) => None,
         }
     }
 }
@@ -319,16 +321,21 @@ impl Clipboard {
                 let response = match (format, self.available()) {
                     // Delayed rendering may precede FORMAT_LIST_RESPONSE.
                     (UNICODE_TEXT, LocalData::Text(text)) => pdu(DATA_RESPONSE, OK, text),
-                    (id, LocalData::Content(formats)) => {
-                        formats.iter().find(|format| format.id == id).map_or_else(
+                    (
+                        FILE_GROUP,
+                        LocalData::Formats {
+                            file_id: Some(id), ..
+                        },
+                    ) => match self.files.get(id) {
+                        Some(files) => pdu(DATA_RESPONSE, OK, &file_descriptors(files)),
+                        None => pdu(DATA_RESPONSE, FAIL, &[]),
+                    },
+                    (id, LocalData::Formats { content, .. }) => {
+                        content.iter().find(|format| format.id == id).map_or_else(
                             || pdu(DATA_RESPONSE, FAIL, &[]),
                             |format| pdu(DATA_RESPONSE, OK, &format.data),
                         )
                     }
-                    (FILE_GROUP, LocalData::Files(id)) => match self.files.get(id) {
-                        Some(files) => pdu(DATA_RESPONSE, OK, &file_descriptors(files)),
-                        None => pdu(DATA_RESPONSE, FAIL, &[]),
-                    },
                     _ => pdu(DATA_RESPONSE, FAIL, &[]),
                 };
                 vec![Action::Send(response)]
@@ -488,12 +495,17 @@ impl Clipboard {
         self.set_local(LocalData::Text(encoded))
     }
 
+    pub(super) fn file_streams_available(&self) -> bool {
+        self.ready && self.files_enabled && self.peer_flags & FILE_STREAMS != 0
+    }
+
     pub(super) fn set_files(
         &mut self,
         offer_id: u64,
         files: Vec<ClipboardFile>,
+        content: ClipboardContent,
     ) -> Result<Vec<Action>> {
-        if !self.ready || !self.files_enabled || self.peer_flags & FILE_STREAMS == 0 {
+        if !self.file_streams_available() {
             return Err(Error::Unsupported(
                 "clipboard file streaming was not negotiated",
             ));
@@ -512,23 +524,17 @@ impl Clipboard {
                 "large clipboard files were not negotiated",
             ));
         }
+        let content = self.encode_content(content)?;
         self.invalidate()?;
         self.last_offer_id = Some(offer_id);
         self.files.insert(offer_id, files);
-        self.pending = Some(LocalData::Files(offer_id));
-        self.remote_unicode = false;
-        self.wanted = None;
-        let mut actions = vec![Action::Event(ChannelEvent::ClipboardUnavailable)];
-        self.release_remote(&mut actions);
-        self.publish_pending(&mut actions);
-        self.release_unused(&mut actions);
-        Ok(actions)
+        Ok(self.queue_local(LocalData::Formats {
+            file_id: Some(offer_id),
+            content,
+        }))
     }
 
     pub(super) fn set_content(&mut self, content: ClipboardContent) -> Result<Vec<Action>> {
-        if content.len() > self.max_message.saturating_sub(8) {
-            return Err(Error::Limit("clipboard content"));
-        }
         if content.html.is_none()
             && content.rtf.is_none()
             && content.png.is_none()
@@ -538,6 +544,18 @@ impl Clipboard {
                 Some(text) => self.set_text(text),
                 None => self.set_local(LocalData::Empty),
             };
+        }
+        let content = self.encode_content(content)?;
+        self.set_local(LocalData::Formats {
+            file_id: None,
+            content,
+        })
+    }
+
+    fn encode_content(&self, content: ClipboardContent) -> Result<Vec<Representation>> {
+        let limit = self.max_message.saturating_sub(8).min(u32::MAX as usize);
+        if content.len() > limit {
+            return Err(Error::Limit("clipboard content"));
         }
         let mut formats = Vec::new();
         if let Some(text) = content.text {
@@ -598,11 +616,11 @@ impl Clipboard {
             .iter()
             .map(|format| format.data.len())
             .sum::<usize>()
-            > self.max_message.saturating_sub(8)
+            > limit
         {
             return Err(Error::Limit("clipboard encoded content"));
         }
-        self.set_local(LocalData::Content(formats))
+        Ok(formats)
     }
 
     pub(super) fn file_contents(
@@ -769,6 +787,10 @@ impl Clipboard {
             });
         }
         self.invalidate()?;
+        Ok(self.queue_local(data))
+    }
+
+    fn queue_local(&mut self, data: LocalData) -> Vec<Action> {
         self.pending = Some(data);
         self.remote_unicode = false;
         self.wanted = None;
@@ -776,7 +798,7 @@ impl Clipboard {
         self.release_remote(&mut actions);
         self.publish_pending(&mut actions);
         self.release_unused(&mut actions);
-        Ok(actions)
+        actions
     }
 
     fn file_request(&mut self, data: &[u8]) -> Result<Vec<Action>> {
@@ -978,19 +1000,10 @@ impl Clipboard {
                 formats.extend_from_slice(&UNICODE_TEXT.to_le_bytes());
                 formats.resize(if self.long_names { 6 } else { 36 }, 0);
             }
-            LocalData::Files(_) => {
-                formats.extend_from_slice(&FILE_GROUP.to_le_bytes());
-                if self.long_names {
-                    for unit in FILE_GROUP_NAME.encode_utf16().chain(std::iter::once(0)) {
-                        formats.extend_from_slice(&unit.to_le_bytes());
-                    }
-                } else {
-                    flags = 4; // Short names use the protocol's ASCII flag.
-                    formats.extend_from_slice(FILE_GROUP_NAME.as_bytes());
-                    formats.resize(36, 0);
+            LocalData::Formats { file_id, content } => {
+                if file_id.is_some() {
+                    append_format(&mut formats, FILE_GROUP, FILE_GROUP_NAME, self.long_names);
                 }
-            }
-            LocalData::Content(content) => {
                 for format in content {
                     append_format(&mut formats, format.id, format.name, self.long_names);
                 }
@@ -1601,7 +1614,7 @@ mod tests {
             entries
         );
         let mut clipboard = file_clipboard(FILE_STREAMS | HUGE_FILES);
-        clipboard.set_files(1, entries).unwrap();
+        clipboard.set_files(1, entries, Default::default()).unwrap();
         let response = clipboard
             .receive(&file_request(1, 0, 1, 0, 8, None))
             .unwrap();
@@ -2081,25 +2094,33 @@ mod tests {
             panic!("capabilities")
         };
         assert_eq!(&caps[20..24], &LONG_NAMES.to_le_bytes());
-        assert!(disabled.set_files(1, files(3)).is_err());
+        assert!(!disabled.file_streams_available());
+        assert!(disabled.set_files(1, files(3), Default::default()).is_err());
         let mut legacy = file_clipboard(0);
-        assert!(legacy.set_files(1, files(3)).is_err());
+        assert!(!legacy.file_streams_available());
+        assert!(legacy.set_files(1, files(3), Default::default()).is_err());
         let mut ordinary = file_clipboard(FILE_STREAMS | LONG_NAMES);
+        assert!(ordinary.file_streams_available());
         assert!(
             ordinary
-                .set_files(1, files(u64::from(u32::MAX) + 1))
+                .set_files(1, files(u64::from(u32::MAX) + 1), Default::default())
                 .is_err()
         );
-        assert!(ordinary.set_files(1, files(3)).is_ok());
+        assert!(ordinary.set_files(1, files(3), Default::default()).is_ok());
         let mut huge = file_clipboard(FILE_STREAMS | LONG_NAMES | HUGE_FILES);
-        assert!(huge.set_files(1, files(u64::from(u32::MAX) + 1)).is_ok());
+        assert!(
+            huge.set_files(1, files(u64::from(u32::MAX) + 1), Default::default())
+                .is_ok()
+        );
     }
 
     #[test]
     fn file_list_is_unicode_and_available_before_format_ack() {
         let mut clipboard = file_clipboard(FILE_STREAMS | LONG_NAMES | HUGE_FILES);
         let size = (7u64 << 32) + 19;
-        let actions = clipboard.set_files(10, files(size)).unwrap();
+        let actions = clipboard
+            .set_files(10, files(size), Default::default())
+            .unwrap();
         let Action::Send(format) = &actions[1] else {
             panic!("file format")
         };
@@ -2130,10 +2151,96 @@ mod tests {
     }
 
     #[test]
+    fn copied_image_file_offers_bitmap_png_and_file_contents_in_one_format_list() {
+        for names in [0, LONG_NAMES] {
+            let mut clipboard = file_clipboard(FILE_STREAMS | CAN_LOCK | names);
+            let original = vec![ClipboardFile {
+                name: "photo.jpg".into(),
+                size: 3,
+                directory: false,
+            }];
+            let png = b"PNG representation from the image decoder";
+            let mut dib = vec![0; 124 + 4];
+            dib[..4].copy_from_slice(&124u32.to_le_bytes());
+            let content = ClipboardContent {
+                png: Some(png.to_vec()),
+                dib: Some(dib.clone()),
+                ..Default::default()
+            };
+            let actions = clipboard.set_files(1, original.clone(), content).unwrap();
+            assert_eq!(sent(&actions, FORMAT_LIST), 1);
+            let [_, Action::Send(list)] = actions.as_slice() else {
+                panic!("expected file and image formats");
+            };
+            let formats = parse_formats(&list[8..], names != 0, list[2] == 4).unwrap();
+            assert_eq!(formats.files, Some(FILE_GROUP));
+            assert_eq!(formats.png, Some(PNG));
+            assert_eq!(formats.dib, Some(17));
+
+            let read = |clipboard: &mut Clipboard, id: u32| {
+                let actions = clipboard
+                    .receive(&pdu(DATA_REQUEST, 0, &id.to_le_bytes()))
+                    .unwrap();
+                let [Action::Send(reply)] = actions.as_slice() else {
+                    panic!("expected format data");
+                };
+                reply.clone()
+            };
+            for ack in [false, true] {
+                if ack {
+                    assert!(acknowledged(
+                        &clipboard
+                            .receive(&pdu(FORMAT_LIST_RESPONSE, OK, &[]))
+                            .unwrap()
+                    ));
+                }
+                assert_eq!(read(&mut clipboard, PNG), pdu(DATA_RESPONSE, OK, png));
+                assert_eq!(read(&mut clipboard, 17), pdu(DATA_RESPONSE, OK, &dib));
+                assert_eq!(
+                    read(&mut clipboard, FILE_GROUP),
+                    pdu(DATA_RESPONSE, OK, &file_descriptors(&original))
+                );
+            }
+            let oversized = ClipboardContent {
+                png: Some(vec![0; clipboard.max_message - 7]),
+                ..Default::default()
+            };
+            assert!(matches!(
+                clipboard.set_files(2, files(20), oversized),
+                Err(Error::Limit("clipboard content"))
+            ));
+            assert_eq!(read(&mut clipboard, PNG), pdu(DATA_RESPONSE, OK, png));
+            clipboard
+                .receive(&pdu(LOCK, 0, &17u32.to_le_bytes()))
+                .unwrap();
+            clipboard
+                .set_files(2, files(20), Default::default())
+                .unwrap();
+            assert_eq!(read(&mut clipboard, PNG), pdu(DATA_RESPONSE, FAIL, &[]));
+            assert_eq!(read(&mut clipboard, 17), pdu(DATA_RESPONSE, FAIL, &[]));
+            let request = requested_file(
+                &clipboard
+                    .receive(&file_request(1, 0, 2, 0, 3, Some(17)))
+                    .unwrap(),
+            );
+            assert_eq!(request.offer_id, 1);
+            assert!(file_reply(
+                &clipboard
+                    .file_contents(request.id, Some(vec![3, 2, 1]))
+                    .unwrap(),
+                1,
+                Some(&[3, 2, 1])
+            ));
+        }
+    }
+
+    #[test]
     fn file_size_range_and_eof_use_the_advertised_snapshot() {
         let mut clipboard = file_clipboard(FILE_STREAMS | LONG_NAMES | HUGE_FILES);
         let size = (3u64 << 32) + 7;
-        clipboard.set_files(1, files(size)).unwrap();
+        clipboard
+            .set_files(1, files(size), Default::default())
+            .unwrap();
         assert!(file_reply(
             &clipboard
                 .receive(&file_request(7, 0, 1, 0, 8, None))
@@ -2199,14 +2306,18 @@ mod tests {
     #[test]
     fn locked_offer_outlives_new_offers_and_unlock_waits_for_inflight_reads() {
         let mut clipboard = file_clipboard(FILE_STREAMS | LONG_NAMES | CAN_LOCK);
-        clipboard.set_files(1, files(10)).unwrap();
+        clipboard
+            .set_files(1, files(10), Default::default())
+            .unwrap();
         clipboard
             .receive(&pdu(FORMAT_LIST_RESPONSE, OK, &[]))
             .unwrap();
         clipboard
             .receive(&pdu(LOCK, 0, &77u32.to_le_bytes()))
             .unwrap();
-        clipboard.set_files(2, files(20)).unwrap();
+        clipboard
+            .set_files(2, files(20), Default::default())
+            .unwrap();
         let ack = clipboard
             .receive(&pdu(FORMAT_LIST_RESPONSE, OK, &[]))
             .unwrap();
@@ -2247,9 +2358,15 @@ mod tests {
     #[test]
     fn superseded_queued_file_offer_releases_only_its_sources() {
         let mut clipboard = file_clipboard(FILE_STREAMS | LONG_NAMES);
-        clipboard.set_files(1, files(10)).unwrap();
-        clipboard.set_files(2, files(20)).unwrap();
-        let next = clipboard.set_files(3, files(30)).unwrap();
+        clipboard
+            .set_files(1, files(10), Default::default())
+            .unwrap();
+        clipboard
+            .set_files(2, files(20), Default::default())
+            .unwrap();
+        let next = clipboard
+            .set_files(3, files(30), Default::default())
+            .unwrap();
         assert!(released(&next, 2));
         assert!(!released(&next, 1));
         assert!(!released(&next, 3));
@@ -2270,7 +2387,11 @@ mod tests {
                 .unwrap(),
             3
         ));
-        assert!(clipboard.set_files(2, files(20)).is_err());
+        assert!(
+            clipboard
+                .set_files(2, files(20), Default::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -2280,7 +2401,9 @@ mod tests {
         clipboard
             .receive(&pdu(FORMAT_LIST_RESPONSE, OK, &[]))
             .unwrap();
-        clipboard.set_files(1, files(10)).unwrap();
+        clipboard
+            .set_files(1, files(10), Default::default())
+            .unwrap();
         clipboard
             .receive(&pdu(LOCK, 0, &1u32.to_le_bytes()))
             .unwrap();
@@ -2311,7 +2434,9 @@ mod tests {
     #[test]
     fn file_reads_and_metadata_are_bounded_and_fail_without_tearing_down_text() {
         let mut clipboard = file_clipboard(FILE_STREAMS | LONG_NAMES);
-        clipboard.set_files(1, files(16 * 1024 * 1024)).unwrap();
+        clipboard
+            .set_files(1, files(16 * 1024 * 1024), Default::default())
+            .unwrap();
         assert!(file_reply(
             &clipboard
                 .receive(&file_request(
@@ -2458,7 +2583,9 @@ mod tests {
     #[test]
     fn file_format_uses_complete_ascii_name_when_peer_lacks_long_names() {
         let mut clipboard = file_clipboard(FILE_STREAMS);
-        let actions = clipboard.set_files(1, files(4)).unwrap();
+        let actions = clipboard
+            .set_files(1, files(4), Default::default())
+            .unwrap();
         let Action::Send(bytes) = &actions[1] else {
             panic!("format list")
         };

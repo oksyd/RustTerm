@@ -114,7 +114,7 @@ fn snapshot(
         let sequence = clipboard_sequence();
         drop(clipboard);
         return Ok((
-            SelectionData::Files(files::paths(&bytes, cancel)?),
+            SelectionData::Files(files::paths(&bytes, cancel)?.into()),
             sequence,
         ));
     }
