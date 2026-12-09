@@ -1,8 +1,18 @@
+## [0.1.35] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(rdp)* Hide the remote cursor when the pointer leaves the desktop
+- *(rdp)* Offer copied images as both files and pixels on the clipboard
 ## [0.1.34] - 2026-12-07
 
 ### 🐛 Bug Fixes
 
 - Ci
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.34
 ## [0.1.33] - 2026-12-07
 
 ### 🐛 Bug Fixes
