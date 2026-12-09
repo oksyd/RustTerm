@@ -531,7 +531,7 @@ impl Render for RdpView {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let hidden_bounds = entity.update(cx, |this, cx| {
+                            let cursor_bounds = entity.update(cx, |this, cx| {
                                 this.bounds = Some(bounds);
                                 if refresh_in_prepaint {
                                     this.refresh_images(window);
@@ -540,20 +540,21 @@ impl Render for RdpView {
                                     }
                                 }
                                 this.clamp_pan(bounds);
-                                this.desktop_owns_pointer(cx)
+                                this.desktop_has_cursor(cx)
                                     .then(|| this.visible_desktop_bounds(bounds).intersect(&bounds))
                             });
-                            // Scope the cursor request to actual desktop pixels.
-                            // GPUI updates hit-testing on mouse movement, so the
-                            // letterbox stays Arrow without a redraw timer.
-                            hidden_bounds
+                            cursor_bounds
                                 .map(|bounds| window.insert_hitbox(bounds, HitboxBehavior::Normal))
                         },
                         move |bounds, pointer_hitbox, window, cx| {
-                            if let Some(hitbox) = pointer_hitbox {
-                                window.set_cursor_style(CursorStyle::None, &hitbox);
-                            }
                             paint_entity.update(cx, |this, cx| {
+                                if let Some(hitbox) = &pointer_hitbox
+                                    && this.remote_input_enabled()
+                                {
+                                    window.set_cursor_style(CursorStyle::None, hitbox);
+                                }
+                                this.cursor
+                                    .track_hitbox(pointer_hitbox.map(|h| h.id), window);
                                 this.capture_pointer_drag(window, cx);
                                 if this.remote_input_enabled() {
                                     window.handle_input(
@@ -647,12 +648,15 @@ impl RdpView {
         self.state == State::Connected && !self.images.is_empty() && !self.stale_desktop
     }
 
-    fn desktop_owns_pointer(&self, cx: &App) -> bool {
+    fn desktop_has_cursor(&self, cx: &App) -> bool {
         !cx.has_active_drag()
             && self.state == State::Connected
-            && self.remote_input_enabled()
             && !self.images.is_empty()
             && self.hide_local_pointer
+    }
+
+    fn desktop_owns_pointer(&self, cx: &App) -> bool {
+        self.desktop_has_cursor(cx) && self.remote_input_enabled()
     }
 
     pub(super) fn defer_native_cursor(&self, window: &Window, cx: &mut Context<Self>) {

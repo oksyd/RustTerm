@@ -20,6 +20,7 @@ pub(super) struct PaintStats {
 pub(super) struct CursorOverlay {
     state: Option<PointerState>,
     position: Option<(u16, u16)>,
+    hitbox: Option<gpui::HitboxId>,
     frame: Option<Arc<RdpFrame>>,
     prepared: Option<OverlayBackground>,
     image: Option<Arc<RenderImage>>,
@@ -98,6 +99,23 @@ impl CursorOverlay {
         self.native.reset();
     }
 
+    pub(super) fn track_hitbox(&mut self, hitbox: Option<gpui::HitboxId>, window: &mut Window) {
+        self.hitbox = hitbox;
+        if let Some(hitbox) = hitbox {
+            let hovered = hitbox.is_hovered(window);
+            window.on_mouse_event(move |_: &gpui::MouseMoveEvent, phase, window, _| {
+                if phase == gpui::DispatchPhase::Capture && hitbox.is_hovered(window) != hovered {
+                    window.refresh();
+                }
+            });
+        }
+    }
+
+    fn is_hovered(&self, window: &Window) -> bool {
+        // Platforms can retain the last in-window coordinates after the pointer leaves.
+        window.is_window_hovered() && self.hitbox.is_some_and(|hitbox| hitbox.is_hovered(window))
+    }
+
     /// Called after GPUI applies the desktop's None cursor. Only shape/scale
     /// changes upload pixels; ordinary movement is handled by the compositor.
     pub fn sync_native(
@@ -119,6 +137,7 @@ impl CursorOverlay {
                     )
                 })
                 .unwrap_or((1., 1.));
+            let visible = visible.filter(|_| self.is_hovered(window));
             self.native.apply(shape, visible, scale, window);
         }
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -143,6 +162,7 @@ impl CursorOverlay {
     }
 
     pub fn clear(&mut self, window: &Window) {
+        self.hitbox = None;
         #[cfg(any(target_os = "linux", windows))]
         {
             self.native = native::Cursor::default();
@@ -173,7 +193,7 @@ impl CursorOverlay {
         let (Some(frame), Some((x, y))) = (&self.frame, self.position) else {
             return PaintStats::default();
         };
-        if frame.width == 0 || frame.height == 0 {
+        if !self.is_hovered(window) || frame.width == 0 || frame.height == 0 {
             return PaintStats::default();
         }
         let position = (x.min(frame.width - 1), y.min(frame.height - 1));
@@ -524,6 +544,47 @@ fn background_tile(frame: &RdpFrame, col: u16, row: u16) -> Option<&Arc<RdpTile>
 mod tests {
     use super::*;
     use gpui::px;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[gpui::test]
+    fn desktop_cursor_stays_hidden_after_window_exit_across_remote_updates(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, connection) = super::super::test_support::connected_desktop(app);
+        let position = view.update(&mut cx.cx, |view, cx| {
+            view.control = control::KeyboardControl::Limited(Message::new(
+                i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+            ));
+            view.hide_local_pointer = true;
+            cx.notify();
+            view.bounds.unwrap().center()
+        });
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.simulate_event(gpui::MouseExitEvent {
+            position,
+            ..Default::default()
+        });
+
+        let state = PointerState {
+            image: Pointer::Hidden,
+            position: (29, 41),
+            position_revision: 1,
+        };
+        view.update(&mut cx.cx, |view, _| {
+            view.cursor.update(Some(state.clone()));
+        });
+        connection.paint_frame(&view, cx, 2, 23);
+        cx.update(|window, cx| {
+            let cursor = &view.read(cx).cursor;
+            assert_eq!(window.mouse_position(), position);
+            assert!(!window.is_window_hovered());
+            assert!(cursor.hitbox.is_some_and(|id| id.is_hovered(window)));
+            assert_eq!(cursor.frame.as_ref().unwrap().sequence, 2);
+            assert!(cursor.state.as_ref() == Some(&state));
+            assert_eq!(cursor.position, Some(state.position));
+            assert!(!cursor.is_hovered(window));
+        });
+    }
 
     #[test]
     fn software_cursor_gutter_repeats_composited_pixels_without_resampling() {
