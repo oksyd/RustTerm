@@ -1,3 +1,13 @@
+## [0.1.37] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- Ci
+## [0.1.36] - 2026-12-12
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.36
 ## [0.1.35] - 2026-12-09
 
 ### 🐛 Bug Fixes
