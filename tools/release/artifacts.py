@@ -82,12 +82,15 @@ def release_environment(target=None):
     if target and target.endswith('-msvc'):
         environment['RUSTTERM_WINDOWS_PORTABLE_RELEASE'] = '1'
         flags.extend(['-C', 'target-feature=+crt-static', '-C', 'link-arg=/PDBALTPATH:rustterm.pdb'])
+        # cc-rs does not use libusb's MSBuild release settings. MSVC's assert
+        # embeds the source filename even with optimizations and symbols stripped.
+        native_flags = '-DNDEBUG'
     else:
         # Native codecs can emit __FILE__ independently of rustc.
         native_flags = shlex.join([f'-ffile-prefix-map={path}={replacement}' for path, replacement in build_paths()])
         environment['CC_SHELL_ESCAPED_FLAGS'] = '1'
-        for key in ('CFLAGS', 'CXXFLAGS'):
-            environment[key] = environment.get(key, '') + ' ' + native_flags
+    for key in ('CFLAGS', 'CXXFLAGS'):
+        environment[key] = (environment.get(key, '') + ' ' + native_flags).strip()
     environment.pop('RUSTFLAGS', None)
     environment['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
     environment['CARGO_PROFILE_RELEASE_DEBUG'] = '0'
@@ -111,13 +114,16 @@ def build_release(target=None):
 
 def verify_binary_privacy(source):
     """Reject build-host paths, including wide-character PE debug records."""
-    needles = set()
-    for path, _ in build_paths():
+    needles = {}
+    for path, alias in build_paths():
         # A filesystem root is not an identifying path.
         if path in {'/', '\\'} or re.fullmatch(r'[a-z]:[/\\]', path, re.I):
             continue
         for spelling in {path, path.replace('\\', '/')}:
-            needles.update(spelling.lower().encode(encoding) for encoding in ('utf-8', 'utf-16-le'))
+            for encoding in ('utf-8', 'utf-16-le'):
+                needles[spelling.lower().encode(encoding)] = (alias, encoding)
+    # Match nested roots such as Cargo home before the enclosing user directory.
+    ordered = sorted(needles, key=len, reverse=True)
     overlap = max(1024, max(map(len, needles), default=0))
     tail = b''
     position = 0
@@ -129,9 +135,10 @@ def verify_binary_privacy(source):
             location = position - len(tail) + offset
             raise ValueError(f'Executable contains a build-host path ({kind}, byte 0x{location:x}); rebuild with the release packaging tools')
 
-        for needle in needles:
+        for needle in ordered:
             if (offset := lower.find(needle)) >= 0:
-                reject('configured build directory', offset)
+                alias, encoding = needles[needle]
+                reject(f'configured build directory {alias}, {encoding}', offset)
         # The draft job may run on a different host than the build job.
         for kind, pattern in PATH_PATTERNS:
             if match := pattern.search(data):

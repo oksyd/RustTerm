@@ -152,7 +152,8 @@ class ReleaseTests(unittest.TestCase):
     def test_release_flags_handle_spaces_and_strip_build_paths(self):
         checkout = self.directory / 'checkout with spaces'
         checkout.mkdir()
-        with patch.object(artifacts, 'ROOT', checkout), patch.dict(os.environ, {'CARGO_ENCODED_RUSTFLAGS': '-C\x1fopt-level=2'}):
+        original = {'CARGO_ENCODED_RUSTFLAGS': '-C\x1fopt-level=2', 'CFLAGS': '-DEXISTING', 'CXXFLAGS': '-DEXISTING'}
+        with patch.object(artifacts, 'ROOT', checkout), patch.dict(os.environ, original):
             environment = artifacts.release_environment('x86_64-pc-windows-msvc')
             flags = environment['CARGO_ENCODED_RUSTFLAGS'].split('\x1f')
             self.assertIn(f'--remap-path-prefix={checkout.resolve()}=/rustterm', flags)
@@ -160,6 +161,36 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn('strip=symbols', flags)
             self.assertIn('link-arg=/PDBALTPATH:rustterm.pdb', flags)
             self.assertNotIn('RUSTFLAGS', environment)
+            for key in ('CFLAGS', 'CXXFLAGS'):
+                self.assertIn('-DEXISTING', environment[key].split())
+                self.assertIn('-DNDEBUG', environment[key].split())
+                self.assertEqual(os.environ[key], original[key])
+
+    def test_windows_release_excludes_native_assertion_source_paths(self):
+        compiler = shutil.which('cl' if os.name == 'nt' else 'cc')
+        if not compiler:
+            self.skipTest('Native compiler unavailable')
+        checkout = self.directory / 'native source'
+        checkout.mkdir()
+        source = checkout / 'probe.c'
+        source.write_text('#include <assert.h>\nint main(int n, char **v) { assert(n > 1); return 0; }\n')
+        binary = checkout / 'probe.exe'
+        if os.name == 'nt':
+            options = ['/nologo', '/O2', '/MT', '/FC', '/Fe:probe.exe']
+        else:
+            options = ['-O2', '-o', binary.name]
+
+        def compile_probe(flags):
+            subprocess.run([compiler, *options, *flags, str(source)], cwd=checkout,
+                           capture_output=True, check=True, timeout=30)
+            return binary.open('rb')
+
+        with patch.object(artifacts, 'ROOT', checkout), patch.dict(os.environ, {'CFLAGS': ''}):
+            with compile_probe([]) as built, self.assertRaisesRegex(ValueError, 'configured build directory'):
+                artifacts.verify_binary_privacy(built)
+            environment = artifacts.release_environment('x86_64-pc-windows-msvc')
+            with compile_probe(environment['CFLAGS'].split()) as built:
+                artifacts.verify_binary_privacy(built)
 
     @unittest.skipUnless(platform.system() == 'Linux' and platform.machine() == 'x86_64'
                          and shutil.which('cargo') and shutil.which('readelf'), 'Ubuntu release build')
@@ -219,6 +250,23 @@ class ReleaseTests(unittest.TestCase):
                 with self.subTest(encoding=encoding), self.assertRaisesRegex(ValueError, 'configured build directory') as error:
                     artifacts.verify_binary_privacy(io.BytesIO((root + r'\source.rs').encode(encoding)))
                 self.assertNotIn(root, str(error.exception))
+
+    def test_path_failure_identifies_the_specific_build_root_and_encoding_without_disclosing_it(self):
+        home = r'C:\Users\Private Example'
+        cargo = home + r'\.cargo'
+        source = cargo + r'\registry\src\private-library\source.h'
+        roots = [(home, '/build-home'), (cargo, '/cargo')]
+        with patch.object(artifacts, 'build_paths', return_value=roots):
+            for encoding in ('utf-8', 'utf-16-le'):
+                data = b'\x01' + source.encode(encoding)
+                with self.subTest(encoding=encoding), self.assertRaises(ValueError) as error:
+                    artifacts.verify_binary_privacy(io.BytesIO(data))
+                message = str(error.exception)
+                self.assertIn('/cargo', message)
+                self.assertIn(encoding, message)
+                self.assertIn('byte 0x1', message)
+                self.assertNotIn(home, message)
+                self.assertNotIn('private-library', message)
 
     def test_utf16_windows_path_crossing_scan_boundary_is_rejected(self):
         path = r'D:\a\ExampleProject\ExampleProject\source.rs'.encode('utf-16-le')

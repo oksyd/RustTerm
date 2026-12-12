@@ -147,6 +147,7 @@ jobs:
           cargo fmt --manifest-path crates/rustrdp/Cargo.toml --check
           cargo fmt --manifest-path crates/cstp/Cargo.toml --check
       - name: Test release packaging
+        if: runner.os == 'Linux'
         shell: bash
         run: python -m unittest discover -s tools/release -p test_release.py
       - name: Test shell integration
@@ -190,6 +191,8 @@ jobs:
           if (-not $vs) { throw 'MSVC x64 build tools are missing' }
           Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          python -m unittest discover -s tools/release -p test_release.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release packaging tests failed' }
           choco install nasm --no-progress --yes
           if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
           $env:PATH = "${env:ProgramFiles}\NASM;$env:PATH"
