@@ -4,6 +4,10 @@
 
 - *(rdp)* Hide the remote cursor when the pointer leaves the desktop
 - *(rdp)* Offer copied images as both files and pixels on the clipboard
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.35
 ## [0.1.34] - 2026-12-07
 
 ### 🐛 Bug Fixes
