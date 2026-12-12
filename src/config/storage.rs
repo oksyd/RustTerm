@@ -34,9 +34,9 @@ pub(super) fn migrate_file(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Keep this guard alive for the application lifetime. OS locks are released on crashes.
+/// Exclusively owns a configuration directory for the lifetime of this guard.
 pub struct ConfigLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl ConfigLock {
@@ -60,7 +60,15 @@ impl ConfigLock {
             fs::TryLockError::WouldBlock => ConfigError::AlreadyRunning,
             fs::TryLockError::Error(error) => ConfigError::Io(error),
         })?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a duplicate open until exec. Closing our
+        // descriptor alone would leave the next transaction locked out.
+        let _ = self.file.unlock();
     }
 }
 
@@ -179,4 +187,21 @@ fn check_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     #[cfg(not(unix))]
     let _ = (path, metadata);
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn config_lock_can_be_reacquired_while_an_inherited_descriptor_is_open() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("git-sync");
+    let prepare = ConfigLock::acquire(&directory).unwrap();
+    let inherited = prepare.file.try_clone().unwrap();
+    drop(prepare);
+
+    let _apply = ConfigLock::acquire(&directory).unwrap();
+    drop(inherited);
+    assert!(matches!(
+        ConfigLock::acquire(&directory),
+        Err(ConfigError::AlreadyRunning)
+    ));
 }

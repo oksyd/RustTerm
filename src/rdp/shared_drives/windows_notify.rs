@@ -3,7 +3,7 @@ use super::*;
 use std::{cell::UnsafeCell, os::windows::io::OwnedHandle};
 use windows_sys::Win32::{
     Foundation::{ERROR_IO_INCOMPLETE, ERROR_NOTIFY_ENUM_DIR},
-    Storage::FileSystem::{FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, ReadDirectoryChangesW},
+    Storage::FileSystem::ReadDirectoryChangesW,
     System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
     System::Threading::CreateEventW,
 };
@@ -22,20 +22,9 @@ impl Watch {
         subtree: bool,
         filter: u32,
     ) -> IoResult<Self> {
-        // SAFETY: The original handle stays live. No user-provided path is resolved.
-        let handle = unsafe {
-            ReOpenFile(
-                file.as_raw_handle(),
-                FILE_LIST_DIRECTORY,
-                SHARE_ALL,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(status(io::Error::last_os_error()));
-        }
-        // SAFETY: ReOpenFile returned an independently owned handle.
-        let dir = unsafe { File::from_raw_handle(handle) };
+        // Omitting the synchronous NT options gives this watch its own asynchronous I/O.
+        let dir = reopen_directory(file, FILE_LIST_DIRECTORY, SHARE_ALL, 0)?;
+        let handle = dir.as_raw_handle();
         // SAFETY: A private manual-reset event for this single OVERLAPPED.
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         if event.is_null() {

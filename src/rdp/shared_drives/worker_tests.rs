@@ -121,6 +121,31 @@ fn list(id: u32, pattern: &str) -> DriveRequest {
 }
 
 #[test]
+fn reopening_the_share_root_keeps_the_pinned_directory_and_independent_cursors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared");
+    std::fs::create_dir(&path).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(path.join(name), b"").unwrap();
+    }
+    let mut client = worker(&path, true);
+    let first = client.open("", 1, false);
+    std::fs::rename(&path, directory.path().join("moved")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("unshared.txt"), b"").unwrap();
+    let second = client.open("\\", 1, false);
+
+    let starts = [first, second].map(|id| client.process(list(id, "*")).unwrap());
+    for (id, start) in [first, second].into_iter().zip(starts) {
+        let next = client.process(list(id, "")).unwrap();
+        let mut names = [start, next].map(|reply| reply[16..].to_vec());
+        names.sort();
+        assert_eq!(names, [utf16("a.txt"), utf16("b.txt")]);
+        assert_eq!(client.process(list(id, "")), Err(NO_MORE));
+    }
+}
+
+#[test]
 fn directory_enumeration_rename_resize_delete_and_lock_use_pinned_handles() {
     let directory = tempfile::tempdir().unwrap();
     let mut w = worker(directory.path(), false);
@@ -271,6 +296,24 @@ fn next_reply(client: &mut Client) -> DriveCompletion {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+#[test]
+fn watching_the_root_keeps_its_enumeration_cursor() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("first.txt"), b"").unwrap();
+    std::fs::write(directory.path().join("second.txt"), b"").unwrap();
+    let mut client = worker(directory.path(), true);
+    let id = client.open("", 1, false);
+    let first = client.process(list(id, "*")).unwrap();
+    watch(&mut client, id, false, 1);
+    let second = client.process(list(id, "")).unwrap();
+    assert_ne!(&first[16..], &second[16..]);
+    std::fs::write(directory.path().join("new.txt"), b"").unwrap();
+    let change = next_reply(&mut client);
+    assert_eq!((change.completion_id, change.status), (10, 0));
+    let name = utf16("new.txt");
+    assert_eq!(&change.data[16..16 + name.len()], &name);
 }
 
 #[test]

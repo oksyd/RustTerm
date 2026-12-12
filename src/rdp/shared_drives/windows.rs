@@ -17,10 +17,12 @@ use std::{
 };
 use windows_sys::{
     Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_DIRECTORY_FILE, FILE_DIRECTORY_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_IF, FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE,
-            FileDirectoryInformation, FileFsFullSizeInformation, NtQueryDirectoryFile,
+            FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE, FILE_OVERWRITE_IF,
+            FILE_SUPERSEDE, FILE_SYNCHRONOUS_IO_NONALERT, FileDirectoryInformation,
+            FileFsFullSizeInformation, NtOpenFile, NtQueryDirectoryFile,
             NtQueryVolumeInformationFile,
         },
         System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION,
@@ -30,17 +32,17 @@ use windows_sys::{
             ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_DIRECTORY, ERROR_DISK_FULL,
             ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_HANDLE,
             ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_READ,
-            GENERIC_WRITE, INVALID_HANDLE_VALUE, STATUS_NO_MORE_FILES,
+            GENERIC_WRITE, STATUS_NO_MORE_FILES, UNICODE_STRING,
         },
         Storage::FileSystem::{
             DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
             FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY,
-            FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
-            FILE_WRITE_DATA, FileBasicInfo, FileDispositionInfo, FileStandardInfo,
-            GetFileInformationByHandleEx, ReOpenFile, SetFileInformationByHandle,
+            FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileBasicInfo,
+            FileDispositionInfo, FileStandardInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+            SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -88,27 +90,52 @@ fn parent<'a>(root: &File, path: &'a str) -> IoResult<(File, &'a str)> {
     Ok((dir, name))
 }
 
+// An empty name relative to the pinned NT handle opens the directory itself.
+// A duplicate handle would share the enumeration cursor and the I/O mode.
+fn reopen_directory(dir: &File, access: u32, share: u32, mode: u32) -> IoResult<File> {
+    let mut nul = 0u16;
+    let name = UNICODE_STRING {
+        Length: 0,
+        MaximumLength: 2,
+        Buffer: &raw mut nul,
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: dir.as_raw_handle(),
+        ObjectName: &name,
+        ..Default::default()
+    };
+    let mut handle = ptr::null_mut();
+    // SAFETY: the directory, name and output buffers are live through NtOpenFile.
+    let result = unsafe {
+        NtOpenFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            share,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | mode,
+        )
+    };
+    if result < 0 {
+        return Err(result as u32);
+    }
+    // SAFETY: a successful NtOpenFile transfers ownership of a fresh handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 fn reopen_root(root: &File, params: &OpenEntry<'_>) -> IoResult<File> {
     if !matches!(params.disposition, FILE_OPEN | FILE_OPEN_IF)
         || params.options & FILE_NON_DIRECTORY_FILE != 0
     {
         return Err(DENIED);
     }
-    // SAFETY: the source handle is pinned through this call. A new directory
-    // handle gives each open its own query cursor without resolving a new path.
-    let handle = unsafe {
-        ReOpenFile(
-            root.as_raw_handle(),
-            FILE_READ_ATTRIBUTES | FILE_READ_DATA,
-            params.sharing,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(status(io::Error::last_os_error()));
-    }
-    // SAFETY: ReOpenFile returned an independent owned handle.
-    Ok(unsafe { File::from_raw_handle(handle) })
+    reopen_directory(
+        root,
+        SYNCHRONIZE | FILE_READ_ATTRIBUTES | (rights(params.desired) & FILE_LIST_DIRECTORY),
+        params.sharing,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+    )
 }
 
 fn rights(desired: u32) -> u32 {
@@ -393,4 +420,38 @@ pub(super) fn status(error: io::Error) -> u32 {
         Some(ERROR_INVALID_HANDLE) => 0xc0000008,
         _ => DENIED,
     }
+}
+
+#[test]
+fn attributes_only_root_open_does_not_grant_directory_listing() {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_ACCESS_INFORMATION, FileAccessInformation, NtQueryInformationFile,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let root = open_root(directory.path()).unwrap();
+    let params = OpenEntry {
+        path: ".",
+        access: 1,
+        desired: FILE_READ_ATTRIBUTES,
+        options: FILE_DIRECTORY_FILE,
+        disposition: FILE_OPEN,
+        sharing: SHARE_ALL,
+    };
+    let file = reopen_root(&root, &params).unwrap();
+    let mut info = FILE_ACCESS_INFORMATION::default();
+    // SAFETY: the live directory and output buffer match FileAccessInformation.
+    let status = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle(),
+            &mut IO_STATUS_BLOCK::default(),
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            FileAccessInformation,
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(
+        info.AccessFlags & (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES),
+        FILE_READ_ATTRIBUTES
+    );
 }
