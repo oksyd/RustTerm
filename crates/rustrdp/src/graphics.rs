@@ -2,11 +2,14 @@
 
 mod bitmap;
 mod damage;
+pub(crate) mod gdi;
 pub(crate) mod nscodec;
 pub(crate) mod planar;
 mod pointer;
 mod rle;
 mod surface;
+#[cfg(feature = "graphics")]
+mod video;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -20,6 +23,32 @@ pub(crate) type SurfaceCallback<'a> = dyn FnMut(FrameMarker, &mut Graphics) -> R
 
 pub use damage::Damage;
 pub(crate) use damage::DamageRegions;
+
+/// Distinct key spaces used by MS-RDPEGFX and MS-RDPEGDI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitmapOrigin {
+    /// Graphics Pipeline Extension cache.
+    #[default]
+    Graphics,
+    /// Classic revision 2 bitmap cache 2, tagged with the negotiated desktop depth.
+    Classic(u16),
+}
+
+/// One persistent desktop bitmap. Its cache key is opaque and server supplied.
+/// Pixel contents can contain sensitive desktop data.
+#[derive(Default)]
+pub struct CachedBitmap {
+    /// The cache type is part of the key space.
+    pub origin: BitmapOrigin,
+    /// Server cache key, unchanged between export and import.
+    pub key: u64,
+    /// Width in pixels.
+    pub width: u16,
+    /// Height in pixels.
+    pub height: u16,
+    /// Top-down, tightly packed BGRA pixels.
+    pub pixels: Vec<u8>,
+}
 
 /// A pointer update, with its transport header already removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +106,7 @@ struct Underlay {
 #[cfg(feature = "graphics")]
 struct PresentedSurface {
     id: u16,
+    target: (u16, u16),
     output: crate::gfx::Rect,
     // Surface-local pixels subsequently overwritten on the desktop.
     overwritten: DamageRegions,
@@ -101,6 +131,7 @@ pub struct Graphics {
     limits: Limits,
     pixels: Vec<u8>,
     damage: DamageRegions,
+    orders: Option<Box<gdi::State>>,
     frame: Option<OpenFrame>,
     palette: [[u8; 4]; 256],
     indices: Option<Vec<u16>>,
@@ -118,6 +149,8 @@ pub struct Graphics {
     pointer_cache: BTreeMap<u16, Arc<Shape>>,
     pointer_cache_bytes: usize,
     underlay: Underlay,
+    #[cfg(feature = "graphics")]
+    video: video::Layers,
 }
 
 impl Graphics {
@@ -130,6 +163,7 @@ impl Graphics {
             limits,
             pixels,
             damage: DamageRegions::desktop(width, height),
+            orders: None,
             frame: None,
             palette: [[0, 0, 0, 255]; 256],
             indices: None,
@@ -147,6 +181,8 @@ impl Graphics {
             pointer_cache: BTreeMap::new(),
             pointer_cache_bytes: 0,
             underlay: Underlay::default(),
+            #[cfg(feature = "graphics")]
+            video: video::Layers::default(),
         })
     }
 
@@ -155,10 +191,17 @@ impl Graphics {
         self.width = width;
         self.height = height;
         self.frame = None;
+        if let Some(orders) = self.orders.as_mut() {
+            orders.reset_history();
+        }
         self.damage = DamageRegions::desktop(width, height);
         self.indices = None;
         #[cfg(feature = "graphics")]
         self.presented_surfaces.clear();
+        #[cfg(feature = "graphics")]
+        {
+            self.video = video::Layers::default();
+        }
         self.underlay.pixels.clear();
         if self.pointer_x >= width || self.pointer_y >= height {
             self.pointer_position_revision = self.pointer_position_revision.wrapping_add(1);
@@ -180,6 +223,10 @@ impl Graphics {
     /// Packed top-down BGRA pixels, with a row stride of `width() * 4` bytes.
     /// The buffer length is exactly `width() * height() * 4` bytes.
     pub fn pixels(&self) -> &[u8] {
+        #[cfg(feature = "graphics")]
+        if let Some(pixels) = &self.video.pixels {
+            return pixels;
+        }
         &self.pixels
     }
     /// Whether the renderer should hide its local pointer over the remote image.
@@ -310,19 +357,21 @@ impl Graphics {
         &mut self,
         id: u16,
         pixels: &[u8],
-        bounds: crate::gfx::Rect,
+        surface_width: usize,
         damage: &mut DamageRegions,
-        origin: (usize, usize),
+        output: &crate::gfx::OutputMapping,
     ) -> bool {
+        let origin = output.origin;
         if origin.0 >= usize::from(self.width) || origin.1 >= usize::from(self.height) {
             self.forget_surface(id);
             return false;
         }
         let (left, top) = (origin.0 as u16, origin.1 as u16);
         let visible = crate::gfx::Rect {
-            right: bounds.right.min(self.width - left),
-            bottom: bounds.bottom.min(self.height - top),
-            ..bounds
+            left: 0,
+            top: 0,
+            right: output.target.0.min(self.width - left),
+            bottom: output.target.1.min(self.height - top),
         };
         let mapping = crate::gfx::Rect {
             left,
@@ -332,12 +381,12 @@ impl Graphics {
         };
         // MS-RDPEGFX 3.3.5.12 requires the complete mapped image at END.
         // Restore its overwritten pixels along with the new drawing orders.
-        let full = Damage::from(bounds);
-        let regions = if let Some(surface) = self
-            .presented_surfaces
-            .iter_mut()
-            .find(|surface| surface.id == id && surface.output == mapping)
-        {
+        let full = Damage::from(visible);
+        let mut scaled_damage = output.scale.as_ref().map(|scale| scale.project(damage));
+        let damage = scaled_damage.as_mut().unwrap_or(damage);
+        let regions = if let Some(surface) = self.presented_surfaces.iter_mut().find(|surface| {
+            surface.id == id && surface.output == mapping && surface.target == output.target
+        }) {
             for &rect in surface.overwritten.regions() {
                 damage.add(rect);
             }
@@ -347,6 +396,7 @@ impl Graphics {
             self.forget_surface(id);
             self.presented_surfaces.push(PresentedSurface {
                 id,
+                target: output.target,
                 output: mapping,
                 overwritten: DamageRegions::default(),
             });
@@ -361,30 +411,36 @@ impl Graphics {
         }
         self.restore_pointer();
         let desktop_width = usize::from(self.width);
-        let surface_width = bounds.width();
         for rect in regions {
             let x = origin.0 + usize::from(rect.left);
             let y = origin.1 + usize::from(rect.top);
             let width = rect.width();
             let height = rect.height();
             // Consecutive scanlines are contiguous in both buffers only at full width.
-            let (spans, span_len) = if width == surface_width && width == desktop_width {
-                (1, width * height)
-            } else {
-                (height, width)
-            };
+            let (spans, span_len) =
+                if output.scale.is_none() && width == surface_width && width == desktop_width {
+                    (1, width * height)
+                } else {
+                    (height, width)
+                };
             for row in 0..spans {
                 #[cfg(test)]
                 {
                     self.composed_spans += 1;
                     self.composed_pixels += span_len;
                 }
-                let source = (usize::from(rect.top) + row) * surface_width + usize::from(rect.left);
                 let destination = (y + row) * desktop_width + x;
-                copy_opaque_pixels(
-                    &mut self.pixels.as_chunks_mut::<4>().0[destination..destination + span_len],
-                    &pixels.as_chunks::<4>().0[source..source + span_len],
-                );
+                let dst =
+                    &mut self.pixels.as_chunks_mut::<4>().0[destination..destination + span_len];
+                let src = pixels.as_chunks::<4>().0;
+                let sx = usize::from(rect.left);
+                let sy = usize::from(rect.top) + row;
+                if let Some(scale) = &output.scale {
+                    scale.row(src, surface_width, sx, sy, dst);
+                } else {
+                    let source = sy * surface_width + sx;
+                    copy_opaque_pixels(dst, &src[source..source + span_len]);
+                }
                 if let Some(indices) = &mut self.indices {
                     indices[destination..destination + span_len].fill(256);
                 }
@@ -397,7 +453,7 @@ impl Graphics {
             self.record_overwrite(area, Some(id));
             self.damage.add(area);
         }
-        self.draw_pointer();
+        self.draw_layers();
         true
     }
 
@@ -463,7 +519,7 @@ impl Graphics {
             changed = true;
         }
         if changed {
-            self.draw_pointer();
+            self.draw_layers();
         }
         changed
     }
@@ -509,6 +565,8 @@ impl Graphics {
                 let start = (cursor.top + y) * width + cursor.left;
                 indices[start..start + cursor.width].iter().any(updated)
             });
+        #[cfg(feature = "graphics")]
+        let repaint_cursor = repaint_cursor || self.video.pixels.is_some();
         if repaint_cursor {
             self.restore_pointer();
         }
@@ -542,7 +600,7 @@ impl Graphics {
             }
         }
         if repaint_cursor {
-            self.draw_pointer();
+            self.draw_layers();
         }
         Ok(changed)
     }
@@ -626,14 +684,24 @@ impl Graphics {
         Ok(self.pointer_composition && matches!(self.pointer, Pointer::Custom(_)))
     }
 
+    fn draw_layers(&mut self) {
+        #[cfg(feature = "graphics")]
+        self.video
+            .compose(&self.pixels, self.width, self.damage.regions());
+        self.draw_pointer();
+    }
+
     fn restore_pointer(&mut self) {
         let underlay = &mut self.underlay;
         if underlay.pixels.is_empty() {
             return;
         }
+        let pixels = &mut self.pixels;
+        #[cfg(feature = "graphics")]
+        let pixels = self.video.pixels.as_mut().unwrap_or(pixels);
         for (y, row) in underlay.pixels.chunks_exact(underlay.width * 4).enumerate() {
             let offset = ((underlay.top + y) * usize::from(self.width) + underlay.left) * 4;
-            self.pixels[offset..offset + row.len()].copy_from_slice(row);
+            pixels[offset..offset + row.len()].copy_from_slice(row);
         }
         let (left, top, width, height) = (
             underlay.left,
@@ -673,14 +741,17 @@ impl Graphics {
         let pixels = &mut underlay.pixels;
         pixels.clear();
         pixels.reserve((right - left) * (bottom - top) * 4);
+        let target = &mut self.pixels;
+        #[cfg(feature = "graphics")]
+        let target = self.video.pixels.as_mut().unwrap_or(target);
         for y in top..bottom {
             let row = (y * usize::from(self.width) + left) * 4;
-            pixels.extend_from_slice(&self.pixels[row..row + (right - left) * 4]);
+            pixels.extend_from_slice(&target[row..row + (right - left) * 4]);
             for x in left..right {
                 let source =
                     (y as i32 - origin_y) as usize * shape.width + (x as i32 - origin_x) as usize;
                 let destination = (y * usize::from(self.width) + x) * 4;
-                shape.composite_pixel(source, &mut self.pixels[destination..destination + 4]);
+                shape.composite_pixel(source, &mut target[destination..destination + 4]);
             }
         }
         self.mark_damage(left, top, right - left, bottom - top);

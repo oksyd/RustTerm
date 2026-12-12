@@ -6,7 +6,7 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             IsIconic, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, WM_DISPLAYCHANGE,
-            WM_NCDESTROY, WM_SIZE,
+            WM_DPICHANGED, WM_NCDESTROY, WM_SIZE,
         },
     },
 };
@@ -37,7 +37,7 @@ unsafe extern "system" fn window_message(
             // the message, since a later handler may destroy the window.
             unsafe { &*(data as *const State) }.set_visible(size != SIZE_MINIMIZED);
         }
-    } else if message == WM_DISPLAYCHANGE {
+    } else if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
         // Wake the workspace after dispatch, outside the native callback. A
         // detached secondary screen need not resize or move this HWND.
         unsafe { &*(data as *const State) }

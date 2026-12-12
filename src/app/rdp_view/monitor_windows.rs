@@ -138,7 +138,10 @@ impl RdpView {
     }
 
     fn use_wayland_monitors(&self, cx: &Context<Self>) -> bool {
-        self.physical_layout.is_some() && self.input_enabled() && cx.compositor_name() == "Wayland"
+        self.physical_layout.is_some()
+            && !self.displays.switching()
+            && self.input_enabled()
+            && cx.compositor_name() == "Wayland"
     }
 
     pub(super) fn toggle_monitor_windows(

@@ -506,6 +506,13 @@ impl Render for RdpView {
                                 window,
                                 cx,
                             );
+                            // Wait until the compositor releases its implicit
+                            // button grab before requesting a pointer lock.
+                            if this.contains_desktop(event.position)
+                                && this.physical_buttons.is_empty()
+                            {
+                                this.lock_pointer(window, cx);
+                            }
                         }),
                     )
                     .on_mouse_up_out(
@@ -652,7 +659,7 @@ impl RdpView {
         !cx.has_active_drag()
             && self.state == State::Connected
             && !self.images.is_empty()
-            && self.hide_local_pointer
+            && (self.hide_local_pointer || self.relative.captured())
     }
 
     fn desktop_owns_pointer(&self, cx: &App) -> bool {
@@ -660,11 +667,12 @@ impl RdpView {
     }
 
     pub(super) fn defer_native_cursor(&self, window: &Window, cx: &mut Context<Self>) {
-        if !self.cursor.needs_native_sync() {
+        if self.relative.captured() || !self.cursor.needs_native_sync() {
             return;
         }
         cx.defer_in(window, |this, window, cx| {
-            let desktop = (this.desktop_owns_pointer(cx)
+            let desktop = (!this.relative.captured()
+                && this.desktop_owns_pointer(cx)
                 && !this.toolbar_hovered
                 && !this.toolbar_position.is_pressed())
             .then_some(this.bounds)
@@ -920,8 +928,10 @@ impl RdpView {
         });
         retire_images(window, retired);
         if self.state == State::Connected {
-            let cursor = self.cursor.paint(desktop, visible, window);
-            self.performance.cursor_painted(cursor);
+            if !self.relative.captured() {
+                let cursor = self.cursor.paint(desktop, visible, window);
+                self.performance.cursor_painted(cursor);
+            }
             self.performance
                 .painted(started.elapsed(), prepared, uploads, upload_bytes, errors);
             if painted && errors == 0 {

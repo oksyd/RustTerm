@@ -14,7 +14,9 @@ mod message_channel;
 mod redirection;
 
 pub(crate) use redirection::payload as redirection_payload;
-pub use redirection::{parse_redirection_negotiation_response, redirection_request};
+pub use redirection::{
+    BrokerRedirection, broker_request, parse_redirection_negotiation_response, redirection_request,
+};
 
 pub(crate) use activation::{ActivationFinalizer, reactivate};
 pub(crate) use message_channel::{Message, MessageChannel};
@@ -141,6 +143,7 @@ enum State {
 pub struct Connector {
     config: ClientConfig,
     protocol: SecurityProtocol,
+    cluster: Option<gcc::Cluster>,
     extended_client_data_supported: bool,
     pointer_composition: bool,
     #[cfg(feature = "auto-reconnect")]
@@ -151,8 +154,11 @@ pub struct Connector {
     message_channel: MessageChannel,
     #[cfg(feature = "graphics")]
     graphics_cache: crate::gfx::BitmapCacheSize,
+    persistent_bitmaps: Option<Vec<crate::CachedBitmap>>,
     #[cfg(feature = "licensing")]
     licensing: Option<licensing::LicenseClient>,
+    #[cfg(feature = "licensing")]
+    license_resets: u8,
 }
 
 impl Connector {
@@ -185,6 +191,14 @@ impl Connector {
         self
     }
 
+    /// Advertise session redirection in CS_CLUSTER. Supply a session ID only
+    /// when reconnecting in response to an authenticated Server Redirection PDU.
+    #[must_use]
+    pub fn with_server_redirection(mut self, session_id: Option<u32>) -> Self {
+        self.cluster = Some(gcc::Cluster { session_id });
+        self
+    }
+
     /// Advertise the standard 100 MiB graphics pipeline bitmap cache. Call this
     /// before [starting the handshake](Self::start). The default preference is
     /// 16 MiB. Storage grows as the server caches bitmaps, up to the negotiated limit.
@@ -192,6 +206,15 @@ impl Connector {
     #[must_use]
     pub fn with_standard_graphics_cache(mut self) -> Self {
         self.graphics_cache = crate::gfx::BitmapCacheSize::Standard;
+        self
+    }
+
+    /// Offer a previous connection's graphics bitmaps to this server. Pass an empty
+    /// vector to enable export on the first connection. The caller must protect the
+    /// pixels and isolate them by authenticated server and user.
+    #[must_use]
+    pub fn with_persistent_bitmap_cache(mut self, bitmaps: Vec<crate::CachedBitmap>) -> Self {
+        self.persistent_bitmaps = Some(bitmaps);
         self
     }
 
@@ -252,6 +275,7 @@ impl Connector {
             channels: Vec::new(),
             fastpath_input: false,
             unicode_input: false,
+            relative_mouse: false,
             mouse_extended: false,
             horizontal_wheel: false,
             vc_chunk_size: 1600,
@@ -265,6 +289,7 @@ impl Connector {
         Ok(Self {
             config,
             protocol: negotiation.protocol,
+            cluster: None,
             pointer_composition: true,
             #[cfg(feature = "auto-reconnect")]
             reconnect: None,
@@ -275,8 +300,11 @@ impl Connector {
             message_channel: MessageChannel::default(),
             #[cfg(feature = "graphics")]
             graphics_cache: crate::gfx::BitmapCacheSize::Small,
+            persistent_bitmaps: None,
             #[cfg(feature = "licensing")]
             licensing: None,
+            #[cfg(feature = "licensing")]
+            license_resets: 0,
         })
     }
 
@@ -319,13 +347,44 @@ impl Connector {
         if !matches!(self.state, State::Ready) {
             return Err(Error::Invalid("licensing configured after connector start"));
         }
+        self.configure_licensing(identity, entropy, cached)?;
+        Ok(self)
+    }
+
+    /// Check whether a server license request needs a local CAL lookup before
+    /// advancing this packet. A valid-client indication needs no storage access.
+    #[cfg(feature = "licensing")]
+    pub fn license_requested(&self, packet: &[u8]) -> bool {
+        matches!(self.state, State::License)
+            && self.licensing.is_none()
+            && packet.len() <= self.config.limits.max_pdu
+            && matches!(
+                io_data(packet, &self.info).and_then(license_preamble),
+                Ok((1, _, _))
+            )
+    }
+
+    /// Supply the authenticated peer's license and fresh randomness once, either
+    /// before startup or when [`Self::license_requested`] returns true.
+    #[cfg(feature = "licensing")]
+    pub fn configure_licensing(
+        &mut self,
+        identity: licensing::LicenseIdentity,
+        entropy: licensing::LicenseEntropy,
+        cached: Option<licensing::IssuedLicense>,
+    ) -> Result<()> {
+        if !matches!(self.state, State::Ready | State::License) || self.licensing.is_some() {
+            return Err(Error::Invalid(
+                "licensing exchange already configured or closed",
+            ));
+        }
         self.licensing = Some(licensing::LicenseClient::new(
             &self.config,
             identity,
             entropy,
             cached,
         )?);
-        Ok(self)
+        Ok(())
     }
 
     /// Start after authenticated TLS/CredSSP, including the HYBRID_EX early
@@ -343,6 +402,7 @@ impl Connector {
             &self.config,
             self.protocol,
             self.extended_client_data_supported,
+            self.cluster,
         )
         .and_then(|packet| {
             if packet.len() > self.config.limits.max_pdu {
@@ -496,22 +556,29 @@ impl Connector {
                 let data = io_data(packet, &self.info)?;
                 #[cfg(feature = "licensing")]
                 if let Some(client) = &mut self.licensing {
-                    let license = client.process(data)?;
-                    if let Some(reply) = license.reply {
-                        output.packets.push(wire::mcs_send_data(
-                            self.info.user_id,
-                            self.info.io_channel_id,
-                            &reply,
-                        )?);
-                    }
-                    output.issued_license = license.issued;
-                    self.state = if license.complete {
-                        State::DemandActive
-                    } else {
-                        State::License
-                    };
-                    if license.complete {
-                        self.licensing = None;
+                    use licensing::LicenseOutput;
+                    match client.process(data)? {
+                        LicenseOutput::Reply(reply) => {
+                            output.packets.push(wire::mcs_send_data(
+                                self.info.user_id,
+                                self.info.io_channel_id,
+                                &reply,
+                            )?);
+                            self.state = State::License;
+                        }
+                        LicenseOutput::Complete(issued) => {
+                            output.issued_license = issued;
+                            self.state = State::DemandActive;
+                            self.licensing = None;
+                        }
+                        LicenseOutput::Reset => {
+                            if self.license_resets >= 3 {
+                                return Err(Error::Limit("licensing phase resets"));
+                            }
+                            self.license_resets += 1;
+                            self.licensing = None;
+                            self.state = State::License;
+                        }
                     }
                     return Ok(output);
                 }
@@ -533,7 +600,13 @@ impl Connector {
                         break pdu;
                     }
                 };
-                output.packets = activation::activate(&self.config, &mut self.info, demand, false)?;
+                output.packets = activation::activate_cached(
+                    &self.config,
+                    &mut self.info,
+                    demand,
+                    false,
+                    self.persistent_bitmaps.as_mut(),
+                )?;
                 if source != self.info.server_id {
                     return Err(Error::Invalid("MCS server source"));
                 }
@@ -543,6 +616,7 @@ impl Connector {
                 {
                     session.graphics_cache = self.graphics_cache;
                 }
+                session.restore_bitmaps(self.persistent_bitmaps.take());
                 session.multitransport = std::mem::take(&mut self.multitransport);
                 session.message_channel = std::mem::take(&mut self.message_channel);
                 session.initialize_multitransport()?;
@@ -718,10 +792,12 @@ fn client_info(
     body.extend_from_slice(&(address.len() as u16).to_le_bytes());
     body.extend_from_slice(&address);
     body.extend_from_slice(&[2, 0, 0, 0]); // empty clientDir
-    // MS-RDPBCGR 2.2.1.11.1.1.1: performanceFlags requires the preceding
-    // 172-byte time zone and four-byte session ID. Use an unnamed UTC time zone
-    // instead of collecting the caller's local time zone or directory metadata.
-    body.extend_from_slice(&[0; 172]);
+    // performanceFlags requires the preceding time zone and session ID.
+    let zone = config
+        .time_zone
+        .as_ref()
+        .map_or(&[0; 172], crate::ClientTimeZone::as_bytes);
+    body.extend_from_slice(zone);
     body.extend_from_slice(&0u32.to_le_bytes()); // clientSessionId (ignored)
     // Font smoothing is independent of bitmap compression and color quality.
     // Omitting this opt-in can leave Windows text without ClearType rendering.
@@ -738,7 +814,7 @@ fn client_info(
     packet
 }
 
-fn valid_client_license(packet: &[u8]) -> Result<()> {
+fn license_preamble(packet: &[u8]) -> Result<(u8, u8, Reader<'_>)> {
     let mut reader = Reader::new(packet);
     let security = reader.u16_le()?;
     reader.skip(2)?;
@@ -751,6 +827,11 @@ fn valid_client_license(packet: &[u8]) -> Result<()> {
     if length != packet.len() - 4 || !matches!(version, 2 | 3) {
         return Err(Error::Invalid("license preamble"));
     }
+    Ok((kind, version, reader))
+}
+
+fn valid_client_license(packet: &[u8]) -> Result<()> {
+    let (kind, _, mut reader) = license_preamble(packet)?;
     if kind != 0xff {
         return Err(Error::Unsupported("RDS license issuance (MS-RDPELE)"));
     }
@@ -1014,7 +1095,7 @@ pub(crate) mod tests {
             body.extend(data);
             indication_frame(1002, 1005, &body).unwrap()
         };
-        for standard in [false, true] {
+        for (standard, persistent) in [(false, false), (true, false), (true, true)] {
             let config = ClientConfig {
                 graphics_pipeline: true,
                 frame_acknowledgements: std::num::NonZeroU32::new(3),
@@ -1023,6 +1104,15 @@ pub(crate) mod tests {
             let mut connector = Connector::new(config, SecurityProtocol::Hybrid).unwrap();
             if standard {
                 connector = connector.with_standard_graphics_cache();
+            }
+            if persistent {
+                connector = connector.with_persistent_bitmap_cache(vec![crate::CachedBitmap {
+                    key: 0x8877665544332211,
+                    width: 2,
+                    height: 2,
+                    pixels: vec![0; 16],
+                    origin: crate::BitmapOrigin::Graphics,
+                }]);
             }
             let mut connector = license_connector(connector);
             let activated = connector
@@ -1034,7 +1124,13 @@ pub(crate) mod tests {
             let mut create = vec![0x10, 7];
             create.extend(b"Microsoft::Windows::RDS::Graphics\0");
             let opened = connector.advance(&channel_pdu(&create)).unwrap();
-            let caps = opened.packets.last().unwrap();
+            assert_eq!(opened.packets.len(), 2 + usize::from(persistent));
+            if persistent {
+                assert!(opened.packets[2].ends_with(&hex(
+                    "30 07 10 00 00 00 16 00 00 00 01 00 11 22 33 44 55 66 77 88 10 00 00 00"
+                )));
+            }
+            let caps = &opened.packets[1];
             // The final advertised set is RDPGFX_CAPSET_VERSION8.
             let expected: Vec<_> = [0x0008_0004u32, 4, if standard { 0 } else { 2 }]
                 .into_iter()
@@ -1365,10 +1461,12 @@ pub(crate) mod tests {
             .position(|bytes| bytes == [2, 0, 28, 0])
             .unwrap();
         demand[bitmap + 4..bitmap + 6].copy_from_slice(&16u16.to_le_bytes());
-        activation::reactivate(&connector.config, &mut connector.info, &demand).unwrap();
+        activation::reactivate(&connector.config, &mut connector.info, &demand, None).unwrap();
         assert_eq!(connector.info.color_depth(), 16);
         demand[bitmap + 4..bitmap + 6].copy_from_slice(&12u16.to_le_bytes());
-        assert!(activation::reactivate(&connector.config, &mut connector.info, &demand).is_err());
+        assert!(
+            activation::reactivate(&connector.config, &mut connector.info, &demand, None).is_err()
+        );
         assert_eq!(connector.info.color_depth(), 16);
     }
 
@@ -1507,6 +1605,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn client_time_zone_keeps_bias_direction_transition_rules_and_cookie_offset() {
+        let config = ClientConfig {
+            time_zone: Some(
+                crate::ClientTimeZone::new(
+                    300,
+                    "EST",
+                    Some(crate::DaylightSaving {
+                        name: "EDT".into(),
+                        bias: -60,
+                        standard_start: crate::TimeChange::new(11, 0, 1, 2, 0, 0).unwrap(),
+                        daylight_start: crate::TimeChange::new(3, 0, 2, 2, 0, 0).unwrap(),
+                    }),
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let mut connector = Connector::new(config.clone(), SecurityProtocol::Hybrid).unwrap();
+        connector.info.user_id = 1001;
+        connector.info.io_channel_id = 1003;
+        let packet = client_info(&config, &connector.info, Some(&[0x65; 28])).unwrap();
+        let tail = &packet[packet.len() - 172 - 8 - 30..];
+        assert_eq!(&tail[..4], &300i32.to_le_bytes());
+        assert_eq!(&tail[4..12], b"E\0S\0T\0\0\0");
+        assert_eq!(
+            &tail[68..88],
+            &[0, 0, 11, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(&tail[88..96], b"E\0D\0T\0\0\0");
+        assert_eq!(
+            &tail[152..168],
+            &[0, 0, 3, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(&tail[168..172], &(-60i32).to_le_bytes());
+        assert_eq!(&tail[172..182], &[0, 0, 0, 0, 0x80, 0, 0, 0, 28, 0]);
+        assert_eq!(&tail[182..], &[0x65; 28]);
+    }
+
+    #[test]
     fn client_info_requests_font_smoothing_for_every_graphics_quality() {
         for color_depth in [crate::ColorDepth::Bpp16, crate::ColorDepth::Bpp32] {
             for allow_lossy_bitmaps in [false, true] {
@@ -1540,6 +1677,96 @@ pub(crate) mod tests {
                 assert_eq!(reader.u32_le().unwrap(), 0); // clientSessionId
                 assert_eq!(reader.u32_le().unwrap(), 0x80); // no shell-disable flags
                 reader.finish().unwrap();
+            }
+        }
+    }
+
+    #[cfg(feature = "licensing")]
+    #[test]
+    fn load_licenses_only_when_the_authenticated_peer_requests_a_cal() {
+        let mut connector =
+            Connector::new(ClientConfig::default(), SecurityProtocol::Hybrid).unwrap();
+        connector.info.user_id = 1001;
+        connector.info.io_channel_id = 1003;
+        let request = [
+            b"\x80\0\0\0".as_slice(),
+            include_bytes!("connection/licensing/fixtures/ms-rdpele-server-request.bin"),
+        ]
+        .concat();
+        let frame = indication_frame(1002, 1003, &request).unwrap();
+        assert!(!connector.license_requested(&frame));
+        connector.state = State::License;
+        let accepted = hex("80 00 00 00 ff 03 10 00 07 00 00 00 02 00 00 00 04 00 00 00");
+        assert!(!connector.license_requested(&indication_frame(1002, 1003, &accepted).unwrap()));
+        assert!(!connector.license_requested(&indication_frame(1002, 1004, &request).unwrap()));
+        assert!(!connector.license_requested(&frame[..frame.len() - 1]));
+        assert!(connector.license_requested(&frame));
+        connector
+            .configure_licensing(
+                licensing::LicenseIdentity {
+                    platform_id: 0x0401_0000,
+                    hardware_id: [1; 16],
+                },
+                licensing::LicenseEntropy::new([2; 32], [3; 48]),
+                None,
+            )
+            .unwrap();
+        assert!(!connector.license_requested(&frame));
+        let output = connector.advance(&frame).unwrap();
+        let mut response = output.packets[0].clone();
+        response[7] = 0x68;
+        assert_eq!(wire::mcs_indication(&response).unwrap().2[4], 0x13);
+        let accepted = connector
+            .advance(&indication_frame(1002, 1003, &accepted).unwrap())
+            .unwrap();
+        assert!(accepted.packets.is_empty());
+        assert!(!connector.license_requested(&frame));
+    }
+
+    #[cfg(feature = "licensing")]
+    #[test]
+    fn licensing_reset_requires_fresh_entropy_without_replaying_the_previous_request() {
+        let mut connector =
+            Connector::new(ClientConfig::default(), SecurityProtocol::Hybrid).unwrap();
+        connector.info.user_id = 1001;
+        connector.info.io_channel_id = 1003;
+        connector.state = State::License;
+        let data = [
+            b"\x80\0\0\0".as_slice(),
+            include_bytes!("connection/licensing/fixtures/ms-rdpele-server-request.bin"),
+        ]
+        .concat();
+        let frame = indication_frame(1002, 1003, &data).unwrap();
+        let reset = indication_frame(
+            1002,
+            1003,
+            &hex("80 00 00 00 ff 03 10 00 02 00 00 00 03 00 00 00 04 00 00 00"),
+        )
+        .unwrap();
+        for n in 0..4 {
+            assert!(connector.license_requested(&frame));
+            connector
+                .configure_licensing(
+                    licensing::LicenseIdentity {
+                        platform_id: 0,
+                        hardware_id: [1; 16],
+                    },
+                    licensing::LicenseEntropy::new([n; 32], [n + 1; 48]),
+                    None,
+                )
+                .unwrap();
+            let mut packet = connector.advance(&frame).unwrap().packets.remove(0);
+            packet[7] = 0x68;
+            assert_eq!(&wire::mcs_indication(&packet).unwrap().2[16..48], &[n; 32]);
+            let result = connector.advance(&reset);
+            if n == 3 {
+                assert!(matches!(
+                    result,
+                    Err(Error::Limit("licensing phase resets"))
+                ));
+            } else {
+                assert!(result.unwrap().packets.is_empty());
+                assert!(connector.licensing.is_none());
             }
         }
     }
@@ -1597,9 +1824,16 @@ pub(crate) mod tests {
     #[test]
     fn optional_compression_and_color_capabilities_match_the_selected_policy() {
         let mut connector = activated_connector();
-        for enabled in [false, true] {
+        for (bulk_compression, expected) in [
+            (None, 0),
+            (Some(crate::BulkCompression::Rdp4), 0x0080),
+            (Some(crate::BulkCompression::Rdp5), 0x0280),
+            (Some(crate::BulkCompression::Rdp6), 0x0480),
+            (Some(crate::BulkCompression::Rdp61), 0x0680),
+        ] {
+            let enabled = bulk_compression.is_some();
             let config = ClientConfig {
-                bulk_compression: enabled.then_some(crate::BulkCompression::Rdp5),
+                bulk_compression,
                 allow_lossy_bitmaps: enabled,
                 ..ClientConfig::default()
             };
@@ -1607,7 +1841,7 @@ pub(crate) mod tests {
             client[7] = 0x68;
             let data = wire::mcs_indication(&client).unwrap().2;
             let flags = u32::from_le_bytes(data[8..12].try_into().unwrap());
-            assert_eq!(flags & 0x1e80, if enabled { 0x0280 } else { 0 });
+            assert_eq!(flags & 0x1e80, expected);
 
             let mut confirm =
                 activation::activate(&config, &mut connector.info, &demand_active(), false)
@@ -1797,7 +2031,7 @@ pub(crate) mod tests {
             .unwrap();
         demand[bitmap + 12..bitmap + 14].copy_from_slice(&u16::MAX.to_le_bytes());
         let before = connector.info.width;
-        assert!(reactivate(&connector.config, &mut connector.info, &demand).is_err());
+        assert!(reactivate(&connector.config, &mut connector.info, &demand, None).is_err());
         assert_eq!(connector.info.width, before);
     }
 

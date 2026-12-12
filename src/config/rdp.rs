@@ -10,6 +10,27 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdpConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub broker_targets: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub persistent_bitmap_cache: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub printer: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smart_card: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub camera: bool,
+    /// Host-local opaque identifier. A missing explicit device never selects another camera.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_device: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub webauthn: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usb_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial_port: Option<String>,
     pub host: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vpn: Option<super::CstpGateway>,
@@ -38,6 +59,9 @@ pub struct RdpConfig {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mute_audio_in_background: bool,
     pub audio_input: bool,
+    /// Share the local UTC bias and clock-change rules only when explicitly enabled.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub redirect_time_zone: bool,
     pub monitor_count: u8,
     /// None keeps the existing window/virtual layout. Empty selects all attached
     /// displays. Otherwise the first selected display is the remote primary.
@@ -58,6 +82,16 @@ pub struct RdpConfig {
 impl Default for RdpConfig {
     fn default() -> Self {
         Self {
+            gateway: None,
+            broker_targets: Vec::new(),
+            persistent_bitmap_cache: false,
+            printer: false,
+            smart_card: false,
+            camera: false,
+            camera_device: None,
+            webauthn: false,
+            usb_device: None,
+            serial_port: None,
             vpn: None,
             host: "localhost".into(),
             ssh_profile: None,
@@ -79,6 +113,7 @@ impl Default for RdpConfig {
             audio_output: cfg!(any(target_os = "linux", windows)),
             mute_audio_in_background: false,
             audio_input: false,
+            redirect_time_zone: false,
             monitor_count: 1,
             local_monitors: None,
             shared_folders: Vec::new(),
@@ -187,6 +222,8 @@ impl RdpConfig {
 
     pub fn same_server(&self, other: &Self) -> bool {
         super::CstpGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
+            && self.gateway == other.gateway
+            && self.broker_targets == other.broker_targets
             && self.host == other.host
             && self.port == other.port
             && self.ssh_profile == other.ssh_profile
@@ -198,6 +235,42 @@ impl RdpConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(gateway) = &self.gateway
+            && (self.vpn.is_some()
+                || self.ssh_profile.is_some()
+                || !crate::rdp::validate_gateway(gateway))
+        {
+            return Err(invalid(i18n_key::RDP_GATEWAY_INVALID).at_field(i18n_key::RDP_GATEWAY));
+        }
+        if self.broker_targets.len() > 64
+            || self
+                .broker_targets
+                .iter()
+                .any(|host| !crate::rdp::validate_broker_target(host))
+        {
+            return Err(
+                invalid(i18n_key::RDP_BROKER_INVALID).at_field(i18n_key::RDP_BROKER_TARGETS)
+            );
+        }
+        if self.camera_device.as_ref().is_some_and(|id| {
+            id.len() != 64 || !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err(invalid(i18n_key::RDP_CAMERA_INVALID).at_field(i18n_key::RDP_CAMERA));
+        }
+        if self
+            .usb_device
+            .as_ref()
+            .is_some_and(|id| usb_ids(id).is_none())
+        {
+            return Err(invalid(i18n_key::RDP_USB_INVALID).at_field(i18n_key::RDP_USB_DEVICE));
+        }
+        if self
+            .serial_port
+            .as_ref()
+            .is_some_and(|port| !valid_serial(port))
+        {
+            return Err(invalid(i18n_key::RDP_SERIAL_INVALID).at_field(i18n_key::RDP_SERIAL_PORT));
+        }
         if let Some(vpn) = &self.vpn {
             vpn.validate()?;
             if self.ssh_profile.is_some() {
@@ -304,7 +377,7 @@ impl RdpConfig {
         {
             return Err(invalid(i18n_key::RDP_RDP_CERTIFICATE_FINGERPRINT_MUST_CONTAIN_EXACTLY_64_HEXADECIMAL_CHARACTERS));
         }
-        if self.shared_folders.len() > 16 {
+        if self.shared_folders.len() > rustrdp::MAX_DRIVES {
             return Err(invalid(i18n_key::RDP_SHARE_AT_MOST_16_LOCAL_DIRECTORIES));
         }
         for (index, folder) in self.shared_folders.iter().enumerate() {
@@ -337,6 +410,47 @@ pub struct RdpSharedFolder {
     #[serde(default = "default_read_only_share")]
     pub read_only: bool,
 }
+
+impl RdpSharedFolder {
+    /// Pick the first free drive alias for a profile or a running desktop.
+    pub fn next_name<'a>(
+        folders: impl ExactSizeIterator<Item = &'a Self> + Clone,
+    ) -> Option<String> {
+        if folders.len() >= rustrdp::MAX_DRIVES {
+            return None;
+        }
+        (1..=rustrdp::MAX_DRIVES)
+            .map(|index| format!("Local{index}"))
+            .find(|name| {
+                folders
+                    .clone()
+                    .all(|folder| !folder.name.eq_ignore_ascii_case(name))
+            })
+    }
+}
+
+pub(crate) fn usb_ids(id: &str) -> Option<(u16, u16)> {
+    fn parse(value: &str) -> Option<u16> {
+        if value.len() != 4 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(value, 16).ok().filter(|&id| id != 0)
+    }
+    let (vendor, product) = id.split_once(':')?;
+    Some((parse(vendor)?, parse(product)?))
+}
+
+fn valid_serial(port: &str) -> bool {
+    ["COM", "/dev/ttyUSB", "/dev/ttyACM", "/dev/ttyS"]
+        .iter()
+        .any(|prefix| {
+            port.strip_prefix(prefix).is_some_and(|n| {
+                n.parse::<u16>()
+                    .is_ok_and(|v| v <= 256 && (v != 0 || *prefix != "COM") && n == v.to_string())
+            })
+        })
+}
+
 fn default_read_only_share() -> bool {
     true
 }
@@ -347,6 +461,66 @@ mod tests {
     use crate::config::CredentialRef;
     use crate::i18n::messages as i18n_key;
     use uuid::Uuid;
+
+    #[test]
+    fn rdp_routes_and_peripherals_require_explicit_scoped_settings() {
+        let decode =
+            |extra: &str| toml::from_str::<RdpConfig>(&format!("username = 'test'\n{extra}"));
+        let direct = decode("").unwrap();
+        assert!(direct.validate().is_ok());
+        for route in [
+            "gateway = 'rdg.example:443'",
+            "broker_targets = ['desktop.example']",
+        ] {
+            let routed = decode(route).unwrap();
+            assert!(routed.validate().is_ok());
+            assert!(!routed.same_auth_identity(&direct));
+        }
+        for bad in [
+            "gateway = 'http://proxy'",
+            "broker_targets = ['*']",
+            "serial_port = '/etc/passwd'",
+            "usb_device = '*'",
+            "camera_device = '/dev/video0'",
+            "camera_device = ''",
+        ] {
+            assert!(decode(bad).unwrap().validate().is_err(), "{bad}");
+        }
+        assert!(
+            decode("usb_device = 'abcd:0123'\nserial_port = 'COM1'")
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+        let selected = decode(&format!(
+            "camera = true\ncamera_device = '{}'",
+            "af".repeat(32)
+        ))
+        .unwrap();
+        assert!(selected.validate().is_ok());
+        assert_eq!(selected.camera_device, Some("af".repeat(32)));
+    }
+
+    #[test]
+    fn shared_folder_names_skip_existing_aliases_and_reuse_gaps_up_to_the_drive_limit() {
+        let mut folders = Vec::new();
+        for n in 1..=16 {
+            let name = super::RdpSharedFolder::next_name(folders.iter()).unwrap();
+            assert_eq!(name, format!("Local{n}"));
+            folders.push(super::RdpSharedFolder {
+                path: name.clone().into(),
+                name: name.to_ascii_uppercase(),
+                read_only: true,
+            });
+        }
+        folders[1].name = "Work".into();
+        assert!(super::RdpSharedFolder::next_name(folders.iter()).is_none());
+        folders.pop();
+        assert_eq!(
+            super::RdpSharedFolder::next_name(folders.iter()).as_deref(),
+            Some("Local2")
+        );
+    }
 
     #[test]
     fn physical_monitor_profiles_preserve_selection_order_and_ignore_single_window_resize() {

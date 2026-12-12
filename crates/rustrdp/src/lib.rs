@@ -43,7 +43,7 @@
 //! stable client identity, fresh cryptographic randomness and license storage.
 //! Configure the exchange with `Connector::with_licensing`; the Cargo feature
 //! alone does not enable it for a connection.
-//! MPPC receive decompression and lossy planar decoding require no dependencies
+//! RDP 4.0–6.1 bulk receive decompression and lossy planar decoding require no dependencies
 //! and are enabled through [`ClientConfig`], independently of Cargo features.
 //! With the `parallel` feature, the caller can supply a shared Rayon pool for
 //! rendering independent Progressive tiles through `Session::set_graphics_thread_pool`.
@@ -55,8 +55,12 @@
 //! The optional `graphics` feature adds the graphics pipeline with RemoteFX,
 //! ClearCodec and H.264 AVC420/AVC444. Enable it explicitly through
 //! [`ClientConfig::graphics_pipeline`] and acknowledge presented frames.
-//! Standard RemoteApp uses RAIL and windowing orders; Enhanced RemoteApp,
-//! GDI drawing orders and Gateway are unsupported. Optional codecs
+//! Classic desktops support DstBlt, PatBlt, ScrBlt, OpaqueRect, MemBlt and Mem3Blt.
+//! Use [`Connector::with_persistent_bitmap_cache`] with an authenticated peer's
+//! cache and [`Session::take_persistent_bitmaps`] at shutdown for both classic
+//! and graphics pipeline bitmaps. Protect the exported pixels as private data.
+//! Standard RemoteApp uses RAIL and windowing orders. Enhanced RemoteApp
+//! is unsupported. The host supplies the transport. Optional codecs
 //! and CAL exchanges still need broader real-server interoperability validation.
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -71,11 +75,13 @@
     )
 )]
 
+pub mod camera;
 mod channels;
 mod clipboard;
 pub mod compression;
 pub mod connection;
 mod drive;
+pub mod gateway;
 #[cfg(feature = "graphics")]
 mod gfx;
 pub mod graphics;
@@ -86,12 +92,18 @@ pub mod multitransport;
 mod reconnect;
 pub mod remote_app;
 mod session;
+pub mod smartcard;
+mod time_zone;
 pub mod udp;
+pub mod usb;
+pub mod webauthn;
 pub mod wire;
+mod zgfx;
 
 #[cfg(feature = "auto-reconnect")]
 pub use reconnect::AutoReconnectCookie;
 
+pub use channels::DynamicChannelEvent;
 pub use channels::audio::{AudioEvent, AudioFormat, AudioSamples, AudioToken};
 pub use channels::audio_input::{CaptureEvent, CaptureRequest};
 pub use channels::clipboard::encode_clipboard_file_descriptors;
@@ -104,16 +116,19 @@ pub use clipboard::{
 };
 pub use compression::BulkCompression;
 pub use connection::{Connector, HandshakeOutput, NegotiationResponse, SecurityProtocol};
-pub use drive::{DriveCompletion, DriveRequest};
+pub use drive::{DriveCompletion, DriveList, DriveRequest, MAX_DRIVES, Peripheral, PrintRequest};
 #[cfg(feature = "graphics")]
 pub use gfx::GraphicsFrameTiming;
 #[cfg(feature = "graphics")]
 pub use gfx::avc::{Avc420Decoder, Avc420Factory, Avc420Output};
+pub use graphics::{BitmapOrigin, CachedBitmap};
 pub use input::{
-    EncodedInput, Input, InputController, InputGeneration, KeyboardLocks, MouseButton,
+    EncodedInput, Input, InputController, InputGeneration, KeyboardIme, KeyboardLocks, MouseButton,
+    RelativeMouse,
 };
 pub use monitor::Monitor;
 pub use session::{Event, FrameToken, GraphicsFrame, Session};
+pub use time_zone::{ClientTimeZone, DaylightSaving, TimeChange};
 
 /// Result returned by protocol parsing, configuration and local operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -264,6 +279,8 @@ pub struct ClientConfig {
     pub domain: String,
     /// Nonempty client computer name, up to 15 UTF-16 code units.
     pub client_name: String,
+    /// Local time zone for servers that redirect it. None preserves anonymous UTC.
+    pub time_zone: Option<ClientTimeZone>,
     /// Launch one published application using Standard RemoteApp (no graphics pipeline).
     pub remote_app: Option<remote_app::RemoteApp>,
     /// Requested initial desktop width in pixels; default 1280.
@@ -297,6 +314,13 @@ pub struct ClientConfig {
     pub auto_reconnect: bool,
     /// Explicitly shared device names. The caller supplies all filesystem access.
     pub shared_drives: Vec<String>,
+    /// Optional RDPDR devices with host-provided I/O.
+    pub peripherals: Vec<Peripheral>,
+    /// Negotiate session-local drive changes even if there are no initial drives.
+    pub live_drives: bool,
+    /// Extra reliable DVC listeners owned by the caller. Server-created instances
+    /// are delivered separately through [Event::DynamicChannel].
+    pub dynamic_channels: Vec<String>,
     /// Request the Display Control channel; default true.
     pub dynamic_resolution: bool,
     /// Enable the RDP Graphics Pipeline and its video codecs. Requires the
@@ -308,7 +332,9 @@ pub struct ClientConfig {
     pub avc_decoder: Option<Avc420Factory>,
     /// Offer additional reliable and lossy transports. Disabled by default.
     pub multitransport: bool,
-    /// Maximum server-to-client bulk compression package. Disabled by default.
+    /// Maximum server-to-client bulk compression package. Also enables
+    /// opportunistic outbound RDP8-Lite on reliable v3 dynamic channels.
+    /// Disabled by default.
     pub bulk_compression: Option<BulkCompression>,
     /// Allow lossy legacy bitmaps and AVC video; default false. The graphics
     /// pipeline still supports its baseline codecs, including RemoteFX.
@@ -332,6 +358,7 @@ impl Default for ClientConfig {
             username: String::new(),
             domain: String::new(),
             client_name: "RustRDP".into(),
+            time_zone: None,
             remote_app: None,
             width: 1280,
             height: 720,
@@ -352,6 +379,9 @@ impl Default for ClientConfig {
             #[cfg(feature = "auto-reconnect")]
             auto_reconnect: false,
             shared_drives: Vec::new(),
+            peripherals: Vec::new(),
+            live_drives: false,
+            dynamic_channels: Vec::new(),
             bulk_compression: None,
             allow_lossy_bitmaps: false,
             frame_acknowledgements: None,
@@ -375,6 +405,16 @@ impl ClientConfig {
     /// [`Connector::new`] always performs this validation as well.
     pub fn validate(&self) -> Result<()> {
         self.limits.frame_bytes(self.width, self.height)?;
+        if self.dynamic_channels.len() > 32
+            || self.dynamic_channels.iter().any(|name| {
+                name.is_empty()
+                    || name.len() > 255
+                    || !name.is_ascii()
+                    || name.bytes().any(|b| b.is_ascii_control())
+            })
+        {
+            return Err(Error::Invalid("dynamic channel listener"));
+        }
         if let Some(app) = &self.remote_app {
             app.validate()?;
             if self.graphics_pipeline || self.dynamic_resolution || !self.monitors.is_empty() {
@@ -407,11 +447,19 @@ impl ClientConfig {
         {
             return Err(Error::Invalid("initial monitor desktop dimensions"));
         }
-        if self.shared_drives.len() > 16
+        if self.peripherals.len() > 3
+            || self.peripherals.iter().enumerate().any(|(i, p)| {
+                !p.valid()
+                    || self.peripherals[..i]
+                        .iter()
+                        .any(|other| other.id() == p.id())
+            })
+        {
+            return Err(Error::Invalid("peripheral announcement"));
+        }
+        if self.shared_drives.len() > drive::MAX_DRIVES
             || self.shared_drives.iter().enumerate().any(|(i, name)| {
-                name.is_empty()
-                    || name.len() > 7
-                    || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                !drive::valid_name(name)
                     || self.shared_drives[..i]
                         .iter()
                         .any(|previous| previous.eq_ignore_ascii_case(name))
@@ -464,6 +512,7 @@ pub struct ConnectionInfo {
     pub(crate) channels: Vec<Channel>,
     pub(crate) fastpath_input: bool,
     pub(crate) unicode_input: bool,
+    pub(crate) relative_mouse: bool,
     pub(crate) mouse_extended: bool,
     pub(crate) horizontal_wheel: bool,
     pub(crate) vc_chunk_size: usize,
@@ -502,6 +551,11 @@ impl ConnectionInfo {
     /// Whether [`Input::Unicode`] text can be submitted.
     pub fn unicode_input(&self) -> bool {
         self.unicode_input
+    }
+
+    /// The active desktop negotiated MS-RDPBCGR relative mouse input.
+    pub fn relative_mouse(&self) -> bool {
+        self.relative_mouse
     }
 
     /// Whether the peer accepts the back and forward mouse buttons.

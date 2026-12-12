@@ -211,7 +211,7 @@ fn roundtrip(
     }
 }
 
-pub(super) fn outputs() -> Option<Vec<Output>> {
+pub(super) fn outputs() -> Option<(Vec<Output>, Connection)> {
     // A WAYLAND_SOCKET is a one-shot descriptor owned by the application.
     // Enumeration uses a dedicated connection to the named desktop socket.
     if std::env::var_os("WAYLAND_SOCKET").is_some() {
@@ -241,9 +241,10 @@ pub(super) fn outputs() -> Option<Vec<Output>> {
     }
     roundtrip(&conn, &mut queue, &mut state, deadline)?;
     let single = state.globals.len() == 1;
-    state
+    let outputs = state
         .panels
         .into_values()
         .map(|p| p.into_output(single))
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    Some((outputs, conn))
 }

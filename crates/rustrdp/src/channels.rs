@@ -8,6 +8,8 @@ mod display;
 mod dynamic;
 mod rail;
 pub(crate) mod rdpei;
+#[cfg(feature = "graphics")]
+pub(crate) mod video;
 
 use crate::{
     Channel, ClientConfig, ClipboardContent, ClipboardFile, ClipboardFileRequest, Error, Limits,
@@ -18,6 +20,7 @@ pub(crate) use display::LayoutRequest;
 use audio::{Audio, AudioEvent, AudioToken};
 use clipboard::Clipboard;
 use device::Device;
+pub use dynamic::DynamicChannelEvent;
 use dynamic::DynamicChannels;
 use std::borrow::Cow;
 
@@ -64,8 +67,10 @@ pub(crate) enum ChannelEvent {
         offer_id: u64,
     },
     Audio(AudioEvent),
+    DynamicChannel(DynamicChannelEvent),
     Capture(audio_input::CaptureEvent),
     DriveRequest(crate::DriveRequest),
+    Drives(crate::DriveList),
     DisplayReady,
     RemoteApp(crate::remote_app::RemoteAppEvent),
     #[cfg(feature = "graphics")]
@@ -74,6 +79,8 @@ pub(crate) enum ChannelEvent {
     GraphicsData(Vec<u8>),
     #[cfg(feature = "graphics")]
     GraphicsClosed,
+    #[cfg(feature = "graphics")]
+    Video(video::Update),
     RequestRejected(Error),
 }
 
@@ -163,8 +170,13 @@ impl Channels {
                 limits.max_channel_message,
             ),
             dynamic: DynamicChannels::new(limits),
-            audio: Audio::new(limits.max_channel_message),
-            device: Device::new(&config.client_name, config.shared_drives.clone()),
+            audio: Audio::with_playback(limits.max_channel_message, config.audio_output),
+            device: Device::new(
+                &config.client_name,
+                config.shared_drives.clone(),
+                config.live_drives,
+            )
+            .with_peripherals(config.peripherals.clone()),
             rail: rail::Rail::new(config),
             limits,
             chunk_size: 0,
@@ -313,6 +325,11 @@ impl Channels {
         token: AudioToken,
         elapsed_ms: u32,
     ) -> Result<Vec<ChannelEvent>> {
+        if token.dynamic {
+            let id = self.channel_id(Kind::Dynamic)?;
+            let actions = self.dynamic.confirm_playback(token, elapsed_ms)?;
+            return self.events(id, actions);
+        }
         let id = self.channel_id(Kind::Audio)?;
         let actions = self.audio.confirm(token, elapsed_ms)?;
         self.events(id, actions)
@@ -338,6 +355,9 @@ impl Channels {
     }
     pub fn cancel_viewport(&mut self) {
         self.dynamic.cancel_viewport();
+    }
+    pub fn display_ready(&self) -> bool {
+        !self.suspended && self.dynamic.display_ready()
     }
     pub fn touch_ready(&self) -> bool {
         !self.suspended && self.dynamic.touch_ready()
@@ -412,12 +432,34 @@ impl Channels {
         let actions = self.dynamic.receive_tunnel(protocol, data)?;
         self.events(id, actions)
     }
+    pub fn attach_drive(&mut self, name: String) -> Result<Vec<ChannelEvent>> {
+        let id = self.channel_id(Kind::Device)?;
+        let actions = self.device.attach(name)?;
+        self.events(id, actions)
+    }
+    pub fn detach_drive(&mut self, device: u32) -> Result<Vec<ChannelEvent>> {
+        let id = self.channel_id(Kind::Device)?;
+        let actions = self.device.detach(device)?;
+        self.events(id, actions)
+    }
     pub fn complete_drive(
         &mut self,
         completion: crate::DriveCompletion,
     ) -> Result<Vec<ChannelEvent>> {
         let id = self.channel_id(Kind::Device)?;
         let actions = self.device.complete(completion)?;
+        self.events(id, actions)
+    }
+
+    pub fn send_external(&mut self, channel: u32, data: Vec<u8>) -> Result<Vec<ChannelEvent>> {
+        let id = self.channel_id(Kind::Dynamic)?;
+        let actions = self.dynamic.send_external(channel, data)?;
+        self.events(id, actions)
+    }
+
+    pub fn close_external(&mut self, channel: u32) -> Result<Vec<ChannelEvent>> {
+        let id = self.channel_id(Kind::Dynamic)?;
+        let actions = self.dynamic.close_external(channel)?;
         self.events(id, actions)
     }
 

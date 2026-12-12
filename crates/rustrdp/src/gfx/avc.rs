@@ -11,7 +11,7 @@ pub use backend::{Avc420Decoder, Avc420Factory, Avc420Output};
 #[cfg(test)]
 mod tests;
 
-pub(super) struct Avc {
+pub(crate) struct Avc {
     decoder: backend::DecoderPair,
     width: usize,
     height: usize,
@@ -97,7 +97,7 @@ impl Avc {
         Self::with_platform(width, height, limits, None)
     }
 
-    pub(super) fn with_platform(
+    pub(crate) fn with_platform(
         width: u16,
         height: u16,
         limits: Limits,
@@ -115,6 +115,38 @@ impl Avc {
 
     pub(super) fn take_audit(&mut self) -> (u64, u64) {
         std::mem::take(&mut self.audit)
+    }
+
+    // MS-RDPEVOR delivers complete AVC420 pictures without RDPGFX region headers.
+    pub(crate) fn video_frame(
+        &mut self,
+        bytes: &[u8],
+        width: u16,
+        height: u16,
+    ) -> Result<Option<Vec<u8>>> {
+        let info = validate_parameter_sets(bytes, self.limits)?;
+        let Some(picture) = self.decoder.decode(bytes, info)? else {
+            return Ok(None);
+        };
+        let frame = picture.as_yuv();
+        let (w, h) = frame.dimensions();
+        validate_canvas(w as u64, h as u64, self.limits)?;
+        if w < usize::from(width) || h < usize::from(height) {
+            return Err(Error::Invalid("video picture dimensions"));
+        }
+        let mut pixels = vec![255; usize::from(width) * usize::from(height) * 4];
+        paint_420(
+            frame,
+            Rect {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            &mut pixels,
+            usize::from(width),
+        );
+        Ok(Some(pixels))
     }
 
     pub(super) fn decode(

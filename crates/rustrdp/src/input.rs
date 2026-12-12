@@ -26,6 +26,22 @@ pub enum MouseButton {
     Forward,
 }
 
+/// Server IME state from MS-RDPBCGR §2.2.8.2.2.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardIme {
+    /// Whether the server opened its input method.
+    pub open: bool,
+    /// Raw IME_CMODE flags. Hosts should only apply the modes they support.
+    pub conversion_mode: u32,
+}
+
+impl KeyboardIme {
+    /// IME_CMODE_NOCONVERSION explicitly disables conversion even on an open IME.
+    pub fn active(self) -> bool {
+        self.open && self.conversion_mode & 0x100 == 0
+    }
+}
+
 /// Toggle-key state shared by input synchronization and keyboard LED reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyboardLocks {
@@ -55,6 +71,33 @@ impl KeyboardLocks {
             | (u8::from(self.caps_lock) << 2)
             | (u8::from(self.kana_lock) << 3)
     }
+}
+
+/// Mouse input while the client has locked the local pointer. The remote
+/// host owns pointer acceleration and position. See MS-RDPBCGR 2.2.8.1.1.3.1.1.7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelativeMouse {
+    /// Signed movement since the previous sample, in native device units.
+    Move {
+        /// Positive to the right.
+        dx: i16,
+        /// Positive downwards.
+        dy: i16,
+    },
+    /// Change a button at the current remote position.
+    Button {
+        /// Button to update.
+        button: MouseButton,
+        /// True for button-down, false for button-up.
+        pressed: bool,
+    },
+    /// Ordinary wheel input without an absolute move.
+    Wheel {
+        /// True for horizontal scrolling.
+        horizontal: bool,
+        /// Signed Windows wheel units, 120 per notch.
+        delta: i16,
+    },
 }
 
 /// One local input operation in remote desktop coordinates.
@@ -93,6 +136,8 @@ pub enum Input {
     PasteWithShift,
     /// Send Shift+Insert, preserving physical keys held across the gesture.
     PasteWithShiftInsert,
+    /// Send a relative mouse event when [`ConnectionInfo::relative_mouse`] allows it.
+    RelativeMouse(RelativeMouse),
     /// Move the remote pointer.
     Pointer {
         /// Horizontal coordinate in remote desktop pixels.
@@ -133,6 +178,7 @@ pub(crate) struct InputState {
     pending_locks: Option<KeyboardLocks>,
     position: (u16, u16),
     wheel_positioned: bool,
+    relative: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +199,11 @@ enum Event {
         code: u16,
         released: bool,
     },
+    Relative {
+        flags: u16,
+        dx: i16,
+        dy: i16,
+    },
     Mouse {
         extended: bool,
         flags: u16,
@@ -172,7 +223,7 @@ impl InputState {
         info: &ConnectionInfo,
     ) -> Result<Vec<Vec<u8>>> {
         // Never turn a held button/modifier into a drag or application gesture.
-        if !self.keys.is_empty() || !self.buttons.is_empty() {
+        if self.relative || !self.keys.is_empty() || !self.buttons.is_empty() {
             return Ok(Vec::new());
         }
         if info.width == 0 || info.height == 0 {
@@ -253,6 +304,28 @@ impl InputState {
             Input::Paste => self.paste(0x2f, &[CONTROL], &mut events),
             Input::PasteWithShift => self.paste(0x2f, &[CONTROL, SHIFT], &mut events),
             Input::PasteWithShiftInsert => self.paste(0xe052, &[SHIFT], &mut events),
+            Input::RelativeMouse(mouse) => {
+                if !info.relative_mouse {
+                    return Err(Error::Unsupported("relative mouse"));
+                }
+                match mouse {
+                    RelativeMouse::Move { dx, dy } => events.push(Event::Relative {
+                        flags: 0x0800,
+                        dx,
+                        dy,
+                    }),
+                    RelativeMouse::Button { button, pressed } => {
+                        if self.set_button(button, pressed, info)? {
+                            events.push(relative_button(button, pressed));
+                        }
+                    }
+                    RelativeMouse::Wheel { horizontal, delta } => {
+                        check_wheel(horizontal, info)?;
+                        wheel(horizontal, delta, &mut events);
+                    }
+                }
+                self.relative = true;
+            }
             Input::Pointer { x, y } => {
                 if preceding.is_empty() {
                     let event = self.move_to(x, y, info);
@@ -268,18 +341,9 @@ impl InputState {
                 x,
                 y,
             } => {
-                if matches!(button, MouseButton::Back | MouseButton::Forward)
-                    && !info.mouse_extended
-                {
-                    return Err(Error::Unsupported("extended mouse buttons"));
-                }
+                let changed = self.set_button(button, pressed, info)?;
                 let previous = self.position;
                 let movement = self.move_to(x, y, info);
-                let changed = if pressed {
-                    self.buttons.insert(button)
-                } else {
-                    self.buttons.remove(&button)
-                };
                 // Button events carry their own coordinates (MS-RDPBCGR
                 // 2.2.8.1.1.3.1.1.3/.4). A repeated button state at a new
                 // pixel is still a move.
@@ -296,9 +360,7 @@ impl InputState {
                 x,
                 y,
             } => {
-                if horizontal && !info.horizontal_wheel {
-                    return Err(Error::Unsupported("horizontal mouse wheel"));
-                }
+                check_wheel(horizontal, info)?;
                 // MS-RDPBCGR 2.2.8.1.1.3.1.1.3: servers SHOULD ignore wheel
                 // coordinates. An ordered MOVE establishes the pointer position.
                 let previous = self.position;
@@ -306,25 +368,7 @@ impl InputState {
                 if !self.wheel_positioned || self.position != previous || delta == 0 {
                     events.push(movement);
                 }
-                let mut remaining = i32::from(delta);
-                while remaining != 0 {
-                    // Two WHEEL_DELTA detents fit in the signed 9-bit field.
-                    // Split oversized rotations on a detent boundary so an
-                    // ordinary wheel does not produce fractional wheel events.
-                    let rotation = if (-256..=255).contains(&remaining) {
-                        remaining
-                    } else {
-                        remaining.signum() * 240
-                    };
-                    remaining -= rotation;
-                    events.push(Event::Mouse {
-                        extended: false,
-                        flags: (if horizontal { 0x0400 } else { 0x0200 })
-                            | (rotation as u16 & 0x01ff),
-                        x: 0,
-                        y: 0,
-                    });
-                }
+                wheel(horizontal, delta, &mut events);
             }
             Input::ReleaseAll => {
                 self.pending_locks = None;
@@ -333,11 +377,14 @@ impl InputState {
                         .into_iter()
                         .map(|code| key(code, KeyAction::Release)),
                 );
-                events.extend(
-                    std::mem::take(&mut self.buttons)
-                        .into_iter()
-                        .map(|button| mouse_button(button, false, self.position)),
-                );
+                events.extend(std::mem::take(&mut self.buttons).into_iter().map(|button| {
+                    if self.relative && info.relative_mouse {
+                        relative_button(button, false)
+                    } else {
+                        mouse_button(button, false, self.position)
+                    }
+                }));
+                self.relative = false;
             }
         }
         // MS-RDPBCGR 3.2.5.8.1.1: syncing with all keys/buttons up avoids
@@ -355,7 +402,24 @@ impl InputState {
             .collect()
     }
 
+    fn set_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        info: &ConnectionInfo,
+    ) -> Result<bool> {
+        if matches!(button, MouseButton::Back | MouseButton::Forward) && !info.mouse_extended {
+            return Err(Error::Unsupported("extended mouse buttons"));
+        }
+        Ok(if pressed {
+            self.buttons.insert(button)
+        } else {
+            self.buttons.remove(&button)
+        })
+    }
+
     fn move_to(&mut self, x: u16, y: u16, info: &ConnectionInfo) -> Event {
+        self.relative = false;
         self.position = (x.min(info.width - 1), y.min(info.height - 1));
         Event::Mouse {
             extended: false,
@@ -432,7 +496,35 @@ fn key(scancode: u16, action: KeyAction) -> Event {
     }
 }
 
-fn mouse_button(button: MouseButton, pressed: bool, (x, y): (u16, u16)) -> Event {
+fn check_wheel(horizontal: bool, info: &ConnectionInfo) -> Result<()> {
+    if horizontal && !info.horizontal_wheel {
+        return Err(Error::Unsupported("horizontal mouse wheel"));
+    }
+    Ok(())
+}
+
+fn wheel(horizontal: bool, delta: i16, events: &mut Vec<Event>) {
+    let mut remaining = i32::from(delta);
+    while remaining != 0 {
+        // Two WHEEL_DELTA detents fit in the signed 9-bit field.
+        // Split oversized rotations on a detent boundary so an
+        // ordinary wheel does not produce fractional wheel events.
+        let rotation = if (-256..=255).contains(&remaining) {
+            remaining
+        } else {
+            remaining.signum() * 240
+        };
+        remaining -= rotation;
+        events.push(Event::Mouse {
+            extended: false,
+            flags: (if horizontal { 0x0400 } else { 0x0200 }) | (rotation as u16 & 0x01ff),
+            x: 0,
+            y: 0,
+        });
+    }
+}
+
+fn button_flags(button: MouseButton, pressed: bool) -> (bool, u16) {
     let (extended, flag) = match button {
         MouseButton::Left => (false, 0x1000),
         MouseButton::Right => (false, 0x2000),
@@ -440,9 +532,22 @@ fn mouse_button(button: MouseButton, pressed: bool, (x, y): (u16, u16)) -> Event
         MouseButton::Back => (true, 1),
         MouseButton::Forward => (true, 2),
     };
+    (extended, flag | if pressed { 0x8000 } else { 0 })
+}
+
+fn relative_button(button: MouseButton, pressed: bool) -> Event {
+    Event::Relative {
+        flags: button_flags(button, pressed).1,
+        dx: 0,
+        dy: 0,
+    }
+}
+
+fn mouse_button(button: MouseButton, pressed: bool, (x, y): (u16, u16)) -> Event {
+    let (extended, flags) = button_flags(button, pressed);
     Event::Mouse {
         extended,
-        flags: flag | if pressed { 0x8000 } else { 0 },
+        flags,
         x,
         y,
     }
@@ -464,7 +569,7 @@ fn fast_path(events: &[Event]) -> Result<Vec<u8>> {
             Event::Synchronize(_) => 1,
             Event::Key { .. } => 2,
             Event::Unicode { .. } => 3,
-            Event::Mouse { .. } => 7,
+            Event::Mouse { .. } | Event::Relative { .. } => 7,
         })
         .sum();
     let short_length = 2 + usize::from(count > 15) + event_bytes;
@@ -489,6 +594,12 @@ fn fast_path(events: &[Event]) -> Result<Vec<u8>> {
             Event::Unicode { code, released } => {
                 packet.push(0x80 | u8::from(released));
                 packet.extend_from_slice(&code.to_le_bytes());
+            }
+            Event::Relative { flags, dx, dy } => {
+                packet.push(0xa0); // FASTPATH_INPUT_EVENT_MOUSEREL
+                packet.extend_from_slice(&flags.to_le_bytes());
+                packet.extend_from_slice(&dx.to_le_bytes());
+                packet.extend_from_slice(&dy.to_le_bytes());
             }
             Event::Mouse {
                 extended,
@@ -530,6 +641,7 @@ fn slow_path(events: &[Event], info: &ConnectionInfo) -> Result<Vec<u8>> {
                 0,
             ),
             Event::Unicode { code, released } => (5, if released { 0x8000 } else { 0 }, code, 0),
+            Event::Relative { flags, dx, dy } => (0x8004, flags, dx as u16, dy as u16),
             Event::Mouse {
                 extended,
                 flags,
@@ -631,6 +743,7 @@ mod tests {
             channels: vec![],
             fastpath_input,
             unicode_input: true,
+            relative_mouse: false,
             mouse_extended: true,
             horizontal_wheel: true,
             vc_chunk_size: 1600,
@@ -641,6 +754,79 @@ mod tests {
             message_channel_id: None,
             multitransport_flags: 0,
         }
+    }
+
+    #[test]
+    fn relative_mouse_preserves_signed_motion_buttons_and_wheel_without_absolute_warps() {
+        for fast in [true, false] {
+            let mut info = info(fast);
+            let mut state = InputState::default();
+            let movement = Input::RelativeMouse(RelativeMouse::Move {
+                dx: -32768,
+                dy: 32767,
+            });
+            assert!(matches!(
+                state.encode(movement.clone(), &info),
+                Err(Error::Unsupported(_))
+            ));
+            info.relative_mouse = true;
+            for (event, flags, dx, dy) in [
+                (movement, 0x0800u16, i16::MIN, i16::MAX),
+                (
+                    Input::RelativeMouse(RelativeMouse::Button {
+                        button: MouseButton::Back,
+                        pressed: true,
+                    }),
+                    0x8001,
+                    0,
+                    0,
+                ),
+                (
+                    Input::RelativeMouse(RelativeMouse::Wheel {
+                        horizontal: false,
+                        delta: 120,
+                    }),
+                    0x0278,
+                    0,
+                    0,
+                ),
+                (Input::ReleaseAll, 1, 0, 0),
+            ] {
+                let packets = state.encode(event, &info).unwrap();
+                assert_eq!(packets.len(), 1);
+                let wheel = flags == 0x0278;
+                let mut expected = if fast {
+                    vec![4, 9, if wheel { 0x20 } else { 0xa0 }]
+                } else {
+                    vec![1, 0, 0, 0, 0, 0, 0, 0, if wheel { 1 } else { 4 }, 0x80]
+                };
+                expected.extend(flags.to_le_bytes());
+                expected.extend(dx.to_le_bytes());
+                expected.extend(dy.to_le_bytes());
+                assert!(packets[0].ends_with(&expected), "{:?}", packets[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn relative_mouse_reactivation_releases_revoked_clicks_without_repositioning() {
+        let mut peer = info(true);
+        peer.relative_mouse = true;
+        let controller = SessionInput::new(&peer);
+        controller.resume(&peer);
+        controller
+            .encode(Input::RelativeMouse(RelativeMouse::Button {
+                button: MouseButton::Left,
+                pressed: true,
+            }))
+            .unwrap();
+        // The transport might discard this release with the invalid generation.
+        controller.encode(Input::ReleaseAll).unwrap();
+        controller.suspend();
+        assert_eq!(
+            controller.release_after_activation(&peer).unwrap(),
+            [vec![4, 9, 0xa0, 0, 0x10, 0, 0, 0, 0]]
+        );
     }
 
     #[test]

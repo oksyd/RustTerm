@@ -246,6 +246,9 @@ impl Drop for Receiver {
 
 fn payload_bytes(command: &RdpCommand) -> usize {
     match command {
+        RdpCommand::SetMonitorLayout(monitors) => monitors
+            .capacity()
+            .saturating_mul(size_of::<rustrdp::Monitor>()),
         RdpCommand::Touch { frame, .. } => frame
             .contacts
             .capacity()

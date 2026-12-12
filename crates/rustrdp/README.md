@@ -19,23 +19,29 @@ permitted on the connection. Unsupported extensions must stay unadvertised.
 | Area | Implemented scope and boundaries |
 | --- | --- |
 | Connection | NLA/HYBRID_EX and explicit RDSTLS negotiation; GCC, MCS channel joins, licensing completion, activation and reactivation. The caller supplies verified TLS and authentication. |
-| Desktop settings | Color depth, desktop scale, monitor layout, font smoothing, independent audio playback and microphone flags. Extended Info uses an unnamed UTC time zone; local time-zone redirection is not implemented. |
+| Desktop settings | Color depth, desktop scale, monitor layout, font smoothing, independent audio playback and microphone flags. Callers can supply a UTC bias and recurring daylight saving rules through `ClientConfig::time_zone`. The default is unnamed UTC. |
 | Session | Coalesced Share PDUs, startup status/error notifications, fast-path fragmentation, disconnects and frame acknowledgements. Optional automatic reconnection uses a volatile cookie bound to the authenticated session. |
-| Bitmap graphics | Raw 8/15/16/24/32-bit, interleaved RLE, planar, NSCodec, palettes, surface commands and pointers. NSCodec and lossy planar modes are opt-in. |
-| Graphics pipeline | RemoteFX, Progressive, ClearCodec, planar, alpha, AVC420 and AVC444/v2; surface copies, bitmap cache, reset and output mapping. AVC follows the confirmed version and flags. Callers may provide a platform H.264 decoder; OpenH264 handles unsupported devices and formats. Scaled mapping and RemoteApp window mapping are not advertised. |
-| Input | Fast/slow-path scancodes, Unicode, mouse buttons and wheels, with capability checks and release of tracked keys/buttons. Hosts can synchronize Caps, Num, Scroll and Kana Lock on focus and receive server keyboard indicator updates. MS-RDPEI sends native multitouch frames and negotiates version 2.0 for single-pen hover, tip contact, buttons, pressure, twist and tilt. Server IME integration remains unsupported. |
-| Virtual channels | Bounded static-channel reassembly and dynamic-channel versions 1/2. When `drdynvc` is negotiated, the client accepts one ECHO channel opened over TCP or reliable UDP for server-initiated network probes (MS-RDPEECO). Unsupported listeners are declined. Dynamic-channel version 3 compression is not negotiated. |
+| Bulk compression | Receive MPPC (4.0 and 5.0), NCrush (6.0) and XCrush (6.1). Set `ClientConfig::bulk_compression` to the highest package to offer. The default is off. |
+| Bitmap graphics | Raw 8/15/16/24/32-bit, interleaved RLE, planar, NSCodec, palettes, surface commands and pointers. NSCodec and lossy planar modes are opt-in. Classic GDI handles blits, multi-rectangle orders, NineGrid, lines, polygons, ellipses, glyphs and saved regions. Bitmap, glyph, fragment, brush and offscreen caches have explicit limits. |
+| Graphics pipeline | RemoteFX, Progressive, ClearCodec, planar, alpha, AVC420 and AVC444/v2. Includes surface copies, bitmap cache, reset and scaled desktop output mapping for negotiated GFX 10.5–10.7. AVC follows the confirmed version and flags. Callers may provide a platform H.264 decoder. OpenH264 handles unsupported devices and formats. |
+| Video | MS-RDPEVOR H.264 presentations use MS-RDPEGT geometry, clipping and desktop composition. Requires the graphics pipeline and permission to use lossy codecs. |
+| Cache | Opt-in persistent cache import and export for GFX and classic revision 2 bitmap caches. The host authenticates the peer and stores the bitmaps. |
+| Input | Fast/slow-path scancodes, Unicode, mouse buttons and wheels, with capability checks and release of tracked keys/buttons. Use `Input::RelativeMouse` with native pointer deltas only when `ConnectionInfo::relative_mouse()` is true. Hosts can synchronize Caps, Num, Scroll and Kana Lock on focus and receive server keyboard indicator updates. MS-RDPEI sends native multitouch frames and negotiates version 2.0 for single-pen hover, tip contact, buttons, pressure, twist and tilt. Hosts receive the server IME open state and conversion flags in `Event::KeyboardIme`. |
+| Virtual channels | Bounded static-channel reassembly and dynamic-channel versions 1–3. Reliable v3 channels decode mixed plain and RDP8-Lite blocks with independent histories. When bulk compression is enabled, the client compresses outgoing blocks only if it saves bytes. One ECHO listener supports server-initiated probes over TCP or reliable UDP (MS-RDPEECO). |
 | RemoteApp | Standard RAIL handshake, application execution, launch results, window/desktop orders, focus, system commands and local move/resize messages. The caller owns native windows and input. Enhanced RemoteApp/GFX window mapping and notification-area integration are not implemented. |
 | Clipboard | Unicode text, image/HTML formats, file streaming and locking, subject to caller policy and peer capabilities. |
-| Audio | Playback and microphone negotiation, PCM and optional AAC/ADPCM codecs; the caller owns devices and capture permission. |
-| Display and devices | Dynamic monitor layout and drive-redirection messages; the caller performs filesystem operations. Printer, serial, smart-card and USB redirection are not implemented. |
+| Audio | Static RDPSND and reliable or lossy dynamic playback, microphone negotiation, PCM and optional AAC/ADPCM codecs. The caller owns devices and capture permission. |
+| Display and devices | Dynamic monitor layouts, server monitor rectangles from Share and GFX updates, and drive redirection. Enable `ClientConfig::live_drives` and wait for `Event::Drives` with `hotplug` before calling `Session::attach_drive` or `Session::detach_drive`. The caller performs filesystem operations and directory change notifications. Register an optional printer, serial port or smart-card reader with `ClientConfig::peripherals`. Handle `Event::DriveRequest` for the announced device ID and return its completion. |
+| Host extensions | Register named listeners in `ClientConfig::dynamic_channels`. Handle `Event::DynamicChannel` and reply with `Session::send_dynamic_channel`. The `camera`, `usb` and `webauthn` modules handle protocol messages. The caller owns devices, permissions and user interaction. Camera streams expose native media types. USB supports alternate settings, per-packet isochronous completion and ASAP scheduling. |
 | Multitransport | UDP transports, authenticated tunnel framing, channel migration and network measurement. The caller supplies TLS/DTLS, sockets and timing. |
-| Licensing | Optional CAL challenge, issuance and cached-license exchange; requires caller-supplied identity, fresh entropy and secure storage. |
+| Licensing | Optional CAL challenge, issuance, upgrades and reuse. On `Connector::license_requested`, call `configure_licensing` with a stable client identity, fresh entropy and any matching local CAL before advancing the packet. New license requests currently require ISO-8859-1 user and machine names. Protect each `HandshakeOutput::issued_license` in local storage. |
 
-Server-redirection payloads are exposed to the caller for authenticated handoffs.
-RustTerm currently follows same-endpoint RDSTLS handoffs; general connection-broker
-redirection is not implemented. Gateway, Enhanced RemoteApp, GDI drawing orders and Standard
-RDP Security are also outside the current scope.
+For Connection Broker, enable `Connector::with_server_redirection`, parse the
+handoff with `connection::BrokerRedirection::parse` and validate the destination
+before using `connection::broker_request`. The `gateway` module handles MS-TSGU
+packets. The caller verifies the destination, authenticates to the gateway and
+supplies the network transport.
+Enhanced RemoteApp and Standard RDP Security remain outside this library's scope.
 
 ## Verification
 

@@ -1,4 +1,6 @@
 picker-upload-to = Upload to { $connection }
+picker-share-read-only = Share with { $connection } · Read-only for this session
+picker-confirm-share = Share read-only
 picker-copy-to-remote-clipboard = Copy to the clipboard on { $connection }
 picker-download-from = Download from { $connection }
 picker-computer = This PC

@@ -14,7 +14,7 @@ pub(crate) mod managed_keys;
 mod paths;
 mod profiles;
 mod pve;
-mod rdp;
+pub(crate) mod rdp;
 mod recents;
 mod redis;
 mod settings;

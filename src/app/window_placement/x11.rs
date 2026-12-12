@@ -4,7 +4,6 @@ use rustterm::rdp::monitors::PhysicalLayout;
 use x11rb::{
     connection::Connection,
     protocol::{
-        randr::{ConnectionExt as _, NotifyMask},
         shape::{ConnectionExt as _, SK, SO},
         xinerama::ConnectionExt as _,
         xproto::{
@@ -78,11 +77,6 @@ impl Placement {
             values.value32().is_some_and(|mut v| v.any(|a| a == atom)),
             "fullscreen monitor selection unavailable"
         );
-        conn.randr_select_input(
-            root,
-            NotifyMask::SCREEN_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::CRTC_CHANGE,
-        )?
-        .check()?;
         Ok(Self {
             root,
             window,

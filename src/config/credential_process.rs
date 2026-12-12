@@ -33,6 +33,20 @@ impl ProcessCredentialStore {
         }
     }
 
+    pub(crate) fn for_rdp_bitmaps() -> Self {
+        Self {
+            scope: StoreScope::RdpBitmaps,
+            timeout: Duration::from_secs(2),
+        }
+    }
+
+    pub(crate) fn for_rdp_licenses() -> Self {
+        Self {
+            scope: StoreScope::RdpLicenses,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
     pub(super) fn for_managed_keys() -> Self {
         Self {
             scope: StoreScope::ManagedKeys,

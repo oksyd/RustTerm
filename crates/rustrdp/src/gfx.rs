@@ -6,10 +6,10 @@ mod clear;
 mod codecs;
 mod progressive;
 mod rfx;
+mod scale;
 #[cfg(test)]
 mod tests;
 mod wavelet;
-mod zgfx;
 
 use std::{
     collections::BTreeMap,
@@ -20,12 +20,19 @@ use crate::{
     Error, Limits, Result,
     graphics::{Damage, DamageRegions, Graphics},
     wire::Reader,
+    zgfx,
 };
 
 // MS-RDPEGFX 2.2.3.6: AVC_THINCLIENT requests a YUV444 preference.
 // Accept the server's choice of chroma mode when AVC is enabled.
-const CAPABILITIES: [(u32, u32); 7] = [
-    (0x000a_0701, 0x82),
+const VERSION_105: u32 = 0x000a_0502;
+const VERSION_107: u32 = 0x000a_0701;
+const SCALEDMAP_DISABLE: u32 = 0x80;
+const AVC_DISABLED: u32 = 0x20;
+const CAPABILITIES: [(u32, u32); 9] = [
+    (VERSION_107, 2),
+    (0x000a_0600, 2),
+    (VERSION_105, 2),
     (0x000a_0400, 2),
     (0x000a_0301, 0),
     (0x000a_0200, 2),
@@ -141,20 +148,14 @@ struct Surface {
     codecs: codecs::Codecs,
 }
 
-struct OutputMapping {
-    origin: (usize, usize),
+pub(crate) struct OutputMapping {
+    pub(crate) origin: (usize, usize),
+    pub(crate) target: (u16, u16),
+    pub(crate) scale: Option<scale::Scale>,
     pending: bool,
 }
 
 impl Surface {
-    fn bounds(&self) -> Rect {
-        Rect {
-            left: 0,
-            top: 0,
-            right: self.width,
-            bottom: self.height,
-        }
-    }
     fn dirty(&mut self, rect: Rect) {
         self.damage.add(rect.into());
     }
@@ -353,14 +354,11 @@ impl Surface {
     }
 }
 
-#[derive(Default)]
-struct CachedBitmap {
-    width: u16,
-    height: u16,
-    pixels: Vec<u8>,
-}
+mod cache;
+use crate::CachedBitmap;
 
 pub(crate) enum FrameEvent {
+    MonitorLayout(Vec<[i32; 4]>),
     Begin(u32),
     End { id: u32, total: u32 },
     Reset { width: u16, height: u16 },
@@ -418,6 +416,7 @@ pub(crate) struct Gfx {
     surfaces: BTreeMap<u16, Surface>,
     cache: BTreeMap<u16, CachedBitmap>,
     cache_bytes: usize,
+    pending_import: Vec<CachedBitmap>,
     surface_bytes: usize,
     cache_size: BitmapCacheSize,
     zgfx: zgfx::Decoder,
@@ -448,6 +447,7 @@ impl Gfx {
             surfaces: BTreeMap::new(),
             cache: BTreeMap::new(),
             cache_bytes: 0,
+            pending_import: Vec::new(),
             surface_bytes: 0,
             cache_size,
             zgfx: zgfx::Decoder::new(),
@@ -486,7 +486,7 @@ impl Gfx {
             let flags = if self.allow_avc {
                 flags
             } else if version >= 0x000a_0002 {
-                flags | 0x20 // AVC_DISABLED
+                flags | AVC_DISABLED
             } else {
                 flags & !0x10 // AVC420_ENABLED in RDP 8.1
             };
@@ -566,7 +566,7 @@ impl Gfx {
                         .offered_capabilities()
                         .find(|(value, _)| *value == version);
                     let Some((_, offered)) = offered else {
-                        if matches!(version, 0x000a_0100 | 0x000a_0502 | 0x000a_0600) {
+                        if version == 0x000a_0100 {
                             return Err(Error::Invalid("unoffered graphics capability version"));
                         }
                         continue;
@@ -578,17 +578,20 @@ impl Gfx {
                         return Err(Error::Invalid("graphics capabilities size"));
                     }
                     let flags = Reader::new(caps).u32_le()?;
-                    // Restrictions must survive confirmation: clearing
-                    // AVC_DISABLED or SCALEDMAP_DISABLE would enable operations
-                    // that were explicitly excluded from our capabilities.
+                    // The client AVC_DISABLED restriction must survive confirmation.
                     // The server can constrain its own cache use. Version 10.3
                     // fixes the cache at 16 MiB and has no small-cache flag.
-                    let supported = if version == VERSION_103 {
-                        offered
-                    } else {
-                        offered | SMALL_CACHE_FLAG
+                    let supported = match version {
+                        VERSION_103 => offered | AVC_DISABLED,
+                        VERSION_107 => {
+                            offered | SMALL_CACHE_FLAG | AVC_DISABLED | SCALEDMAP_DISABLE
+                        }
+                        0x000a_0002.. => offered | SMALL_CACHE_FLAG | AVC_DISABLED,
+                        _ => offered | SMALL_CACHE_FLAG,
                     };
-                    if flags & !supported != 0 || flags & (offered & 0xa0) != offered & 0xa0 {
+                    if flags & !supported != 0
+                        || flags & (offered & AVC_DISABLED) != offered & AVC_DISABLED
+                    {
                         return Err(Error::Invalid("unoffered graphics capabilities"));
                     }
                     self.version = Some(version);
@@ -609,10 +612,7 @@ impl Gfx {
                         .map_err(|_| Error::Limit("graphics desktop height"))?;
                     self.limits.frame_bytes(width, height)?;
                     let monitors = body.u32_le()?;
-                    if monitors > 16 {
-                        return Err(Error::Limit("graphics monitor count"));
-                    }
-                    body.skip(monitors as usize * 20)?;
+                    let layout = crate::monitor::server_layout(&mut body, monitors, width, height)?;
                     body.skip(body.remaining_len())?;
                     if !self.reset || (width, height) != (graphics.width(), graphics.height()) {
                         graphics.resize_output(width, height)?;
@@ -630,7 +630,11 @@ impl Gfx {
                     }
                     self.reset = true;
                     on_frame(FrameEvent::Reset { width, height }, graphics)?;
+                    if let Some(layout) = layout {
+                        on_frame(FrameEvent::MonitorLayout(layout), graphics)?;
+                    }
                 }
+                17 => self.import_cache(&mut body)?,
                 _ if !self.reset => return Err(Error::Invalid("graphics before reset")),
                 1 => self.wire_to_surface(&mut body)?,
                 2 => {
@@ -698,7 +702,8 @@ impl Gfx {
                 5 => self.surface_to_surface(&mut body)?,
                 6 => {
                     let id = body.u16_le()?;
-                    body.skip(8)?;
+                    let key =
+                        u64::from_le_bytes(body.take(8)?.try_into().map_err(|_| Error::Truncated)?);
                     let slot = body.u16_le()?;
                     let (max_slots, max_bytes) = self.cache_size.limits();
                     if slot == 0 || slot > max_slots {
@@ -716,6 +721,7 @@ impl Gfx {
                         return Err(Error::Limit("graphics bitmap cache"));
                     }
                     let bitmap = self.cache.entry(slot).or_default();
+                    bitmap.key = key;
                     source.copy_to(rect, &mut bitmap.pixels);
                     bitmap.width = rect.right - rect.left;
                     bitmap.height = rect.bottom - rect.top;
@@ -826,24 +832,38 @@ impl Gfx {
                         self.frame_timing.record(span, wire);
                     }
                 }
-                15 => {
+                0x0f | 0x17 => {
                     let id = body.u16_le()?;
-                    body.skip(2)?;
+                    let reserved = body.u16_le()?;
                     let x = body.u32_le()? as usize;
                     let y = body.u32_le()? as usize;
                     let surface = self
                         .surfaces
                         .get_mut(&id)
                         .ok_or(Error::Invalid("graphics surface ID"))?;
+                    let source = (surface.width, surface.height);
+                    let target = if kind == 0x17 {
+                        if self.version < Some(VERSION_105)
+                            || self.confirmed_flags & SCALEDMAP_DISABLE != 0
+                            || reserved != 0
+                        {
+                            return Err(Error::Invalid("scaled graphics mapping"));
+                        }
+                        let width = u16::try_from(body.u32_le()?)
+                            .map_err(|_| Error::Limit("scaled width"))?;
+                        let height = u16::try_from(body.u32_le()?)
+                            .map_err(|_| Error::Limit("scaled height"))?;
+                        self.limits.frame_bytes(width, height)?;
+                        (width, height)
+                    } else {
+                        source
+                    };
                     surface.mapping = Some(OutputMapping {
                         origin: (x, y),
+                        target,
+                        scale: (source != target).then(|| scale::Scale::new(source, target)),
                         pending: true,
                     });
-                }
-                17 => {
-                    if body.u16_le()? != 0 {
-                        return Err(Error::Invalid("unoffered persistent graphics cache"));
-                    }
                 }
                 _ => return Err(Error::Unsupported("graphics PDU type")),
             }
@@ -943,13 +963,12 @@ impl Gfx {
             if let Some(mapping) = &mut surface.mapping
                 && (std::mem::take(&mut mapping.pending) || !surface.damage.regions().is_empty())
             {
-                let origin = mapping.origin;
                 changed |= graphics.compose(
                     id,
                     &surface.pixels,
-                    surface.bounds(),
+                    usize::from(surface.width),
                     &mut surface.damage,
-                    origin,
+                    mapping,
                 );
             }
             surface.damage.clear();
@@ -1002,7 +1021,7 @@ impl Gfx {
         match self.version {
             Some(0x0008_0105) => codec == 11 && self.confirmed_flags & 0x10 != 0,
             Some(version) if version >= 0x000a_0002 => {
-                self.confirmed_flags & 0x20 == 0 && (codec != 15 || version >= 0x000a_0200)
+                self.confirmed_flags & AVC_DISABLED == 0 && (codec != 15 || version >= 0x000a_0200)
             }
             _ => false,
         }

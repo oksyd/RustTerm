@@ -57,6 +57,32 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         };
         Ok(Step::Outputs(outputs))
     }
+    pub(super) async fn share_folder(
+        &mut self,
+        root: Result<crate::rdp::shared_drives::Root>,
+    ) -> Result<Step> {
+        use crate::rdp::shared_drives::SharedDrives;
+        if self.media.locked.load(Ordering::Acquire) {
+            return Ok(Step::Skip);
+        }
+        let prepared = root.and_then(|root| {
+            let drives = match self.media.drives.as_mut() {
+                Some(drives) => drives,
+                None => self
+                    .media
+                    .drives
+                    .insert(SharedDrives::new(&[], self.media.locked.clone())?),
+            };
+            Ok(drives.attach(&mut self.session, root))
+        });
+        match prepared {
+            Ok(result) => self.command_result(result, None).await,
+            Err(error) => {
+                notify_rejection(error, None, self.events, &mut self.last_rejection).await?;
+                Ok(Step::Skip)
+            }
+        }
+    }
     pub(super) async fn drive(&mut self, value: Option<rustrdp::DriveCompletion>) -> Result<Step> {
         let outputs = match value {
             Some(completion) => self.session.complete_drive(completion)?,

@@ -72,8 +72,7 @@ pub(super) fn portable_profile(original: &Profile) -> Option<Profile> {
             }
         }
         Connection::Rdp(rdp) => {
-            rdp.shared_folders.clear();
-            rdp.local_monitors = None;
+            copy_rdp_local_settings(rdp, &Default::default());
         }
         Connection::Pve(pve) => pve.ca_file = None,
         Connection::Elasticsearch(es) => es.ca_file = None,
@@ -202,6 +201,8 @@ pub(super) fn auth_identity(connection: &Value) -> Vec<Value> {
         "auth",
         "token_id",
         "ssh_profile",
+        "gateway",
+        "broker_targets",
         "vpn",
         "jump_hosts",
         "nodes",
@@ -332,8 +333,7 @@ fn restore_device_fields(target: &mut Connection, local: &Connection) {
             }
         }
         (Connection::Rdp(to), Connection::Rdp(from)) => {
-            to.shared_folders.clone_from(&from.shared_folders);
-            to.local_monitors.clone_from(&from.local_monitors);
+            copy_rdp_local_settings(to, from);
         }
         (Connection::Pve(to), Connection::Pve(from)) => to.ca_file.clone_from(&from.ca_file),
         (Connection::Elasticsearch(to), Connection::Elasticsearch(from)) => {
@@ -341,4 +341,17 @@ fn restore_device_fields(target: &mut Connection, local: &Connection) {
         }
         _ => {}
     }
+}
+
+fn copy_rdp_local_settings(to: &mut crate::config::RdpConfig, from: &crate::config::RdpConfig) {
+    to.shared_folders.clone_from(&from.shared_folders);
+    to.local_monitors.clone_from(&from.local_monitors);
+    to.camera = from.camera;
+    to.camera_device.clone_from(&from.camera_device);
+    to.smart_card = from.smart_card;
+    to.webauthn = from.webauthn;
+    to.printer = from.printer;
+    to.persistent_bitmap_cache = from.persistent_bitmap_cache;
+    to.serial_port.clone_from(&from.serial_port);
+    to.usb_device.clone_from(&from.usb_device);
 }

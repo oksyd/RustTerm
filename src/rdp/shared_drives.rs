@@ -1,111 +1,118 @@
-//! File-descriptor confined RDP drive access on one bounded worker per connection.
+//! RDP drive requests on one bounded worker, confined to open directory handles.
 use super::{RdpError, Result};
 use crate::config::RdpSharedFolder;
-use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
+#[cfg(target_os = "linux")]
+#[path = "shared_drives/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "shared_drives/windows.rs"]
+mod platform;
+use platform::{Enumeration, status};
 use rustrdp::{DriveCompletion, DriveRequest};
 use std::{
-    collections::HashMap,
-    fs::{File, Metadata, ReadDir},
-    io,
-    os::{
-        fd::AsRawFd,
-        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
-    },
+    collections::{BTreeMap, HashMap},
+    fs::File,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const DENIED: u32 = 0xc0000022;
 const INVALID: u32 = 0xc000000d;
 const NOT_SUPPORTED: u32 = 0xc00000bb;
 const NOT_FOUND: u32 = 0xc000000f;
+const NOTIFY_ENUM_DIR: u32 = 0x10c;
 const NO_MORE: u32 = 0x80000006;
 const MAX_IO: usize = 1024 * 1024 - 64;
 // Match rustrdp's pending device-request limit so every accepted IRP fits,
 // including CLOSE, while the worker waits for completion capacity.
 const MAX_PENDING_REQUESTS: usize = 256;
+const MAX_OPEN_FILES: u32 = 256;
 type IoResult<T> = std::result::Result<T, u32>;
 
+#[derive(Clone, Default)]
+struct Mounts {
+    generation: u64,
+    roots: BTreeMap<u32, Arc<Root>>,
+}
+
 pub(super) struct SharedDrives {
+    mounts: watch::Sender<Mounts>,
     requests: mpsc::Sender<DriveRequest>,
     pub completions: mpsc::Receiver<DriveCompletion>,
-    stopped: Arc<AtomicBool>,
 }
 impl SharedDrives {
     pub fn new(config: &[RdpSharedFolder], locked: Arc<AtomicBool>) -> Result<Self> {
-        let roots = config
-            .iter()
-            .map(|folder| {
-                let file = File::options()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
-                    .open(&folder.path)
-                    .map_err(|_| RdpError::FileUnavailable)?;
-                if !file
-                    .metadata()
-                    .map_err(|_| RdpError::FileUnavailable)?
-                    .is_dir()
-                {
-                    return Err(RdpError::FileUnavailable);
-                }
-                Ok(Root {
-                    file,
-                    name: folder.name.clone(),
-                    read_only: folder.read_only,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let (requests, mut rx) = mpsc::channel::<DriveRequest>(MAX_PENDING_REQUESTS);
+        let roots = (1..)
+            .zip(config.iter().cloned())
+            .map(|(id, folder)| Ok((id, Arc::new(Root::new(folder)?))))
+            .collect::<Result<_>>()?;
+        let (mounts, updates) = watch::channel(Mounts {
+            roots,
+            generation: 0,
+        });
+        let (requests, rx) = mpsc::channel(MAX_PENDING_REQUESTS);
         let (tx, completions) = mpsc::channel(64);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = stopped.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|_| RdpError::Runtime)?;
         std::thread::Builder::new()
             .name("rustterm-rdp-drives".into())
-            .spawn(move || {
-                let mut worker = Worker {
-                    roots,
-                    handles: HashMap::new(),
-                    next_id: 1,
-                    generation: 0,
-                };
-                while let Some(request) = rx.blocking_recv() {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    // Closing handles remains possible while locked; all new accesses are denied.
-                    let result = if locked.load(Ordering::Acquire) && request.major != 2 {
-                        Err(DENIED)
-                    } else {
-                        worker.process(&request)
-                    };
-                    let (status, data) = match result {
-                        Ok(data) => (0, data),
-                        Err(status) => (status, error_body(request.major)),
-                    };
-                    if tx
-                        .blocking_send(DriveCompletion {
-                            generation: request.generation,
-                            device_id: request.device_id,
-                            completion_id: request.completion_id,
-                            status,
-                            data,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
+            .spawn(move || runtime.block_on(Worker::run(updates, locked, rx, tx)))
             .map_err(|_| RdpError::Runtime)?;
         Ok(Self {
+            mounts,
             requests,
             completions,
-            stopped,
         })
     }
+
+    pub fn attach(
+        &mut self,
+        session: &mut rustrdp::Session,
+        mut root: Root,
+    ) -> rustrdp::Result<Vec<rustrdp::Event>> {
+        let name = self.next_name(&root.folder.path)?;
+        let events = session.attach_drive(name.clone())?;
+        let id = events
+            .iter()
+            .find_map(|event| match event {
+                rustrdp::Event::Drives(state) => state.devices.last().copied(),
+                _ => None,
+            })
+            .ok_or(rustrdp::Error::Invalid("missing shared drive ID"))?;
+        root.folder.name = name;
+        self.mounts.send_modify(|state| {
+            state.roots.insert(id, Arc::new(root));
+        });
+        Ok(events)
+    }
+
+    fn next_name(&self, path: &std::path::Path) -> rustrdp::Result<String> {
+        let mounts = self.mounts.borrow();
+        if mounts.roots.values().any(|root| root.folder.path == path) {
+            return Err(rustrdp::Error::Unsupported("folder already shared"));
+        }
+        RdpSharedFolder::next_name(mounts.roots.values().map(|root| &root.folder))
+            .ok_or(rustrdp::Error::Limit("shared folders"))
+    }
+
+    pub fn synchronize(&mut self, state: &rustrdp::DriveList) -> Vec<(u32, RdpSharedFolder)> {
+        self.mounts.send_modify(|mounts| {
+            mounts.generation = state.generation;
+            mounts.roots.retain(|id, _| state.devices.contains(id));
+        });
+        self.mounts
+            .borrow()
+            .roots
+            .iter()
+            .map(|(&id, root)| (id, root.folder.clone()))
+            .collect()
+    }
+
     pub fn request(&self, request: DriveRequest) -> Result<()> {
         self.requests
             .try_send(request)
@@ -115,16 +122,26 @@ impl SharedDrives {
             })
     }
 }
-impl Drop for SharedDrives {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-    }
-}
 
-struct Root {
+pub(super) struct Root {
     file: File,
-    name: String,
-    read_only: bool,
+    folder: RdpSharedFolder,
+}
+impl Root {
+    pub fn open(path: std::path::PathBuf) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err(RdpError::FileUnavailable);
+        }
+        Self::new(RdpSharedFolder {
+            path,
+            name: String::new(),
+            read_only: true,
+        })
+    }
+    fn new(folder: RdpSharedFolder) -> Result<Self> {
+        let file = platform::open_root(&folder.path).map_err(|_| RdpError::FileUnavailable)?;
+        Ok(Self { file, folder })
+    }
 }
 struct Handle {
     file: File,
@@ -132,26 +149,182 @@ struct Handle {
     device: u32,
     delete: bool,
     write: bool,
+    list_directory: bool,
     desired: u32,
+    #[cfg(target_os = "linux")]
     sharing: u32,
-    enumeration: Option<(ReadDir, String)>,
+    enumeration: Option<(Enumeration, String)>,
+}
+struct OpenEntry<'a> {
+    path: &'a str,
+    access: u32,
+    sharing: u32,
+    disposition: u32,
+    options: u32,
+    #[cfg(windows)]
+    desired: u32,
+}
+struct Volume {
+    total: u64,
+    available: u64,
+    free: u64,
+    sectors: u32,
+    bytes: u32,
+}
+struct FileInfo {
+    times: [u64; 4],
+    attributes: u32,
+    size: u64,
+    allocated: u64,
+    links: u32,
 }
 struct Worker {
-    roots: Vec<Root>,
+    mounts: Mounts,
     handles: HashMap<u32, Handle>,
-    next_id: u32,
-    generation: u64,
+    watches: Vec<(DriveRequest, platform::Watch)>,
 }
+
+fn completion(request: &DriveRequest, result: IoResult<Vec<u8>>) -> DriveCompletion {
+    let (status, data) = match result {
+        Ok(data) => (0, data),
+        Err(status) => (status, error_body(request.major)),
+    };
+    DriveCompletion {
+        generation: request.generation,
+        device_id: request.device_id,
+        completion_id: request.completion_id,
+        status,
+        data,
+    }
+}
+
 impl Worker {
-    fn process(&mut self, request: &DriveRequest) -> IoResult<Vec<u8>> {
-        if self.generation != request.generation {
-            self.handles.clear();
-            self.generation = request.generation;
+    async fn run(
+        mut updates: watch::Receiver<Mounts>,
+        locked: Arc<AtomicBool>,
+        mut rx: mpsc::Receiver<DriveRequest>,
+        tx: mpsc::Sender<DriveCompletion>,
+    ) {
+        let mut worker = Self {
+            mounts: updates.borrow_and_update().clone(),
+            handles: HashMap::new(),
+            watches: Vec::new(),
+        };
+        // Only check kernel notification queues while a server watch is outstanding.
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = updates.changed() => {
+                    if changed.is_err() { break; }
+                    worker.update_mounts(updates.borrow_and_update().clone());
+                }
+                _ = tick.tick(), if !worker.watches.is_empty() => {
+                    worker.poll_watches(&locked, None, &tx).await;
+                }
+                request = rx.recv() => {
+                    let Some(request) = request else { break };
+                    // A mount update may have arrived between the two select polls.
+                    match updates.has_changed() {
+                        Ok(true) => worker.update_mounts(updates.borrow_and_update().clone()),
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                    if worker.mounts.generation != 0 && worker.mounts.generation != request.generation {
+                        continue;
+                    }
+                    let result = if locked.load(Ordering::Acquire) && request.major != 2 {
+                        Err(DENIED)
+                    } else if (request.major, request.minor) == (12, 2) {
+                        match worker.watch(&request) {
+                            Ok(watch) => {
+                                worker.watches.push((request, watch));
+                                continue;
+                            }
+                            Err(status) => Err(status)
+                        }
+                    } else {
+                        if request.major == 2 {
+                            worker.poll_watches(&locked, Some((request.device_id, request.file_id)), &tx).await;
+                        }
+                        worker.process(&request)
+                    };
+                    if tx.send(completion(&request, result)).await.is_err() { break; }
+                }
+            }
         }
-        let root = self
-            .roots
-            .get(request.device_id.checked_sub(1).ok_or(INVALID)? as usize)
-            .ok_or(INVALID)?;
+    }
+
+    fn update_mounts(&mut self, mounts: Mounts) {
+        if self.mounts.generation != mounts.generation {
+            self.handles.clear();
+            self.watches.clear();
+        } else {
+            self.handles
+                .retain(|_, handle| mounts.roots.contains_key(&handle.device));
+            self.watches
+                .retain(|(request, _)| mounts.roots.contains_key(&request.device_id));
+        }
+        self.mounts = mounts;
+    }
+
+    fn watch(&self, request: &DriveRequest) -> IoResult<platform::Watch> {
+        if self.watches.len() >= 32 {
+            return Err(0xc000009a); // STATUS_INSUFFICIENT_RESOURCES
+        }
+        let handle = self
+            .handles
+            .get(&request.file_id)
+            .filter(|h| h.device == request.device_id)
+            .ok_or(0xc0000008u32)?;
+        if !handle.list_directory || !handle.file.metadata().map_err(status)?.is_dir() {
+            return Err(DENIED);
+        }
+        let mut r = Reader::new(&request.data);
+        let subtree = r.u8()? != 0;
+        let filter = r.u32()?;
+        r.take(27)?;
+        r.end()?;
+        if filter == 0 || filter & !0xfff != 0 {
+            return Err(INVALID);
+        }
+        platform::Watch::new(&handle.file, subtree, filter)
+    }
+
+    async fn poll_watches(
+        &mut self,
+        locked: &AtomicBool,
+        close: Option<(u32, u32)>,
+        tx: &mpsc::Sender<DriveCompletion>,
+    ) {
+        let mut index = 0;
+        while let Some((request, watch)) = self.watches.get_mut(index) {
+            let result = match close {
+                Some(id) if id == (request.device_id, request.file_id) => Some(Err(0xc0000120)),
+                Some(_) => None,
+                None if locked.load(Ordering::Acquire) => Some(Err(DENIED)),
+                None => watch.poll(),
+            };
+            if let Some(result) = result {
+                let data = if result.is_ok() && locked.load(Ordering::Acquire) {
+                    Err(DENIED)
+                } else {
+                    result.map(sized)
+                };
+                let response = completion(request, data);
+                self.watches.swap_remove(index);
+                if tx.send(response).await.is_err() {
+                    break;
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn process(&mut self, request: &DriveRequest) -> IoResult<Vec<u8>> {
+        let root = self.mounts.roots.get(&request.device_id).ok_or(INVALID)?;
         let mut r = Reader::new(&request.data);
         if request.major == 0 {
             return self.create(request, &mut r);
@@ -165,24 +338,7 @@ impl Worker {
             2 => {
                 let handle = self.handles.remove(&request.file_id).ok_or(INVALID)?;
                 if handle.delete {
-                    let (parent, name) = parent(&root.file, &handle.path)?;
-                    let metadata = handle.file.metadata().map_err(status)?;
-                    let current =
-                        fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_status)?;
-                    if current.st_ino == metadata.ino() && current.st_dev == metadata.dev() {
-                        fs::unlinkat(
-                            parent,
-                            name,
-                            if metadata.is_dir() {
-                                AtFlags::REMOVEDIR
-                            } else {
-                                AtFlags::empty()
-                            },
-                        )
-                        .map_err(os_status)?;
-                    } else {
-                        return Err(DENIED);
-                    }
+                    platform::remove(root, &handle)?;
                 }
                 Ok(vec![0; 5])
             }
@@ -190,16 +346,16 @@ impl Worker {
                 let length = r.u32()? as usize;
                 let offset = r.u64()?;
                 r.take(20)?;
-                if length > MAX_IO {
+                if length > MAX_IO || offset > i64::MAX as u64 {
                     return Err(INVALID);
                 }
                 let mut data = vec![0; length];
-                let n = handle.file.read_at(&mut data, offset).map_err(status)?;
+                let n = platform::read_at(&handle.file, &mut data, offset).map_err(status)?;
                 data.truncate(n);
                 Ok(sized(data))
             }
             4 => {
-                if root.read_only || !handle.write {
+                if root.folder.read_only || !handle.write {
                     return Err(DENIED);
                 }
                 let length = r.u32()? as usize;
@@ -214,19 +370,19 @@ impl Worker {
                 }
                 let data = r.take(length)?;
                 r.end()?;
-                handle.file.write_all_at(data, offset).map_err(status)?;
+                platform::write_at(&handle.file, data, offset).map_err(status)?;
                 let mut reply = (length as u32).to_le_bytes().to_vec();
                 reply.push(0);
                 Ok(reply)
             }
             5 => {
                 let class = r.u32()?;
-                let meta = handle.file.metadata().map_err(status)?;
+                let meta = platform::metadata(&handle.file)?;
                 let data = match class {
                     4 => basic_info(&meta),
                     5 => standard_info(&meta, handle.delete),
                     35 => {
-                        let mut b = attributes(&meta).to_le_bytes().to_vec();
+                        let mut b = meta.attributes.to_le_bytes().to_vec();
                         b.extend_from_slice(&0u32.to_le_bytes());
                         b
                     }
@@ -235,7 +391,7 @@ impl Worker {
                 Ok(sized(data))
             }
             6 => {
-                if root.read_only {
+                if root.folder.read_only {
                     return Err(DENIED);
                 }
                 let class = r.u32()?;
@@ -245,36 +401,18 @@ impl Worker {
                 r.end()?;
                 match class {
                     4 => {
-                        let _created = data.u64()?;
-                        let accessed = data.u64()?;
-                        let modified = data.u64()?;
-                        let _changed = data.u64()?;
-                        let attrs = data.u32()?;
-                        let times = fs::Timestamps {
-                            last_access: unix_time(accessed)?,
-                            last_modification: unix_time(modified)?,
-                        };
-                        fs::futimens(&handle.file, &times).map_err(os_status)?;
-                        if attrs != 0 {
-                            let meta = handle.file.metadata().map_err(status)?;
-                            let mut mode = meta.mode() & 0o777;
-                            if attrs & 1 != 0 {
-                                mode &= !0o222;
-                            } else {
-                                mode |= 0o200;
-                            }
-                            fs::fchmod(&handle.file, Mode::from_bits_truncate(mode))
-                                .map_err(os_status)?;
-                        }
+                        let times = [data.u64()?, data.u64()?, data.u64()?, data.u64()?];
+                        platform::set_basic(&handle.file, times, data.u32()?)?;
                     }
                     13 => {
                         if handle.desired & 4 == 0 {
                             return Err(DENIED);
                         }
-                        handle.delete = data.u8()? != 0;
-                        if handle.delete && handle.path == "." {
+                        let delete = data.u8()? != 0;
+                        if delete && handle.path == "." {
                             return Err(DENIED);
                         }
+                        handle.delete = delete;
                     }
                     19 | 20 => {
                         if !handle.write {
@@ -298,27 +436,10 @@ impl Worker {
                         }
                         let size = data.u32()? as usize;
                         let path = remote_path(data.take(size)?)?;
-                        let (source_parent, source_name) = parent(&root.file, &handle.path)?;
-                        let (target_parent, target_name) = parent(&root.file, &path)?;
-                        let existing =
-                            fs::statat(&source_parent, source_name, AtFlags::SYMLINK_NOFOLLOW)
-                                .map_err(os_status)?;
-                        let metadata = handle.file.metadata().map_err(status)?;
-                        if existing.st_ino != metadata.ino() || existing.st_dev != metadata.dev() {
+                        if path == "." {
                             return Err(DENIED);
                         }
-                        fs::renameat_with(
-                            source_parent,
-                            source_name,
-                            target_parent,
-                            target_name,
-                            if replace {
-                                RenameFlags::empty()
-                            } else {
-                                RenameFlags::NOREPLACE
-                            },
-                        )
-                        .map_err(os_status)?;
+                        platform::rename(root, handle, &path, replace)?;
                         handle.path = path;
                     }
                     _ => return Err(NOT_SUPPORTED),
@@ -329,6 +450,7 @@ impl Worker {
                 handle.file.sync_all().map_err(status)?;
                 Ok(vec![0; 4])
             }
+            12 if request.minor == 1 && !handle.list_directory => Err(DENIED),
             12 if request.minor == 1 => {
                 let class = r.u32()?;
                 let initial = r.u8()? != 0;
@@ -336,26 +458,12 @@ impl Worker {
                 r.take(23)?;
                 if initial {
                     let pattern = remote_pattern(r.take(length)?)?;
-                    let directory =
-                        std::fs::read_dir(format!("/proc/self/fd/{}", handle.file.as_raw_fd()))
-                            .map_err(status)?;
-                    handle.enumeration = Some((directory, pattern));
+                    handle.enumeration = Some((Enumeration::new(&handle.file)?, pattern));
                 }
                 let Some((directory, pattern)) = &mut handle.enumeration else {
                     return Err(INVALID);
                 };
-                for entry in directory {
-                    let entry = entry.map_err(status)?;
-                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    if !matches_name(pattern, &name) {
-                        continue;
-                    }
-                    let meta = std::fs::symlink_metadata(entry.path()).map_err(status)?;
-                    if !meta.is_file() && !meta.is_dir() {
-                        continue;
-                    }
+                if let Some((name, meta)) = directory.next(&handle.file, pattern)? {
                     return Ok(sized(directory_info(class, &name, &meta)?));
                 }
                 Err(if initial { NOT_FOUND } else { NO_MORE })
@@ -363,25 +471,25 @@ impl Worker {
             12 | 14 | 17 => Err(NOT_SUPPORTED),
             10 => {
                 let class = r.u32()?;
-                let stat = fs::fstatvfs(&root.file).map_err(os_status)?;
                 let mut out = Vec::new();
                 match class {
                     1 => {
                         out.extend_from_slice(&0u64.to_le_bytes());
                         out.extend_from_slice(&1u32.to_le_bytes());
-                        let name = utf16(&root.name);
+                        let name = utf16(&root.folder.name);
                         out.extend_from_slice(&(name.len() as u32).to_le_bytes());
                         out.push(0);
                         out.extend(name);
                     }
                     3 | 7 => {
-                        out.extend_from_slice(&stat.f_blocks.to_le_bytes());
-                        out.extend_from_slice(&stat.f_bavail.to_le_bytes());
+                        let volume = platform::volume(&root.file)?;
+                        out.extend_from_slice(&volume.total.to_le_bytes());
+                        out.extend_from_slice(&volume.available.to_le_bytes());
                         if class == 7 {
-                            out.extend_from_slice(&stat.f_bfree.to_le_bytes());
+                            out.extend_from_slice(&volume.free.to_le_bytes());
                         }
-                        out.extend_from_slice(&1u32.to_le_bytes());
-                        out.extend_from_slice(&(stat.f_frsize as u32).to_le_bytes());
+                        out.extend_from_slice(&volume.sectors.to_le_bytes());
+                        out.extend_from_slice(&volume.bytes.to_le_bytes());
                     }
                     4 => {
                         out.extend_from_slice(&7u32.to_le_bytes());
@@ -389,8 +497,9 @@ impl Worker {
                     }
                     5 => {
                         out.extend_from_slice(
-                            &(0x00000003u32 | if root.read_only { 0x00080000 } else { 0 })
-                                .to_le_bytes(),
+                            &(platform::VOLUME_FLAGS
+                                | if root.folder.read_only { 0x00080000 } else { 0 })
+                            .to_le_bytes(),
                         );
                         out.extend_from_slice(&255u32.to_le_bytes());
                         let name = utf16("RustTerm");
@@ -405,13 +514,11 @@ impl Worker {
         }
     }
     fn create(&mut self, request: &DriveRequest, r: &mut Reader<'_>) -> IoResult<Vec<u8>> {
-        if self.handles.len() >= 256 {
-            return Err(0xc000009au32);
-        }
-        let root = self
-            .roots
-            .get(request.device_id as usize - 1)
-            .ok_or(INVALID)?;
+        // MS-RDPEFS 2.2.1.5.1 requires IDs to be reusable after close.
+        let id = (1..=MAX_OPEN_FILES)
+            .find(|id| !self.handles.contains_key(id))
+            .ok_or(0xc000009au32)?;
+        let root = self.mounts.roots.get(&request.device_id).ok_or(INVALID)?;
         let desired = r.u32()?;
         r.u64()?;
         let _attrs = r.u32()?;
@@ -421,7 +528,12 @@ impl Worker {
         let length = r.u32()? as usize;
         let path = remote_path(r.take(length)?)?;
         r.end()?;
-        if disposition > 5 || sharing & !7 != 0 {
+        // FILE_DIRECTORY_FILE permits OPEN, CREATE or OPEN_IF only, and
+        // excludes FILE_NON_DIRECTORY_FILE. Validate before touching the disk.
+        if disposition > 5
+            || sharing & !7 != 0
+            || (options & 1 != 0 && (options & 0x40 != 0 || !matches!(disposition, 1..=3)))
+        {
             return Err(INVALID);
         }
         let access = u32::from(desired & (0x80000000 | 0x10000000 | 1 | 8 | 0x80) != 0)
@@ -432,76 +544,22 @@ impl Worker {
         if delete && access & 4 == 0 {
             return Err(DENIED);
         }
-        if root.read_only && (access & 6 != 0 || disposition != 1 || delete) {
+        if root.folder.read_only && (access & 6 != 0 || disposition != 1 || delete) {
             return Err(DENIED);
         }
-        let directory = options & 1 != 0;
-        let flags = (if directory {
-            OFlags::RDONLY | OFlags::DIRECTORY
-        } else if write {
-            OFlags::RDWR
-        } else {
-            OFlags::RDONLY
-        }) | OFlags::CLOEXEC
-            | OFlags::NONBLOCK;
-        let existed = match open(&root.file, &path, OFlags::PATH) {
-            Ok(file) => {
-                let meta = file.metadata().map_err(status)?;
-                if !meta.is_file() && !meta.is_dir() {
-                    return Err(DENIED);
-                }
-                true
-            }
-            Err(NOT_FOUND | 0xc0000034 | 0xc000003a) => false,
-            Err(error) => return Err(error),
+        if (!write && matches!(disposition, 0 | 4 | 5)) || (delete && path == ".") {
+            return Err(DENIED);
+        }
+        let params = OpenEntry {
+            path: &path,
+            access,
+            sharing,
+            disposition,
+            options,
+            #[cfg(windows)]
+            desired,
         };
-        if directory && matches!(disposition, 0 | 2 | 3 | 5) && !existed {
-            let (parent, name) = parent(&root.file, &path)?;
-            fs::mkdirat(parent, name, Mode::from_bits_truncate(0o700)).map_err(os_status)?;
-        } else if directory && disposition == 2 && existed {
-            return Err(0xc0000035u32);
-        }
-        let create = if directory {
-            OFlags::empty()
-        } else {
-            match disposition {
-                0 | 3 | 5 => OFlags::CREATE,
-                2 => OFlags::CREATE | OFlags::EXCL,
-                _ => OFlags::empty(),
-            }
-        };
-        if !write && matches!(disposition, 0 | 4 | 5) {
-            return Err(DENIED);
-        }
-        let file = open(&root.file, &path, flags | create)?;
-        let meta = file.metadata().map_err(status)?;
-        if !meta.is_dir() && !meta.is_file() {
-            return Err(DENIED);
-        }
-        if options & 0x40 != 0 && meta.is_dir() {
-            return Err(0xc00000bau32);
-        }
-        if delete && path == "." {
-            return Err(DENIED);
-        }
-        for handle in self
-            .handles
-            .values()
-            .filter(|h| h.device == request.device_id)
-        {
-            let other = handle.file.metadata().map_err(status)?;
-            if other.ino() == meta.ino()
-                && other.dev() == meta.dev()
-                && (access & !handle.sharing != 0 || handle.desired & !sharing != 0)
-            {
-                return Err(0xc0000043u32);
-            }
-        }
-        if !directory && matches!(disposition, 0 | 4 | 5) {
-            file.set_len(0).map_err(status)?;
-        }
-        let id = self.next_id;
-        self.next_id = id.checked_add(1).ok_or(INVALID)?;
+        let file = self.open_entry(root, request, &params)?;
         self.handles.insert(
             id,
             Handle {
@@ -510,48 +568,23 @@ impl Worker {
                 device: request.device_id,
                 delete,
                 write,
+                list_directory: desired & (0x80000000 | 0x10000000 | 1) != 0,
                 desired: access,
+                #[cfg(target_os = "linux")]
                 sharing,
                 enumeration: None,
             },
         );
         let mut result = id.to_le_bytes().to_vec();
-        result.push(if !existed {
-            2
-        } else if disposition == 0 {
-            0
-        } else if matches!(disposition, 4 | 5) {
-            3
-        } else {
-            1
+        // DR_CREATE_RSP.Information follows CreateDisposition rather than
+        // the native NT IO_STATUS_BLOCK (which can also report FILE_CREATED).
+        result.push(match disposition {
+            3 => 1, // FILE_OPEN_IF
+            5 => 3, // FILE_OVERWRITE_IF
+            _ => 0,
         });
         Ok(result)
     }
-}
-fn open(root: &File, path: &str, flags: OFlags) -> IoResult<File> {
-    fs::openat2(
-        root,
-        path,
-        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        if flags.contains(OFlags::CREATE) {
-            Mode::from_bits_truncate(0o600)
-        } else {
-            Mode::empty()
-        },
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-    )
-    .map(File::from)
-    .map_err(os_status)
-}
-fn parent<'a>(root: &File, path: &'a str) -> IoResult<(File, &'a str)> {
-    if path == "." {
-        return Err(DENIED);
-    }
-    let (directory, name) = path.rsplit_once('/').unwrap_or((".", path));
-    Ok((
-        open(root, directory, OFlags::RDONLY | OFlags::DIRECTORY)?,
-        name,
-    ))
 }
 fn remote_path(bytes: &[u8]) -> IoResult<String> {
     let text = decode_path(bytes)?;
@@ -629,49 +662,22 @@ fn matches_name(pattern: &str, name: &str) -> bool {
     }
     p == pattern.len()
 }
-fn attributes(meta: &Metadata) -> u32 {
-    (if meta.is_dir() { 0x10 } else { 0x20 }) | u32::from(meta.mode() & 0o200 == 0)
-}
-fn filetime(seconds: i64, nanos: i64) -> u64 {
-    (i128::from(seconds) + 11_644_473_600)
-        .saturating_mul(10_000_000)
-        .saturating_add(i128::from(nanos) / 100)
-        .clamp(0, i128::from(u64::MAX)) as u64
-}
-fn unix_time(value: u64) -> IoResult<rustix::fs::Timespec> {
-    if value == 0 || value == u64::MAX {
-        return Ok(rustix::fs::Timespec {
-            tv_sec: 0,
-            tv_nsec: fs::UTIME_OMIT,
-        });
-    }
-    let seconds = (value / 10_000_000) as i64 - 11_644_473_600;
-    Ok(rustix::fs::Timespec {
-        tv_sec: seconds,
-        tv_nsec: ((value % 10_000_000) * 100) as _,
-    })
-}
-fn basic_info(meta: &Metadata) -> Vec<u8> {
-    let mut out = Vec::new();
-    for time in [
-        filetime(meta.ctime(), meta.ctime_nsec()),
-        filetime(meta.atime(), meta.atime_nsec()),
-        filetime(meta.mtime(), meta.mtime_nsec()),
-        filetime(meta.ctime(), meta.ctime_nsec()),
-    ] {
+fn basic_info(meta: &FileInfo) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    for time in meta.times {
         out.extend_from_slice(&time.to_le_bytes());
     }
-    out.extend_from_slice(&attributes(meta).to_le_bytes());
+    out.extend_from_slice(&meta.attributes.to_le_bytes());
     out
 }
-fn standard_info(meta: &Metadata, delete: bool) -> Vec<u8> {
-    let mut out = (meta.blocks() * 512).to_le_bytes().to_vec();
-    out.extend_from_slice(&meta.len().to_le_bytes());
-    out.extend_from_slice(&(meta.nlink() as u32).to_le_bytes());
-    out.extend_from_slice(&[u8::from(delete), u8::from(meta.is_dir())]);
+fn standard_info(meta: &FileInfo, delete: bool) -> Vec<u8> {
+    let mut out = meta.allocated.to_le_bytes().to_vec();
+    out.extend_from_slice(&meta.size.to_le_bytes());
+    out.extend_from_slice(&meta.links.to_le_bytes());
+    out.extend_from_slice(&[u8::from(delete), u8::from(meta.attributes & 0x10 != 0)]);
     out
 }
-fn directory_info(class: u32, name: &str, meta: &Metadata) -> IoResult<Vec<u8>> {
+fn directory_info(class: u32, name: &str, meta: &FileInfo) -> IoResult<Vec<u8>> {
     let name = utf16(name);
     let mut out = vec![0; 8];
     if class == 12 {
@@ -684,8 +690,8 @@ fn directory_info(class: u32, name: &str, meta: &Metadata) -> IoResult<Vec<u8>> 
     }
     let basic = basic_info(meta);
     out.extend_from_slice(&basic[..32]);
-    out.extend_from_slice(&meta.len().to_le_bytes());
-    out.extend_from_slice(&(meta.blocks() * 512).to_le_bytes());
+    out.extend_from_slice(&meta.size.to_le_bytes());
+    out.extend_from_slice(&meta.allocated.to_le_bytes());
     out.extend_from_slice(&basic[32..]);
     out.extend_from_slice(&(name.len() as u32).to_le_bytes());
     if class >= 2 {
@@ -707,21 +713,6 @@ fn sized(data: Vec<u8>) -> Vec<u8> {
 }
 fn error_body(major: u32) -> Vec<u8> {
     vec![0; if matches!(major, 0 | 2 | 4) { 5 } else { 4 }]
-}
-fn os_status(error: rustix::io::Errno) -> u32 {
-    status(io::Error::from_raw_os_error(error.raw_os_error()))
-}
-fn status(error: io::Error) -> u32 {
-    match error.raw_os_error() {
-        Some(libc::ENOENT) => NOT_FOUND,
-        Some(libc::EEXIST) => 0xc0000035,
-        Some(libc::ENOTEMPTY) => 0xc0000101,
-        Some(libc::ENOSPC) => 0xc000007f,
-        Some(libc::ENOTDIR) => 0xc0000103,
-        Some(libc::EISDIR) => 0xc00000ba,
-        Some(libc::EBADF) => 0xc0000008,
-        _ => DENIED,
-    }
 }
 struct Reader<'a> {
     data: &'a [u8],
@@ -771,7 +762,7 @@ mod tests {
         let drives = SharedDrives {
             requests,
             completions,
-            stopped: Arc::new(AtomicBool::new(false)),
+            mounts: watch::channel(Mounts::default()).0,
         };
         let request = |id: u32| DriveRequest {
             generation: 1,
@@ -799,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_and_symlinks_cannot_escape_an_explicit_share() {
+    fn paths_cannot_escape_an_explicit_share() {
         assert_eq!(
             remote_path(&utf16("\\folder\\file.txt")).unwrap(),
             "folder/file.txt"
@@ -813,13 +804,6 @@ mod tests {
         ] {
             assert!(remote_path(&utf16(path)).is_err());
         }
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("secret"), b"not shared").unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
-        let fd = File::open(root.path()).unwrap();
-        assert!(open(&fd, "link/secret", OFlags::RDONLY).is_err());
-        assert!(open(&fd, "../secret", OFlags::RDONLY).is_err());
     }
     #[test]
     fn enumeration_handles_windows_wildcards_without_regex_allocation() {
@@ -830,81 +814,5 @@ mod tests {
 }
 
 #[cfg(test)]
-mod worker_tests {
-    use super::*;
-    fn request(major: u32, file_id: u32, data: Vec<u8>) -> DriveRequest {
-        DriveRequest {
-            generation: 1,
-            device_id: 1,
-            completion_id: 1,
-            major,
-            minor: 0,
-            file_id,
-            data,
-        }
-    }
-    fn create(path: &str, disposition: u32, write: bool) -> DriveRequest {
-        let mut data = (if write { 0xc0010000u32 } else { 0x80000000 })
-            .to_le_bytes()
-            .to_vec();
-        data.extend_from_slice(&0u64.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&7u32.to_le_bytes());
-        data.extend_from_slice(&disposition.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        let path = utf16(path);
-        data.extend_from_slice(&(path.len() as u32).to_le_bytes());
-        data.extend(path);
-        request(0, 0, data)
-    }
-    fn worker(path: &std::path::Path, read_only: bool) -> Worker {
-        Worker {
-            roots: vec![Root {
-                file: File::open(path).unwrap(),
-                name: "Local1".into(),
-                read_only,
-            }],
-            handles: HashMap::new(),
-            next_id: 1,
-            generation: 0,
-        }
-    }
-    #[test]
-    fn writable_share_supports_create_write_read_and_read_only_rejects_mutation() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut w = worker(directory.path(), false);
-        let opened = w.process(&create("\\hello.txt", 2, true)).unwrap();
-        let id = u32::from_le_bytes(opened[..4].try_into().unwrap());
-        let mut data = 3u32.to_le_bytes().to_vec();
-        data.extend_from_slice(&0u64.to_le_bytes());
-        data.extend_from_slice(&[0; 20]);
-        data.extend_from_slice(b"abc");
-        assert_eq!(w.process(&request(4, id, data)).unwrap(), [3, 0, 0, 0, 0]);
-        let mut read = 3u32.to_le_bytes().to_vec();
-        read.extend_from_slice(&0u64.to_le_bytes());
-        read.extend_from_slice(&[0; 20]);
-        assert_eq!(
-            w.process(&request(3, id, read)).unwrap(),
-            [3, 0, 0, 0, b'a', b'b', b'c']
-        );
-        let mut ro = worker(directory.path(), true);
-        assert_eq!(ro.process(&create("\\new.txt", 2, true)), Err(DENIED));
-        assert!(ro.process(&create("\\hello.txt", 1, false)).is_ok());
-    }
-    #[test]
-    fn query_volume_and_file_metadata_use_correct_irp_codes() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut w = worker(directory.path(), false);
-        let opened = w.process(&create("", 1, false)).unwrap();
-        let id = u32::from_le_bytes(opened[..4].try_into().unwrap());
-        let reply = w
-            .process(&request(10, id, 3u32.to_le_bytes().to_vec()))
-            .unwrap();
-        assert_eq!(reply.len(), 28);
-        let reply = w
-            .process(&request(5, id, 5u32.to_le_bytes().to_vec()))
-            .unwrap();
-        assert_eq!(reply.len(), 26);
-        assert_eq!(reply[25], 1);
-    }
-}
+#[path = "shared_drives/worker_tests.rs"]
+mod worker_tests;

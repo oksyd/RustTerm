@@ -1,17 +1,26 @@
-//! RDP 8.0 bulk decompression, MS-RDPEGFX 2.2.5 and 3.1.9.1.
+//! RDP 8.0 bulk decompression (MS-RDPEGFX 3.1.9.1) and RDP8-Lite (MS-RDPEDYC 2.2.3).
 
 use std::{borrow::Cow, collections::VecDeque};
 
 use crate::{Error, Result, wire::Reader};
 
+mod encode;
+pub(super) use encode::encode_lite;
+
+#[cfg(any(feature = "graphics", test))]
 const HISTORY_BYTES: usize = 2_500_000;
 const SEGMENT_BYTES: usize = 65_535;
+const LITE_BYTES: usize = 8192;
 
-pub(super) struct Decoder {
+#[cfg(any(feature = "graphics", test))]
+pub(super) type Decoder = BulkDecoder<HISTORY_BYTES, 4>;
+pub(super) type LiteDecoder = BulkDecoder<LITE_BYTES, 6>;
+
+pub(super) struct BulkDecoder<const HISTORY: usize, const TYPE: u8> {
     history: VecDeque<u8>,
 }
 
-impl Decoder {
+impl<const HISTORY: usize, const TYPE: u8> BulkDecoder<HISTORY, TYPE> {
     pub(super) fn new() -> Self {
         Self {
             history: VecDeque::new(),
@@ -23,10 +32,10 @@ impl Decoder {
         let output = match reader.u8()? {
             0xe0 => {
                 let mut output = Cow::Borrowed(&[][..]);
-                self.segment(reader.remaining(), &mut output, limit.min(SEGMENT_BYTES))?;
+                self.segment(reader.remaining(), &mut output, limit.min(HISTORY))?;
                 output
             }
-            0xe1 => {
+            0xe1 if TYPE == 4 => {
                 let mut output = Cow::Owned(Vec::new());
                 let count = reader.u16_le()?;
                 let expected = reader.u32_le()? as usize;
@@ -53,7 +62,7 @@ impl Decoder {
 
     fn segment<'a>(&self, data: &'a [u8], output: &mut Cow<'a, [u8]>, limit: usize) -> Result<()> {
         let (&header, bytes) = data.split_first().ok_or(Error::Truncated)?;
-        if header & 15 != 4 {
+        if header & 15 != TYPE {
             return Err(Error::Invalid("ZGFX compression type"));
         }
         let ceiling = output.len().saturating_add(SEGMENT_BYTES).min(limit);
@@ -90,7 +99,7 @@ impl Decoder {
                 }
                 Token::Distance(distance) => {
                     let length = bits.length()?;
-                    if distance > HISTORY_BYTES
+                    if distance > HISTORY
                         || distance > self.history.len().saturating_add(output.len())
                     {
                         return Err(Error::Invalid("ZGFX match distance"));
@@ -129,11 +138,11 @@ impl Decoder {
     }
 
     fn remember(&mut self, bytes: &[u8]) -> Result<()> {
-        let bytes = &bytes[bytes.len().saturating_sub(HISTORY_BYTES)..];
+        let bytes = &bytes[bytes.len().saturating_sub(HISTORY)..];
         let combined = self.history.len() + bytes.len();
-        let retained = combined.min(HISTORY_BYTES);
+        let retained = combined.min(HISTORY);
         if retained > self.history.capacity() {
-            let capacity = retained.max(self.history.capacity() * 2).min(HISTORY_BYTES);
+            let capacity = retained.max(self.history.capacity() * 2).min(HISTORY);
             self.history
                 .try_reserve_exact(capacity - self.history.len())
                 .map_err(|_| Error::Limit("ZGFX history allocation"))?;

@@ -186,9 +186,8 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             if tunnel.is_none()
                 && let Some(payload) = self.session.server_redirection(&packet)?
             {
-                return Ok(Step::Redirect(crate::rdp::handoff::Handoff::parse(
-                    payload,
-                )?));
+                return Ok(crate::rdp::handoff::Handoff::parse(payload)?
+                    .map_or(Step::Skip, Step::Redirect));
             }
             let started = Instant::now();
             let mut snapshot_time = Duration::ZERO;
@@ -262,6 +261,22 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
     }
     pub(super) async fn activation(&mut self) -> Result<()> {
         self.session.resume_input();
+        let relative = self.session.info().relative_mouse();
+        if self.relative_mouse_ready != relative {
+            self.relative_mouse_ready = relative;
+            self.events
+                .send(RdpEvent::RelativeMouseReady(relative))
+                .await
+                .map_err(|_| RdpError::Disconnected)?;
+        }
+        let ready = self.session.display_control_ready();
+        if self.display_control_ready != ready {
+            self.display_control_ready = ready;
+            self.events
+                .send(RdpEvent::DisplayControlReady(ready))
+                .await
+                .map_err(|_| RdpError::Disconnected)?;
+        }
         if self.session.is_active() {
             if self.activation_deadline.take().is_some() {
                 self.events

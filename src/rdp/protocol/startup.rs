@@ -28,7 +28,9 @@ pub(super) enum Started {
 }
 pub(super) struct Ready<S = TlsStream<NetworkStream>> {
     pub config: RdpConfig,
+    pub gateway_idle: Option<Duration>,
     pub session: rustrdp::Session,
+    pub bitmap_cache: Option<bitmap_cache::Store>,
     pub framed: Framed<S>,
     pub sidebands: Sidebands,
     pub startup_tunnels: std::collections::VecDeque<(
@@ -37,14 +39,18 @@ pub(super) struct Ready<S = TlsStream<NetworkStream>> {
     )>,
     pub last_rejection: Option<(Option<u64>, RdpError)>,
     pub startup_audio: Vec<rustrdp::AudioEvent>,
+    pub peripherals: peripherals::Host,
     pub startup_events: Vec<Event>,
     pub frame_snapshot: FrameSnapshot,
     pub completed_frame: Option<CompletedFrame>,
 }
 struct Handshake<'a> {
     framed: Stream,
+    license_store: Option<licensing::Store>,
+    gateway_idle: Option<Duration>,
     sidebands: Sidebands,
     connector: Connector,
+    bitmap_cache: Option<bitmap_cache::Store>,
     events: &'a mpsc::Sender<RdpEvent>,
     handshake_deadline: Instant,
     startup_tunnels: std::collections::VecDeque<(
@@ -55,6 +61,7 @@ struct Handshake<'a> {
     startup_tunnel_limit: usize,
     last_rejection: Option<(Option<u64>, RdpError)>,
     startup_audio: Vec<rustrdp::AudioEvent>,
+    peripherals: peripherals::Host,
     startup_events: Vec<Event>,
     frame_snapshot: FrameSnapshot,
     completed_frame: Option<CompletedFrame>,
@@ -83,6 +90,8 @@ fn client_config(
     );
     let client_config = ClientConfig {
         auto_reconnect: true,
+        dynamic_channels: Vec::new(),
+        peripherals: Vec::new(),
         pen_input: config.remote_app.is_none() && devices.pen_input,
         touch_max_contacts: if config.remote_app.is_none() {
             devices.touch_max_contacts
@@ -92,6 +101,11 @@ fn client_config(
         username: config.username.clone(),
         domain: config.domain.clone().unwrap_or_default(),
         client_name: "RustTerm".into(),
+        time_zone: if config.redirect_time_zone {
+            crate::rdp::time_zone::local()
+        } else {
+            None
+        },
         remote_app: config
             .remote_app
             .as_ref()
@@ -113,14 +127,14 @@ fn client_config(
         clipboard_files: config.clipboard && config.clipboard_files,
         audio_output: config.audio_output,
         // Capability is independent of the current local display mode.
-        dynamic_resolution: config.supports_window_resize(),
-        bulk_compression: config.compression.then_some(BulkCompression::Rdp5),
+        dynamic_resolution: config.remote_app.is_none(),
+        bulk_compression: config.compression.then_some(BulkCompression::Rdp61),
         allow_lossy_bitmaps: config.allow_lossy_bitmaps,
         // GNOME requires RDPGFX even when AVC/lossy bitmap decoding is disabled.
         graphics_pipeline: uses_graphics_pipeline(config),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         avc_decoder: Some(crate::rdp::video::create),
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         avc_decoder: None,
         multitransport: !tunneled,
         frame_acknowledgements: if config.remote_app.is_some() {
@@ -131,21 +145,12 @@ fn client_config(
         monitors: if let Some(layout) = physical_layout {
             layout.monitors.clone()
         } else if virtual_count > 1 {
-            (0..config.monitor_count)
-                .map(|index| rustrdp::Monitor {
-                    left: i32::from(config.width) * i32::from(index),
-                    top: 0,
-                    width: config.width,
-                    height: config.height,
-                    primary: index == 0,
-                    orientation: 0,
-                    scale: desktop_scale,
-                })
-                .collect()
+            monitors::virtual_layout(virtual_count, config.width, config.height, desktop_scale)
         } else {
             Vec::new()
         },
         audio_input: config.audio_input,
+        live_drives: cfg!(any(target_os = "linux", windows)) && config.remote_app.is_none(),
         shared_drives: config
             .shared_folders
             .iter()
@@ -163,30 +168,27 @@ pub(super) async fn connect(
     tunnel: Option<Tunnel>,
     physical_layout: Option<&monitors::PhysicalLayout>,
     devices: RdpLocalDevices,
+    directories: &RdpDirectories,
     events: &mpsc::Sender<RdpEvent>,
 ) -> Result<Started> {
     let ConnectionAttempt {
         reconnect,
-        config,
+        mut config,
         password,
         handoff,
     } = attempt;
-    let mut client_config = client_config(&config, tunnel.is_some(), physical_layout, devices)?;
-    // Broker handoffs can end at a different security identity. Resume only a
-    // direct session with a ticket issued by its authenticated endpoint.
-    client_config.auto_reconnect = handoff.is_none();
     let duration = Duration::from_secs(config.timeout_secs);
     let (mut framed, negotiation, public_key) = if let Some(handoff) = &handoff {
-        // The authenticated source supplied the destination certificate. It is
-        // scoped to this attempt and must never replace the saved profile pin.
+        // Broker targets require system trust. RDSTLS has its own delegated
+        // certificate. Neither can prompt to replace the broker's saved pin.
         let challenge = Arc::new(Mutex::new(None));
-        let request = Zeroizing::new(rustrdp::connection::redirection_request(&handoff.routing)?);
+        let request = handoff.request()?;
         begin_with_request(
             &config,
-            Some(handoff.certificate_pin.clone()),
+            config.certificate_sha256.clone(),
             challenge,
             &request,
-            true,
+            matches!(handoff, handoff::Handoff::RdsTls(_)),
             tunnel.as_ref(),
         )
         .await?
@@ -194,6 +196,13 @@ pub(super) async fn connect(
         begin_trusted(&config, events, tunnel.as_ref()).await?
     };
     let (socket, secured) = framed.get_ref().get_ref();
+    let policy = match socket {
+        NetworkStream::Gateway { policy, .. } => Some(gateway::apply_policy(&mut config, policy)),
+        _ => None,
+    };
+    let mut client_config = client_config(&config, tunnel.is_some(), physical_layout, devices)?;
+    client_config.live_drives &= policy.as_ref().is_none_or(|policy| policy.live_drives);
+    client_config.auto_reconnect = handoff.is_none();
     let peer = socket
         .peer_addr()
         .map_err(|error| RdpError::io(ConnectionStage::SocketSetup, error))?;
@@ -214,7 +223,7 @@ pub(super) async fn connect(
             &mut framed,
             negotiation,
             &config,
-            password.as_ref(),
+            password.as_deref(),
             handoff.as_ref(),
             public_key,
         ),
@@ -222,19 +231,40 @@ pub(super) async fn connect(
     .await
     .map_err(|_| RdpError::network(framed.stage(), ConnectionFailure::TimedOut))??;
     drop(password);
+    let session_id = handoff.as_ref().map(handoff::Handoff::session_id);
+    let persistent =
+        config.persistent_bitmap_cache && config.remote_app.is_none() && handoff.is_none();
     drop(handoff);
     framed.set_stage(ConnectionStage::SessionSetup);
+    let peripherals = peripherals::Host::prepare(&config, &mut client_config).await?;
     let startup_tunnel_limit = client_config.limits.max_channel_message;
     let separate_pointer = config.remote_app.is_none();
     let connector = Connector::from_negotiation(client_config, negotiation)?
         .with_pointer_composition(!separate_pointer)
         .with_standard_graphics_cache();
+    let connector = if session_id.is_some() || !config.broker_targets.is_empty() {
+        connector.with_server_redirection(session_id)
+    } else {
+        connector
+    };
+    let (connector, bitmap_cache) = if persistent
+        && let Some(directory) = directories.cache.as_deref()
+        && let Some((store, entries)) =
+            bitmap_cache::load(directory, &config, sidebands.fingerprint()).await
+    {
+        (connector.with_persistent_bitmap_cache(entries), Some(store))
+    } else {
+        (connector, None)
+    };
     let connector =
         match reconnect.and_then(|ticket| ticket.for_peer(&config, sidebands.fingerprint())) {
             Some(cookie) => connector.with_reconnect_cookie(cookie),
             None => connector,
         };
     let handshake = Handshake {
+        license_store: None,
+        gateway_idle: policy.and_then(|p| p.idle_timeout),
+        bitmap_cache,
         framed,
         sidebands,
         connector,
@@ -245,6 +275,7 @@ pub(super) async fn connect(
         startup_tunnel_limit,
         last_rejection: None,
         startup_audio: Vec::new(),
+        peripherals,
         startup_events: Vec::new(),
         frame_snapshot: FrameSnapshot::with_audit(
             std::env::var_os("RUSTTERM_RDP_AUDIT_DAMAGE").is_some_and(|v| v == "1"),
@@ -252,11 +283,12 @@ pub(super) async fn connect(
         .with_separate_pointer(separate_pointer),
         completed_frame: None,
     };
-    tokio::time::timeout_at(deadline, handshake.activate(config))
-        .await
-        .map_err(|_| {
-            RdpError::network(ConnectionStage::SessionSetup, ConnectionFailure::TimedOut)
-        })?
+    tokio::time::timeout_at(
+        deadline,
+        handshake.activate(config, directories.state.as_deref()),
+    )
+    .await
+    .map_err(|_| RdpError::network(ConnectionStage::SessionSetup, ConnectionFailure::TimedOut))?
 }
 
 async fn authenticate(
@@ -267,7 +299,7 @@ async fn authenticate(
     handoff: Option<&crate::rdp::handoff::Handoff>,
     public_key: Vec<u8>,
 ) -> Result<()> {
-    if let Some(handoff) = handoff {
+    if let Some(handoff::Handoff::RdsTls(handoff)) = handoff {
         framed.read_rdstls_capabilities().await?;
         framed.write(&handoff.authentication).await?;
         framed.read_rdstls_result().await?;
@@ -284,15 +316,25 @@ async fn authenticate(
     Ok(())
 }
 impl Handshake<'_> {
-    async fn activate(mut self, config: RdpConfig) -> Result<Started> {
+    async fn activate(
+        mut self,
+        config: RdpConfig,
+        state: Option<&std::path::Path>,
+    ) -> Result<Started> {
         self.framed.write(&self.connector.start()?).await?;
         loop {
-            let output = match self.next().await? {
+            let output = match self.next(&config, state).await? {
                 Advance::Pending => continue,
                 Advance::Redirect(handoff) => return Ok(Started::Redirect(handoff)),
                 Advance::Output(output) => output,
             };
             self.framed.write_packets(output.packets).await?;
+            if let Some(license) = output.issued_license {
+                let store = self.license_store.take().ok_or(RdpError::LicenseStore)?;
+                if let Err(error) = store.persist(license).await {
+                    notify_rejection(error, None, self.events, &mut self.last_rejection).await?;
+                }
+            }
             for event in output.events {
                 self.event(event).await?;
             }
@@ -303,13 +345,16 @@ impl Handshake<'_> {
                     session.set_graphics_thread_pool(pool.clone());
                 }
                 return Ok(Started::Ready(Box::new(Ready {
+                    gateway_idle: self.gateway_idle,
                     config,
                     session,
                     framed: self.framed,
                     sidebands: self.sidebands,
+                    bitmap_cache: self.bitmap_cache,
                     startup_tunnels: self.startup_tunnels,
                     last_rejection: self.last_rejection,
                     startup_audio: self.startup_audio,
+                    peripherals: self.peripherals,
                     startup_events: self.startup_events,
                     frame_snapshot: self.frame_snapshot,
                     completed_frame: self.completed_frame,
@@ -317,12 +362,21 @@ impl Handshake<'_> {
             }
         }
     }
-    async fn next(&mut self) -> Result<Advance> {
+    async fn next(
+        &mut self,
+        config: &RdpConfig,
+        state: Option<&std::path::Path>,
+    ) -> Result<Advance> {
         let output = tokio::select! {
             packet = self.framed.read_pdu() => {
                 let packet = packet?;
                 if let Some(payload) = self.connector.server_redirection(&packet)? {
-                    return Ok(Advance::Redirect(crate::rdp::handoff::Handoff::parse(payload)?));
+                    return Ok(crate::rdp::handoff::Handoff::parse(payload)?.map_or(Advance::Pending, Advance::Redirect));
+                }
+                if self.connector.license_requested(&packet) {
+                    self.license_store = Some(licensing::Store::prepare(
+                        state, config, self.sidebands.fingerprint(), &mut self.connector
+                    ).await?);
                 }
                 let mut snapshot_error = None;
                 let output = self.connector.advance_with_frames(&packet, |completed| {
@@ -355,9 +409,12 @@ impl Handshake<'_> {
         match event {
             // The active worker publishes the negotiated state after Connected.
             Event::TouchReady(_) => {}
-            Event::KeyboardIndicators(_) => {
-                self.startup_events
-                    .retain(|event| !matches!(event, Event::KeyboardIndicators(_)));
+            Event::KeyboardIndicators(_)
+            | Event::KeyboardIme(_)
+            | Event::ServerMonitorLayout(_) => {
+                self.startup_events.retain(|queued| {
+                    std::mem::discriminant(queued) != std::mem::discriminant(&event)
+                });
                 self.startup_events.push(event);
             }
             Event::AutoReconnect(_) => {
@@ -414,7 +471,10 @@ impl Handshake<'_> {
                 notify_rejection(error, None, self.events, &mut self.last_rejection).await?
             }
             Event::Disconnected { .. } => return Err(RdpError::Disconnected),
-            event @ (Event::Capture(_) | Event::DriveRequest(_)) => {
+            event @ (Event::DynamicChannel(_)
+            | Event::Capture(_)
+            | Event::Drives(_)
+            | Event::DriveRequest(_)) => {
                 if self.startup_events.len() >= 128 {
                     return Err(RdpError::Limit("startup redirection request count"));
                 }
@@ -455,8 +515,14 @@ impl Handshake<'_> {
                 self.framed.write_packets(packets).await?;
             }
             Event::Deactivated => {
-                self.startup_events
-                    .retain(|event| !matches!(event, Event::KeyboardIndicators(_)));
+                self.startup_events.retain(|event| {
+                    !matches!(
+                        event,
+                        Event::KeyboardIndicators(_)
+                            | Event::KeyboardIme(_)
+                            | Event::ServerMonitorLayout(_)
+                    )
+                });
                 self.completed_frame = None;
                 self.frame_snapshot.invalidate();
             }
@@ -474,6 +540,49 @@ impl Handshake<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_compression_offers_all_supported_packages_only_when_enabled() {
+        for compression in [true, false] {
+            let config = RdpConfig {
+                compression,
+                ..Default::default()
+            };
+            let client = client_config(&config, false, None, Default::default()).unwrap();
+            assert_eq!(
+                client.bulk_compression,
+                compression.then_some(BulkCompression::Rdp61)
+            );
+        }
+    }
+
+    #[test]
+    fn time_zone_is_only_disclosed_for_opted_in_profiles() {
+        let mut profile: RdpConfig = toml::from_str("").unwrap();
+        let zone = |profile: &RdpConfig| {
+            client_config(profile, false, None, Default::default())
+                .unwrap()
+                .time_zone
+        };
+        assert!(zone(&profile).is_none());
+        profile.redirect_time_zone = true;
+        let restored = toml::from_str(&toml::to_string(&profile).unwrap()).unwrap();
+        assert!(zone(&restored).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_offers_the_platform_avc_decoder_without_overriding_quality() {
+        for allow_lossy_bitmaps in [true, false] {
+            let config = RdpConfig {
+                allow_lossy_bitmaps,
+                ..Default::default()
+            };
+            let client = client_config(&config, false, None, RdpLocalDevices::default()).unwrap();
+            assert_eq!(client.allow_lossy_bitmaps, allow_lossy_bitmaps);
+            assert!(client.avc_decoder.is_some());
+        }
+    }
 
     #[test]
     fn local_monitor_selection_drives_session_geometry_including_an_external_primary() {
@@ -523,7 +632,10 @@ mod tests {
             ),
             (1440, 400, 150)
         );
-        assert!(!client.dynamic_resolution);
+        assert!(
+            client.dynamic_resolution,
+            "local monitors require Display Control for hotplug"
+        );
     }
 
     #[test]
@@ -614,7 +726,7 @@ mod tests {
         assert!(!config.uses_dynamic_resolution());
         config.monitor_count = 2;
         assert!(
-            !client_config(
+            client_config(
                 &config,
                 false,
                 None,

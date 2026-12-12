@@ -128,6 +128,35 @@ impl Open {
 }
 
 impl Directory {
+    pub(crate) fn into_file(self) -> File {
+        self.0
+    }
+
+    /// Open exactly one remote filename relative to a pinned directory.
+    pub(crate) fn open_relative(
+        parent: &File,
+        name: &str,
+        access: u32,
+        kind: u32,
+        share: u32,
+        disposition: u32,
+    ) -> io::Result<File> {
+        if !crate::windows_filename::valid_component(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let open = Open {
+            access,
+            kind,
+            share,
+            disposition,
+        };
+        let file = open.at(parent, OsStr::new(name), ptr::null())?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self> {
         ensure!(
             path.is_absolute(),
@@ -316,8 +345,19 @@ impl Directory {
     }
 
     pub(crate) fn publish(&self, name: &OsStr, dest: &Self) -> Result<()> {
-        // The native structure ends in a variable-length UTF-16 file name. Our validated
-        // 255-byte UTF-8 name fits within 255 UTF-16 code units.
+        let file =
+            Open::existing(DELETE, FILE_NON_DIRECTORY_FILE).at(&self.0, name, ptr::null())?;
+        Self::rename_handle(&file, name, &dest.0, false)?;
+        Ok(())
+    }
+
+    /// Rename an open file to a single, validated name relative to a pinned parent.
+    pub(crate) fn rename_handle(
+        file: &File,
+        name: &OsStr,
+        dest: &File,
+        replace: bool,
+    ) -> io::Result<()> {
         #[repr(C)]
         struct Rename {
             flags: u32,
@@ -332,8 +372,8 @@ impl Directory {
             );
         }
         let mut rename = Rename {
-            flags: 0,
-            root: dest.0.as_raw_handle(),
+            flags: u32::from(replace),
+            root: dest.as_raw_handle(),
             bytes: 0,
             name: [0; 255],
         };
@@ -341,13 +381,11 @@ impl Directory {
         rename
             .name
             .get_mut(..wide.len())
-            .context(tr(key::CONNECTIONS_UNSAFE_OR_UNSUPPORTED_ZMODEM_FILENAME))?
+            .ok_or(io::ErrorKind::InvalidInput)?
             .copy_from_slice(&wide);
         rename.bytes = wide.len() as u32 * 2;
-        let file =
-            Open::existing(DELETE, FILE_NON_DIRECTORY_FILE).at(&self.0, name, ptr::null())?;
         // SAFETY: rename has the FILE_RENAME_INFORMATION layout and includes space for the
-        // complete name; both handles remain live. flags=0 requests no replacement.
+        // complete name; both handles remain live.
         nt_result(unsafe {
             NtSetInformationFile(
                 file.as_raw_handle(),

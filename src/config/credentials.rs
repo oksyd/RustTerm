@@ -85,6 +85,8 @@ pub(super) enum StoreScope {
     #[default]
     Connection,
     ManagedKeys,
+    RdpBitmaps,
+    RdpLicenses,
 }
 
 impl SystemCredentialStore {
@@ -98,6 +100,8 @@ impl SystemCredentialStore {
         let service = match self.scope {
             StoreScope::Connection => "io.rustterm.credentials.v1",
             StoreScope::ManagedKeys => "io.rustterm.managed-ssh-keys.v1",
+            StoreScope::RdpBitmaps => "io.rustterm.rdp-bitmaps.v1",
+            StoreScope::RdpLicenses => "io.rustterm.rdp-licenses.v1",
         };
         keyring::Entry::new(service, &reference.0.to_string()).map_err(map_error)
     }

@@ -178,6 +178,8 @@ impl ProfileForm {
                 return None;
             };
             (!self.rdp.clear_certificate
+                && self.rdp_route(cx)
+                    == (settings.gateway.clone(), settings.broker_targets.clone())
                 && settings.ssh_profile == self.ssh_profile
                 && settings.vpn == self.vpn_config(std::slice::from_ref(profile), cx)
                 && settings.host == self.fields.get(i18n_key::WORKSPACE_HOST, cx)
@@ -192,6 +194,8 @@ impl ProfileForm {
         });
         column().child(self.tunnel_picker(cx))
             .child(self.fields.selected_rows(ADVANCED))
+            .child(hint(i18n_key::RDP_GATEWAY_HELP))
+            .child(self.rdp_toggle("rdp-persistent-bitmap-cache", i18n_key::RDP_PERSISTENT_BITMAP_CACHE, self.rdp.settings.persistent_bitmap_cache, |s| s.persistent_bitmap_cache = !s.persistent_bitmap_cache, cx))
             .child(hint(i18n_key::RDP_NETWORK_KEEPALIVE_HELP))
             .child(self.rdp_toggle(
                 "rdp-prevent-idle",

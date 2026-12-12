@@ -1,4 +1,6 @@
 picker-upload-to = 上传到{ $connection }
+picker-share-read-only = 共享给“{ $connection }” · 仅本次会话，只读
+picker-confirm-share = 只读共享
 picker-copy-to-remote-clipboard = 复制到“{ $connection }”的剪贴板
 picker-download-from = 从{ $connection }下载
 picker-computer = 本机

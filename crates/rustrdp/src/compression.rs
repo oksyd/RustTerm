@@ -1,8 +1,11 @@
-//! RDP 4.0/5.0 MPPC bulk decompression (MS-RDPBCGR §3.1.8 and RFC 2118).
+//! RDP bulk decompression (MS-RDPBCGR §3.1.8, MS-RDPEGDI §3.1.8 and RFC 2118).
 //!
 //! One decoder belongs to one direction of a connection. Slow-path, fast-path
 //! and static virtual-channel payloads share its history and must be submitted
 //! in wire order, before their independent fragment reassembly.
+
+mod ncrush;
+mod xcrush;
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -15,7 +18,7 @@ const FLUSHED: u8 = 0x80;
 const HISTORY_BYTES: usize = 65536;
 
 /// Maximum supported bulk compression package advertised in Client Info.
-/// RDP 5.0 support includes RDP 4.0; the server chooses one package per session.
+/// The server chooses one package, up to this maximum, for the entire session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum BulkCompression {
@@ -23,6 +26,10 @@ pub enum BulkCompression {
     Rdp4 = 0,
     /// MPPC with a 64 KiB history window, also permitting RDP 4.0 negotiation.
     Rdp5 = 1,
+    /// RDP 6.0 bulk compression (NCrush), including earlier packages.
+    Rdp6 = 2,
+    /// RDP 6.1 chained compression (XCrush), including earlier packages.
+    Rdp61 = 3,
 }
 
 impl BulkCompression {
@@ -30,23 +37,23 @@ impl BulkCompression {
         match flags & 15 {
             0 => Ok(Self::Rdp4),
             1 => Ok(Self::Rdp5),
+            2 => Ok(Self::Rdp6),
+            3 => Ok(Self::Rdp61),
             _ => Err(Error::Unsupported("bulk compression package")),
         }
     }
+}
 
-    fn history_size(self) -> usize {
-        match self {
-            Self::Rdp4 => 8192,
-            Self::Rdp5 => HISTORY_BYTES,
-        }
-    }
-
-    fn length_bits(self) -> usize {
-        match self {
-            Self::Rdp4 => 12,
-            Self::Rdp5 => 15,
-        }
-    }
+// Both levels of chained compression keep independent cursors and output bounds.
+#[derive(Default)]
+struct History {
+    bytes: Vec<u8>,
+    position: usize,
+    max_output: usize,
+    #[cfg(test)]
+    match_copies: usize,
+    #[cfg(test)]
+    literal_writes: usize,
 }
 
 /// A bounded receive-side bulk compression context, independent of transport.
@@ -54,39 +61,32 @@ impl BulkCompression {
 /// Uncompressed input is returned by reference and never enters the history.
 /// A decode error is terminal: discard the decoder and its enclosing session.
 pub struct BulkDecoder {
-    history: Box<[u8]>,
-    position: usize,
+    history: History,
+    offsets: [usize; 4],
+    level2: History,
     algorithm: Option<BulkCompression>,
     max_output: usize,
     failed: bool,
-    #[cfg(test)]
-    match_copies: usize,
-    #[cfg(test)]
-    literal_writes: usize,
     #[cfg(test)]
     pub(crate) owned_packets: usize,
 }
 
 impl BulkDecoder {
-    /// Creates a fresh decoder with a fixed 64 KiB history allocation.
+    /// Creates a fresh decoder. History is allocated on the first compressed packet.
     ///
     /// `max_output` limits each decoded payload, including uncompressed input.
-    /// The first compressed packet chooses RDP 4.0 or 5.0 for this context;
+    /// The first compressed packet selects the package for this context, and
     /// changing the package later is an error. A zero limit accepts only empty
     /// output. Applications using [`crate::Session`] do not need a separate
     /// decoder: the session owns and drives its negotiated history.
     pub fn new(max_output: usize) -> Self {
         Self {
-            // All initial history bytes are valid zeros (MS-RDPBCGR 3.1.8.1).
-            history: vec![0; HISTORY_BYTES].into_boxed_slice(),
-            position: 0,
+            history: History::default(),
+            offsets: [0; 4],
+            level2: History::default(),
             algorithm: None,
             max_output,
             failed: false,
-            #[cfg(test)]
-            match_copies: 0,
-            #[cfg(test)]
-            literal_writes: 0,
             #[cfg(test)]
             owned_packets: 0,
         }
@@ -97,8 +97,8 @@ impl BulkDecoder {
     /// A successful result contains only this packet's uncompressed bytes.
     ///
     /// Bits 0–3 identify the package; `0x20` means compressed, `0x40` rewinds
-    /// the history cursor, and `0x80` clears history. The input contains only the
-    /// compressed payload, with transport/compression headers removed.
+    /// or slides history, and `0x80` clears history. Remove the outer transport
+    /// and compression headers. RDP 6.1 payloads retain both inner flag bytes.
     /// Uncompressed bytes are borrowed; compressed results own their buffer.
     ///
     /// # Errors
@@ -121,7 +121,7 @@ impl BulkDecoder {
                 {
                     self.owned_packets += 1;
                 }
-                Cow::Owned(self.history[range].to_vec())
+                Cow::Owned(self.history.bytes[range].to_vec())
             }
             None => Cow::Borrowed(payload),
         })
@@ -133,7 +133,7 @@ impl BulkDecoder {
         payload: &'a [u8],
     ) -> Result<&'a [u8]> {
         Ok(match self.decode_packet(flags, payload)? {
-            Some(range) => &self.history[range],
+            Some(range) => &self.history.bytes[range],
             None => payload,
         })
     }
@@ -154,8 +154,9 @@ impl BulkDecoder {
             return Err(Error::Invalid("uncompressed PACKET_AT_FRONT"));
         }
         if flags & FLUSHED != 0 {
-            self.history.fill(0);
-            self.position = 0;
+            self.history.flush();
+            self.offsets.fill(0);
+            self.level2.flush();
         }
         if flags & COMPRESSED == 0 {
             if payload.len() > self.max_output {
@@ -167,8 +168,52 @@ impl BulkDecoder {
         if self.algorithm.is_some_and(|selected| selected != algorithm) {
             return Err(Error::Invalid("changed bulk compression package"));
         }
-        self.algorithm = Some(algorithm);
-        let size = algorithm.history_size();
+        if self.algorithm.is_none() {
+            self.algorithm = Some(algorithm);
+            self.history = match algorithm {
+                BulkCompression::Rdp4 => History::new(8192, self.max_output),
+                BulkCompression::Rdp5 => History::new(HISTORY_BYTES, self.max_output),
+                BulkCompression::Rdp6 => {
+                    History::new(HISTORY_BYTES, self.max_output.min(HISTORY_BYTES - 1))
+                }
+                BulkCompression::Rdp61 => {
+                    History::new(xcrush::HISTORY, self.max_output.min(xcrush::BLOCK))
+                }
+            };
+        }
+        match algorithm {
+            BulkCompression::Rdp4 | BulkCompression::Rdp5 => self.history.mppc(flags, payload),
+            BulkCompression::Rdp6 => self.history.ncrush(flags, payload, &mut self.offsets),
+            BulkCompression::Rdp61 => self.history.xcrush(payload, &mut self.level2),
+        }
+        .map(Some)
+    }
+}
+
+impl History {
+    fn new(size: usize, max_output: usize) -> Self {
+        // Once initialized, even zero-filled bytes are valid match sources.
+        Self {
+            bytes: vec![0; size],
+            max_output,
+            ..Self::default()
+        }
+    }
+
+    fn flush(&mut self) {
+        // XCrush never rewinds without clearing, so the unwritten tail is
+        // already zero. Avoid touching 2 MB for each short reset packet.
+        if self.bytes.len() == xcrush::HISTORY {
+            self.bytes[..self.position].fill(0);
+        } else {
+            self.bytes.fill(0);
+        }
+        self.position = 0;
+    }
+
+    fn mppc(&mut self, flags: u8, payload: &[u8]) -> Result<Range<usize>> {
+        let size = self.bytes.len();
+        let large = size == HISTORY_BYTES;
         if flags & AT_FRONT != 0 {
             self.position = 0;
         }
@@ -183,31 +228,36 @@ impl BulkDecoder {
                     // first byte that would exceed either output limit.
                     let room =
                         (size - self.position).min(self.max_output - (self.position - start));
-                    self.append(bits.aligned_low_literals(room + 1), start, size)?;
+                    self.append(bits.aligned_low_literals(room + 1), start)?;
                 } else {
-                    self.append(&[bits.read(7)? as u8], start, size)?;
+                    self.append(&[bits.read(7)? as u8], start)?;
                 }
             } else if bits.read(1)? == 0 {
                 let literal = 0x80 | bits.read(7)? as u8;
-                self.append(&[literal], start, size)?;
+                self.append(&[literal], start)?;
             } else {
-                let offset = copy_offset(&mut bits, algorithm)?;
-                let length = match_length(&mut bits, algorithm.length_bits())?;
-                if offset >= size {
-                    return Err(Error::Invalid("bulk copy offset"));
-                }
-                self.reserve_output(length, start, size)?;
-                let source = self.position.wrapping_sub(offset) & (size - 1);
-                if source + length > size {
-                    return Err(Error::Invalid("bulk copy source"));
-                }
-                self.copy_match(source, length);
+                let offset = copy_offset(&mut bits, large)?;
+                let length = match_length(&mut bits, if large { 15 } else { 12 })?;
+                self.copy_offset(offset, length, start)?;
             }
         }
-        Ok(Some(start..self.position))
+        Ok(start..self.position)
     }
 
-    fn copy_match(&mut self, source: usize, length: usize) {
+    fn copy_offset(&mut self, offset: usize, length: usize, start: usize) -> Result<()> {
+        let size = self.bytes.len();
+        if offset >= size {
+            return Err(Error::Invalid("bulk copy offset"));
+        }
+        let source = self.position.wrapping_sub(offset) & (size - 1);
+        self.copy_match(source, length, start)
+    }
+
+    fn copy_match(&mut self, source: usize, length: usize, start: usize) -> Result<()> {
+        self.reserve_output(length, start)?;
+        if length > self.bytes.len().saturating_sub(source) {
+            return Err(Error::Invalid("bulk copy source"));
+        }
         let end = self.position + length;
         while self.position < end {
             let remaining = end - self.position;
@@ -218,7 +268,7 @@ impl BulkDecoder {
             } else {
                 remaining
             };
-            self.history
+            self.bytes
                 .copy_within(source..source + count, self.position);
             self.position += count;
             #[cfg(test)]
@@ -226,12 +276,13 @@ impl BulkDecoder {
                 self.match_copies += 1;
             }
         }
+        Ok(())
     }
 
-    fn append(&mut self, literals: &[u8], start: usize, size: usize) -> Result<()> {
-        self.reserve_output(literals.len(), start, size)?;
+    fn append(&mut self, literals: &[u8], start: usize) -> Result<()> {
+        self.reserve_output(literals.len(), start)?;
         let end = self.position + literals.len();
-        self.history[self.position..end].copy_from_slice(literals);
+        self.bytes[self.position..end].copy_from_slice(literals);
         self.position = end;
         #[cfg(test)]
         {
@@ -240,8 +291,8 @@ impl BulkDecoder {
         Ok(())
     }
 
-    fn reserve_output(&self, length: usize, start: usize, size: usize) -> Result<()> {
-        if length > size.saturating_sub(self.position) {
+    fn reserve_output(&self, length: usize, start: usize) -> Result<()> {
+        if length > self.bytes.len().saturating_sub(self.position) {
             return Err(Error::Limit("bulk history window"));
         }
         if length > self.max_output.saturating_sub(self.position - start) {
@@ -252,28 +303,15 @@ impl BulkDecoder {
 }
 
 // The common leading `11` has already been consumed by the literal decoder.
-fn copy_offset(bits: &mut Bits<'_>, algorithm: BulkCompression) -> Result<usize> {
-    match algorithm {
-        BulkCompression::Rdp4 => {
-            if bits.read(1)? == 0 {
-                Ok(320 + bits.read(13)?)
-            } else if bits.read(1)? == 0 {
-                Ok(64 + bits.read(8)?)
-            } else {
-                bits.read(6)
-            }
-        }
-        BulkCompression::Rdp5 => {
-            if bits.read(1)? == 0 {
-                Ok(2368 + bits.read(16)?)
-            } else if bits.read(1)? == 0 {
-                Ok(320 + bits.read(11)?)
-            } else if bits.read(1)? == 0 {
-                Ok(64 + bits.read(8)?)
-            } else {
-                bits.read(6)
-            }
-        }
+fn copy_offset(bits: &mut Bits<'_>, large: bool) -> Result<usize> {
+    if large && bits.read(1)? == 0 {
+        Ok(2368 + bits.read(16)?)
+    } else if bits.read(1)? == 0 {
+        Ok(320 + bits.read(if large { 11 } else { 13 })?)
+    } else if bits.read(1)? == 0 {
+        Ok(64 + bits.read(8)?)
+    } else {
+        bits.read(6)
     }
 }
 
@@ -375,10 +413,10 @@ mod tests {
         for (flags, wire) in [(0x60, RDP4_EXAMPLE), (0x61, RDP5_EXAMPLE)] {
             let mut decoder = BulkDecoder::new(1024);
             let expected = b"for.whom.the.bell.tolls,.the.bell.tolls.for.thee!";
-            let history = decoder.history.as_ptr();
             let first = decoder.decode_borrowed(flags, wire).unwrap();
             assert_eq!(first, expected);
-            assert_eq!(first.as_ptr(), history);
+            let history = first.as_ptr();
+            assert_eq!(history, decoder.history.bytes.as_ptr());
             let next = decoder.decode_borrowed(flags & !AT_FRONT, b".").unwrap();
             assert_eq!(next, b".");
             assert_eq!(next.as_ptr(), history.wrapping_add(expected.len()));
@@ -438,7 +476,7 @@ mod tests {
                 decoder.decode_borrowed(flags, &copy_last_three).unwrap(),
                 [127, 0xe7, 0x56]
             );
-            assert_eq!(decoder.literal_writes, 3);
+            assert_eq!(decoder.history.literal_writes, 3);
         }
     }
 
@@ -454,7 +492,7 @@ mod tests {
                 decoder.decode(flags, &token).unwrap().as_ref(),
                 &expected[..97]
             );
-            let copies = decoder.match_copies;
+            let copies = decoder.history.match_copies;
             let next = wire(&format!("{prefix}0000110"));
             assert_eq!(decoder.decode(flags, &next).unwrap().as_ref(), b"BCA");
             assert!(copies <= 6, "expanded 97 bytes in {copies} copy operations");
@@ -574,7 +612,7 @@ mod tests {
         for data in [&[0x80][..], &[0xff], &[0xff, 0xff], &[0xc0]] {
             assert!(BulkDecoder::new(1024).decode(0x60, data).is_err());
         }
-        for flags in [0x10, 0x40, 0x22, 0x23] {
+        for flags in [0x10, 0x40, 0x22, 0x23, 0x24] {
             assert!(BulkDecoder::new(1024).decode(flags, b"a").is_err());
         }
         let mut decoder = BulkDecoder::new(1024);

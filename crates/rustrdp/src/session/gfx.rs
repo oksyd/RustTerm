@@ -19,6 +19,9 @@ impl Session {
         let acknowledgements = &mut self.frame_acknowledgements;
         let output_changed = gfx.receive(data, &mut self.graphics, |event, graphics| {
             match event {
+                FrameEvent::MonitorLayout(layout) => {
+                    events.push(Event::ServerMonitorLayout(layout))
+                }
                 FrameEvent::Begin(frame_id) => events.push(Event::GraphicsFrameBegin { frame_id }),
                 FrameEvent::End { id, total } => {
                     let acknowledgement = Some(acknowledgements.complete_graphics(id, total)?);

@@ -1,5 +1,5 @@
 //! Physical monitor selection for full desktop sessions. Display identities
-//! persist in profiles; coordinates and DPI are sampled at connection time.
+//! persist in profiles. Re-read coordinates and DPI after a topology change.
 use super::{RdpError, Result};
 use rustrdp::Monitor;
 
@@ -29,6 +29,54 @@ pub fn attached() -> Vec<Display> {
     Vec::new()
 }
 
+/// A display query with an idle, event-driven watch. On Wayland the query owns
+/// a dedicated connection bound only to the registry and output objects.
+pub struct Snapshot {
+    pub displays: Vec<Display>,
+    #[cfg(target_os = "linux")]
+    wayland: Option<wayland_client::Connection>,
+}
+
+impl Snapshot {
+    pub fn capture() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            linux::snapshot()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                displays: attached(),
+            }
+        }
+    }
+
+    pub async fn changed(self, native: &mut tokio::sync::watch::Receiver<()>) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(connection) = self.wayland {
+            // A fresh snapshot binds any newly added outputs and drops the
+            // previous socket. No periodic compositor queries are needed.
+            let Ok(source) = async_io::Async::new(connection) else {
+                return false;
+            };
+            return source.readable().await.is_ok();
+        }
+        native.changed().await.is_ok()
+    }
+}
+
+/// Horizontally aligned, equal-sized displays used by a virtual monitor profile.
+pub fn virtual_layout(count: u8, width: u16, height: u16, scale: u32) -> Vec<Monitor> {
+    (0..count)
+        .map(|index| Monitor {
+            left: i32::from(width) * i32::from(index),
+            primary: index == 0,
+            scale,
+            ..Monitor::primary(width, height)
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalLayout {
     pub(super) monitors: Vec<Monitor>,
@@ -39,6 +87,35 @@ pub struct PhysicalLayout {
 }
 
 impl PhysicalLayout {
+    /// Follow hotplug without extending an explicit selection to other displays.
+    /// The first remaining selected display becomes the temporary primary.
+    pub fn connected(displays: &[Display], selected: &[String]) -> Result<Self> {
+        if selected.is_empty() {
+            return Self::resolve(displays, &[]);
+        }
+        let present: Vec<_> = selected
+            .iter()
+            .filter(|id| displays.iter().any(|display| display.id == **id))
+            .cloned()
+            .collect();
+        if present.is_empty() {
+            return Err(RdpError::MonitorSelection);
+        }
+        Self::resolve(displays, &present)
+    }
+
+    pub fn monitors(&self) -> &[Monitor] {
+        &self.monitors
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    pub fn primary_scale(&self) -> u32 {
+        self.monitors.first().map_or(100, |primary| primary.scale)
+    }
+
     /// Resolve in selection order. MS-RDPBCGR monitor coordinates are relative
     /// to the selected primary. Pointer and framebuffer coordinates instead
     /// start at the top-left of the combined bounding rectangle.
@@ -159,6 +236,33 @@ mod tests {
         assert!(!layout.matches_attached(&displays));
         displays.remove(1);
         assert!(!layout.matches_attached(&displays));
+    }
+
+    #[test]
+    fn a_live_selection_follows_the_remaining_panels_and_never_adds_an_unselected_one() {
+        let laptop = display("laptop", [0, 0, 1920, 1080], 125);
+        let left = display("left", [-1920, 0, 0, 1080], 100);
+        let other = display("other", [1920, 0, 3840, 1080], 100);
+        let selection = ["left".to_string(), "laptop".to_string()];
+        let displays = [laptop, other, left];
+        let full = PhysicalLayout::connected(&displays, &selection).unwrap();
+        assert_eq!(full.display_ids(), selection);
+        assert_eq!(full.size, (3840, 1080));
+        let reduced = PhysicalLayout::connected(&displays[..2], &selection).unwrap();
+        assert_eq!(reduced.display_ids(), ["laptop"]);
+        assert_eq!(reduced.monitors[0].scale, 125);
+        assert!(PhysicalLayout::connected(&displays[1..2], &selection).is_err());
+        assert_eq!(
+            PhysicalLayout::connected(&displays, &selection).unwrap(),
+            full
+        );
+        assert_eq!(
+            PhysicalLayout::connected(&displays, &[])
+                .unwrap()
+                .display_ids()
+                .len(),
+            3
+        );
     }
 
     #[test]

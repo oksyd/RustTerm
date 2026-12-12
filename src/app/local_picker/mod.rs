@@ -24,6 +24,7 @@ pub(super) enum Purpose {
     UploadFiles,
     UploadItems,
     CopyToRemoteClipboard,
+    ShareReadOnlyFolder,
     DownloadDirectory,
     SaveFile(String),
 }
@@ -33,7 +34,7 @@ impl Purpose {
         match self {
             Self::UploadFiles => PickerMode::Files,
             Self::UploadItems | Self::CopyToRemoteClipboard => PickerMode::FilesAndDirectories,
-            Self::DownloadDirectory => PickerMode::Directory,
+            Self::DownloadDirectory | Self::ShareReadOnlyFolder => PickerMode::Directory,
             Self::SaveFile(_) => PickerMode::SaveFile,
         }
     }
@@ -50,6 +51,7 @@ impl Purpose {
 struct PickerHistory {
     upload: Option<PathBuf>,
     download: Option<PathBuf>,
+    share: Option<PathBuf>,
 }
 
 impl Global for PickerHistory {}
@@ -63,11 +65,14 @@ pub(super) fn pick(
     let key = match purpose {
         Purpose::UploadFiles | Purpose::UploadItems => key::PICKER_UPLOAD_TO,
         Purpose::CopyToRemoteClipboard => key::PICKER_COPY_TO_REMOTE_CLIPBOARD,
+        Purpose::ShareReadOnlyFolder => key::PICKER_SHARE_READ_ONLY,
         Purpose::DownloadDirectory | Purpose::SaveFile(_) => key::PICKER_DOWNLOAD_FROM,
     };
     let title = rustterm::trf!(key, connection = connection);
     let history = cx.default_global::<PickerHistory>();
-    let last = if purpose.selects_sources() {
+    let last = if matches!(purpose, Purpose::ShareReadOnlyFolder) {
+        &history.share
+    } else if purpose.selects_sources() {
         &history.upload
     } else {
         &history.download
@@ -433,7 +438,9 @@ impl Picker {
             return;
         }
         let history = cx.default_global::<PickerHistory>();
-        if self.purpose.selects_sources() {
+        if matches!(self.purpose, Purpose::ShareReadOnlyFolder) {
+            history.share = Some(dir.path.clone());
+        } else if self.purpose.selects_sources() {
             history.upload = Some(dir.path.clone());
         } else {
             history.download = if self.purpose.mode() == PickerMode::Directory {

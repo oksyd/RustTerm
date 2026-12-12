@@ -1,12 +1,18 @@
 use super::*;
 use rustrdp::KeyboardLocks;
 
+#[cfg(windows)]
+mod ime;
+
 #[derive(Default)]
 pub(super) struct KeyboardState {
     /// Last host snapshot accepted during this period of keyboard ownership.
     pub(super) local: Option<KeyboardLocks>,
     /// Last Set Keyboard Indicators PDU from this session.
     pub(super) remote: Option<KeyboardLocks>,
+    pub(super) remote_ime: Option<rustrdp::KeyboardIme>,
+    #[cfg(windows)]
+    ime_context: Option<ime::Context>,
     initial: Option<tokio::sync::oneshot::Sender<KeyboardLocks>>,
     #[cfg(target_os = "linux")]
     pub(super) observer: Option<crate::app::input_capture::linux_locks::Lease>,
@@ -22,10 +28,19 @@ impl KeyboardState {
 
     pub(super) fn release(&mut self) {
         self.reset_snapshot();
+        #[cfg(windows)]
+        {
+            self.ime_context = None;
+        }
         #[cfg(target_os = "linux")]
         {
             self.observer = None;
         }
+    }
+
+    pub(super) fn clear_remote(&mut self) {
+        self.remote = None;
+        self.remote_ime = None;
     }
 
     pub(super) fn reset_snapshot(&mut self) {
@@ -75,6 +90,20 @@ impl KeyboardState {
 }
 
 impl RdpView {
+    #[cfg(windows)]
+    pub(super) fn sync_ime(&mut self, window: &Window) {
+        if let Some(status) = self.keyboard.remote_ime
+            && self.remote_input_enabled()
+            && window.is_window_active()
+            && self.focus.is_focused(window)
+            && self.preedit.is_empty()
+            && !self.window_state.prompts.is_busy()
+            && let Some(hwnd) = crate::app::window_controls::native_handle(window)
+        {
+            ime::Context::sync(&mut self.keyboard.ime_context, hwnd, status);
+        }
+    }
+
     pub(super) fn begin_keyboard_sync(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         self.keyboard.reset_snapshot();
         self.update_keyboard_locks(window, cx, true)

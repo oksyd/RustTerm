@@ -177,7 +177,7 @@ pub struct WindowState {
     last_input: std::rc::Rc<std::cell::Cell<std::time::Instant>>,
     pub visibility: crate::app::window_visibility::WindowVisibility,
     diagnostics_dir: Arc<std::path::Path>,
-    pub cache_dir: Arc<std::path::Path>,
+    pub rdp_directories: rustterm::rdp::RdpDirectories,
     pub authentication: tokio::sync::mpsc::Sender<rustterm::session::AuthenticationChallenge>,
     authentication_receiver: Arc<
         std::sync::Mutex<
@@ -204,7 +204,7 @@ impl WindowState {
             last_input: std::rc::Rc::new(std::cell::Cell::new(std::time::Instant::now())),
             visibility: crate::app::window_visibility::WindowVisibility::new(window),
             diagnostics_dir: paths.logs().into(),
-            cache_dir: paths.cache.clone().into(),
+            rdp_directories: paths.into(),
             authentication,
             authentication_receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
         }

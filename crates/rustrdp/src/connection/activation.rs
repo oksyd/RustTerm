@@ -25,15 +25,27 @@ pub(crate) fn reactivate(
     config: &ClientConfig,
     info: &mut ConnectionInfo,
     demand_active: &[u8],
+    cache: Option<&mut Vec<crate::CachedBitmap>>,
 ) -> Result<Vec<Vec<u8>>> {
-    activate(config, info, demand_active, true)
+    activate_cached(config, info, demand_active, true, cache)
 }
 
+#[cfg(test)]
 pub(super) fn activate(
     config: &ClientConfig,
     info: &mut ConnectionInfo,
     packet: &[u8],
     reactivation: bool,
+) -> Result<Vec<Vec<u8>>> {
+    activate_cached(config, info, packet, reactivation, None)
+}
+
+pub(super) fn activate_cached(
+    config: &ClientConfig,
+    info: &mut ConnectionInfo,
+    packet: &[u8],
+    reactivation: bool,
+    mut cache: Option<&mut Vec<crate::CachedBitmap>>,
 ) -> Result<Vec<Vec<u8>>> {
     if packet.len() > config.limits.max_pdu {
         return Err(Error::Limit("Demand Active PDU"));
@@ -41,7 +53,10 @@ pub(super) fn activate(
     // Commit negotiated state only after the entire PDU and outbound packets
     // have been checked, so malformed reactivation cannot resize the display.
     let mut negotiated = info.clone();
-    let capabilities = demand_active(config, &mut negotiated, packet)?;
+    let mut capabilities = demand_active(config, &mut negotiated, packet)?;
+    let send_list = capabilities.persistent_cache && !reactivation;
+    capabilities.persistent_cache &=
+        cache.is_some() && config.remote_app.is_none() && negotiated.color_depth > 8;
     let mut packets = vec![confirm_active(config, &negotiated, &capabilities)?];
     let mut synchronize = [1, 0, 0, 0];
     synchronize[2..4].copy_from_slice(&negotiated.server_id.to_le_bytes());
@@ -63,18 +78,46 @@ pub(super) fn activate(
             &control,
         )?);
     }
-    if capabilities.persistent_cache && !reactivation {
-        // No persisted bitmaps. A FIRST|LAST empty list still completes the
-        // server's revision-2 cache initialization (3.2.5.3.16–17).
-        let mut keys = [0; 24];
-        keys[20] = 3;
-        packets.push(wire::share_data(
-            negotiated.user_id,
-            negotiated.io_channel_id,
-            negotiated.share_id,
-            43,
-            &keys,
-        )?);
+    if !reactivation {
+        let keys = cache
+            .as_mut()
+            .map(|entries| {
+                crate::graphics::gdi::prepare_keys(
+                    entries,
+                    &negotiated,
+                    config.limits,
+                    capabilities.persistent_cache,
+                )
+            })
+            .unwrap_or_default();
+        if send_list {
+            // MS-RDPBCGR 2.2.1.17.1. Only cache 2 is persistent. Empty clients
+            // complete initialization with a single FIRST | LAST list.
+            const PER_LIST: usize = 169;
+            let total = keys.len();
+            let mut start = 0;
+            loop {
+                let end = (start + PER_LIST).min(total);
+                let mut list = vec![0u8; 24];
+                list[4..6].copy_from_slice(&((end - start) as u16).to_le_bytes());
+                list[14..16].copy_from_slice(&(total as u16).to_le_bytes());
+                list[20] = u8::from(start == 0) | (u8::from(end == total) << 1);
+                for key in &keys[start..end] {
+                    list.extend(key.to_le_bytes());
+                }
+                packets.push(wire::share_data(
+                    negotiated.user_id,
+                    negotiated.io_channel_id,
+                    negotiated.share_id,
+                    43,
+                    &list,
+                )?);
+                if end == total {
+                    break;
+                }
+                start = end;
+            }
+        }
     }
     packets.push(wire::share_data(
         negotiated.user_id,
@@ -160,6 +203,7 @@ fn demand_active(
     };
     info.fastpath_input = false;
     info.unicode_input = false;
+    info.relative_mouse = false;
     info.mouse_extended = false;
     info.horizontal_wheel = false;
     info.vc_chunk_size = 1600;
@@ -207,6 +251,7 @@ fn demand_active(
                 }
                 info.fastpath_input = flags & 0x28 != 0;
                 info.unicode_input = flags & 0x10 != 0;
+                info.relative_mouse = flags & 0x80 != 0 && config.remote_app.is_none();
                 info.mouse_extended = flags & 4 != 0;
                 info.horizontal_wheel = flags & 0x100 != 0;
                 cap.skip(82)?;
@@ -330,9 +375,28 @@ fn confirm_active(
     orders[22..24].copy_from_slice(&20u16.to_le_bytes());
     orders[26..28].copy_from_slice(&1u16.to_le_bytes());
     orders[30..32].copy_from_slice(&0x000au16.to_le_bytes());
-    // All 32 orderSupport bytes remain zero; rendering uses bitmap updates.
+    let mut cache_caps = [0; 36];
+    if config.remote_app.is_none() {
+        crate::graphics::gdi::advertise(
+            info.color_depth,
+            &mut orders,
+            &mut cache_caps,
+            server.persistent_cache,
+        );
+    }
+    let classic = config.remote_app.is_none() && info.color_depth > 8;
+    let nine_grid = if classic {
+        crate::graphics::gdi::nine_grid_capability(config.limits, &mut orders)
+    } else {
+        None
+    };
     capability(&mut caps, &mut count, 3, &orders);
-    capability(&mut caps, &mut count, 4, &[0; 36]); // no bitmap cache
+    capability(
+        &mut caps,
+        &mut count,
+        if server.persistent_cache { 19 } else { 4 },
+        &cache_caps,
+    );
 
     let cache = config.limits.max_pointer_cache as u16;
     let mut pointer = [0; 6];
@@ -343,6 +407,7 @@ fn confirm_active(
 
     let mut input = [0; 84];
     let flags = 0x0001u16
+        | if info.relative_mouse { 0x80 } else { 0 }
         | if info.mouse_extended { 4 } else { 0 }
         | if info.horizontal_wheel { 0x100 } else { 0 }
         | if info.fastpath_input { 0x0028 } else { 0 }
@@ -351,9 +416,22 @@ fn confirm_active(
     input[8..12].copy_from_slice(&4u32.to_le_bytes());
     input[16..20].copy_from_slice(&12u32.to_le_bytes());
     capability(&mut caps, &mut count, 13, &input);
-    capability(&mut caps, &mut count, 15, &[0; 4]); // no cached brushes
-    capability(&mut caps, &mut count, 16, &[0; 48]); // no glyph cache
-    capability(&mut caps, &mut count, 17, &[0; 8]); // no offscreen cache
+    capability(&mut caps, &mut count, 15, &u32::from(classic).to_le_bytes());
+    let glyphs = if classic {
+        crate::graphics::gdi::glyph_capability()
+    } else {
+        [0; 48]
+    };
+    capability(&mut caps, &mut count, 16, &glyphs);
+    let offscreen = if classic {
+        crate::graphics::gdi::offscreen_capability(info.color_depth, config.limits)
+    } else {
+        [0; 8]
+    };
+    capability(&mut caps, &mut count, 17, &offscreen);
+    if let Some(grid) = nine_grid {
+        capability(&mut caps, &mut count, 21, &grid);
+    }
 
     let mut channel = [0; 8];
     if config.bulk_compression.is_some() {
@@ -477,15 +555,6 @@ impl ActivationFinalizer {
         if share_id != self.share_id {
             return Err(Error::Invalid("activation share identifier"));
         }
-        if kind == 55 {
-            let count = reader.u32_le()? as usize;
-            if !(1..=16).contains(&count) {
-                return Err(Error::Invalid("monitor layout count"));
-            }
-            reader.skip(count * 20)?;
-            reader.finish()?;
-            return Ok(false);
-        }
         match (self.stage, kind) {
             (0, 31) => {
                 if reader.u16_le()? != 1 {
@@ -528,6 +597,7 @@ mod tests {
             channels: vec![],
             fastpath_input: true,
             unicode_input: true,
+            relative_mouse: false,
             mouse_extended: true,
             horizontal_wheel: true,
             vc_chunk_size: 1600,
@@ -611,6 +681,27 @@ mod tests {
         }
         caps.finish().unwrap();
         result
+    }
+
+    #[test]
+    fn relative_mouse_tracks_the_current_input_capability() {
+        let mut info = info();
+        for enabled in [true, false] {
+            let mut request = demand(None, false);
+            let index = request
+                .windows(5)
+                .position(|data| data == [13, 0, 88, 0, 1])
+                .unwrap();
+            if enabled {
+                request[index + 4] |= 0x80;
+            }
+            let replies = reactivate(&ClientConfig::default(), &mut info, &request, None).unwrap();
+            let (_, input) = confirmed_caps(&replies[0])
+                .into_iter()
+                .find(|(kind, _)| *kind == 13)
+                .unwrap();
+            assert_eq!(input[0] & 0x80 != 0, enabled);
+        }
     }
 
     #[test]
@@ -728,7 +819,7 @@ mod tests {
                 assert_eq!(&codec[17..], &[1, 3, 0, 1, 1, 3]);
             }
             assert!(!caps.iter().any(|(kind, _)| *kind == 30));
-            let packets = reactivate(&config, &mut info, &demand(None, false)).unwrap();
+            let packets = reactivate(&config, &mut info, &demand(None, false), None).unwrap();
             assert_eq!(info.surface_commands, 0);
             assert!(!info.nscodec);
             assert!(
@@ -774,7 +865,8 @@ mod tests {
                     if let Some((_, data)) = acknowledgement {
                         assert_eq!(data, &3u32.to_le_bytes());
                     }
-                    let packets = reactivate(&config, &mut info, &demand(None, false)).unwrap();
+                    let packets =
+                        reactivate(&config, &mut info, &demand(None, false), None).unwrap();
                     assert!(!info.frame_acknowledgements());
                     assert!(
                         !confirmed_caps(&packets[0])
@@ -800,6 +892,48 @@ mod tests {
     }
 
     #[test]
+    fn classic_orders_and_cache_sizes_match_the_supported_color_depth() {
+        let config = ClientConfig::default();
+        let mut info = info();
+        let server = ServerCapabilities {
+            multifragment: true,
+            large_pointer: 3,
+            persistent_cache: false,
+            rail: 0,
+            window_list: 0,
+        };
+        for depth in [32, 24, 16, 8] {
+            info.color_depth = depth;
+            let caps = confirmed_caps(&confirm_active(&config, &info, &server).unwrap());
+            let cap = |id| &caps.iter().find(|(kind, _)| *kind == id).unwrap().1;
+            let supported: Vec<_> = cap(3)[32..64]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| (*n == 1).then_some(i))
+                .collect();
+            if depth == 8 {
+                assert!(supported.is_empty() && cap(16) == &[0; 48] && cap(17) == &[0; 8]);
+                continue;
+            }
+            assert_eq!(
+                supported,
+                [
+                    0, 1, 2, 3, 4, 7, 8, 9, 11, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27
+                ]
+            );
+            assert_eq!(cap(15), &[1, 0, 0, 0]);
+            assert_eq!(&cap(3)[72..76], &230400u32.to_le_bytes());
+            assert_eq!(&cap(16)[36..], &[64, 0, 0, 1, 0, 1, 0, 1, 3, 0, 0, 0]);
+            assert_eq!(cap(17)[0], 1);
+            assert_eq!(cap(21), &[2, 0, 0, 0, 0, 10, 0, 1]);
+            assert_eq!(
+                u16::from_le_bytes([cap(17)[4], cap(17)[5]]),
+                2560 * depth.div_ceil(8)
+            );
+            assert_eq!(&cap(17)[6..], &100u16.to_le_bytes());
+        }
+    }
+    #[test]
     fn confirm_active_advertises_complete_fast_path_output_support() {
         let config = ClientConfig::default();
         let info = info();
@@ -815,5 +949,47 @@ mod tests {
         let general = &caps.iter().find(|(kind, _)| *kind == 1).unwrap().1;
         assert_eq!(general.len(), 20);
         assert_eq!(u16::from_le_bytes([general[10], general[11]]), 0x0405);
+    }
+    #[test]
+    fn classic_bitmap_keys_are_chunked_before_font_list_and_filtered_by_origin() {
+        let config = ClientConfig::default();
+        let mut info = info();
+        let mut demand = demand(None, false);
+        let before = demand.len() - 4;
+        demand.splice(before..before, [18, 0, 8, 0, 1, 0, 0, 0]);
+        for (pos, inc) in [(0, 8), (12, 8), (14, 1)] {
+            let length = u16::from_le_bytes([demand[pos], demand[pos + 1]]);
+            demand[pos..pos + 2].copy_from_slice(&(length + inc).to_le_bytes());
+        }
+        let item = |key, origin| crate::CachedBitmap {
+            key,
+            origin,
+            width: 1,
+            height: 1,
+            pixels: vec![1, 2, 3, 255],
+        };
+        let mut cache: Vec<_> = (0..170)
+            .map(|k| item(k, crate::BitmapOrigin::Classic(32)))
+            .collect();
+        cache.push(item(99, crate::BitmapOrigin::Classic(16)));
+        cache.push(item(123, crate::BitmapOrigin::Graphics));
+        let packets =
+            activate_cached(&config, &mut info, &demand, false, Some(&mut cache)).unwrap();
+        let caps = confirmed_caps(&packets[0]);
+        let rev2 = &caps.iter().find(|(k, _)| *k == 19).unwrap().1;
+        assert_eq!(&rev2[..4], &[1, 0, 0, 3]);
+        assert_eq!(rev2[15] & 128, 128);
+        assert!(caps.iter().all(|(k, _)| *k != 4));
+        assert_eq!(packets.len(), 7);
+        for (packet, count, first, mask) in
+            [(&packets[4], 169usize, 0u64, 1), (&packets[5], 1, 169, 2)]
+        {
+            let body = &packet[packet.len() - (24 + count * 8)..];
+            assert_eq!(body[4], count as u8);
+            assert_eq!(body[14], 170);
+            assert_eq!(body[20], mask);
+            assert_eq!(&body[24..32], &first.to_le_bytes());
+        }
+        assert_eq!(cache.len(), 171);
     }
 }

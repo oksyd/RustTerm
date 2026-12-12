@@ -5,12 +5,21 @@ mod wayland;
 mod x11;
 
 pub fn attached() -> Vec<Display> {
-    let outputs = match gpui::guess_compositor() {
-        "Wayland" => wayland::outputs(),
-        "X11" => x11::outputs(),
-        _ => None,
+    snapshot().displays
+}
+
+pub(super) fn snapshot() -> super::Snapshot {
+    let (outputs, wayland) = match gpui::guess_compositor() {
+        "Wayland" => wayland::outputs()
+            .map(|(outputs, conn)| (outputs, Some(conn)))
+            .unwrap_or_default(),
+        "X11" => (x11::outputs().unwrap_or_default(), None),
+        _ => Default::default(),
     };
-    arrange(outputs.unwrap_or_default())
+    super::Snapshot {
+        displays: arrange(outputs),
+        wayland,
+    }
 }
 
 /// Wayland places outputs in logical coordinates but RDP monitors share a

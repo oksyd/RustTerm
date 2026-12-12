@@ -58,6 +58,9 @@ fn main() -> rustrdp::Result<()> {
                         // A UI can now schedule a redraw of session.graphics().
                     }
                     Event::Resized { width, height } => println!("Desktop is {width} x {height}"),
+                    Event::ServerMonitorLayout(layout) => {
+                        println!("{} remote displays", layout.len())
+                    }
                     Event::ClipboardOffer
                     | Event::ClipboardText(_)
                     | Event::ClipboardContent(_)
@@ -76,6 +79,9 @@ fn main() -> rustrdp::Result<()> {
                     | Event::Capture(_)
                     | Event::TouchReady(_)
                     | Event::KeyboardIndicators(_)
+                    | Event::KeyboardIme(_)
+                    | Event::Drives(_)
+                    | Event::DynamicChannel(_)
                     | Event::DriveRequest(_) => {
                         // This headless replay has no redirected peripherals.
                     }

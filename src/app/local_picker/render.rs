@@ -371,6 +371,7 @@ impl Picker {
             Purpose::UploadFiles => rustterm::trf!(key::PICKER_UPLOAD_FILES, count = count),
             Purpose::UploadItems => rustterm::trf!(key::PICKER_UPLOAD_ITEMS, count = count),
             Purpose::CopyToRemoteClipboard => tr(key::COMMON_COPY).into(),
+            Purpose::ShareReadOnlyFolder => tr(key::PICKER_CONFIRM_SHARE).into(),
             Purpose::DownloadDirectory => tr(key::PICKER_SELECT_FOLDER).into(),
             Purpose::SaveFile(_) => tr(key::COMMON_SAVE).into(),
         };

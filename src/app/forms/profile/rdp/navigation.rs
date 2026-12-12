@@ -26,6 +26,8 @@ pub(in crate::app::forms::profile) struct RdpFormView {
     pub page: RdpPage,
     pub custom_dimensions: bool,
     pub displays: Vec<rustterm::rdp::monitors::Display>,
+    pub(super) cameras: Vec<(String, String)>,
+    pub(super) camera_scan: Option<gpui::Task<()>>,
     pub custom_quality: bool,
     pub launch_options: bool,
     scroll: ScrollHandle,
@@ -37,6 +39,8 @@ impl RdpFormView {
         Self {
             page: RdpPage::Connection,
             displays: Vec::new(),
+            cameras: Vec::new(),
+            camera_scan: None,
             custom_dimensions: !display::RESOLUTIONS
                 .contains(&(state.settings.width, state.settings.height)),
             custom_quality: state.settings.quality() == RdpQuality::Custom,
@@ -81,6 +85,7 @@ impl ProfileForm {
             {
                 self.fields.selected_inputs(DIMENSIONS)
             }
+            RdpPage::Resources => self.fields.selected_inputs(DEVICE_FIELDS),
             RdpPage::Advanced => self.advanced_field_inputs(ADVANCED),
             _ => Vec::new(),
         }
@@ -92,6 +97,9 @@ impl ProfileForm {
         }
         if page == RdpPage::Display {
             self.rdp_view.displays = rustterm::rdp::monitors::attached();
+        }
+        if page == RdpPage::Resources && self.rdp.settings.camera {
+            self.refresh_cameras(cx);
         }
         self.rdp_view.page = page;
         self.rdp_view.scroll.set_offset(gpui::Point::default());
@@ -263,6 +271,8 @@ impl ProfileForm {
         if DIMENSIONS.contains(&field) {
             self.rdp_view.page = RdpPage::Display;
             self.rdp_view.custom_dimensions = true;
+        } else if DEVICE_FIELDS.contains(&field) || field == i18n_key::RDP_CAMERA {
+            self.rdp_view.page = RdpPage::Resources;
         } else if ADVANCED.contains(&field) || Self::is_vpn_field(field) {
             self.rdp_view.page = RdpPage::Advanced;
         } else {

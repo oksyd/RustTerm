@@ -1,3 +1,5 @@
+mod bitmap_cache;
+mod licensing;
 mod startup;
 mod worker;
 
@@ -42,11 +44,28 @@ type Stream = Framed<TlsStream<NetworkStream>>;
 pub(super) enum Tunnel {
     Ssh(TunnelConnector),
     Vpn(crate::session::CstpRoute),
+    Gateway(Arc<gateway::Gateway>),
 }
 
 impl Tunnel {
+    fn configured(
+        config: &RdpConfig,
+        password: &Arc<Secret>,
+        route: Option<Self>,
+    ) -> Result<Option<Self>> {
+        if config.gateway.is_none() {
+            return Ok(route);
+        }
+        if route.is_some() {
+            return Err(RdpError::InvalidConfig);
+        }
+        let gateway = gateway::Gateway::new(config, password.clone())?;
+        Ok(Some(Self::Gateway(Arc::new(gateway))))
+    }
+
     async fn open(&self, config: &RdpConfig) -> Result<NetworkStream> {
         match self {
+            Self::Gateway(gateway) => gateway.open(config).await,
             Self::Ssh(ssh) => ssh
                 .open(config.host.clone(), config.port)
                 .await
@@ -168,7 +187,7 @@ pub(super) struct RedirectionState {
     pub tunnel: Option<Tunnel>,
     pub display_updates: watch::Receiver<bool>,
     pub pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
-    pub cache_directory: Option<std::path::PathBuf>,
+    pub directories: RdpDirectories,
     pub presentation: Arc<Mutex<Presentation>>,
     pub audio_muted: Arc<AtomicBool>,
     pub microphone_enabled: Arc<AtomicBool>,
@@ -185,19 +204,28 @@ pub(super) async fn run(
     mut presented: watch::Receiver<Option<rustrdp::FrameToken>>,
     mut redirection: RedirectionState,
 ) -> Result<()> {
+    let password = Arc::new(password);
+    redirection.tunnel = Tunnel::configured(&config, &password, redirection.tunnel.take())?;
     let mut password = Some(password);
+    let mut config = config;
     let mut handoff: Option<super::handoff::Handoff> = None;
     let mut frame_sequence = 0;
     for _ in 0..8 {
-        let mut attempt_config = config.clone();
         if let Some(next) = &handoff {
-            attempt_config.username = next.username.clone();
-            attempt_config.domain = next.domain.clone();
+            next.apply(&mut config)?;
+            if matches!(next, handoff::Handoff::RdsTls(_)) {
+                // A delegated identity must never inherit the user's password.
+                password = None;
+            }
         }
         let attempt = ConnectionAttempt {
             reconnect: redirection.reconnect.take(),
-            config: attempt_config,
-            password: password.take(),
+            config: config.clone(),
+            password: if config.broker_targets.is_empty() {
+                password.take()
+            } else {
+                password.clone()
+            },
             handoff,
         };
         handoff = run_connection(
@@ -238,7 +266,7 @@ pub(super) async fn run(
 struct ConnectionAttempt {
     reconnect: Option<RdpReconnectTicket>,
     config: RdpConfig,
-    password: Option<Secret>,
+    password: Option<Arc<Secret>>,
     handoff: Option<super::handoff::Handoff>,
 }
 
@@ -258,6 +286,7 @@ async fn run_connection(
         redirection.tunnel.take(),
         redirection.physical_layout.as_deref(),
         redirection.local_devices,
+        &redirection.directories,
         events,
     )
     .await?
@@ -393,6 +422,8 @@ pub(super) async fn probe(
     events: &mpsc::Sender<RdpEvent>,
     tunnel: Option<Tunnel>,
 ) -> Result<()> {
+    let password = Arc::new(password);
+    let tunnel = Tunnel::configured(&config, &password, tunnel)?;
     let (mut framed, negotiation, public_key) =
         begin_trusted(&config, events, tunnel.as_ref()).await?;
     timeout(
@@ -695,13 +726,15 @@ pub(super) fn encode_input<T: Default>(
     let input = input(command)?;
     let optional_mouse = matches!(
         input,
-        Input::Wheel {
-            horizontal: true,
-            ..
-        } | Input::MouseButton {
-            button: MouseButton::Back | MouseButton::Forward,
-            ..
-        }
+        Input::RelativeMouse(_)
+            | Input::Wheel {
+                horizontal: true,
+                ..
+            }
+            | Input::MouseButton {
+                button: MouseButton::Back | MouseButton::Forward,
+                ..
+            }
     );
     match encode(input) {
         // Mouse extensions are negotiated independently. Ignore unsupported
@@ -716,6 +749,7 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
         RdpCommand::SynchronizeKeyboard(locks) => Input::Synchronize(locks),
         RdpCommand::Key { scancode, pressed } => Input::Key { scancode, pressed },
         RdpCommand::Unicode(text) => Input::Unicode(text),
+        RdpCommand::RelativeMouse(mouse) => Input::RelativeMouse(mouse),
         RdpCommand::Pointer { x, y } => Input::Pointer { x, y },
         RdpCommand::MouseButton {
             button,
@@ -723,13 +757,7 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
             x,
             y,
         } => Input::MouseButton {
-            button: match button {
-                RdpMouseButton::Left => MouseButton::Left,
-                RdpMouseButton::Right => MouseButton::Right,
-                RdpMouseButton::Middle => MouseButton::Middle,
-                RdpMouseButton::Back => MouseButton::Back,
-                RdpMouseButton::Forward => MouseButton::Forward,
-            },
+            button,
             pressed,
             x,
             y,
@@ -752,10 +780,13 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
         | RdpCommand::Pen { .. }
         | RdpCommand::Resize { .. }
         | RdpCommand::SetDesktopLayout(_)
+        | RdpCommand::SetMonitorLayout(_)
         | RdpCommand::CancelDesktopLayout
         | RdpCommand::Clipboard { .. }
         | RdpCommand::SetAudioMuted(_)
         | RdpCommand::SetMicrophoneEnabled(_)
+        | RdpCommand::ShareFolder(_)
+        | RdpCommand::UnshareFolder(_)
         | RdpCommand::RemoteApp(_)
         | RdpCommand::SetLocked(_)
         | RdpCommand::ReceiveFiles { .. }
@@ -862,6 +893,31 @@ mod tests {
             RdpCommand::SetAudioMuted(true),
         ] {
             assert!(matches!(input(command), Err(rustrdp::Error::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn relative_mouse_deltas_are_never_replaced_by_hover_or_absolute_motion() {
+        for supported in [true, false] {
+            let mut wire =
+                include_bytes!("../../crates/rustrdp/examples/fixtures/server.rdp").to_vec();
+            let cap = wire
+                .windows(6)
+                .position(|w| w == [13, 0, 88, 0, 0x35, 1])
+                .unwrap();
+            if supported {
+                wire[cap + 4] |= 0x80;
+            }
+            let (session, _) = crate::rdp::input_worker::session_from_fixture(&wire);
+            assert_eq!(session.info().relative_mouse(), supported);
+            session.resume_input();
+            let encoder = session.input_controller();
+            let command = RdpCommand::RelativeMouse(rustrdp::RelativeMouse::Move { dx: -2, dy: 3 });
+            let batch = encode_input(command, |input| encoder.encode_with_hover(input)).unwrap();
+            assert_eq!(
+                batch.map(|(packet, hover)| (packet.packets, hover, packet.pointer_changed)),
+                supported.then(|| (vec![vec![4, 9, 0xa0, 0, 8, 254, 255, 3, 0]], false, false))
+            );
         }
     }
 

@@ -48,6 +48,97 @@ pub(super) fn observe_metric(
 }
 
 #[gpui::test]
+fn session_shares_require_hotplug_and_withdraw_stale_menu_choices(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    open_menu(&view, cx, Page::Actions);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert!(
+                !view
+                    .menu_rows()
+                    .any(|(_, action)| action == Action::SharedFolders)
+            );
+            let folder = rustterm::config::RdpSharedFolder {
+                name: "Local1".into(),
+                path: std::env::current_dir().unwrap(),
+                read_only: true,
+            };
+            let saved = view.config.shared_folders.clone();
+            view.handle_event(
+                RdpEvent::SharedFolders {
+                    enabled: true,
+                    folders: vec![(42, folder)],
+                },
+                window,
+                cx,
+            );
+            assert!(
+                view.menu_rows()
+                    .any(|(_, action)| action == Action::SharedFolders)
+            );
+            view.run_menu_action(Action::SharedFolders, window, cx);
+            assert!(view.menu_page == Page::SharedFolders);
+            let index = view
+                .menu_rows()
+                .find_map(|(i, a)| (a == Action::UnshareFolder(42)).then_some(i))
+                .unwrap();
+            view.select_menu_item(Page::SharedFolders, index);
+            view.handle_event(
+                RdpEvent::SharedFolders {
+                    enabled: true,
+                    folders: Vec::new(),
+                },
+                window,
+                cx,
+            );
+            assert!(!view.menu_action_enabled(Action::UnshareFolder(42)));
+            assert!(view.menu_action_enabled(Action::ShareFolder));
+            assert_eq!(view.menu_index, 0);
+            view.handle_event(
+                RdpEvent::SharedFolders {
+                    enabled: false,
+                    folders: Vec::new(),
+                },
+                window,
+                cx,
+            );
+            assert!(view.menu_page == Page::Actions);
+            assert!(!view.menu_action_enabled(Action::ShareFolder));
+            assert_eq!(view.config.shared_folders, saved);
+        })
+    });
+}
+
+#[gpui::test]
+fn relative_mouse_requires_negotiation_and_an_explicit_desktop_click(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    open_menu(&view, cx, Page::Actions);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert!(
+                !view
+                    .menu_rows()
+                    .any(|(_, action)| action == Action::RelativeMouse)
+            );
+            view.handle_event(RdpEvent::RelativeMouseReady(true), window, cx);
+            assert!(
+                view.menu_rows()
+                    .any(|(_, action)| action == Action::RelativeMouse)
+            );
+            assert!(!view.relative.enabled);
+            view.run_menu_action(Action::RelativeMouse, window, cx);
+            assert!(view.relative.enabled);
+            assert!(!view.relative.captured());
+            assert!(!view.captures_keyboard());
+            view.handle_event(RdpEvent::RelativeMouseReady(false), window, cx);
+            assert!(!view.relative.enabled);
+        })
+    });
+}
+
+#[gpui::test]
 fn connection_details_show_the_painted_frame_rate_and_refresh_to_zero_when_idle(
     app: &mut gpui::TestAppContext,
 ) {

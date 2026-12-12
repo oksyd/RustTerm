@@ -3,11 +3,19 @@ use gpui::{
     AnyElement, AvailableSpace, CursorStyle, KeyDownEvent, MouseButton, canvas, div, point, px,
     rgb, size,
 };
+use rustterm::config::RdpSharedFolder;
 use rustterm::i18n::messages as i18n_key;
 use ui::Icon;
 
 #[cfg(test)]
 mod interaction_tests;
+
+#[derive(Default)]
+pub(super) struct SessionShares {
+    enabled: bool,
+    folders: Vec<(u32, RdpSharedFolder)>,
+    selecting: bool,
+}
 
 pub(super) struct OpenMenu {
     trigger: Page,
@@ -25,6 +33,7 @@ impl OpenMenu {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Actions,
+    SharedFolders,
     ConnectionInfo,
     Display,
     Sessions,
@@ -39,12 +48,18 @@ enum Action {
     Dynamic,
     Fit,
     Actual,
+    Monitors,
+    VirtualMonitors,
     SendClipboard,
     SendFiles,
+    SharedFolders,
+    ShareFolder,
+    UnshareFolder(u32),
     CancelFiles,
     CopyRemote,
     MuteAudio,
     Microphone,
+    RelativeMouse,
     SecureAttention,
     ConnectionInfo,
     KeyboardHelp,
@@ -76,25 +91,36 @@ fn popup_bounds(trigger: Page, pane: Bounds<Pixels>, button: Bounds<Pixels>) -> 
     )
 }
 
-const ACTIONS: [Action; 12] = [
+const ACTIONS: [Action; 14] = [
     Action::Display,
     Action::Release,
     Action::SendClipboard,
     Action::SendFiles,
     Action::CancelFiles,
     Action::CopyRemote,
+    Action::SharedFolders,
     Action::MuteAudio,
     Action::Microphone,
+    Action::RelativeMouse,
     Action::SecureAttention,
     Action::ConnectionInfo,
     Action::KeyboardHelp,
     Action::Disconnect,
 ];
 
+const DISPLAY_ACTIONS: [Action; 6] = [
+    Action::Back,
+    Action::Dynamic,
+    Action::Fit,
+    Action::Actual,
+    Action::Monitors,
+    Action::VirtualMonitors,
+];
+
 impl Page {
     fn button_index(self) -> usize {
         match self {
-            Self::Actions => 0,
+            Self::Actions | Self::SharedFolders => 0,
             Self::Display => 1,
             Self::Sessions => 2,
             Self::ConnectionInfo => 3,
@@ -105,10 +131,9 @@ impl Page {
         match self {
             Self::Actions if fullscreen => &ACTIONS,
             Self::Actions => &ACTIONS[2..],
-            Self::Display if fullscreen => {
-                &[Action::Back, Action::Dynamic, Action::Fit, Action::Actual]
-            }
-            Self::Display => &[Action::Dynamic, Action::Fit, Action::Actual],
+            Self::SharedFolders => &[Action::Back, Action::ShareFolder],
+            Self::Display if fullscreen => &DISPLAY_ACTIONS,
+            Self::Display => &DISPLAY_ACTIONS[1..],
             Self::ConnectionInfo if fullscreen => &[Action::Back, Action::ToolbarMetrics],
             Self::ConnectionInfo => &[Action::Back],
             Self::Sessions => &[],
@@ -130,9 +155,21 @@ impl Page {
 }
 
 impl Action {
+    fn submenu(self) -> Option<Page> {
+        match self {
+            Self::Display => Some(Page::Display),
+            Self::ConnectionInfo => Some(Page::ConnectionInfo),
+            Self::SharedFolders => Some(Page::SharedFolders),
+            _ => None,
+        }
+    }
+
     fn help(self) -> Option<&'static str> {
         match self {
             Self::Dynamic => Some(i18n_key::RDP_DISPLAY_DYNAMIC_HELP),
+            Self::RelativeMouse => Some(i18n_key::RDP_RELATIVE_MOUSE_HELP),
+            Self::Monitors => Some(i18n_key::RDP_DISPLAY_MONITORS_HELP),
+            Self::VirtualMonitors => Some(i18n_key::RDP_DISPLAY_VIRTUAL_HELP),
             Self::Fit => Some(i18n_key::RDP_SCALE_DESKTOP_TO_FIT_THE_PANE),
             Self::Actual => {
                 Some(i18n_key::RDP_RELEASE_CONTROL_FIRST_CTRL_SHIFT_WHEEL_PANS_AT_100_ADD)
@@ -143,6 +180,56 @@ impl Action {
 }
 
 impl RdpView {
+    pub(super) fn update_shared_folders(
+        &mut self,
+        enabled: bool,
+        folders: Vec<(u32, RdpSharedFolder)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shares.enabled = enabled && self.config.remote_app.is_none();
+        self.shares.folders = folders;
+        if !self.shares.enabled {
+            self.shares.selecting = false;
+        }
+        if self.menu.is_some() {
+            // A held key must never remove a different drive after a list change.
+            if self.menu_page == Page::SharedFolders {
+                if self.shares.enabled {
+                    self.select_menu_item(Page::SharedFolders, 0);
+                } else {
+                    self.open_menu_page(Page::Actions, cx);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn choose_session_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::app::local_picker::{self, Purpose};
+        let Some(permit) = self.window_state.prompts.acquire() else {
+            return;
+        };
+        self.release_control(cx);
+        self.shares.selecting = true;
+        let response = local_picker::pick(Purpose::ShareReadOnlyFolder, &self.title, window, cx);
+        cx.spawn(async move |this, cx| {
+            let paths = response.await;
+            let valid = permit.is_valid();
+            drop(permit);
+            let _ = this.update(cx, |this, cx| {
+                if std::mem::take(&mut this.shares.selecting)
+                    && valid
+                    && this.input_enabled()
+                    && this.menu_action_enabled(Action::ShareFolder)
+                    && let Some(path) = paths.and_then(|mut paths| paths.pop())
+                {
+                    this.send(RdpCommand::ShareFolder(path), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn menu_trigger(&self) -> Option<Page> {
         self.menu.as_ref().map(|menu| menu.trigger)
     }
@@ -248,8 +335,9 @@ impl RdpView {
             height = self.desktop_size.1,
             scale = format!("{scale:.0}")
         );
-        if self.zoom == Zoom::Dynamic
-            && matches!(self.last_resize, LastResize::Requested(size) if size != self.desktop_size)
+        if self.displays.switching()
+            || (self.zoom == Zoom::Dynamic
+                && matches!(self.last_resize, LastResize::Requested(size) if size != self.desktop_size))
         {
             text.push('\n');
             text.push_str(tr(i18n_key::RDP_DISPLAY_WAITING));
@@ -305,11 +393,30 @@ impl RdpView {
     }
 
     fn menu_rows(&self) -> impl Iterator<Item = (usize, Action)> {
+        let folders = if self.menu_page == Page::SharedFolders {
+            self.shares.folders.as_slice()
+        } else {
+            &[]
+        };
+        let first = self.menu_page.actions(self.fullscreen).len();
         self.menu_page
             .rows(
                 self.fullscreen,
                 self.menu_action_enabled(Action::CancelFiles),
             )
+            .chain(
+                folders
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, (id, _))| (first + i, Action::UnshareFolder(*id))),
+            )
+            .filter(|(_, action)| match action {
+                Action::SharedFolders => self.shares.enabled,
+                Action::Monitors => self.displays.ready,
+                Action::RelativeMouse => self.relative.supported,
+                Action::VirtualMonitors => self.displays.ready && self.config.monitor_count > 1,
+                _ => true,
+            })
             .filter(|(_, action)| !self.fullscreen || self.menu_action_enabled(*action))
     }
 
@@ -353,15 +460,10 @@ impl RdpView {
     }
 
     fn back_to_actions(&mut self, cx: &mut Context<Self>) {
-        let parent_item = if self.menu_page == Page::Display {
-            Action::Display
-        } else {
-            Action::ConnectionInfo
-        };
         let index = Page::Actions
             .actions(self.fullscreen)
             .iter()
-            .position(|item| *item == parent_item)
+            .position(|item| item.submenu() == Some(self.menu_page))
             .unwrap_or_default();
         self.select_menu_item(Page::Actions, index);
         cx.notify();
@@ -402,6 +504,19 @@ impl RdpView {
                 self.fullscreen && self.menu.as_ref().is_some_and(|menu| menu.resume.is_some())
             }
             Action::Back => self.menu_trigger() == Some(Page::Actions),
+            Action::SharedFolders => self.state == State::Connected && self.shares.enabled,
+            Action::ShareFolder => {
+                self.menu_action_enabled(Action::SharedFolders)
+                    && self.shares.folders.len() < rustrdp::MAX_DRIVES
+            }
+            Action::UnshareFolder(id) => {
+                self.menu_action_enabled(Action::SharedFolders)
+                    && self
+                        .shares
+                        .folders
+                        .iter()
+                        .any(|(current, _)| *current == id)
+            }
             Action::SendFiles => {
                 RdpConfig::SUPPORTS_CLIPBOARD_FILES
                     && self.state == State::Connected
@@ -422,11 +537,22 @@ impl RdpView {
             }
             Action::MuteAudio => self.state == State::Connected && self.config.audio_output,
             Action::Microphone => self.state == State::Connected && self.config.audio_input,
+            Action::RelativeMouse => self.state == State::Connected && self.relative.supported,
             Action::SecureAttention | Action::ConnectionInfo => self.state == State::Connected,
             Action::SendClipboard | Action::CopyRemote => {
                 self.state == State::Connected && self.config.clipboard
             }
-            Action::Dynamic => self.config.supports_window_resize(),
+            Action::Monitors | Action::VirtualMonitors => {
+                self.displays.ready
+                    && self.state == State::Connected
+                    && !self.displays.switching()
+                    && self.has_desktop()
+                    && (action == Action::Monitors || self.config.monitor_count > 1)
+            }
+            Action::Dynamic => {
+                !self.displays.switching()
+                    && (self.follows_window() || (self.displays.ready && self.has_desktop()))
+            }
             Action::Fit | Action::Actual | Action::KeyboardHelp | Action::Disconnect => true,
         }
     }
@@ -441,12 +567,7 @@ impl RdpView {
         {
             return;
         }
-        if matches!(action, Action::Display | Action::ConnectionInfo) {
-            let page = if action == Action::Display {
-                Page::Display
-            } else {
-                Page::ConnectionInfo
-            };
+        if let Some(page) = action.submenu() {
             self.open_menu_page(page, cx);
             cx.notify();
             return;
@@ -463,11 +584,25 @@ impl RdpView {
         }
         let restore = !matches!(
             action,
-            Action::SendFiles | Action::Disconnect | Action::Release
+            Action::RelativeMouse
+                | Action::SendFiles
+                | Action::ShareFolder
+                | Action::Disconnect
+                | Action::Release
         );
         self.return_from_menu(restore, window, cx);
         match action {
             Action::Release => self.release_control(cx),
+            Action::RelativeMouse => {
+                self.relative.enabled = !self.relative.enabled;
+                self.notice = self
+                    .relative
+                    .enabled
+                    .then_some(i18n_key::RDP_RELATIVE_MOUSE_HELP);
+            }
+            Action::Monitors => self.select_local_displays(cx),
+            Action::VirtualMonitors => self.request_virtual_layout(cx),
+            Action::Dynamic if !self.follows_window() => self.request_window_layout(cx),
             Action::Dynamic | Action::Fit | Action::Actual => {
                 if self.zoom == Zoom::Dynamic
                     && !matches!(action, Action::Dynamic)
@@ -492,6 +627,10 @@ impl RdpView {
             }
             Action::SendClipboard => self.send_clipboard(window, cx),
             Action::SendFiles => self.choose_files(window, cx),
+            Action::ShareFolder => self.choose_session_folder(window, cx),
+            Action::UnshareFolder(id) => {
+                self.send(RdpCommand::UnshareFolder(id), cx);
+            }
             Action::CancelFiles => self.cancel_file_transfer(cx),
             Action::CopyRemote => self.copy_clipboard(cx),
             Action::MuteAudio => self.toggle_audio_mute(cx),
@@ -502,7 +641,11 @@ impl RdpView {
                 }
             }
             Action::SecureAttention => self.send_secure_attention(cx),
-            Action::Back | Action::ToolbarMetrics | Action::Display | Action::ConnectionInfo => {
+            Action::Back
+            | Action::ToolbarMetrics
+            | Action::Display
+            | Action::SharedFolders
+            | Action::ConnectionInfo => {
                 return;
             }
             Action::KeyboardHelp => {
@@ -544,21 +687,23 @@ impl RdpView {
         let activate = matches!(key, "escape" | "enter" | "return" | "space")
             || (nested && matches!(key, "left" | "backspace"))
             || (key == "right"
-                && matches!(
-                    self.menu_page.actions(self.fullscreen).get(self.menu_index),
-                    Some(Action::Display | Action::ConnectionInfo)
-                ));
+                && self
+                    .menu_page
+                    .actions(self.fullscreen)
+                    .get(self.menu_index)
+                    .is_some_and(|action| action.submenu().is_some()));
         if menu.pressed_key.is_none() && activate && !event.is_held {
             menu.pressed_key = Some(key.to_owned());
         } else if menu.pressed_key.is_none() && !activate {
             let enabled: Vec<_> = if self.menu_page == Page::Sessions {
                 vec![true; self.session_rows()]
             } else {
-                self.menu_page
-                    .actions(self.fullscreen)
-                    .iter()
-                    .map(|action| self.menu_action_enabled(*action))
-                    .collect()
+                let mut enabled = Vec::new();
+                for (index, action) in self.menu_rows() {
+                    enabled.resize(index + 1, false);
+                    enabled[index] = self.menu_action_enabled(action);
+                }
+                enabled
             };
             if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
                 self.menu_index = index;
@@ -609,10 +754,13 @@ impl RdpView {
                 }
             } else if self.menu_page == Page::Sessions {
                 self.activate_session_row(self.menu_index, window, cx);
-            } else if let Some(&action) =
-                self.menu_page.actions(self.fullscreen).get(self.menu_index)
-            {
-                self.run_menu_action(action, window, cx);
+            } else {
+                let action = self
+                    .menu_rows()
+                    .find_map(|(i, action)| (i == self.menu_index).then_some(action));
+                if let Some(action) = action {
+                    self.run_menu_action(action, window, cx);
+                }
             }
         }
         window.prevent_default();
@@ -655,8 +803,30 @@ impl RdpView {
                     Action::Back if self.menu_page == Page::ConnectionInfo => {
                         (i18n_key::RDP_CONNECTION_INFORMATION, Icon::ChevronLeft)
                     }
+                    Action::Back if self.menu_page == Page::SharedFolders => {
+                        (i18n_key::RDP_SESSION_FOLDERS, Icon::ChevronLeft)
+                    }
+                    Action::SharedFolders => (i18n_key::RDP_SESSION_FOLDERS, Icon::Folder),
+                    Action::ShareFolder => (i18n_key::RDP_SHARE_SESSION_FOLDER, Icon::Plus),
+                    Action::UnshareFolder(_) => (i18n_key::RDP_STOP_SHARING, Icon::Close),
                     Action::Back => (self.display_label(), Icon::ChevronLeft),
                     Action::ToolbarMetrics => (i18n_key::RDP_SHOW_TOOLBAR_METRICS, Icon::Check),
+                    Action::Monitors => (
+                        i18n_key::RDP_LOCAL_MONITORS,
+                        if self.physical_layout.is_some() {
+                            Icon::Check
+                        } else {
+                            Icon::Desktop
+                        },
+                    ),
+                    Action::VirtualMonitors => (
+                        i18n_key::RDP_VIRTUAL_MONITORS,
+                        if self.physical_layout.is_none() && !self.follows_window() {
+                            Icon::Check
+                        } else {
+                            Icon::Desktop
+                        },
+                    ),
                     Action::Dynamic => (
                         i18n_key::RDP_DISPLAY_DYNAMIC,
                         if self.zoom == Zoom::Dynamic {
@@ -695,6 +865,7 @@ impl RdpView {
                         Icon::Key,
                     ),
                     Action::SecureAttention => (i18n_key::RDP_SEND_CTRL_ALT_DEL, Icon::Key),
+                    Action::RelativeMouse => (i18n_key::RDP_RELATIVE_MOUSE, Icon::Check),
                     Action::ConnectionInfo => (i18n_key::RDP_CONNECTION_INFORMATION, Icon::Desktop),
                     Action::KeyboardHelp => (i18n_key::RDP_RDP_KEYBOARD_SHORTCUTS, Icon::Key),
                     Action::Disconnect if self.is_running() => {
@@ -703,6 +874,29 @@ impl RdpView {
                     Action::Disconnect => (i18n_key::COMMON_RECONNECT, Icon::Refresh),
                 };
                 let enabled = self.menu_action_enabled(action);
+                let folder = match action {
+                    Action::UnshareFolder(id) => self
+                        .shares
+                        .folders
+                        .iter()
+                        .find(|(current, _)| *current == id)
+                        .map(|(_, folder)| folder),
+                    _ => None,
+                };
+                let caption = if let Some(folder) = folder {
+                    let name = format!(
+                        "{} · {}",
+                        folder.name,
+                        folder
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                    );
+                    rustterm::trf!(i18n_key::RDP_STOP_SHARING, name = name)
+                } else {
+                    tr(label).to_owned()
+                };
                 popup = popup.child(
                     div()
                         .id(("rdp-menu-action", index))
@@ -719,7 +913,10 @@ impl RdpView {
                             ui::colors().faint
                         }))
                         .when(
-                            matches!(action, Action::SendClipboard | Action::KeyboardHelp),
+                            matches!(
+                                action,
+                                Action::SendClipboard | Action::KeyboardHelp | Action::Monitors
+                            ),
                             |item| item.border_t_1().border_color(rgb(ui::colors().border)),
                         )
                         .when(index == self.menu_index, |item| {
@@ -740,10 +937,16 @@ impl RdpView {
                                 cx.new(|_| ui::Tooltip(tr(hint).to_owned())).into()
                             })
                         })
+                        .when_some(folder, |row, folder| {
+                            let path = folder.path.display().to_string();
+                            row.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(path.clone())).into())
+                        })
                         .child(
                             ui::icon(icon)
                                 .when(
                                     (action == Action::MuteAudio && !self.audio_muted)
+                                        || (action == Action::RelativeMouse
+                                            && !self.relative.enabled)
                                         || (action == Action::ToolbarMetrics
                                             && !self.toolbar_metrics),
                                     |icon| icon.opacity(0.),
@@ -754,11 +957,10 @@ impl RdpView {
                                     ui::colors().faint
                                 })),
                         )
-                        .child(div().flex_1().min_w_0().truncate().child(tr(label)))
-                        .when(
-                            matches!(action, Action::Display | Action::ConnectionInfo),
-                            |item| item.child(ui::icon(Icon::ChevronRight)),
-                        )
+                        .child(div().flex_1().min_w_0().truncate().child(caption))
+                        .when(action.submenu().is_some(), |item| {
+                            item.child(ui::icon(Icon::ChevronRight))
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.run_menu_action(action, window, cx);
                         })),
@@ -892,6 +1094,9 @@ impl RdpView {
         if let Some(indicators) = self.remote_keyboard_indicators() {
             rows.push((i18n_key::RDP_REMOTE_KEYBOARD_LOCKS, indicators));
         }
+        if let Some(status) = self.remote_ime_label() {
+            rows.push((i18n_key::RDP_REMOTE_IME, status.into()));
+        }
         if self.config.remote_app.is_none() {
             rows.push((
                 i18n_key::RDP_QUALITY_NOTE,
@@ -932,6 +1137,17 @@ impl RdpView {
             }))
     }
 
+    fn remote_ime_label(&self) -> Option<&'static str> {
+        let ime = self.keyboard.remote_ime?;
+        Some(tr(if !ime.active() {
+            i18n_key::COMMON_OFF
+        } else if ime.conversion_mode & 1 != 0 {
+            i18n_key::RDP_IME_NATIVE
+        } else {
+            i18n_key::RDP_IME_ALPHANUMERIC
+        }))
+    }
+
     fn remote_keyboard_indicators(&self) -> Option<String> {
         let locks = self.keyboard.remote?;
         let active: Vec<_> = [
@@ -954,6 +1170,133 @@ impl RdpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustterm::rdp::monitors::{Display, PhysicalLayout};
+
+    fn pair_of_displays() -> [Display; 2] {
+        ["left", "right"].map(|name| {
+            let x = if name == "left" { -1280 } else { 0 };
+            Display {
+                id: name.into(),
+                name: name.into(),
+                primary: x == 0,
+                bounds: [x, 0, x + 1280, 720],
+                scale: 100,
+                orientation: 0,
+            }
+        })
+    }
+
+    #[gpui::test]
+    fn monitor_switch_waits_for_the_negotiated_frame_and_rejects_without_disconnect(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = super::super::test_support::connected_desktop(app);
+        let layout = Arc::new(PhysicalLayout::resolve(&pair_of_displays(), &[]).unwrap());
+        cx.update(|window, cx| {
+            desktop.update(cx, |view, cx| {
+                assert!(!view.menu_action_enabled(Action::Monitors));
+                view.handle_event(RdpEvent::DisplayControlReady(true), window, cx);
+                assert!(view.menu_action_enabled(Action::Monitors));
+                // A single-monitor report from the previous activation is not
+                // evidence against a resize-only response for the next layout.
+                view.handle_event(
+                    RdpEvent::ServerMonitorLayout(vec![[0, 0, 128, 96]]),
+                    window,
+                    cx,
+                );
+                view.request_local_layout(layout.clone(), cx);
+                assert!(!view.menu_action_enabled(Action::Monitors));
+                view.handle_event(RdpEvent::MonitorLayoutSubmitted, window, cx);
+                assert!(view.physical_layout.is_none());
+                view.desktop_size = (2560, 720);
+                view.apply_monitor_layout(cx);
+                assert_eq!(view.physical_layout.as_ref(), Some(&layout));
+                assert!(view.menu_action_enabled(Action::Dynamic));
+                view.device_scale = 1.;
+                view.layout_size = (1280., 720. + ui::PANE_HEADER_HEIGHT);
+                view.request_window_layout(cx);
+                assert!(view.displays.switching());
+                view.handle_event(RdpEvent::MonitorLayoutRejected, window, cx);
+                assert_eq!(view.physical_layout.as_ref(), Some(&layout));
+                assert!(view.state == State::Connected);
+                view.request_window_layout(cx);
+                assert!(view.displays.switching());
+                view.handle_event(RdpEvent::MonitorLayoutSubmitted, window, cx);
+                view.desktop_size = (1280, 720);
+                view.apply_monitor_layout(cx);
+                assert!(view.physical_layout.is_none());
+                assert_eq!(view.zoom, Zoom::Dynamic);
+                assert!(view.config.local_monitors.is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn same_size_monitor_reorder_waits_for_the_server_to_identify_the_new_primary(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = super::super::test_support::connected_desktop(app);
+        let displays = pair_of_displays();
+        let before = Arc::new(PhysicalLayout::resolve(&displays, &[]).unwrap());
+        let after =
+            Arc::new(PhysicalLayout::resolve(&displays, &["left".into(), "right".into()]).unwrap());
+        cx.update(|window, cx| {
+            desktop.update(cx, |view, cx| {
+                view.desktop_size = (2560, 720);
+                view.physical_layout = Some(before.clone());
+                view.handle_event(RdpEvent::DisplayControlReady(true), window, cx);
+                view.handle_event(
+                    RdpEvent::ServerMonitorLayout(after.client_rects().collect()),
+                    window,
+                    cx,
+                );
+                view.request_local_layout(after.clone(), cx);
+                view.handle_event(RdpEvent::MonitorLayoutSubmitted, window, cx);
+                assert_eq!(view.physical_layout.as_ref(), Some(&before));
+                view.handle_event(
+                    RdpEvent::ServerMonitorLayout(before.client_rects().collect()),
+                    window,
+                    cx,
+                );
+                assert_eq!(view.physical_layout.as_ref(), Some(&before));
+                view.handle_event(
+                    RdpEvent::ServerMonitorLayout(after.client_rects().collect()),
+                    window,
+                    cx,
+                );
+                assert_eq!(view.physical_layout.as_ref(), Some(&after));
+                view.handle_event(RdpEvent::DisplayControlReady(false), window, cx);
+                assert!(!view.menu_action_enabled(Action::Monitors));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn remote_ime_tracks_server_changes_and_expires_with_the_connection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            desktop.update(cx, |view, cx| {
+                assert_eq!(view.remote_ime_label(), None);
+                for (open, conversion_mode, expected) in [
+                    (true, 9, i18n_key::RDP_IME_NATIVE),
+                    (true, 0, i18n_key::RDP_IME_ALPHANUMERIC),
+                    (true, 0x101, i18n_key::COMMON_OFF),
+                    (false, 1, i18n_key::COMMON_OFF),
+                ] {
+                    let ime = rustrdp::KeyboardIme {
+                        open,
+                        conversion_mode,
+                    };
+                    view.handle_event(RdpEvent::KeyboardIme(ime), window, cx);
+                    assert_eq!(view.remote_ime_label(), Some(tr(expected)));
+                }
+                view.handle_event(RdpEvent::Connecting, window, cx);
+                assert_eq!(view.remote_ime_label(), None);
+            });
+        });
+    }
 
     #[cfg(not(windows))]
     #[gpui::test]
@@ -1044,9 +1387,9 @@ mod tests {
     }
 
     #[test]
-    fn only_display_choices_have_explanatory_tooltips() {
+    fn display_and_pointer_choices_have_explanatory_tooltips() {
         for action in Page::Actions.actions(true) {
-            assert_eq!(action.help(), None);
+            assert_eq!(action.help().is_some(), *action == Action::RelativeMouse);
         }
         for action in Page::Display.actions(false) {
             assert!(action.help().is_some());

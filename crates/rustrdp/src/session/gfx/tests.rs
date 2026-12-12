@@ -26,6 +26,29 @@ fn reset(width: u32, height: u32) -> Vec<u8> {
     pdu(14, &body)
 }
 
+#[test]
+fn graphics_reset_reports_layout_changes_at_unchanged_pixel_dimensions() {
+    let mut session = session();
+    let mut packet = reset(2, 2);
+    for (chunk, value) in packet[16..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([2i32, 0, 0, 1, 0, 1, 0, -1, 1, -1, 0])
+    {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    assert!(
+        session
+            .process(&graphics_packet([packet]))
+            .unwrap()
+            .contains(&Event::ServerMonitorLayout(vec![
+                [0, 1, 2, 2],
+                [0, 0, 2, 1]
+            ]))
+    );
+}
+
 fn mouse_events(packet: &[u8], fastpath: bool) -> Vec<(u16, u16, u16)> {
     let mut slow = packet.to_vec();
     let (count, mut reader) = if fastpath {

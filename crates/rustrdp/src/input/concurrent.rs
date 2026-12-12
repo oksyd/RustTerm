@@ -63,6 +63,11 @@ impl State {
         if pointer_input {
             self.pointer_changed = moved;
         }
+        // ReleaseAll can be revoked before reaching the peer. Preserve the
+        // most recent pointer mode until the replacement releases are sent.
+        if pointer_input || matches!(input, Input::RelativeMouse(_)) {
+            self.release_candidates.relative = self.input.relative;
+        }
         match *input {
             Input::Key {
                 scancode,
@@ -70,7 +75,11 @@ impl State {
             } => {
                 self.release_candidates.keys.insert(scancode);
             }
-            Input::MouseButton {
+            Input::RelativeMouse(super::RelativeMouse::Button {
+                button,
+                pressed: true,
+            })
+            | Input::MouseButton {
                 button,
                 pressed: true,
                 ..

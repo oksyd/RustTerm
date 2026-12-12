@@ -1,5 +1,43 @@
 use super::*;
 
+#[test]
+fn lite_sender_skips_expansion_and_handles_multiple_matches_and_raw_runs() {
+    let unique: Vec<_> = (0..=255).collect();
+    assert!(encode_lite(&unique).is_none());
+    let mut decoder = LiteDecoder::new();
+    for distance in [1, 4, 31, 32, 159, 160, 671, 672, 768] {
+        let mut seed = 0x858e_54a1u32;
+        let prefix: Vec<u8> = (0..distance)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut data = prefix.repeat((1500 / distance).max(2));
+        data.extend(b"!more!more!more!more!more!more!more!trailer");
+        let encoded = encode_lite(&data).unwrap();
+        assert!(encoded.len() < data.len());
+        assert_eq!(decoder.decode(&encoded, data.len()).unwrap().as_ref(), data);
+    }
+}
+
+#[test]
+fn lite_history_and_expansion_are_limited_to_eight_kib() {
+    let mut decoder = LiteDecoder::new();
+    let mut packet = vec![0xe0, 6];
+    packet.resize(8194, b'a');
+    decoder.decode(&packet, 9000).unwrap();
+    packet.push(b'b');
+    assert!(decoder.decode(&packet, 9000).is_err());
+    let distance = |d| {
+        let mut message = compressed(&format!("101100 {:014b} 0", d - 5792));
+        message[1] = 0x26;
+        message
+    };
+    assert_eq!(decoder.decode(&distance(8192), 3).unwrap().as_ref(), b"aaa");
+    assert!(decoder.decode(&distance(8193), 3).is_err());
+}
+
 thread_local! {
     pub(super) static OUTPUT_GROWTHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

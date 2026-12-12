@@ -10,18 +10,34 @@ const DESKTOP_IDLE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) struct DesktopActivity {
     deadline: Option<Instant>,
+    gateway_timeout: Option<Duration>,
 }
 
 impl DesktopActivity {
     pub fn input_at(&mut self, now: Instant) {
         if let Some(deadline) = self.deadline {
-            self.deadline = Some(deadline.max(now + DESKTOP_IDLE_INTERVAL));
+            self.deadline =
+                Some(deadline.max(now + self.gateway_timeout.unwrap_or(DESKTOP_IDLE_INTERVAL)));
         }
     }
     pub fn new(enabled: bool, now: Instant) -> Self {
         Self {
             deadline: enabled.then_some(now + DESKTOP_IDLE_INTERVAL),
+            gateway_timeout: None,
         }
+    }
+
+    /// An RD Gateway idle limit takes precedence over synthetic activity.
+    pub fn with_gateway_timeout(mut self, timeout: Option<Duration>, now: Instant) -> Self {
+        if let Some(timeout) = timeout {
+            self.gateway_timeout = Some(timeout);
+            self.deadline = Some(now + timeout);
+        }
+        self
+    }
+
+    pub fn gateway_expired(&self, now: Instant) -> bool {
+        self.gateway_timeout.is_some() && self.deadline.is_some_and(|d| now >= d)
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -29,27 +45,26 @@ impl DesktopActivity {
     }
 
     pub fn observe(&mut self, command: &RdpCommand, now: Instant) {
-        if self.deadline.is_some()
-            && matches!(
-                command,
-                RdpCommand::Key { .. }
-                    | RdpCommand::Unicode(_)
-                    | RdpCommand::Touch { .. }
-                    | RdpCommand::Pen { .. }
-                    | RdpCommand::Pointer { .. }
-                    | RdpCommand::MouseButton { .. }
-                    | RdpCommand::Wheel { .. }
-                    | RdpCommand::PasteRemote(_)
-                    | RdpCommand::ReleaseAll
-                    | RdpCommand::SetLocked(_)
-            )
-        {
-            self.deadline = Some(now + DESKTOP_IDLE_INTERVAL);
+        let active = match command {
+            RdpCommand::Key { .. }
+            | RdpCommand::Unicode(_)
+            | RdpCommand::Touch { .. }
+            | RdpCommand::Pen { .. }
+            | RdpCommand::RelativeMouse(_)
+            | RdpCommand::Pointer { .. }
+            | RdpCommand::MouseButton { .. }
+            | RdpCommand::Wheel { .. }
+            | RdpCommand::PasteRemote(_) => true,
+            RdpCommand::ReleaseAll | RdpCommand::SetLocked(_) => self.gateway_timeout.is_none(),
+            _ => false,
+        };
+        if active {
+            self.input_at(now);
         }
     }
 
     pub fn poll(&mut self, now: Instant, active: bool, locked: bool) -> bool {
-        if self.deadline.is_none_or(|deadline| deadline > now) {
+        if self.gateway_timeout.is_some() || self.deadline.is_none_or(|deadline| deadline > now) {
             return false;
         }
         // No catch-up bursts after suspension; also advance while reactivating
@@ -87,6 +102,30 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn gateway_idle_policy_supersedes_synthetic_activity_and_follows_real_input() {
+        let start = Instant::now();
+        let minute = Duration::from_secs(60);
+        for prevent in [true, false] {
+            let mut idle =
+                DesktopActivity::new(prevent, start).with_gateway_timeout(Some(minute), start);
+            assert_eq!(idle.deadline(), Some(start + minute));
+            idle.observe(&RdpCommand::Pointer { x: 10, y: 20 }, start + minute / 2);
+            idle.observe(
+                &RdpCommand::Resize {
+                    width: 800,
+                    height: 600,
+                },
+                start + minute,
+            );
+            assert!(!idle.gateway_expired(start + minute));
+            assert!(idle.gateway_expired(start + minute + minute / 2));
+            idle.input_at(start + minute);
+            assert!(!idle.gateway_expired(start + minute + minute / 2));
+            assert!(idle.gateway_expired(start + minute * 2));
+        }
+    }
 
     #[test]
     fn desktop_activity_is_opt_in_and_tracks_input_not_network_traffic() {

@@ -1,6 +1,51 @@
 //! Validated virtual desktop topology, shared by initial and dynamic negotiation.
 use crate::{Error, Limits, Result};
 
+/// MS-RDPBCGR TS_MONITOR_DEF and MS-RDPEGFX RESETGRAPHICS use the same
+/// signed, inclusive rectangles. Ignore unusable optional geometry without
+/// losing a valid desktop, but always require the full array on the wire.
+pub(crate) fn server_layout(
+    reader: &mut crate::wire::Reader<'_>,
+    count: u32,
+    width: u16,
+    height: u16,
+) -> Result<Option<Vec<[i32; 4]>>> {
+    if count > 16 {
+        return Err(Error::Limit("monitor count"));
+    }
+    let mut primary = None;
+    let mut rectangles = Vec::with_capacity(count as usize);
+    let mut defs = crate::wire::Reader::new(reader.take(count as usize * 20)?);
+    for index in 0..count {
+        let mut rect = [0; 4];
+        for coordinate in &mut rect {
+            *coordinate = defs.u32_le()? as i32;
+        }
+        let flags = defs.u32_le()?;
+        if flags & 1 != 0 && (rect[..2] != [0, 0] || primary.replace(index as usize).is_some()) {
+            return Ok(None);
+        }
+        rectangles.push(rect);
+    }
+    let Some(primary) = primary else {
+        return Ok(None);
+    };
+    let x = rectangles.iter().map(|r| r[0]).min().unwrap_or(0);
+    let y = rectangles.iter().map(|r| r[1]).min().unwrap_or(0);
+    for [l, t, r, b] in &mut rectangles {
+        // Saturation keeps hostile coordinates outside the permitted desktop.
+        *l = l.saturating_sub(x);
+        *t = t.saturating_sub(y);
+        *r = r.saturating_sub(x).saturating_add(1);
+        *b = b.saturating_sub(y).saturating_add(1);
+        if *r <= *l || *b <= *t || *r > i32::from(width) || *b > i32::from(height) {
+            return Ok(None);
+        }
+    }
+    rectangles[..=primary].rotate_right(1);
+    Ok(Some(rectangles))
+}
+
 /// A monitor in remote desktop coordinates. Exactly one monitor starts at (0, 0).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Monitor {

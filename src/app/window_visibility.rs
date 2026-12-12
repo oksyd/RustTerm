@@ -24,7 +24,6 @@ struct State {
     fullscreen_failure: watch::Sender<Option<Arc<rustterm::rdp::monitors::PhysicalLayout>>>,
     #[cfg(target_os = "linux")]
     fullscreen_layout: watch::Sender<Option<Arc<rustterm::rdp::monitors::PhysicalLayout>>>,
-    #[cfg(windows)]
     displays_changed: watch::Sender<()>,
 }
 
@@ -40,7 +39,6 @@ impl State {
             fullscreen_failure: watch::channel(None).0,
             #[cfg(target_os = "linux")]
             fullscreen_layout: watch::channel(None).0,
-            #[cfg(windows)]
             displays_changed: watch::channel(()).0,
         }
     }
@@ -168,7 +166,6 @@ impl WindowVisibility {
         self.monitor.state.fullscreen_layout.borrow().is_some()
     }
 
-    #[cfg(windows)]
     pub fn subscribe_displays(&self) -> watch::Receiver<()> {
         self.monitor.state.displays_changed.subscribe()
     }
@@ -314,6 +311,14 @@ mod x11 {
         // this application's unique window on the worker, without native handles
         // or synchronous X11 requests on the UI thread.
         for screen in &connection.setup().roots {
+            use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
+            // Monitor selection can now change without ever entering fullscreen.
+            if let Ok(request) = connection.randr_select_input(
+                screen.root,
+                NotifyMask::SCREEN_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::CRTC_CHANGE,
+            ) {
+                let _ = request.check();
+            }
             connection
                 .change_window_attributes(
                     screen.root,
@@ -426,6 +431,9 @@ mod x11 {
             }
             if changed {
                 refresh(&connection, window, state_atom, hidden_atom, state)?;
+            }
+            if topology_changed {
+                state.displays_changed.send_replace(());
             }
             if topology_changed || layouts.has_changed()? {
                 let requested = layouts.borrow_and_update().clone();

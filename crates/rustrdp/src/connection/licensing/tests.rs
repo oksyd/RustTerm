@@ -58,6 +58,15 @@ fn client(cached: Option<IssuedLicense>) -> LicenseClient {
     LicenseClient::new(&config(), identity(), entropy(), cached).unwrap()
 }
 
+impl LicenseOutput {
+    fn into_reply(self) -> Vec<u8> {
+        let LicenseOutput::Reply(data) = self else {
+            panic!("expected a licensing reply")
+        };
+        data
+    }
+}
+
 fn request() -> Vec<u8> {
     [b"\x80\0\0\0".as_slice(), REQUEST].concat()
 }
@@ -81,13 +90,27 @@ fn error(code: u32, transition: u32) -> Vec<u8> {
 }
 
 #[test]
+fn license_storage_round_trips_all_opaque_fields_and_rejects_incomplete_data() {
+    let mut license = cached();
+    license.scope = vec![0x90, 0xff];
+    license.company_name = "公司".to_owned();
+    license.product_id = "client 🖥".to_owned();
+    license.data = vec![0, 3, 0x80, 0xff, 12];
+    let encoded = license.to_bytes().unwrap();
+    assert_eq!(IssuedLicense::from_bytes(&encoded).unwrap(), license);
+    for n in 0..encoded.len() {
+        assert!(IssuedLicense::from_bytes(&encoded[..n]).is_err());
+    }
+    assert!(IssuedLicense::from_bytes(&[encoded.as_slice(), &[0]].concat()).is_err());
+}
+
+#[test]
 fn microsoft_request_fields_and_openssl_rsa_encryption() {
     let output = client(None).process(&request()).unwrap();
     let mut expected = [b"\x80\0\0\0".as_slice(), NEW_REQUEST].concat();
     expected[5] = 3; // We do not advertise extended licensing errors.
     expected[0x34..0x13c].copy_from_slice(ENCRYPTED_PREMASTER);
-    assert_eq!(output.reply.unwrap(), expected);
-    assert!(!output.complete);
+    assert_eq!(output.into_reply(), expected);
 }
 
 #[test]
@@ -95,12 +118,9 @@ fn full_new_license_exchange_matches_independent_vectors() {
     let mut client = client(None);
     client.process(&request()).unwrap();
     let output = client.process(&hex(CHALLENGE)).unwrap();
-    assert_eq!(output.reply.unwrap(), hex(RESPONSE));
-    assert!(!output.complete);
+    assert_eq!(output.into_reply(), hex(RESPONSE));
     let output = client.process(&hex(ISSUED)).unwrap();
-    assert!(output.complete);
-    assert!(output.reply.is_none());
-    assert_eq!(output.issued.unwrap(), cached());
+    assert!(matches!(output,LicenseOutput::Complete(Some(ref license)) if *license == cached()));
     assert!(client.process(&error(7, 2)).is_err());
 }
 
@@ -108,7 +128,7 @@ fn full_new_license_exchange_matches_independent_vectors() {
 fn cached_license_is_sent_with_authenticated_hardware_then_accepted() {
     let mut client = client(Some(cached()));
     let output = client.process(&request()).unwrap();
-    let reply = output.reply.unwrap();
+    let reply = output.into_reply();
     assert_eq!(reply[4], 0x12);
     assert_eq!(&reply[8..0x34], &NEW_REQUEST[4..0x30]);
     assert_eq!(&reply[0x34..316], ENCRYPTED_PREMASTER);
@@ -124,8 +144,7 @@ fn cached_license_is_sent_with_authenticated_hardware_then_accepted() {
     );
     reader.finish().unwrap();
     let accepted = client.process(&error(7, 2)).unwrap();
-    assert!(accepted.complete);
-    assert!(accepted.issued.is_none());
+    assert!(matches!(accepted, LicenseOutput::Complete(None)));
 }
 
 #[test]
@@ -133,14 +152,13 @@ fn cached_license_can_be_upgraded_after_challenge() {
     let mut client = client(Some(cached()));
     client.process(&request()).unwrap();
     assert_eq!(
-        client.process(&hex(CHALLENGE)).unwrap().reply.unwrap(),
+        client.process(&hex(CHALLENGE)).unwrap().into_reply(),
         hex(RESPONSE)
     );
     let mut upgraded = hex(ISSUED);
     upgraded[4] = 4;
     let output = client.process(&upgraded).unwrap();
-    assert!(output.complete);
-    assert_eq!(output.issued.unwrap(), cached());
+    assert!(matches!(output,LicenseOutput::Complete(Some(ref license)) if *license == cached()));
 }
 
 #[test]
@@ -157,8 +175,7 @@ fn cached_license_must_match_product_and_scope() {
             client(Some(license))
                 .process(&request())
                 .unwrap()
-                .reply
-                .unwrap()[4],
+                .into_reply()[4],
             0x13
         );
     }
@@ -197,12 +214,9 @@ fn invalid_lengths_sequence_and_unbounded_retries_are_rejected() {
     assert!(client(None).process(&hex(ISSUED)).is_err());
     assert!(client(None).process(&error(0, 4)).is_err());
     let mut client = client(None);
-    let original = client.process(&request()).unwrap().reply.unwrap();
+    let original = client.process(&request()).unwrap().into_reply();
     for _ in 0..MAX_RESENDS {
-        assert_eq!(
-            client.process(&error(0, 4)).unwrap().reply.unwrap(),
-            original
-        );
+        assert_eq!(client.process(&error(0, 4)).unwrap().into_reply(), original);
     }
     assert_eq!(
         client.process(&error(0, 4)).unwrap_err(),
@@ -222,7 +236,7 @@ fn non_ansi_usernames_are_never_silently_corrupted() {
     );
     // Reusing an existing CAL needs no ANSI username field.
     let mut client = LicenseClient::new(&config, identity(), entropy(), Some(cached())).unwrap();
-    assert_eq!(client.process(&request()).unwrap().reply.unwrap()[4], 0x12);
+    assert_eq!(client.process(&request()).unwrap().into_reply()[4], 0x12);
 }
 
 #[test]

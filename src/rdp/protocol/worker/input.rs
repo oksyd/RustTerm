@@ -120,13 +120,39 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }
                 return Ok(Step::Skip);
             }
+            RdpCommand::ShareFolder(path) => {
+                if self.media.locked.load(Ordering::Acquire) {
+                    return Ok(Step::Skip);
+                }
+                if self.media.pending_shares.len() >= rustrdp::MAX_DRIVES {
+                    Err(rustrdp::Error::Limit("pending shared folders"))
+                } else {
+                    // A network mount can take seconds to open. Keep servicing RDP
+                    // and never publish the path until its root handle is pinned.
+                    let duration = self.duration;
+                    self.media.pending_shares.spawn(async move {
+                        let open = tokio::task::spawn_blocking(move || {
+                            crate::rdp::shared_drives::Root::open(path)
+                        });
+                        timeout(duration, open)
+                            .await
+                            .map_err(|_| RdpError::Timeout)?
+                            .map_err(|_| RdpError::FileUnavailable)?
+                    });
+                    return Ok(Step::Skip);
+                }
+            }
+            RdpCommand::UnshareFolder(id) => self.session.detach_drive(id),
             RdpCommand::RemoteApp(command) => self.session.remote_app(command),
             RdpCommand::SetMicrophoneEnabled(_) | RdpCommand::SetLocked(_) => {
                 if let Some(device) = &self.media.capture {
                     device.refresh();
                 }
                 if matches!(command, RdpCommand::SetLocked(true)) {
-                    self.session.cancel_digitizers()
+                    self.media.pending_shares = tokio::task::JoinSet::new();
+                    let mut events = self.media.peripherals.cancel(&mut self.session)?;
+                    events.extend(self.session.cancel_digitizers()?);
+                    Ok(events)
                 } else {
                     return Ok(Step::Skip);
                 }
@@ -138,6 +164,26 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 return Ok(Step::Skip);
             }
             RdpCommand::Resize { width, height } => self.session.resize(width & !1, height),
+            RdpCommand::SetMonitorLayout(monitors) => {
+                // A closed DVC must not retain a stale topology for a later channel.
+                let result = if self.session.display_control_ready() {
+                    self.session.monitor_layout(monitors)
+                } else {
+                    Err(rustrdp::Error::Unsupported("display control"))
+                };
+                let (event, step) = match result {
+                    Ok(packets) => (RdpEvent::MonitorLayoutSubmitted, Step::Outputs(packets)),
+                    Err(rustrdp::Error::Unsupported(_) | rustrdp::Error::Limit(_)) => {
+                        (RdpEvent::MonitorLayoutRejected, Step::Skip)
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                self.events
+                    .send(event)
+                    .await
+                    .map_err(|_| RdpError::Disconnected)?;
+                return Ok(step);
+            }
             RdpCommand::SetDesktopLayout(layout) => {
                 let (width, height) = layout.size;
                 self.session
@@ -171,7 +217,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         )
         .await
     }
-    async fn command_result(
+    pub(super) async fn command_result(
         &mut self,
         result: rustrdp::Result<Vec<Event>>,
         revision: Option<u64>,

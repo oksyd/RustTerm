@@ -60,8 +60,15 @@ impl GraphicsFrame<'_> {
 /// graphics change; the caller decides how to present clipboard text or errors.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    /// Activity on a caller-registered dynamic channel.
+    DynamicChannel(crate::DynamicChannelEvent),
     /// The server requested that these keyboard lock indicators be shown locally.
     KeyboardIndicators(crate::KeyboardLocks),
+    /// The server supplied a new input method open state and conversion mode.
+    KeyboardIme(crate::KeyboardIme),
+    /// Server-confirmed monitor rectangles in framebuffer pixels, primary first.
+    /// Each entry is [left, top, right, bottom] with exclusive right and bottom.
+    ServerMonitorLayout(Vec<[i32; 4]>),
     /// A new auto-reconnect verifier, or None when the server rejects the old one.
     /// Replace any earlier cookie and keep it only in volatile memory.
     #[cfg(feature = "auto-reconnect")]
@@ -156,6 +163,8 @@ pub enum Event {
     Capture(crate::CaptureEvent),
     /// An I/O request against an explicitly announced shared drive.
     DriveRequest(crate::DriveRequest),
+    /// Current drive IDs, capability changes and server-initiated resets.
+    Drives(crate::DriveList),
     /// A queued local request could not be satisfied; the connection remains open.
     RequestRejected(Error),
     /// Server activation completed with these actual desktop dimensions.
@@ -208,6 +217,7 @@ pub struct Session {
     pub(crate) message_channel: connection::MessageChannel,
     #[cfg(feature = "graphics")]
     pub(crate) graphics_cache: crate::gfx::BitmapCacheSize,
+    persistent_bitmaps: Option<Vec<crate::CachedBitmap>>,
     #[cfg(feature = "graphics")]
     gfx: Option<crate::gfx::Gfx>,
     #[cfg(feature = "parallel")]
@@ -241,6 +251,7 @@ impl Session {
             message_channel: connection::MessageChannel::default(),
             #[cfg(feature = "graphics")]
             graphics_cache: crate::gfx::BitmapCacheSize::Small,
+            persistent_bitmaps: None,
             graphics: Graphics::new(info.width, info.height, config.limits)?,
             channels: Channels::new(&info.channels, &config, info.vc_chunk_size)?,
             reported_touch_ready: false,
@@ -314,6 +325,29 @@ impl Session {
             None
         }
     }
+    pub(crate) fn restore_bitmaps(&mut self, mut entries: Option<Vec<crate::CachedBitmap>>) {
+        if let Some(bitmaps) = entries.as_mut() {
+            self.graphics.restore_classic_bitmaps(bitmaps);
+        }
+        self.persistent_bitmaps = entries;
+    }
+
+    /// Drain both opted-in bitmap caches at shutdown. Do not receive further
+    /// graphics PDUs after this call because server slot references are invalidated.
+    pub fn take_persistent_bitmaps(&mut self) -> Vec<crate::CachedBitmap> {
+        let Some(previous) = self.persistent_bitmaps.take() else {
+            return Vec::new();
+        };
+        #[cfg(feature = "graphics")]
+        let previous = self
+            .gfx
+            .as_mut()
+            .map_or(previous, crate::gfx::Gfx::take_bitmaps);
+        let mut entries = self.graphics.take_classic_bitmaps();
+        entries.extend(previous);
+        entries
+    }
+
     /// Take local timing totals for Graphics Pipeline frames completed since the previous sample.
     /// An in-progress frame is included in the sample taken after its END.
     #[cfg(feature = "graphics")]
@@ -835,6 +869,11 @@ impl Session {
         Ok(events)
     }
 
+    /// True while the active server has supplied MS-RDPEDISP Display Control capabilities.
+    pub fn display_control_ready(&self) -> bool {
+        self.is_active() && self.channels.display_ready()
+    }
+
     /// Request a validated multi-monitor topology, retaining it until server capabilities arrive.
     pub fn monitor_layout(&mut self, monitors: Vec<crate::Monitor>) -> Result<Vec<Event>> {
         self.channel_operation(|channels| {
@@ -935,9 +974,27 @@ impl Session {
     pub fn reset_capture(&mut self, generation: u64) -> Result<Vec<Event>> {
         self.channel_operation(|channels| channels.reset_capture(generation))
     }
+    /// Announce a new drive. Its unique ID is last in the returned [Event::Drives].
+    pub fn attach_drive(&mut self, name: String) -> Result<Vec<Event>> {
+        self.channel_operation(|channels| channels.attach_drive(name))
+    }
+    /// Fail outstanding I/O, withdraw a drive and retire its ID for this session.
+    pub fn detach_drive(&mut self, device: u32) -> Result<Vec<Event>> {
+        self.channel_operation(|channels| channels.detach_drive(device))
+    }
     /// Complete one previously issued shared-drive request.
     pub fn complete_drive(&mut self, completion: crate::DriveCompletion) -> Result<Vec<Event>> {
         self.channel_operation(|channels| channels.complete_drive(completion))
+    }
+
+    /// Send one message on a live, caller-registered dynamic channel.
+    pub fn send_dynamic_channel(&mut self, id: u32, data: Vec<u8>) -> Result<Vec<Event>> {
+        self.channel_operation(|channels| channels.send_external(id, data))
+    }
+
+    /// Close one caller-registered dynamic channel, dropping partial messages.
+    pub fn close_dynamic_channel(&mut self, id: u32) -> Result<Vec<Event>> {
+        self.channel_operation(|channels| channels.close_external(id))
     }
 
     fn channel_events(
@@ -999,7 +1056,9 @@ impl Session {
                     events.push(Event::ClipboardRemoteFilesCancelled { offer_id })
                 }
                 ChannelEvent::Audio(event) => events.push(Event::Audio(event)),
+                ChannelEvent::DynamicChannel(event) => events.push(Event::DynamicChannel(event)),
                 ChannelEvent::Capture(event) => events.push(Event::Capture(event)),
+                ChannelEvent::Drives(state) => events.push(Event::Drives(state)),
                 ChannelEvent::DriveRequest(request) => events.push(Event::DriveRequest(request)),
                 ChannelEvent::RequestRejected(error) => events.push(Event::RequestRejected(error)),
                 ChannelEvent::RemoteApp(event) => events.push(Event::RemoteApp(event)),
@@ -1012,7 +1071,12 @@ impl Session {
                         self.graphics_cache,
                     );
                     gfx.avc_decoder = self.config.avc_decoder;
-                    let actions = self.channels.send_graphics(gfx.capabilities())?;
+                    let mut actions = self.channels.send_graphics(gfx.capabilities())?;
+                    if let Some(previous) = self.persistent_bitmaps.as_mut()
+                        && let Some(offer) = gfx.offer_cache(std::mem::take(previous))
+                    {
+                        actions.extend(self.channels.send_graphics(offer)?);
+                    }
                     self.gfx = Some(gfx);
                     #[cfg(feature = "parallel")]
                     self.configure_graphics_thread_pool();
@@ -1023,7 +1087,18 @@ impl Session {
                     self.graphics_pipeline(&data, events, on_frame)?
                 }
                 #[cfg(feature = "graphics")]
+                ChannelEvent::Video(update) => {
+                    if self.graphics.video_update(update)? {
+                        events.push(Event::GraphicsChanged);
+                    }
+                }
+                #[cfg(feature = "graphics")]
                 ChannelEvent::GraphicsClosed => {
+                    if let (Some(previous), Some(gfx)) =
+                        (self.persistent_bitmaps.as_mut(), self.gfx.as_mut())
+                    {
+                        *previous = gfx.take_bitmaps();
+                    }
                     self.gfx = None;
                     self.graphics.close_graphics_channel();
                     self.frame_acknowledgements.close_graphics_channel();
@@ -1052,7 +1127,12 @@ impl Session {
                 if !matches!(self.state, State::Deactivated) {
                     return Err(Error::Invalid("unexpected Demand Active"));
                 }
-                let packets = connection::reactivate(&self.config, &mut self.info, packet)?;
+                let packets = connection::reactivate(
+                    &self.config,
+                    &mut self.info,
+                    packet,
+                    self.persistent_bitmaps.as_mut(),
+                )?;
                 self.channels.set_chunk_size(self.info.vc_chunk_size)?;
                 self.graphics.resize(self.info.width, self.info.height)?;
                 self.input.resize(self.info.width, self.info.height);
@@ -1152,7 +1232,7 @@ impl Session {
             return Ok(false);
         }
         if let State::Activating(finalizer) = &mut self.state
-            && matches!(kind, 20 | 31 | 40 | 47 | 54 | 55)
+            && matches!(kind, 20 | 31 | 40 | 47 | 54)
         {
             if finalizer.advance_data(share_id, kind, payload)? {
                 self.state = State::Active;
@@ -1177,7 +1257,9 @@ impl Session {
         }
         match kind {
             2 => match reader.u16_le()? {
-                0 => window_orders(
+                0 => drawing_orders(
+                    &mut self.graphics,
+                    self.info.color_depth,
                     self.config
                         .remote_app
                         .is_some()
@@ -1254,17 +1336,40 @@ impl Session {
                 Ok(false)
             }
             45 => {
-                reader.skip(10)?;
+                reader.skip(2)?; // UnitId is ignored per MS-RDPBCGR §2.2.8.2.2.1.
+                let state = reader.u32_le()?;
+                let conversion_mode = reader.u32_le()?;
                 reader.finish()?;
+                if state <= 1 {
+                    events.push(Event::KeyboardIme(crate::KeyboardIme {
+                        open: state == 1,
+                        conversion_mode,
+                    }));
+                }
                 Ok(false)
             }
             55 => {
-                let count = reader.u32_le()? as usize;
-                if count == 0 || count > 16 {
+                if share_id != self.info.share_id {
+                    return Err(Error::Invalid("monitor layout share identifier"));
+                }
+                let count = reader.u32_le()?;
+                if count == 0 {
                     return Err(Error::Limit("monitor count"));
                 }
-                reader.skip(count * 20)?;
+                let layout = crate::monitor::server_layout(
+                    &mut reader,
+                    count,
+                    self.info.width,
+                    self.info.height,
+                )?;
                 reader.finish()?;
+                if let Some(layout) = layout {
+                    #[cfg(feature = "graphics")]
+                    if let Some(&[x, y, ..]) = layout.first() {
+                        self.graphics.video_origin((x as u16, y as u16));
+                    }
+                    events.push(Event::ServerMonitorLayout(layout));
+                }
                 Ok(false)
             }
             _ => Err(Error::Unsupported("Share Data PDU type")),
@@ -1376,13 +1481,17 @@ impl Session {
     }
 }
 
-fn window_orders(
+fn drawing_orders(
+    graphics: &mut Graphics,
+    color_depth: u16,
     windows: Option<&mut crate::remote_app::Windows>,
     data: &[u8],
     slow: bool,
     events: &mut Vec<Event>,
 ) -> Result<bool> {
-    let windows = windows.ok_or(Error::Unsupported("drawing orders"))?;
+    let Some(windows) = windows else {
+        return graphics.orders(data, slow, color_depth);
+    };
     events.extend(
         windows
             .receive(data, slow)?
@@ -1392,7 +1501,7 @@ fn window_orders(
     Ok(false)
 }
 
-// Keep the output state independent of the MPPC history borrowed by an update.
+// Keep the output state independent of the bulk history borrowed by an update.
 struct FastPathOutput<'a> {
     graphics: &'a mut Graphics,
     input: &'a SessionInput,
@@ -1410,7 +1519,16 @@ impl FastPathOutput<'_> {
         on_frame: &mut Option<&mut FrameCallback<'_>>,
     ) -> Result<bool> {
         let pointer = match code {
-            0 => return window_orders(self.windows.as_deref_mut(), data, false, events),
+            0 => {
+                return drawing_orders(
+                    self.graphics,
+                    self.info.color_depth,
+                    self.windows.as_deref_mut(),
+                    data,
+                    false,
+                    events,
+                );
+            }
             1 => return self.graphics.bitmap_update(data),
             2 => return self.graphics.palette_update(data),
             3 => {
@@ -1477,6 +1595,9 @@ fn server_pointer(
     }
     Ok(changed)
 }
+
+#[cfg(all(feature = "graphics", test))]
+mod video_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1943,6 +2064,7 @@ mod tests {
             channels: vec![],
             fastpath_input: true,
             unicode_input: true,
+            relative_mouse: false,
             mouse_extended: true,
             horizontal_wheel: true,
             vc_chunk_size: 1600,
@@ -2411,6 +2533,29 @@ mod tests {
     }
 
     #[test]
+    fn server_layout_normalizes_negative_origins_during_activation_and_while_active() {
+        let mut desktop = session();
+        let payload: Vec<_> = [2i32, -1, 0, -1, 1, 0, 0, 0, 0, 1, 1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        for state in [
+            State::Activating(ActivationFinalizer::new(&desktop.info)),
+            State::Active,
+        ] {
+            desktop.state = state;
+            assert_eq!(
+                desktop.process(&slow(55, &payload)).unwrap(),
+                [Event::ServerMonitorLayout(vec![[1, 0, 2, 2], [0, 0, 1, 2]])]
+            );
+        }
+        let mut invalid = payload.clone();
+        invalid[4..8].copy_from_slice(&i32::MIN.to_le_bytes());
+        assert!(desktop.process(&slow(55, &invalid)).unwrap().is_empty());
+        assert!(desktop.process(&slow(55, &payload[..42])).is_err());
+    }
+
+    #[test]
     fn long_logon_notification_preserves_the_finalization_sequence() {
         let mut session = session();
         session.state = State::Activating(ActivationFinalizer::new(&session.info));
@@ -2632,7 +2777,27 @@ mod tests {
     }
 
     #[test]
-    fn synchronization_ime_and_unknown_slow_pointer_match_spec() {
+    fn ime_tracks_server_open_and_conversion_flags_independently_of_unit_id() {
+        let mut session = session();
+        for (raw, open, mode) in [(1u32, true, 0x8000_0009u32), (0, false, 0x100)] {
+            let mut body = vec![0x34, 0x12];
+            body.extend(raw.to_le_bytes());
+            body.extend(mode.to_le_bytes());
+            assert_eq!(
+                session.process(&slow(45, &body)).unwrap(),
+                [Event::KeyboardIme(crate::KeyboardIme {
+                    open,
+                    conversion_mode: mode
+                })]
+            );
+        }
+        for data in [&[0; 9][..], &[0; 11][..]] {
+            assert!(self::session().process(&slow(45, data)).is_err());
+        }
+    }
+
+    #[test]
+    fn synchronization_and_unknown_slow_pointer_match_spec() {
         let mut session = session();
         assert!(
             session
@@ -2641,7 +2806,6 @@ mod tests {
                 .is_empty()
         );
         assert!(session.process(&fast(&[(3, &[])])).unwrap().is_empty());
-        assert!(session.process(&slow(45, &[0; 10])).unwrap().is_empty());
         assert!(
             session
                 .process(&slow(27, &[9, 0, 0, 0, 1]))
@@ -2718,6 +2882,43 @@ mod tests {
                 assert_eq!(result.unwrap_err(), Error::Disconnect(code));
             }
         }
+    }
+
+    #[test]
+    fn rdp61_offers_earlier_packages_and_shares_history_across_paths() {
+        let ncrush = [0x24, 0x41, 0x10, 0xff, 0x17, 0x00]; // x=1, y=0
+        for (package, data) in [
+            (0x20, &[1, 0, 0, 0][..]),
+            (0x21, &[1, 0, 0, 0][..]),
+            (0x22, &ncrush),
+        ] {
+            bulk_session(Some(BulkCompression::Rdp61))
+                .process(&compressed_fast(8, package, data))
+                .unwrap();
+        }
+        let mut session = bulk_session(Some(BulkCompression::Rdp61));
+        session
+            .process(&compressed_fast(8, 0x23, &[2, 0, 1, 0, 0, 0]))
+            .unwrap();
+        session
+            .process(&compressed_slow(38, 0x23, &[2, 0, 0, 0, 0, 0]))
+            .unwrap();
+        // Clipboard Monitor Ready uses both packet histories as a single 8-byte match.
+        let events = session
+            .process(&compressed_channel(
+                8,
+                0x23,
+                &[1, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0],
+            ))
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(event, Event::Send(_))));
+        assert_eq!(session.bulk.as_ref().unwrap().1.owned_packets, 0);
+        assert_eq!(
+            bulk_session(Some(BulkCompression::Rdp6))
+                .process(&compressed_fast(8, 0x23, &[2, 0, 1, 0, 0, 0]))
+                .unwrap_err(),
+            Error::Unsupported("unnegotiated bulk compression package")
+        );
     }
 
     #[test]

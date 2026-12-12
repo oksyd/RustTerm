@@ -29,9 +29,12 @@ const DIMENSIONS: &[&str] = &[
     i18n_key::RDP_DESKTOP_WIDTH_PIXELS,
     i18n_key::RDP_DESKTOP_HEIGHT_PIXELS,
 ];
+const DEVICE_FIELDS: &[&str] = &[i18n_key::RDP_USB_DEVICE, i18n_key::RDP_SERIAL_PORT];
 pub(super) const ADVANCED: &[&str] = &[
     i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
     i18n_key::RDP_NETWORK_KEEPALIVE_SECONDS,
+    i18n_key::RDP_GATEWAY,
+    i18n_key::RDP_BROKER_TARGETS,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +94,22 @@ pub(super) fn initial_fields(
         .unwrap_or_default();
     let app = settings.remote_app.clone().unwrap_or_default();
     values.extend([
+        (
+            i18n_key::RDP_GATEWAY,
+            settings.gateway.clone().unwrap_or_default(),
+        ),
+        (
+            i18n_key::RDP_BROKER_TARGETS,
+            settings.broker_targets.join(", "),
+        ),
+        (
+            i18n_key::RDP_USB_DEVICE,
+            settings.usb_device.clone().unwrap_or_default(),
+        ),
+        (
+            i18n_key::RDP_SERIAL_PORT,
+            settings.serial_port.clone().unwrap_or_default(),
+        ),
         (REMOTE_APP[0], app.program),
         (REMOTE_APP[1], app.arguments),
         (REMOTE_APP[2], app.working_directory),
@@ -127,6 +146,19 @@ pub(super) fn initial_fields(
 }
 
 impl ProfileForm {
+    fn rdp_route(&self, cx: &App) -> (Option<String>, Vec<String>) {
+        let gateway = self.fields.get(i18n_key::RDP_GATEWAY, cx).trim().to_owned();
+        let targets = self
+            .fields
+            .get(i18n_key::RDP_BROKER_TARGETS, cx)
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        ((!gateway.is_empty()).then_some(gateway), targets)
+    }
+
     pub(super) fn rdp_config(
         &self,
         current_profiles: &[Profile],
@@ -142,6 +174,13 @@ impl ProfileForm {
                 working_directory: get(REMOTE_APP[2]),
             });
         }
+        let optional = |key| {
+            let value = get(key).trim().to_owned();
+            (!value.is_empty()).then_some(value)
+        };
+        (settings.gateway, settings.broker_targets) = self.rdp_route(cx);
+        settings.usb_device = optional(i18n_key::RDP_USB_DEVICE);
+        settings.serial_port = optional(i18n_key::RDP_SERIAL_PORT);
         settings.ssh_profile = self.ssh_profile;
         settings.vpn = self.vpn_config(current_profiles, cx);
         settings.host = get(i18n_key::WORKSPACE_HOST);
@@ -305,20 +344,22 @@ mod tests {
         assert_eq!(preferences.credential, saved.credential);
         assert_eq!(preferences.certificate_sha256, saved.certificate_sha256);
 
-        for field in 0..5 {
+        for field in 0..7 {
             let mut changed = saved.clone();
             match field {
                 0 => changed.host = "another.example.invalid".into(),
                 1 => changed.port = 3390,
                 2 => changed.username = "another-user".into(),
                 3 => changed.domain = None,
-                _ => changed.ssh_profile = Some(Uuid::new_v4()),
+                4 => changed.ssh_profile = Some(Uuid::new_v4()),
+                5 => changed.gateway = Some("gateway.example".into()),
+                _ => changed.broker_targets.push("host.example".into()),
             }
             preserve_references(&mut changed, id, &profiles, false);
             assert_eq!(changed.credential, None);
             assert_eq!(
                 changed.certificate_sha256,
-                if field < 2 || field == 4 {
+                if !(2..4).contains(&field) {
                     None
                 } else {
                     saved.certificate_sha256.clone()

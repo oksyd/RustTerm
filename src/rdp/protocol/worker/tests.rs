@@ -506,7 +506,10 @@ fn ready(
         ..RdpConfig::default()
     };
     startup::Ready {
+        peripherals: Default::default(),
+        gateway_idle: None,
         config,
+        bitmap_cache: None,
         session,
         framed: Framed::new(socket),
         sidebands: Sidebands::new(
@@ -534,7 +537,7 @@ fn redirection(
         tunnel: None,
         display_updates: watch::channel(true).1,
         pointer,
-        cache_directory: None,
+        directories: Default::default(),
         presentation: Arc::default(),
         audio_muted: Arc::new(AtomicBool::new(false)),
         microphone_enabled: Arc::new(AtomicBool::new(false)),
@@ -718,6 +721,11 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
             ..Default::default()
         };
         ready.startup_events.push(Event::KeyboardIndicators(locks));
+        let ime = rustrdp::KeyboardIme {
+            open: true,
+            conversion_mode: 9,
+        };
+        ready.startup_events.push(Event::KeyboardIme(ime));
         let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
         assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
         let mut budget = InteractionBudget::new();
@@ -727,13 +735,14 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
             );
         };
         assert!(
-            matches!(&outgoing[..], [Event::Send(packet), Event::KeyboardIndicators(_)] if packet.ends_with(&expected_ack(1, 1))),
+            matches!(&outgoing[..], [Event::Send(packet), Event::KeyboardIndicators(_), Event::KeyboardIme(_)] if packet.ends_with(&expected_ack(1, 1))),
             "missing startup GFX ACK (GFX first: {gfx_first})"
         );
         worker.output(outgoing, None, None, false).await.unwrap();
         assert!(
             matches!(received.try_recv(), Ok(RdpEvent::KeyboardIndicators(state)) if state == locks)
         );
+        assert!(matches!(received.try_recv(), Ok(RdpEvent::KeyboardIme(state)) if state == ime));
         let mut peer = Framed::new(&mut peer);
         assert!(
             timeout(Duration::from_secs(2), peer.read_pdu())
@@ -1893,6 +1902,95 @@ async fn hidden_desktop_finishes_in_flight_graphics_and_resumes_the_current_outp
         .unwrap();
     let ack = gfx_pdu(13, &[0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]);
     assert!(receive(&mut worker, &mut peer).await.ends_with(&ack));
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_monitor_switch_uses_server_limits_and_the_open_display_control_channel() {
+    let mut session = crate::rdp::input_worker::test_session();
+    session.process(&dynamic_packet(&[0x50, 0, 1, 0])).unwrap();
+    let mut create = vec![0x10, 8];
+    create.extend(b"Microsoft::Windows::RDS::DisplayControl\0");
+    session.process(&dynamic_packet(&create)).unwrap();
+    let (socket, _peer) = tokio::io::duplex(65536);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, mut received) = mpsc::channel(16);
+    let (frames, _) = watch::channel(None);
+    let (_, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
+        .await
+        .unwrap();
+    assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
+    assert!(!worker.session.display_control_ready());
+    let mut caps = vec![0x30, 8];
+    for field in [5_u32, 20, 2, 1920, 1080] {
+        caps.extend(field.to_le_bytes());
+    }
+    worker.session.process(&dynamic_packet(&caps)).unwrap();
+    worker.activation().await.unwrap();
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::DisplayControlReady(true))
+    ));
+    let too_many = monitors::virtual_layout(3, 800, 600, 100);
+    let command = QueuedCommand::new(RdpCommand::SetMonitorLayout(too_many), None);
+    assert!(matches!(
+        worker.command(command, None).await.unwrap(),
+        Step::Skip
+    ));
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::MonitorLayoutRejected)
+    ));
+    let monitors = vec![
+        rustrdp::Monitor::primary(1920, 1080),
+        rustrdp::Monitor {
+            left: -1280,
+            primary: false,
+            scale: 125,
+            ..rustrdp::Monitor::primary(1280, 720)
+        },
+    ];
+    let command = QueuedCommand::new(RdpCommand::SetMonitorLayout(monitors.clone()), None);
+    let Step::Outputs(output) = worker.command(command, None).await.unwrap() else {
+        panic!("expected DISPLAYCONTROL_MONITOR_LAYOUT_PDU");
+    };
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::MonitorLayoutSubmitted)
+    ));
+    let mut expected = vec![0x30, 8];
+    for field in [
+        2_i32, 96, 40, 2, 1, 0, 0, 1920, 1080, 0, 0, 0, 100, 100, 0, -1280, 0, 1280, 720, 0, 0, 0,
+        125, 100,
+    ] {
+        expected.extend(field.to_le_bytes());
+    }
+    assert!(matches!(output.as_slice(), [Event::Send(packet)] if packet.ends_with(&expected)));
+    worker.session.process(&dynamic_packet(&[0x40, 8])).unwrap();
+    worker.activation().await.unwrap();
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::DisplayControlReady(false))
+    ));
+    let command = QueuedCommand::new(RdpCommand::SetMonitorLayout(monitors), None);
+    assert!(matches!(
+        worker.command(command, None).await.unwrap(),
+        Step::Skip
+    ));
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::MonitorLayoutRejected)
+    ));
+    assert!(worker.session.is_active());
     worker.input_worker.finish(&mut commands).await.unwrap();
 }
 

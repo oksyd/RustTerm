@@ -68,6 +68,10 @@ impl DisplayControl {
         self.max_monitors = 0;
     }
 
+    pub(super) fn ready(&self) -> bool {
+        self.max_area.is_some()
+    }
+
     pub(super) fn cancel_viewport(&mut self) {
         self.pending_layout
             .take_if(|request| !matches!(request.on_rejection, OnRejection::Discard));

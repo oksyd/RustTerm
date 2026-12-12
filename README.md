@@ -21,10 +21,29 @@ A native desktop workspace for terminals, remote desktops, and databases, built 
 - **Development ports** — visual SSH forwarding, automatic Linux service discovery, Compose published ports, and optional LAN links with QR codes. Forwarding is shared across tabs of the same connection profile.
 - **Resource monitoring** — open the Resources panel to see CPU, memory, and network usage for the active Linux SSH host or container. Enable status bar monitoring to keep sampling while the panel is closed.
 - **File transfers** — browse, upload and download over SFTP, with read-only text previews. Built-in ZMODEM supports remote `rz` / `sz`.
-- **Remote desktops** — embedded RDP with TLS/NLA, clipboard integration, RemoteApp windows, and automatic reconnection to an existing session when the server supports it. Select adjacent local displays for full screen on Windows or Ubuntu (Wayland and X11). The first selected display becomes the remote primary. Fixed and window-sized sessions support ultrawide and 5K resolutions up to 8192 pixels per axis and 32 megapixels overall. On Ubuntu Wayland, Ctrl+Alt+Break on a secondary fullscreen display returns to the workspace. Windows also supports touch, pen input and H.264 decoding on supported GPUs.
+- **Remote desktops** — embedded RDP with TLS/NLA, clipboard integration, RemoteApp windows, and automatic reconnection to an existing session when the server supports it. Use the Display menu to switch between a single window and adjacent local displays when the server supports Display Control. The first selected display becomes the remote primary. Fixed and window-sized sessions support ultrawide and 5K resolutions up to 8192 pixels per axis and 32 megapixels overall. On Ubuntu Wayland, Ctrl+Alt+Break on a secondary fullscreen display returns to the workspace. Windows also supports touch and pen input.
 - **Proxmox VE** — browse QEMU guests, control their power, open a VNC console, and link saved SSH or RDP connections. Sign in with a username and password (Linux PAM by default) or an API token. Password sign-in supports TOTP and recovery keys. For a cluster-issued HTTPS certificate, verify its SHA-256 fingerprint on first use or supply the cluster CA. SSH tunnels and Cisco AnyConnect are supported.
 - **Data tools** — native Redis, Elasticsearch, MySQL, PostgreSQL, ClickHouse, and SQLite clients alongside your terminals.
 - **Desktop integration** — saved connection profiles, system credential storage, and English / Simplified Chinese interfaces.
+
+If the server supports **Relative mouse mode**, enable it in the remote desktop menu and click the desktop to capture the mouse. Press Ctrl and left Alt together, then release both to free the pointer.
+
+Under **Local resources**, choose folders or a time zone to redirect on connection. If the server allows live drive changes, use **Shared folders** in the desktop menu to add a read-only folder or stop sharing a folder for this session. These actions leave the saved profile unchanged. File changes on Linux and Windows are reported when the remote file manager requests notifications.
+
+**Local resources** also controls the camera, default printer, smart cards, serial port, USB device and Windows WebAuthn. These permissions stay on this computer. Locking RustTerm revokes device access until reconnection.
+
+- Choose the default camera or a specific device. If that device is missing, RustTerm keeps the selection and shares no camera. The remote host chooses a native MJPEG or YUY2 format. RustTerm prefers 720p at 30 fps and limits each frame to 4 MiB.
+- Printing uses the default CUPS queue via `lp` on Linux or the default Windows printer with a matching driver on the server.
+- USB requires exactly one matching `VID:PID` with vendor-specific interfaces. Supported transfers include control, bulk, interrupt and isochronous input and output with ASAP scheduling.
+- WebAuthn uses Windows Security for registration and sign-in. The HTTPS origin must match the relying party's host exactly.
+
+Under **Advanced**, optionally set an RD Gateway and list trusted RDS session hosts by name or IP. The gateway uses the desktop account and requires WebSocket over HTTPS with a trusted certificate. Legacy RPC and dual HTTP transports are unsupported. Encrypted bitmap caching is optional and local to this computer.
+
+When an authenticated RDS host requests a client access license (CAL), RustTerm uses the system credential vault for its installation identity and encryption key. Issued licenses stay encrypted in local application state and are excluded from configuration sync.
+
+Connection information shows the remote input method when the server reports it. On Windows, RustTerm can also apply the reported mode to a private input context while the desktop has keyboard control.
+
+H.264 sessions can use hardware decoding on Windows and Ubuntu. Ubuntu uses an available GStreamer 1.x VA-API or NVIDIA decoder. RustTerm falls back to OpenH264 if the device, plugin, or video format is unavailable.
 
 To launch a published Windows application, select **RemoteApp** in an RDP connection and enter its alias (for example, `||notepad`). The server must have RemoteApp configured. Optional arguments and a working directory are supported. Standard RemoteApp is implemented; Windows server interoperability has not yet been verified on a live deployment.
 
@@ -56,7 +75,7 @@ An X11 or Wayland desktop, a working graphics driver, and system font libraries 
 
 **Windows portable ZIP.** Extract the archive or copy just `rustterm.exe` to a writable folder such as your Desktop. You can turn on **Automatically download Windows updates** in **Settings → Updates**. It is enabled by default for new configurations. RustTerm verifies each download and installs it when you quit. Choose **Restart RustTerm** to apply it immediately.
 
-Windows packages are preview builds. Full desktop runtime validation is pending. Click the RDP desktop to give it keyboard control. In both windowed and full-screen sessions, Alt+Tab switches remote apps and the Windows key goes to the remote desktop. Press Ctrl and left Alt together, then release both to return control to Windows. Remote audio plays through the default Windows output device. Windows supports microphone redirection through its default communications input. Shared-drive redirection currently requires Linux. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
+Windows packages are preview builds. Full desktop runtime validation is pending. Click the RDP desktop to give it keyboard control. In both windowed and full-screen sessions, Alt+Tab switches remote apps and the Windows key goes to the remote desktop. Press Ctrl and left Alt together, then release both to return control to Windows. Remote audio plays through the default Windows output device. Windows supports microphone redirection through its default communications input. Manage update checks and the optional HTTP proxy in **Settings → Updates**.
 
 ## User files
 

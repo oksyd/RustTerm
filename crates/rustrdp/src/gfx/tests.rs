@@ -696,6 +696,10 @@ fn codec_selection_respects_the_confirmed_version_and_avc_flags() {
         (0x0008_0105, 2, &[11, 14, 15][..]),
         (0x0008_0105, 0x12, &[14, 15][..]),
         (0x000a_0002, 2, &[15][..]),
+        (0x000a_0301, 0x20, &[11, 14, 15][..]),
+        (0x000a_0502, 0x22, &[11, 14, 15][..]),
+        (0x000a_0600, 0x22, &[11, 14, 15][..]),
+        (0x000a_0701, 0xa2, &[11, 14, 15][..]),
     ] {
         for &codec in forbidden {
             let mut gfx = Gfx::new(Limits::default(), true, BitmapCacheSize::Small);
@@ -721,17 +725,107 @@ fn codec_selection_respects_the_confirmed_version_and_avc_flags() {
     }
 }
 
+fn scaled_map(x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
+    let mut body = vec![1, 0, 0, 0];
+    body.extend([x, y, width, height].into_iter().flat_map(u32::to_le_bytes));
+    pdu(0x17, &body)
+}
+
 #[test]
-fn unsupported_scaled_mapping_cannot_be_enabled_by_confirmation() {
-    let mut gfx = Gfx::new(Limits::default(), true, BitmapCacheSize::Small);
-    let mut output = Graphics::new(2, 2, Limits::default()).unwrap();
-    let confirm: Vec<_> = [0x000a_0701u32, 4, 2]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect();
+fn scaled_mapping_requires_negotiation_and_valid_dimensions() {
+    for (version, flags, supported) in [
+        (0x000a_0400u32, 2, false),
+        (0x000a_0502, 2, true),
+        (0x000a_0600, 2, true),
+        (0x000a_0701, 2, true),
+        (0x000a_0701, 0x82, false),
+    ] {
+        let mut gfx = Gfx::new(Limits::default(), true, BitmapCacheSize::Small);
+        let mut output = Graphics::new(2, 2, Limits::default()).unwrap();
+        let confirm: Vec<_> = [version, 4, flags]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        gfx.receive(
+            &message([
+                pdu(19, &confirm),
+                reset(2, 2),
+                pdu(9, &[1, 0, 2, 0, 2, 0, 0x20]),
+            ]),
+            &mut output,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let mut map = |w, h| {
+            gfx.receive(&message([scaled_map(0, 0, w, h)]), &mut output, |_, _| {
+                Ok(())
+            })
+        };
+        assert_eq!(map(1, 1).is_ok(), supported);
+        assert!(map(0, 2).is_err());
+        assert!(map(2, u32::MAX).is_err());
+    }
+}
+
+#[test]
+fn scaled_surface_filters_at_pixel_centres_and_remaps_with_the_same_clip() {
+    let (mut gfx, mut output) = setup();
+    let red = [0, 0, 240, 255];
+    let black = [0, 0, 0, 255];
+    gfx.receive(
+        &message([fill_rects(1, red, &[[0, 0, 1, 2]]), scaled_map(0, 0, 4, 2)]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(output.pixels(), [red, [0, 0, 180, 255]].concat().repeat(2));
+    gfx.receive(&message([scaled_map(0, 0, 6, 2)]), &mut output, |_, _| {
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(output.pixels(), red.repeat(4));
+    gfx.receive(
+        &message([pdu(15, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(output.pixels(), [red, black].concat().repeat(2));
+    gfx.receive(&message([scaled_map(1, 1, 1, 1)]), &mut output, |_, _| {
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(
-        gfx.receive(&message([pdu(19, &confirm)]), &mut output, |_, _| Ok(())),
-        Err(Error::Invalid("unoffered graphics capabilities"))
+        output.pixels(),
+        [red, black, red, [0, 0, 120, 255]].concat()
+    );
+}
+
+#[test]
+fn scaled_mapping_projects_partial_damage_without_repainting_the_desktop() {
+    let (mut gfx, mut output) = setup_desktop(32, 32);
+    gfx.receive(&message([scaled_map(1, 2, 64, 64)]), &mut output, |_, _| {
+        Ok(())
+    })
+    .unwrap();
+    let before = output.composed_pixels;
+    gfx.receive(
+        &message([fill_rects(1, [240, 0, 0, 255], &[[4, 4, 5, 5]])]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(output.composed_pixels - before, 16);
+    let pixel = |x: usize, y: usize| output.pixels()[4 * (y * 32 + x)];
+    assert_eq!(
+        [
+            pixel(7, 9),
+            pixel(8, 9),
+            pixel(9, 10),
+            pixel(11, 12),
+            pixel(12, 12)
+        ],
+        [0, 15, 135, 15, 0]
     );
 }
 
@@ -1330,6 +1424,10 @@ fn unknown_commands_leave_negotiation_and_framing_checks_intact() {
     );
     assert_eq!(
         gfx.receive(&message([pdu(0x17, &[0; 20])]), &mut output, |_, _| Ok(())),
+        Err(Error::Invalid("graphics surface ID"))
+    );
+    assert_eq!(
+        gfx.receive(&message([pdu(0x18, &[0; 26])]), &mut output, |_, _| Ok(())),
         Err(Error::Unsupported("graphics PDU type"))
     );
 }
@@ -1862,4 +1960,71 @@ fn clearcodec_glyph_cache_and_sequence_cross_surfaces_and_output_resizes() {
     assert_eq!(&output.pixels()[..4], &[3, 4, 5, 255]);
     assert_eq!(gfx.surfaces[&1].pixels, gfx.surfaces[&2].pixels);
     assert_eq!(gfx.codec(), Some(crate::GraphicsCodec::Clear));
+}
+
+#[test]
+fn persistent_cache_import_reuses_only_the_slots_selected_by_a_new_session() {
+    let (mut first, mut desktop) = setup();
+    let key = 0x0123_4567_89ab_cdefu64;
+    let mut save = vec![1, 0];
+    save.extend(key.to_le_bytes());
+    save.extend([1, 0, 0, 0, 0, 0, 2, 0, 2, 0]);
+    let pixel = [9, 17, 33, 255];
+    first
+        .receive(
+            &message([fill(pixel), pdu(6, &save)]),
+            &mut desktop,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let (mut next, mut output) = setup();
+    let mut offer = vec![1, 0];
+    offer.extend(key.to_le_bytes());
+    offer.extend(16u32.to_le_bytes());
+    assert_eq!(
+        next.offer_cache(first.take_bitmaps()),
+        Some(pdu(16, &offer))
+    );
+    assert!(next.cache.is_empty());
+    next.receive(
+        &message([
+            pdu(17, &[1, 0, 7, 0]),
+            pdu(7, &[7, 0, 1, 0, 1, 0, 0, 0, 0, 0]),
+        ]),
+        &mut output,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(output.pixels(), pixel.repeat(4));
+    assert!(
+        next.receive(&message([pdu(17, &[1, 0, 8, 0])]), &mut output, |_, _| Ok(
+            ()
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn persistent_cache_skips_invalid_images_and_rejects_duplicate_slots_atomically() {
+    let (mut gfx, mut output) = setup();
+    let image = |key, n| CachedBitmap {
+        origin: crate::BitmapOrigin::Graphics,
+        key,
+        width: 1,
+        height: 1,
+        pixels: vec![54; n],
+    };
+    let offer = gfx
+        .offer_cache(vec![image(1, 3), image(2, 4), image(2, 4), image(3, 4)])
+        .unwrap();
+    assert_eq!(offer.len(), 8 + 2 + 2 * 12);
+    assert!(
+        gfx.receive(
+            &message([pdu(17, &[2, 0, 1, 0, 1, 0])]),
+            &mut output,
+            |_, _| Ok(())
+        )
+        .is_err()
+    );
+    assert!(gfx.cache.is_empty());
 }

@@ -25,25 +25,30 @@ mod files;
 #[path = "unsupported/files.rs"]
 mod files;
 mod frames;
+mod gateway;
 mod handoff;
 mod input_worker;
 mod keepalive;
 pub mod monitors;
+mod peripherals;
 mod protocol;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod shared_drives;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported/shared_drives.rs"]
 mod shared_drives;
+mod time_zone;
 mod tls;
 mod transport;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod video;
 
 pub use clipboard_image::{
     MAX_CLIPBOARD_IMAGE_PIXELS, clipboard_content_from_image, clipboard_dib_from_rgba,
 };
 pub use connection_error::{ConnectionFailure, ConnectionStage};
+pub(crate) use gateway::{validate_broker_target, validate_gateway};
+pub use peripherals::cameras;
 
 use crate::config::{RdpConfig, Secret};
 use std::sync::{
@@ -75,6 +80,10 @@ pub enum RdpError {
     InvalidConfig,
     #[error("{}", crate::i18n::tr(i18n_key::RDP_LOCAL_MONITORS_INVALID))]
     MonitorSelection,
+    #[error("{}", crate::i18n::tr(i18n_key::RDP_LICENSE_STORE))]
+    LicenseStore,
+    #[error("{}", crate::i18n::tr(i18n_key::RDP_LICENSE_WRITE))]
+    LicenseWrite,
     #[error(
         "{}",
         crate::i18n::tr(i18n_key::RDP_COULD_NOT_CONNECT_TO_THE_RDP_SERVER)
@@ -167,6 +176,8 @@ pub enum RdpError {
         crate::i18n::tr(i18n_key::RDP_REMOTE_AUDIO_COULD_NOT_BE_PLAYED_ON_THIS_COMPUTER)
     )]
     AudioUnavailable,
+    #[error("{} · {}", crate::i18n::tr(i18n_key::RDP_DEVICE_UNAVAILABLE),crate::i18n::tr(.0))]
+    DeviceUnavailable(&'static str),
     #[error(
         "{}",
         crate::i18n::tr(i18n_key::RDP_THE_LOCAL_MICROPHONE_COULD_NOT_BE_OPENED_FOR_THIS_REMOTE)
@@ -198,6 +209,8 @@ impl RdpError {
             Self::Ssh { .. } => "rdp-error-ssh",
             Self::Vpn(_) => "rdp-error-vpn",
             Self::MonitorSelection => "rdp-error-monitor-selection",
+            Self::LicenseStore => "rdp-license-store",
+            Self::LicenseWrite => "rdp-license-write",
             Self::InvalidConfig => "rdp-error-invalid-config",
             Self::Connection => "rdp-error-connection",
             Self::Network { failure, .. } => failure.code(),
@@ -226,6 +239,7 @@ impl RdpError {
             Self::FileSpace => "rdp-files-disk-space",
             Self::FileCancelled => "rdp-files-cancelled",
             Self::AudioUnavailable => "rdp-audio-unavailable",
+            Self::DeviceUnavailable(_) => "rdp-device-unavailable",
             Self::MicrophoneUnavailable => "rdp-microphone-unavailable",
             Self::Disconnected => "rdp-error-disconnected",
             Self::Busy => "rdp-error-busy",
@@ -406,6 +420,15 @@ pub enum CertificateDecision {
 }
 
 pub enum RdpEvent {
+    SharedFolders {
+        enabled: bool,
+        folders: Vec<(u32, crate::config::RdpSharedFolder)>,
+    },
+    /// Display Control is available only after the server sends capabilities.
+    DisplayControlReady(bool),
+    /// A layout passed protocol validation. Presentation still waits for its framebuffer.
+    MonitorLayoutSubmitted,
+    MonitorLayoutRejected,
     ReconnectTicket(Option<RdpReconnectTicket>),
     TouchReady {
         channel: Option<CancellationToken>,
@@ -417,7 +440,10 @@ pub enum RdpEvent {
     Connected,
     /// A new input generation is ready after desktop reactivation.
     KeyboardSyncRequired,
+    RelativeMouseReady(bool),
     KeyboardIndicators(rustrdp::KeyboardLocks),
+    KeyboardIme(rustrdp::KeyboardIme),
+    ServerMonitorLayout(Vec<[i32; 4]>),
     Disconnected,
     Failed(RdpError),
     Performance(RdpPerformance),
@@ -569,14 +595,7 @@ pub enum RdpClipboardAction {
     Cancel,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RdpMouseButton {
-    Left,
-    Right,
-    Middle,
-    Back,
-    Forward,
-}
+pub use rustrdp::MouseButton as RdpMouseButton;
 
 /// Single-monitor Display Control request in physical pixels and percent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,6 +605,9 @@ pub struct RdpDesktopLayout {
 }
 
 pub enum RdpCommand {
+    /// Add a read-only folder for this session only.
+    ShareFolder(std::path::PathBuf),
+    UnshareFolder(u32),
     /// The readiness token expires when this RDPEI channel is suspended or closed.
     Pen {
         frame: rustrdp::PenFrame,
@@ -615,6 +637,7 @@ pub enum RdpCommand {
         pressed: bool,
     },
     Unicode(String),
+    RelativeMouse(rustrdp::RelativeMouse),
     Pointer {
         x: u16,
         y: u16,
@@ -637,6 +660,7 @@ pub enum RdpCommand {
         height: u16,
     },
     SetDesktopLayout(RdpDesktopLayout),
+    SetMonitorLayout(Vec<rustrdp::Monitor>),
     CancelDesktopLayout,
     Clipboard {
         revision: u64,
@@ -669,6 +693,7 @@ impl RdpCommand {
                 | Self::ReleaseAll
                 | Self::Resize { .. }
                 | Self::SetDesktopLayout(_)
+                | Self::SetMonitorLayout(_)
         )
     }
 
@@ -684,7 +709,12 @@ impl RdpCommand {
             || matches!(self, Self::Touch { frame, .. } if frame.contacts.iter().any(|contact| contact.phase == rustrdp::TouchPhase::Down))
             || matches!(
                 self,
-                Self::MouseButton { pressed: true, .. } | Self::Unicode(_) | Self::Wheel { .. }
+                Self::RelativeMouse(
+                    rustrdp::RelativeMouse::Button { pressed: true, .. }
+                        | rustrdp::RelativeMouse::Wheel { .. }
+                ) | Self::MouseButton { pressed: true, .. }
+                    | Self::Unicode(_)
+                    | Self::Wheel { .. }
             )
     }
 
@@ -920,6 +950,10 @@ impl RdpSender {
                 return Err(RdpError::FileSelection);
             }
             RdpCommand::Resize { width, height } => check_dimensions(*width, *height)?,
+            RdpCommand::SetMonitorLayout(monitors) => {
+                rustrdp::monitor::validate(monitors, protocol::desktop_limits())
+                    .map_err(|_| RdpError::MonitorSelection)?;
+            }
             RdpCommand::SetDesktopLayout(layout) => {
                 let (width, height) = layout.size;
                 check_dimensions(width, height)?;
@@ -1038,6 +1072,35 @@ impl RdpReconnectTicket {
 
 pub struct RdpClient;
 
+/// Keep issued licenses in persistent local state, apart from disposable
+/// bitmap and clipboard files. Custom configuration roots remain isolated.
+#[derive(Clone, Default)]
+pub struct RdpDirectories {
+    pub cache: Option<std::path::PathBuf>,
+    pub state: Option<std::path::PathBuf>,
+}
+
+impl From<&crate::config::AppPaths> for RdpDirectories {
+    fn from(paths: &crate::config::AppPaths) -> Self {
+        Self {
+            cache: Some(paths.cache.clone()),
+            state: Some(paths.state.clone()),
+        }
+    }
+}
+
+impl From<Option<std::path::PathBuf>> for RdpDirectories {
+    fn from(cache: Option<std::path::PathBuf>) -> Self {
+        // Legacy entry points override only the disposable cache root.
+        Self {
+            cache,
+            state: crate::config::AppPaths::discover(None)
+                .ok()
+                .map(|p| p.state),
+        }
+    }
+}
+
 /// Locally available devices and their initial state, scoped to this connection.
 #[derive(Clone, Copy, Default)]
 pub struct RdpLocalDevices {
@@ -1047,7 +1110,18 @@ pub struct RdpLocalDevices {
 }
 impl RdpClient {
     pub fn connect(config: RdpConfig, password: Secret) -> Result<RdpHandle> {
-        Self::connect_with_cache_directory(config, password, crate::config::cache_dir().ok())
+        let directories = crate::config::AppPaths::discover(None)
+            .as_ref()
+            .map(RdpDirectories::from)
+            .unwrap_or_default();
+        Self::connect_with_recovery(
+            config,
+            password,
+            directories,
+            None,
+            RdpLocalDevices::default(),
+            None,
+        )
     }
 
     /// Use the application's selected cache root. None disables clipboard file staging.
@@ -1103,7 +1177,7 @@ impl RdpClient {
     pub fn connect_with_recovery(
         config: RdpConfig,
         password: Secret,
-        cache_directory: Option<std::path::PathBuf>,
+        directories: impl Into<RdpDirectories>,
         ssh: Option<crate::session::SshOptions>,
         devices: RdpLocalDevices,
         reconnect: Option<RdpReconnectTicket>,
@@ -1120,7 +1194,7 @@ impl RdpClient {
             .as_deref()
             .filter(|_| config.remote_app.is_none())
             .map(|selected| {
-                monitors::PhysicalLayout::resolve(&monitors::attached(), selected).map(Arc::new)
+                monitors::PhysicalLayout::connected(&monitors::attached(), selected).map(Arc::new)
             })
             .transpose()?;
         static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, std::io::Error>> =
@@ -1165,7 +1239,7 @@ impl RdpClient {
                 .map(|gateway| protocol::Tunnel::Vpn(gateway.into())),
             pointer: pointer_tx,
             display_updates,
-            cache_directory,
+            directories: directories.into(),
             presentation,
             audio_muted,
             microphone_enabled,

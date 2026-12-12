@@ -100,22 +100,23 @@ impl Drop for IssuedLicense {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct LicenseOutput {
-    /// Security header and licensing PDU; wrap in MCS SendData on the I/O channel.
-    /// May contain an opaque CAL; do not log the reply or send it outside TLS.
-    pub reply: Option<Vec<u8>>,
-    pub complete: bool,
-    pub issued: Option<IssuedLicense>,
+pub(super) enum LicenseOutput {
+    // The reply may contain a CAL and must stay inside authenticated TLS.
+    Reply(Vec<u8>),
+    Complete(Option<IssuedLicense>),
+    Reset,
 }
 
 impl std::fmt::Debug for LicenseOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LicenseOutput")
-            .field("reply_length", &self.reply.as_ref().map(Vec::len))
-            .field("complete", &self.complete)
-            .field("issued", &self.issued)
-            .finish()
+        match self {
+            Self::Reply(data) => f
+                .debug_struct("Reply")
+                .field("reply_length", &data.len())
+                .finish(),
+            Self::Complete(license) => f.debug_tuple("Complete").field(license).finish(),
+            Self::Reset => f.write_str("Reset"),
+        }
     }
 }
 
@@ -138,7 +139,7 @@ enum State {
 /// Enable only after the transport peer and CredSSP public-key binding have been
 /// verified. Licensing certificates are authenticated inside that TLS channel;
 /// their signatures are checked separately and do not establish network trust.
-pub(crate) struct LicenseClient {
+pub(super) struct LicenseClient {
     identity: LicenseIdentity,
     entropy: Option<LicenseEntropy>,
     cached: Option<IssuedLicense>,
@@ -199,17 +200,7 @@ impl LicenseClient {
         if packet.len() > self.limit {
             return Err(Error::Limit("licensing PDU"));
         }
-        let mut reader = Reader::new(packet);
-        let security = reader.u16_le()?;
-        reader.skip(2)?;
-        if security & 0x80 == 0 || security & 0x08 != 0 {
-            return Err(Error::Invalid("licensing security header"));
-        }
-        let kind = reader.u8()?;
-        let version = reader.u8()? & 15;
-        if !matches!(version, 2 | 3) || usize::from(reader.u16_le()?) != packet.len() - 4 {
-            return Err(Error::Invalid("licensing preamble"));
-        }
+        let (kind, version, reader) = super::license_preamble(packet)?;
         self.version = version;
         if kind == 0xff {
             return self.error_message(reader);
@@ -286,10 +277,7 @@ impl LicenseClient {
         self.keys = Some(keys);
         self.cached = None;
         self.state = State::AwaitChallenge;
-        Ok(LicenseOutput {
-            reply: Some(reply),
-            ..LicenseOutput::default()
-        })
+        Ok(LicenseOutput::Reply(reply))
     }
 
     fn challenge(&mut self, mut reader: Reader<'_>) -> Result<LicenseOutput> {
@@ -321,10 +309,7 @@ impl LicenseClient {
         body.extend_from_slice(&keys.mac(&authenticated)?);
         let reply = self.reply(0x15, &body)?;
         self.state = State::AwaitLicense;
-        Ok(LicenseOutput {
-            reply: Some(reply),
-            ..LicenseOutput::default()
-        })
+        Ok(LicenseOutput::Reply(reply))
     }
 
     fn issued(&mut self, mut reader: Reader<'_>) -> Result<LicenseOutput> {
@@ -336,22 +321,7 @@ impl LicenseClient {
             .as_ref()
             .ok_or(Error::Invalid("missing licensing keys"))?
             .decrypt_checked(encrypted, signature)?;
-        let mut reader = Reader::new(&decoded);
-        let version = reader.u32_le()?;
-        let scope_length = reader.u32_le()? as usize;
-        let scope = ansi_z(reader.take(scope_length)?)?.to_vec();
-        let company_name = unicode_field(&mut reader)?;
-        let product_id = unicode_field(&mut reader)?;
-        let length = reader.u32_le()? as usize;
-        let data = reader.take(length)?.to_vec();
-        reader.finish()?;
-        let license = IssuedLicense {
-            version,
-            scope,
-            company_name,
-            product_id,
-            data,
-        };
+        let license = IssuedLicense::from_bytes(&decoded)?;
         license.validate(self.limit)?;
         let expected = self
             .product
@@ -366,11 +336,7 @@ impl LicenseClient {
         }
         self.state = State::Complete;
         self.clear_keys();
-        Ok(LicenseOutput {
-            complete: true,
-            issued: Some(license),
-            ..LicenseOutput::default()
-        })
+        Ok(LicenseOutput::Complete(Some(license)))
     }
 
     fn error_message(&mut self, mut reader: Reader<'_>) -> Result<LicenseOutput> {
@@ -381,10 +347,7 @@ impl LicenseClient {
         if code == 7 && transition == 2 {
             self.state = State::Complete;
             self.clear_keys();
-            return Ok(LicenseOutput {
-                complete: true,
-                ..LicenseOutput::default()
-            });
+            return Ok(LicenseOutput::Complete(None));
         }
         if transition == 4 {
             if self.resends == MAX_RESENDS {
@@ -396,15 +359,14 @@ impl LicenseClient {
                 .ok_or(Error::Invalid("licensing retransmission before response"))?
                 .to_vec();
             self.resends += 1;
-            return Ok(LicenseOutput {
-                reply: Some(reply),
-                ..LicenseOutput::default()
-            });
+            return Ok(LicenseOutput::Reply(reply));
         }
-        // A reset requires fresh entropy and a new exchange. The caller closes
-        // this connection rather than reusing the previous premaster secret.
+        // MS-RDPELE 3.1.5.3. The connector discards this exchange and
+        // waits for the next server request before obtaining fresh randomness.
         if transition == 3 {
-            return Err(Error::Unsupported("licensing phase reset"));
+            self.state = State::Complete;
+            self.clear_keys();
+            return Ok(LicenseOutput::Reset);
         }
         if transition != 1 {
             return Err(Error::Invalid("licensing error transition"));
@@ -434,6 +396,53 @@ impl LicenseClient {
 }
 
 impl IssuedLicense {
+    /// Decode the decrypted MS-RDPELE LICENSE_INFO structure. Restore only
+    /// records authenticated by the host's protected local license store.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_LICENSE_PDU {
+            return Err(Error::Limit("license record"));
+        }
+        let mut reader = Reader::new(bytes);
+        let version = reader.u32_le()?;
+        let scope_length = reader.u32_le()? as usize;
+        let scope = ansi_z(reader.take(scope_length)?)?.to_vec();
+        let company_name = unicode_field(&mut reader)?;
+        let product_id = unicode_field(&mut reader)?;
+        let length = reader.u32_le()? as usize;
+        let data = reader.take(length)?;
+        reader.finish()?;
+        let license = Self {
+            version,
+            scope,
+            company_name,
+            product_id,
+            data: data.to_vec(),
+        };
+        license.validate(MAX_LICENSE_PDU)?;
+        Ok(license)
+    }
+
+    /// Encode an issued license for immediate encryption by the host.
+    /// This buffer contains a plaintext CAL and must never be written as is.
+    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.validate(MAX_LICENSE_PDU)?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes.extend(self.version.to_le_bytes());
+        bytes.extend(((self.scope.len() + 1) as u32).to_le_bytes());
+        bytes.extend(&self.scope);
+        bytes.push(0);
+        for name in [&self.company_name, &self.product_id] {
+            bytes.extend((((name.encode_utf16().count() + 1) * 2) as u32).to_le_bytes());
+            bytes.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        bytes.extend((self.data.len() as u32).to_le_bytes());
+        bytes.extend(&self.data);
+        if bytes.len() > MAX_LICENSE_PDU {
+            return Err(Error::Limit("license record"));
+        }
+        Ok(bytes)
+    }
+
     fn validate(&self, limit: usize) -> Result<()> {
         let size = self
             .data

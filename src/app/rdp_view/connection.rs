@@ -76,10 +76,9 @@ impl RdpView {
         if self.closed || self.state != State::Connecting {
             return;
         }
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            self.physical_layout = None;
-        }
+        self.physical_layout = None;
+        self.displays = Default::default();
+        self.shares = Default::default();
         self.cursor.clear(window);
         self.cursor.update(None);
         self.pointer_task = None;
@@ -109,7 +108,7 @@ impl RdpView {
         let handle = match RdpClient::connect_with_recovery(
             config,
             secret,
-            Some(self.window_state.cache_dir.to_path_buf()),
+            self.window_state.rdp_directories.clone(),
             ssh,
             rustterm::rdp::RdpLocalDevices {
                 audio_muted: self.effective_audio_mute(),
@@ -132,9 +131,10 @@ impl RdpView {
                 return;
             }
         };
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            self.physical_layout = handle.physical_layout.clone();
+        self.physical_layout = handle.physical_layout.clone();
+        if let Some(layout) = &self.physical_layout {
+            self.desktop_size = layout.size();
+            self.desktop_scale = layout.primary_scale();
         }
         self.sender = Some(handle.sender());
         self.sync_display_updates();
@@ -191,6 +191,7 @@ impl RdpView {
                                 || this.negotiated_color_depth != Some(depth);
                             if this.desktop_size != size {
                                 this.desktop_size = size;
+                                this.apply_monitor_layout(cx);
                                 this.last_resize.observed(size);
                                 this.window_state.record_values(
                                     "rdp-desktop-resized",
@@ -283,9 +284,11 @@ impl RdpView {
                 return;
             }
             RdpEvent::Connecting => {
+                self.shares = Default::default();
+                self.relative = Default::default();
                 #[cfg(target_os = "linux")]
                 self.clear_monitor_windows();
-                self.keyboard.remote = None;
+                self.keyboard.clear_remote();
                 self.stale_desktop = !self.images.is_empty();
                 self.image_acknowledgement = None;
                 self.invalidate_frame_acknowledgements();
@@ -321,6 +324,40 @@ impl RdpView {
                 self.refresh_keyboard_locks(window, cx);
                 self.request_resize(cx);
             }
+            RdpEvent::SharedFolders { enabled, folders } => {
+                self.update_shared_folders(enabled, folders, cx);
+                return;
+            }
+            RdpEvent::RelativeMouseReady(ready) => {
+                if !ready && self.relative.enabled {
+                    self.release_control(cx);
+                    self.relative = Default::default();
+                }
+                self.relative.supported = ready
+                    && self.config.remote_app.is_none()
+                    && cfg!(any(windows, target_os = "linux"));
+                cx.notify();
+                return;
+            }
+            RdpEvent::DisplayControlReady(ready) => {
+                self.displays.ready = ready;
+                self.sync_monitor_watch(cx);
+                cx.notify();
+                return;
+            }
+            RdpEvent::ServerMonitorLayout(rectangles) => {
+                self.observe_server_monitors(rectangles, cx);
+                return;
+            }
+            RdpEvent::MonitorLayoutSubmitted => {
+                self.displays.submitted();
+                self.apply_monitor_layout(cx);
+                return;
+            }
+            RdpEvent::MonitorLayoutRejected => {
+                self.reject_monitor_layout(cx);
+                return;
+            }
             RdpEvent::KeyboardSyncRequired => {
                 self.reactivate_keyboard(window, cx);
                 return;
@@ -332,10 +369,21 @@ impl RdpView {
                 }
                 return;
             }
+            RdpEvent::KeyboardIme(ime) => {
+                if self.config.remote_app.is_none() && self.keyboard.remote_ime != Some(ime) {
+                    self.keyboard.remote_ime = Some(ime);
+                    #[cfg(windows)]
+                    self.sync_ime(window);
+                    cx.notify();
+                }
+                return;
+            }
             RdpEvent::Disconnected => {
+                self.shares = Default::default();
+                self.displays = Default::default();
                 #[cfg(target_os = "linux")]
                 self.clear_monitor_windows();
-                self.keyboard.remote = None;
+                self.keyboard.clear_remote();
                 self.reconnect_ticket = None;
                 self.close_application_windows(cx);
                 self.content_publication = None;
@@ -350,9 +398,11 @@ impl RdpView {
                 self.file_transfer = None;
             }
             RdpEvent::Failed(error) => {
+                self.shares = Default::default();
+                self.displays = Default::default();
                 #[cfg(target_os = "linux")]
                 self.clear_monitor_windows();
-                self.keyboard.remote = None;
+                self.keyboard.clear_remote();
                 self.close_application_windows(cx);
                 self.content_publication = None;
                 self.performance.flush(&self.window_state, self.index);

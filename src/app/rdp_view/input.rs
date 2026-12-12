@@ -240,6 +240,7 @@ impl RdpView {
     }
 
     pub(super) fn release_input(&mut self) {
+        self.relative.release();
         #[cfg(windows)]
         self.touch.deactivate();
         #[cfg(windows)]
@@ -633,7 +634,9 @@ impl RdpView {
         if pressed {
             self.interrupt_release_gesture();
         }
-        if !self.remote_input_enabled() && pressed {
+        if (!self.remote_input_enabled() || (self.relative.enabled && !self.relative.captured()))
+            && pressed
+        {
             return;
         }
         if !pressed && !self.pressed_buttons.contains(&button) {
@@ -658,16 +661,21 @@ impl RdpView {
             cx.stop_propagation();
             return;
         }
-        if self.send(
+        let command = if self.relative.captured() {
+            if !self.drain_relative(cx) {
+                return;
+            }
+            RdpCommand::RelativeMouse(rustrdp::RelativeMouse::Button { button, pressed })
+        } else {
             RdpCommand::MouseButton {
                 button,
                 pressed,
                 x,
                 y,
-            },
-            cx,
-        ) {
-            if self.cursor.move_to((x, y)) {
+            }
+        };
+        if self.send(command, cx) {
+            if !self.relative.enabled && self.cursor.move_to((x, y)) {
                 cx.notify();
             }
             if pressed {
@@ -688,7 +696,8 @@ impl RdpView {
     }
 
     pub(super) fn mouse_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.remote_input_enabled()
+        if !self.relative.enabled
+            && self.remote_input_enabled()
             && let Some((x, y)) = self.remote_position(position, !self.pressed_buttons.is_empty())
             && self.cursor.needs_local_move((x, y))
             && self.send(RdpCommand::Pointer { x, y }, cx)
@@ -767,18 +776,21 @@ impl RdpView {
             cx.stop_propagation();
             return;
         }
+        if self.relative.enabled && !self.drain_relative(cx) {
+            return;
+        }
         for (horizontal, delta) in window_wheel_deltas(event, &mut self.wheel_remainder, window) {
-            if delta != 0
-                && !self.send(
-                    RdpCommand::Wheel {
-                        horizontal,
-                        delta,
-                        x,
-                        y,
-                    },
-                    cx,
-                )
-            {
+            let command = if self.relative.captured() {
+                RdpCommand::RelativeMouse(rustrdp::RelativeMouse::Wheel { horizontal, delta })
+            } else {
+                RdpCommand::Wheel {
+                    horizontal,
+                    delta,
+                    x,
+                    y,
+                }
+            };
+            if delta != 0 && !self.send(command, cx) {
                 break;
             }
         }
@@ -1527,6 +1539,8 @@ impl EntityInputHandler for RdpView {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preedit.clear();
         self.preedit_selection = 0..0;
+        #[cfg(windows)]
+        self.sync_ime(window);
         self.update_release_gate();
         if !window.modifiers().modified() && self.physical_buttons.is_empty() {
             self.release_gesture.reset();
@@ -1555,6 +1569,8 @@ impl EntityInputHandler for RdpView {
             }
         }
         if had_preedit {
+            #[cfg(windows)]
+            self.sync_ime(window);
             cx.notify();
         }
     }

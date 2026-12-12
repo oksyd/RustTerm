@@ -2,11 +2,16 @@ use crate::{
     ClientConfig, Error, Limits, Result,
     multitransport::{SoftSync, TransportProtocol},
     wire::Reader,
+    zgfx::LiteDecoder,
 };
 use std::{borrow::Cow, collections::BTreeSet};
 
+#[cfg(feature = "graphics")]
+use super::video::{Video, VideoChannel};
+
 use super::{
     Action, ChannelEvent, Fragment, LayoutRequest,
+    audio::{Audio, AudioEvent, AudioToken},
     audio_input::{AudioInput, CaptureEvent},
     display::DisplayControl,
     rdpei::{DigitizerInput, TouchInput},
@@ -19,29 +24,75 @@ const MAX_DVC_PDU: usize = 1600;
 const MAX_STANDALONE_DATA: usize = 1590;
 const CHANNEL_NOT_FOUND: u32 = 0x8007_0490;
 
+/// One instance of a caller-registered channel, identified by its live server ID.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DynamicChannelEvent {
+    /// Creation accepted for a registered name. Several instances can coexist.
+    Opened {
+        /// Channel ID for replies.
+        id: u32,
+        /// Name matching a configured listener.
+        name: String,
+    },
+    /// One complete message, after decompression and fragment reassembly.
+    Data {
+        /// Channel ID.
+        id: u32,
+        /// Message payload without the DVC header.
+        data: Vec<u8>,
+    },
+    /// All resources for this channel must be released.
+    Closed {
+        /// Retired channel ID. A later open can reuse this value.
+        id: u32,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    External,
     Echo,
     Display,
     Audio,
+    Playback,
+    LossyPlayback,
     Graphics,
+    #[cfg(feature = "graphics")]
+    Video(VideoChannel),
     Touch,
+}
+
+impl Kind {
+    fn accepts_lossy(self) -> bool {
+        match self {
+            Self::LossyPlayback => true,
+            #[cfg(feature = "graphics")]
+            Self::Video(VideoChannel::Data) => true,
+            _ => false,
+        }
+    }
 }
 
 struct Channel {
     id: u32,
     kind: Kind,
     fragment: Option<Fragment>,
+    decoder: LiteDecoder,
     incoming: Option<TransportProtocol>,
     outgoing: Option<TransportProtocol>,
 }
 
 pub(super) struct DynamicChannels {
     limits: Limits,
-    negotiated: bool,
+    version: u16,
+    compress: bool,
     channels: Vec<Channel>,
+    listeners: Vec<String>,
     display: DisplayControl,
     audio: AudioInput,
+    playback: Option<Audio>,
+    #[cfg(feature = "graphics")]
+    video: Option<Video>,
     touch: Option<TouchInput>,
     display_enabled: bool,
     audio_enabled: bool,
@@ -55,10 +106,15 @@ impl DynamicChannels {
     pub(super) fn new(limits: Limits) -> Self {
         Self {
             limits,
-            negotiated: false,
+            version: 0,
+            compress: false,
             channels: Vec::new(),
+            listeners: Vec::new(),
             display: DisplayControl::new(limits),
             audio: AudioInput::default(),
+            playback: None,
+            #[cfg(feature = "graphics")]
+            video: None,
             touch: None,
             display_enabled: true,
             audio_enabled: false,
@@ -70,16 +126,26 @@ impl DynamicChannels {
     }
 
     pub(super) fn configure(&mut self, config: &ClientConfig) {
+        self.listeners.clone_from(&config.dynamic_channels);
         self.display
             .configure(&config.monitors, config.primary_scale());
         self.display_enabled = config.dynamic_resolution;
         self.audio_enabled = config.audio_input;
+        self.playback = config
+            .audio_output
+            .then(|| Audio::dynamic(self.limits.max_channel_message));
+        self.compress = config.bulk_compression.is_some();
         self.touch = (config.touch_max_contacts != 0 || config.pen_input).then(|| {
             let mut input = TouchInput::new(config.touch_max_contacts);
             input.pen_enabled = config.pen_input;
             input
         });
         self.graphics_enabled = config.graphics_pipeline && cfg!(feature = "graphics");
+        #[cfg(feature = "graphics")]
+        {
+            self.video = (self.graphics_enabled && config.allow_lossy_bitmaps)
+                .then(|| Video::new(config.limits, config.avc_decoder));
+        }
     }
 
     fn channel_id(&self, kind: Kind) -> Option<u32> {
@@ -129,7 +195,7 @@ impl DynamicChannels {
             ));
         }
         if command == 5 {
-            if self.negotiated || selector != 0 || reader.u8()? != 0 {
+            if self.version != 0 || selector != 0 || reader.u8()? != 0 {
                 return Err(Error::Invalid("dynamic channel capabilities"));
             }
             let version = reader.u16_le()?;
@@ -139,13 +205,10 @@ impl DynamicChannels {
                 _ => return Err(Error::Unsupported("dynamic channel version")),
             }
             reader.finish()?;
-            self.negotiated = true;
-            return Ok(vec![control(
-                vec![0x50, 0, version.min(2) as u8, 0],
-                origin,
-            )]);
+            self.version = version;
+            return Ok(vec![control(vec![0x50, 0, version as u8, 0], origin)]);
         }
-        if !self.negotiated {
+        if self.version == 0 {
             return Err(Error::Invalid("dynamic channel before capabilities"));
         }
         let id = variable(&mut reader, selector)?;
@@ -156,28 +219,28 @@ impl DynamicChannels {
             reader.finish()?;
             return Ok(self.close(id));
         }
-        if !matches!(command, 2 | 3) {
+        let compressed = matches!(command, 6 | 7) && self.version == 3;
+        if !matches!(command, 2 | 3) && !compressed {
             return Err(Error::Unsupported("dynamic channel command"));
         }
         let channel = self.channels.iter_mut().find(|channel| channel.id == id);
         let maximum = match channel.as_ref().map(|channel| channel.kind) {
             Some(Kind::Display) => 64 * 1024,
             Some(Kind::Audio) => 256 * 1024 + 1,
-            Some(Kind::Echo | Kind::Graphics | Kind::Touch) | None => {
-                self.limits.max_channel_message
-            }
+            Some(Kind::Playback | Kind::LossyPlayback) => usize::from(u16::MAX) + 4,
+            _ => self.limits.max_channel_message,
         }
         .min(self.limits.max_channel_message);
-        let first = if command == 2 {
+        let first = if matches!(command, 2 | 6) {
             Some(variable(&mut reader, auxiliary)? as usize)
         } else {
             None
         };
         let data = reader.remaining();
-        if first.unwrap_or(data.len()) > maximum {
+        if first.is_some_and(|length| length > maximum) || (!compressed && data.len() > maximum) {
             return Err(Error::Limit("dynamic channel message"));
         }
-        if first.is_some_and(|length| data.is_empty() || length < data.len()) {
+        if first.is_some_and(|length| data.is_empty() || (!compressed && length < data.len())) {
             return Err(Error::Invalid("dynamic channel first fragment"));
         }
         // Some servers send DATA for optional listeners even after CREATE was
@@ -193,46 +256,92 @@ impl DynamicChannels {
                 "fragment migration to lossy dynamic channel",
             ));
         }
+        // MS-RDPEDYC 2.2.3: the length covers the original bytes. Only
+        // compressed PDUs participate in this channel's RDP8-Lite history.
+        let data = if compressed {
+            if first.is_some() && channel.fragment.is_some() {
+                return Err(Error::Invalid("dynamic channel first fragment"));
+            }
+            let remaining = match &channel.fragment {
+                Some(part) => part.length - part.data.len(),
+                None => first.unwrap_or(MAX_STANDALONE_DATA.min(maximum)),
+            };
+            channel.decoder.decode(data, remaining)?
+        } else {
+            Cow::Borrowed(data)
+        };
         let Some(message) = reassemble(&mut channel.fragment, first, data)? else {
             return Ok(Vec::new());
         };
-        match channel.kind {
-            // MS-RDPEECO 3.2.5: reply once with the complete request bytes.
-            Kind::Echo => wrap_for(
-                id,
-                vec![Action::Send(message.into_owned())],
-                maximum,
-                channel.outgoing,
-            ),
-            Kind::Display => wrap_for(
-                id,
-                self.display.receive(&message)?,
-                maximum,
-                channel.outgoing,
-            ),
-            Kind::Audio => wrap_for(id, self.audio.receive(&message)?, maximum, channel.outgoing),
-            Kind::Touch => {
-                let touch = self.touch.as_mut().ok_or(Error::Invalid("touch channel"))?;
-                let actions = touch
-                    .receive(&message)?
-                    .into_iter()
-                    .map(Action::Send)
-                    .collect();
-                wrap_for(id, actions, maximum, channel.outgoing)
+        let actions = match channel.kind {
+            Kind::External => {
+                return Ok(vec![Action::Event(ChannelEvent::DynamicChannel(
+                    DynamicChannelEvent::Data {
+                        id,
+                        data: message.into_owned(),
+                    },
+                ))]);
             }
+            // MS-RDPEECO 3.2.5: reply once with the complete request bytes.
+            Kind::Echo => vec![Action::Send(message.into_owned())],
+            Kind::Display => self.display.receive(&message)?,
+            #[cfg(feature = "graphics")]
+            Kind::Video(kind) => {
+                let received = self
+                    .video
+                    .as_mut()
+                    .ok_or(Error::Invalid("video channel"))?
+                    .receive(kind, &message);
+                let actions = match received {
+                    Ok(actions) => actions,
+                    Err(error) => {
+                        // MS-RDPEVOR 3.1.5.1 ends malformed video communication.
+                        // Other channels continue, including desktop graphics.
+                        let mut actions = self.close(id);
+                        actions.push(Action::Event(ChannelEvent::RequestRejected(error)));
+                        return Ok(actions);
+                    }
+                };
+                // Notifications always travel over Control, even for lost UDP-L data.
+                let control = self
+                    .channel_id(Kind::Video(VideoChannel::Control))
+                    .unwrap_or(id);
+                return self.send(control, actions, maximum);
+            }
+            Kind::Audio => self.audio.receive(&message)?,
+            Kind::Playback | Kind::LossyPlayback => self
+                .playback
+                .as_mut()
+                .ok_or(Error::Invalid("audio playback channel"))?
+                .receive_packet(&message, channel.kind == Kind::LossyPlayback)?,
+            Kind::Touch => self
+                .touch
+                .as_mut()
+                .ok_or(Error::Invalid("touch channel"))?
+                .receive(&message)?
+                .into_iter()
+                .map(Action::Send)
+                .collect(),
             Kind::Graphics => {
                 #[cfg(feature = "graphics")]
-                {
-                    Ok(vec![Action::Event(ChannelEvent::GraphicsData(
-                        message.into_owned(),
-                    ))])
-                }
+                return Ok(vec![Action::Event(ChannelEvent::GraphicsData(
+                    message.into_owned(),
+                ))]);
                 #[cfg(not(feature = "graphics"))]
-                {
-                    Err(Error::Unsupported("graphics feature is disabled"))
-                }
+                return Err(Error::Unsupported("graphics feature is disabled"));
             }
-        }
+        };
+        self.send(id, actions, maximum)
+    }
+
+    fn send(&self, id: u32, actions: Vec<Action>, maximum: usize) -> Result<Vec<Action>> {
+        wrap_for(
+            id,
+            actions,
+            maximum,
+            self.outgoing(id),
+            self.version == 3 && self.compress,
+        )
     }
 
     fn create(
@@ -251,18 +360,43 @@ impl DynamicChannels {
         {
             return Err(Error::Invalid("dynamic channel name"));
         }
+        let listener = self
+            .listeners
+            .iter()
+            .find(|listener| listener.as_bytes() == &name[..name.len() - 1]);
         let kind = match name {
             b"ECHO\0" => Some(Kind::Echo),
             DISPLAY_NAME if self.display_enabled => Some(Kind::Display),
             b"AUDIO_INPUT\0" if self.audio_enabled => Some(Kind::Audio),
+            b"AUDIO_PLAYBACK_DVC\0" if self.playback.is_some() => Some(Kind::Playback),
+            b"AUDIO_PLAYBACK_LOSSY_DVC\0" if self.playback.is_some() => Some(Kind::LossyPlayback),
             GRAPHICS_NAME if self.graphics_enabled => Some(Kind::Graphics),
+            #[cfg(feature = "graphics")]
+            name if self.video.is_some()
+                && let Some(video) = VideoChannel::for_name(name)
+                // MS-RDPEVOR 1.5 depends on an open graphics channel.
+                // MS-RDPEGT 1.5 requires only the underlying DVC transport.
+                && (video == VideoChannel::Geometry || self.channel_id(Kind::Graphics).is_some()) =>
+            {
+                Some(Kind::Video(video))
+            }
             b"Microsoft::Windows::RDS::Input\0" if self.touch.is_some() => Some(Kind::Touch),
+            _ if listener.is_some()
+                && self
+                    .channels
+                    .iter()
+                    .filter(|c| c.kind == Kind::External)
+                    .count()
+                    < 32 =>
+            {
+                Some(Kind::External)
+            }
             _ => None,
         }
-        .filter(|kind| self.channel_id(*kind).is_none())
+        .filter(|kind| *kind == Kind::External || self.channel_id(*kind).is_none())
         // These listeners can send fragmented messages.
         // Declining CREATE still requires a response on its original transport.
-        .filter(|_| origin != Some(TransportProtocol::Lossy));
+        .filter(|kind| origin != Some(TransportProtocol::Lossy) || kind.accepts_lossy());
         let mut response = header_with_id(1, id);
         response
             .extend_from_slice(&(if kind.is_some() { 0 } else { CHANNEL_NOT_FOUND }).to_le_bytes());
@@ -273,11 +407,20 @@ impl DynamicChannels {
                 id,
                 kind,
                 fragment: None,
+                decoder: LiteDecoder::new(),
                 incoming: origin.or(self.default_transport),
                 outgoing: origin.or(self.default_transport),
             });
             match kind {
-                Kind::Echo | Kind::Touch => {}
+                Kind::External => actions.push(Action::Event(ChannelEvent::DynamicChannel(
+                    DynamicChannelEvent::Opened {
+                        id,
+                        name: listener.cloned().ok_or(Error::Invalid("DVC listener"))?,
+                    },
+                ))),
+                Kind::Echo | Kind::Touch | Kind::Playback | Kind::LossyPlayback => {}
+                #[cfg(feature = "graphics")]
+                Kind::Video(_) => {}
                 Kind::Display => self.display.closed(),
                 Kind::Audio => self.audio.close(),
                 Kind::Graphics => {
@@ -296,7 +439,16 @@ impl DynamicChannels {
         let channel = self.channels.swap_remove(index);
         let mut actions = vec![control(header_with_id(4, id), channel.outgoing)];
         match channel.kind {
-            Kind::Echo => {}
+            Kind::External => actions.push(Action::Event(ChannelEvent::DynamicChannel(
+                DynamicChannelEvent::Closed { id },
+            ))),
+            Kind::Echo | Kind::LossyPlayback => {}
+            Kind::Playback => {
+                if let Some(audio) = &mut self.playback {
+                    audio.disconnected();
+                    actions.push(Action::Event(ChannelEvent::Audio(AudioEvent::Close)));
+                }
+            }
             Kind::Display => self.display.closed(),
             Kind::Touch => {
                 if let Some(touch) = &mut self.touch {
@@ -309,10 +461,37 @@ impl DynamicChannels {
             }
             Kind::Graphics => {
                 #[cfg(feature = "graphics")]
-                actions.push(Action::Event(ChannelEvent::GraphicsClosed));
+                {
+                    if let Some(video) = &mut self.video {
+                        actions.extend(video.reset());
+                    }
+                    actions.push(Action::Event(ChannelEvent::GraphicsClosed));
+                }
+            }
+            #[cfg(feature = "graphics")]
+            Kind::Video(_) => {
+                if let Some(video) = &mut self.video {
+                    actions.extend(video.reset());
+                }
             }
         }
         actions
+    }
+
+    pub(super) fn confirm_playback(
+        &mut self,
+        token: AudioToken,
+        elapsed_ms: u32,
+    ) -> Result<Vec<Action>> {
+        let Some(id) = self.channel_id(Kind::Playback) else {
+            return Ok(Vec::new());
+        };
+        let actions = self
+            .playback
+            .as_mut()
+            .ok_or(Error::Invalid("audio playback channel"))?
+            .confirm(token, elapsed_ms)?;
+        self.send(id, actions, self.limits.max_channel_message)
     }
 
     fn outgoing(&self, id: u32) -> Option<TransportProtocol> {
@@ -320,6 +499,32 @@ impl DynamicChannels {
             .iter()
             .find(|channel| channel.id == id)
             .and_then(|channel| channel.outgoing)
+    }
+
+    fn require_external(&self, id: u32) -> Result<()> {
+        if self
+            .channels
+            .iter()
+            .any(|c| c.id == id && c.kind == Kind::External)
+        {
+            Ok(())
+        } else {
+            Err(Error::Invalid("unknown application channel"))
+        }
+    }
+
+    pub(super) fn send_external(&self, id: u32, data: Vec<u8>) -> Result<Vec<Action>> {
+        self.require_external(id)?;
+        self.send(
+            id,
+            vec![Action::Send(data)],
+            self.limits.max_channel_message,
+        )
+    }
+
+    pub(super) fn close_external(&mut self, id: u32) -> Result<Vec<Action>> {
+        self.require_external(id)?;
+        Ok(self.close(id))
     }
 
     pub(super) fn touch_ready(&self) -> bool {
@@ -346,11 +551,10 @@ impl DynamicChannels {
         } else {
             None
         };
-        wrap_for(
+        self.send(
             id,
             data.into_iter().chain(pen).map(Action::Send).collect(),
             self.limits.max_channel_message,
-            self.outgoing(id),
         )
     }
 
@@ -388,7 +592,7 @@ impl DynamicChannels {
     }
 
     fn soft_sync(&mut self, data: &[u8]) -> Result<Vec<Action>> {
-        if !self.negotiated || self.ready.is_empty() {
+        if self.version == 0 || self.ready.is_empty() {
             return Err(Error::Invalid("soft-sync before tunnel creation"));
         }
         let sync = SoftSync::decode(data)?;
@@ -436,6 +640,10 @@ impl DynamicChannels {
         )?)])
     }
 
+    pub(super) fn display_ready(&self) -> bool {
+        self.display.ready()
+    }
+
     pub(super) fn resize(&mut self, width: u16, height: u16) -> Result<Vec<Action>> {
         let actions = self.display.resize(width, height)?;
         self.wrap_display(actions)
@@ -449,12 +657,7 @@ impl DynamicChannels {
     }
     fn wrap_display(&self, actions: Vec<Action>) -> Result<Vec<Action>> {
         match self.channel_id(Kind::Display) {
-            Some(id) => wrap_for(
-                id,
-                actions,
-                self.limits.max_channel_message,
-                self.outgoing(id),
-            ),
+            Some(id) => self.send(id, actions, self.limits.max_channel_message),
             None => Ok(actions),
         }
     }
@@ -463,11 +666,10 @@ impl DynamicChannels {
         let id = self
             .channel_id(Kind::Graphics)
             .ok_or(Error::Unsupported("graphics channel is not open"))?;
-        wrap_for(
+        self.send(
             id,
             vec![Action::Send(data)],
             self.limits.max_channel_message,
-            self.outgoing(id),
         )
     }
     pub(super) fn confirm_capture(
@@ -480,12 +682,7 @@ impl DynamicChannels {
         };
         let actions = self.audio.confirm(generation, available)?;
         let failed = !available && !actions.is_empty();
-        let mut actions = wrap_for(
-            id,
-            actions,
-            self.limits.max_channel_message,
-            self.outgoing(id),
-        )?;
+        let mut actions = self.send(id, actions, self.limits.max_channel_message)?;
         if failed {
             actions.extend(self.close_capture());
         }
@@ -504,30 +701,26 @@ impl DynamicChannels {
         let Some(id) = self.channel_id(Kind::Audio) else {
             return Ok(Vec::new());
         };
-        wrap_for(
-            id,
-            self.audio.samples(generation, samples)?,
-            self.limits.max_channel_message,
-            self.outgoing(id),
-        )
+        let actions = self.audio.samples(generation, samples)?;
+        self.send(id, actions, self.limits.max_channel_message)
     }
 }
 
 fn reassemble<'a>(
     fragment: &mut Option<Fragment>,
     first: Option<usize>,
-    data: &'a [u8],
+    data: Cow<'a, [u8]>,
 ) -> Result<Option<Cow<'a, [u8]>>> {
     if let Some(length) = first {
-        if fragment.is_some() {
+        if fragment.is_some() || data.is_empty() || length < data.len() {
             return Err(Error::Invalid("dynamic channel first fragment"));
         }
         if length == data.len() {
-            return Ok(Some(Cow::Borrowed(data)));
+            return Ok(Some(data));
         }
         *fragment = Some(Fragment {
             length,
-            data: data.to_vec(),
+            data: data.into_owned(),
         });
         return Ok(None);
     }
@@ -535,14 +728,14 @@ fn reassemble<'a>(
         if data.is_empty() || data.len() > current.length - current.data.len() {
             return Err(Error::Invalid("dynamic channel continuation"));
         }
-        current.data.extend_from_slice(data);
+        current.data.extend_from_slice(&data);
         return Ok(if current.data.len() == current.length {
             fragment.take().map(|complete| Cow::Owned(complete.data))
         } else {
             None
         });
     }
-    Ok(Some(Cow::Borrowed(data)))
+    Ok(Some(data))
 }
 
 fn variable(reader: &mut Reader<'_>, selector: u8) -> Result<u32> {
@@ -578,12 +771,24 @@ fn control(data: Vec<u8>, protocol: Option<TransportProtocol>) -> Action {
     }
 }
 
+fn data_block(mut packet: Vec<u8>, bytes: &[u8], compress: bool) -> Vec<u8> {
+    if compress && let Some(encoded) = crate::zgfx::encode_lite(bytes) {
+        packet[0] |= 0x40; // DATA_FIRST / DATA -> DATA_FIRST_COMPRESSED / DATA_COMPRESSED
+        packet.extend_from_slice(&encoded);
+    } else {
+        packet.extend_from_slice(bytes);
+    }
+    packet
+}
+
 fn wrap_for(
     id: u32,
     actions: Vec<Action>,
     maximum: usize,
     protocol: Option<TransportProtocol>,
+    compress: bool,
 ) -> Result<Vec<Action>> {
+    let compress = compress && protocol != Some(TransportProtocol::Lossy);
     let mut output = Vec::new();
     let limit = if protocol == Some(TransportProtocol::Lossy) {
         768
@@ -607,20 +812,15 @@ fn wrap_for(
                 }
                 let mut payloads = Vec::new();
                 if bytes.len() <= capacity.min(MAX_STANDALONE_DATA) {
-                    let mut packet = continuation;
-                    packet.extend(bytes);
-                    payloads.push(packet);
+                    payloads.push(data_block(continuation, &bytes, compress));
                 } else {
                     let mut first = header_with_id(2, id);
                     first[0] |= 2 << 2;
                     first.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                     let initial = bytes.len().min(limit - first.len());
-                    first.extend_from_slice(&bytes[..initial]);
-                    payloads.push(first);
+                    payloads.push(data_block(first, &bytes[..initial], compress));
                     for chunk in bytes[initial..].chunks(capacity) {
-                        let mut packet = continuation.clone();
-                        packet.extend_from_slice(chunk);
-                        payloads.push(packet);
+                        payloads.push(data_block(continuation.clone(), chunk, compress));
                     }
                 }
                 if let Some(protocol) = protocol {
@@ -672,6 +872,177 @@ mod tests {
         packet.extend_from_slice(&1u16.to_le_bytes());
         packet.extend_from_slice(&id.to_le_bytes());
         packet
+    }
+
+    #[test]
+    fn application_dvcs_require_registration_and_keep_duplicate_instances_separate() {
+        let config = ClientConfig {
+            dynamic_channels: vec!["TEST".into()],
+            ..Default::default()
+        };
+        let mut channels = DynamicChannels::new(config.limits);
+        channels.configure(&config);
+        channels.receive(&[0x50, 0, 1, 0]).unwrap();
+        assert!(
+            matches!(channels.receive(b"\x10\x01UNREQUESTED\0").unwrap().as_slice(),
+            [Action::Send(data)] if data[2..] == CHANNEL_NOT_FOUND.to_le_bytes())
+        );
+        for id in [2, 3] {
+            let mut create = header_with_id(1, id);
+            create.extend(b"TEST\0");
+            assert!(matches!(channels.receive(&create).unwrap().as_slice(),
+                [Action::Send(_), Action::Event(ChannelEvent::DynamicChannel(crate::DynamicChannelEvent::Opened{id:got, name}))]
+                if *got == id && name == "TEST"));
+        }
+        assert!(channels.receive(b"\x20\x02\x04ab").unwrap().is_empty());
+        assert!(
+            matches!(channels.receive(b"\x30\x03xyz").unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DynamicChannel(crate::DynamicChannelEvent::Data{id:3,data}))] if data == b"xyz")
+        );
+        assert!(
+            matches!(channels.receive(b"\x30\x02cd").unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DynamicChannel(crate::DynamicChannelEvent::Data{id:2,data}))] if data == b"abcd")
+        );
+        assert!(
+            matches!(channels.send_external(3,b"ok".to_vec()).unwrap().as_slice(),[Action::Send(data)] if data == b"\x30\x03ok")
+        );
+        assert!(
+            matches!(channels.close_external(3).unwrap().as_slice(),[Action::Send(data),Action::Event(ChannelEvent::DynamicChannel(crate::DynamicChannelEvent::Closed{id:3}))] if data == &[0x40,3])
+        );
+        assert!(channels.send_external(3, vec![1]).is_err());
+        channels.receive(b"\x10\x04ECHO\0").unwrap();
+        assert!(channels.send_external(4, vec![1]).is_err());
+    }
+
+    #[test]
+    fn v3_mixes_lite_and_plain_fragments_and_resets_history_on_close() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        let caps = [0x50, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(channels.receive(&caps).unwrap().as_slice(),
+            [Action::Send(reply)] if reply == &caps[..4]));
+        let open = b"\x10\x07ECHO\0";
+        channels.receive(open).unwrap();
+        // 1,596 original bytes. The middle block is outside the RDP8-Lite history.
+        let first = b"\x64\x07\x3c\x06\xe0\x06ABC";
+        assert!(channels.receive(first).unwrap().is_empty());
+        let mut middle = vec![0x30, 7];
+        middle.resize(1592, b'-');
+        assert!(channels.receive(&middle).unwrap().is_empty());
+        // Match distance three, length three, five padding bits.
+        let repeat = [0x70, 7, 0xe0, 0x26, 0x88, 0xc0, 5];
+        let echo = channels.receive(&repeat).unwrap();
+        let [Action::Send(first), Action::Send(last)] = echo.as_slice() else {
+            panic!("expected a fragmented echo");
+        };
+        assert_eq!(&first[..9], b"\x28\x07\x3c\x06\x00\x00ABC");
+        assert!(first[9..first.len() - 1].iter().all(|&b| b == b'-'));
+        assert_eq!(first.last(), Some(&b'A'));
+        assert_eq!(last, b"\x30\x07BC");
+        assert!(matches!(channels.receive(&repeat).unwrap().as_slice(),
+            [Action::Send(reply)] if reply == b"\x30\x07ABC"));
+        channels.receive(&[0x40, 7]).unwrap();
+        channels.receive(open).unwrap();
+        assert!(channels.receive(&repeat).is_err());
+    }
+
+    #[test]
+    fn v3_decodes_the_microsoft_fragmented_sample() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        channels
+            .receive(&[0x50, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        channels.receive(b"\x10\x03ECHO\0").unwrap();
+        // MS-RDPEDYC 4.3.3 and 4.3.4. The second match uses the first segment.
+        let first = [
+            0x64, 3, 0x7b, 0x0c, 0xe0, 0x26, 0x38, 0xc4, 0x3f, 0xf4, 0x74, 1,
+        ];
+        let next = [0x70, 3, 0xe0, 0x26, 0x88, 0x7f, 0xe8, 0xf4, 2];
+        assert!(channels.receive(&first).unwrap().is_empty());
+        assert!(channels.receive(&next).unwrap().is_empty());
+        let echo = channels.receive(b"\x30\x03end").unwrap();
+        assert!(
+            matches!(echo.as_slice(), [Action::Send(a), Action::Send(b), Action::Send(end)]
+            if a[6..].iter().chain(&b[2..]).copied().eq([b'q';3192]) && end == b"\x30\x03end")
+        );
+    }
+
+    #[test]
+    fn negotiated_lite_reduces_repetitive_data_and_round_trips_through_a_peer() {
+        let mut sender = DynamicChannels::new(Limits::default());
+        sender.configure(&ClientConfig {
+            bulk_compression: Some(crate::BulkCompression::Rdp61),
+            ..Default::default()
+        });
+        let mut peer = DynamicChannels::new(Limits::default());
+        for endpoint in [&mut sender, &mut peer] {
+            endpoint
+                .receive(&[0x50, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                .unwrap();
+            endpoint.receive(b"\x10\x07ECHO\0").unwrap();
+        }
+        let mut single = vec![0x30, 7];
+        single.extend(b"ABCD".repeat(100));
+        let response = sender.receive(&single).unwrap();
+        let [Action::Send(compressed)] = response.as_slice() else {
+            panic!("echo")
+        };
+        assert_eq!(&compressed[..4], &[0x70, 7, 0xe0, 0x26]);
+        assert!(compressed.len() < single.len());
+        assert!(matches!(peer.receive(compressed).unwrap().as_slice(),
+            [Action::Send(plain)] if plain == &single));
+        assert!(
+            sender
+                .receive(&[0x64, 7, 0x80, 0x0c, 0xe0, 0x06, 0])
+                .unwrap()
+                .is_empty()
+        );
+        let mut block = vec![0x30, 7];
+        block.resize(1592, 0);
+        assert!(sender.receive(&block).unwrap().is_empty());
+        assert!(sender.receive(&block).unwrap().is_empty());
+        let packets = sender
+            .receive(&[
+                0x30, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ])
+            .unwrap();
+        let mut result = Vec::new();
+        for (index, action) in packets.iter().enumerate() {
+            let Action::Send(packet) = action else {
+                panic!("data")
+            };
+            assert_eq!(packet[0] >> 4, [6, 7, 3][index]);
+            result.extend(peer.receive(packet).unwrap());
+        }
+        assert!(
+            matches!(result.as_slice(), [Action::Send(first), Action::Send(second), Action::Send(last)]
+            if first[6..].iter().chain(&second[2..]).chain(&last[2..]).copied().eq([0;3200]))
+        );
+    }
+
+    #[test]
+    fn lite_rejects_wrong_version_framing_and_expansion_past_original_length() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        let caps = [0x50, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        channels.receive(&caps).unwrap();
+        channels.receive(b"\x10\x07ECHO\0").unwrap();
+        assert!(channels.receive(b"\x70\x07\xe0\x06abc").is_err());
+        let mut channels = DynamicChannels::new(Limits::default());
+        let mut caps = caps;
+        caps[2] = 3;
+        channels.receive(&caps).unwrap();
+        channels.receive(b"\x10\x07ECHO\0").unwrap();
+        assert!(channels.receive(b"\x70\x07\xe0\x04abc").is_err());
+        assert!(
+            channels
+                .receive(b"\x70\x07\xe1\x00\x00\x00\x00\x00\x00")
+                .is_err()
+        );
+        assert!(channels.receive(b"\x20\x07\x04ab").unwrap().is_empty());
+        assert!(channels.receive(b"\x70\x07\xe0\x06abc").is_err());
+        assert!(
+            matches!(channels.receive(b"\x70\x07\xe0\x06cd").unwrap().as_slice(),
+            [Action::Send(reply)] if reply == b"\x30\x07abcd")
+        );
     }
 
     #[test]
@@ -818,6 +1189,7 @@ mod tests {
             vec![Action::Send(vec![9; 3000])],
             4096,
             channels.outgoing(7),
+            false,
         )
         .unwrap();
         assert_eq!(actions.len(), 2);
@@ -877,7 +1249,8 @@ mod tests {
                 7,
                 vec![Action::Send(vec![0; 767])],
                 4096,
-                Some(TransportProtocol::Lossy)
+                Some(TransportProtocol::Lossy),
+                true
             )
             .is_err()
         );
@@ -1091,7 +1464,9 @@ mod tests {
     fn complete_dynamic_messages_use_the_received_bytes_until_dispatch() {
         let payload = b"dynamic payload";
         for first in [None, Some(payload.len())] {
-            let message = reassemble(&mut None, first, payload).unwrap().unwrap();
+            let message = reassemble(&mut None, first, Cow::Borrowed(payload))
+                .unwrap()
+                .unwrap();
             assert_eq!(message.as_ref(), payload);
             assert_eq!(message.as_ptr(), payload.as_ptr());
         }

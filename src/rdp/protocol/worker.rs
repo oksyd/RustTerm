@@ -42,7 +42,9 @@ enum Incoming {
     File(Option<std::result::Result<FileCompleted, tokio::task::JoinError>>),
     Audio(Option<audio::Completion>),
     Capture(Option<audio::Captured>),
+    Device(Option<peripherals::Reply>),
     Drive(Option<rustrdp::DriveCompletion>),
+    Share(Result<crate::rdp::shared_drives::Root>),
     Delivered(Option<std::result::Result<(Delivery, Result<()>), tokio::task::JoinError>>),
 }
 
@@ -57,7 +59,7 @@ pub(super) struct Worker<'a, R> {
     config: RdpConfig,
     events: &'a mpsc::Sender<RdpEvent>,
     presented: &'a mut watch::Receiver<Option<rustrdp::FrameToken>>,
-    session: rustrdp::Session,
+    session: bitmap_cache::CachedSession,
     framed: Framed<R>,
     writer: Writer,
     sidebands: Sidebands,
@@ -66,6 +68,8 @@ pub(super) struct Worker<'a, R> {
     input_order: Arc<tokio::sync::Mutex<()>>,
     last_rejection: Option<(Option<u64>, RdpError)>,
     touch_channel: Option<tokio_util::sync::DropGuard>,
+    display_control_ready: bool,
+    relative_mouse_ready: bool,
     desktop_activity: crate::rdp::keepalive::DesktopActivity,
     activation_deadline: Option<Instant>,
     performance: RdpPerformance,
@@ -111,7 +115,9 @@ struct RemoteOffer {
 }
 pub(super) struct Media {
     capture: Option<audio::Capture>,
+    peripherals: peripherals::Host,
     drives: Option<crate::rdp::shared_drives::SharedDrives>,
+    pending_shares: tokio::task::JoinSet<Result<crate::rdp::shared_drives::Root>>,
     playback: Option<audio::Playback>,
     microphone_enabled: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
@@ -261,6 +267,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 delivered = self.clipboard.deliveries.join_next(), if !self.clipboard.deliveries.is_empty() => Incoming::Delivered(delivered),
                 error = self.writer.errors.recv() => return Err(error.unwrap_or(RdpError::Disconnected)),
                 captured = async { match &mut self.media.capture { Some(device) => device.events.recv().await, None => std::future::pending().await } } => Incoming::Capture(captured),
+                Some(result) = self.media.pending_shares.join_next(), if !self.media.pending_shares.is_empty() => {
+                    Incoming::Share(result.unwrap_or(Err(RdpError::FileUnavailable)))
+                }
+                reply = self.media.peripherals.receive() => Incoming::Device(reply),
                 completion = async { match &mut self.media.drives { Some(device) => device.completions.recv().await, None => std::future::pending().await } } => Incoming::Drive(completion),
                 completed = async {
                     match &mut self.media.playback {
@@ -298,6 +308,9 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 if let Some(at) = *self.input_worker.activity.borrow() {
                     self.desktop_activity.input_at(at);
                 }
+                if self.desktop_activity.gateway_expired(Instant::now()) {
+                    return Err(RdpError::Timeout);
+                }
                 if !self.desktop_activity.poll(
                     Instant::now(),
                     self.session.is_active(),
@@ -324,7 +337,16 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             Incoming::Presented(None) => return Ok(Step::Skip),
             Incoming::Delivered(value) => return self.delivered(value).await,
             Incoming::Capture(value) => return self.captured(value).await,
+            Incoming::Device(reply) => {
+                let reply = if self.media.locked.load(Ordering::Acquire) {
+                    None
+                } else {
+                    reply
+                };
+                self.media.peripherals.apply(reply, &mut self.session)?
+            }
             Incoming::Drive(value) => return self.drive(value).await,
+            Incoming::Share(root) => return self.share_folder(root).await,
             Incoming::Audio(value) => return self.audio_completed(value).await,
             Incoming::File(value) => return self.file_completed(value).await,
             Incoming::Download(value) => return self.download_completed(value).await,

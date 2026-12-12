@@ -35,7 +35,10 @@ pub struct AudioFormat {
 /// discarding the corresponding samples. Tokens from an earlier session must
 /// never be submitted to a new session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AudioToken(u64);
+pub struct AudioToken {
+    sequence: u64,
+    pub(super) dynamic: bool,
+}
 
 /// A complete PCM block, with no operating-system playback side effects.
 #[derive(Debug, PartialEq, Eq)]
@@ -87,7 +90,9 @@ impl Confirmation {
 }
 
 pub(super) struct Audio {
+    playback: bool,
     max_message: usize,
+    dynamic: bool,
     formats: Vec<WaveFormat>,
     decoder: Option<(usize, Decoder)>,
     version: Option<u16>,
@@ -98,8 +103,14 @@ pub(super) struct Audio {
 
 impl Audio {
     pub(super) fn new(max_message: usize) -> Self {
+        Self::with_playback(max_message, true)
+    }
+
+    pub(super) fn with_playback(max_message: usize, playback: bool) -> Self {
         Self {
+            playback,
             max_message,
+            dynamic: false,
             formats: Vec::new(),
             decoder: None,
             version: None,
@@ -109,19 +120,49 @@ impl Audio {
         }
     }
 
+    pub(super) fn dynamic(max_message: usize) -> Self {
+        Self {
+            dynamic: true,
+            ..Self::new(max_message)
+        }
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        *self = Self {
+            next_token: self.next_token,
+            ..Self::dynamic(self.max_message)
+        };
+    }
+
     pub(super) fn receive(&mut self, data: &[u8]) -> Result<Vec<Action>> {
+        self.receive_packet(data, false)
+    }
+
+    pub(super) fn receive_packet(&mut self, data: &[u8], lossy: bool) -> Result<Vec<Action>> {
         if data.len() > self.max_message {
             return Err(Error::Limit("audio message"));
         }
         // SNDWAV has no SNDPROLOG: its first four bytes are zero padding and
         // replace the four samples bytes carried by the preceding SNDWAVINFO.
-        if let Some(wave) = self.wave.take() {
+        // MS-RDPEA 2.1: the unreliable DVC carries samples only. A late
+        // datagram must not consume state belonging to a reliable split WAVE.
+        if lossy && (data.first() != Some(&WAVE2) || self.version != Some(8)) {
+            return Ok(Vec::new());
+        }
+        if !lossy && let Some(wave) = self.wave.take() {
             if data.len() != wave.length || data.get(..4) != Some(&[0; 4]) {
                 return Err(Error::Invalid("audio wave continuation"));
             }
             let mut pcm = data.to_vec();
             pcm[..4].copy_from_slice(&wave.first);
-            return self.samples(wave.format, wave.timestamp, wave.block, pcm);
+            return self.samples(
+                wave.format,
+                Some(Confirmation {
+                    timestamp: wave.timestamp,
+                    block: wave.block,
+                }),
+                pcm,
+            );
         }
         let mut reader = Reader::new(data);
         let kind = reader.u8()?;
@@ -172,7 +213,11 @@ impl Audio {
                 let block = reader.u8()?;
                 reader.skip(7)?; // Padding and the optional audio/video clock.
                 self.validate_samples(format, reader.remaining_len())?;
-                self.samples(format, timestamp, block, reader.remaining().to_vec())
+                self.samples(
+                    format,
+                    (!lossy).then_some(Confirmation { timestamp, block }),
+                    reader.remaining().to_vec(),
+                )
             }
             VOLUME => {
                 let left = reader.u16_le()?;
@@ -218,7 +263,9 @@ impl Audio {
         let mut encoded = Vec::new();
         for _ in 0..count {
             let bytes = reader.remaining();
-            if let Some(format) = WaveFormat::read(&mut reader)? {
+            if let Some(format) = WaveFormat::read(&mut reader)?
+                && self.playback
+            {
                 formats.push(format);
                 encoded.extend_from_slice(&bytes[..bytes.len() - reader.remaining_len()]);
             }
@@ -226,10 +273,10 @@ impl Audio {
         reader.finish()?;
         let version = version.min(8);
         let mut body = Vec::with_capacity(20 + encoded.len());
-        body.extend_from_slice(&3u32.to_le_bytes()); // ALIVE | VOLUME, no pitch.
+        body.extend_from_slice(&(if self.playback { 3u32 } else { 0 }).to_le_bytes()); // ALIVE | VOLUME, no pitch.
         body.extend_from_slice(&u32::MAX.to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(&0u16.to_be_bytes()); // All data uses RDPSND, never UDP.
+        body.extend_from_slice(&0u16.to_be_bytes()); // No separate legacy UDP port.
         body.extend_from_slice(&(formats.len() as u16).to_le_bytes());
         body.push(0);
         body.extend_from_slice(&version.to_le_bytes());
@@ -248,7 +295,7 @@ impl Audio {
         if version >= 6 {
             actions.push(Action::Send(pdu(QUALITY, &[2, 0, 0, 0])));
         }
-        if self.formats.is_empty() {
+        if self.playback && self.formats.is_empty() {
             actions.push(Action::Event(ChannelEvent::RequestRejected(
                 Error::Unsupported("audio format"),
             )));
@@ -272,12 +319,11 @@ impl Audio {
     fn samples(
         &mut self,
         index: usize,
-        timestamp: u16,
-        block: u8,
+        confirmation: Option<Confirmation>,
         data: Vec<u8>,
     ) -> Result<Vec<Action>> {
         self.validate_samples(index, data.len())?;
-        if self.pending.len() >= MAX_PENDING {
+        if confirmation.is_some() && self.pending.len() >= MAX_PENDING {
             return Err(Error::Backpressure);
         }
         let format = self.formats[index];
@@ -288,19 +334,26 @@ impl Audio {
                 // Discard decoder history, acknowledge the skipped block so the
                 // server can continue, and surface a nonfatal channel warning.
                 self.decoder = None;
-                return Ok(vec![
-                    Confirmation { timestamp, block }.action(0),
-                    Action::Event(ChannelEvent::RequestRejected(error)),
-                ]);
+                let mut actions = Vec::new();
+                if let Some(confirmation) = confirmation {
+                    actions.push(confirmation.action(0));
+                }
+                actions.push(Action::Event(ChannelEvent::RequestRejected(error)));
+                return Ok(actions);
             }
         };
         self.next_token = self
             .next_token
             .checked_add(1)
             .ok_or(Error::Limit("audio sequence"))?;
-        let token = AudioToken(self.next_token);
-        self.pending
-            .insert(token, Confirmation { timestamp, block });
+        let token = AudioToken {
+            sequence: self.next_token,
+            dynamic: self.dynamic,
+        };
+        // MS-RDPEA 2.2.3.8: no Wave Confirm on unreliable UDP.
+        if let Some(confirmation) = confirmation {
+            self.pending.insert(token, confirmation);
+        }
         // A transport packet may end part-way through an AAC frame. The bytes
         // are now owned by the bounded decoder buffer and can be acknowledged.
         if data.is_empty() {
@@ -386,6 +439,118 @@ mod tests {
         body.extend_from_slice(&12345u32.to_le_bytes());
         body.extend_from_slice(samples);
         pdu(WAVE2, &body)
+    }
+
+    #[test]
+    fn peripheral_channel_pairs_rdpsnd_without_enabling_playback() {
+        use crate::{Channel, ClientConfig, channels::Channels};
+        let config = ClientConfig {
+            audio_output: false,
+            peripherals: vec![crate::Peripheral::SmartCard],
+            ..Default::default()
+        };
+        let mut channels = Channels::new(
+            &[Channel {
+                id: 1004,
+                name: "rdpsnd".into(),
+            }],
+            &config,
+            1600,
+        )
+        .unwrap();
+        let offer = formats(&[format(1, 2, 48000)]);
+        let events = channels
+            .receive_parts(1004, offer.len(), 3, &offer)
+            .unwrap();
+        assert!(matches!(&events[0],ChannelEvent::Send{data,..} if data[26..28]==[0,0]));
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, ChannelEvent::Send { .. }))
+        );
+    }
+
+    #[test]
+    fn playback_dvcs_share_formats_but_only_confirm_reliable_waves() {
+        use crate::multitransport::TransportProtocol::Lossy;
+        use crate::{Channel, ClientConfig, channels::Channels};
+        let config = ClientConfig {
+            audio_output: true,
+            ..Default::default()
+        };
+        let mut channels = Channels::new(
+            &[
+                Channel {
+                    id: 1004,
+                    name: "drdynvc".into(),
+                },
+                Channel {
+                    id: 1005,
+                    name: "rdpsnd".into(),
+                },
+            ],
+            &config,
+            1600,
+        )
+        .unwrap();
+        let receive = |channels: &mut Channels, bytes: &[u8]| {
+            channels.receive_parts(1004, bytes.len(), 3, bytes).unwrap()
+        };
+        receive(&mut channels, &[0x50, 0, 1, 0]);
+        for open in [
+            b"\x10\x03AUDIO_PLAYBACK_DVC\0".as_slice(),
+            b"\x10\x04AUDIO_PLAYBACK_LOSSY_DVC\0",
+        ] {
+            assert!(
+                matches!(receive(&mut channels,open).as_slice(),[ChannelEvent::Send {data,..}] if data[10..] == [0;4])
+            );
+        }
+        channels.tunnel_ready(Lossy, true).unwrap();
+        let mut sync = vec![0x80, 0, 18, 0, 0, 0, 3, 0, 1, 0];
+        sync.extend(Lossy.tunnel_type().to_le_bytes());
+        sync.extend([1, 0, 4, 0, 0, 0]);
+        receive(&mut channels, &sync);
+        let packet = |id, data: Vec<u8>| [vec![0x30, id], data].concat();
+        let wave = |id, block| packet(id, wave2(0, 12, block, &[1, 2, 3, 4]));
+        assert!(
+            channels
+                .receive_tunnel(Lossy, &wave(4, 0))
+                .unwrap()
+                .is_empty()
+        );
+        let negotiate = packet(3, formats(&[format(1, 2, 48000)]));
+        let actions = receive(&mut channels, &negotiate);
+        assert!(
+            matches!(&actions[..], [ChannelEvent::Send{data,..},ChannelEvent::Send{..}] if data[8..11] == [0x30,3,FORMATS])
+        );
+        let play = |channels: &mut Channels, id, n| {
+            let events = if id == 4 {
+                channels.receive_tunnel(Lossy, &wave(id, n)).unwrap()
+            } else {
+                receive(channels, &wave(id, n))
+            };
+            let [ChannelEvent::Audio(AudioEvent::Samples(samples))] = events.as_slice() else {
+                panic!("audio samples")
+            };
+            assert_eq!(samples.data, [1, 2, 3, 4]);
+            samples.token
+        };
+        let reliable = play(&mut channels, 3, 1);
+        let lossy = play(&mut channels, 4, 2);
+        assert!(channels.confirm_audio(lossy, 1).unwrap().is_empty());
+        assert!(
+            matches!(channels.confirm_audio(reliable, 7).unwrap().as_slice(),
+            [ChannelEvent::Send{channel_id:1004,data}] if data[8..] == [0x30,3,5,0,4,0,19,0,1,0])
+        );
+        let stale = play(&mut channels, 3, 3);
+        receive(&mut channels, &[0x40, 3]);
+        assert!(channels.confirm_audio(stale, 1).unwrap().is_empty());
+        assert!(
+            channels
+                .receive_tunnel(Lossy, &wave(4, 4))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

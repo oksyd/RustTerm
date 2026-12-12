@@ -11,6 +11,18 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         let mut outputs = std::collections::VecDeque::from(outputs);
         while let Some(output) = outputs.pop_front() {
             match output {
+                Event::ServerMonitorLayout(layout) => {
+                    self.events
+                        .send(RdpEvent::ServerMonitorLayout(layout))
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
+                Event::KeyboardIme(ime) => {
+                    self.events
+                        .send(RdpEvent::KeyboardIme(ime))
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
                 Event::KeyboardIndicators(locks) => {
                     self.events
                         .send(RdpEvent::KeyboardIndicators(locks))
@@ -66,6 +78,42 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }
                 Event::Capture(rustrdp::CaptureEvent::Close) => {
                     self.media.capture = None;
+                }
+                Event::Drives(state) => {
+                    self.media.peripherals.reset(state.generation);
+                    if !state.hotplug {
+                        self.media.pending_shares = tokio::task::JoinSet::new();
+                    }
+                    let folders = self
+                        .media
+                        .drives
+                        .as_mut()
+                        .map(|drives| drives.synchronize(&state))
+                        .unwrap_or_default();
+                    if folders.is_empty() {
+                        self.media.drives = None;
+                    }
+                    self.events
+                        .send(RdpEvent::SharedFolders {
+                            enabled: state.hotplug,
+                            folders,
+                        })
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
+                Event::DynamicChannel(event) => {
+                    if self.media.locked.load(Ordering::Acquire) {
+                        outputs.extend(self.media.peripherals.cancel(&mut self.session)?);
+                    }
+                    outputs.extend(self.media.peripherals.channel(event, &mut self.session)?);
+                }
+                Event::DriveRequest(request) if rustrdp::Peripheral::owns(request.device_id) => {
+                    if self.media.locked.load(Ordering::Acquire) {
+                        outputs.extend(self.media.peripherals.cancel(&mut self.session)?);
+                    }
+                    if let Some(error) = self.media.peripherals.submit(request) {
+                        outputs.extend(self.session.complete_drive(error)?);
+                    }
                 }
                 Event::DriveRequest(request) => {
                     if let Some(device) = &self.media.drives {

@@ -18,7 +18,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         let RedirectionState {
             display_updates,
             pointer,
-            cache_directory,
+            directories,
             presentation,
             audio_muted,
             microphone_enabled,
@@ -28,12 +28,15 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         } = redirection;
         let startup::Ready {
             config,
+            gateway_idle,
             mut session,
+            bitmap_cache,
             mut framed,
             sidebands,
             startup_tunnels,
             mut last_rejection,
             startup_audio,
+            peripherals,
             startup_events,
             frame_snapshot,
             completed_frame,
@@ -61,11 +64,12 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         };
         let activation_deadline = None;
         let desktop_activity =
-            crate::rdp::keepalive::DesktopActivity::new(config.prevent_idle, Instant::now());
+            crate::rdp::keepalive::DesktopActivity::new(config.prevent_idle, Instant::now())
+                .with_gateway_timeout(gateway_idle, Instant::now());
         let clipboard_request: Option<ClipboardRequest> = None;
         let queued_paste: Option<CancellationToken> = None;
         let files = Transfers::new();
-        let downloads = Downloads::new(cache_directory);
+        let downloads = Downloads::new(directories.cache);
         let download_deadline = None;
         let progress = BTreeMap::new();
         let progress_deadline = None;
@@ -98,6 +102,20 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             .await
             .map_err(|_| RdpError::Disconnected)?;
         let mut initial_outputs = std::collections::VecDeque::new();
+        let relative_mouse_ready = session.info().relative_mouse();
+        if relative_mouse_ready {
+            events
+                .send(RdpEvent::RelativeMouseReady(true))
+                .await
+                .map_err(|_| RdpError::Disconnected)?;
+        }
+        let display_control_ready = session.display_control_ready();
+        if display_control_ready {
+            events
+                .send(RdpEvent::DisplayControlReady(true))
+                .await
+                .map_err(|_| RdpError::Disconnected)?;
+        }
         let acknowledgements = session.acknowledge_all_graphics_output()?;
         performance.acknowledged_frames += acknowledgements.len() as u64;
         initial_outputs.extend(acknowledgements);
@@ -107,6 +125,15 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         initial_outputs.extend(startup_events);
         for event in startup_audio {
             initial_outputs.extend(handle_audio(event, &mut playback, &mut session)?);
+        }
+        for &device in &peripherals.unavailable {
+            notify_rejection(
+                RdpError::DeviceUnavailable(device),
+                None,
+                events,
+                &mut last_rejection,
+            )
+            .await?;
         }
         if config.audio_output && playback.is_none() {
             notify_rejection(
@@ -128,7 +155,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             config,
             events,
             presented,
-            session,
+            session: bitmap_cache::CachedSession::new(session, bitmap_cache),
             framed,
             writer,
             sidebands,
@@ -137,6 +164,8 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             input_order,
             last_rejection,
             touch_channel: None,
+            display_control_ready,
+            relative_mouse_ready,
             desktop_activity,
             activation_deadline,
             performance,
@@ -171,7 +200,9 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             },
             media: Media {
                 capture,
+                peripherals,
                 drives,
+                pending_shares: tokio::task::JoinSet::new(),
                 playback,
                 microphone_enabled,
                 locked,

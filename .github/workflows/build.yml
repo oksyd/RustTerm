@@ -139,7 +139,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential dpkg-dev xz-utils cmake ninja-build nasm pkg-config zsh lrzsz libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-dpms0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xinput-dev libxcb-xkb-dev libasound2-dev libssl-dev
+          sudo apt-get install --no-install-recommends -y build-essential dpkg-dev xz-utils cmake ninja-build nasm pkg-config zsh lrzsz gstreamer1.0-plugins-base libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-dpms0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xinput-dev libxcb-xkb-dev libasound2-dev libssl-dev
       - name: Check Rust formatting
         shell: bash
         run: |
@@ -169,9 +169,10 @@ jobs:
           cargo test --manifest-path crates/rustrdp/Cargo.toml --target-dir target --all-features
           cargo test --locked --lib -- rdp:: update:: config_sync:: config:: connection_probe:: i18n:: terminal:: \
             session::actor:: session::local:: session::ssh:: session::zmodem:: session::sftp:: windows_filename:: database:: docker:: pve::
+          cargo test --locked --lib -- rdp::video::linux::tests::gstreamer_ --ignored
           cargo test --locked --lib --test pty zmodem_lrzsz_ -- --ignored
           cargo test --locked --bin rustterm -- app::forms::settings::sync:: app::forms::profile::managed_keys:: app::workspace::git_sync:: app::workspace::tab_windows:: app::workspace::chrome::tab_drag:: detached_ app::input_capture:: app::rdp_view:: app::terminal_view:: app::local_picker:: app::file_transfer:: \
-            app::forms::profile::ssh:: app::workspace::palette::shortcut_tests app::workspace::ports:: app::database_view:: app::pve_view:: app::pve_console:: app::forms::profile::pve::
+            app::forms::profile::ssh:: app::forms::profile::rdp:: app::workspace::palette::shortcut_tests app::workspace::ports:: app::database_view:: app::pve_view:: app::pve_console:: app::forms::profile::pve::
           cargo test --locked --test startup --test ssh --test ssh_tunnel --test database --test docker
           python3 -m unittest discover -s src/update/installer -p test_install.py
           tools/release/package-linux.sh --release
@@ -204,7 +205,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Desktop UI tests failed' }
           cargo test --locked --bin rustterm -- app::rdp_view::file_clipboard::export::windows::ole::tests:: --ignored --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Windows clipboard paste tests failed' }
-          cargo test --locked --lib -- update:: config_sync:: config::sync:: config::managed_keys:: config::credential_process::tests config::ssh::openssh:: config::rdp::tests:: config::window_placement:: connection_probe:: i18n:: database:: pve:: rdp::audio:: rdp::monitors:: rdp::video:: local_monitor_selection_drives_session_geometry reconnect_ticket_is_returned_only digitizer_frames_and_release_barriers rdp::downloads:: rdp::files:: rdp::file_transfer:: terminal_paste_preserves_shift_for_local_and_remote_clipboards remote_file_stream_requests_only clipboard_range_error_displays session::sftp:: windows_filename:: session::zmodem:: zmodem_
+          cargo test --locked --lib -- update:: config_sync:: config::sync:: config::managed_keys:: config::credential_process::tests config::ssh::openssh:: config::rdp::tests:: config::window_placement:: connection_probe:: i18n:: database:: pve:: rdp::audio:: rdp::monitors:: rdp::video:: rdp::shared_drives:: rdp::peripherals:: rdp::gateway:: rdp::handoff:: rdp::protocol::bitmap_cache:: rdp::protocol::licensing:: time_zone_is_only_disclosed local_monitor_selection_drives_session_geometry reconnect_ticket_is_returned_only digitizer_frames_and_release_barriers rdp::downloads:: rdp::files:: rdp::file_transfer:: terminal_paste_preserves_shift_for_local_and_remote_clipboards remote_file_stream_requests_only clipboard_range_error_displays session::sftp:: windows_filename:: session::zmodem:: zmodem_
           if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }
           cargo test --locked --test ssh_tunnel --test database
           if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed' }

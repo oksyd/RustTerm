@@ -45,6 +45,10 @@ rdp-confirm-the-server-certificate-to-continue = 确认服务器证书后继续�
 rdp-connection = 连接
 
 rdp-remote-keyboard-locks = 远程键盘锁定状态
+rdp-redirect-time-zone = 与远程桌面共享本机时区
+rdp-remote-ime = 远程输入法
+rdp-ime-native = 本地语言模式
+rdp-ime-alphanumeric = 字母数字模式
 rdp-keyboard-locks-off = 全部关闭
 
 rdp-network-keepalive-seconds = 网络保活（秒，0 关闭）
@@ -300,6 +304,9 @@ rdp-send-clipboard = 发送剪贴板
 rdp-send-ctrl-alt-del = 发送 Ctrl+Alt+Del
 
 rdp-send-files = 发送文件或文件夹…
+rdp-session-folders = 共享文件夹
+rdp-share-session-folder = 临时共享文件夹（只读）…
+rdp-stop-sharing = 停止共享 { $name }
 
 rdp-sent-file-count = { $files } 个文件 · 已发送 { $size }
 
@@ -441,7 +448,13 @@ rdp-display-current = 远程 { $width } × { $height } · 本地缩放 { $scale 
 
 rdp-display-waiting = 已请求调整分辨率 · 等待服务端
 
+rdp-relative-mouse = 相对鼠标模式
+rdp-relative-mouse-help = 点击远程桌面捕获鼠标，按 Ctrl+Alt 释放。
+rdp-relative-mouse-failed = 无法捕获鼠标，已关闭相对鼠标模式。
 rdp-display-dynamic-help = 请求远程分辨率匹配当前窗口，需要服务端支持显示控制。
+rdp-display-monitors-help = 使用连接中选定的显示器，默认使用全部本机显示器。连接期间自动跟随显示器变化。
+rdp-display-virtual-help = 恢复此连接保存的虚拟显示器布局。
+rdp-display-layout-declined = 远程桌面未应用此显示器布局，会话仍保持连接。
 
 rdp-clipboard-send-direction = 本地 → 远程
 
@@ -529,6 +542,45 @@ rdp-local-monitors-help = 按顺序选择相邻显示器，首先选中的为远
 
 rdp-primary-display = 主屏
 
-rdp-local-monitors-unavailable = 所选显示器不可用，或远程桌面的分辨率已变化。请检查显示器选择并重新连接。
+rdp-local-monitors-unavailable = 所选显示器不可用，或远程桌面的分辨率已变化。请检查显示器或切换为跟随窗口。
 
 rdp-local-monitors-wayland-help = 在副屏全屏时，按 Ctrl+Alt+Break 可返回工作区。
+
+rdp-gateway = RD 网关（主机或主机:端口）
+
+rdp-broker-targets = 信任的 RDS 主机（用逗号分隔）
+
+rdp-gateway-help = 网关通过 HTTPS 使用远程桌面账号和密码。请只填写允许接收这些凭据的 RDS 会话主机。
+
+rdp-gateway-invalid = 请输入不含路径的 HTTPS 网关，并关闭 SSH 隧道和 VPN。
+
+rdp-broker-invalid = 最多输入 64 个主机名或 IP 地址，不能包含端口或通配符。
+
+rdp-persistent-bitmap-cache = 在本机加密保存图像缓存供重连使用
+
+rdp-camera = 共享摄像头
+rdp-camera-source = 摄像头
+rdp-camera-default = 默认设备
+rdp-camera-invalid = 摄像头标识无效，请重新选择设备。
+rdp-camera-missing = 已选摄像头不可用，不会自动切换到其他摄像头。
+rdp-camera-empty = 未找到可用的摄像头，请检查设备及访问权限。
+rdp-license-store = 无法读取本机 RDS 许可证，请检查系统凭据库和本地状态目录权限。
+rdp-license-write = 本次 RDS 许可证已生效，但未能保存到本机。请检查磁盘空间和目录权限。
+
+rdp-printer = 共享默认打印机
+
+rdp-smart-card = 共享智能卡读卡器
+
+rdp-webauthn = 允许使用 Windows Hello 和通行密钥（WebAuthn）
+
+rdp-usb-device = USB 设备（VID:PID）
+
+rdp-serial-port = 串口
+
+rdp-usb-invalid = 请输入一组 USB 厂商和产品 ID，例如 1234:abcd。
+
+rdp-serial-invalid = 请输入 COM 端口，或 ttyUSB、ttyACM、ttyS 设备的完整路径。
+
+rdp-devices-help = 留空即关闭。远程会话可控制共享设备，USB 仅支持唯一匹配的厂商专用设备，可能被独占。锁屏后需重新连接才能再次共享。串口可填 COM3 或 /dev/ttyUSB0。
+
+rdp-device-unavailable = 本地设备不可用，请检查设备及访问权限

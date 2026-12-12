@@ -98,6 +98,7 @@ impl InputWorker {
                                 | RdpCommand::SynchronizeKeyboard(_)
                                 | RdpCommand::PasteRemote(_)
                                 | RdpCommand::Unicode(_)
+                                | RdpCommand::RelativeMouse(_)
                                 | RdpCommand::Pointer { .. }
                                 | RdpCommand::MouseButton { .. }
                                 | RdpCommand::Wheel { .. }
@@ -223,7 +224,7 @@ pub(super) fn session_from_fixture(bytes: &[u8]) -> (rustrdp::Session, &[u8]) {
 
 #[cfg(test)]
 pub(super) fn fixture_with_clipboard(
-    mut bytes: &[u8],
+    bytes: &[u8],
     clipboard_files: bool,
 ) -> (rustrdp::Session, &[u8]) {
     let config = rustrdp::ClientConfig {
@@ -238,6 +239,14 @@ pub(super) fn fixture_with_clipboard(
         frame_acknowledgements: std::num::NonZeroU32::new(3),
         ..rustrdp::ClientConfig::default()
     };
+    fixture_with_config(bytes, config)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_with_config(
+    mut bytes: &[u8],
+    config: rustrdp::ClientConfig,
+) -> (rustrdp::Session, &[u8]) {
     let mut connector = rustrdp::Connector::new(config, rustrdp::SecurityProtocol::Hybrid)
         .unwrap()
         .with_pointer_composition(false);

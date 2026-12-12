@@ -45,6 +45,10 @@ rdp-confirm-the-server-certificate-to-continue = Confirm the server certificate 
 rdp-connection = Connection
 
 rdp-remote-keyboard-locks = Remote lock keys
+rdp-redirect-time-zone = Share local time zone with the remote desktop
+rdp-remote-ime = Remote input method
+rdp-ime-native = Native
+rdp-ime-alphanumeric = Alphanumeric
 rdp-keyboard-locks-off = All off
 
 rdp-network-keepalive-seconds = Network keepalive (s, 0 = off)
@@ -308,6 +312,9 @@ rdp-send-clipboard = Send clipboard
 rdp-send-ctrl-alt-del = Send Ctrl+Alt+Del
 
 rdp-send-files = Send files or folders…
+rdp-session-folders = Shared folders
+rdp-share-session-folder = Share read-only for this session…
+rdp-stop-sharing = Stop sharing { $name }
 
 rdp-sent-file-count =
     { $files ->
@@ -453,7 +460,13 @@ rdp-display-current = Remote { $width } × { $height } · Local scale { $scale }
 
 rdp-display-waiting = Resize requested · Waiting for server
 
+rdp-relative-mouse = Relative mouse mode
+rdp-relative-mouse-help = Click the remote desktop to capture the mouse. Press Ctrl+Alt to release.
+rdp-relative-mouse-failed = Mouse capture unavailable. Relative mouse mode turned off.
 rdp-display-dynamic-help = Request a remote resolution matching this pane. The server must support Display Control.
+rdp-display-monitors-help = Use the displays selected in this connection, or all attached displays by default. Follow changes while connected.
+rdp-display-virtual-help = Restore the virtual monitor layout saved in this connection.
+rdp-display-layout-declined = The remote desktop did not apply this display layout. Your session is still connected.
 
 rdp-clipboard-send-direction = Local → Remote
 
@@ -541,6 +554,45 @@ rdp-local-monitors-help = Choose adjacent displays in order. The first selected 
 
 rdp-primary-display = Primary
 
-rdp-local-monitors-unavailable = Selected displays are unavailable or the remote desktop size changed. Check the display selection and reconnect.
+rdp-local-monitors-unavailable = Selected displays are unavailable or the remote desktop size changed. Check your displays or switch to following the window.
 
 rdp-local-monitors-wayland-help = On a secondary fullscreen display, press Ctrl+Alt+Break to return to the workspace.
+
+rdp-gateway = RD Gateway (host or host:port)
+
+rdp-broker-targets = Trusted RDS hosts (comma-separated)
+
+rdp-gateway-help = The gateway uses your desktop credentials over HTTPS. Only list session hosts you trust to receive them.
+
+rdp-gateway-invalid = Enter a valid HTTPS gateway without a path and disable SSH and VPN tunnels.
+
+rdp-broker-invalid = Enter up to 64 host names or IP addresses without ports or wildcards.
+
+rdp-persistent-bitmap-cache = Reuse encrypted graphics cache on this computer
+
+rdp-camera = Share a camera
+rdp-camera-source = Camera
+rdp-camera-default = Default device
+rdp-camera-invalid = Invalid camera identifier. Select the device again.
+rdp-camera-missing = The selected camera is unavailable. No other camera will be shared.
+rdp-camera-empty = No cameras found. Check the device and access permissions.
+rdp-license-store = Cannot open the local RDS license store. Check the system credential vault and state directory permissions.
+rdp-license-write = The RDS license was accepted but could not be saved locally. Check free space and directory permissions.
+
+rdp-printer = Share the default printer
+
+rdp-smart-card = Share smart card readers
+
+rdp-webauthn = Allow Windows Hello and passkeys (WebAuthn)
+
+rdp-usb-device = USB device (VID:PID)
+
+rdp-serial-port = Serial port
+
+rdp-usb-invalid = Enter one USB vendor and product ID, such as 1234:abcd.
+
+rdp-serial-invalid = Enter a COM port or a local ttyUSB, ttyACM or ttyS device path.
+
+rdp-devices-help = Leave blank to disable. A remote session can control shared devices. USB requires a unique vendor-specific device and may interrupt local use. Reconnect after unlocking to share devices again. Serial port examples include COM3 and /dev/ttyUSB0.
+
+rdp-device-unavailable = Local device unavailable. Check the device and access permissions.

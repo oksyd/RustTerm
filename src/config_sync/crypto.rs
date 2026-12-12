@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 const NONCE_BYTES: usize = 24;
 const RECOVERY_PREFIX: &str = "rt1-";
 
-pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     rustls::crypto::ring::default_provider()
         .secure_random

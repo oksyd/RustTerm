@@ -95,8 +95,23 @@ pub(super) fn update(data: &[u8], limits: Limits) -> Result<Vec<Bitmap<'_>>> {
         if decoded_size > limits.max_bitmap_bytes {
             return Err(Error::Limit("bitmap update size"));
         }
+        let mut block = Encoded::read(input.take(length)?, width, height, depth, flags)?;
+        block.left = left;
+        block.top = top;
+        block.visible_width = right - left + 1;
+        block.visible_height = bottom - top + 1;
+        encoded.push(block);
+    }
+    if !input.is_empty() {
+        return Err(Error::Invalid("trailing bitmap update data"));
+    }
+    encoded.into_iter().map(Encoded::decode).collect()
+}
+
+impl<'a> Encoded<'a> {
+    fn read(bytes: &'a [u8], width: usize, height: usize, depth: u16, flags: u16) -> Result<Self> {
         let compressed = flags & 1 != 0;
-        let mut payload = Reader::new(input.take(length)?);
+        let mut payload = Reader::new(bytes);
         if compressed && flags & 0x0400 == 0 {
             let first_row = payload.u16_le()?;
             let body_size = usize::from(payload.u16_le()?);
@@ -116,25 +131,20 @@ pub(super) fn update(data: &[u8], limits: Limits) -> Result<Vec<Bitmap<'_>>> {
             }
             Some(stride)
         };
-        encoded.push(Encoded {
-            left,
-            top,
-            visible_width: right - left + 1,
-            visible_height: bottom - top + 1,
+
+        Ok(Self {
+            left: 0,
+            top: 0,
+            visible_width: width,
+            visible_height: height,
             width,
             height,
             depth,
             raw_stride,
             data,
-        });
+        })
     }
-    if !input.is_empty() {
-        return Err(Error::Invalid("trailing bitmap update data"));
-    }
-    encoded.into_iter().map(Encoded::decode).collect()
-}
 
-impl<'a> Encoded<'a> {
     fn decode(self) -> Result<Bitmap<'a>> {
         let pixels = if let Some(stride) = self.raw_stride {
             Pixels::Raw {
@@ -160,6 +170,16 @@ impl<'a> Encoded<'a> {
             pixels,
         })
     }
+}
+
+pub(super) fn cache_entry(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    depth: u16,
+    flags: u16,
+) -> Result<Bitmap<'_>> {
+    Encoded::read(bytes, width, height, depth, flags)?.decode()
 }
 
 impl Bitmap<'_> {

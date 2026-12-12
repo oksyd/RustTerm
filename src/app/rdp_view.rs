@@ -29,6 +29,7 @@ mod clipboard;
 mod connection;
 mod control;
 mod cursor;
+mod displays;
 mod file_clipboard;
 mod fullscreen;
 mod input;
@@ -37,6 +38,7 @@ mod menu;
 #[cfg(target_os = "linux")]
 mod monitor_windows;
 mod performance;
+mod relative;
 mod remote_app;
 mod remote_files;
 mod render;
@@ -216,7 +218,8 @@ pub struct RdpView {
     toolbar_position: fullscreen::ToolbarPosition,
     toolbar_focus: fullscreen::ToolbarFocus,
     fullscreen: bool,
-    #[cfg(any(windows, target_os = "linux"))]
+    displays: displays::LiveDisplays,
+    shares: menu::SessionShares,
     physical_layout: Option<Arc<rustterm::rdp::monitors::PhysicalLayout>>,
     #[cfg(target_os = "linux")]
     monitor_windows: Option<monitor_windows::Presentation>,
@@ -242,6 +245,7 @@ pub struct RdpView {
     reconnect_policy: ReconnectPolicy,
     reconnect_ticket: Option<rustterm::rdp::RdpReconnectTicket>,
     control: control::KeyboardControl,
+    relative: relative::RelativeInput,
     keyboard: keyboard::KeyboardState,
     capture_task: Option<Task<()>>,
     release_gesture: super::input_capture::release_gesture::ReleaseGesture,
@@ -357,7 +361,8 @@ impl RdpView {
             toolbar_position: fullscreen::ToolbarPosition::default(),
             toolbar_focus: fullscreen::ToolbarFocus::new(cx),
             fullscreen: false,
-            #[cfg(any(windows, target_os = "linux"))]
+            displays: Default::default(),
+            shares: Default::default(),
             physical_layout: None,
             #[cfg(target_os = "linux")]
             monitor_windows: None,
@@ -382,6 +387,7 @@ impl RdpView {
             reconnect_policy: ReconnectPolicy::Manual,
             reconnect_ticket: launch.reconnect,
             control: control::KeyboardControl::Released,
+            relative: Default::default(),
             keyboard: Default::default(),
             capture_task: None,
             release_gesture: super::input_capture::release_gesture::ReleaseGesture::default(),
@@ -543,6 +549,7 @@ impl RdpView {
                         }
                         this.invalidate_frame_acknowledgements();
                         this.sync_display_updates();
+                        this.sync_monitor_watch(cx);
                         // Repaint the retained desktop on restore even if the
                         // server is waiting for outstanding frame ACKs.
                         if visible && this.surface_visible() {
@@ -602,6 +609,7 @@ impl RdpView {
             self.connect_after_layout(secret, ssh, window, cx);
         }
         self.sync_display_updates();
+        self.sync_monitor_watch(cx);
         self.request_resize(cx);
         cx.notify();
     }
@@ -752,6 +760,7 @@ impl RdpView {
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
+            self.sync_monitor_watch(cx);
             self.sync_display_updates();
             if self.config.mute_audio_in_background {
                 self.sync_audio_mute(cx);
@@ -776,6 +785,7 @@ impl RdpView {
 
     pub fn set_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
         self.sync_display_updates();
+        self.sync_monitor_watch(cx);
         self.notify_application_lock(locked, cx);
         self.send(RdpCommand::SetLocked(locked), cx);
         if locked {
@@ -969,6 +979,8 @@ impl RdpView {
     }
 
     fn disconnect(&mut self) {
+        self.displays = Default::default();
+        self.shares = Default::default();
         #[cfg(target_os = "linux")]
         self.clear_monitor_windows();
         self.reconnect_ticket = None;
@@ -1054,7 +1066,8 @@ impl RdpView {
         // still waiting in the debounce timer.
         self.resize_task = None;
         if self.zoom != Zoom::Dynamic
-            || !self.config.supports_window_resize()
+            || !self.follows_window()
+            || self.displays.switching()
             || self.state != State::Connected
             || !self.visible
             || self.window_state.is_locked()

@@ -491,3 +491,32 @@ fn failed_restore_rolls_back_only_the_newly_staged_secrets() {
     assert_eq!(destination.0.borrow().len(), 1);
     assert_eq!(destination.get(untouched).unwrap().expose(), "untouched");
 }
+
+#[test]
+fn sync_does_not_grant_a_remote_host_access_to_another_machines_devices() {
+    use crate::config::RdpConfig;
+    let profile = Profile::rdp(
+        "desktop",
+        RdpConfig {
+            printer: true,
+            camera: true,
+            camera_device: Some("ab".repeat(32)),
+            smart_card: true,
+            webauthn: true,
+            serial_port: Some("COM3".to_owned()),
+            usb_device: Some("1234:abcd".to_owned()),
+            persistent_bitmap_cache: true,
+            gateway: Some("gateway.example".into()),
+            ..Default::default()
+        },
+    );
+    let portable = super::portable::portable_profile(&profile).unwrap();
+    let Connection::Rdp(rdp) = portable.connection else {
+        panic!()
+    };
+    assert!(!rdp.printer && !rdp.camera && !rdp.smart_card && !rdp.webauthn);
+    assert!(rdp.camera_device.is_none());
+    assert!(rdp.serial_port.is_none() && rdp.usb_device.is_none());
+    assert!(!rdp.persistent_bitmap_cache);
+    assert_eq!(rdp.gateway.as_deref(), Some("gateway.example"));
+}

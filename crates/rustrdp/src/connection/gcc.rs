@@ -17,6 +17,8 @@ pub(super) fn requested_channels(config: &ClientConfig) -> Vec<&'static str> {
         channels.push("cliprdr");
     }
     if config.dynamic_resolution
+        || config.audio_output
+        || !config.dynamic_channels.is_empty()
         || config.audio_input
         || config.touch_max_contacts != 0
         || config.pen_input
@@ -25,10 +27,15 @@ pub(super) fn requested_channels(config: &ClientConfig) -> Vec<&'static str> {
     {
         channels.push("drdynvc");
     }
-    if config.audio_output || !config.shared_drives.is_empty() {
+    if config.audio_output
+        || config.live_drives
+        || !config.shared_drives.is_empty()
+        || !config.peripherals.is_empty()
+    {
         channels.push("rdpdr");
     }
-    if config.audio_output {
+    // MS-RDPEFS requires a companion rdpsnd channel even for a silent client.
+    if config.audio_output || !config.peripherals.is_empty() {
         channels.push("rdpsnd");
     }
     if config.remote_app.is_some() {
@@ -37,10 +44,16 @@ pub(super) fn requested_channels(config: &ClientConfig) -> Vec<&'static str> {
     channels
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Cluster {
+    pub session_id: Option<u32>,
+}
+
 pub(super) fn connect_initial(
     config: &ClientConfig,
     protocol: SecurityProtocol,
     extended_client_data_supported: bool,
+    cluster: Option<Cluster>,
 ) -> Result<Vec<u8>> {
     let mut data = client_core(config, protocol, extended_client_data_supported);
     // External TLS supplies encryption; Standard RDP Security is not requested.
@@ -61,6 +74,13 @@ pub(super) fn connect_initial(
         network.extend_from_slice(&options.to_le_bytes());
     }
     block(&mut data, 0xc003, &network)?;
+    if let Some(Cluster { session_id }) = cluster {
+        // MS-RDPBCGR 2.2.1.3.5, REDIRECTION_SUPPORTED with version 6.
+        let flags = 1 | (5 << 2) | (u32::from(session_id.is_some()) << 1);
+        let mut body = flags.to_le_bytes().to_vec();
+        body.extend_from_slice(&session_id.unwrap_or_default().to_le_bytes());
+        block(&mut data, 0xc004, &body)?;
+    }
     if extended_client_data_supported {
         block(&mut data, 0xc006, &0u32.to_le_bytes())?;
     }
@@ -127,7 +147,8 @@ fn client_core(
     let mut core = vec![0; 234];
     core[..2].copy_from_slice(&0xc001u16.to_le_bytes());
     core[2..4].copy_from_slice(&234u16.to_le_bytes());
-    core[4..8].copy_from_slice(&0x0008_0004u32.to_le_bytes());
+    // MS-RDPBCGR 2.2.7.1.6: INPUT_FLAG_MOUSE_RELATIVE requires at least 10.12.
+    core[4..8].copy_from_slice(&0x0008_0011u32.to_le_bytes());
     core[8..10].copy_from_slice(&config.width.to_le_bytes());
     core[10..12].copy_from_slice(&config.height.to_le_bytes());
     core[12..14].copy_from_slice(&0xca01u16.to_le_bytes());
@@ -157,6 +178,11 @@ fn client_core(
     core[144..146].copy_from_slice(
         &(0x0801u16
             | color_flags
+            | if config.remote_app.is_none() {
+                0x0010
+            } else {
+                0
+            }
             | if network_detection { 0x0080 } else { 0 }
             | if config.graphics_pipeline && cfg!(feature = "graphics") {
                 0x0100
@@ -456,10 +482,10 @@ mod tests {
     use super::*;
 
     fn blocks(config: &ClientConfig, extended: bool) -> Vec<(u16, Vec<u8>)> {
-        let packet = connect_initial(config, SecurityProtocol::Hybrid, extended).unwrap();
+        let packet = connect_initial(config, SecurityProtocol::Hybrid, extended, None).unwrap();
         let start = packet
             .windows(8)
-            .position(|bytes| bytes == [1, 0xc0, 234, 0, 4, 0, 8, 0])
+            .position(|bytes| bytes == [1, 0xc0, 234, 0, 0x11, 0, 8, 0])
             .expect("client core block");
         let mut data = Reader::new(&packet[start..]);
         let mut blocks = Vec::new();
@@ -482,6 +508,8 @@ mod tests {
                 let data = blocks(&config, extended);
                 let core = &data[0].1;
                 let flags = u16::from_le_bytes([core[140], core[141]]);
+                assert_eq!(&core[..4], &0x0008_0011u32.to_le_bytes());
+                assert_ne!(flags & 0x0010, 0);
                 assert_eq!(flags & 0x0080 != 0, extended);
                 let message_channels: Vec<_> =
                     data.iter().filter(|(kind, _)| *kind == 0xc006).collect();
@@ -505,6 +533,9 @@ mod tests {
             ..ClientConfig::default()
         };
         assert!(requested_channels(&config).is_empty());
+        config.peripherals.push(crate::Peripheral::SmartCard);
+        assert_eq!(requested_channels(&config), ["rdpdr", "rdpsnd"]);
+        config.peripherals.clear();
         config.touch_max_contacts = 5;
         assert_eq!(requested_channels(&config), ["drdynvc"]);
         config.graphics_pipeline = true;

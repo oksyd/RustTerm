@@ -300,7 +300,11 @@ impl RdpView {
         let (previous, capture) = match &mut self.control {
             KeyboardControl::Pending { capture, .. } => (CaptureStatus::Pending, capture),
             KeyboardControl::Active(capture) => (CaptureStatus::Active, capture),
-            KeyboardControl::Limited(_) => return ControlWake::for_view(self).is_some(),
+            KeyboardControl::Limited(_) => {
+                #[cfg(windows)]
+                self.sync_ime(window);
+                return ControlWake::for_view(self).is_some();
+            }
             _ => return false,
         };
         let status = capture.poll_status();
@@ -315,6 +319,8 @@ impl RdpView {
                     KeyboardControl::Pending { capture, .. } => KeyboardControl::Active(capture),
                     state => state,
                 };
+                #[cfg(windows)]
+                self.sync_ime(window);
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             }
