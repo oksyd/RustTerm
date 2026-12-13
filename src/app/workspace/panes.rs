@@ -621,7 +621,8 @@ impl Workspace {
             let session = match session {
                 Ok(session) => session,
                 Err(error) => {
-                    self.error = Some(Message::from_error(error));
+                    self.recovery
+                        .pause_reconnect(id, Message::from_error(error));
                     cx.notify();
                     return;
                 }
@@ -1285,6 +1286,7 @@ impl Workspace {
     }
     pub(super) fn delete_pane_resources(&mut self, ids: &[usize], cx: &mut Context<Self>) {
         for id in ids {
+            self.reset_reconnect(*id);
             self.tools.remove(id);
             self.command_views.remove(id);
             self.command_subscriptions.remove(id);

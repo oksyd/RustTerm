@@ -13,7 +13,7 @@ const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
 mod isolation_tests;
 
 pub use connection::HostKeyChallenge;
-pub(crate) use connection::{TunnelConnector, connect_tunnel};
+pub(crate) use connection::{TunnelConnector, connect_tunnel, connect_tunnel_with_latency};
 pub use forwarding::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
     ForwardState, ForwardStatus,
@@ -32,9 +32,21 @@ use crate::terminal::Terminal;
 use connection::{SshResult, Ui, connect_authenticated};
 use russh::{ChannelMsg, client};
 use std::future::Future;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroize;
+
+/// Response time on the authenticated SSH session, up to the forwarding host.
+#[derive(Clone, Copy, Default)]
+pub struct SshLatency {
+    /// Local receipt time and elapsed time of the last completed probe.
+    pub last_reply: Option<(Instant, Duration)>,
+    pub pending_since: Option<Instant>,
+}
 
 /// Secrets are intentionally excluded from Debug and serialization.
 #[derive(Clone)]

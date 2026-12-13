@@ -75,12 +75,19 @@ impl Workspace {
         cx.notify();
     }
 
+    fn clear_sync_conflicts(&mut self) {
+        self.git_sync.conflicts.clear();
+        if self.error == Some(key::SYNC_REVIEW_CONFLICTS.into()) {
+            self.error = None;
+        }
+    }
+
     pub(super) fn lock_git_sync(&mut self) {
         self.git_sync.session = None;
         self.git_sync.last_attempt = None;
         self.git_sync.pending = false;
         self.git_sync.debounce = None;
-        self.git_sync.conflicts.clear();
+        self.clear_sync_conflicts();
         self.git_sync.feedback = None;
         self.git_sync.generation = self.git_sync.generation.wrapping_add(1);
     }
@@ -237,7 +244,7 @@ impl Workspace {
                         }
                         this.git_sync.session = Some(session);
                         this.git_sync.pending = true;
-                        this.git_sync.conflicts.clear();
+                        this.clear_sync_conflicts();
                         if this.can_start_git_sync() {
                             this.prepare_git_sync(None, true, window, cx);
                         }
@@ -262,6 +269,8 @@ impl Workspace {
         }
         let password = form.update(cx, |form, cx| form.sync.take_recovery_password(cx));
         let Some(password) = password else { return };
+        let modal_generation = self.modal_generation;
+        self.modal_error = None;
         self.git_sync.busy = true;
         self.git_sync.feedback = None;
         let generation = self.git_sync.generation;
@@ -276,16 +285,24 @@ impl Workspace {
                 if generation == this.git_sync.generation && !this.lock_screen.locked {
                     match verified {
                         Ok(true) => {
-                            if let Some(Modal::Settings(form)) = &this.modal {
+                            if modal_generation == this.modal_generation
+                                && let Some(Modal::Settings(form)) = &this.modal
+                            {
                                 form.update(cx, |form, _| {
                                     form.sync.recovery =
                                         Some(Secret::new(session.recovery_key().to_string()));
                                 });
                             }
                         }
-                        Ok(false) => this
-                            .reject_lock_change(super::locking::LockChangeError::IncorrectPassword),
-                        Err(err) => this.git_sync.feedback = Some(Message::from_error(err)),
+                        Ok(false) => this.reject_lock_change(
+                            modal_generation,
+                            super::locking::LockChangeError::IncorrectPassword,
+                        ),
+                        Err(err) => {
+                            if modal_generation == this.modal_generation {
+                                this.modal_error = Some(Message::from_error(err));
+                            }
+                        }
                     }
                 }
                 this.update_sync_form(cx);
@@ -417,7 +434,7 @@ impl Workspace {
                             );
                             this.cleanup_credentials(cx);
                             this.git_sync.feedback = Some(key::SYNC_SUCCESS.into());
-                            this.git_sync.conflicts.clear();
+                            this.clear_sync_conflicts();
                             this.git_sync.pending = edited && !this.lock_screen.locked;
                             if changed
                                 && !this.lock_screen.locked
@@ -532,6 +549,22 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ending_sync_only_clears_its_own_conflict_banner(app: &mut gpui::TestAppContext) {
+        let (_directory, workspace, cx) =
+            super::super::test_support::workspace(app, AppConfig::default());
+        workspace.update_in(cx, |ws, _, _| {
+            ws.git_sync.conflicts.push("Desktop".into());
+            ws.error = Some(key::SYNC_REVIEW_CONFLICTS.into());
+            ws.lock_git_sync();
+            assert!(ws.error.is_none());
+            ws.error = Some(key::UPDATES_BUSY_EXIT.into());
+            ws.lock_git_sync();
+            assert_eq!(ws.error, Some(key::UPDATES_BUSY_EXIT.into()));
+        });
+    }
 
     #[test]
     fn local_saves_preempt_idle_poll_without_postponing_a_pending_sync() {

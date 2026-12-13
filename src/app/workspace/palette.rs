@@ -234,7 +234,7 @@ impl Palette {
             input
         });
         let subscriptions = vec![
-            cx.subscribe_in(&query, window, |this, _, event, window, cx| {
+            cx.subscribe_in(&query, window, |this, field, event, window, cx| {
                 if !this.palette.open || this.lock_screen.locked {
                     return;
                 }
@@ -246,8 +246,9 @@ impl Palette {
                     }
                     InputEvent::Submit => this.run_palette_selection(window, cx),
                     InputEvent::Rejected(message) => {
-                        this.error = Some((*message).into());
-                        cx.notify();
+                        field.update(cx, |input, cx| {
+                            input.set_validation_error((*message).into(), cx)
+                        });
                     }
                 }
             }),
@@ -644,9 +645,20 @@ impl Workspace {
         };
         let name = self.palette.name.read(cx).value().trim().to_owned();
         let command = self.palette.command.read(cx).value().to_owned();
-        if name.is_empty() || name.len() > 256 || command.is_empty() {
-            self.error = Some(i18n_key::WORKSPACE_ENTER_A_COMMAND_NAME_AND_COMMAND_TEXT.into());
-            cx.notify();
+        let invalid_name = name.is_empty() || name.len() > 256;
+        if invalid_name || command.is_empty() {
+            let field = if invalid_name {
+                &self.palette.name
+            } else {
+                &self.palette.command
+            };
+            field.update(cx, |input, cx| {
+                input.set_validation_error(
+                    i18n_key::WORKSPACE_ENTER_A_COMMAND_NAME_AND_COMMAND_TEXT.into(),
+                    cx,
+                );
+                input.focus(window);
+            });
             return;
         }
         let mut candidate = self.config.clone();
@@ -661,8 +673,12 @@ impl Workspace {
             }
         } else {
             if candidate.quick_commands.len() >= 256 {
-                self.error = Some(i18n_key::WORKSPACE_TOO_MANY_SAVED_COMMANDS.into());
-                cx.notify();
+                self.palette.name.update(cx, |input, cx| {
+                    input.set_validation_error(
+                        i18n_key::WORKSPACE_TOO_MANY_SAVED_COMMANDS.into(),
+                        cx,
+                    );
+                });
                 return;
             }
             candidate.quick_commands.push(QuickCommand {
@@ -672,8 +688,9 @@ impl Workspace {
             });
         }
         if let Err(error) = candidate.validate() {
-            self.error = Some(Message::from_error(error));
-            cx.notify();
+            self.palette.command.update(cx, |input, cx| {
+                input.set_validation_error(Message::from_error(error), cx);
+            });
             return;
         }
         self.config.quick_commands = candidate.quick_commands;
@@ -970,13 +987,6 @@ impl Workspace {
                     .map(|content| ui::scrollable(content, Some(self.palette.scroll.clone()))),
             );
         }
-        if let Some(error) = &self.error {
-            card = card.child(
-                div()
-                    .text_color(rgb(ui::colors().danger))
-                    .child(ui::copyable_error(error.render())),
-            );
-        }
         div()
             .track_focus(&self.palette.focus)
             .absolute()
@@ -1037,6 +1047,28 @@ impl Workspace {
 mod shortcut_tests {
     use super::*;
     use gpui::{Keystroke, Modifiers};
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn quick_command_validation_never_escapes_the_palette(app: &mut gpui::TestAppContext) {
+        let (_directory, workspace, cx) =
+            super::super::test_support::workspace(app, AppConfig::default());
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.toggle_palette(PaletteScope::Commands, window, cx);
+            ws.edit_quick_command(None, String::new(), window, cx);
+            ws.save_quick_command(window, cx);
+            assert!(ws.error.is_none());
+            assert!(ws.palette.name.read(cx).validation_message().is_some());
+            ws.palette
+                .name
+                .update(cx, |field, cx| field.set_value("List", cx));
+            ws.save_quick_command(window, cx);
+            assert!(ws.palette.command.read(cx).validation_message().is_some());
+            ws.close_palette(window, cx);
+            assert!(ws.error.is_none());
+            assert!(ws.palette.command.read(cx).validation_message().is_none());
+        });
+    }
 
     #[test]
     fn quick_open_reuses_ranked_results_until_the_search_or_connections_change() {

@@ -509,6 +509,8 @@ rdp-quality-frame-age = Frame publication → CPU paint
 rdp-quality-note = How to read these values
 
 rdp-quality-network-rtt = Average RTT · main RDP transport
+rdp-quality-ssh-rtt = SSH tunnel RTT · forwarding host
+rdp-quality-ssh-waiting = SSH waiting · { $seconds } s
 rdp-quality-rtt-not-reported = No RTT reported yet
 rdp-quality-rtt-last-report = Last reported { $rtt } · { $seconds } s ago
 rdp-quality-waiting-for-frame = Waiting for first frame

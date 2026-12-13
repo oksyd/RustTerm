@@ -7,6 +7,17 @@ use rustterm::i18n::messages as i18n_key;
 use std::collections::HashSet;
 
 impl Workspace {
+    pub(super) fn clear_save_failure(&mut self) {
+        self.save_failed = false;
+        if let Some(previous) = self.last_save_error.take() {
+            for message in [&mut self.error, &mut self.modal_error] {
+                if message.as_ref() == Some(&previous) {
+                    *message = None;
+                }
+            }
+        }
+    }
+
     pub(super) fn save(&mut self, cx: &mut Context<Self>) {
         self.palette.invalidate_connections();
         if self.saving {
@@ -27,14 +38,7 @@ impl Workspace {
                 this.saving = false;
                 match result {
                     Ok(()) => {
-                        if this
-                            .last_save_error
-                            .as_ref()
-                            .is_some_and(|previous| this.error.as_ref() == Some(previous))
-                        {
-                            this.error = None;
-                        }
-                        this.last_save_error = None;
+                        this.clear_save_failure();
                         this.persisted_credentials = saved
                             .profiles
                             .iter()

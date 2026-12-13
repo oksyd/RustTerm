@@ -25,6 +25,8 @@ mod sidebar;
 mod tab_groups;
 mod tab_history;
 mod tab_windows;
+#[cfg(all(test, target_os = "linux"))]
+mod test_support;
 mod utilities;
 
 use crate::app::command_view::CommandHistoryView;
@@ -144,6 +146,7 @@ pub struct Workspace {
     focused: usize,
     next_id: usize,
     modal: Option<Modal>,
+    modal_error: Option<Message>,
     error: Option<Message>,
     command_notice: Option<command_notice::CommandNotice>,
     confirming_close: bool,
@@ -338,6 +341,7 @@ impl Workspace {
             focused: 0,
             next_id: 1,
             modal: None,
+            modal_error: None,
             error: None,
             command_notice: None,
             confirming_close: false,

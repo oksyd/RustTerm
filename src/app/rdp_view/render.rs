@@ -625,6 +625,7 @@ impl Render for RdpView {
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .when(!self.fullscreen, |d| d.child(header))
             .child(body)
+            .children(self.tunnel_warning(window))
             .children(self.render_menu_backdrop(cx))
             .children(self.render_fullscreen_bar(bar_visible, window, cx))
             .children(self.render_menu(cx))

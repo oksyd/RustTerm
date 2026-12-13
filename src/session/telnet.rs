@@ -66,6 +66,7 @@ async fn connect(
             ssh,
             super::ssh::connection::Ui::Terminal(shared.clone()),
             shared.io_stop.child_token(),
+            None,
         )
         .await?;
         let stream = tunnel.open(options.host, options.port).await?;

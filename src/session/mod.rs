@@ -39,9 +39,9 @@ pub use sftp::{
 };
 pub use ssh::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
-    ForwardState, ForwardStatus, HostKeyChallenge, SshAuth, SshOptions,
+    ForwardState, ForwardStatus, HostKeyChallenge, SshAuth, SshLatency, SshOptions,
 };
-pub(crate) use ssh::{TunnelConnector, connect_tunnel};
+pub(crate) use ssh::{TunnelConnector, connect_tunnel, connect_tunnel_with_latency};
 pub use telnet::TelnetOptions;
 pub use zmodem::{
     Direction as ZmodemDirection, Progress as ZmodemProgress, Selection as ZmodemSelection,

@@ -10,10 +10,21 @@ impl RdpView {
         let next = self.cadence.read(
             cx.background_executor().now(),
             self.quality.as_ref().and_then(Quality::network_rtt),
+            self.ssh_latency.as_ref().map(|rx| {
+                if rx.has_changed().is_ok() {
+                    *rx.borrow()
+                } else {
+                    Default::default()
+                }
+            }),
         );
-        let toolbar_changed = !self.live_metrics.same_toolbar_values(&next);
+        // Do not repaint an idle desktop for unseen RTT or FPS fluctuations.
+        let latency_visible =
+            self.metrics_on_bar || self.live_metrics.tunnel_warning() || next.tunnel_warning();
+        let changed = (latency_visible && !self.live_metrics.same_latency(&next))
+            || (self.metrics_on_bar && self.live_metrics.fps != next.fps);
         self.live_metrics = next;
-        toolbar_changed
+        changed
     }
 
     pub(super) fn suspend_metrics(&mut self) {
@@ -23,7 +34,9 @@ impl RdpView {
     }
 
     pub(super) fn sync_live_metrics(&mut self, toolbar_metrics: bool, cx: &mut Context<Self>) {
+        self.metrics_on_bar = toolbar_metrics;
         let reading = toolbar_metrics
+            || self.ssh_latency.is_some()
             || (self.menu.is_some() && self.menu_page == menu::Page::ConnectionInfo);
         if !(reading
             && self.state == State::Connected

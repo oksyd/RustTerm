@@ -381,10 +381,15 @@ impl Workspace {
             .when(!preferences, |card| card.p_4().gap_4())
             .child(header)
             .child(body);
-        if let Some(error) = &self.error {
+        if let Some(error) = self
+            .modal_error
+            .as_ref()
+            .or(self.last_save_error.as_ref().filter(|_| settings))
+        {
             card = card.child(
                 ui::feedback(ui::copyable_error(error.render()), true)
                     .id("modal-error")
+                    .debug_selector(|| "modal-error".into())
                     .max_h(px(96.))
                     .when(preferences, |error| error.mx_4().mb_2())
                     .overflow_y_scroll()

@@ -144,7 +144,8 @@ impl Workspace {
             && let Some(crate::app::pane::Pane::Terminal(view)) = self.panes.get(&id)
             && view.read(cx).production_protected() != config.production_protection
         {
-            self.error = Some(i18n_key::CONNECTIONS_PRODUCTION_PENDING.into());
+            self.recovery
+                .pause_reconnect(id, i18n_key::CONNECTIONS_PRODUCTION_PENDING.into());
             cx.notify();
             return;
         }
@@ -163,7 +164,7 @@ impl Workspace {
         let ssh = match ssh {
             Ok(ssh) => ssh,
             Err(error) => {
-                self.error = Some(error.into());
+                self.recovery.pause_reconnect(id, error.into());
                 cx.notify();
                 return;
             }
@@ -448,10 +449,13 @@ impl Workspace {
         };
         if self.pending_credentials >= 4 {
             *auto_connect = false;
-            self.error = Some(
-                i18n_key::REDIS_THE_CREDENTIAL_SERVICE_IS_BUSY_ENTER_THE_CREDENTIALS_MANUALLY_OR
-                    .into(),
-            );
+            field.update(cx, |input, cx| {
+                input.set_validation_error(
+                    i18n_key::REDIS_THE_CREDENTIAL_SERVICE_IS_BUSY_ENTER_THE_CREDENTIALS_MANUALLY_OR
+                        .into(),
+                    cx,
+                );
+            });
             return;
         }
         self.pending_credentials += 1;
@@ -1075,15 +1079,21 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(hosts)
-                        if this.modal_generation == generation
-                            && matches!(this.modal, Some(Modal::Trust(_))) =>
-                    {
-                        this.modal = Some(Modal::Trust(hosts))
+                if this.modal_generation != generation
+                    || !matches!(this.modal, Some(Modal::Trust(_)))
+                {
+                    if let Err(error) = result {
+                        this.error = Some(Message::from_error(error));
+                        cx.notify();
                     }
-                    Ok(_) => {}
-                    Err(error) => this.error = Some(Message::from_error(error)),
+                    return;
+                }
+                match result {
+                    Ok(hosts) => {
+                        this.modal_error = None;
+                        this.modal = Some(Modal::Trust(hosts));
+                    }
+                    Err(error) => this.modal_error = Some(Message::from_error(error)),
                 }
                 cx.notify();
             });
@@ -1108,11 +1118,7 @@ mod tests {
         &mut gpui::VisualTestContext,
         Profile,
     ) {
-        use crate::app::Startup;
-        use rustterm::config::{AppConfig, AppPaths, ConfigLock, LocalConfig};
-        let directory = tempfile::tempdir().unwrap();
-        let paths = AppPaths::discover(Some(directory.path().join("config"))).unwrap();
-        let lock = ConfigLock::acquire(&paths.config).unwrap();
+        use rustterm::config::AppConfig;
         let mut config = AppConfig::default();
         let gateway = Profile::ssh(
             "Gateway",
@@ -1129,28 +1135,37 @@ mod tests {
             },
         );
         config.profiles.extend([gateway, target.clone()]);
-        let (workspace, cx) = app.add_window_view(|window, cx| {
-            Workspace::new(
-                config,
-                paths,
-                lock,
-                Startup {
-                    profile: Profile::local(
-                        "Local",
-                        LocalConfig {
-                            shell: "/bin/true".into(),
-                            ..Default::default()
-                        },
-                    ),
-                    panes: 1,
-                    restore: false,
-                    exit_update: Default::default(),
-                },
+        let (directory, workspace, cx) = super::super::test_support::workspace(app, config);
+        (directory, workspace, cx, target)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn busy_credential_service_only_marks_the_affected_password_field(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.open_profile_confirmed(target, None, None, window, cx);
+            let Some(Modal::Auth { secret, .. }) = &ws.modal else {
+                panic!("expected login")
+            };
+            let field = secret.clone();
+            ws.pending_credentials = 4;
+            ws.load_credential(
+                field.clone(),
+                async { Ok(Secret::new("stored".into())) },
                 window,
                 cx,
-            )
+            );
+            assert!(
+                ws.error.is_none(),
+                "credential load warning leaked into the workspace"
+            );
+            assert!(field.read(cx).validation_message().is_some());
+            field.update(cx, |input, cx| input.set_value("manual", cx));
+            assert!(field.read(cx).validation_message().is_none());
         });
-        (directory, workspace, cx, target)
     }
 
     #[cfg(target_os = "linux")]

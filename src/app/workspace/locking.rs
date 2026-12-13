@@ -88,17 +88,21 @@ impl Workspace {
         if self.can_verify_lock(cx) {
             true
         } else {
-            self.error = self.lock_screen.error.take();
+            self.modal_error = self.lock_screen.error.take();
             false
         }
     }
 
-    pub(super) fn reject_lock_change(&mut self, error: LockChangeError) {
-        if matches!(error, LockChangeError::IncorrectPassword) {
+    pub(super) fn reject_lock_change(&mut self, generation: usize, error: LockChangeError) {
+        // Count failed attempts even when the originating settings dialog has closed.
+        let message = if matches!(error, LockChangeError::IncorrectPassword) {
             self.rejected_password();
-            self.error = self.lock_screen.error.take();
+            self.lock_screen.error.take()
         } else {
-            self.error = Some(Message::from_error(error));
+            Some(Message::from_error(error))
+        };
+        if generation == self.modal_generation {
+            self.modal_error = message;
         }
     }
 

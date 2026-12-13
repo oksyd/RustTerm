@@ -497,6 +497,8 @@ rdp-quality-frame-age = 帧发布 → CPU 绘制
 rdp-quality-note = 指标说明
 
 rdp-quality-network-rtt = 平均往返延迟 · RDP 主连接
+rdp-quality-ssh-rtt = SSH 隧道往返延迟 · 到跳板机
+rdp-quality-ssh-waiting = SSH 等待响应 · { $seconds } 秒
 rdp-quality-rtt-not-reported = 尚未收到服务端的 RTT 报告
 rdp-quality-rtt-last-report = 上次 { $rtt } · { $seconds } 秒前
 rdp-quality-waiting-for-frame = 等待首帧画面

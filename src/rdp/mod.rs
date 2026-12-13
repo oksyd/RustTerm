@@ -1025,6 +1025,7 @@ impl RdpSender {
 
 pub struct RdpHandle {
     pub physical_layout: Option<Arc<monitors::PhysicalLayout>>,
+    pub ssh_latency: Option<watch::Receiver<crate::session::SshLatency>>,
     pub events: mpsc::Receiver<RdpEvent>,
     pub frames: watch::Receiver<Option<Arc<RdpFrame>>>,
     /// Cursor updates independent of complete desktop frames; None for RemoteApp.
@@ -1209,6 +1210,10 @@ impl RdpClient {
         let (pointer_tx, pointer) = watch::channel(None);
         let (presented_tx, presented) = watch::channel(None);
         let (display_tx, display_updates) = watch::channel(true);
+        let (latency_tx, ssh_latency) = (config.remote_app.is_none()
+            && matches!(route, crate::connection_route::Route::Ssh(_)))
+        .then(|| watch::channel(Default::default()))
+        .unzip();
         let stop = CancellationToken::new();
         let audio_muted = Arc::new(AtomicBool::new(devices.audio_muted));
         let microphone_enabled = Arc::new(AtomicBool::new(config.audio_input));
@@ -1253,7 +1258,8 @@ impl RdpClient {
                 _ = stop.cancelled() => Ok(()),
                 result = async {
                     if let crate::connection_route::Route::Ssh(ssh) = route {
-                        redirection.tunnel = Some(protocol::Tunnel::Ssh(open_ssh_tunnel(ssh, &events_tx, stop.clone()).await?));
+                        let tunnel = open_ssh_tunnel(ssh, &events_tx, stop.clone(), latency_tx).await?;
+                        redirection.tunnel = Some(protocol::Tunnel::Ssh(tunnel));
                     }
                     protocol::run(config, password, commands, &events_tx, frames_tx, presented, redirection).await
                 } => result,
@@ -1267,6 +1273,7 @@ impl RdpClient {
         });
         Ok(RdpHandle {
             physical_layout,
+            ssh_latency,
             events,
             frames,
             pointer,
@@ -1324,9 +1331,10 @@ async fn open_ssh_tunnel(
     options: crate::session::SshOptions,
     events: &mpsc::Sender<RdpEvent>,
     stop: CancellationToken,
+    latency: Option<watch::Sender<crate::session::SshLatency>>,
 ) -> Result<crate::session::TunnelConnector> {
     let (trust, mut requests) = mpsc::channel(1);
-    let connection = crate::session::connect_tunnel(options, trust, stop);
+    let connection = crate::session::connect_tunnel_with_latency(options, trust, stop, latency);
     tokio::pin!(connection);
     loop {
         tokio::select! {

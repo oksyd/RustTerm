@@ -6,10 +6,13 @@ use crate::session::{
     resources::{self, ResourceError},
     sftp::{OpenRequest, OpenedChannel, SftpError},
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use russh::client;
-use std::{collections::HashSet, time::Duration};
-use tokio::sync::{mpsc, oneshot};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 const MAX_SFTP_OPENS: usize = 8;
@@ -133,17 +136,47 @@ pub(super) async fn run_forwarding<H: client::Handler>(
     // deadline or cancellation retains its slot until the peer responds.
 }
 
+async fn monitor_latency<H: client::Handler>(
+    handle: &client::Handle<H>,
+    samples: Option<watch::Sender<super::SshLatency>>,
+) {
+    let Some(samples) = samples else { return };
+    while !samples.is_closed() && !handle.is_closed() {
+        let start = Instant::now();
+        samples.send_modify(|state| state.pending_since = Some(start));
+        // Never abandon a slow request and queue more behind it. The UI times
+        // this same request until the peer responds or the connection ends.
+        tokio::select! {
+            _ = samples.closed() => return,
+            result = handle.send_ping() => {
+                if result.is_err() || handle.is_closed() {
+                    return;
+                }
+            }
+        }
+        let now = Instant::now();
+        samples.send_replace(super::SshLatency {
+            last_reply: Some((now, now.duration_since(start))),
+            pending_since: None,
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 pub(super) async fn run_tunnel<H: client::Handler>(
     handle: &client::Handle<H>,
     mut requests: mpsc::Receiver<TcpRequest>,
     closed: &CancellationToken,
     timeout: Duration,
+    latency: Option<watch::Sender<super::SshLatency>>,
 ) {
     let mut pending = FuturesUnordered::new();
+    let mut monitor = std::pin::pin!(monitor_latency(handle, latency).fuse());
     loop {
         tokio::select! {
             biased;
             _ = closed.cancelled() => break,
+            _ = &mut monitor => {},
             Some(()) = pending.next(), if !pending.is_empty() => {},
             request = requests.recv() => {
                 let Some(request) = request else { break };

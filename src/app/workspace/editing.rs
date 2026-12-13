@@ -72,7 +72,7 @@ impl Workspace {
                     return;
                 }
                 if this.modal_dirty(cx) {
-                    this.error = Some(i18n_key::UPDATES_SAVE_BEFORE_RESTART.into());
+                    this.modal_error = Some(i18n_key::UPDATES_SAVE_BEFORE_RESTART.into());
                     cx.notify();
                     return;
                 }
@@ -80,7 +80,6 @@ impl Workspace {
             },
         ));
         self.modal = Some(Modal::Settings(form));
-        self.error = self.last_save_error.clone();
         cx.notify();
     }
 
@@ -230,6 +229,7 @@ impl Workspace {
         // config first; every other dismissal restores the committed choice.
         crate::app::ui::set_theme(self.config.settings.app_theme, cx);
         self.modal = None;
+        self.modal_error = None;
         self.modal_observer = None;
         self.modal_action_subscription = None;
         self.modal_bound = false;
@@ -399,7 +399,6 @@ impl Workspace {
         ));
         form.read(cx).focus(window, cx);
         self.modal = Some(Modal::Profile(form));
-        self.error = None;
         cx.notify();
     }
     pub(super) fn request_leave_modal(
@@ -470,7 +469,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_modal(cx);
-        self.error = self.last_save_error.clone();
         self.restore_popup_focus(window, cx);
         if matches!(action, LeaveAction::Exit) {
             self.request_exit(window, cx);
@@ -567,7 +565,7 @@ impl Workspace {
                 } else {
                     false
                 };
-                self.error = (!shown).then(|| Message::from_error(error));
+                self.modal_error = (!shown).then(|| Message::from_error(error));
                 if let Some(Modal::Settings(form)) = &self.modal
                     && let Some(section) = form.read(cx).validation_section(cx)
                 {
@@ -580,7 +578,7 @@ impl Workspace {
         let changing_lock = lock_change.is_some();
         let sync_session = self.git_sync.session.clone();
         if changing_lock && self.git_sync.busy {
-            self.error = Some(i18n_key::SYNC_WAIT_FOR_OPERATION.into());
+            self.modal_error = Some(i18n_key::SYNC_WAIT_FOR_OPERATION.into());
             cx.notify();
             return;
         }
@@ -589,6 +587,7 @@ impl Workspace {
         }
         self.cancel_profile_test(cx);
         self.modal_saving = true;
+        let generation = self.modal_generation;
         // The captured secrets survive an idle lock. Keep the draft intact for write retries.
         self.modal_focus.focus(window);
         cx.notify();
@@ -614,7 +613,7 @@ impl Workspace {
                 Ok(Err(error)) => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.modal_saving = false;
-                        this.error = Some(Message::from_error(error));
+                        this.modal_error = Some(Message::from_error(error));
                         this.restore_focus(window, cx);
                         cx.notify();
                     });
@@ -652,7 +651,7 @@ impl Workspace {
                     let (saved, binding) = match prepared {
                         Ok(prepared) => prepared,
                         Err(error) => {
-                            this.reject_lock_change(error);
+                            this.reject_lock_change(generation, error);
                             this.save_again = false;
                             if !this.lock_screen.locked
                                 && let Some(Modal::Settings(form)) = &this.modal
@@ -692,9 +691,7 @@ impl Workspace {
                     this.credential_cleanup.extend(unused_credentials);
                     match result {
                         Ok(()) => {
-                            this.save_failed = false;
-                            this.last_save_error = None;
-                            this.error = None;
+                            this.clear_save_failure();
                             this.cleanup_credentials(cx);
                             this.save_confirmation = Some(cx.spawn(async move |this, cx| {
                                 gpui::Timer::after(Duration::from_secs(3)).await;
@@ -715,11 +712,12 @@ impl Workspace {
                                         error = Message::from_error(error)
                                     );
                                     this.last_save_error = Some(message.clone());
+                                    this.error = Some(message.clone());
                                     message
                                 } else {
                                     Message::from_error(error)
                                 };
-                            this.error = Some(message);
+                            this.modal_error = Some(message);
                             this.cleanup_credentials(cx);
                             if this.window_state.is_locked() {
                                 this.focus_lock_password(window, cx);

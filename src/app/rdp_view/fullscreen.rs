@@ -198,6 +198,11 @@ impl RdpView {
     }
 
     fn render_toolbar_metrics(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let color = match self.live_metrics.latency_level() {
+            cadence::LatencyLevel::Normal => ui::colors().muted,
+            cadence::LatencyLevel::High => ui::colors().warning,
+            cadence::LatencyLevel::Severe => ui::colors().danger,
+        };
         div()
             .id(("rdp-toolbar-metrics", self.index))
             .debug_selector(|| "rdp-toolbar-metrics".into())
@@ -232,18 +237,16 @@ impl RdpView {
             })
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
-                    .text_right()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(color))
                     .child(self.live_metrics.rtt_label()),
             )
-            .child("·")
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.live_metrics.fps_label()),
-            )
+            .when(self.live_metrics.waiting_seconds().is_none(), |row| {
+                row.child("·")
+                    .child(div().flex_shrink_0().child(self.live_metrics.fps_label()))
+            })
             .child(self.menu_anchor(menu::Page::ConnectionInfo, cx))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
@@ -577,19 +580,7 @@ impl RdpView {
         Some(self.place_fullscreen_bar(bar, true, window, cx))
     }
 
-    fn place_fullscreen_bar(
-        &self,
-        bar: impl IntoElement,
-        visible: bool,
-        _window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let view = cx.weak_entity();
-        let spacer = |weight| {
-            let mut spacer = div().w_0();
-            spacer.style().flex_grow = Some(weight);
-            spacer
-        };
+    fn toolbar_track(&self, _window: &Window) -> gpui::Div {
         let track = div().absolute().top_0().left_0().right_0();
         #[cfg(any(windows, target_os = "linux"))]
         let track = {
@@ -613,6 +604,52 @@ impl RdpView {
             }
         };
         track
+    }
+
+    pub(super) fn tunnel_warning(&self, window: &Window) -> Option<gpui::Div> {
+        if self.metrics_on_bar || self.menu.is_some() || !self.live_metrics.tunnel_warning() {
+            return None;
+        }
+        // Paint over the desktop without intercepting remote input or moving the reveal tab.
+        let (track, offset) = if self.fullscreen {
+            (self.toolbar_track(window), TOUCH_TARGET)
+        } else {
+            (
+                div().absolute().top_0().left_0().right_0(),
+                ui::PANE_HEADER_HEIGHT,
+            )
+        };
+        Some(
+            track.flex().justify_center().pt(px(offset + 6.)).child(
+                div()
+                    .debug_selector(|| "rdp-tunnel-warning".into())
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .bg(rgb(ui::colors().raised))
+                    .border_1()
+                    .border_color(rgb(ui::colors().danger))
+                    .text_color(rgb(ui::colors().danger))
+                    .text_size(px(12.))
+                    .child(self.live_metrics.rtt_label()),
+            ),
+        )
+    }
+
+    fn place_fullscreen_bar(
+        &self,
+        bar: impl IntoElement,
+        visible: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view = cx.weak_entity();
+        let spacer = |weight| {
+            let mut spacer = div().w_0();
+            spacer.style().flex_grow = Some(weight);
+            spacer
+        };
+        self.toolbar_track(window)
             .flex()
             .on_children_prepainted(move |children, _, cx| {
                 if let [leading, bar, trailing] = children.as_slice() {
@@ -763,6 +800,99 @@ mod tests {
 
     pub(super) struct Touchscreen;
     impl gpui::Global for Touchscreen {}
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_stalled_tunnel_warns_over_a_static_desktop_without_revealing_the_toolbar(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::session::SshLatency;
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        let start = cx.background_executor.now();
+        let healthy = SshLatency {
+            last_reply: Some((start, Duration::from_millis(24))),
+            pending_since: None,
+        };
+        let (tx, rx) = watch::channel(healthy);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.ssh_latency = Some(rx);
+                view.fullscreen = true;
+                view.toolbar_visible = false;
+                view.toolbar_pinned = false;
+                cx.notify();
+            });
+        });
+        let advance = |cx: &mut gpui::VisualTestContext, seconds| {
+            cx.background_executor
+                .advance_clock(Duration::from_secs(seconds));
+            cx.run_until_parked();
+        };
+        advance(cx, 5);
+        assert!(cx.debug_bounds("rdp-tunnel-warning").is_none());
+        tx.send_replace(SshLatency {
+            pending_since: Some(cx.background_executor.now()),
+            ..healthy
+        });
+        advance(cx, 1);
+        assert!(cx.debug_bounds("rdp-tunnel-warning").is_none());
+        advance(cx, 2);
+        assert!(cx.debug_bounds("rdp-tunnel-warning").is_some());
+        assert!(cx.debug_bounds("rdp-toolbar-pin").is_none());
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.focus.is_focused(window));
+            assert!(view.live_metrics.rtt_label().contains('3'));
+        });
+        advance(cx, 1);
+        cx.update(|_, cx| assert!(view.read(cx).live_metrics.rtt_label().contains('4')));
+        tx.send_replace(SshLatency {
+            last_reply: Some((cx.background_executor.now(), Duration::from_millis(32))),
+            pending_since: None,
+        });
+        advance(cx, 1);
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.live_metrics.rtt_label(), "SSH 32 ms");
+            // GPUI retains old debug bounds when both frame buffers drew a selector.
+            assert!(view.tunnel_warning(window).is_none());
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_hidden_bar_reports_severe_tunnel_delay_and_keeps_the_reveal_tab_clear(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        let (tx, rx) = watch::channel(Default::default());
+        cx.update(|window, cx| {
+            cx.set_global(Touchscreen);
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.ssh_latency = Some(rx);
+                view.fullscreen = true;
+                view.toolbar_visible = false;
+                view.toolbar_pinned = false;
+                cx.notify();
+            });
+        });
+        tx.send_replace(rustterm::session::SshLatency {
+            last_reply: Some((cx.background_executor.now(), Duration::from_millis(523))),
+            pending_since: None,
+        });
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let warning = cx
+            .debug_bounds("rdp-tunnel-warning")
+            .expect("warn without a desktop update");
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.live_metrics.rtt_label(), "SSH 523 ms");
+            assert!(warning.top() >= view.toolbar_position.bounds.bottom());
+        });
+    }
 
     #[cfg(not(windows))]
     #[gpui::test]

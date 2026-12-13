@@ -67,7 +67,7 @@ impl Workspace {
             return;
         }
         self.cancel_profile_test(cx);
-        self.error = None;
+        self.modal_error = None;
         let id = self.id();
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
@@ -118,7 +118,7 @@ impl Workspace {
                 let shown = form.update(cx, |form, cx| {
                     form.reveal_validation_error(&error, window, cx)
                 });
-                self.error = (!shown).then(|| Message::from_error(error));
+                self.modal_error = (!shown).then(|| Message::from_error(error));
                 cx.notify();
                 return;
             }

@@ -137,6 +137,7 @@ impl RdpView {
             self.desktop_scale = layout.primary_scale();
         }
         self.sender = Some(handle.sender());
+        self.ssh_latency = handle.ssh_latency;
         self.sync_display_updates();
         if self.window_state.is_locked() {
             self.set_locked(true, cx);
@@ -1090,7 +1091,7 @@ mod tests {
             cx.update(|_, cx| {
                 view.read(cx)
                     .cadence
-                    .read(cx.background_executor().now(), None)
+                    .read(cx.background_executor().now(), None, None)
                     .fps
             })
         };

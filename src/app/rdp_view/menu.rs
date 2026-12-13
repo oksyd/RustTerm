@@ -1047,6 +1047,9 @@ impl RdpView {
         );
         let mut rows = Vec::new();
         if self.config.remote_app.is_none() {
+            if let Some(ssh) = self.live_metrics.ssh_detail() {
+                rows.push((i18n_key::RDP_QUALITY_SSH_RTT, ssh));
+            }
             rows.extend([
                 (
                     i18n_key::RDP_QUALITY_NETWORK_RTT,

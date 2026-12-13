@@ -728,18 +728,28 @@ pub(crate) async fn connect_tunnel(
     trust: mpsc::Sender<HostKeyChallenge>,
     stop: CancellationToken,
 ) -> SshResult<TunnelConnector> {
+    connect_tunnel_with_latency(options, trust, stop, None).await
+}
+
+pub(crate) async fn connect_tunnel_with_latency(
+    options: SshOptions,
+    trust: mpsc::Sender<HostKeyChallenge>,
+    stop: CancellationToken,
+    latency: Option<tokio::sync::watch::Sender<super::SshLatency>>,
+) -> SshResult<TunnelConnector> {
     let ui = Ui::Tunnel {
         trust,
         closed: stop.child_token(),
         server_identification: Arc::new(OnceLock::new()),
     };
-    connect_tunnel_ui(options, ui, stop).await
+    connect_tunnel_ui(options, ui, stop, latency).await
 }
 
 pub(in crate::session) async fn connect_tunnel_ui(
     options: SshOptions,
     ui: Ui,
     stop: CancellationToken,
+    latency: Option<tokio::sync::watch::Sender<super::SshLatency>>,
 ) -> SshResult<TunnelConnector> {
     let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
     let (closed, server_identification) = match &ui {
@@ -760,7 +770,7 @@ pub(in crate::session) async fn connect_tunnel_ui(
     }));
     tokio::spawn(async move {
         let _guard = stop.clone().drop_guard();
-        broker::run_tunnel(&handle, receiver, &closed, timeout).await;
+        broker::run_tunnel(&handle, receiver, &closed, timeout, latency).await;
         stop.cancel();
         let _ = tokio::time::timeout(crate::session::transport::IO_TIMEOUT, &mut handle).await;
     });

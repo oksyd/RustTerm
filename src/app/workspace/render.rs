@@ -429,19 +429,45 @@ impl gpui::Render for Workspace {
             .child(workspace);
         if let Some(error) = &self.error {
             let entity = cx.weak_entity();
+            let displayed = error.clone();
             root = root.child(
                 div()
-                    .id("workspace-error")
                     .relative()
-                    .max_h(px(80.))
+                    .flex()
+                    .items_start()
                     .flex_shrink_0()
-                    .overflow_y_scroll()
-                    .map(ui::preserve_scroll_axes)
-                    .px_3()
-                    .py_2()
                     .bg(rgb(ui::colors().danger_bg))
                     .text_color(rgb(ui::colors().danger))
-                    .child(ui::copyable_error(error.render()))
+                    .child(
+                        div()
+                            .id("workspace-error")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(80.))
+                            .overflow_y_scroll()
+                            .map(ui::preserve_scroll_axes)
+                            .px_3()
+                            .py_2()
+                            .child(ui::copyable_error(error.render()))
+                            .map(|content| ui::scrollable(content, None)),
+                    )
+                    .child(
+                        ui::icon_button(
+                            "dismiss-workspace-error",
+                            ui::Icon::Close,
+                            i18n_key::TERMINAL_DISMISS_NOTIFICATION,
+                        )
+                        .debug_selector(|| "dismiss-workspace-error".into())
+                        .mt_1()
+                        .mr_2()
+                        .tab_index(0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.error.as_ref() == Some(&displayed) {
+                                this.error = None;
+                                cx.notify();
+                            }
+                        })),
+                    )
                     .child(
                         canvas(
                             move |bounds, _, cx| {
@@ -457,8 +483,7 @@ impl gpui::Render for Workspace {
                         )
                         .absolute()
                         .size_full(),
-                    )
-                    .map(|content| ui::scrollable(content, None)),
+                    ),
             );
         }
         root = root

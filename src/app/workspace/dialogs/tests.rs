@@ -1,38 +1,89 @@
+use super::super::test_support::workspace;
 use super::*;
-use crate::app::Startup;
 use crate::app::forms::SettingsSection;
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, size};
-use rustterm::config::{AppConfig, AppPaths, ConfigLock, LocalConfig, Profile, RdpConfig};
+use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
+use rustterm::config::{AppConfig, Profile, RdpConfig};
 
-fn workspace(
-    app: &mut TestAppContext,
-    config: AppConfig,
-) -> (tempfile::TempDir, Entity<Workspace>, &mut VisualTestContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let paths = AppPaths::discover(Some(directory.path().join("config"))).unwrap();
-    let lock = ConfigLock::acquire(&paths.config).unwrap();
-    let (workspace, cx) = app.add_window_view(|window, cx| {
-        Workspace::new(
-            config,
-            paths,
-            lock,
-            Startup {
-                profile: Profile::local(
-                    "Local",
-                    LocalConfig {
-                        shell: "/bin/true".into(),
-                        ..Default::default()
-                    },
-                ),
-                panes: 1,
-                restore: false,
-                exit_update: Default::default(),
-            },
+#[gpui::test]
+fn workspace_notice_does_not_become_an_authentication_error(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let message = rustterm::i18n::Message::new(i18n_key::UPDATES_BUSY_EXIT);
+    workspace.update_in(cx, |ws, window, cx| {
+        ws.error = Some(message.clone());
+        ws.open_profile(
+            Profile::rdp("Desktop", RdpConfig::default()),
+            None,
             window,
             cx,
-        )
+        );
     });
-    (directory, workspace, cx)
+    assert!(cx.debug_bounds("connection-auth-dialog").is_some());
+    assert!(cx.debug_bounds("modal-error").is_none());
+    workspace.update_in(cx, |ws, window, cx| {
+        ws.request_leave_modal(LeaveAction::CloseModal, window, cx);
+        assert_eq!(ws.error, Some(message));
+    });
+}
+
+#[gpui::test]
+fn dismissing_the_workspace_banner_keeps_the_failed_save_retry(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let failure = rustterm::i18n::Message::from_error("write failed");
+    workspace.update_in(cx, |ws, _, cx| {
+        ws.save_failed = true;
+        ws.last_save_error = Some(failure.clone());
+        ws.error = Some(failure.clone());
+        cx.notify();
+    });
+    let close = cx.debug_bounds("dismiss-workspace-error").unwrap();
+    cx.simulate_click(close.center(), Modifiers::default());
+    cx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.error.is_none());
+        assert!(ws.save_failed);
+        assert_eq!(ws.last_save_error, Some(failure));
+    });
+}
+
+#[gpui::test]
+fn a_late_lock_password_failure_does_not_reach_a_reopened_dialog(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    workspace.update_in(cx, |ws, window, cx| {
+        ws.open_settings(SettingsSection::Sync, window, cx);
+        let generation = ws.modal_generation;
+        ws.dismiss_modal(cx);
+        ws.open_settings(SettingsSection::General, window, cx);
+        ws.reject_lock_change(
+            generation,
+            super::super::locking::LockChangeError::IncorrectPassword,
+        );
+        assert!(ws.modal_error.is_none());
+    });
+}
+
+#[gpui::test]
+fn successful_save_only_clears_its_own_errors(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    workspace.update_in(cx, |ws, _, _| {
+        let failure = rustterm::i18n::Message::from_error("write failed");
+        ws.last_save_error = Some(failure.clone());
+        ws.modal_error = Some(failure);
+        ws.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
+        ws.clear_save_failure();
+        assert!(ws.modal_error.is_none());
+        assert_eq!(ws.error, Some(i18n_key::UPDATES_BUSY_EXIT.into()));
+    });
+}
+
+#[gpui::test]
+fn group_validation_stays_in_the_editor(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    workspace.update_in(cx, |ws, window, cx| {
+        ws.edit_group(None, None, window, cx);
+        ws.save_modal(window, cx);
+    });
+    assert!(cx.debug_bounds("modal-error").is_some());
+    cx.update(|_, cx| assert!(workspace.read(cx).error.is_none()));
 }
 
 #[gpui::test]

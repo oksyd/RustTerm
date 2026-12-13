@@ -20,6 +20,7 @@ struct Peer {
     held: Mutex<Vec<HeldChannel>>,
     closed: Mutex<HashSet<ChannelId>>,
     changed: Notify,
+    resume: Notify,
     hold_sftp: AtomicBool,
     remote_enabled: AtomicBool,
     remote_requested: Notify,
@@ -68,7 +69,10 @@ impl server::Handler for Server {
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if host == "held.example" {
+        if host == "paused.example" {
+            self.0.resume.notified().await;
+            reply.accept().await;
+        } else if host == "held.example" {
             self.0.held.lock().unwrap().push((channel, reply));
             self.0.changed.notify_one();
         } else {
@@ -175,6 +179,7 @@ struct Fixture {
     sftp: mpsc::Sender<OpenRequest>,
     forwards: mpsc::Sender<ForwardRequest>,
     tunnel: mpsc::Sender<TcpRequest>,
+    latency: tokio::sync::watch::Receiver<super::super::SshLatency>,
     resources: ResourceClient,
     stop: CancellationToken,
     broker: JoinHandle<()>,
@@ -220,13 +225,21 @@ impl Fixture {
         let (sftp, sftp_rx) = mpsc::channel(16);
         let (forwards, forwards_rx) = mpsc::channel(32);
         let (tunnel, tunnel_rx) = mpsc::channel(32);
+        let (latency_tx, latency) = tokio::sync::watch::channel(Default::default());
         let stop = CancellationToken::new();
         let (resources, resources_rx) = ResourceClient::new(stop.clone());
         let (_exec, exec_rx) = crate::session::exec::ExecClient::new(stop.clone());
         let cancelled = stop.clone();
         let broker = tokio::spawn(async move {
             if tunnel_mode {
-                run_tunnel(&handle, tunnel_rx, &cancelled, Duration::from_millis(40)).await;
+                run_tunnel(
+                    &handle,
+                    tunnel_rx,
+                    &cancelled,
+                    Duration::from_millis(40),
+                    Some(latency_tx),
+                )
+                .await;
             } else {
                 // A shared handle exercises each broker's request semantics;
                 // transport isolation is tested with distinct connections.
@@ -253,6 +266,7 @@ impl Fixture {
             sftp,
             forwards,
             tunnel,
+            latency,
             resources,
             stop,
             broker,
@@ -508,6 +522,76 @@ async fn late_remote_listener_is_cancelled_before_the_endpoint_can_be_reused() {
         fixture.peer.remote_release.notify_one();
         fixture.remote_forward().await.unwrap();
         assert!(fixture.peer.remote_enabled.load(Ordering::SeqCst));
+        fixture.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tunnel_latency_uses_the_authenticated_session_and_stops_with_it() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut fixture = Fixture::new(true).await;
+        let sample = *fixture
+            .latency
+            .wait_for(|s| s.last_reply.is_some())
+            .await
+            .unwrap();
+        assert!(sample.pending_since.is_none());
+        fixture.echo().await;
+        let latency = fixture.latency.clone();
+        fixture.finish().await;
+        assert!(latency.has_changed().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_paused_ssh_peer_keeps_one_outstanding_probe_and_recovers() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let mut fixture = Fixture::new(true).await;
+        fixture
+            .latency
+            .wait_for(|s| s.last_reply.is_some())
+            .await
+            .unwrap();
+        let (reply, response) = oneshot::channel();
+        fixture
+            .tunnel
+            .send(TcpRequest {
+                host: "paused.example".into(),
+                port: 3389,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.await.unwrap(),
+            Err((FailureKind::Timeout, _))
+        ));
+        let pending = *fixture
+            .latency
+            .wait_for(|s| s.pending_since.is_some())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1100), fixture.latency.changed())
+                .await
+                .is_err()
+        );
+        fixture.peer.resume.notify_one();
+        let sample = *fixture
+            .latency
+            .wait_for(|s| s.pending_since.is_none())
+            .await
+            .unwrap();
+        let (received, elapsed) = sample.last_reply.unwrap();
+        assert_eq!(
+            received.duration_since(pending.pending_since.unwrap()),
+            elapsed
+        );
+        fixture.echo().await;
         fixture.finish().await;
     })
     .await

@@ -9,6 +9,7 @@ use gpui::{Entity, KeyUpEvent, Keystroke, Modifiers, MouseDownEvent, VisualTestC
 struct PaintedMetrics {
     fps: String,
     rtt: String,
+    ssh: String,
 }
 
 impl gpui::Global for PaintedMetrics {}
@@ -22,7 +23,9 @@ pub(super) fn observe_metric(
 ) -> gpui::Div {
     if !matches!(
         label,
-        i18n_key::RDP_QUALITY_DESKTOP_FPS | i18n_key::RDP_QUALITY_NETWORK_RTT
+        i18n_key::RDP_QUALITY_DESKTOP_FPS
+            | i18n_key::RDP_QUALITY_NETWORK_RTT
+            | i18n_key::RDP_QUALITY_SSH_RTT
     ) {
         return cell;
     }
@@ -33,10 +36,10 @@ pub(super) fn observe_metric(
             let clip = window.content_mask().bounds;
             let visible = !bounds.is_empty() && clip.intersect(&bounds) == bounds;
             let metrics = cx.global_mut::<PaintedMetrics>();
-            let cell = if label == i18n_key::RDP_QUALITY_DESKTOP_FPS {
-                &mut metrics.fps
-            } else {
-                &mut metrics.rtt
+            let cell = match label {
+                i18n_key::RDP_QUALITY_DESKTOP_FPS => &mut metrics.fps,
+                i18n_key::RDP_QUALITY_SSH_RTT => &mut metrics.ssh,
+                _ => &mut metrics.rtt,
             };
             *cell = if visible {
                 layout.text()
@@ -167,6 +170,47 @@ fn connection_details_show_the_painted_frame_rate_and_refresh_to_zero_when_idle(
         .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
     assert_eq!(fps(cx), "0 FPS");
+}
+
+#[gpui::test]
+fn tunnel_and_rdp_rtt_are_separate_and_age_without_new_frames(app: &mut gpui::TestAppContext) {
+    use rustterm::session::SshLatency;
+    use std::time::Duration;
+    let (view, cx, _session) = connected_desktop(app);
+    let now = cx.background_executor.now();
+    let (_tx, rx) = watch::channel(SshLatency {
+        last_reply: Some((now, Duration::from_millis(186))),
+        pending_since: None,
+    });
+    cx.update(|window, cx| {
+        cx.set_global(PaintedMetrics::default());
+        window.toggle_fullscreen();
+    });
+    view.update(&mut cx.cx, |view, cx| {
+        view.toolbar_pinned = true;
+        view.toolbar_metrics = true;
+        view.ssh_latency = Some(rx);
+        view.quality = Some(view.performance.quality(rustterm::rdp::RdpPerformance {
+            network_rtt: Some((now, Duration::from_millis(18))),
+            ..Default::default()
+        }));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    open_menu(&view, cx, Page::ConnectionInfo);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let metrics = cx.global::<PaintedMetrics>();
+        assert_eq!(metrics.rtt, "18 ms");
+        assert_eq!(metrics.ssh, "186 ms");
+    });
+    cx.background_executor.advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let metrics = cx.global::<PaintedMetrics>();
+        assert!(metrics.rtt.contains('5') && metrics.ssh.contains('5'));
+        assert_eq!(view.read(cx).live_metrics.rtt_label(), "SSH — ms");
+    });
 }
 
 #[gpui::test]

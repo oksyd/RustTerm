@@ -25,7 +25,13 @@ pub(super) struct Recovery {
     pending_save: bool,
     retry_task: Option<gpui::Task<()>>,
     retries: HashMap<usize, Retry>,
-    stopped: HashSet<usize>,
+    stopped: HashMap<usize, StoppedRetry>,
+}
+enum StoppedRetry {
+    Summary,
+    Notice(Message),
+    // Dismissing a notice must not re-arm the retry timer.
+    Dismissed,
 }
 struct Restore {
     snapshot: WorkspaceSnapshot,
@@ -99,12 +105,24 @@ impl Recovery {
                 }
             });
         }
-        self.stopped.contains(&id).then_some(RetryProgress::Stopped)
+        match self.stopped.get(&id)? {
+            StoppedRetry::Dismissed => None,
+            _ => Some(RetryProgress::Stopped),
+        }
     }
 
-    fn stop_reconnect(&mut self, id: usize) {
+    fn stop_reconnect(&mut self, id: usize, stop: StoppedRetry) {
         self.retries.remove(&id);
-        self.stopped.insert(id);
+        self.stopped.insert(id, stop);
+    }
+
+    pub(super) fn pause_reconnect(&mut self, id: usize, reason: Message) {
+        self.stop_reconnect(id, StoppedRetry::Notice(reason));
+    }
+
+    fn reset(&mut self, id: usize) {
+        self.retries.remove(&id);
+        self.stopped.remove(&id);
     }
 
     fn retry_ready(
@@ -116,16 +134,15 @@ impl Recovery {
         now: Instant,
     ) -> bool {
         if connected {
-            self.retries.remove(&id);
-            self.stopped.remove(&id);
+            self.reset(id);
             return false;
         }
-        if running || self.stopped.contains(&id) {
+        if running || self.stopped.contains_key(&id) {
             return false;
         }
         if !retryable {
             if self.retries.remove(&id).is_some() {
-                self.stopped.insert(id);
+                self.stopped.insert(id, StoppedRetry::Summary);
             }
             return false;
         }
@@ -143,7 +160,7 @@ impl Recovery {
             retry.due = now + retry_delay(retry.attempts);
         }
         if retry.attempts >= 5 {
-            self.stop_reconnect(id);
+            self.stop_reconnect(id, StoppedRetry::Summary);
             return false;
         }
         now >= retry.due
@@ -163,7 +180,7 @@ impl Workspace {
             return;
         };
         let connecting = retry.connecting;
-        self.recovery.stop_reconnect(id);
+        self.recovery.stop_reconnect(id, StoppedRetry::Summary);
         if connecting
             && let Some(pane) = self.panes.get(&id)
             && pane.is_running(cx)
@@ -184,26 +201,49 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pane = self.panes.get(&id)?;
+        let progress = self.recovery.progress(id, Instant::now());
+        let notice = match self.recovery.stopped.get(&id) {
+            Some(StoppedRetry::Notice(message)) => Some(message),
+            _ => None,
+        };
         if let Pane::Terminal(view) = pane
             && view.read(cx).is_ssh()
         {
-            let progress = self.recovery.progress(id, Instant::now());
-            view.update(cx, |view, cx| view.set_retry_progress(progress, cx));
-            return None;
+            // SSH already renders retry progress in its header. Only show a separate notice.
+            view.update(cx, |view, cx| {
+                view.set_retry_progress(progress.filter(|_| notice.is_none()), cx)
+            });
+            notice?;
         }
-        if !matches!(pane, Pane::Terminal(_) | Pane::Rdp(_))
-            || pane.diagnostic_state(cx) == "connected"
+        let progress = progress?;
+        let running = pane.is_running(cx);
+        if pane.diagnostic_state(cx) == "connected"
+            || (running && progress == RetryProgress::Stopped)
         {
             return None;
         }
-        let progress = self.recovery.progress(id, Instant::now())?;
-        let text = progress.label();
-        let detail = if matches!(pane, Pane::Terminal(_)) {
-            i18n_key::WORKSPACE_RETRY_SSH_DETAIL
+        let (content, can_retry) = if let Some(message) = notice {
+            (
+                ui::copyable_error(message.render()),
+                matches!(pane, Pane::Rdp(_)),
+            )
         } else {
-            i18n_key::WORKSPACE_RETRY_RDP_DETAIL
+            let detail = match pane {
+                Pane::Terminal(_) => i18n_key::WORKSPACE_RETRY_SSH_DETAIL,
+                Pane::Rdp(_) => i18n_key::WORKSPACE_RETRY_RDP_DETAIL,
+                _ => return None,
+            };
+            let content = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(progress.label())
+                .child(div().text_color(rgb(ui::colors().muted)).child(tr(detail)));
+            (
+                content,
+                !running && !matches!(progress, RetryProgress::Connecting { .. }),
+            )
         };
-        let running = pane.is_running(cx);
         Some(
             div()
                 .id(("reconnect-progress", id))
@@ -223,49 +263,49 @@ impl Workspace {
                 .gap(px(8.))
                 .text_size(px(11.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(140.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(text)
-                        .child(div().text_color(rgb(ui::colors().muted)).child(tr(detail))),
-                )
-                .when(
-                    !running && !matches!(progress, RetryProgress::Connecting { .. }),
-                    |d| {
-                        d.child(
-                            ui::text_button(
-                                ("retry-now", id),
-                                i18n_key::WORKSPACE_RETRY_NOW,
-                                ui::ButtonStyle::Neutral,
-                            )
-                            .tab_index(0)
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    if this.panes.get(&id).is_some_and(|pane| !pane.is_running(cx))
-                                    {
-                                        this.pane_event(&PaneEvent::Reconnect(id), window, cx);
-                                    }
-                                },
-                            )),
-                        )
-                    },
-                )
-                .when(!matches!(progress, RetryProgress::Stopped), |d| {
+                .child(content.flex_1().min_w(px(140.)))
+                .when(can_retry, |d| {
                     d.child(
                         ui::text_button(
-                            ("retry-stop", id),
-                            i18n_key::WORKSPACE_RETRY_STOP,
+                            ("retry-now", id),
+                            i18n_key::WORKSPACE_RETRY_NOW,
                             ui::ButtonStyle::Neutral,
                         )
+                        .debug_selector(|| "retry-now".into())
                         .tab_index(0)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.stop_pane_retry(id, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if this.panes.get(&id).is_some_and(|pane| !pane.is_running(cx)) {
+                                    this.pane_event(&PaneEvent::Reconnect(id), window, cx);
+                                }
+                            },
+                        )),
                     )
+                })
+                .child(if progress == RetryProgress::Stopped {
+                    ui::icon_button(
+                        ("dismiss-reconnect-notice", id),
+                        ui::Icon::Close,
+                        i18n_key::TERMINAL_DISMISS_NOTIFICATION,
+                    )
+                    .debug_selector(|| "dismiss-reconnect-notice".into())
+                    .tab_index(0)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(stop) = this.recovery.stopped.get_mut(&id) {
+                            *stop = StoppedRetry::Dismissed;
+                            cx.notify();
+                        }
+                    }))
+                } else {
+                    ui::text_button(
+                        ("retry-stop", id),
+                        i18n_key::WORKSPACE_RETRY_STOP,
+                        ui::ButtonStyle::Neutral,
+                    )
+                    .tab_index(0)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stop_pane_retry(id, cx);
+                    }))
                 })
                 .into_any_element(),
         )
@@ -277,8 +317,7 @@ impl Workspace {
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        self.recovery.stop_reconnect(id);
-        self.error = Some(rustterm::msg!(
+        self.recovery.pause_reconnect(id, rustterm::msg!(
             i18n_key::WORKSPACE_AUTOMATIC_RECONNECT_PAUSED_FOR_NAME_RECONNECT_MANUALLY_TO_AUTHENTICATE,
             name = name
         ));
@@ -306,8 +345,8 @@ impl Workspace {
                 })
                 .cloned()
             else {
-                self.recovery.stop_reconnect(id);
-                self.error = Some(i18n_key::CONNECTIONS_SSH_ROUTE_UNAVAILABLE.into());
+                self.recovery
+                    .pause_reconnect(id, i18n_key::CONNECTIONS_SSH_ROUTE_UNAVAILABLE.into());
                 cx.notify();
                 return;
             };
@@ -368,8 +407,7 @@ impl Workspace {
                         this.reconnect_with_credentials(current, id, secret, tunnel, window, cx);
                     }
                     Err(error) => {
-                        this.recovery.stop_reconnect(id);
-                        this.error = Some(rustterm::msg!(
+                        this.recovery.pause_reconnect(id, rustterm::msg!(
                             i18n_key::WORKSPACE_COULD_NOT_LOAD_SAVED_CREDENTIALS_FOR_NAME_RECONNECT_MANUALLY_ERROR,
                             name = current.name,
                             error = Message::from_error(error)
@@ -385,8 +423,7 @@ impl Workspace {
     }
 
     pub(super) fn reset_reconnect(&mut self, id: usize) {
-        self.recovery.retries.remove(&id);
-        self.recovery.stopped.remove(&id);
+        self.recovery.reset(id);
     }
     pub(super) fn try_saved_authentication(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing
@@ -622,7 +659,8 @@ impl Workspace {
             ..
         }) = &self.modal
         {
-            self.recovery.stop_reconnect(retry.pane());
+            self.recovery
+                .stop_reconnect(retry.pane(), StoppedRetry::Summary);
         }
         if let Some(restore) = &mut self.recovery.restoring {
             // A new pane opened after dismissal must not inherit the skipped slot.
@@ -634,7 +672,9 @@ impl Workspace {
     pub(super) fn cancel_workspace_recovery(&mut self, cx: &mut Context<Self>) {
         self.recovery.restoring = None;
         self.recovery.task = None;
-        self.recovery.stopped.extend(self.panes.keys().copied());
+        self.recovery
+            .stopped
+            .extend(self.panes.keys().map(|&id| (id, StoppedRetry::Summary)));
         self.recovery.retries.clear();
         cx.notify();
     }
@@ -858,7 +898,7 @@ impl Workspace {
             .retain(|id, _| self.panes.contains_key(id));
         self.recovery
             .stopped
-            .retain(|id| self.panes.contains_key(id));
+            .retain(|id, _| self.panes.contains_key(id));
         let now = Instant::now();
         for (&id, pane) in &self.panes {
             let retryable = match pane {
@@ -878,7 +918,7 @@ impl Workspace {
                 continue;
             }
             let Some(profile) = self.profile_for_pane(id, cx) else {
-                self.recovery.stop_reconnect(id);
+                self.recovery.stop_reconnect(id, StoppedRetry::Summary);
                 continue;
             };
             self.reconnect_in_background(profile, id, window, cx);
@@ -1009,9 +1049,12 @@ mod tests {
     use super::*;
     use rustterm::config::LocalConfig;
 
-    #[gpui::test]
-    fn detached_tabs_are_saved_once_and_remain_protected_by_the_workspace_lock(
+    fn workspace(
         app: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Workspace>,
+        &mut gpui::VisualTestContext,
     ) {
         use crate::app::Startup;
         use rustterm::config::{AppConfig, AppPaths, ConfigLock};
@@ -1028,7 +1071,7 @@ mod tests {
                 paths,
                 lock,
                 Startup {
-                    profile: profile.clone(),
+                    profile,
                     panes: 1,
                     restore: false,
                     exit_update: Default::default(),
@@ -1037,8 +1080,117 @@ mod tests {
                 cx,
             )
         });
+        (directory, workspace, cx)
+    }
+
+    #[gpui::test]
+    fn rdp_authentication_pause_clears_on_manual_reconnect_and_can_be_dismissed(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::rdp_view::RdpLaunch;
+        use rustterm::config::RdpConfig;
+
+        let (_directory, workspace, cx) = workspace(app);
+        let config = RdpConfig {
+            host: "127.0.0.1".into(),
+            username: "test".into(),
+            ..Default::default()
+        };
+        let open_paused = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            let profile = Profile::rdp("Desktop", config.clone());
+            ws.add_rdp(
+                profile.clone(),
+                RdpLaunch {
+                    config: config.clone(),
+                    secret: Secret::new(String::new()),
+                    ssh: None,
+                    reconnect: None,
+                    view: None,
+                },
+                None,
+                None,
+                window,
+                cx,
+            );
+            let id = ws.focused;
+            ws.panes[&id].close(cx);
+            ws.reconnect_in_background(profile, id, window, cx);
+            id
+        };
+        let first = workspace.update_in(cx, open_paused);
+        let retry = cx.debug_bounds("retry-now").unwrap();
+        cx.simulate_click(retry.center(), gpui::Modifiers::default());
+        let second = workspace.update_in(cx, |ws, window, cx| {
+            assert!(matches!(ws.modal, Some(Modal::Auth { .. })));
+            assert!(
+                ws.error.is_none(),
+                "stale pause in the authentication dialog"
+            );
+            assert!(ws.render_reconnect_progress(first, cx).is_none());
+            ws.cancel_reconnect_for_modal(cx);
+            ws.dismiss_modal(cx);
+            ws.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
+            open_paused(ws, window, cx)
+        });
+        let dismiss = cx.debug_bounds("dismiss-reconnect-notice").unwrap();
+        cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+        workspace.update_in(cx, |ws, window, cx| {
+            assert!(ws.render_reconnect_progress(second, cx).is_none());
+            assert!(ws.render_reconnect_progress(first, cx).is_some());
+            assert!(
+                !ws.recovery
+                    .retry_ready(second, false, false, true, Instant::now())
+            );
+            assert!(ws.recovery.retries.is_empty());
+            let profile = ws.profile_for_pane(second, cx).unwrap();
+            ws.open_or_focus_profile(profile, window, cx);
+            assert!(matches!(ws.modal, Some(Modal::Auth { .. })));
+            assert_eq!(ws.error, Some(i18n_key::UPDATES_BUSY_EXIT.into()));
+            assert!(ws.render_reconnect_progress(first, cx).is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_ssh_restart_stays_with_the_disconnected_terminal(app: &mut gpui::TestAppContext) {
+        let (_directory, workspace, cx) = workspace(app);
+        workspace.update_in(cx, |ws, window, cx| {
+            let profile = Profile::ssh("Desktop", SshConfig::default());
+            ws.add_session(
+                profile.clone(),
+                Err(anyhow::anyhow!("offline")),
+                None,
+                None,
+                window,
+                cx,
+            );
+            let id = ws.focused;
+            ws.add_session(
+                profile,
+                Err(anyhow::anyhow!("restart failed")),
+                Some(id),
+                None,
+                window,
+                cx,
+            );
+            assert!(
+                ws.error.is_none(),
+                "restart error leaked into the workspace"
+            );
+            assert!(ws.render_reconnect_progress(id, cx).is_some());
+            ws.pane_event(&PaneEvent::Reconnect(id), window, cx);
+            assert!(ws.render_reconnect_progress(id, cx).is_none());
+            assert!(ws.error.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn detached_tabs_are_saved_once_and_remain_protected_by_the_workspace_lock(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, workspace, cx) = workspace(app);
         workspace.update_in(cx, |ws, window, cx| {
             let detached = ws.tabs[0].id;
+            let profile = ws.config.profiles[0].clone();
             ws.open_profile(profile, None, window, cx);
             ws.move_dragged_tab(detached, None, None, window, cx);
             assert_eq!((ws.tabs.len(), ws.detached.len()), (1, 1));
@@ -1074,7 +1226,7 @@ mod tests {
             recovery.progress(1, now),
             Some(RetryProgress::Connecting { attempt: 1 })
         );
-        recovery.stop_reconnect(1);
+        recovery.stop_reconnect(1, StoppedRetry::Summary);
         assert_eq!(recovery.progress(1, now), Some(RetryProgress::Stopped));
         assert!(!recovery.retry_ready(1, false, false, true, now + Duration::from_secs(60)));
         recovery.retry_ready(1, true, true, false, now);
@@ -1149,9 +1301,9 @@ mod tests {
             assert!(!recovery.retry_ready(7, false, false, true, now));
         }
         assert!(recovery.retries.is_empty());
-        assert!(recovery.stopped.contains(&7));
+        assert!(recovery.stopped.contains_key(&7));
         assert!(!recovery.retry_ready(7, true, true, false, now));
-        assert!(!recovery.stopped.contains(&7));
+        assert!(!recovery.stopped.contains_key(&7));
         assert!(!recovery.retry_ready(7, false, false, true, now));
         assert_eq!(recovery.retries[&7].attempts, 0);
     }
@@ -1161,13 +1313,13 @@ mod tests {
         let mut recovery = Recovery::default();
         let now = Instant::now();
         recovery.retry_ready(1, false, false, true, now);
-        recovery.stop_reconnect(1);
+        recovery.stop_reconnect(1, StoppedRetry::Summary);
         assert!(!recovery.retry_ready(1, false, false, true, now + Duration::from_secs(60)));
         assert!(recovery.retries.is_empty());
         recovery.retry_ready(2, false, false, true, now);
         recovery.retries.get_mut(&2).unwrap().connecting = true;
         assert!(!recovery.retry_ready(2, false, false, false, now));
-        assert!(recovery.stopped.contains(&2));
+        assert!(recovery.stopped.contains_key(&2));
         assert!(recovery.retries.is_empty());
     }
 
