@@ -234,6 +234,7 @@ impl Workspace {
         self.modal_action_subscription = None;
         self.modal_bound = false;
         self.modal_scroll = gpui::ScrollHandle::new();
+        self.settings_position = Default::default();
         self.modal_generation += 1;
         self.modal_subscriptions.clear();
         self.bound_modal.clear();

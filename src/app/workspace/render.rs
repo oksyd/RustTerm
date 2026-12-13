@@ -13,6 +13,9 @@ use rustterm::i18n::tr;
 
 impl gpui::Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !window.is_window_active() || self.lock_screen.locked || self.modal_saving {
+            self.settings_position.grab = None;
+        }
         if !window.is_window_active() {
             self.tab_history.finish();
             if self.menu.take().is_some() {

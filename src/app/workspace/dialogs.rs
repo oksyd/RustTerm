@@ -3,7 +3,10 @@ use crate::app::forms::{ProbeScope, ProfileKind};
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, MouseButton, Window, div, px, relative, rgb, rgba};
+use gpui::{
+    AnyElement, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Window, div, point, px, relative, rgb, rgba,
+};
 use rustterm::config::ShortcutAction;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
@@ -12,7 +15,65 @@ mod auth;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
+const PREFERENCES_WIDTH: f32 = 900.;
+const PREFERENCES_HEIGHT: f32 = 640.;
+const MAX_WIDTH: f32 = 0.95;
+const MAX_HEIGHT: f32 = 0.92;
+
+#[derive(Default)]
+pub(super) struct SettingsPosition {
+    // Offsets are relative to the centered layout, including after a resize.
+    offset: Point<Pixels>,
+    pub(super) grab: Option<Point<Pixels>>,
+}
+
+impl SettingsPosition {
+    fn constrained(offset: Point<Pixels>, window: &Window) -> Point<Pixels> {
+        let area = WindowFrame::new(window).content_size(window.viewport_size());
+        let x = (area.width - px(PREFERENCES_WIDTH).min(area.width * MAX_WIDTH)) * 0.5;
+        let y = (area.height - px(PREFERENCES_HEIGHT).min(area.height * MAX_HEIGHT)) * 0.5;
+        point(offset.x.clamp(-x, x), offset.y.clamp(-y, y))
+    }
+}
+
 impl Workspace {
+    fn move_settings(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(grab) = self.settings_position.grab else {
+            return;
+        };
+        cx.stop_propagation();
+        if event.dragging() {
+            let offset = SettingsPosition::constrained(event.position - grab, window);
+            if self.settings_position.offset == offset {
+                return;
+            }
+            self.settings_position.offset = offset;
+        } else {
+            self.settings_position.grab = None;
+        }
+        cx.notify();
+    }
+
+    fn end_settings_drag(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(grab) = self.settings_position.grab.take() else {
+            return;
+        };
+        self.settings_position.offset =
+            SettingsPosition::constrained(event.position - grab, window);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub(super) fn render_modal(
         &self,
         window: &Window,
@@ -206,6 +267,8 @@ impl Workspace {
             }
         };
         let settings = matches!(modal, Modal::Settings(_));
+        let settings_offset =
+            settings.then(|| SettingsPosition::constrained(self.settings_position.offset, window));
         let profile = matches!(modal, Modal::Profile(_));
         let preferences = settings || profile;
         let settings_dirty = matches!(modal, Modal::Settings(form) if form.read(cx).is_dirty(cx));
@@ -262,6 +325,22 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap_2()
+                .when_some(settings_offset, |header, offset| {
+                    header
+                        .debug_selector(|| "settings-title".into())
+                        .cursor(CursorStyle::OpenHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                this.settings_position.grab = Some(event.position - offset);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::end_settings_drag))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_settings_drag))
+                })
                 .when(profile, |header| {
                     if let Modal::Profile(form) = modal {
                         header.child(ui::icon(form.read(cx).kind.icon()).size(px(18.)))
@@ -276,19 +355,27 @@ impl Workspace {
                 })
         };
         let mut card = ui::dialog_surface()
+            .when_some(settings_offset, |card, offset| {
+                card.debug_selector(|| "settings-dialog".into())
+                    .relative()
+                    .left(offset.x)
+                    .top(offset.y)
+            })
             .when(auth, |card| {
                 card.debug_selector(|| "connection-auth-dialog".into())
             })
             .w(px(if auth {
                 ui::metrics::AUTH_DIALOG_WIDTH
             } else if preferences {
-                900.
+                PREFERENCES_WIDTH
             } else {
                 700.
             }))
-            .when(preferences, |card| card.h(px(640.)).overflow_hidden())
-            .max_w(relative(0.95))
-            .max_h(relative(0.92))
+            .when(preferences, |card| {
+                card.h(px(PREFERENCES_HEIGHT)).overflow_hidden()
+            })
+            .max_w(relative(MAX_WIDTH))
+            .max_h(relative(MAX_HEIGHT))
             .flex()
             .flex_col()
             .when(!preferences, |card| card.p_4().gap_4())
@@ -372,6 +459,7 @@ impl Workspace {
                         ui::ButtonStyle::Neutral,
                         !settings || !self.modal_saving,
                     )
+                    .when(settings, |button| button.debug_selector(|| "settings-cancel".into()))
                     .track_focus(&self.modal_cancel_focus.clone().tab_stop(!settings || !self.modal_saving))
                     .focus(|style| style.bg(rgb(ui::colors().selected)).border_color(rgb(ui::colors().accent)))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -414,6 +502,19 @@ impl Workspace {
                     cx.listener(|_, _, _, cx| cx.stop_propagation()),
                 )
                 .child(card)
+                .when(
+                    settings && self.settings_position.grab.is_some(),
+                    |backdrop| {
+                        backdrop.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .cursor(CursorStyle::ClosedHand)
+                                .on_mouse_move(cx.listener(Self::move_settings)),
+                        )
+                    },
+                )
                 .into_any_element(),
         )
     }
