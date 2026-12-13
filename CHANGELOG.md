@@ -1,8 +1,18 @@
+## [0.1.39] - 2026-12-13
+
+### 🚀 Features
+
+- Make the settings dialog draggable within the main window
+- Show SSH tunnel latency in RDP and clear stale workspace notices
 ## [0.1.38] - 2026-12-12
 
 ### 🐛 Bug Fixes
 
 - Ci
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.38
 ## [0.1.37] - 2026-12-12
 
 ### 🐛 Bug Fixes
