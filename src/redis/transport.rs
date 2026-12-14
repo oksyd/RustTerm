@@ -279,13 +279,11 @@ async fn secure_stream(config: &RedisConfig, socket: Box<dyn Socket>) -> Result<
         if roots.is_empty() {
             return Err(RedisError::Tls);
         }
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| RedisError::Tls)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let tls = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| RedisError::Tls)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let server = rustls::pki_types::ServerName::try_from(host).map_err(|_| RedisError::Tls)?;
         Box::new(
             tokio_rustls::TlsConnector::from(Arc::new(tls))

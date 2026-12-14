@@ -84,7 +84,7 @@ pub(super) fn config(
     pin: Option<String>,
     challenge: Challenge,
 ) -> Result<Arc<rustls::ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls_provider();
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -113,15 +113,14 @@ pub(super) fn config(
 }
 
 pub(super) fn fingerprint(der: &[u8]) -> String {
-    let hash = Sha256::digest(der);
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(Sha256::digest(der))
 }
 
 pub(super) fn public_key(der: &[u8]) -> Result<Vec<u8>> {
     use x509_cert::der::Decode;
     let cert = x509_cert::Certificate::from_der(der).map_err(|_| RdpError::Tls)?;
-    cert.tbs_certificate
-        .subject_public_key_info
+    cert.tbs_certificate()
+        .subject_public_key_info()
         .subject_public_key
         .as_bytes()
         .map(<[u8]>::to_vec)
@@ -134,7 +133,7 @@ mod tests {
     fn verifier(pin: Option<String>) -> Verifier {
         Verifier {
             roots: None,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: crate::tls_provider(),
             pin,
             challenge: Arc::new(Mutex::new(None)),
         }

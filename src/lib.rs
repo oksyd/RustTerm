@@ -33,6 +33,24 @@ pub mod update;
 #[cfg(windows)]
 mod windows_directory;
 mod windows_filename;
+
+/// The TLS provider shared by RustTerm's clients without changing process defaults.
+pub fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    use std::sync::{Arc, LazyLock};
+    static PROVIDER: LazyLock<Arc<rustls::crypto::CryptoProvider>> = LazyLock::new(|| {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if graviola::util::is_cpu_supported() {
+            return Arc::new(rustls_graviola::default_provider());
+        }
+        #[expect(
+            deprecated,
+            reason = "rustls 0.23 exposes only this ring constructor for CPUs unsupported by Graviola"
+        )]
+        Arc::new(rustls::crypto::ring::default_provider())
+    });
+    Arc::clone(&PROVIDER)
+}
+
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod x11_connection;

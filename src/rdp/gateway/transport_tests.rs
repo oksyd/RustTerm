@@ -58,7 +58,9 @@ async fn gateway_https_child() {
         "../../../tests/fixtures/elasticsearch/server-key.pem"
     ))
     .unwrap();
-    let tls = rustls::ServerConfig::builder()
+    let tls = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();

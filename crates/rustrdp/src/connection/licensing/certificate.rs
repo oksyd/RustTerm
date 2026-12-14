@@ -1,6 +1,6 @@
 use crate::{Error, Result, wire::Reader};
 use md5::{Digest, Md5};
-use rsa::{BigUint, Pkcs1v15Sign, RsaPublicKey, pkcs1::DecodeRsaPublicKey, traits::PublicKeyParts};
+use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey, pkcs1::RsaPublicKeyRef, traits::PublicKeyParts};
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
@@ -11,7 +11,7 @@ use x509_cert::{
 
 const MAX_CHAIN: usize = 16;
 
-pub(super) fn public_key(bytes: &[u8]) -> Result<RsaPublicKey> {
+pub(super) fn public_key(bytes: &[u8]) -> Result<PublicKey> {
     let mut reader = Reader::new(bytes);
     match reader.u32_le()? & 0x7fff_ffff {
         1 => proprietary(bytes, reader),
@@ -20,7 +20,7 @@ pub(super) fn public_key(bytes: &[u8]) -> Result<RsaPublicKey> {
     }
 }
 
-fn proprietary(bytes: &[u8], mut reader: Reader<'_>) -> Result<RsaPublicKey> {
+fn proprietary(bytes: &[u8], mut reader: Reader<'_>) -> Result<PublicKey> {
     if reader.u32_le()? != 1 || reader.u32_le()? != 1 {
         return Err(Error::Unsupported(
             "licensing proprietary certificate algorithm",
@@ -45,17 +45,13 @@ fn proprietary(bytes: &[u8], mut reader: Reader<'_>) -> Result<RsaPublicKey> {
         return Err(Error::Invalid("licensing RSA lengths"));
     }
     let exponent = key.u32_le()?;
-    let modulus = BigUint::from_bytes_le(key.take(bits / 8)?);
+    let modulus = BoxedUint::from_le_slice_vartime(key.take(bits / 8)?);
     if key.take(8)? != [0; 8] {
         return Err(Error::Invalid("licensing RSA padding"));
     }
     key.finish()?;
-    let key = RsaPublicKey::new(modulus, exponent.into())
+    let key = PublicKey::new_with_size_limits(modulus, exponent.into(), bits..=bits)
         .map_err(|_| Error::Invalid("licensing RSA key"))?;
-    if key.n().bits() != bits {
-        return Err(Error::Invalid("licensing RSA bit length"));
-    }
-    validate_key(&key)?;
 
     // The well-known Terminal Services signing key authenticates the legacy
     // certificate format, not a remote identity. TLS supplies peer trust.
@@ -66,32 +62,33 @@ fn proprietary(bytes: &[u8], mut reader: Reader<'_>) -> Result<RsaPublicKey> {
         0xf6, 0x5c, 0x7d, 0x6c, 0x5e, 0x06, 0x09, 0x1a, 0xf5, 0x61, 0xbb, 0x20, 0x93, 0x09, 0x5f,
         0x05, 0x6d, 0xea, 0x87,
     ];
-    let signing_key = RsaPublicKey::new(
-        BigUint::from_bytes_le(&signing_modulus),
+    let signing_key = PublicKey::new_with_size_limits(
+        BoxedUint::from_le_slice_vartime(&signing_modulus),
         0xc088_7b5b_u32.into(),
+        512..=512,
     )
     .map_err(|_| Error::Invalid("Terminal Services signing key"))?;
     if signature.len() != 72 || signature[64..] != [0; 8] {
         return Err(Error::Invalid("licensing proprietary signature length"));
     }
-    let value = BigUint::from_bytes_le(&signature[..64]);
-    if &value >= signing_key.n() {
+    let value = BoxedUint::from_le_slice_vartime(&signature[..64]);
+    if value >= signing_key.n().as_ref() {
         return Err(Error::Invalid("licensing proprietary signature"));
     }
     let decoded = rsa::hazmat::rsa_encrypt(&signing_key, &value)
         .map_err(|_| Error::Invalid("licensing proprietary signature"))?
-        .to_bytes_le();
+        .to_le_bytes_trimmed_vartime();
     let mut expected = [0xff; 63];
     expected[..16].copy_from_slice(&Md5::digest(&bytes[..signed_length]));
     expected[16] = 0;
     expected[62] = 1;
-    if decoded.as_slice().ct_eq(&expected).unwrap_u8() != 1 {
+    if decoded.as_ref().ct_eq(&expected).unwrap_u8() != 1 {
         return Err(Error::Invalid("licensing proprietary signature"));
     }
     Ok(key)
 }
 
-fn x509(mut reader: Reader<'_>) -> Result<RsaPublicKey> {
+fn x509(mut reader: Reader<'_>) -> Result<PublicKey> {
     let count = reader.u32_le()? as usize;
     if !(2..=MAX_CHAIN).contains(&count) {
         return Err(Error::Limit("licensing X509 chain"));
@@ -104,14 +101,14 @@ fn x509(mut reader: Reader<'_>) -> Result<RsaPublicKey> {
             .map_err(|_| Error::Invalid("licensing X509 certificate"))?;
         let public_key = x509_key(&certificate)?;
         let signing_key = if let Some(previous) = &issuer {
-            if previous.tbs_certificate.subject != certificate.tbs_certificate.issuer {
+            if previous.tbs_certificate().subject() != certificate.tbs_certificate().issuer() {
                 return Err(Error::Invalid("licensing X509 issuer"));
             }
             issuer_key
                 .as_ref()
                 .ok_or(Error::Invalid("licensing X509 issuer key"))?
         } else {
-            if certificate.tbs_certificate.subject != certificate.tbs_certificate.issuer {
+            if certificate.tbs_certificate().subject() != certificate.tbs_certificate().issuer() {
                 return Err(Error::Invalid("licensing X509 root"));
             }
             &public_key
@@ -126,8 +123,8 @@ fn x509(mut reader: Reader<'_>) -> Result<RsaPublicKey> {
     issuer_key.ok_or(Error::Invalid("licensing X509 chain"))
 }
 
-fn x509_key(certificate: &Certificate) -> Result<RsaPublicKey> {
-    let info = &certificate.tbs_certificate.subject_public_key_info;
+fn x509_key(certificate: &Certificate) -> Result<PublicKey> {
+    let info = certificate.tbs_certificate().subject_public_key_info();
     // Old RDS licensing certificates use the OIW RSA signature OID in SPKI.
     match info.algorithm.oid.to_string().as_str() {
         "1.2.840.113549.1.1.1" | "1.3.14.3.2.15" => (),
@@ -137,71 +134,59 @@ fn x509_key(certificate: &Certificate) -> Result<RsaPublicKey> {
         .subject_public_key
         .as_bytes()
         .ok_or(Error::Invalid("licensing X509 public key bits"))?;
-    let key = RsaPublicKey::from_pkcs1_der(bytes)
-        .map_err(|_| Error::Invalid("licensing X509 RSA key"))?;
-    validate_key(&key)?;
-    Ok(key)
-}
-
-fn validate_key(key: &RsaPublicKey) -> Result<()> {
-    if !(512..=4096).contains(&key.n().bits()) || key.e().bits() > 32 {
+    let key =
+        RsaPublicKeyRef::from_der(bytes).map_err(|_| Error::Invalid("licensing X509 RSA key"))?;
+    let modulus = key.modulus.as_bytes();
+    let exponent = key.public_exponent.as_bytes();
+    if !(64..=512).contains(&modulus.len()) || exponent.len() > 4 {
         return Err(Error::Limit("licensing RSA key size"));
     }
-    Ok(())
+    PublicKey::new_with_size_limits(
+        BoxedUint::from_be_slice_vartime(modulus),
+        BoxedUint::from_be_slice_vartime(exponent),
+        512..=4096,
+    )
+    .map_err(|_| Error::Invalid("licensing X509 RSA key"))
 }
 
-fn verify_x509(certificate: &Certificate, key: &RsaPublicKey) -> Result<()> {
-    if certificate.signature_algorithm != certificate.tbs_certificate.signature {
+fn verify_x509(certificate: &Certificate, key: &PublicKey) -> Result<()> {
+    let algorithm = certificate.signature_algorithm();
+    let tbs = certificate.tbs_certificate();
+    if algorithm != tbs.signature() {
         return Err(Error::Invalid("licensing X509 signature algorithms"));
     }
-    let bytes = certificate
-        .tbs_certificate
+    let bytes = tbs
         .to_der()
         .map_err(|_| Error::Invalid("licensing X509 signed data"))?;
-    // DigestInfo contains a DER AlgorithmIdentifier followed by the hash. Using
-    // an unprefixed RSA verifier bridges RustCrypto digest versions; RSA padding
-    // and all hash implementations remain library operations.
-    let digest_info = match certificate.signature_algorithm.oid.to_string().as_str() {
-        "1.2.840.113549.1.1.4" => {
-            let mut value =
-                b"\x30\x20\x30\x0c\x06\x08\x2a\x86\x48\x86\xf7\x0d\x02\x05\x05\x00\x04\x10"
-                    .to_vec();
-            value.extend_from_slice(&Md5::digest(&bytes));
-            value
-        }
-        "1.2.840.113549.1.1.5" | "1.3.14.3.2.29" => {
-            let mut value =
-                b"\x30\x21\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00\x04\x14".to_vec();
-            value.extend_from_slice(&Sha1::digest(&bytes));
-            value
-        }
-        "1.2.840.113549.1.1.11" => {
-            let mut value =
-                b"\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
-                    .to_vec();
-            value.extend_from_slice(&Sha256::digest(&bytes));
-            value
-        }
-        "1.2.840.113549.1.1.12" => {
-            let mut value =
-                b"\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30"
-                    .to_vec();
-            value.extend_from_slice(&Sha384::digest(&bytes));
-            value
-        }
-        "1.2.840.113549.1.1.13" => {
-            let mut value =
-                b"\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40"
-                    .to_vec();
-            value.extend_from_slice(&Sha512::digest(&bytes));
-            value
-        }
-        _ => return Err(Error::Unsupported("licensing X509 signature algorithm")),
-    };
     let signature = certificate
-        .signature
+        .signature()
         .as_bytes()
         .ok_or(Error::Invalid("licensing X509 signature bits"))?;
-    key.verify(Pkcs1v15Sign::new_unprefixed(), &digest_info, signature)
-        .map_err(|_| Error::Invalid("licensing X509 signature"))
+    match algorithm.oid.to_string().as_str() {
+        "1.2.840.113549.1.1.4" => {
+            key.verify(Pkcs1v15Sign::new::<Md5>(), &Md5::digest(&bytes), signature)
+        }
+        "1.2.840.113549.1.1.5" | "1.3.14.3.2.29" => key.verify(
+            Pkcs1v15Sign::new::<Sha1>(),
+            &Sha1::digest(&bytes),
+            signature,
+        ),
+        "1.2.840.113549.1.1.11" => key.verify(
+            Pkcs1v15Sign::new::<Sha256>(),
+            &Sha256::digest(&bytes),
+            signature,
+        ),
+        "1.2.840.113549.1.1.12" => key.verify(
+            Pkcs1v15Sign::new::<Sha384>(),
+            &Sha384::digest(&bytes),
+            signature,
+        ),
+        "1.2.840.113549.1.1.13" => key.verify(
+            Pkcs1v15Sign::new::<Sha512>(),
+            &Sha512::digest(&bytes),
+            signature,
+        ),
+        _ => return Err(Error::Unsupported("licensing X509 signature algorithm")),
+    }
+    .map_err(|_| Error::Invalid("licensing X509 signature"))
 }

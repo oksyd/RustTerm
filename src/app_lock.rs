@@ -41,10 +41,7 @@ pub fn create(password: &str) -> Result<String, Error> {
         return Err(Error::PasswordLength);
     }
     let mut salt = [0u8; SALT_BYTES];
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut salt)
-        .map_err(|_| Error::Unavailable)?;
+    getrandom::fill(&mut salt).map_err(|_| Error::Unavailable)?;
     hasher()?
         .hash_password_with_salt(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())

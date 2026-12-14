@@ -150,7 +150,7 @@ fn client(proxy: &str, timeout: Duration) -> Result<ureq::Agent> {
         .user_agent(concat!("RustTerm/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .proxy(proxy)
-        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+        .tls_config(crate::http_transport::tls_config(roots))
         .max_redirects(5)
         .timeout_global(Some(timeout))
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -374,6 +374,19 @@ pub fn download_and_install(
 fn cancelled(cancel: &UpdateControl) -> Result<()> {
     ensure!(!cancel.is_cancelled(), "Update cancelled");
     Ok(())
+}
+
+fn sha256_reader(mut reader: impl Read) -> std::io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(hash.finalize().into()),
+            Ok(count) => hash.update(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn copy_archive(

@@ -48,7 +48,7 @@ impl Connection {
         rows: QueryRows,
         cancel: CancellationToken,
     ) -> Result<Vec<ResultSet>> {
-        let connection = self.connection.take().ok_or(DatabaseError::Disconnected)?;
+        let mut connection = self.connection.take().ok_or(DatabaseError::Disconnected)?;
         let sql = sql.to_owned();
         let stop = self.stop.clone();
         let pending = self
@@ -128,7 +128,7 @@ fn open(config: &SqliteConfig, stop: CancellationToken) -> Result<NativeConnecti
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     } | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = NativeConnection::open_with_flags(&config.path, flags)
+    let mut connection = NativeConnection::open_with_flags(&config.path, flags)
         .map_err(|_| DatabaseError::FileOpen)?;
     if !config.read_only
         && connection
@@ -241,13 +241,7 @@ fn execute(
         if stop.is_cancelled() || cancel.is_cancelled() {
             return Err(DatabaseError::Cancelled);
         }
-        output.columns(
-            statement
-                .column_names()
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
-        )?;
+        output.columns(statement.column_names().map(str::to_owned).collect())?;
         let before = connection.total_changes();
         if statement.column_count() == 0 {
             statement.execute([]).map_err(classify)?;

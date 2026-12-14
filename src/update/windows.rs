@@ -25,7 +25,7 @@ fn receipt_path(directory: &Path) -> Result<PathBuf> {
     let digest = Sha256::digest(directory.canonicalize()?.as_os_str().as_encoded_bytes());
     Ok(crate::config::cache_dir()?
         .join("portable-updates")
-        .join(format!("{digest:x}")))
+        .join(hex::encode(digest)))
 }
 
 pub(super) fn record_handoff(prepared: &portable::Prepared) -> Result<PathBuf> {

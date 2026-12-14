@@ -49,7 +49,7 @@ pub(super) fn agent(
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(config.query_timeout_secs)))
         .timeout_connect(Some(Duration::from_secs(config.timeout_secs)))
-        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+        .tls_config(crate::http_transport::tls_config(roots))
         .build();
     Ok(ureq::Agent::with_parts(
         config,

@@ -26,7 +26,9 @@ fn tls() -> tokio_rustls::TlsAcceptor {
         "../../../tests/fixtures/elasticsearch/server-key.pem"
     ))
     .unwrap();
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
@@ -110,7 +112,9 @@ async fn sql_tls_keeps_target_identity_and_rejects_wrong_names_before_authentica
                         .add(CertificateDer::from_pem_slice(&ca).unwrap())
                         .unwrap();
                     options.tls = tokio_postgres_rustls::MakeRustlsConnect::new(
-                        rustls::ClientConfig::builder()
+                        rustls::ClientConfig::builder_with_provider(crate::tls_provider())
+                            .with_safe_default_protocol_versions()
+                            .unwrap()
                             .with_root_certificates(roots)
                             .with_no_client_auth(),
                     );

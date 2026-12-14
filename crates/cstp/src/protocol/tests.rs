@@ -5,7 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::{
     TlsAcceptor,
-    rustls::{self, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer},
+    rustls::{RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer},
 };
 
 async fn request(stream: &mut (impl AsyncRead + Unpin)) -> (String, String) {
@@ -33,7 +33,7 @@ fn tls_pair() -> (Arc<ClientConfig>, TlsAcceptor) {
         generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = provider();
     let server = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()

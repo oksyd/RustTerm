@@ -24,7 +24,7 @@ mod tests;
 const MAX_SAMPLE: usize = 4 * 1024 * 1024;
 
 fn device_id(identity: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(identity))
+    hex::encode(Sha256::digest(identity))
 }
 
 /// Return opaque stable device IDs and local display names. Call off the UI thread.

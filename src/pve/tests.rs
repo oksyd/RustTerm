@@ -28,20 +28,18 @@ fn fixture_leaf() -> CertificateDer<'static> {
 }
 
 fn acceptor_for_leaf(leaf: CertificateDer<'static>) -> tokio_rustls::TlsAcceptor {
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![leaf],
-        PrivateKeyDer::from_pem_slice(include_bytes!(
-            "../../tests/fixtures/elasticsearch/server-key.pem"
-        ))
-        .unwrap(),
-    )
-    .unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf],
+            PrivateKeyDer::from_pem_slice(include_bytes!(
+                "../../tests/fixtures/elasticsearch/server-key.pem"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
     tokio_rustls::TlsAcceptor::from(Arc::new(server))
 }
 

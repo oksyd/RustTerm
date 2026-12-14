@@ -8,7 +8,7 @@ use super::{
 };
 use russh_sftp::{
     client::{RawSftpSession, error::Error as ProtocolError},
-    protocol::{FileAttributes, OpenFlags, StatusCode},
+    protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode},
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::{
@@ -836,7 +836,7 @@ async fn unique_local(path: &Path, directory: bool) -> Result<PathBuf, SftpError
 
 async fn read_chunk(
     raw: &RawSftpSession,
-    handle: &str,
+    handle: &SftpHandle,
     offset: u64,
     length: u32,
 ) -> Result<Option<Vec<u8>>, SftpError> {

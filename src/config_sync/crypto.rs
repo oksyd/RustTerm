@@ -12,10 +12,7 @@ const RECOVERY_PREFIX: &str = "rt1-";
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut bytes)
-        .map_err(|_| anyhow!("System random generator unavailable"))?;
+    getrandom::fill(&mut bytes).map_err(|_| anyhow!("System random generator unavailable"))?;
     Ok(bytes)
 }
 

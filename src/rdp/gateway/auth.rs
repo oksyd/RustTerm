@@ -75,7 +75,7 @@ impl Phase {
 fn binding(der: &[u8]) -> Result<Vec<u8>> {
     let cert = x509_cert::Certificate::from_der(der).map_err(|_| RdpError::Tls)?;
     let mut token = b"tls-server-end-point:".to_vec();
-    match cert.signature_algorithm.oid.to_string().as_str() {
+    match cert.signature_algorithm().oid.to_string().as_str() {
         "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => token.extend(Sha384::digest(der)),
         "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => token.extend(Sha512::digest(der)),
         _ => token.extend(Sha256::digest(der)),

@@ -685,7 +685,7 @@ fn decode_credssp_reply(
     })
 }
 
-// SSPI 0.23 accepts a four-octet NTSTATUS but cannot read the five-octet
+// SSPI 0.24 accepts a four-octet NTSTATUS but cannot read the five-octet
 // positive DER INTEGER used for the same value when its high bit is set.
 fn der_credssp_error(bytes: &[u8]) -> Option<u32> {
     use x509_cert::der::{
@@ -695,12 +695,12 @@ fn der_credssp_error(bytes: &[u8]) -> Option<u32> {
 
     AnyRef::from_der(bytes)
         .ok()?
-        .sequence(|fields| {
-            let version = fields.context_specific::<u32>(TagNumber::N0, TagMode::Explicit)?;
-            let code = fields.context_specific::<u32>(TagNumber::N4, TagMode::Explicit)?;
+        .sequence(|fields| -> x509_cert::der::Result<_> {
+            let version = fields.context_specific::<u32>(TagNumber(0), TagMode::Explicit)?;
+            let code = fields.context_specific::<u32>(TagNumber(4), TagMode::Explicit)?;
             if !fields.is_finished() {
-                let nonce = fields
-                    .context_specific::<OctetStringRef<'_>>(TagNumber::N5, TagMode::Explicit)?;
+                let nonce =
+                    fields.context_specific::<&OctetStringRef>(TagNumber(5), TagMode::Explicit)?;
                 if !nonce.is_some_and(|nonce| nonce.as_bytes().len() == 32) {
                     return Ok(None);
                 }

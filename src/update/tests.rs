@@ -109,6 +109,27 @@ fn reject_incomplete_ambiguous_and_external_release_assets() {
 }
 
 #[test]
+fn release_download_uses_the_shared_tls_provider() {
+    let agent = client("", Duration::from_secs(10)).unwrap();
+    let provider = agent
+        .config()
+        .tls_config()
+        .unversioned_rustls_crypto_provider()
+        .as_ref()
+        .expect("release downloads require an explicit TLS provider");
+    assert!(std::sync::Arc::ptr_eq(provider, &crate::tls_provider()));
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if graviola::util::is_cpu_supported() {
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+}
+
+#[test]
 fn proxy_validation_and_saved_preferences() {
     for proxy in [
         "",
@@ -179,7 +200,7 @@ fn https_uses_configured_connect_proxy_and_direct_ignores_environment() {
 fn checksum_filename_and_download_integrity_are_enforced() {
     let data = b"release bytes";
     let hash: [u8; 32] = Sha256::digest(data).into();
-    let hex = format!("{:x}", Sha256::digest(data));
+    let hex = hex::encode(Sha256::digest(data));
     assert_eq!(
         checksum(
             format!("{hex}  release.tar.gz\n").as_bytes(),
@@ -264,7 +285,7 @@ fn archive(
         flate2::write::GzEncoder::new(File::create(&target).unwrap(), flate2::Compression::fast());
     let mut tar = tar::Builder::new(gzip);
     let binary = b"#!/bin/sh\nprintf 'updated\\n'\n";
-    let manifest = serde_json::json!({"platform": "linux-x86_64", "variant": variant, "version": version, "binary_sha256": format!("{:x}", Sha256::digest(binary))}).to_string();
+    let manifest = serde_json::json!({"platform": "linux-x86_64", "variant": variant, "version": version, "binary_sha256": hex::encode(Sha256::digest(binary))}).to_string();
     let root = "rustterm-0.2.0-linux-x86_64";
     for (name, data) in [
         ("bin/rustterm", binary.as_slice()),

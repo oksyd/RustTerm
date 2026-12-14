@@ -7,6 +7,13 @@ use ureq::unversioned::{
     transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport},
 };
 
+pub(crate) fn tls_config(roots: ureq::tls::RootCerts) -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .root_certs(roots)
+        .unversioned_rustls_crypto_provider(crate::tls_provider())
+        .build()
+}
+
 /// DNS is performed by the connector (or SSH server), never by the HTTP layer.
 #[derive(Debug)]
 pub(crate) struct RemoteResolver;

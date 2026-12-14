@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use russh::keys::ssh_key;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -141,9 +142,7 @@ impl ManagedKeys {
             );
         } else {
             ensure!(create, tr(key::CONNECTIONS_MANAGED_KEY_DEVICE_ERROR));
-            rustls::crypto::ring::default_provider()
-                .secure_random
-                .fill(key.as_mut())
+            getrandom::fill(key.as_mut())
                 .map_err(|_| anyhow::anyhow!(tr(key::CONNECTIONS_MANAGED_KEY_DEVICE_ERROR)))?;
             let reference = CredentialRef::new();
             store.set(reference, &Secret::new(STANDARD.encode(key.as_slice())))?;

@@ -13,7 +13,7 @@ pub use workflows::SftpConflictPolicy;
 use russh::{Channel, ChannelMsg, client};
 use russh_sftp::{
     client::{Config, RawSftpSession, error::Error as ProtocolError},
-    protocol::{FileAttributes, OpenFlags, StatusCode},
+    protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode},
 };
 use std::{
     future::Future,
@@ -911,7 +911,7 @@ async fn download_file(
 async fn receive_file(
     raw: &RawSftpSession,
     state: &TransferState,
-    opened: &str,
+    opened: &SftpHandle,
     output: &mut tokio::fs::File,
 ) -> Result<(), SftpError> {
     let mut offset = 0u64;
@@ -1099,6 +1099,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
 mod tests {
     use super::*;
 
+    // SFTP handles are opaque and need not be UTF-8, even for text paths.
+    fn test_handle(path: &str) -> SftpHandle {
+        [b"\xff\0".as_slice(), path.as_bytes()].concat().into()
+    }
+
+    fn handle_path(handle: SftpHandle) -> String {
+        String::from_utf8(handle.as_bytes().strip_prefix(b"\xff\0").unwrap().to_vec()).unwrap()
+    }
+
     #[test]
     fn remote_names_follow_posix_path_rules() {
         for name in ["", ".", "..", "../secret", "/root", "a/b", "\0"] {
@@ -1128,10 +1137,14 @@ mod tests {
             }
 
             async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-                Ok(Handle { id, handle: path })
+                Ok(Handle {
+                    id,
+                    handle: test_handle(&path),
+                })
             }
 
-            async fn readdir(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+            async fn readdir(&mut self, id: u32, path: SftpHandle) -> Result<Name, Self::Error> {
+                let path = handle_path(path);
                 let files = match path.as_str() {
                     "/read-failure" => return Err(StatusCode::PermissionDenied),
                     "/empty-page" => Vec::new(),
@@ -1141,7 +1154,8 @@ mod tests {
                 Ok(Name { id, files })
             }
 
-            async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+            async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+                let handle = handle_path(handle);
                 let fail = matches!(handle.as_str(), "/read-failure" | "/close-failure");
                 self.0.lock().unwrap().push(handle);
                 if fail {
@@ -2382,8 +2396,9 @@ mod tests {
         async fn fstat(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            let handle = handle_path(handle);
             let mut result = self.lstat(id, handle.clone()).await?;
             if let Some(size) = self.remote.reported_sizes.lock().unwrap().get(&handle) {
                 result.attrs.size = Some(*size);
@@ -2393,9 +2408,10 @@ mod tests {
         async fn fsetstat(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             attrs: FileAttributes,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let handle = handle_path(handle);
             if let Some(size) = attrs.size {
                 self.remote
                     .files
@@ -2435,24 +2451,26 @@ mod tests {
             }
             Ok(russh_sftp::protocol::Handle {
                 id,
-                handle: filename,
+                handle: test_handle(&filename),
             })
         }
         async fn close(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let handle = handle_path(handle);
             *self.remote.last_closed.lock().unwrap() = Some(handle);
             Ok(ok_status(id))
         }
         async fn read(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             len: u32,
         ) -> Result<russh_sftp::protocol::Data, Self::Error> {
+            let handle = handle_path(handle);
             let mut fail = self.remote.fail_read_offset.lock().unwrap();
             if *fail == Some(offset) {
                 *fail = None;
@@ -2474,10 +2492,11 @@ mod tests {
         async fn write(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             data: Vec<u8>,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let handle = handle_path(handle);
             if self
                 .remote
                 .pause_write
@@ -2597,13 +2616,17 @@ mod tests {
             path: String,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
             self.listed = false;
-            Ok(russh_sftp::protocol::Handle { id, handle: path })
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: test_handle(&path),
+            })
         }
         async fn readdir(
             &mut self,
             id: u32,
-            path: String,
+            path: SftpHandle,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            let path = handle_path(path);
             if self.listed {
                 return Err(StatusCode::Eof);
             }

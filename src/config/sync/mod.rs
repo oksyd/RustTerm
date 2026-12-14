@@ -300,10 +300,9 @@ impl Document {
             }
         };
         identity.sort_all_objects();
-        Some(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&identity).ok()?)
-        ))
+        Some(hex::encode(Sha256::digest(
+            serde_json::to_vec(&identity).ok()?,
+        )))
     }
 
     fn validate_header(&self) -> Result<()> {

@@ -352,25 +352,23 @@ async fn untrusted_tls_is_rejected_before_credentials_are_sent() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     let (listener, mut config) = listener().await;
     config.tls = true;
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![
-            CertificateDer::from_pem_slice(include_bytes!(
-                "../../../tests/fixtures/elasticsearch/server.pem"
+    let server = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                CertificateDer::from_pem_slice(include_bytes!(
+                    "../../../tests/fixtures/elasticsearch/server.pem"
+                ))
+                .unwrap(),
+            ],
+            PrivateKeyDer::from_pem_slice(include_bytes!(
+                "../../../tests/fixtures/elasticsearch/server-key.pem"
             ))
             .unwrap(),
-        ],
-        PrivateKeyDer::from_pem_slice(include_bytes!(
-            "../../../tests/fixtures/elasticsearch/server-key.pem"
-        ))
-        .unwrap(),
-    )
-    .unwrap();
+        )
+        .unwrap();
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         assert!(

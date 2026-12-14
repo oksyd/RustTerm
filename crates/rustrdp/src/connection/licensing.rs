@@ -263,7 +263,7 @@ impl LicenseClient {
         let kind = if let Some(license) = cached {
             put_blob(&mut body, 1, &license.data)?;
             let hardware = Zeroizing::new(self.identity.encode());
-            put_blob(&mut body, 9, &keys.crypt(hardware.as_slice()))?;
+            put_blob(&mut body, 9, &keys.crypt(hardware.as_slice())?)?;
             body.extend_from_slice(&keys.mac(hardware.as_slice())?);
             0x12
         } else {
@@ -304,8 +304,8 @@ impl LicenseClient {
         let mut authenticated = Zeroizing::new(response.to_vec());
         authenticated.extend_from_slice(hardware.as_slice());
         let mut body = Vec::new();
-        put_blob(&mut body, 9, &keys.crypt(&response))?;
-        put_blob(&mut body, 9, &keys.crypt(hardware.as_slice()))?;
+        put_blob(&mut body, 9, &keys.crypt(&response)?)?;
+        put_blob(&mut body, 9, &keys.crypt(hardware.as_slice())?)?;
         body.extend_from_slice(&keys.mac(&authenticated)?);
         let reply = self.reply(0x15, &body)?;
         self.state = State::AwaitLicense;

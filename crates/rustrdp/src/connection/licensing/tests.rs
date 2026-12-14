@@ -258,7 +258,10 @@ fn published_proprietary_certificate_and_corruption() {
         e9e1d628468b4ef50adffdee2199acb4e18f5f815782ef9d965263271829dbb3
         4afd9ada42adb56921890e1dc04c1aa8aa713e0f54b99ae499683f6cd6768461
         0000000000000000");
-    assert_eq!(certificate::public_key(&bytes).unwrap().n().bits(), 512);
+    assert_eq!(
+        certificate::public_key(&bytes).unwrap().n().bit_width(),
+        512
+    );
     for index in [20, 28, 40, 108, 120, 183] {
         let mut corrupted = bytes.clone();
         corrupted[index] ^= 1;

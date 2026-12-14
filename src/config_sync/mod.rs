@@ -81,7 +81,7 @@ impl Preferences {
     }
 
     fn repo(&self, paths: &AppPaths) -> Result<Repository> {
-        let name = format!("{:x}", Sha256::digest(self.repository.as_bytes()));
+        let name = hex::encode(Sha256::digest(self.repository.as_bytes()));
         Repository::open(&directory(paths).join(name), &self.repository)
     }
 }

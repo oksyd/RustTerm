@@ -67,9 +67,7 @@ pub(super) fn hash(path: &Path) -> Result<[u8; 32]> {
         fs::metadata(path)?.len() <= MAX_ARCHIVE,
         "Update file is too large"
     );
-    let mut hash = Sha256::new();
-    std::io::copy(&mut File::open(path)?.take(MAX_ARCHIVE + 1), &mut hash)?;
-    Ok(hash.finalize().into())
+    Ok(sha256_reader(File::open(path)?.take(MAX_ARCHIVE + 1))?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

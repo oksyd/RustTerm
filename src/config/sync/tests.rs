@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{Connection, Group, Profile, SshConfig, SystemCredentialStore};
+use russh::keys::ssh_key;
 
 fn machine() -> (tempfile::TempDir, AppPaths) {
     let dir = tempfile::tempdir().unwrap();

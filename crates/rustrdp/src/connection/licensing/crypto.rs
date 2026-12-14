@@ -2,8 +2,8 @@
 //! They never select or replace the transport's security protocol.
 use crate::{Error, Result};
 use md5::{Digest, Md5};
-use rc4::{KeyInit, Rc4, StreamCipher, consts::U16};
-use rsa::{BigUint, RsaPublicKey, traits::PublicKeyParts};
+use rc4::{KeyInit, Rc4, StreamCipher};
+use rsa::{BoxedUint, PublicKey, traits::PublicKeyParts};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -27,11 +27,13 @@ impl Keys {
         Self { salt, encryption }
     }
 
-    pub fn crypt(&self, bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    pub fn crypt(&self, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let mut output = Zeroizing::new(bytes.to_vec());
         // Each independently encrypted BLOB starts a fresh RC4 state.
-        Rc4::<U16>::new((&self.encryption).into()).apply_keystream(&mut output);
-        output
+        Rc4::new_from_slice(&self.encryption)
+            .map_err(|_| Error::Invalid("licensing RC4 key"))?
+            .apply_keystream(&mut output);
+        Ok(output)
     }
 
     pub fn mac(&self, bytes: &[u8]) -> Result<[u8; 16]> {
@@ -54,7 +56,7 @@ impl Keys {
         encrypted: &[u8],
         signature: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let plain = self.crypt(encrypted);
+        let plain = self.crypt(encrypted)?;
         let expected = self.mac(&plain)?;
         if expected.as_slice().ct_eq(signature).unwrap_u8() != 1 {
             return Err(Error::Invalid("licensing message authentication"));
@@ -87,16 +89,19 @@ fn salted(secret: &[u8], first: &[u8; 32], second: &[u8; 32]) -> Zeroizing<[u8; 
     output
 }
 
-pub(super) fn encrypt_premaster(key: &RsaPublicKey, premaster: &[u8; 48]) -> Result<Vec<u8>> {
+pub(super) fn encrypt_premaster(key: &PublicKey, premaster: &[u8; 48]) -> Result<Vec<u8>> {
     // MS-RDPBCGR 5.3.4 uses little-endian raw RSA followed by eight zero bytes,
     // not PKCS#1 encryption padding. The input is a fresh 384-bit random secret.
-    let message = Zeroizing::new(BigUint::from_bytes_le(premaster));
-    if &*message >= key.n() {
+    let message = Zeroizing::new(
+        BoxedUint::from_le_slice(premaster, key.n_bits_precision())
+            .map_err(|_| Error::Invalid("licensing RSA modulus"))?,
+    );
+    if *message >= key.n().as_ref() {
         return Err(Error::Invalid("licensing RSA modulus"));
     }
     let encrypted = rsa::hazmat::rsa_encrypt(key, &message)
         .map_err(|_| Error::Invalid("licensing RSA encryption"))?;
-    let mut bytes = encrypted.to_bytes_le();
+    let mut bytes = encrypted.to_le_bytes().into_vec();
     bytes.resize(key.size() + 8, 0);
     Ok(bytes)
 }

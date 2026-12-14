@@ -29,6 +29,14 @@ pub(crate) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23 exposes only this explicit ring provider for standalone CSTP"
+    )]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub(crate) async fn connect(
     gateway: &Url,
     username: &str,
@@ -40,7 +48,7 @@ pub(crate) async fn connect(
         if roots.is_empty() {
             return Err(invalid("no trusted system certificates for VPN gateway"));
         }
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)
             .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())

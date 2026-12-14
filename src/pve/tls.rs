@@ -43,7 +43,7 @@ impl ClientTls {
         saved: Option<String>,
         prompts: Option<CertificateSender>,
     ) -> Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls_provider();
         let verifier = Arc::new(Verifier {
             roots: roots(ca)?,
             algorithms: provider.signature_verification_algorithms,
@@ -190,7 +190,7 @@ impl ServerCertVerifier for Verifier {
             }
             Err(err) => return Err(err),
         };
-        let fingerprint = format!("{:x}", Sha256::digest(end.as_ref()));
+        let fingerprint = hex::encode(Sha256::digest(end.as_ref()));
         let identity = self.identity.get_or_init(|| {
             if self.saved.is_none() && from_ca {
                 Identity::CertificateAuthority

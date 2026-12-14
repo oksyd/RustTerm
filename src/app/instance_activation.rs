@@ -25,7 +25,7 @@ fn property(directory: &Path) -> Option<Vec<u16>> {
     }
     let digest = digest.finalize();
     Some(
-        format!("RustTerm.Workspace.{digest:x}\0")
+        format!("RustTerm.Workspace.{}\0", hex::encode(digest))
             .encode_utf16()
             .collect(),
     )

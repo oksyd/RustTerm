@@ -5,7 +5,7 @@ use zip::write::SimpleFileOptions;
 fn manifest(version: &str, binary: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "version": version, "platform": "windows-x86_64", "variant": "release",
-        "binary_sha256": format!("{:x}", Sha256::digest(binary)),
+        "binary_sha256": hex::encode(Sha256::digest(binary)),
     }))
     .unwrap()
 }

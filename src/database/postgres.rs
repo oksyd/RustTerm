@@ -100,7 +100,9 @@ impl Connection {
             roots.add_parsable_certificates(transport::native_roots());
         }
         let tls = MakeRustlsConnect::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(crate::tls_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|_| DatabaseError::Tls)?
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );

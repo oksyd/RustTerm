@@ -3,6 +3,7 @@
 use crate::i18n::messages as i18n_key;
 
 use super::{ConfigError, Result, invalid, storage, validate_text};
+use russh::keys::ssh_key;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,

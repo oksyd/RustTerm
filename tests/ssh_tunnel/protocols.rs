@@ -32,7 +32,9 @@ fn fixture_tls() -> tokio_rustls::TlsAcceptor {
         PrivateKeyDer::from_pem_slice(include_bytes!("../fixtures/elasticsearch/server-key.pem"))
             .unwrap();
     tokio_rustls::TlsAcceptor::from(Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(rustterm::tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap(),

@@ -38,21 +38,23 @@ rustrdp = { version = "0.1.2", path = "crates/rustrdp", default-features = false
 
 age = { version = "0.13.0", default-features = false }
 alacritty_terminal = { version = "0.26.0", default-features = false }
-anyhow = { version = "1.0.104", default-features = false, features = ["std"] }
+anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-dirs = { version = "5.0.1", default-features = false }
-flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+dirs = { version = "7.0.0", default-features = false }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 fluent-bundle = { version = "0.16.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+getrandom = { version = "0.4.3", default-features = false }
 gpui = { version = "0.2.2", default-features = false, features = ["x11", "wayland", "windows-manifest"] }
+hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 http-body-util = { version = "0.1.5", default-features = false }
-hyper = { version = "1.12.0", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
-if-addrs = { version = "0.15.0", default-features = false }
-image = { version = "0.25.9", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+if-addrs = { version = "0.16.0", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 percent-encoding = "2.3.2"
@@ -60,63 +62,67 @@ pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption"
 portable-pty = { version = "0.9.0", default-features = false }
 qrcodegen = { version = "1.8.0", default-features = false }
 rayon-core = { version = "1.13.0", default-features = false }
-redis = { version = "1.8.0", default-features = false, features = ["tokio-comp"] }
-regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
-rtc-dtls = { version = "0.21.1", default-features = false, features = ["crypto-ring"] }
-rtc-shared = { version = "0.21.1", default-features = false }
+redis = { version = "1.8.5", default-features = false, features = ["tokio-comp"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+rtc-dtls = { version = "0.21.4", default-features = false, features = ["crypto-ring"] }
+rtc-shared = { version = "0.21.4", default-features = false }
 rusb = { version = "0.9.4", features = ["vendored"] }
-rusqlite = { version = "0.40.1", default-features = false, features = ["bundled", "hooks", "limits"] }
-russh = { version = "0.65.0", default-features = false, features = ["ring", "rsa"] }
-russh-sftp = { version = "3.0.1", default-features = false }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "limits"] }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = { version = "4.0.0", default-features = false }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = { version = "0.8.5", default-features = false }
 semver = { version = "1.0.28", default-features = false, features = ["std"] }
-serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["alloc", "raw_value"] }
-sha2 = { version = "0.10.9", default-features = false }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "raw_value"] }
+sha2 = { version = "0.11.3", default-features = false }
 socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
-ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["alloc", "ecdsa"] }
-sspi = { version = "0.23.0", default-features = false }
+sspi = { version = "0.24.0", default-features = false }
 tar = { version = "0.4.46", default-features = false }
 tempfile = { version = "3.27.0", default-features = false, features = ["getrandom"] }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process", "fs"] }
-tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process", "fs"] }
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
-toml = { version = "1.1.8", default-features = false, features = ["serde", "parse", "display"] }
+toml = { version = "1.2.3", default-features = false, features = ["serde", "parse", "display"] }
 unic-langid = { version = "0.9.6", default-features = false, features = ["likelysubtags"] }
-unicode-segmentation = { version = "1.13.3", default-features = false }
-ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
-url = { version = "2.5.8", default-features = false, features = ["std"] }
-uuid = { version = "1.26.1", default-features = false, features = ["v4", "v5", "serde"] }
+unicode-segmentation = { version = "1.14.0", default-features = false }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+url = { version = "2.5.9", default-features = false, features = ["std"] }
+uuid = { version = "1.29.3", default-features = false, features = ["v4", "v5", "serde"] }
 vnc = { package = "vnc-rs", version = "0.6.1", default-features = false }
-x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
-zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
-zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
+x509-cert = { version = "0.3.1", default-features = false, features = ["std"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+graviola = { version = "0.4.6", default-features = false }
+rustls-graviola = { version = "0.4.6", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-libc = { version = "0.2.186", default-features = false }
+# GPUI 0.2 pulls xattr 0.2.3, which uses the Linux ENOATTR alias removed in libc 0.2.190.
+libc = { version = "=0.2.189", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "event", "net", "termios", "pty"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustrdp = { version = "0.1.2", path = "crates/rustrdp", default-features = false, features = ["audio-codecs"] }
 
 async-io = "2.6.0"
-jiff = { version = "1.0.3", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
-libloading = { version = "0.8.9", default-features = false }
+jiff = { version = "1.1.1", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
+libloading = { version = "0.9.1", default-features = false }
 memmap2 = { version = "0.9.12", default-features = false }
 raw-window-handle = { version = "0.6.2", default-features = false, features = ["std"] }
 wayland-backend = { version = "0.3.17", default-features = false, features = ["client_system"] }
 wayland-client = { version = "0.31.15", default-features = false, features = ["system"] }
 wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
-x11rb = { version = "0.13.2", default-features = false, features = ["image", "randr", "resource_manager", "shape", "xfixes", "xinerama", "xinput", "xkb"] }
-xkbcommon = { version = "0.8.0", default-features = false }
+x11rb = { version = "0.14.0", default-features = false, features = ["image", "randr", "resource_manager", "shape", "xfixes", "xinerama", "xinput", "xkb"] }
+xkbcommon = { version = "0.9.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-libloading = { version = "0.8.9", default-features = false }
+libloading = { version = "0.9.1", default-features = false }
 raw-window-handle = { version = "0.6.2", default-features = false, features = ["std"] }
 whoami = { version = "2.1.3", default-features = false }
 windows = { version = "0.61.3", default-features = false, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell"] }
@@ -128,15 +134,15 @@ embed-resource = { version = "3.0.12", default-features = false }
 fluent-bundle = { version = "0.16.0", default-features = false }
 fluent-syntax = { version = "0.12.0", default-features = false }
 proc-macro2 = { version = "1.0.107", default-features = false }
-serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
-toml = { version = "1.1.8", default-features = false, features = ["serde", "parse"] }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing"] }
+toml = { version = "1.2.3", default-features = false, features = ["serde", "parse"] }
 unic-langid = { version = "0.9.6", default-features = false, features = ["likelysubtags"] }
 
 [dev-dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["test-support"] }
-rand = { version = "0.10.3", default-features = false, features = ["thread_rng"] }
+rand = { version = "0.10.5", default-features = false, features = ["thread_rng"] }
 
 [profile.dev]
 debug = 0

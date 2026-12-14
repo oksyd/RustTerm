@@ -306,7 +306,7 @@ impl Connection {
                 },
             )))
             .timeout_connect(Some(Duration::from_secs(self.config.timeout_secs)))
-            .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+            .tls_config(crate::http_transport::tls_config(roots))
             .build();
         let agent = ureq::Agent::with_parts(
             config,

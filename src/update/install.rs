@@ -273,12 +273,7 @@ impl Installation {
             .arg("--prefix")
             .arg(&self.prefix)
             .arg("--expected-manifest-sha256")
-            .arg(
-                manifest_sha256
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>(),
-            )
+            .arg(hex::encode(manifest_sha256))
             .stdin(Stdio::null())
             .output()
             .context("Could not run the installer; Python 3.11 or newer is required")?;
@@ -373,10 +368,8 @@ pub(super) fn unpack(archive: &Path, staging: &Path, release: &Release) -> Resul
             .as_str()
             .context("Missing binary checksum")?,
     )?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut File::open(package.join("bin/rustterm"))?, &mut hash)?;
     ensure!(
-        <[u8; 32]>::from(hash.finalize()) == expected,
+        sha256_reader(File::open(package.join("bin/rustterm"))?)? == expected,
         "Release executable checksum failed"
     );
     Ok(package)

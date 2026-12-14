@@ -359,7 +359,7 @@ impl Worker<'_, tokio::io::ReadHalf<tokio::io::DuplexStream>> {
                 digest.update(data);
             }
             assert_eq!(offset, size);
-            format!("{:x}", digest.finalize())
+            hex::encode(digest.finalize())
         });
         for block in 0..size.div_ceil(MIB) {
             let request = self.next_file_request().await;
