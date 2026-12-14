@@ -1,9 +1,24 @@
+## [0.1.40] - 2026-12-14
+
+### 🚀 Features
+
+- Streamline update settings and show download speed
+- Improve settings validation, draft management, and Git sync
+- Make workspace layouts responsive and notifications actionable
+
+### 🐛 Bug Fixes
+
+- *(rdp)* Handle inactive channels and mixed transports during soft-sync
 ## [0.1.39] - 2026-12-13
 
 ### 🚀 Features
 
 - Make the settings dialog draggable within the main window
 - Show SSH tunnel latency in RDP and clear stale workspace notices
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.39
 ## [0.1.38] - 2026-12-12
 
 ### 🐛 Bug Fixes
