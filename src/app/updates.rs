@@ -4,7 +4,10 @@ use rustterm::{
     i18n::{Message, messages as key},
     update::{self, Installation, Progress, Release, UpdateControl},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub enum Status {
@@ -13,11 +16,40 @@ pub enum Status {
     Checking,
     Current,
     Available,
-    Downloading(u64, u64),
+    Preparing,
+    Downloading {
+        received: u64,
+        total: u64,
+        bytes_per_second: u64,
+    },
     Verifying,
     Installing,
     Installed,
     Ready,
+}
+
+impl Status {
+    fn progress(progress: Progress, started: &mut Option<Instant>, now: Instant) -> Self {
+        match progress {
+            Progress::Download { received, total } => {
+                // Start timing when the archive stream opens, after the checksum request.
+                let elapsed = now
+                    .duration_since(*started.get_or_insert(now))
+                    .as_secs_f64();
+                Self::Downloading {
+                    received,
+                    total,
+                    bytes_per_second: if elapsed > 0. {
+                        (received as f64 / elapsed) as u64
+                    } else {
+                        0
+                    },
+                }
+            }
+            Progress::Verifying => Self::Verifying,
+            Progress::Installing => Self::Installing,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +77,7 @@ impl AutomaticUpdates {
 
 pub struct Updates {
     pub status: Status,
+    pub last_checked: Option<chrono::DateTime<chrono::Local>>,
     pub error: Option<Message>,
     pub release: Option<Release>,
     pub installation: Option<Installation>,
@@ -75,6 +108,7 @@ impl Updates {
         });
         Self {
             status: Status::Idle,
+            last_checked: None,
             error: None,
             release: None,
             installation: None,
@@ -103,12 +137,14 @@ impl Updates {
     pub fn updating(&self) -> bool {
         matches!(
             self.status,
-            Status::Downloading(..) | Status::Verifying | Status::Installing
+            Status::Preparing | Status::Downloading { .. } | Status::Verifying | Status::Installing
         )
     }
     pub fn can_cancel(&self) -> bool {
-        matches!(self.status, Status::Downloading(..) | Status::Verifying)
-            && self.cancel.can_cancel()
+        matches!(
+            self.status,
+            Status::Preparing | Status::Downloading { .. } | Status::Verifying
+        ) && self.cancel.can_cancel()
     }
     pub fn prepare_exit(&self) -> bool {
         !self.busy() || self.cancel.cancel()
@@ -141,7 +177,10 @@ impl Updates {
             Status::Checking => key::UPDATES_CHECKING.into(),
             Status::Current => key::UPDATES_CURRENT.into(),
             Status::Available => rustterm::msg!(key::UPDATES_AVAILABLE, version = version),
-            Status::Downloading(received, total) => rustterm::msg!(
+            Status::Preparing => key::UPDATES_PREPARING.into(),
+            Status::Downloading {
+                received, total, ..
+            } => rustterm::msg!(
                 key::UPDATES_DOWNLOADING,
                 percent = received.saturating_mul(100) / total.max(1)
             ),
@@ -171,6 +210,7 @@ impl Updates {
                 this.installation = installation;
                 match result {
                     Ok(release) => {
+                        this.last_checked = Some(chrono::Local::now());
                         this.status = if release.is_some() {
                             Status::Available
                         } else {
@@ -220,37 +260,26 @@ impl Updates {
         let cancel = self.cancel.clone();
         let (send, mut receive) = tokio::sync::mpsc::channel(8);
         let mut worker = cx.background_executor().spawn(async move {
+            let mut started = None;
             update::download_and_install(&release, &proxy, &installation, &cancel, |progress| {
-                let _ = send.try_send(progress);
+                let _ = send.try_send(Status::progress(progress, &mut started, Instant::now()));
             })
         });
-        self.status = Status::Downloading(0, 0);
+        self.status = Status::Preparing;
         self.error = None;
         self.operation = Some(cx.spawn(async move |this, cx| {
             loop {
                 tokio::select! {
                     result = &mut worker => {
                         let _ = this.update(cx, |this, cx| {
-                            match result {
-                                Ok(()) => this.status = if this.installation.as_ref().is_some_and(Installation::is_portable) { Status::Ready } else { Status::Installed },
-                                Err(error) => {
-                                    this.status = Status::Available;
-                                    this.error = Some(if this.cancel.is_cancelled() {
-                                        key::UPDATES_CANCELLED.into()
-                                    } else { rustterm::msg!(key::UPDATES_FAILED, error = Message::from_error(error)) });
-                                }
-                            }
+                            this.finish_install(result);
                             cx.notify();
                         });
                         return;
                     }
-                    Some(progress) = receive.recv() => {
+                    Some(status) = receive.recv() => {
                         let _ = this.update(cx, |this, cx| {
-                            this.status = match progress {
-                                Progress::Download { received, total } => Status::Downloading(received, total),
-                                Progress::Verifying => Status::Verifying,
-                                Progress::Installing => Status::Installing,
-                            };
+                            this.status = status;
                             cx.notify();
                         });
                     }
@@ -258,6 +287,29 @@ impl Updates {
             }
         }));
         cx.notify();
+    }
+
+    fn finish_install(&mut self, result: anyhow::Result<()>) {
+        self.status = match result {
+            Ok(())
+                if self
+                    .installation
+                    .as_ref()
+                    .is_some_and(Installation::is_portable) =>
+            {
+                Status::Ready
+            }
+            Ok(()) => Status::Installed,
+            Err(error) => {
+                if !self.cancel.is_cancelled() {
+                    self.error = Some(rustterm::msg!(
+                        key::UPDATES_FAILED,
+                        error = Message::from_error(error)
+                    ));
+                }
+                Status::Available
+            }
+        };
     }
 }
 impl Drop for Updates {
@@ -269,6 +321,55 @@ impl Drop for Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext as _;
+
+    #[test]
+    fn transfer_rate_measures_bytes_per_second_from_the_start_of_the_archive() {
+        let now = Instant::now();
+        let mut start = None;
+        let sample = |received| Progress::Download {
+            received,
+            total: 4096,
+        };
+        assert!(matches!(
+            Status::progress(sample(0), &mut start, now),
+            Status::Downloading {
+                bytes_per_second: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Status::progress(sample(2048), &mut start, now + Duration::from_secs(2)),
+            Status::Downloading {
+                bytes_per_second: 1024,
+                ..
+            }
+        ));
+    }
+
+    #[gpui::test]
+    fn cancelled_download_returns_to_available_without_a_failure(app: &mut gpui::TestAppContext) {
+        let updates = app.new(|cx| {
+            Updates::new(
+                &Settings {
+                    check_updates: false,
+                    ..Settings::default()
+                },
+                cx,
+            )
+        });
+        updates.update(app, |updates, cx| {
+            updates.status = Status::Preparing;
+            updates.cancel(cx);
+            updates.finish_install(Err(anyhow::anyhow!("cancelled")));
+            assert!(matches!(updates.status, Status::Available));
+            assert!(updates.error.is_none());
+            updates.cancel = Arc::default();
+            updates.finish_install(Err(anyhow::anyhow!("network failure")));
+            assert!(matches!(updates.status, Status::Available));
+            assert!(updates.error.is_some());
+        });
+    }
 
     #[test]
     fn automatic_portable_download_preference_round_trips_without_opting_in_old_profiles() {

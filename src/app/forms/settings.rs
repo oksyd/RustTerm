@@ -142,6 +142,7 @@ pub struct SettingsForm {
     section_focus: [FocusHandle; SettingsSection::ALL.len()],
     scroll_handles: [ScrollHandle; SettingsSection::ALL.len()],
     updates: Entity<Updates>,
+    update_proxy_expanded: bool,
     _subscriptions: Vec<Subscription>,
     lock: LockFields,
     pub(crate) sync: SyncForm,
@@ -222,6 +223,7 @@ impl SettingsForm {
         let mut form = Self {
             fields,
             updates,
+            update_proxy_expanded: false,
             values: settings.clone(),
             initial,
             section: SettingsSection::General,
@@ -316,7 +318,10 @@ impl SettingsForm {
             SettingsSection::Terminal => self.fields.selected_inputs(TERMINAL_FIELDS),
             SettingsSection::Security => self.security_inputs(cx),
             SettingsSection::Sync => self.sync_inputs(),
-            SettingsSection::Updates => self.fields.selected_inputs(&[i18n_key::UPDATES_PROXY]),
+            SettingsSection::Updates if self.update_proxy_expanded => {
+                self.fields.selected_inputs(&[i18n_key::UPDATES_PROXY])
+            }
+            SettingsSection::Updates => Vec::new(),
         }
     }
 
@@ -347,6 +352,9 @@ impl SettingsForm {
         self.shortcut_editor.cancel();
         self.section = section;
         self.section_focus[section as usize].focus(window);
+        if section == SettingsSection::Updates && self.update_proxy(cx).is_err() {
+            self.expand_update_proxy(window, cx);
+        }
         cx.notify();
     }
 
@@ -434,9 +442,10 @@ impl SettingsForm {
             Ok(settings)
         };
         let mut settings = history().map_err(|error| (SettingsSection::Terminal, error))?;
-        settings.update_proxy = get(i18n_key::UPDATES_PROXY).trim().to_owned();
-        rustterm::update::validate_proxy(&settings.update_proxy)
-            .map_err(|error| (SettingsSection::Updates, error))?;
+        settings.update_proxy = self
+            .update_proxy(cx)
+            .map_err(|error| (SettingsSection::Updates, error))?
+            .to_owned();
         Ok(settings)
     }
 }
