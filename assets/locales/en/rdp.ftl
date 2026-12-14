@@ -598,3 +598,13 @@ rdp-serial-invalid = Enter a COM port or a local ttyUSB, ttyACM or ttyS device p
 rdp-devices-help = Leave blank to disable. A remote session can control shared devices. USB requires a unique vendor-specific device and may interrupt local use. Reconnect after unlocking to share devices again. Serial port examples include COM3 and /dev/ttyUSB0.
 
 rdp-device-unavailable = Local device unavailable. Check the device and access permissions.
+rdp-share-limit = Remove a shared folder before adding another.
+rdp-desktop-required = Connect to the remote desktop first.
+rdp-control-required = Capture the remote keyboard and mouse first.
+rdp-enable-clipboard-files = Enable clipboard sharing and file transfer in the connection settings.
+rdp-enable-output = Enable remote audio playback in the connection settings.
+rdp-enable-input = Enable microphone redirection in the connection settings.
+rdp-relative-unavailable = Relative mouse input is unavailable in this session.
+rdp-display-unavailable = Display reconfiguration is unavailable in this session.
+rdp-no-files-in-progress = No file transfer is in progress.
+rdp-sharing-unavailable = Shared folders are unavailable in this session.

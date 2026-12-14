@@ -354,7 +354,7 @@ impl TerminalView {
                     .filter(|_| !self.show_final_alternate),
                 |header, label| {
                     header.child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             ("bottom", pane_index),
                             Icon::ChevronDown,
                             if label == i18n_key::TERMINAL_NEW_OUTPUT {
@@ -362,7 +362,9 @@ impl TerminalView {
                             } else {
                                 i18n_key::TERMINAL_SCROLL_TO_BOTTOM_AND_RESUME_FOLLOWING
                             },
-                            self.visible && !self.chrome_blocked(cx),
+                            (!self.visible || self.chrome_blocked(cx)).then_some(
+                                i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST,
+                            ),
                         )
                         .when(label == i18n_key::TERMINAL_NEW_OUTPUT, |button| {
                             button.bg(rgb(ui::colors().selected))

@@ -127,11 +127,11 @@ impl ProfileForm {
         } else {
             key::CONNECTIONS_TEST_VPN_GATEWAY
         };
-        let action = ui::text_button_enabled(
+        let action = ui::text_button_with_reason(
             "test-vpn-gateway",
             label,
             ui::ButtonStyle::Neutral,
-            running != Some(ProbeScope::Destination),
+            (running == Some(ProbeScope::Destination)).then_some(key::CONNECTIONS_WAIT_FOR_TEST),
         )
         .on_click(cx.listener(|_, _, _, cx| cx.emit(ProbeScope::Gateway)));
         column()

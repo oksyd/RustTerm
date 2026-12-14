@@ -43,3 +43,6 @@ sync-wait-for-operation = Git sync is in progress. Change the lock password afte
 sync-unlock-recovery = Get recovery key
 sync-recovery-auth = Enter this device’s lock password to access the recovery key.
 sync-password-history = Changing your lock password protects the same sync key. Someone with the old password and repository history may still recover the key. If the old password was exposed, start sync in a new repository with a new key.
+sync-enter-repository = Enter the Git repository address first.
+sync-enter-password = Enter the lock password for this device.
+sync-enter-remote-secret = Enter the original password or recovery key.

@@ -111,9 +111,7 @@ impl Workspace {
         {
             return;
         }
-        if self.menu.take().is_some() {
-            self.restore_popup_focus(window, cx);
-        }
+        self.dismiss_menu(window, cx);
         self.remember_popup_focus(window, cx);
         self.release_rdp_control(cx);
         self.menu = Some(Menu::Tab(TabMenu {

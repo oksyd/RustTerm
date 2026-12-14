@@ -53,3 +53,4 @@ ports-invalid-address = 请选择具体的本机回环或局域网地址。
 ports-finish-edit = 请先保存或取消正在编辑的端口规则。
 ports-rules = 转发规则
 ports-failed = 失败
+ports-discovery-busy = 正在发现服务，请稍候。

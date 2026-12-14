@@ -1,9 +1,6 @@
 use super::*;
 use crate::app::ui;
-use gpui::{
-    AnyElement, Decorations, KeyDownEvent, MouseButton, Render, WeakEntity, WindowControlArea, div,
-    rgb,
-};
+use gpui::{AnyElement, KeyDownEvent, MouseButton, Render, WeakEntity, div, rgb};
 
 pub(in crate::app::workspace) struct DetachedWindow {
     owner: WeakEntity<Workspace>,
@@ -174,36 +171,9 @@ impl Workspace {
             })
             .detach();
     }
-    fn detached_titlebar(
-        &self,
-        host: &DetachedTabs,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let mut strip = div()
-            .id("detached-tab-strip")
-            .relative()
-            .h_full()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .overflow_x_scroll();
-        for tab in &host.tabs {
-            strip = strip.child(self.render_workspace_tab(tab, None, cx));
-        }
-        let custom =
-            cfg!(windows) || matches!(window.window_decorations(), Decorations::Client { .. });
-        let filler = div()
-            .id("detached-window-drag-area")
-            .min_w(px(32.))
-            .flex_1()
-            .h_full()
-            .when(custom, |el| {
-                el.window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::caption_mouse_down))
-            });
-        let strip = super::super::chrome::tab_drag::strip(strip.child(filler));
+    fn detached_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let controls = super::super::chrome::window_controls_width(window);
+        let strip = self.render_tabs(content_size(window, false).0 - controls, window, cx);
         let bar = div()
             .id("detached-window-titlebar")
             .h(px(ui::TITLE_HEIGHT))
@@ -215,7 +185,7 @@ impl Workspace {
             .border_b_1()
             .border_color(rgb(ui::colors().border))
             .child(strip);
-        if custom {
+        if controls > 0. {
             self.add_window_controls(bar, window, cx).into_any_element()
         } else {
             bar.into_any_element()
@@ -229,6 +199,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.note_activity();
+        if self.menu_key(event, window, cx) {
+            return;
+        }
         let id = window.window_handle().window_id();
         let Some(focused) = self.detached_active_pane(id) else {
             return;
@@ -287,9 +260,11 @@ impl Workspace {
             if let Some(index) = next {
                 host.active = index;
                 host.zoomed = None;
-                if let Some(pane) = self.panes.get(&host.tabs[index].focused) {
+                let focused = host.tabs[index].focused;
+                if let Some(pane) = self.panes.get(&focused) {
                     pane.focus_handle(cx).focus(window);
                 }
+                self.acknowledge_command(focused);
                 self.sync_visibility(cx);
                 cx.notify();
             }
@@ -346,7 +321,6 @@ impl Workspace {
             window.set_window_title(&title);
             *last_title = title;
         }
-        let toolbar = (!immersive).then(|| self.detached_titlebar(host, window, cx));
         let mut node = if immersive {
             Some(focused)
         } else {
@@ -354,6 +328,10 @@ impl Workspace {
         }
         .map(PaneNode::Leaf)
         .unwrap_or_else(|| tab.layout.clone());
+        if !window.is_window_active() || immersive {
+            self.dismiss_menu(window, cx);
+        }
+        let toolbar = (!immersive).then(|| self.detached_titlebar(window, cx));
         let area = content_size(window, immersive);
         node.fit(area, &|pane| self.panes[&pane].minimum_size(cx));
         if immersive {
@@ -396,7 +374,8 @@ impl Workspace {
                     }
                 }),
             )
-            .child(div().flex_1().min_h_0().min_w_0().child(body));
+            .child(div().flex_1().min_h_0().min_w_0().child(body))
+            .children(self.render_menu(window, cx));
         frame.wrap(root, window)
     }
 }

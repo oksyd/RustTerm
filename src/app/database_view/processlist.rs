@@ -164,11 +164,7 @@ impl DatabaseView {
             && !self.window_state.is_locked()
     }
     fn monitor_connected(&self) -> bool {
-        self.interactive()
-            && self
-                .client
-                .as_ref()
-                .is_some_and(DatabaseClient::is_connected)
+        self.connection_blocker().is_none()
     }
     pub(super) fn open_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.interactive() || self.monitor.is_none() {

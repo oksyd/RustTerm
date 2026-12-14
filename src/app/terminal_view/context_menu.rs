@@ -104,6 +104,24 @@ impl TerminalView {
             .find(|block| block.marker.id == id)
     }
 
+    fn context_disabled_reason(&self, action: Action) -> &'static str {
+        if self.show_final_alternate {
+            return i18n_key::TERMINAL_FINAL_ALTERNATE_SCREEN_SNAPSHOT_READ_ONLY;
+        }
+        match action {
+            Action::Copy => i18n_key::TERMINAL_NO_SELECTION,
+            Action::Paste => i18n_key::TERMINAL_NEEDS_LIVE_INPUT,
+            Action::SelectAll | Action::Find => i18n_key::TERMINAL_NO_CONTENT,
+            Action::CopyOutput if self.selected_menu_block().is_some() => {
+                i18n_key::TERMINAL_BLOCK_NO_OUTPUT
+            }
+            Action::SelectBlock | Action::CopyCommand | Action::CopyOutput => {
+                i18n_key::TERMINAL_NEEDS_COMMAND_BLOCK
+            }
+            Action::Bottom => i18n_key::TERMINAL_AT_BOTTOM,
+        }
+    }
+
     fn context_action_enabled(&self, action: Action) -> bool {
         match action {
             Action::Copy => {
@@ -251,6 +269,9 @@ impl TerminalView {
                     enabled,
                     index == self.context_menu_index,
                 )
+                .when(!enabled, |row| {
+                    row.tooltip(ui::hint(tr(self.context_disabled_reason(action))))
+                })
                 .when(enabled, |d| {
                     d.on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.context_menu_index != index {

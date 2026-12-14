@@ -194,7 +194,7 @@ impl DatabaseView {
                         render::action(
                             "overview-new-query",
                             i18n_key::DATABASE_NEW_SQL_QUERY,
-                            self.interactive(),
+                            self.interactive_blocker(),
                             ButtonStyle::Primary,
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.new_query(window, cx))),

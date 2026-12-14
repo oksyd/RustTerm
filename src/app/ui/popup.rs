@@ -7,6 +7,79 @@ use gpui::{
 pub const PADDING: f32 = 5.;
 pub const GAP: f32 = 4.;
 
+/// Measure a trigger in window coordinates, including after a resize or dock change.
+pub fn measure_button<T: 'static>(
+    cx: &gpui::Context<T>,
+    record: impl FnOnce(&mut T, Bounds<Pixels>) -> bool + 'static,
+) -> gpui::Canvas<()> {
+    let entity = cx.entity();
+    gpui::canvas(
+        move |bounds, window, cx| {
+            if entity.update(cx, |this, _| record(this, bounds)) {
+                // Layout for this frame already used the previous location.
+                window.defer(cx, |window, _| window.refresh());
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+pub fn at_button(
+    button: Bounds<Pixels>,
+    mut requested: Size<Pixels>,
+    limits: Bounds<Pixels>,
+    align_right: bool,
+) -> Bounds<Pixels> {
+    let x = if align_right {
+        button.right() - requested.width
+    } else {
+        button.left()
+    };
+    let below = (button.bottom() + px(GAP)).max(limits.top());
+    let above = (button.top() - px(GAP)).min(limits.bottom());
+    let down = (limits.bottom() - below).max(px(0.));
+    let up = (above - limits.top()).max(px(0.));
+    let y = if down < requested.height && up > down {
+        requested.height = requested.height.min(up);
+        above - requested.height
+    } else {
+        requested.height = requested.height.min(down);
+        below
+    };
+    fit(point(x, y), requested, limits)
+}
+
+/// Return pane-local coordinates. Context menus pass the click separately.
+pub fn in_pane(
+    button: Option<Bounds<Pixels>>,
+    click: Option<Point<Pixels>>,
+    pane: Bounds<Pixels>,
+    requested: Size<Pixels>,
+) -> Bounds<Pixels> {
+    let limits = Bounds::new(
+        point(px(GAP), px(GAP)),
+        gpui::size(
+            (pane.size.width - px(2. * GAP)).max(px(0.)),
+            (pane.size.height - px(2. * GAP)).max(px(0.)),
+        ),
+    );
+    if let Some(position) = click {
+        return fit(position, requested, limits);
+    }
+    let trigger = button.map_or_else(
+        || {
+            Bounds::new(
+                point(limits.right(), px(super::PANE_HEADER_HEIGHT)),
+                gpui::size(px(0.), px(0.)),
+            )
+        },
+        |button| Bounds::new(button.origin - pane.origin, button.size),
+    );
+    at_button(trigger, requested, limits, true)
+}
+
 /// Clamp both size and origin; even a narrow split cannot push a popup outside it.
 pub fn fit(
     anchor: Point<Pixels>,
@@ -154,5 +227,24 @@ mod tests {
         for anchor in [point(px(-20.), px(0.)), point(px(900.), px(600.))] {
             assert_eq!(fit(anchor, gpui::size(px(300.), px(200.)), limits), limits);
         }
+    }
+
+    #[test]
+    fn split_pane_buttons_flip_above_but_context_menus_keep_the_pointer() {
+        let pane = Bounds::new(point(px(360.), px(130.)), gpui::size(px(240.), px(180.)));
+        let button = Bounds::new(point(px(530.), px(255.)), gpui::size(px(28.), px(28.)));
+        let requested = gpui::size(px(160.), px(260.));
+        let menu = in_pane(Some(button), None, pane, requested);
+        assert_eq!(menu.right(), button.right() - pane.left());
+        assert_eq!(menu.bottom(), button.top() - pane.top() - px(GAP));
+        assert!(menu.top() >= px(GAP));
+        let position = point(px(12.), px(50.));
+        let popup = in_pane(
+            Some(button),
+            Some(position),
+            pane,
+            gpui::size(px(120.), px(60.)),
+        );
+        assert_eq!(popup.origin, position);
     }
 }

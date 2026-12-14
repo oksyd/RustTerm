@@ -84,6 +84,7 @@ pub struct DatabaseView {
     window_state: WindowState,
     focus: FocusHandle,
     menu_open: bool,
+    menu_button: Option<gpui::Bounds<gpui::Pixels>>,
     menu_index: usize,
     menu_return_focus: Option<FocusHandle>,
     client: Option<DatabaseClient>,
@@ -215,6 +216,7 @@ impl DatabaseView {
             window_state,
             focus,
             menu_open: false,
+            menu_button: None,
             menu_index: 0,
             menu_return_focus: None,
             client: None,
@@ -553,13 +555,29 @@ impl DatabaseView {
             && !self.window_state.prompts.is_busy()
             && !self.native_pending
     }
-    fn available(&self) -> bool {
-        self.interactive()
-            && self.busy.is_none()
-            && self
+
+    fn interactive_blocker(&self) -> Option<&'static str> {
+        (!self.interactive()).then_some(i18n_key::COMMON_FINISH_THE_CURRENT_DIALOG_FIRST)
+    }
+
+    fn connection_blocker(&self) -> Option<&'static str> {
+        self.interactive_blocker().or_else(|| {
+            (!self
                 .client
                 .as_ref()
-                .is_some_and(DatabaseClient::is_connected)
+                .is_some_and(DatabaseClient::is_connected))
+            .then_some(i18n_key::COMMON_OPEN_A_DATABASE_CONNECTION_FIRST)
+        })
+    }
+
+    fn request_blocker(&self) -> Option<&'static str> {
+        self.busy
+            .map(|_| i18n_key::COMMON_WAIT_FOR_THE_CURRENT_DATABASE_REQUEST_OR_CANCEL_IT)
+            .or_else(|| self.connection_blocker())
+    }
+
+    fn available(&self) -> bool {
+        self.request_blocker().is_none()
     }
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.close_monitor();

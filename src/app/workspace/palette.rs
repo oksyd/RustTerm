@@ -958,6 +958,7 @@ impl Workspace {
                             });
                         div()
                             .id(("palette-item", index))
+                            .tooltip(ui::hint(format!("{}\n{}", item.label, item.detail)))
                             .when(history.is_some(), |row| row.group("palette-history-row"))
                             .px_3()
                             .py_2()

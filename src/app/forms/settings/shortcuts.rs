@@ -175,11 +175,11 @@ impl SettingsForm {
                 })),
             )
             .child(
-                ui::icon_button_enabled(
+                ui::icon_button_with_reason(
                     ("shortcut-clear", action as usize),
                     Icon::Close,
                     key::SETTINGS_SHORTCUT_CLEAR,
-                    binding.is_some(),
+                    binding.is_none().then_some(key::SETTINGS_NO_SHORTCUT),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shortcut_editor.cancel();
@@ -188,11 +188,12 @@ impl SettingsForm {
                 })),
             )
             .child(
-                ui::icon_button_enabled(
+                ui::icon_button_with_reason(
                     ("shortcut-default", action as usize),
                     Icon::Refresh,
                     key::SETTINGS_SHORTCUT_DEFAULT,
-                    binding != Some(&action.default_binding()),
+                    (binding == Some(&action.default_binding()))
+                        .then_some(key::SETTINGS_ALREADY_DEFAULT),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.choose_shortcut(action, action.default_binding(), cx)

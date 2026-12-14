@@ -26,6 +26,28 @@ fn workspace_notice_does_not_become_an_authentication_error(app: &mut TestAppCon
 }
 
 #[gpui::test]
+fn showing_and_dismissing_a_global_error_never_resizes_the_session(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(760.), px(520.)));
+    cx.run_until_parked();
+    let size = workspace.read_with(cx, |ws, _| ws.terminal_size);
+    let text = "Configuration save failed\n".repeat(10);
+    workspace.update_in(cx, |ws, _, cx| {
+        ws.error = Some(rustterm::i18n::Message::from_error(text));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(workspace.read_with(cx, |ws, _| ws.terminal_size), size);
+    let close = cx.debug_bounds("dismiss-workspace-error").unwrap();
+    cx.simulate_click(close.center(), Modifiers::default());
+    cx.run_until_parked();
+    workspace.read_with(cx, |ws, _| {
+        assert!(ws.error.is_none());
+        assert_eq!(ws.terminal_size, size);
+    });
+}
+
+#[gpui::test]
 fn dismissing_the_workspace_banner_keeps_the_failed_save_retry(app: &mut TestAppContext) {
     let (_directory, workspace, cx) = workspace(app, AppConfig::default());
     let failure = rustterm::i18n::Message::from_error("write failed");

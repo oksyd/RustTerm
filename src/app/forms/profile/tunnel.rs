@@ -136,6 +136,7 @@ impl ProfileForm {
         let mut picker = column().child(
             div()
                 .id("ssh-tunnel")
+                .tooltip(ui::hint(selected_label.clone()))
                 .track_focus(&self.tunnel_focus)
                 .tab_index(0)
                 .flex()
@@ -185,6 +186,7 @@ impl ProfileForm {
                     .border_color(rgb(ui::colors().border))
                     .bg(rgb(ui::colors().raised))
                     .children(self.routes().enumerate().map(|(index, route)| {
+                        let name = route.label();
                         div()
                             .id(("redis-tunnel-option", index))
                             .px_2()
@@ -206,7 +208,8 @@ impl ProfileForm {
                             .border_1()
                             .border_color(rgb(ui::colors().border))
                             .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                            .child(route.label())
+                            .tooltip(ui::hint(name.clone()))
+                            .child(div().min_w_0().truncate().child(name))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_route(index, cx);
                                 this.tunnel_focus.focus(window);

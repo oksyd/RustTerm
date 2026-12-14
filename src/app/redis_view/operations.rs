@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::ui::{ButtonStyle, text_button_enabled};
+use crate::app::ui::{ButtonStyle, text_button_with_reason};
 use gpui::{AnyElement, div, prelude::*, px, rgb, uniform_list};
 use rustterm::i18n::messages as i18n_key;
 
@@ -65,7 +65,7 @@ impl Operations {
 }
 impl RedisView {
     pub(super) fn disabled_reason(&self) -> Option<&'static str> {
-        if self.busy.is_some() || self.ops.busy {
+        if self.busy.is_some() {
             Some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_REDIS_REQUEST_TO_FINISH)
         } else if self.native_pending {
             Some(i18n_key::COMMON_CLOSE_THE_CURRENT_DIALOG_TO_CONTINUE)
@@ -79,7 +79,19 @@ impl RedisView {
     }
 
     pub(super) fn can_select_section(&self) -> bool {
-        self.enabled() && !self.ops.busy && !self.window_state.is_locked()
+        self.section_blocker().is_none()
+    }
+
+    pub(super) fn section_blocker(&self) -> Option<&'static str> {
+        self.disabled_reason()
+            .or(self
+                .ops
+                .busy
+                .then_some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_REDIS_REQUEST_TO_FINISH))
+            .or(self
+                .window_state
+                .is_locked()
+                .then_some(i18n_key::SETTINGS_UNLOCK))
     }
 
     pub(super) fn select_section(
@@ -285,7 +297,7 @@ impl RedisView {
             toolbar = toolbar
                 .child(div().flex_1().child(self.ops.pattern.clone()))
                 .child(
-                    text_button_enabled(
+                    text_button_with_reason(
                         "redis-subscribe",
                         if self.ops.subscribing {
                             i18n_key::COMMON_CONNECTING_PROGRESS
@@ -295,16 +307,25 @@ impl RedisView {
                             i18n_key::REDIS_SUBSCRIBE
                         },
                         ButtonStyle::Neutral,
-                        !self.ops.subscribing && (self.ops.subscribed || self.enabled()),
+                        if self.ops.subscribing {
+                            Some(i18n_key::COMMON_CONNECTING_PROGRESS)
+                        } else if self.ops.subscribed {
+                            None
+                        } else {
+                            self.disabled_reason()
+                        },
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_subscription(cx))),
                 )
                 .child(
-                    text_button_enabled(
+                    text_button_with_reason(
                         "clear-messages",
                         i18n_key::REDIS_CLEAR,
                         ButtonStyle::Neutral,
-                        !self.ops.messages.is_empty(),
+                        self.ops
+                            .messages
+                            .is_empty()
+                            .then_some(i18n_key::REDIS_NO_MESSAGES),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.window_state.is_locked() {
@@ -325,7 +346,7 @@ impl RedisView {
                     },
                 )))
                 .child(
-                    text_button_enabled(
+                    text_button_with_reason(
                         "refresh-redis-status",
                         if self.ops.busy {
                             i18n_key::COMMON_LOADING
@@ -333,7 +354,7 @@ impl RedisView {
                             i18n_key::COMMON_REFRESH
                         },
                         ButtonStyle::Neutral,
-                        self.can_select_section(),
+                        self.section_blocker(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_operations(cx))),
                 );
@@ -402,11 +423,11 @@ impl RedisView {
                         .child(div().w(px(150.)).child(self.ops.channel.clone()))
                         .child(div().flex_1().child(self.ops.payload.clone()))
                         .child(
-                            text_button_enabled(
+                            text_button_with_reason(
                                 "publish-message",
                                 i18n_key::REDIS_PUBLISH,
                                 ButtonStyle::Primary,
-                                self.can_select_section(),
+                                self.section_blocker(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.publish_message(cx))),
                         ),

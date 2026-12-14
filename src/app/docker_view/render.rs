@@ -3,7 +3,7 @@ use crate::app::ui::{self, ButtonStyle, Icon};
 use gpui::{AnyElement, ClipboardItem, Div, MouseButton, Render, div, px, rgb, uniform_list};
 impl Render for DockerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = self.interactive(cx);
+        let unavailable = self.action_blocker(cx);
         let mut body = div()
             .id("docker-workspace")
             .size_full()
@@ -50,6 +50,7 @@ impl Render for DockerView {
                         bar.child(div().flex_1().min_w_0().child(self.search.clone()))
                     })
                     .when(self.selected.is_some(), |bar| {
+                        let name = self.selected_name();
                         bar.child(
                             ui::icon_button("docker-back", Icon::ChevronLeft, key::DOCKER_BACK)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -63,24 +64,26 @@ impl Render for DockerView {
                                 .min_w_0()
                                 .truncate()
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(self.selected_name()),
+                                .id("docker-selected-name")
+                                .tooltip(ui::hint(name.clone()))
+                                .child(name),
                         )
                     })
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "docker-refresh",
                             Icon::Refresh,
                             key::DOCKER_REFRESH,
-                            enabled && self.request.is_none() && self.action_task.is_none(),
+                            unavailable.or(self.request.is_some().then_some(key::DOCKER_BUSY)),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "docker-socket-toggle",
                             Icon::Settings,
                             key::DOCKER_SOCKET,
-                            enabled && self.action_task.is_none(),
+                            unavailable,
                         )
                         .when(self.show_socket, |d| d.bg(rgb(ui::colors().selected)))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -106,11 +109,11 @@ impl Render for DockerView {
                     .child(self.socket.clone())
                     .child(muted(tr(key::DOCKER_SOCKET_HINT)))
                     .child(
-                        ui::text_button_enabled(
+                        ui::text_button_with_reason(
                             "docker-connect",
                             key::DOCKER_APPLY,
                             ButtonStyle::Primary,
-                            enabled && self.action_task.is_none(),
+                            unavailable,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
                     ),
@@ -143,6 +146,12 @@ impl Render for DockerView {
     }
 }
 impl DockerView {
+    fn action_blocker(&self, cx: &gpui::App) -> Option<&'static str> {
+        (!self.interactive(cx))
+            .then_some(key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST)
+            .or(self.action_task.is_some().then_some(key::DOCKER_BUSY))
+    }
+
     fn list_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -325,7 +334,8 @@ impl DockerView {
             .unwrap_or_default()
     }
     fn container(&self, cx: &mut Context<Self>) -> AnyElement {
-        let enabled = self.interactive(cx) && self.action_task.is_none();
+        let unavailable = self.action_blocker(cx);
+        let enabled = unavailable.is_none();
         let running = self.details.as_ref().is_some_and(|d| d.state.running);
         let tabs = div()
             .min_w_0()
@@ -372,7 +382,9 @@ impl DockerView {
                                 .focus(|s| s.bg(rgb(ui::colors().selected)))
                                 .on_click(cx.listener(move |this, _, _, cx| this.page(page, cx)))
                         })
-                        .when(!enabled, |tab| tab.opacity(0.5))
+                        .when_some(unavailable, |tab, reason| {
+                            tab.opacity(0.5).tooltip(ui::hint(tr(reason)))
+                        })
                 }),
             );
         div()
@@ -401,6 +413,9 @@ impl DockerView {
                                     self.shell == shell,
                                     enabled,
                                 )
+                                .when_some(unavailable, |button, reason| {
+                                    button.tooltip(ui::hint(tr(reason)))
+                                })
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         if this.interactive(cx) {
@@ -413,11 +428,11 @@ impl DockerView {
                         ))
                         .child(div().flex_1())
                         .child(
-                            ui::text_button_enabled(
+                            ui::text_button_with_reason(
                                 "docker-console",
                                 key::DOCKER_CONSOLE,
                                 ButtonStyle::Neutral,
-                                enabled,
+                                unavailable,
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.console(cx))),
                         ),
@@ -441,11 +456,11 @@ impl DockerView {
             };
             body = body.child(div().flex().items_center().gap_1().py_1().children(
                 actions.iter().copied().enumerate().map(|(i, action)| {
-                    ui::text_button_enabled(
+                    ui::text_button_with_reason(
                         ("docker-action", i),
                         action_label(action),
                         ButtonStyle::Neutral,
-                        self.interactive(cx) && self.action_task.is_none(),
+                        self.action_blocker(cx),
                     )
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.action(action, window, cx)),

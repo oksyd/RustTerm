@@ -105,11 +105,11 @@ impl SettingsForm {
                     .gap_1()
                     .child(div().w(px(200.)).child(field.clone()))
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "word-delimiters-default",
                             ui::Icon::Refresh,
                             key::SETTINGS_SHORTCUT_DEFAULT,
-                            customized,
+                            (!customized).then_some(key::SETTINGS_ALREADY_DEFAULT),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.fields.field(key::SETTINGS_WORD_DELIMITERS).update(

@@ -41,6 +41,16 @@ impl RetryProgress {
     }
 }
 
+/// A link into a live session, without keeping command text or output alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandCompletion {
+    pub pane: usize,
+    pub run: rustterm::config::Uuid,
+    pub command: u64,
+    pub seconds: u64,
+    pub exit_status: Option<i32>,
+}
+
 #[derive(Clone, Debug)]
 pub enum PaneEvent {
     Focused(usize),
@@ -63,11 +73,7 @@ pub enum PaneEvent {
         lock_epoch: u64,
     },
     Activity,
-    CommandFinished {
-        index: usize,
-        run: rustterm::config::Uuid,
-        command: rustterm::terminal::ShellCommand,
-    },
+    CommandFinished(CommandCompletion),
     DirectoryChanged(usize),
     RevealRemotePath {
         index: usize,

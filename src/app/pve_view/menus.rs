@@ -116,6 +116,7 @@ impl PveView {
             .tab_index(0)
             .focus(|row| row.bg(rgb(ui::colors().selected)))
             .debug_selector(move || format!("pve-facet-{id}"))
+            .tooltip(ui::hint(facet.label()))
             .child(div().flex_1().min_w_0().truncate().child(facet.label()))
             .when(active, |row| {
                 row.child(ui::icon(ui::Icon::Check).size(px(13.)))

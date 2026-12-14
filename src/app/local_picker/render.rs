@@ -7,11 +7,58 @@ use gpui::{
 use rustterm::i18n::{messages as key, tr};
 use std::ops::Range;
 
+// GPUI does not prepaint window tooltips while a prompt is open. Keep
+// delayed hints inside this prompt so closing it also cancels pending work.
+pub(super) struct PickerHint {
+    text: gpui::SharedString,
+    visible: bool,
+    _delay: gpui::Task<()>,
+}
+
 impl Picker {
+    fn hover_hint(
+        text: impl Into<gpui::SharedString>,
+        cx: &Context<Self>,
+    ) -> impl Fn(&bool, &mut Window, &mut gpui::App) + 'static {
+        let text = text.into();
+        cx.listener(move |this, hovered, _, cx| {
+            if *hovered {
+                let delay = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(500));
+                this.hint = Some(PickerHint {
+                    text: text.clone(),
+                    visible: false,
+                    _delay: cx.spawn(async move |this, cx| {
+                        delay.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(hint) = &mut this.hint {
+                                hint.visible = true;
+                                cx.notify();
+                            }
+                        });
+                    }),
+                });
+            } else if this.hint.as_ref().is_some_and(|hint| hint.text == text) {
+                this.clear_hint(cx);
+            }
+        })
+    }
+
+    fn clear_hint(&mut self, cx: &mut Context<Self>) {
+        if self.hint.take().is_some_and(|hint| hint.visible) {
+            cx.notify();
+        }
+    }
+
     fn address(&self, cx: &mut Context<Self>) -> Div {
         let c = ui::colors();
         let locations = div()
             .id("picker-locations")
+            .relative()
+            .child(ui::popup::measure_button(cx, |this, bounds| {
+                this.locations_button.replace(bounds) != Some(bounds) && this.menu.is_some()
+            }))
             .debug_selector(|| "picker-locations".into())
             .h_full()
             .px_3()
@@ -68,6 +115,10 @@ impl Picker {
                         .child(
                             div()
                                 .id(("crumb-label", i))
+                                .on_hover(Self::hover_hint(
+                                    escaped_name(&parent.to_string_lossy()).into_owned(),
+                                    cx,
+                                ))
                                 .h(px(29.))
                                 .px_2()
                                 .flex()
@@ -115,14 +166,25 @@ impl Picker {
             .child(contents)
     }
 
-    fn places_menu(&self, width: f32, max_height: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn places_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = self.panel_bounds?;
+        let trigger = self.locations_button?;
+        let area = ui::popup::at_button(
+            trigger,
+            gpui::size(
+                px(222.).min((panel.size.width - px(48.)).max(px(1.))),
+                px(self.places.len().max(1) as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING),
+            ),
+            panel,
+            false,
+        );
         let mut menu = ui::popup::surface("picker-places-menu")
             .debug_selector(|| "picker-places-menu".into())
             .absolute()
-            .left(px(24.))
-            .top(px(96.))
-            .w(px((width - 48.).clamp(1., 222.)))
-            .max_h(px(max_height))
+            .left(area.left() - panel.left())
+            .top(area.top() - panel.top())
+            .w(area.size.width)
+            .max_h(area.size.height)
             .overflow_y_scroll()
             .track_scroll(&self.places_scroll);
         let current = self.directory.as_ref().and_then(|dir| {
@@ -146,6 +208,10 @@ impl Picker {
             };
             menu = menu.child(
                 ui::popup::row(("picker-place", i), true, self.menu == Some(i))
+                    .on_hover(Self::hover_hint(
+                        escaped_name(&place.path.to_string_lossy()).into_owned(),
+                        cx,
+                    ))
                     .when(place.kind == PlaceKind::Home, |d| {
                         d.debug_selector(|| "picker-place-home".into())
                     })
@@ -157,7 +223,7 @@ impl Picker {
                     ),
             );
         }
-        menu.into_any_element()
+        Some(menu.into_any_element())
     }
 
     fn row(&self, i: usize, wide: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -206,6 +272,7 @@ impl Picker {
                 });
         div()
             .id(("picker-row", i))
+            .on_hover(Self::hover_hint(name.clone(), cx))
             .debug_selector(|| format!("picker-row-{i}"))
             .h(px(36.))
             .w_full()
@@ -375,7 +442,7 @@ impl Picker {
             Purpose::DownloadDirectory => tr(key::PICKER_SELECT_FOLDER).into(),
             Purpose::SaveFile(_) => tr(key::COMMON_SAVE).into(),
         };
-        let enabled = self.can_accept(cx);
+        let unavailable = self.accept_unavailable(cx);
         let info = if self.purpose.selects_sources() && count != 0 {
             self.directory
                 .as_ref()
@@ -447,12 +514,16 @@ impl Picker {
                             "picker-accept",
                             label,
                             ui::ButtonStyle::Primary,
-                            enabled,
+                            unavailable.is_none(),
                         )
-                        .debug_selector(|| "picker-accept".into())
-                        .when(self.control == Control::Accept, |d| {
-                            d.border_color(rgb(c.accent))
+                        .when_some(unavailable, |button, reason| {
+                            button.on_hover(Self::hover_hint(tr(reason), cx))
                         })
+                        .debug_selector(|| "picker-accept".into())
+                        .when(
+                            self.control == Control::Accept && unavailable.is_none(),
+                            |d| d.border_color(rgb(c.on_accent)),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.accept(cx))),
                     ),
             )
@@ -486,6 +557,8 @@ impl Render for Picker {
                             .min_w_0()
                             .flex_1()
                             .truncate()
+                            .id("picker-title")
+                            .on_hover(Self::hover_hint(self.title.clone(), cx))
                             .text_size(px(19.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.title.clone()),
@@ -500,6 +573,9 @@ impl Render for Picker {
             .relative()
             .w(px(width))
             .h(px(height))
+            .child(ui::popup::measure_button(cx, |this, bounds| {
+                this.panel_bounds.replace(bounds) != Some(bounds) && this.menu.is_some()
+            }))
             .child(header)
             .when_some(self.error.clone(), |d, err| {
                 d.child(
@@ -523,7 +599,7 @@ impl Render for Picker {
                         cx.notify();
                     }),
                 ))
-                .child(self.places_menu(width, (height - 108.).max(1.), cx))
+                .children(self.places_menu(cx))
             });
         div()
             .id("local-picker")
@@ -535,7 +611,11 @@ impl Render for Picker {
             .items_center()
             .justify_center()
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::key))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.clear_hint(cx)))
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                this.clear_hint(cx);
+                this.key(event, window, cx);
+            }))
             .on_key_down(cx.listener(|this, _, window, cx| {
                 // The platform commits ordinary text via the focused input handler
                 // only when the underlying key event propagates.
@@ -551,8 +631,30 @@ impl Render for Picker {
             .on_key_up(|_, _, cx| cx.stop_propagation())
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                this.clear_hint(cx);
+                cx.stop_propagation();
+            }))
             .child(panel)
+            .when_some(
+                self.hint.as_ref().filter(|hint| hint.visible),
+                |root, hint| {
+                    let cursor = window.mouse_position();
+                    let above = cursor.y > viewport.height / 2.;
+                    root.child(
+                        gpui::anchored()
+                            .position(cursor)
+                            .anchor(if above {
+                                gpui::Corner::BottomLeft
+                            } else {
+                                gpui::Corner::TopLeft
+                            })
+                            .offset(gpui::point(px(0.), px(if above { -12. } else { 20. })))
+                            .snap_to_window_with_margin(px(6.))
+                            .child(ui::tooltip_surface(hint.text.clone(), window)),
+                    )
+                },
+            )
     }
 }
 

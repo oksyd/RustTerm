@@ -30,7 +30,7 @@ impl DatabaseView {
         cx.notify();
     }
 
-    fn menu_item(&self, index: usize) -> (&'static str, Icon, bool) {
+    fn menu_item(&self, index: usize) -> (&'static str, Icon, Option<&'static str>) {
         if index == 0 {
             (
                 if self.engine() == SqlEngine::Sqlite {
@@ -39,7 +39,7 @@ impl DatabaseView {
                     i18n_key::DATABASE_TEST_DATABASE_CONNECTION
                 },
                 Icon::Pulse,
-                self.available(),
+                self.request_blocker(),
             )
         } else if self.is_running() {
             (
@@ -49,7 +49,7 @@ impl DatabaseView {
                     i18n_key::COMMON_DISCONNECT
                 },
                 Icon::Disconnect,
-                self.interactive(),
+                self.interactive_blocker(),
             )
         } else {
             (
@@ -59,13 +59,13 @@ impl DatabaseView {
                     i18n_key::COMMON_RECONNECT
                 },
                 Icon::Refresh,
-                self.interactive(),
+                self.interactive_blocker(),
             )
         }
     }
 
     fn run_menu_action(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.menu_open || !self.menu_item(index).2 || self.input_composing(cx) {
+        if !self.menu_open || self.menu_item(index).2.is_some() || self.input_composing(cx) {
             return;
         }
         self.close_menu(window, cx);
@@ -85,9 +85,11 @@ impl DatabaseView {
         match event.keystroke.key.as_str() {
             "escape" => self.close_menu(window, cx),
             "up" | "down" | "tab" | "home" | "end" => {
-                if let Some(index) =
-                    ui::popup::next_index(event, self.menu_index, &[self.available(), true])
-                {
+                if let Some(index) = ui::popup::next_index(
+                    event,
+                    self.menu_index,
+                    &[self.available(), self.interactive()],
+                ) {
                     self.menu_index = index;
                 }
             }
@@ -106,18 +108,16 @@ impl DatabaseView {
         if !self.menu_open {
             return None;
         }
-        let bounds = ui::popup::fit(
-            gpui::point(px(self.viewport_size.0 - 248.), px(ui::PANE_HEADER_HEIGHT)),
+        let bounds = ui::popup::in_pane(
+            self.menu_button,
+            None,
+            gpui::Bounds::new(
+                self.pane_origin,
+                gpui::size(px(self.viewport_size.0), px(self.viewport_size.1)),
+            ),
             gpui::size(
                 px(240.),
                 px(2. * ui::metrics::ROW + 2. * ui::popup::PADDING),
-            ),
-            gpui::Bounds::new(
-                gpui::point(px(4.), px(4.)),
-                gpui::size(
-                    px((self.viewport_size.0 - 8.).max(0.)),
-                    px((self.viewport_size.1 - 8.).max(0.)),
-                ),
             ),
         );
         let popup = ui::popup::surface("database-actions-popup")
@@ -130,12 +130,14 @@ impl DatabaseView {
             .map(ui::preserve_scroll_axes)
             .track_scroll(&self.menu_scroll)
             .children((0..2).map(|index| {
-                let (label, glyph, enabled) = self.menu_item(index);
+                let (label, glyph, unavailable) = self.menu_item(index);
+                let enabled = unavailable.is_none();
                 ui::popup::row(
                     ("database-menu-action", index),
                     enabled,
                     index == self.menu_index,
                 )
+                .when_some(unavailable, |row, reason| row.tooltip(ui::hint(tr(reason))))
                 .when(enabled, |row| {
                     row.on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.menu_index != index {

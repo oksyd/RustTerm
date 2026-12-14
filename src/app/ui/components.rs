@@ -250,7 +250,7 @@ pub fn toggle_row(
     description: Option<impl IntoElement>,
     selected: bool,
 ) -> gpui::Stateful<Div> {
-    toggle_row_enabled(id, label, description, selected, true)
+    toggle_row_enabled(id, label, description, selected, None)
 }
 
 pub fn toggle_row_enabled(
@@ -258,12 +258,16 @@ pub fn toggle_row_enabled(
     label: impl IntoElement,
     description: Option<impl IntoElement>,
     selected: bool,
-    enabled: bool,
+    unavailable: Option<&'static str>,
 ) -> gpui::Stateful<Div> {
+    let enabled = unavailable.is_none();
     let indicator = switch_indicator(selected).when(!enabled, |switch| switch.opacity(0.5));
     setting_row(label, description, indicator)
         .id(id)
         .debug_selector(|| id.to_owned())
+        .when_some(unavailable, |row, reason| {
+            row.tooltip(super::hint(rustterm::i18n::tr(reason)))
+        })
         .when(enabled, |row| {
             row.cursor_pointer()
                 .tab_index(0)

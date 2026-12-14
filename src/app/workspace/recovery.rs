@@ -319,7 +319,7 @@ impl Workspace {
     ) {
         self.recovery.pause_reconnect(id, rustterm::msg!(
             i18n_key::WORKSPACE_AUTOMATIC_RECONNECT_PAUSED_FOR_NAME_RECONNECT_MANUALLY_TO_AUTHENTICATE,
-            name = name
+            name = self.session_names.name(id, name)
         ));
         cx.notify();
     }
@@ -1081,6 +1081,25 @@ mod tests {
             )
         });
         (directory, workspace, cx)
+    }
+
+    #[gpui::test]
+    fn reconnect_notice_uses_the_ssh_tab_instance_number(app: &mut gpui::TestAppContext) {
+        let (_directory, owner, cx) = workspace(app);
+        owner.update_in(cx, |ws, _, cx| {
+            let profile = Profile::ssh("builder", Default::default());
+            ws.session_names.assign(101, &profile, None);
+            ws.session_names.assign(102, &profile, None);
+            ws.pause_reconnect_for_authentication(102, &profile.name, cx);
+            let Some(StoppedRetry::Notice(message)) = ws.recovery.stopped.get(&102) else {
+                panic!("missing reconnect message");
+            };
+            assert!(
+                message.render().contains("builder:2"),
+                "{}",
+                message.render()
+            );
+        });
     }
 
     #[gpui::test]

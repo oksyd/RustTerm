@@ -240,3 +240,5 @@ common-wait-for-the-current-redis-request-to-finish = 请等待当前 Redis 请�
 
 common-working-directory = 工作目录
 common-connection-failed = 连接失败
+common-no-response-to-copy = 还没有可复制的响应。
+common-error-details = 错误详情

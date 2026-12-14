@@ -75,7 +75,11 @@ impl SettingsForm {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let enabled = self.allows_sync(action, cx);
-        ui::text_button_enabled(id, label, style, enabled)
+        let reason = (!enabled).then(|| match action {
+            SyncAction::Recovery => key::SYNC_RECOVERY_AUTH,
+            _ => self.sync_input_required(cx).unwrap_or(key::SYNC_BUSY),
+        });
+        ui::text_button_with_reason(id, label, style, reason)
             .debug_selector(move || id.into())
             .when(enabled, |button| {
                 button

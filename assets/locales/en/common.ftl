@@ -260,3 +260,5 @@ common-wait-for-the-current-redis-request-to-finish = Wait for the current Redis
 
 common-working-directory = Working directory
 common-connection-failed = Connection failed
+common-no-response-to-copy = There is no response to copy yet.
+common-error-details = Error details

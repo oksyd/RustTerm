@@ -58,11 +58,14 @@ impl PveView {
             )
             .when(self.has_snapshot(), |header| {
                 header.child(
-                    ui::icon_button_enabled(
+                    ui::icon_button_with_reason(
                         "pve-refresh",
                         Icon::Refresh,
                         msg::COMMON_REFRESH,
-                        self.loading.is_none() && self.power.is_none(),
+                        self.loading
+                            .is_some()
+                            .then_some(msg::PVE_LOADING)
+                            .or(self.power.is_some().then_some(msg::PVE_POWER_BUSY)),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )
@@ -188,11 +191,11 @@ impl PveView {
             })
             .when(screen == EmptyInventory::Failed, |body| {
                 body.child(
-                    ui::text_button_enabled(
+                    ui::text_button_with_reason(
                         "pve-retry",
                         msg::COMMON_RETRY,
                         ButtonStyle::Neutral,
-                        self.loading.is_none(),
+                        self.loading.is_some().then_some(msg::PVE_LOADING),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )

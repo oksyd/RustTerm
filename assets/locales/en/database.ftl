@@ -532,3 +532,8 @@ database-sessions-copy-sql = Copy full SQL
 database-sessions-close-sql = Close SQL details
 
 database-sessions-no-sql = This session has no current SQL statement.
+database-select-row-first = Select a row first.
+database-no-pending-changes = There are no pending changes.
+database-no-active-filter = No filter has been applied.
+database-apply = Apply
+database-monitor-busy = Wait for the session list to refresh.

@@ -503,11 +503,11 @@ impl DatabaseView {
                                 this.select_document(index, window, cx)
                             }))
                             .child(
-                                ui::icon_button_enabled(
+                                ui::icon_button_with_reason(
                                     ("close-database-document", id),
                                     ui::Icon::Close,
                                     i18n_key::DATABASE_CLOSE_PAGE,
-                                    self.running_document != Some(id),
+                                    (self.running_document == Some(id)).then_some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_DATABASE_REQUEST_OR_CANCEL_IT),
                                 )
                                 .size(px(22.))
                                 .on_mouse_down(MouseButton::Left, |_, window, cx| {

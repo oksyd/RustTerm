@@ -32,6 +32,8 @@ sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = 双击打开 · 输入�
 
 sftp-existing-files = 遇到已有文件：
 
+sftp-failed-transfer-count = { $count } 项失败
+
 sftp-failed-error = 失败：{ $error }
 
 sftp-file-manager-dialog = SFTP 文件管理…
@@ -118,3 +120,4 @@ sftp-local-name = 本地名称
 sftp-local-name-required = 需要本地名称
 sftp-name-download = 改名后下载
 sftp-invalid-local-name = 请输入此计算机支持的文件名。
+sftp-local-path = 本地路径

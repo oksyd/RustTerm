@@ -11,8 +11,14 @@ impl DatabaseView {
         let Some(table) = self.table_workspace() else {
             return div().into_any_element();
         };
-        let enabled = self.available();
-        let editable = self.table_editable() && !table.editing();
+        let edit_blocker = self.table_edit_blocker().or(table
+            .editing()
+            .then_some(i18n_key::DATABASE_STAGE_OR_CANCEL_THE_CURRENT_CELL_EDIT_FIRST));
+        let no_changes = table
+            .changes
+            .is_empty()
+            .then_some(i18n_key::DATABASE_NO_PENDING_CHANGES);
+        let table_name = format!("{} / {}", table.info.schema, table.info.name);
         let toolbar = div()
             .flex_shrink_0()
             .flex()
@@ -39,7 +45,9 @@ impl DatabaseView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(format!("{} / {}", table.info.schema, table.info.name)),
+                            .id("table-name")
+                            .tooltip(ui::hint(table_name.clone()))
+                            .child(table_name),
                     )
                     .child(
                         div()
@@ -48,11 +56,11 @@ impl DatabaseView {
                             .child(table.info.kind.clone()),
                     )
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "refresh-table",
                             Icon::Refresh,
                             i18n_key::DATABASE_REFRESH_TABLE,
-                            enabled && !table.has_local_edit(),
+                            self.table_reload_blocker(table),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_active_table(cx))),
                     )
@@ -151,7 +159,7 @@ impl DatabaseView {
                             super::super::render::action(
                                 "table-add-row",
                                 i18n_key::DATABASE_ADD_ROW,
-                                editable,
+                                edit_blocker,
                                 ButtonStyle::Neutral,
                             )
                             .on_click(
@@ -166,7 +174,9 @@ impl DatabaseView {
                                 } else {
                                     i18n_key::DATABASE_DELETE_ROW
                                 },
-                                editable && selected.is_some(),
+                                edit_blocker.or(selected
+                                    .is_none()
+                                    .then_some(i18n_key::DATABASE_SELECT_ROW_FIRST)),
                                 ButtonStyle::Neutral,
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.delete_table_row(cx))),
@@ -187,7 +197,7 @@ impl DatabaseView {
                             super::super::render::action(
                                 "table-discard",
                                 i18n_key::COMMON_DISCARD,
-                                enabled && !table.changes.is_empty(),
+                                self.request_blocker().or(no_changes),
                                 ButtonStyle::Neutral,
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.discard_table_changes(cx))),
@@ -196,7 +206,7 @@ impl DatabaseView {
                             super::super::render::action(
                                 "table-review",
                                 i18n_key::DATABASE_REVIEW_CHANGES,
-                                editable && !table.changes.is_empty(),
+                                edit_blocker.or(no_changes),
                                 ButtonStyle::Primary,
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.review_table_changes(cx))),
@@ -259,11 +269,21 @@ impl DatabaseView {
             .into_any_element()
     }
 
+    fn table_reload_blocker(&self, table: &TableWorkspace) -> Option<&'static str> {
+        self.request_blocker().or(table
+            .has_local_edit()
+            .then_some(i18n_key::DATABASE_SUBMIT_OR_DISCARD_PENDING_CHANGES_BEFORE_RELOADING_DATA))
+    }
+
     fn render_table_filter(&self, cx: &Context<Self>) -> AnyElement {
         let Some(table) = self.table_workspace() else {
             return div().into_any_element();
         };
-        let enabled = self.available() && table.schema.is_some() && !table.has_local_edit();
+        let unavailable = self.table_reload_blocker(table).or(table
+            .schema
+            .is_none()
+            .then_some(i18n_key::DATABASE_LOADING_TABLE_DATA));
+        let enabled = unavailable.is_none();
         let column = table
             .schema
             .as_ref()
@@ -289,8 +309,15 @@ impl DatabaseView {
                     .justify_between()
                     .rounded_sm()
                     .bg(rgb(ui::colors().hover))
-                    .cursor_pointer()
-                    .tab_index(0)
+                    .when(enabled, |field| {
+                        field
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .tooltip(ui::hint(column.clone()))
+                    })
+                    .when_some(unavailable, |field, reason| {
+                        field.opacity(0.4).tooltip(ui::hint(tr(reason)))
+                    })
                     .child(div().min_w_0().truncate().child(column))
                     .child(ui::icon(Icon::ChevronDown))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -318,8 +345,10 @@ impl DatabaseView {
                     .justify_between()
                     .rounded_sm()
                     .bg(rgb(ui::colors().hover))
-                    .cursor_pointer()
-                    .tab_index(0)
+                    .when(enabled, |field| field.cursor_pointer().tab_index(0))
+                    .when_some(unavailable, |field, reason| {
+                        field.opacity(0.4).tooltip(ui::hint(tr(reason)))
+                    })
                     .child(tr(table.filter_operator.label()))
                     .child(ui::icon(Icon::ChevronDown))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -348,17 +377,21 @@ impl DatabaseView {
                 super::super::render::action(
                     "apply-server-filter",
                     i18n_key::DATABASE_APPLY_FILTER,
-                    enabled,
+                    unavailable,
                     ButtonStyle::Neutral,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.apply_table_filter(cx))),
             )
             .child(
-                ui::icon_button_enabled(
+                ui::icon_button_with_reason(
                     "clear-server-filter",
                     Icon::Close,
                     i18n_key::WORKSPACE_CLEAR_FILTER,
-                    enabled && table.request.filter.is_some(),
+                    unavailable.or(table
+                        .request
+                        .filter
+                        .is_none()
+                        .then_some(i18n_key::DATABASE_NO_ACTIVE_FILTER)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.clear_table_filter(cx))),
             )
@@ -442,7 +475,7 @@ impl DatabaseView {
         let Some(table) = self.table_workspace() else {
             return div().into_any_element();
         };
-        let enabled = self.available() && !table.has_local_edit();
+        let unavailable = self.table_reload_blocker(table);
         let offset = table.page.as_ref().map_or(0, |page| page.offset);
         let count = table.page.as_ref().map_or(0, |page| page.result.rows.len());
         div()
@@ -455,11 +488,12 @@ impl DatabaseView {
             .border_t_1()
             .border_color(rgb(ui::colors().border))
             .child(
-                ui::icon_button_enabled(
+                ui::icon_button_with_reason(
                     "previous-table-page",
                     Icon::ChevronLeft,
                     i18n_key::DATABASE_PREVIOUS_PAGE,
-                    enabled && offset > 0,
+                    unavailable
+                        .or((offset == 0).then_some(i18n_key::COMMON_ALREADY_AT_THE_FIRST_PAGE)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.table_page_step(false, cx))),
             )
@@ -469,11 +503,15 @@ impl DatabaseView {
                 last = offset + count as u64
             )))
             .child(
-                ui::icon_button_enabled(
+                ui::icon_button_with_reason(
                     "next-table-page",
                     Icon::ChevronRight,
                     i18n_key::DATABASE_NEXT_PAGE,
-                    enabled && table.page.as_ref().is_some_and(|page| page.has_next),
+                    unavailable.or(table
+                        .page
+                        .as_ref()
+                        .is_none_or(|page| !page.has_next)
+                        .then_some(i18n_key::COMMON_ALREADY_AT_THE_LAST_PAGE)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.table_page_step(true, cx))),
             )
@@ -492,8 +530,8 @@ impl DatabaseView {
             .child(
                 super::super::render::action(
                     "apply-page-size",
-                    "Apply",
-                    enabled,
+                    i18n_key::DATABASE_APPLY,
+                    unavailable,
                     ButtonStyle::Neutral,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -544,7 +582,7 @@ impl DatabaseView {
                         super::super::render::action(
                             ("inline-cell-mode", index),
                             label,
-                            self.available(),
+                            self.request_blocker(),
                             ButtonStyle::Neutral,
                         )
                         .when(edit.mode == mode, |button| {
@@ -622,7 +660,9 @@ impl DatabaseView {
                             super::super::render::action(
                                 ("cell-mode", index),
                                 label,
-                                self.available() && (mode != CellMode::Null || column.nullable),
+                                self.request_blocker().or((mode == CellMode::Null
+                                    && !column.nullable)
+                                    .then_some(i18n_key::DATABASE_THIS_COLUMN_DOES_NOT_ALLOW_NULL)),
                                 ButtonStyle::Neutral,
                             )
                             .when(edit.mode == mode, |button| {
@@ -672,7 +712,7 @@ impl DatabaseView {
                         super::super::render::action(
                             "cancel-cell-edit",
                             i18n_key::COMMON_CANCEL,
-                            self.interactive(),
+                            self.interactive_blocker(),
                             ButtonStyle::Neutral,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -683,7 +723,7 @@ impl DatabaseView {
                         super::super::render::action(
                             "stage-cell-edit",
                             i18n_key::DATABASE_STAGE_CHANGE,
-                            self.available(),
+                            self.request_blocker(),
                             ButtonStyle::Primary,
                         )
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -808,7 +848,7 @@ impl DatabaseView {
                         super::super::render::action(
                             "back-to-table",
                             i18n_key::DATABASE_BACK_TO_DATA,
-                            self.available(),
+                            self.request_blocker(),
                             ButtonStyle::Neutral,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -823,7 +863,7 @@ impl DatabaseView {
                         super::super::render::action(
                             "submit-table-changes",
                             i18n_key::DATABASE_SUBMIT_CHANGES,
-                            self.table_editable(),
+                            self.table_edit_blocker(),
                             ButtonStyle::Primary,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.submit_table_changes(cx))),
@@ -866,11 +906,11 @@ impl DatabaseView {
                             .child("SQL"),
                     )
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "copy-definition",
                             Icon::Copy,
                             i18n_key::DATABASE_COPY_DEFINITION,
-                            sql.is_some(),
+                            sql.is_none().then_some(i18n_key::DATABASE_DEFINITION_EMPTY),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.interactive()

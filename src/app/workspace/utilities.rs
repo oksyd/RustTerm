@@ -1,13 +1,20 @@
-use super::Workspace;
+use super::{Workspace, menus::Menu};
 use crate::app::{
     command_view::{CommandHistoryEvent, CommandHistoryView},
     file_transfer::FileTransferView,
-    pane::{Pane, SessionTool},
+    pane::{Pane, PaneEvent, SessionTool},
     ui::{self, Icon},
 };
 use gpui::{AnyElement, Context, Entity, IntoElement, Window, div, prelude::*, px, rgb};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
+
+pub(super) struct TransferStatus {
+    pub pane: usize,
+    pub label: String,
+    count: usize,
+    failed: usize,
+}
 
 impl Workspace {
     pub(super) fn utility_is_open(&self) -> bool {
@@ -207,10 +214,23 @@ impl Workspace {
             tool,
             SessionTool::Files | SessionTool::Ports | SessionTool::Docker
         );
-        let (title, scope) = if tool_first {
-            (tr(label).to_owned(), name)
+        let label = tr(label);
+        let tooltip = if name.is_empty() {
+            label.to_owned()
         } else {
-            (name, tr(label).to_owned())
+            format!("{label}\n{name}")
+        };
+        let tool_label = div().min_w_0().truncate().child(label);
+        let session_label = self.session_label(self.focused, &name).flex_1();
+        let (title, scope) = if tool_first {
+            (
+                tool_label
+                    .flex_shrink_0()
+                    .font_weight(gpui::FontWeight::SEMIBOLD),
+                session_label.justify_end(),
+            )
+        } else {
+            (session_label, tool_label)
         };
         let content = match tool {
             SessionTool::Files => self.active_files().map(|files| {
@@ -267,6 +287,8 @@ impl Workspace {
                 .bg(rgb(ui::colors().surface))
                 .child(
                     div()
+                        .id("utility-session")
+                        .tooltip(ui::hint(tooltip))
                         .h(px(if tool_first { 44. } else { 40. }))
                         .px_3()
                         .flex_shrink_0()
@@ -276,27 +298,14 @@ impl Workspace {
                         .border_b_1()
                         .border_color(rgb(ui::colors().border))
                         .when(!tool_first, |header| header.child(ui::icon(icon)))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .when(tool_first, |title| {
-                                    title
-                                        .flex_shrink_0()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                })
-                                .when(!tool_first, |title| title.flex_1())
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .when(tool_first, |context| context.flex_1().text_right())
-                                .text_size(px(11.))
-                                .text_color(rgb(ui::colors().muted))
-                                .child(scope),
-                        )
+                        .child(title)
+                        .when(tool == SessionTool::Ports, |header| {
+                            header.child(div().flex_1())
+                        })
+                        .when(tool != SessionTool::Ports, |header| {
+                            header
+                                .child(scope.text_size(px(11.)).text_color(rgb(ui::colors().muted)))
+                        })
                         .child(
                             ui::icon_button(
                                 "utility-hide",
@@ -316,71 +325,118 @@ impl Workspace {
         )
     }
 
-    pub(super) fn render_transfer_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn background_transfers(&self, cx: &gpui::App) -> Vec<TransferStatus> {
         let mut entries: Vec<_> = self
             .files
             .iter()
-            .filter(|(id, files)| {
-                (files.read(cx).has_active_transfers() || files.read(cx).has_failed_transfers())
-                    && !(**id == self.focused && self.tools.get(id) == Some(&SessionTool::Files))
+            .filter_map(|(&pane, files)| {
+                if pane == self.focused && self.tools.get(&pane) == Some(&SessionTool::Files) {
+                    return None;
+                }
+                let (count, failed) = files.read(cx).transfer_activity();
+                if count == 0 {
+                    return None;
+                }
+                let session = self.pane_display_name(pane)?;
+                let mut label = rustterm::trf!(
+                    i18n_key::SFTP_SESSION_TRANSFER_COUNT,
+                    session = session,
+                    count = count
+                );
+                if failed > 0 {
+                    label.push_str(" · ");
+                    label.push_str(&rustterm::trf!(
+                        i18n_key::SFTP_FAILED_TRANSFER_COUNT,
+                        count = failed
+                    ));
+                }
+                Some(TransferStatus {
+                    pane,
+                    label,
+                    count,
+                    failed,
+                })
             })
             .collect();
-        entries.sort_by_key(|(id, _)| **id);
-        if entries.is_empty() {
-            return None;
+        entries.sort_by_key(|entry| entry.pane);
+        entries
+    }
+
+    pub(super) fn show_transfers(
+        &mut self,
+        pane: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lock_screen.locked
+            || self.modal.is_some()
+            || self.window_state.prompts.is_busy()
+            || !self.files.contains_key(&pane)
+        {
+            return;
         }
+        self.focus_pane(pane, window, cx);
+        if self.focused == pane {
+            self.open_session_tool(SessionTool::Files, window, cx);
+        } else if let Some(Pane::Terminal(view)) = self.panes.get(&pane) {
+            // Detached tools use the same confirmation as their terminal menu.
+            view.update(cx, |_, cx| cx.emit(PaneEvent::Tool(SessionTool::Files)));
+        }
+    }
+
+    pub(super) fn render_transfer_status(
+        &self,
+        width: f32,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let entries = self.background_transfers(cx);
+        let first = entries.first()?;
+        let failed = entries.iter().any(|entry| entry.failed > 0);
+        let count: usize = entries.iter().map(|entry| entry.count).sum();
+        let tooltip = entries
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let target = (entries.len() == 1).then_some(first.pane);
+        let color = if failed {
+            ui::colors().warning
+        } else {
+            ui::colors().muted
+        };
         Some(
             div()
+                .id("background-transfers")
+                .relative()
+                .h_full()
+                .max_w(px(width))
+                .flex_shrink_0()
+                .px(px(6.))
                 .flex()
-                .min_w_0()
-                .overflow_hidden()
-                .children(entries.into_iter().map(|(id, files)| {
-                    let id = *id;
-                    let files = files.read(cx);
-                    let active = files.active_transfer_count();
-                    let count = if active == 0 {
-                        files.transfer_count()
+                .items_center()
+                .gap_1()
+                .text_color(rgb(color))
+                .tab_index(0)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(ui::colors().hover)))
+                .focus(|s| s.bg(rgb(ui::colors().selected)))
+                .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
+                .child(self.menu_button_bounds(Menu::Transfers, cx))
+                .child(
+                    ui::icon(if failed { Icon::Warning } else { Icon::Folder })
+                        .size(px(12.))
+                        .text_color(rgb(color)),
+                )
+                .when(width >= 112. && target.is_some(), |button| {
+                    button.child(self.session_label(first.pane, ""))
+                })
+                .child(div().flex_shrink_0().child(count.to_string()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(id) = target {
+                        this.show_transfers(id, window, cx);
                     } else {
-                        active
-                    };
-                    let label = rustterm::trf!(
-                        i18n_key::SFTP_SESSION_TRANSFER_COUNT,
-                        session = self
-                            .pane_profiles
-                            .get(&id)
-                            .map(|p| p.name.as_str())
-                            .unwrap_or("SSH"),
-                        count = count
-                    );
-                    div()
-                        .id(("background-transfers", id))
-                        .h_full()
-                        .max_w(px(260.))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_size(px(11.))
-                        .text_color(rgb(if files.has_failed_transfers() {
-                            ui::colors().warning
-                        } else {
-                            ui::colors().muted
-                        }))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(ui::colors().hover)))
-                        .tab_index(0)
-                        .child(ui::icon(Icon::Folder).size(px(12.)))
-                        .child(div().truncate().child(label))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.lock_screen.locked
-                                || this.modal.is_some()
-                                || this.window_state.prompts.is_busy()
-                            {
-                                return;
-                            }
-                            this.focus_pane(id, window, cx);
-                            this.open_session_tool(SessionTool::Files, window, cx);
-                        }))
+                        this.toggle_menu(Menu::Transfers, window, cx);
+                    }
                 }))
                 .into_any_element(),
         )

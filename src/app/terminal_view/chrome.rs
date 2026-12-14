@@ -134,7 +134,13 @@ impl TerminalView {
         } else {
             self.menu_open = true;
             self.context_menu_position = None;
-            self.selected_pane_action = PaneMenuAction::Split(Axis::Horizontal);
+            if let Some(item) = self
+                .menu_items()
+                .into_iter()
+                .find(|item| self.menu_action_enabled(item.action))
+            {
+                self.selected_pane_action = item.action;
+            }
             self.menu_scroll.scroll_to_item(0);
             cx.emit(PaneEvent::Focused(self.index));
             self.menu_focus.focus(window);
@@ -276,6 +282,21 @@ impl TerminalView {
         items
     }
 
+    fn menu_disabled_reason(&self, action: PaneMenuAction) -> &'static str {
+        match action {
+            PaneMenuAction::Split(_) => i18n_key::TERMINAL_SPLIT_TOO_SMALL,
+            PaneMenuAction::RestoreDirectory => i18n_key::TERMINAL_NEEDS_LIVE_INPUT,
+            _ if self.show_final_alternate => {
+                i18n_key::TERMINAL_FINAL_ALTERNATE_SCREEN_SNAPSHOT_READ_ONLY
+            }
+            _ if self.snapshot.as_ref().is_some_and(|s| s.alternate_screen) => {
+                i18n_key::TERMINAL_STATUS_ALTERNATE_SCREEN
+            }
+            PaneMenuAction::PreviousFailedCommand => i18n_key::TERMINAL_NO_FAILURE,
+            _ => i18n_key::TERMINAL_NO_COMMANDS_RECORDED_YET,
+        }
+    }
+
     fn menu_action_enabled(&self, action: PaneMenuAction) -> bool {
         match action {
             PaneMenuAction::Split(axis) => self.can_split(axis),
@@ -391,6 +412,8 @@ impl TerminalView {
                 .unwrap_or_default()
         };
         let enabled = self.visible && !self.chrome_blocked(cx);
+        let reason =
+            (!enabled).then_some(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST);
         let mut bar = div()
             .id(("ssh-recovery", self.index))
             .w_full()
@@ -418,11 +441,11 @@ impl TerminalView {
         if review {
             return Some(
                 bar.child(
-                    ui::text_button_enabled(
+                    ui::text_button_with_reason(
                         ("ssh-review-host", self.index),
                         i18n_key::TERMINAL_SSH_REVIEW_HOST_KEY,
                         ui::ButtonStyle::Neutral,
-                        enabled,
+                        reason,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(state) = this.runs.last().map(Session::state)
@@ -445,13 +468,13 @@ impl TerminalView {
                 i18n_key::COMMON_RECONNECT
             };
             bar = bar.child(
-                ui::text_button_enabled(
+                ui::text_button_with_reason(
                     ("ssh-retry", self.index),
                     label,
                     ui::ButtonStyle::Neutral,
-                    enabled,
+                    reason,
                 )
-                .when(plain.is_some(), |button| {
+                .when(enabled && plain.is_some(), |button| {
                     button.tooltip(|_, cx| {
                         cx.new(|_| {
                             ui::Tooltip(tr(i18n_key::TERMINAL_RETRY_PLAIN_SHELL_ONCE).to_owned())
@@ -469,11 +492,11 @@ impl TerminalView {
             Some(RetryProgress::Waiting { .. } | RetryProgress::Connecting { .. })
         ) {
             bar = bar.child(
-                ui::text_button_enabled(
+                ui::text_button_with_reason(
                     ("ssh-stop-retry", self.index),
                     i18n_key::WORKSPACE_RETRY_STOP,
                     ui::ButtonStyle::Neutral,
-                    enabled,
+                    reason,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.visible && !this.chrome_blocked(cx) {
@@ -519,11 +542,12 @@ impl TerminalView {
             })
             .when(self.viewed_run + 1 < self.runs.len(), |d| {
                 d.child(
-                    ui::icon_button_enabled(
+                    ui::icon_button_with_reason(
                         ("live", index),
                         Icon::ChevronRight,
                         i18n_key::TERMINAL_RETURN_TO_LIVE_CONNECTION,
-                        terminal_visible,
+                        (!terminal_visible)
+                            .then_some(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST),
                     )
                     .when(!self.compact_header, |button| {
                         button
@@ -581,6 +605,11 @@ impl TerminalView {
                     },
                     terminal_visible,
                 )
+                .relative()
+                .child(ui::popup::measure_button(cx, |this, bounds| {
+                    this.menu_button.replace(bounds) != Some(bounds) && this.menu_open
+                }))
+                .debug_selector(|| "terminal-menu-trigger".into())
                 .when(self.menu_open, |d| d.bg(rgb(ui::colors().selected)))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.visible && !this.chrome_blocked(cx) {
@@ -691,18 +720,20 @@ impl TerminalView {
             _ => (300., 240.),
         };
         let items = self.menu_items();
-        let bounds = ui::popup::fit(
-            gpui::point(px(width - 324.), px(ui::PANE_HEADER_HEIGHT)),
+        let bounds = ui::popup::in_pane(
+            self.menu_button,
+            None,
+            gpui::Bounds::new(
+                self.header_bounds?.origin,
+                gpui::size(px(width), px(height)),
+            ),
             gpui::size(
                 px(320.),
                 px(items.len() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING),
             ),
-            gpui::Bounds::new(
-                gpui::point(px(4.), px(4.)),
-                gpui::size(px((width - 8.).max(0.)), px((height - 8.).max(0.))),
-            ),
         );
         let mut popup = ui::popup::surface(("pane-menu", self.index))
+            .debug_selector(|| "terminal-menu-popup".into())
             .absolute()
             .left(bounds.origin.x)
             .top(bounds.origin.y)
@@ -722,6 +753,9 @@ impl TerminalView {
                     enabled,
                     action == self.selected_pane_action,
                 )
+                .when(!enabled, |row| {
+                    row.tooltip(ui::hint(tr(self.menu_disabled_reason(action))))
+                })
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                     if enabled && this.selected_pane_action != action {
                         this.selected_pane_action = action;

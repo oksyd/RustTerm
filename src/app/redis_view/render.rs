@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::ui::{
     ButtonStyle, Icon, icon, icon_button, icon_button_enabled, text_button, text_button_enabled,
+    text_button_with_reason,
 };
 use gpui::{
     AnyElement, CursorStyle, IntoElement, MouseButton, MouseMoveEvent, Render, div, prelude::*, px,
@@ -185,10 +186,7 @@ impl Render for RedisView {
 
 impl RedisView {
     pub(super) fn enabled(&self) -> bool {
-        self.state == ConnectionState::Connected
-            && self.busy.is_none()
-            && !self.native_pending
-            && self.editor.is_none()
+        self.disabled_reason().is_none()
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -283,7 +281,12 @@ impl RedisView {
                                 .text_ellipsis()
                                 .font_family(ui::MONOSPACE_FONT)
                                 .text_size(px(14.))
-                                .child(value::label(key)),
+                                .map(|cell| {
+                                    let name = value::label(key);
+                                    cell.id("redis-selected-key")
+                                        .tooltip(ui::hint(name.clone()))
+                                        .child(name)
+                                }),
                         )
                         .child(
                             div()
@@ -321,6 +324,8 @@ impl RedisView {
                 )
                 .child(
                     icon_button("redis-key-menu", Icon::More, i18n_key::REDIS_KEY_ACTIONS)
+                        .relative()
+                        .child(self.menu_anchor(RedisMenu::Key, cx))
                         .tab_index(0)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1230,11 +1235,13 @@ impl RedisView {
                     })
                     .when(self.console_open, |d| {
                         d.child(
-                            text_button_enabled(
+                            text_button_with_reason(
                                 "redis-copy-result",
                                 i18n_key::REDIS_COPY_RESULT,
                                 ButtonStyle::Neutral,
-                                !self.console_output.is_empty(),
+                                self.console_output
+                                    .is_empty()
+                                    .then_some(i18n_key::REDIS_NO_RESULTS),
                             )
                             .focus(|style| {
                                 style
@@ -1253,11 +1260,13 @@ impl RedisView {
                             })),
                         )
                         .child(
-                            text_button_enabled(
+                            text_button_with_reason(
                                 "redis-clear-result",
                                 i18n_key::REDIS_CLEAR,
                                 ButtonStyle::Neutral,
-                                !self.console_output.is_empty(),
+                                self.console_output
+                                    .is_empty()
+                                    .then_some(i18n_key::REDIS_NO_RESULTS),
                             )
                             .focus(|style| {
                                 style

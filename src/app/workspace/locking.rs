@@ -485,13 +485,15 @@ impl Workspace {
         }
     }
 
-    pub(super) fn render_locked(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_locked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let retry = retry_seconds(self.lock_screen.retry_at, Instant::now());
         let saving = self.modal_saving || self.confirming_close;
-        let enabled = !saving
-            && !self.lock_screen.busy
-            && retry == 0
-            && !self.lock_screen.password.read(cx).value().is_empty();
+        let ready = !saving && !self.lock_screen.busy && retry == 0;
+        let enabled = ready && !self.lock_screen.password.read(cx).value().is_empty();
         let label = if saving {
             tr(i18n_key::WORKSPACE_SAVING_CHANGES).to_owned()
         } else if self.lock_screen.busy {
@@ -501,46 +503,33 @@ impl Workspace {
         } else {
             tr(i18n_key::SETTINGS_UNLOCK).to_owned()
         };
-        let action = div()
-            .id("unlock-workspace")
-            .relative()
-            .w_full()
-            .h(px(42.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(ui::colors().accent))
-            .bg(rgb(ui::colors().accent))
-            .text_color(rgb(ui::colors().on_accent))
-            .text_size(px(14.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .tab_index(0)
-            .tab_stop(enabled)
-            .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .when(enabled, |button| {
-                button
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(ui::colors().accent_hover)))
-                    .focus(|style| style.border_color(rgb(ui::colors().text)))
-                    .on_click(cx.listener(|this, _, window, cx| this.unlock_workspace(window, cx)))
-            })
-            .when(!enabled, |button| button.opacity(0.45))
-            .child(label)
-            .when(!saving && !self.lock_screen.busy && retry == 0, |button| {
-                button.child(
-                    ui::icon(ui::Icon::Enter)
-                        .absolute()
-                        .right(px(14.))
-                        .size(px(20.))
-                        .text_color(rgb(ui::colors().on_accent)),
-                )
-            });
+        let action =
+            ui::text_button_control("unlock-workspace", label, ui::ButtonStyle::Primary, enabled)
+                .debug_selector(|| "unlock-workspace".into())
+                .relative()
+                .w_full()
+                .h(px(42.))
+                .flex_shrink_0()
+                .rounded(px(6.))
+                .text_size(px(14.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.unlock_workspace(window, cx)))
+                .when(ready && !enabled, |button| {
+                    button.tooltip(ui::hint(tr(i18n_key::SETTINGS_ENTER_LOCK_PASSWORD)))
+                })
+                .when(ready, |button| {
+                    button.child(
+                        ui::icon(ui::Icon::Enter)
+                            .absolute()
+                            .right(px(14.))
+                            .size(px(20.))
+                            .text_color(rgb(ui::colors().on_accent)),
+                    )
+                });
         let form = div()
             .w(px(344.))
             .max_w_full()
@@ -741,6 +730,31 @@ pub(super) fn resolve_lock_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn empty_password_explains_unlock_without_starting_verification(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            ws.config.app_lock.password_hash = Some(app_lock::create("fixture password").unwrap());
+            ws.lock_workspace(window, cx);
+        });
+        cx.run_until_parked();
+        let unlock = cx.debug_bounds("unlock-workspace").unwrap();
+        cx.simulate_mouse_move(unlock.center(), None, Default::default());
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ui-tooltip").is_some());
+        cx.simulate_click(unlock.center(), Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert!(ws.lock_screen.locked && !ws.lock_screen.busy);
+            assert_eq!(ws.lock_screen.failures, 0);
+        });
+    }
+
     #[test]
     fn countdown_stays_positive_until_retry_is_allowed() {
         let now = Instant::now();

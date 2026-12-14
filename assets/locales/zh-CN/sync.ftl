@@ -43,3 +43,6 @@ sync-wait-for-operation = Git 正在同步，请在完成后再更改锁屏设�
 sync-unlock-recovery = 获取恢复密钥
 sync-recovery-auth = 输入此设备的锁屏密码以获取恢复密钥。
 sync-password-history = 更改锁屏密码会重新保护同一把同步密钥。持有旧密码和仓库历史记录的人仍可能恢复密钥。如果旧密码已经泄露，请在新仓库中启用同步以生成新密钥。
+sync-enter-repository = 请先填写 Git 仓库地址。
+sync-enter-password = 请输入本机锁屏密码。
+sync-enter-remote-secret = 请输入原密码或恢复密钥。

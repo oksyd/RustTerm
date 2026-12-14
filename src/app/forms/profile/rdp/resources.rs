@@ -140,10 +140,11 @@ impl ProfileForm {
                 let active = selected == id.as_deref();
                 ui::text_button_control(
                     ("rdp-camera-option", index),
-                    name,
+                    name.clone(),
                     ButtonStyle::Neutral,
                     true,
                 )
+                .tooltip(ui::hint(name))
                 .debug_selector(move || format!("rdp-camera-{index}"))
                 .max_w_full()
                 .truncate()
@@ -245,16 +246,21 @@ impl ProfileForm {
             i18n_key::RDP_SHARED_DIRECTORIES_APPEAR_UNDER_THIS_PC_IN_WINDOWS,
         ));
         for (index, folder) in self.rdp.settings.shared_folders.iter().enumerate() {
+            let label = format!("{}: {}", folder.name, folder.path.display());
             body = body.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().child(format!(
-                        "{}: {}",
-                        folder.name,
-                        folder.path.display()
-                    )))
+                    .child(
+                        div()
+                            .id(("share-path", index))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .tooltip(ui::hint(label.clone()))
+                            .child(label),
+                    )
                     .child(
                         ui::text_button(
                             ("rdp-share-mode", index),
@@ -301,12 +307,16 @@ impl ProfileForm {
         }
         body.child(
             div().flex().child(
-                ui::text_button_enabled(
+                ui::text_button_with_reason(
                     "rdp-add-share",
                     i18n_key::RDP_SHARE_LOCAL_DIRECTORY,
                     ButtonStyle::Neutral,
-                    !self.native_pending
-                        && self.rdp.settings.shared_folders.len() < rustrdp::MAX_DRIVES,
+                    if self.native_pending {
+                        Some(i18n_key::COMMON_FINISH_THE_CURRENT_DIALOG_FIRST)
+                    } else {
+                        (self.rdp.settings.shared_folders.len() >= rustrdp::MAX_DRIVES)
+                            .then_some(i18n_key::RDP_SHARE_LIMIT)
+                    },
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.choose_shared_directory(cx))),
             ),

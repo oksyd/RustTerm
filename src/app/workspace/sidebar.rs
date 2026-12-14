@@ -494,6 +494,9 @@ impl Workspace {
         let speed_query = self.library_search.query.read(cx).value().trim();
         let selected = self.selected_library_profile();
         let show_details = self.config.settings.sidebar_connection_details;
+        let filter_label = self
+            .connection_type
+            .map_or(tr(i18n_key::WORKSPACE_ALL_TYPES), ConnectionKind::label);
         let sidebar = div()
             .id("connection-sidebar")
             .track_focus(&self.sidebar_focus)
@@ -545,6 +548,9 @@ impl Workspace {
                             Icon::More,
                             i18n_key::WORKSPACE_CONNECTIONS,
                         )
+                        .debug_selector(|| "library-actions".into())
+                        .relative()
+                        .child(self.menu_button_bounds(Menu::Create, cx))
                         .tab_index(0)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_menu(Menu::Create, window, cx)
@@ -580,6 +586,9 @@ impl Workspace {
                     .child(
                         div()
                             .id("connection-type-filter")
+                            .debug_selector(|| "connection-type-filter".into())
+                            .relative()
+                            .child(self.menu_button_bounds(Menu::ConnectionType, cx))
                             .tab_index(0)
                             .h(px(30.))
                             .max_w(px(108.))
@@ -597,12 +606,9 @@ impl Workspace {
                                 ui::colors().muted
                             }))
                             .hover(|style| style.bg(rgb(ui::colors().hover)))
-                            .child(div().truncate().child(
-                                self.connection_type.map_or(
-                                    tr(i18n_key::WORKSPACE_ALL_TYPES),
-                                    ConnectionKind::label,
-                                ),
-                            ))
+                            .focus(|style| style.bg(rgb(ui::colors().selected)))
+                            .tooltip(ui::hint(filter_label))
+                            .child(div().truncate().child(filter_label))
                             .child(icon(Icon::ChevronDown).size(px(10.)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_menu(Menu::ConnectionType, window, cx)

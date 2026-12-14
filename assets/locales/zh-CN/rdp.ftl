@@ -586,3 +586,13 @@ rdp-serial-invalid = 请输入 COM 端口，或 ttyUSB、ttyACM、ttyS 设备的
 rdp-devices-help = 留空即关闭。远程会话可控制共享设备，USB 仅支持唯一匹配的厂商专用设备，可能被独占。锁屏后需重新连接才能再次共享。串口可填 COM3 或 /dev/ttyUSB0。
 
 rdp-device-unavailable = 本地设备不可用，请检查设备及访问权限
+rdp-share-limit = 共享目录数量已达上限，请先移除一个。
+rdp-desktop-required = 请先连接远程桌面。
+rdp-control-required = 请先让远程桌面接管键鼠。
+rdp-enable-clipboard-files = 请在连接设置中开启剪贴板共享和文件传输。
+rdp-enable-output = 请在连接设置中开启远程音频播放。
+rdp-enable-input = 请在连接设置中开启麦克风重定向。
+rdp-relative-unavailable = 当前会话不支持相对鼠标输入。
+rdp-display-unavailable = 当前会话暂时无法调整显示布局。
+rdp-no-files-in-progress = 当前没有进行中的文件传输。
+rdp-sharing-unavailable = 当前会话无法使用共享文件夹。

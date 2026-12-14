@@ -45,34 +45,80 @@ impl DatabaseView {
             return self.render_table_workspace(cx);
         }
         let toolbar = div()
-            .px_2().py_1().flex_shrink_0().flex().flex_wrap().items_center().gap_1()
+            .px_2()
+            .py_1()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
             .child(
-                render::action("database-run", i18n_key::DATABASE_RUN_STATEMENT, self.available(), ButtonStyle::Primary)
-                    .tooltip(|_, cx| cx.new(|_| ui::Tooltip(tr(i18n_key::DATABASE_EXECUTE_SELECTION_OR_STATEMENT_AT_CURSOR_CTRL_ENTER).into())).into())
-                    .on_click(cx.listener(|this, _, _, cx| this.run_sql(cx))),
+                render::action(
+                    "database-run",
+                    i18n_key::DATABASE_RUN_STATEMENT,
+                    self.request_blocker(),
+                    ButtonStyle::Primary,
+                )
+                .when(self.available(), |button| {
+                    button.tooltip(ui::hint(tr(
+                        i18n_key::DATABASE_EXECUTE_SELECTION_OR_STATEMENT_AT_CURSOR_CTRL_ENTER,
+                    )))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.run_sql(cx))),
             )
             .child(
-                render::action("database-run-script", i18n_key::DATABASE_RUN_SCRIPT, self.available(), ButtonStyle::Neutral)
-                    .on_click(cx.listener(|this, _, _, cx| this.run_script(cx))),
+                render::action(
+                    "database-run-script",
+                    i18n_key::DATABASE_RUN_SCRIPT,
+                    self.request_blocker(),
+                    ButtonStyle::Neutral,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.run_script(cx))),
             )
-            .when(self.busy.is_some(), |bar| bar.child(
-                ui::icon_button("database-cancel", Icon::Stop, i18n_key::DATABASE_CANCEL_QUERY)
+            .when(self.busy.is_some(), |bar| {
+                bar.child(
+                    ui::icon_button(
+                        "database-cancel",
+                        Icon::Stop,
+                        i18n_key::DATABASE_CANCEL_QUERY,
+                    )
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx))),
-            ))
+                )
+            })
             .child(div().flex_1())
-            .child(div().text_size(px(11.)).text_color(rgb(ui::colors().muted)).child(tr(i18n_key::DATABASE_ROW_LIMIT)))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(ui::colors().muted))
+                    .child(tr(i18n_key::DATABASE_ROW_LIMIT)),
+            )
             .child(div().w(px(64.)).child(document.row_limit.clone()))
             .child(
-                ui::icon_button("database-expand-results",
-                    if self.results_only { Icon::Restore } else { Icon::Maximize },
-                    if self.results_only { i18n_key::DATABASE_SHOW_EDITOR } else { i18n_key::DATABASE_RESULTS_ONLY },
-                ).on_click(cx.listener(|this, _, window, cx| {
-                    if !this.interactive() { return; }
+                ui::icon_button(
+                    "database-expand-results",
+                    if self.results_only {
+                        Icon::Restore
+                    } else {
+                        Icon::Maximize
+                    },
+                    if self.results_only {
+                        i18n_key::DATABASE_SHOW_EDITOR
+                    } else {
+                        i18n_key::DATABASE_RESULTS_ONLY
+                    },
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if !this.interactive() {
+                        return;
+                    }
                     this.results_only = !this.results_only;
                     if this.results_only {
                         this.focus.focus(window);
                     } else {
-                        this.documents[this.active_document].sql_input.read(cx).focus(window);
+                        this.documents[this.active_document]
+                            .sql_input
+                            .read(cx)
+                            .focus(window);
                     }
                     cx.notify();
                 })),
@@ -102,20 +148,26 @@ impl DatabaseView {
                                     .child(self.engine().label()),
                             )
                             .child(
-                                ui::icon_button_enabled(
+                                ui::icon_button_with_reason(
                                     "query-history-previous",
                                     Icon::ChevronUp,
                                     i18n_key::DATABASE_PREVIOUS_QUERY,
-                                    self.interactive() && !document.history.is_empty(),
+                                    self.interactive_blocker().or(document
+                                        .history
+                                        .is_empty()
+                                        .then_some(i18n_key::COMMON_NO_PREVIOUS_QUERY)),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.recall(true, cx))),
                             )
                             .child(
-                                ui::icon_button_enabled(
+                                ui::icon_button_with_reason(
                                     "query-history-next",
                                     Icon::ChevronDown,
                                     i18n_key::DATABASE_NEXT_QUERY,
-                                    self.interactive() && document.history_index.is_some(),
+                                    self.interactive_blocker().or(document
+                                        .history_index
+                                        .is_none()
+                                        .then_some(i18n_key::COMMON_NO_NEXT_QUERY)),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.recall(false, cx))),
                             )

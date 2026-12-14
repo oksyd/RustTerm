@@ -57,3 +57,6 @@ pve-filters = 筛选
 pve-clear-filters = 清除筛选
 pve-no-vms = 此账号下没有可见的虚拟机。
 pve-inventory-unavailable = 无法加载虚拟机列表。
+pve-refresh-required = 请先刷新虚拟机列表。
+pve-start-required = 请先启动虚拟机，再打开关联的连接。
+pve-power-busy = 请等待当前电源操作完成。

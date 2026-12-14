@@ -144,6 +144,9 @@ struct Picker {
     generation: u64,
     error: Option<String>,
     menu: Option<usize>,
+    locations_button: Option<gpui::Bounds<gpui::Pixels>>,
+    panel_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    hint: Option<render::PickerHint>,
     places: Vec<Place>,
     places_scroll: ScrollHandle,
 }
@@ -209,6 +212,9 @@ impl Picker {
             generation: 0,
             error: None,
             menu: None,
+            locations_button: None,
+            panel_bounds: None,
+            hint: None,
             places: Vec::new(),
             places_scroll: ScrollHandle::new(),
         };
@@ -402,21 +408,24 @@ impl Picker {
         cx.notify();
     }
 
-    fn can_accept(&self, cx: &App) -> bool {
-        if self.editing || self.listing_state != ListingState::Ready {
-            return false;
+    fn accept_unavailable(&self, cx: &App) -> Option<&'static str> {
+        if self.listing_state != ListingState::Ready {
+            return Some(key::TERMINAL_LOADING_FILES);
         }
-        let Some(dir) = &self.directory else {
-            return false;
+        let Some(dir) = self.directory.as_ref().filter(|_| !self.editing) else {
+            return Some(key::PICKER_CONFIRM_PATH_FIRST);
         };
         if let Some(field) = &self.filename {
-            return model::save_target(&dir.path, field.read(cx).value()).is_ok();
+            return model::save_target(&dir.path, field.read(cx).value())
+                .err()
+                .map(|_| key::SFTP_INVALID_LOCAL_NAME);
         }
-        dir.selected_count() != 0 || self.purpose.mode() == PickerMode::Directory
+        (dir.selected_count() == 0 && self.purpose.mode() != PickerMode::Directory)
+            .then_some(key::COMMON_SELECT_AT_LEAST_ONE_ITEM)
     }
 
     fn accept(&mut self, cx: &mut Context<Self>) {
-        if !self.can_accept(cx) {
+        if self.accept_unavailable(cx).is_some() {
             return;
         }
         let Some(dir) = &self.directory else {
@@ -459,7 +468,7 @@ impl Picker {
             controls.push(Control::Name);
         }
         controls.push(Control::Cancel);
-        if self.can_accept(cx) {
+        if self.accept_unavailable(cx).is_none() {
             controls.push(Control::Accept);
         }
         let current = if self

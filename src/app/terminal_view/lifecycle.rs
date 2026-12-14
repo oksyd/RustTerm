@@ -218,6 +218,7 @@ impl TerminalView {
             line_height: px(font_size * 1.4),
             bounds: None,
             header_bounds: None,
+            menu_button: None,
             resize: ResizeScheduler::new((80, 24)),
             resize_receipt: None,
             requested_revision: 0,

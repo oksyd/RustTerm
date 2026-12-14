@@ -1,4 +1,4 @@
-use super::{DragTarget, LeaveAction, Workspace};
+use super::{DragTarget, LeaveAction, Workspace, menus::Menu};
 use crate::app::layout::{DockPanel, PaneNode, WorkspaceLayout};
 use crate::app::pane::{Pane, PaneEvent};
 use crate::app::ui;
@@ -18,9 +18,7 @@ impl gpui::Render for Workspace {
         }
         if !window.is_window_active() {
             self.tab_history.finish();
-            if self.menu.take().is_some() {
-                self.restore_popup_focus(window, cx);
-            }
+            self.dismiss_menu(window, cx);
         }
         let frame = WindowFrame::new(window);
         frame.configure(window);
@@ -41,7 +39,7 @@ impl gpui::Render for Workspace {
                 .set_fullscreen_layout(layout.as_ref());
         }
         if self.lock_screen.locked {
-            self.command_notice = None;
+            self.command_notices.clear();
             return frame.wrap(self.render_locked(window, cx), window);
         }
         // Transfer focus from an explicitly opened placeholder once the SSH channel is ready.
@@ -89,6 +87,18 @@ impl gpui::Render for Workspace {
             && !layout.sidebar_visible
             && self.sidebar_focus.contains_focused(window, cx);
         self.sidebar_visible = layout.sidebar_visible;
+        let lost_trigger = match self.menu {
+            Some(Menu::Transfers) => {
+                self.error.is_some() || self.background_transfers(cx).is_empty()
+            }
+            Some(Menu::Create | Menu::ConnectionType | Menu::Profile(_) | Menu::Group(_)) => {
+                !self.sidebar_visible
+            }
+            _ => false,
+        };
+        if immersive || lost_trigger {
+            self.dismiss_menu(window, cx);
+        }
         // Compute from the current viewport, not the previous frame's bounds,
         // so resizing does not lag behind the window by one render.
         let dock = if layout.sidebar_inline {
@@ -105,11 +115,6 @@ impl gpui::Render for Workspace {
                 0.
             } else {
                 ui::TITLE_HEIGHT + ui::STATUS_HEIGHT
-            }
-            - if self.error.is_some() {
-                self.error_banner_height
-            } else {
-                0.
             })
         .max(0.);
         let compact = !immersive
@@ -427,68 +432,23 @@ impl gpui::Render for Workspace {
             .child(self.activity_listener(cx))
             .when(!immersive, |d| d.child(toolbar))
             .child(workspace);
-        if let Some(error) = &self.error {
-            let entity = cx.weak_entity();
-            let displayed = error.clone();
+        if immersive && let Some(error) = self.render_workspace_error(cx) {
             root = root.child(
                 div()
-                    .relative()
+                    .absolute()
+                    .bottom(px(12.))
+                    .left(px(12.))
+                    .right(px(12.))
+                    .h(px(ui::STATUS_HEIGHT))
                     .flex()
-                    .items_start()
-                    .flex_shrink_0()
-                    .bg(rgb(ui::colors().danger_bg))
-                    .text_color(rgb(ui::colors().danger))
-                    .child(
-                        div()
-                            .id("workspace-error")
-                            .flex_1()
-                            .min_w_0()
-                            .max_h(px(80.))
-                            .overflow_y_scroll()
-                            .map(ui::preserve_scroll_axes)
-                            .px_3()
-                            .py_2()
-                            .child(ui::copyable_error(error.render()))
-                            .map(|content| ui::scrollable(content, None)),
+                    .occlude()
+                    .capture_any_mouse_down(
+                        cx.listener(|this, _, _, cx| this.release_rdp_control(cx)),
                     )
-                    .child(
-                        ui::icon_button(
-                            "dismiss-workspace-error",
-                            ui::Icon::Close,
-                            i18n_key::TERMINAL_DISMISS_NOTIFICATION,
-                        )
-                        .debug_selector(|| "dismiss-workspace-error".into())
-                        .mt_1()
-                        .mr_2()
-                        .tab_index(0)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.error.as_ref() == Some(&displayed) {
-                                this.error = None;
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, _, cx| {
-                                let _ = entity.update(cx, |this, cx| {
-                                    let height = f32::from(bounds.size.height);
-                                    if (this.error_banner_height - height).abs() > 0.5 {
-                                        this.error_banner_height = height;
-                                        cx.notify();
-                                    }
-                                });
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    ),
+                    .child(error),
             );
         }
-        root = root
-            .when(!immersive, |d| d.child(statusbar))
-            .children(self.render_command_notice(window, cx));
+        root = root.when(!immersive, |d| d.child(statusbar));
         if layout.sidebar_visible && !layout.sidebar_inline {
             root = root.child(
                 div()

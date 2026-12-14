@@ -142,11 +142,11 @@ impl ProfileForm {
                     }))
                     .child(
                         div().flex().child(
-                            ui::text_button_enabled(
+                            ui::text_button_with_reason(
                                 "add-argument",
                                 i18n_key::CONNECTIONS_ADD_ARGUMENT,
                                 ButtonStyle::Neutral,
-                                self.arguments.len() < MAX_ARGUMENTS,
+                                (self.arguments.len() >= MAX_ARGUMENTS).then_some(i18n_key::CONNECTIONS_ARGUMENT_LIMIT),
                             )
                             .border_1()
                             .border_color(rgb(ui::colors().border))
@@ -203,11 +203,11 @@ impl ProfileForm {
                     }))
                     .child(
                         div().flex().child(
-                            ui::text_button_enabled(
+                            ui::text_button_with_reason(
                                 "add-environment",
                                 i18n_key::CONNECTIONS_ADD_VARIABLE,
                                 ButtonStyle::Neutral,
-                                self.environment.len() < MAX_ENVIRONMENT,
+                                (self.environment.len() >= MAX_ENVIRONMENT).then_some(i18n_key::CONNECTIONS_VARIABLE_LIMIT),
                             )
                             .border_1()
                             .border_color(rgb(ui::colors().border))

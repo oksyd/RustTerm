@@ -243,6 +243,23 @@ impl Icon {
     }
 }
 
+pub(super) fn label_width(label: &str, size: f32, window: &Window) -> f32 {
+    let run = gpui::TextRun {
+        len: label.len(),
+        font: window.text_style().font(),
+        color: rgb(colors().text).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(
+        window
+            .text_system()
+            .shape_line(label.to_owned().into(), px(size), &[run], None)
+            .width,
+    )
+}
+
 pub(super) fn display_name(name: &str) -> String {
     if let Some((end, _)) = name.char_indices().nth(512) {
         format!("{}…", escaped_name(&name[..end]))
@@ -319,6 +336,20 @@ pub fn icon_button_enabled(
     .tab_stop(enabled)
 }
 
+pub(super) fn icon_button_with_reason(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    label: &'static str,
+    unavailable: Option<&'static str>,
+) -> Stateful<Div> {
+    match unavailable {
+        None => icon_button(id, glyph, label),
+        Some(reason) => {
+            icon_button_enabled(id, glyph, format!("{}\n{}", tr(label), tr(reason)), false)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum ButtonStyle {
     Neutral,
@@ -327,6 +358,14 @@ pub enum ButtonStyle {
 }
 
 impl ButtonStyle {
+    fn focus_border(self, palette: Colors) -> u32 {
+        match self {
+            Self::Primary => palette.on_accent,
+            Self::Danger => palette.danger,
+            Self::Neutral => palette.accent,
+        }
+    }
+
     fn hover_colors(self) -> (u32, u32) {
         match self {
             Self::Neutral => (colors().hover, colors().text),
@@ -444,8 +483,18 @@ pub fn text_button_enabled(
     enabled: bool,
 ) -> Stateful<Div> {
     text_button_control(id, tr(label), style, enabled)
-        .tab_index(0)
-        .tab_stop(enabled)
+}
+
+pub(super) fn text_button_with_reason(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    style: ButtonStyle,
+    unavailable: Option<&'static str>,
+) -> Stateful<Div> {
+    text_button_enabled(id, label, style, unavailable.is_none())
+        .when_some(unavailable, |button, reason| {
+            button.tooltip(hint(tr(reason)))
+        })
 }
 
 /// A persistent option uses a quieter selection than a primary action.
@@ -471,6 +520,9 @@ pub fn choice_button(
         } else {
             colors().border
         }))
+        .when(selected, |button| {
+            button.focus(|s| s.border_color(rgb(colors().text)))
+        })
 }
 
 fn disabled_button(button: Stateful<Div>) -> Stateful<Div> {
@@ -528,7 +580,7 @@ pub(super) fn text_button_control(
         .rounded(px(metrics::RADIUS))
         .border_1()
         .border_color(gpui::rgba(0))
-        .focus(|s| s.border_color(rgb(colors().accent)))
+        .focus(|s| s.border_color(rgb(style.focus_border(colors()))))
         .bg(rgb(background))
         .text_color(rgb(foreground))
         .when(enabled, |button| {
@@ -669,23 +721,38 @@ impl gpui::Render for CopyTextState {
     }
 }
 
+pub(super) fn hint(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tooltip(text.to_string())).into()
+}
+
 pub struct Tooltip(pub String);
 
 impl Render for Tooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.0))
-            .py(px(4.0))
-            .max_w(px(480.0))
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(rgb(colors().border))
-            .bg(rgb(colors().raised))
-            .text_color(rgb(colors().text))
-            .text_size(px(11.0))
-            .whitespace_normal()
-            .child(self.0.clone())
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        tooltip_surface(self.0.clone(), window)
     }
+}
+
+pub(super) fn tooltip_surface(text: impl Into<SharedString>, window: &Window) -> Div {
+    let viewport = window.viewport_size();
+    div()
+        .debug_selector(|| "ui-tooltip".into())
+        .px(px(8.0))
+        .py(px(4.0))
+        .max_w((viewport.width - px(16.)).clamp(px(1.), px(480.)))
+        .max_h((viewport.height - px(20.)).max(px(1.)))
+        .overflow_hidden()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(rgb(colors().border))
+        .bg(rgb(colors().raised))
+        .text_color(rgb(colors().text))
+        .text_size(px(11.0))
+        .whitespace_normal()
+        .child(text.into())
 }
 
 /// Assets are part of the executable; installed builds need no working-directory
@@ -753,6 +820,20 @@ fn protection_badge(label: &'static str) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_focus_is_visible_on_every_theme_including_hover() {
+        for theme in rustterm::config::AppTheme::ALL {
+            let palette = Colors::for_theme(theme);
+            let focus = ButtonStyle::Primary.focus_border(palette);
+            for background in [palette.accent, palette.accent_hover] {
+                assert!(
+                    rustterm::color::contrast(focus, background) >= 3.,
+                    "{theme:?}"
+                );
+            }
+        }
+    }
 
     /// These constructors execute GPUI's hover assertion without a window,
     /// display server, graphics device or application event loop.

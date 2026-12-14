@@ -72,7 +72,7 @@ impl DatabaseView {
             TransactionStatus::Failed => i18n_key::DATABASE_TRANSACTION_FAILED_ROLLBACK_REQUIRED,
             TransactionStatus::Unknown => i18n_key::DATABASE_TRANSACTION_STATE_UNKNOWN,
         };
-        let enabled = self.available();
+        let unavailable = self.request_blocker();
         div()
             .flex_shrink_0()
             .flex()
@@ -90,6 +90,8 @@ impl DatabaseView {
                         TransactionStatus::Active => ui::colors().accent,
                         _ => ui::colors().warning,
                     }))
+                    .id("transaction-status")
+                    .tooltip(ui::hint(tr(label)))
                     .child(tr(label)),
             )
             .when(state == TransactionStatus::Idle, |bar| {
@@ -97,7 +99,7 @@ impl DatabaseView {
                     render::action(
                         "begin-transaction",
                         i18n_key::DATABASE_BEGIN,
-                        enabled && state == TransactionStatus::Idle,
+                        unavailable,
                         ui::ButtonStyle::Neutral,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -110,7 +112,7 @@ impl DatabaseView {
                     render::action(
                         "commit-transaction",
                         i18n_key::DATABASE_COMMIT,
-                        enabled && state == TransactionStatus::Active,
+                        unavailable.or((state != TransactionStatus::Active).then_some(label)),
                         ui::ButtonStyle::Neutral,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -123,7 +125,7 @@ impl DatabaseView {
                     render::action(
                         "rollback-transaction",
                         i18n_key::DATABASE_ROLLBACK,
-                        enabled && state != TransactionStatus::Idle,
+                        unavailable,
                         ui::ButtonStyle::Neutral,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {

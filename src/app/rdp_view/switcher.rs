@@ -138,6 +138,7 @@ impl RdpView {
                     let current = session.pane == self.index;
                     div()
                         .id(("rdp-session", session.pane))
+                        .tooltip(ui::hint(format!("{}\n{}", session.title, session.target)))
                         .h(px(40.))
                         .px(px(10.))
                         .flex_shrink_0()

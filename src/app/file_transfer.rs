@@ -136,6 +136,39 @@ impl TransferRow {
         uploaded
     }
 
+    fn path_hint(&self) -> String {
+        let local = self.download_location.as_ref().map_or_else(
+            || match &self.local {
+                LocalTarget::Ready(path)
+                | LocalTarget::NeedsName {
+                    directory: path, ..
+                } => path.as_path(),
+            },
+            DownloadLocation::path,
+        );
+        let renamed;
+        let remote = if self.direction == Direction::Upload && self.displayed_name() != self.name {
+            renamed = remote_join(&remote_parent(&self.remote), self.displayed_name());
+            &renamed
+        } else {
+            &self.remote
+        };
+        let local = format!(
+            "{} · {}",
+            tr(i18n_key::SFTP_LOCAL_PATH),
+            escaped_name(&local.to_string_lossy())
+        );
+        let remote = format!(
+            "{} · {}",
+            tr(i18n_key::TERMINAL_REMOTE_PATH),
+            escaped_name(remote)
+        );
+        match self.direction {
+            Direction::Upload => format!("{local}\n{remote}"),
+            Direction::Download => format!("{remote}\n{local}"),
+        }
+    }
+
     fn displayed_name(&self) -> &str {
         match &self.progress.state {
             SftpTransferState::Completed(SftpTransferOutcome::Transferred { name, .. }) => name,
@@ -217,6 +250,8 @@ pub struct FileTransferView {
     closed: bool,
     followed_directory: Option<String>,
     menu: Option<FileMenu>,
+    menu_button: Option<gpui::Bounds<gpui::Pixels>>,
+    menu_panel: Option<gpui::Bounds<gpui::Pixels>>,
     actions_focus: FocusHandle,
     _actions_blur: Subscription,
     editor: Option<NameEditor>,
@@ -315,6 +350,8 @@ impl FileTransferView {
             closed: false,
             followed_directory,
             menu: None,
+            menu_button: None,
+            menu_panel: None,
             actions_focus,
             _actions_blur: actions_blur,
             editor: None,
@@ -449,8 +486,8 @@ impl FileTransferView {
         self.active_transfer_count() > 0
     }
 
-    pub fn transfer_count(&self) -> usize {
-        self.transfers.len()
+    pub fn transfer_activity(&self) -> (usize, usize) {
+        transfer_activity(self.transfers.iter().map(|row| &row.progress.state))
     }
 
     pub fn active_transfer_count(&self) -> usize {
@@ -479,12 +516,6 @@ impl FileTransferView {
         if self.editor.is_some() {
             warnings.push(i18n_key::WORKSPACE_CLOSE_FILENAME);
         }
-    }
-
-    pub fn has_failed_transfers(&self) -> bool {
-        self.transfers
-            .iter()
-            .any(|row| matches!(row.progress.state, SftpTransferState::Failed(_)))
     }
 
     pub fn has_pending_name(&self) -> bool {
@@ -1101,16 +1132,16 @@ impl FileTransferView {
         let SftpTransferState::Failed(error) = &row.progress.state else {
             return;
         };
-        let detail = format!("{}\n\n{}", display_name(&row.name), error);
+        let detail = row.path_hint();
         let Some(permit) = self.prompts.acquire() else {
             return;
         };
         self.prompt_pending = true;
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = ui::prompt::transfer_details(
             tr(i18n_key::TERMINAL_FILE_TRANSFER_FAILED),
-            Some(&detail),
-            &[tr(i18n_key::COMMON_CLOSE)],
+            &detail,
+            Some(error),
+            window,
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -1437,11 +1468,7 @@ impl FileTransferView {
     fn render_transfer(&self, row: &TransferRow, cx: &mut Context<Self>) -> AnyElement {
         let id = row.id;
         let name = escaped_name(row.displayed_name()).into_owned();
-        let detail = if row.waiting_for_name() {
-            escaped_name(&row.remote).into_owned()
-        } else {
-            name.clone()
-        };
+        let detail = row.path_hint();
         let (state, color) = if row.waiting_for_name() {
             (
                 tr(i18n_key::SFTP_LOCAL_NAME_REQUIRED).to_owned(),
@@ -1518,15 +1545,15 @@ impl FileTransferView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(name)
-                    .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(detail.clone())).into()),
+                    .tooltip(ui::hint(detail)),
             )
             .child(
                 div()
-                    .max_w(px(320.))
+                    .max_w(gpui::relative(0.5))
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
+                    .truncate()
+                    .id(("transfer-state", id))
+                    .tooltip(ui::hint(state.clone()))
                     .text_color(rgb(color))
                     .child(state),
             )
@@ -1733,6 +1760,11 @@ impl Render for FileTransferView {
                     Icon::More,
                     i18n_key::WORKSPACE_MORE_FILE_ACTIONS,
                 )
+                .relative()
+                .child(ui::popup::measure_button(cx, |this, bounds| {
+                    this.menu_button.replace(bounds) != Some(bounds)
+                        && this.menu == Some(FileMenu::Panel)
+                }))
                 .when(self.menu == Some(FileMenu::Panel), |d| {
                     d.bg(rgb(ui::colors().selected))
                 })
@@ -1745,6 +1777,10 @@ impl Render for FileTransferView {
         let header = self.listing_header(cx);
         let mut panel = div()
             .id("sftp-files")
+            .child(ui::popup::measure_button(cx, |this, bounds| {
+                this.menu_panel.replace(bounds) != Some(bounds)
+                    && this.menu == Some(FileMenu::Panel)
+            }))
             .relative()
             .size_full()
             .min_w_0()
@@ -2049,6 +2085,22 @@ fn batch_download_folder<'a>(
         .then(|| DownloadLocation::Directory(parent.to_owned()))
 }
 
+fn transfer_activity<'a>(states: impl Iterator<Item = &'a SftpTransferState>) -> (usize, usize) {
+    let mut pending = 0;
+    let mut failed = 0;
+    for state in states {
+        match state {
+            SftpTransferState::Failed(_) => {
+                pending += 1;
+                failed += 1;
+            }
+            SftpTransferState::Queued | SftpTransferState::Running => pending += 1,
+            SftpTransferState::Completed(_) | SftpTransferState::Cancelled => {}
+        }
+    }
+    (pending, failed)
+}
+
 fn finished(state: &SftpTransferState) -> bool {
     matches!(
         state,
@@ -2166,6 +2218,69 @@ mod tests {
         row.update_progress(complete, &mut deferred);
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred[0].2.remote, "/remote/x:y");
+    }
+
+    #[test]
+    fn transfer_hint_distinguishes_paths_and_uses_the_final_destination() {
+        let mut row = TransferRow::new(
+            1,
+            1,
+            TransferJob {
+                name: "data.csv".into(),
+                remote: "/exports/daily/data.csv".into(),
+                local: LocalTarget::Ready("downloads/data.csv".into()),
+                direction: Direction::Download,
+            },
+            SftpConflictPolicy::Rename,
+        );
+        row.download_location = Some(DownloadLocation::File("downloads/data (1).csv".into()));
+        let paths = row.path_hint();
+        assert!(
+            paths.contains("/exports/daily/data.csv") && paths.contains("downloads/data (1).csv"),
+            "{paths}"
+        );
+        row.download_location = None;
+        row.direction = Direction::Upload;
+        row.progress.state = SftpTransferState::Completed(SftpTransferOutcome::Transferred {
+            name: "data (2).csv".into(),
+            files: 1,
+            skipped: 0,
+            needs_names: Default::default(),
+        });
+        let paths = row.path_hint();
+        assert!(
+            paths.contains("/exports/daily/data (2).csv") && paths.contains("downloads/data.csv"),
+            "{paths}"
+        );
+        row.remote = "/exports/line\nbreak/data.csv".into();
+        assert!(row.path_hint().contains(r"/exports/line\nbreak/"));
+    }
+
+    #[test]
+    fn background_transfer_activity_excludes_finished_history_and_keeps_failures() {
+        let skipped = SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+        let cancelled = SftpTransferState::Cancelled;
+        let failed = SftpTransferState::Failed("interrupted".into());
+        assert_eq!(
+            transfer_activity([&skipped, &cancelled, &failed].into_iter()),
+            (1, 1)
+        );
+        assert_eq!(
+            transfer_activity(
+                [
+                    &skipped,
+                    &SftpTransferState::Queued,
+                    &failed,
+                    &SftpTransferState::Running
+                ]
+                .into_iter()
+            ),
+            (3, 1)
+        );
+        assert_eq!(
+            transfer_activity([&skipped, &cancelled].into_iter()),
+            (0, 0)
+        );
     }
 
     #[test]

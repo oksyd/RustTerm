@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{MouseButton, MouseMoveEvent, SharedString, TextRun, px, rgb};
+use gpui::{MouseButton, MouseMoveEvent};
 
 pub(super) const DEFAULT_COLUMN_WIDTH: f32 = 170.;
 const MIN_COLUMN_WIDTH: f32 = 64.;
@@ -88,23 +88,8 @@ impl DatabaseView {
         let Some(result) = self.current_result() else {
             return;
         };
-        let width = fitted_column_width(result, column, |value| {
-            let text: SharedString = value.to_owned().into();
-            let run = TextRun {
-                len: text.len(),
-                font: window.text_style().font(),
-                color: rgb(ui::colors().text).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(text, px(12.), &[run], None)
-                    .width,
-            )
-        });
+        let width =
+            fitted_column_width(result, column, |value| ui::label_width(value, 12., window));
         let document = &mut self.documents[self.active_document];
         document.column_widths[document.result_index][column] = width;
         cx.notify();

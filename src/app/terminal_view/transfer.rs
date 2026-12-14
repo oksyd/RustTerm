@@ -8,7 +8,7 @@ use crate::app::{
     local_picker::{self, Purpose},
     ui::{self, Icon, escaped_name},
 };
-use gpui::{AnyElement, Context, PromptLevel, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Window, div, prelude::*, px, rgb};
 use rustterm::config::Uuid;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
@@ -206,17 +206,7 @@ impl TerminalView {
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
-        let result = window.prompt(
-            if status.phase == ZmodemPhase::Failed {
-                PromptLevel::Warning
-            } else {
-                PromptLevel::Info
-            },
-            tr(i18n_key::TERMINAL_FILE_TRANSFER),
-            Some(&transfer_detail_text(&status)),
-            &[tr(i18n_key::COMMON_CLOSE)],
-            cx,
-        );
+        let result = show_transfer_details(&status, window, cx);
         cx.spawn_in(window, async move |_, _| {
             let _ = result.await;
             drop(permit);
@@ -252,6 +242,7 @@ impl TerminalView {
         } else {
             (String::new(), None)
         };
+        let label = transfer_label(status);
         Some(
             div()
                 .debug_selector(|| "zmodem-bar".into())
@@ -273,7 +264,9 @@ impl TerminalView {
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(palette.text))
-                        .child(transfer_label(status)),
+                        .id(("zmodem-label", self.index))
+                        .tooltip(ui::hint(label.clone()))
+                        .child(label),
                 )
                 .when(running, |row| {
                     row.child(
@@ -471,7 +464,22 @@ fn download_location(status: &ZmodemStatus) -> Option<DownloadLocation> {
     }
 }
 
-fn transfer_detail_text(status: &ZmodemStatus) -> String {
+fn show_transfer_details(
+    status: &ZmodemStatus,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> impl Future<Output = Option<usize>> + use<> {
+    let (detail, error) = transfer_details(status);
+    ui::prompt::transfer_details(
+        tr(i18n_key::TERMINAL_FILE_TRANSFER),
+        &detail,
+        error,
+        window,
+        cx,
+    )
+}
+
+fn transfer_details(status: &ZmodemStatus) -> (String, Option<&str>) {
     let p = &status.progress;
     let mut lines = vec![transfer_label(status)];
     if status.phase == ZmodemPhase::Running {
@@ -496,7 +504,7 @@ fn transfer_detail_text(status: &ZmodemStatus) -> String {
     }
     if matches!(
         status.phase,
-        ZmodemPhase::Failed | ZmodemPhase::Cancelled | ZmodemPhase::CompletedWithSkips
+        ZmodemPhase::Cancelled | ZmodemPhase::CompletedWithSkips
     ) && !status.message.is_empty()
     {
         lines.push(String::new());
@@ -518,7 +526,8 @@ fn transfer_detail_text(status: &ZmodemStatus) -> String {
             .iter()
             .map(|p| escaped_name(&p.to_string_lossy()).into_owned()),
     );
-    lines.join("\n")
+    let error = (status.phase == ZmodemPhase::Failed).then_some(status.message.as_str());
+    (lines.join("\n"), error)
 }
 
 fn append_file_list(
@@ -661,7 +670,7 @@ mod presentation_tests {
             label,
             rustterm::trf!(i18n_key::TERMINAL_ZMODEM_UPLOADING_FILES, count = 2)
         );
-        let detail = transfer_detail_text(&status);
+        let detail = transfer_details(&status).0;
         assert!(detail.contains("disk.img"));
         assert!(detail.contains("1.0 KiB / 8.0 KiB"));
         assert!(detail.contains(&rustterm::trf!(
@@ -678,7 +687,7 @@ mod presentation_tests {
         status.progress.bytes_transferred = 1536;
         status.progress.bytes_per_second = Some(128);
         assert!(transfer_label(&status).contains(r"report\n2026"));
-        let detail = transfer_detail_text(&status);
+        let detail = transfer_details(&status).0;
         assert!(detail.contains(&rustterm::trf!(
             i18n_key::TERMINAL_ZMODEM_RECEIVED_BYTES,
             bytes = "1.5 KiB"
@@ -689,6 +698,30 @@ mod presentation_tests {
         empty.progress.total_bytes = Some(0);
         assert_eq!(transfer_metric(&empty.progress, false).1, None);
         assert_eq!(remaining_time(&empty.progress, 128), None);
+    }
+
+    #[gpui::test]
+    fn a_zmodem_failure_can_be_copied_without_the_file_list(app: &mut gpui::TestAppContext) {
+        use futures_util::FutureExt;
+        let cx = app.add_empty_window();
+        let mut status = running(ZmodemDirection::Download);
+        status.phase = ZmodemPhase::Failed;
+        status.message = "disk full".into();
+        status.files.push("saved/path".into());
+        let response = cx.update(|window, cx| {
+            ui::prompt::install(cx);
+            show_transfer_details(&status, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home enter");
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some(status.message)
+            )
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(response.now_or_never().is_some());
     }
 
     #[test]
@@ -705,17 +738,18 @@ mod presentation_tests {
             tr(i18n_key::TERMINAL_ZMODEM_TRANSFERRED_FILES)
         );
         assert_eq!(
-            transfer_detail_text(&status),
+            transfer_details(&status).0,
             format!("{summary}\n\n{groups}")
         );
         status.message = rustterm::trf!(i18n_key::CONNECTIONS_ZMODEM_FILES_SKIPPED, count = 1);
         let discarded = rustterm::trf!(i18n_key::TERMINAL_BUFFERED_INPUTS_CANCELLED, count = 2);
         status.message.push_str(&discarded);
-        assert!(transfer_detail_text(&status).contains(&discarded));
+        assert!(transfer_details(&status).0.contains(&discarded));
         status.phase = ZmodemPhase::Failed;
         status.message = "disk full while saving a file".into();
-        let detail = transfer_detail_text(&status);
-        assert!(detail.contains(&status.message));
+        let (detail, error) = transfer_details(&status);
+        assert_eq!(error, Some(status.message.as_str()));
+        assert!(!detail.contains(&status.message));
         assert!(detail.ends_with(&groups));
     }
 }

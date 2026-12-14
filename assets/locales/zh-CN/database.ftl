@@ -516,3 +516,8 @@ database-sessions-copy-sql = 复制完整 SQL
 database-sessions-close-sql = 关闭 SQL 详情
 
 database-sessions-no-sql = 此会话当前没有 SQL 语句。
+database-select-row-first = 请先选择一行。
+database-no-pending-changes = 没有待提交的更改。
+database-no-active-filter = 当前没有已应用的筛选条件。
+database-apply = 应用
+database-monitor-busy = 请等待会话列表刷新完成。

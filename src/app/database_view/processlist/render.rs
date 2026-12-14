@@ -116,11 +116,12 @@ impl DatabaseView {
                             }))
                     }))
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "refresh-sessions",
                             Icon::Refresh,
                             i18n_key::DATABASE_SESSIONS_REFRESH_NOW,
-                            enabled && !monitor.busy,
+                            self.connection_blocker()
+                                .or(monitor.busy.then_some(i18n_key::DATABASE_MONITOR_BUSY)),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_sessions(cx))),
                     ),
@@ -455,11 +456,14 @@ impl DatabaseView {
                     .gap_2()
                     .child(div().flex_1().child(format!("SQL · #{id}")))
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "copy-session-sql",
                             Icon::Copy,
                             i18n_key::DATABASE_SESSIONS_COPY_SQL,
-                            monitor.preview.is_some(),
+                            monitor
+                                .preview
+                                .is_none()
+                                .then_some(i18n_key::DATABASE_SESSIONS_NO_SQL),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.interactive()

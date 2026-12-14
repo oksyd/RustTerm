@@ -784,3 +784,7 @@ connections-choose-managed-key = Use a saved key…
 
 connections-managed-key-invalid = The managed SSH key is invalid or does not match its identifier.
 connections-managed-key-device-error = Could not access this device’s managed SSH key store. If the device key was lost, restore into a new configuration directory.
+connections-argument-limit = Remove an argument before adding another.
+connections-variable-limit = Remove a variable before adding another.
+connections-key-store-unavailable = Managed key storage is unavailable.
+connections-wait-for-test = Finish or cancel the current connection test first.

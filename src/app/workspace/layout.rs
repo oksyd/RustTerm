@@ -44,6 +44,7 @@ impl Workspace {
         if !self.utility_overlay
             && let Some(previous) = previous
             && self.workspace_focus.contains(&previous, window)
+            && (self.sidebar_visible || !self.sidebar_focus.contains(&previous, window))
         {
             previous.focus(window);
         } else {
@@ -260,6 +261,7 @@ impl Workspace {
             ids[0]
         };
         self.tabs[self.active].focused = self.focused;
+        self.acknowledge_command(self.focused);
         let layout = WorkspaceLayout::new(
             f32::from(
                 WindowFrame::new(window)
@@ -498,6 +500,7 @@ impl Workspace {
                 strip = strip.child(
                     div()
                         .id(("compact-pane", id))
+                        .tooltip(ui::hint(self.pane_display_name(id).unwrap_or_default()))
                         .tab_index(0)
                         .h_full()
                         .max_w(px(200.))
@@ -516,11 +519,7 @@ impl Workspace {
                         .focus(|d| d.bg(rgb(ui::colors().selected)))
                         .hover(|d| d.bg(rgb(ui::colors().hover)))
                         .child(ui::icon(glyph))
-                        .child(
-                            div()
-                                .text_ellipsis()
-                                .child(self.pane_display_name(id).unwrap_or_default()),
-                        )
+                        .child(self.session_label(id, &profile.name))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus_pane(id, window, cx);
                         }))

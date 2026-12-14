@@ -8,7 +8,7 @@ use crate::app::forms::{Fields, ProfileKind, SettingsSection};
 use crate::app::layout::Axis;
 use crate::app::pane::{Pane, PaneEvent, SessionTool};
 use crate::app::ui;
-use gpui::{App, Bounds, Context, KeyDownEvent, Pixels, Window, px};
+use gpui::{App, Context, KeyDownEvent, Pixels, Window};
 use rustterm::config::{Connection, Profile, Uuid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +20,8 @@ pub(super) enum Menu {
     Help,
     NewConnection,
     ConnectionType,
-    Tabs,
+    Tabs(gpui::WindowId),
+    Transfers,
     Create,
     Profile(Uuid),
     Group(Uuid),
@@ -37,6 +38,7 @@ pub(super) const APPLICATION_MENUS: [(Menu, &str); 5] = [
 pub(super) enum MenuAction {
     FilterType(Option<super::connection_kind::ConnectionKind>),
     ActivateTab(usize),
+    ShowTransfers(usize),
     Palette,
     QuickOpen,
     Forwards,
@@ -107,6 +109,10 @@ impl MenuItem {
         }
     }
 }
+const BUTTON_MENUS: [Menu; 3] = [Menu::Create, Menu::ConnectionType, Menu::Transfers];
+const TAB_BUTTON_INDEX: usize = APPLICATION_MENUS.len() + BUTTON_MENUS.len();
+pub(super) const MENU_BUTTON_COUNT: usize = TAB_BUTTON_INDEX + 1;
+
 impl Menu {
     pub(super) fn category(self) -> Option<Self> {
         match self {
@@ -117,7 +123,8 @@ impl Menu {
             | Self::Group(_)
             | Self::Tab(_)
             | Self::ConnectionType
-            | Self::Tabs => None,
+            | Self::Tabs(_)
+            | Self::Transfers => None,
         }
     }
 
@@ -128,10 +135,22 @@ impl Menu {
             .position(|(menu, _)| *menu == category)
     }
 
+    fn button_index(self) -> Option<usize> {
+        if matches!(self, Menu::Tabs(_)) {
+            return Some(TAB_BUTTON_INDEX);
+        }
+        self.category_index().or_else(|| {
+            BUTTON_MENUS
+                .iter()
+                .position(|&menu| menu == self)
+                .map(|i| APPLICATION_MENUS.len() + i)
+        })
+    }
+
     fn items(self) -> &'static [MenuItem] {
         use MenuAction::*;
         match self {
-            Self::ConnectionType | Self::Tabs => &[],
+            Self::ConnectionType | Self::Tabs(_) | Self::Transfers => &[],
             Self::Tab(menu) => menu.items(),
             Self::File => {
                 const {
@@ -289,7 +308,7 @@ impl Menu {
 }
 
 impl Workspace {
-    fn menu_items(&self, menu: Menu) -> Vec<MenuItem> {
+    fn menu_items(&self, menu: Menu, cx: &App) -> Vec<MenuItem> {
         match menu {
             Menu::ConnectionType => std::iter::once(MenuItem::new(
                 i18n_key::WORKSPACE_ALL_TYPES,
@@ -304,8 +323,18 @@ impl Workspace {
                     }),
             )
             .collect(),
-            Menu::Tabs => self
-                .tabs
+            Menu::Transfers => self
+                .background_transfers(cx)
+                .into_iter()
+                .map(|entry| MenuItem {
+                    label: entry.label.into(),
+                    shortcut: "",
+                    action: MenuAction::ShowTransfers(entry.pane),
+                })
+                .collect(),
+            Menu::Tabs(host) => self
+                .window_tabs(host)
+                .0
                 .iter()
                 .map(|tab| MenuItem {
                     label: self.workspace_tab_title(tab).into(),
@@ -363,9 +392,7 @@ impl Workspace {
         {
             return;
         }
-        if self.menu.take().is_some() {
-            self.restore_popup_focus(window, cx);
-        }
+        self.dismiss_menu(window, cx);
         self.release_rdp_control(cx);
         self.library_selection = Some(LibraryItem::Group(Some(id)));
         self.focus_library(window, cx);
@@ -382,21 +409,17 @@ impl Workspace {
         self.menu.and_then(Menu::category)
     }
 
-    pub(super) fn record_application_menu_bounds(
-        &mut self,
-        menu: Menu,
-        bounds: Bounds<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(index) = menu.category_index() else {
-            return;
-        };
-        if self.application_menu_bounds[index] != Some(bounds) {
-            self.application_menu_bounds[index] = Some(bounds);
-            if self.application_menu() == menu.category() {
-                cx.notify();
+    pub(super) fn menu_button_bounds(&self, menu: Menu, cx: &Context<Self>) -> gpui::Canvas<()> {
+        ui::popup::measure_button(cx, move |this, bounds| {
+            if matches!(menu, Menu::Tabs(_)) && this.menu != Some(menu) {
+                return false;
             }
-        }
+            let Some(index) = menu.button_index() else {
+                return false;
+            };
+            this.menu_button_bounds[index].replace(bounds) != Some(bounds)
+                && this.menu.and_then(Menu::button_index) == Some(index)
+        })
     }
 
     pub(super) fn switch_application_menu(
@@ -443,9 +466,7 @@ impl Workspace {
         {
             return;
         }
-        if self.menu.take().is_some() {
-            self.restore_popup_focus(window, cx);
-        }
+        self.dismiss_menu(window, cx);
         self.library_selection = Some(LibraryItem::Profile(id));
         self.release_rdp_control(cx);
         self.focus_library(window, cx);
@@ -457,6 +478,29 @@ impl Workspace {
         self.menu_focus.focus(window);
         cx.notify();
     }
+    pub(super) fn menu_in(&self, window: &Window) -> Option<Menu> {
+        self.menu.filter(|menu| {
+            let host = match menu {
+                Menu::Tabs(host) => *host,
+                _ => self.main_window.window_id(),
+            };
+            host == window.window_handle().window_id()
+        })
+    }
+
+    pub(super) fn dismiss_menu(&mut self, window: &mut Window, cx: &App) -> Option<Menu> {
+        let menu = self.menu_in(window)?;
+        self.menu = None;
+        if let Some(pane) = self.detached_active_pane(window.window_handle().window_id()) {
+            if let Some(view) = self.panes.get(&pane) {
+                view.focus_handle(cx).focus(window);
+            }
+        } else {
+            self.restore_popup_focus(window, cx);
+        }
+        Some(menu)
+    }
+
     pub(super) fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing
             || self.lock_screen.locked
@@ -468,34 +512,21 @@ impl Workspace {
         if self.menu == Some(menu)
             || (menu.category().is_some() && self.application_menu() == menu.category())
         {
-            self.menu = None;
-            self.restore_popup_focus(window, cx);
+            self.dismiss_menu(window, cx);
         } else {
-            if self.menu.is_none() {
+            if self.menu_in(window).is_none() && window.window_handle() == self.main_window {
                 self.remember_popup_focus(window, cx);
             }
             self.release_rdp_control(cx);
-            if menu.category().is_some() {
-                if self.application_menu().is_none() {
-                    self.application_menu_bounds = [None; APPLICATION_MENUS.len()];
-                }
-            } else {
-                let title_bottom = crate::app::window_frame::WindowFrame::new(window)
-                    .content_bounds(window.viewport_size())
-                    .top()
-                    + px(ui::TITLE_HEIGHT);
-                self.menu_anchor = gpui::point(
-                    window.mouse_position().x,
-                    if matches!(menu, Menu::Create) || window.mouse_position().y > title_bottom {
-                        window.mouse_position().y + px(16.)
-                    } else {
-                        title_bottom
-                    },
-                );
+            if matches!(menu, Menu::Tabs(_)) {
+                self.menu_button_bounds[TAB_BUTTON_INDEX] = None;
+            }
+            if menu.category().is_some() && self.application_menu().is_none() {
+                self.menu_button_bounds[..APPLICATION_MENUS.len()].fill(None);
             }
             self.menu = Some(menu);
             self.menu_index = self
-                .menu_items(menu)
+                .menu_items(menu, cx)
                 .iter()
                 .position(|item| self.action_enabled(item.action, cx))
                 .unwrap_or(0);
@@ -510,7 +541,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(menu) = self.menu else { return false };
+        let Some(menu) = self.menu_in(window) else {
+            return false;
+        };
         if !self.menu_focus.contains_focused(window, cx) {
             return false;
         }
@@ -518,7 +551,7 @@ impl Workspace {
         if modifiers.control || modifiers.alt || modifiers.platform {
             return false;
         }
-        let items = self.menu_items(menu);
+        let items = self.menu_items(menu, cx);
         self.menu_index = self.menu_index.min(items.len().saturating_sub(1));
         let enabled: Vec<_> = items
             .iter()
@@ -529,8 +562,7 @@ impl Workspace {
                 self.return_to_parent_menu(window, cx);
             }
             "escape" => {
-                self.menu = None;
-                self.restore_popup_focus(window, cx);
+                self.dismiss_menu(window, cx);
             }
             "up" | "down" | "tab" | "home" | "end" => {
                 if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
@@ -717,7 +749,7 @@ impl Workspace {
             self.tab_menu_action(action, window, cx);
             return;
         }
-        let menu = self.menu.take();
+        let menu = self.dismiss_menu(window, cx);
         let group = menu.and_then(|menu| match menu {
             Menu::Group(id) => Some(id),
             _ => None,
@@ -725,7 +757,6 @@ impl Workspace {
         let profile = menu
             .and_then(|menu| menu.profile(&self.config.profiles))
             .cloned();
-        self.restore_popup_focus(window, cx);
         use MenuAction::*;
         if matches!(
             action,
@@ -749,11 +780,8 @@ impl Workspace {
                 self.session_filter.read(cx).focus_handle().focus(window);
                 cx.notify();
             }
-            ActivateTab(id) => {
-                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
-                    self.set_active(index, window, cx);
-                }
-            }
+            ShowTransfers(id) => self.show_transfers(id, window, cx),
+            ActivateTab(id) => self.select_hosted_tab(id, window, cx),
             NewTabSession | SetTabPinned(_) | CloseTab | CloseOtherTabs | CloseTabsToRight
             | CloseTabGroup => {
                 return;
@@ -908,6 +936,96 @@ impl Workspace {
 mod tests {
     use super::*;
     use rustterm::config::LocalConfig;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn disabled_zoom_explains_the_split_requirement_and_does_not_run(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(560.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| ws.toggle_menu(Menu::View, window, cx));
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| assert_eq!(ws.menu, Some(Menu::View)));
+        assert!(cx.debug_bounds("workspace-popup").is_some());
+        let button = cx.debug_bounds("menu-zoom").unwrap();
+        cx.simulate_mouse_move(button.center(), None, Default::default());
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ui-tooltip").is_some());
+        cx.simulate_click(button.center(), Default::default());
+        owner.read_with(cx, |ws, _| {
+            assert!(ws.zoomed.is_none());
+            assert_eq!(ws.menu, Some(Menu::View));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn terminal_actions_align_with_the_menu_button_instead_of_the_pane_edge(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _workspace, cx) = super::super::test_support::workspace(app, Default::default());
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(gpui::size(gpui::px(1140.), gpui::px(600.)));
+        cx.run_until_parked();
+        let button = cx.debug_bounds("terminal-menu-trigger").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        let menu = cx.debug_bounds("terminal-menu-popup").unwrap();
+        assert!(
+            (button.right() - menu.right()).abs() <= gpui::px(1.),
+            "{button:?} {menu:?}"
+        );
+        assert!(menu.top() >= button.bottom());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn sidebar_menus_follow_the_trigger_even_when_the_pointer_is_elsewhere(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use gpui::px;
+        let mut config = rustterm::config::AppConfig::default();
+        config.settings.sidebar_visible = true;
+        let (_dir, workspace, cx) = super::super::test_support::workspace(app, config);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(gpui::size(px(1160.), px(760.)));
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(window.is_window_active()));
+        for (menu, id) in [
+            (Menu::Create, "library-actions"),
+            (Menu::ConnectionType, "connection-type-filter"),
+        ] {
+            workspace.update_in(cx, |ws, window, cx| ws.toggle_menu(menu, window, cx));
+            for width in [1160., 990.] {
+                cx.simulate_resize(gpui::size(px(width), px(760.)));
+                cx.run_until_parked();
+                cx.update(|_, cx| assert_eq!(workspace.read(cx).menu, Some(menu)));
+                let button = cx.debug_bounds(id).unwrap();
+                let popup = cx.debug_bounds("workspace-popup").unwrap();
+                let measured = cx.update(|_, cx| {
+                    workspace.read(cx).menu_button_bounds[menu.button_index().unwrap()]
+                });
+                assert!(
+                    (popup.right() - button.right()).abs() <= px(1.),
+                    "{width} {button:?} {popup:?} {measured:?}"
+                );
+                assert!(popup.top() >= button.bottom());
+            }
+            if menu == Menu::ConnectionType {
+                cx.simulate_resize(gpui::size(px(430.), px(600.)));
+                cx.run_until_parked();
+                cx.update(|_, cx| assert!(!workspace.read(cx).sidebar_visible));
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            cx.update(|_, cx| assert!(workspace.read(cx).menu.is_none()));
+        }
+    }
 
     #[test]
     fn profile_menu_keeps_its_target_across_reordering_and_never_substitutes_another_profile() {

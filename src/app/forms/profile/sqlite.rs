@@ -201,8 +201,14 @@ impl ProfileForm {
                 ),
             ]
             .map(|(id, label, create)| {
-                ui::text_button_enabled(id, label, ButtonStyle::Neutral, !self.native_pending)
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose_sqlite(create, cx)))
+                ui::text_button_with_reason(
+                    id,
+                    label,
+                    ButtonStyle::Neutral,
+                    self.native_pending
+                        .then_some(i18n_key::COMMON_FINISH_THE_CURRENT_DIALOG_FIRST),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_sqlite(create, cx)))
             }),
         );
         let access = div().flex().flex_wrap().gap_2().children(
@@ -217,6 +223,11 @@ impl ProfileForm {
                     self.sqlite_read_only == read_only,
                     !self.native_pending,
                 )
+                .when(self.native_pending, |button| {
+                    button.tooltip(ui::hint(tr(
+                        i18n_key::COMMON_FINISH_THE_CURRENT_DIALOG_FIRST,
+                    )))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.native_pending || this.prompts.is_blocked() {
                         return;

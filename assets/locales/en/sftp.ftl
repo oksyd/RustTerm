@@ -40,6 +40,8 @@ sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = Double-click to open · 
 
 sftp-existing-files = Existing files:
 
+sftp-failed-transfer-count = { $count } failed
+
 sftp-failed-error = Failed: { $error }
 
 sftp-file-manager-dialog = SFTP file manager…
@@ -142,3 +144,4 @@ sftp-local-name = Local name
 sftp-local-name-required = Needs a local name
 sftp-name-download = Rename for download
 sftp-invalid-local-name = Enter a valid filename for this computer.
+sftp-local-path = Local path

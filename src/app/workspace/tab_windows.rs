@@ -114,9 +114,11 @@ impl Workspace {
                 }
                 host.active = index;
                 host.history.visit(id);
-                if let Some(pane) = self.panes.get(&host.tabs[index].focused) {
+                let focused = host.tabs[index].focused;
+                if let Some(pane) = self.panes.get(&focused) {
                     pane.focus_handle(cx).focus(window);
                 }
+                self.acknowledge_command(focused);
                 self.sync_visibility(cx);
                 cx.notify();
             }
@@ -172,11 +174,24 @@ impl Workspace {
                 }
             });
         });
+        let acknowledged = self.acknowledge_command(pane);
         if changed {
             self.sync_visibility(cx);
+        }
+        if changed || acknowledged {
             cx.notify();
         }
         true
+    }
+
+    pub(super) fn window_tabs(&self, id: WindowId) -> (&[Tab], usize) {
+        if id == self.main_window.window_id() {
+            (&self.tabs, self.active)
+        } else {
+            self.detached
+                .get(&id)
+                .map_or((&[], 0), |host| (&host.tabs, host.active))
+        }
     }
 
     fn window_tabs_mut(&mut self, id: WindowId) -> Option<(&mut Vec<Tab>, &mut usize)> {

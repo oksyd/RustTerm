@@ -303,6 +303,10 @@ impl DatabaseView {
                     i18n_key::WORKSPACE_DATABASE_ACTIONS,
                 )
                 .tab_index(0)
+                .relative()
+                .child(ui::popup::measure_button(cx, |this, bounds| {
+                    this.menu_button.replace(bounds) != Some(bounds) && this.menu_open
+                }))
                 .when(self.menu_open, |button| {
                     button.bg(rgb(ui::colors().selected))
                 })
@@ -471,7 +475,7 @@ impl DatabaseView {
                         action(
                             "database-export",
                             i18n_key::DATABASE_EXPORT_CSV,
-                            self.interactive(),
+                            self.interactive_blocker(),
                             ButtonStyle::Neutral,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
@@ -684,11 +688,11 @@ impl DatabaseView {
                             && self.inline_edit_cell().is_none(),
                         |bar| {
                             bar.child(
-                                ui::icon_button_enabled(
+                                ui::icon_button_with_reason(
                                     "database-edit-cell",
                                     Icon::Edit,
                                     i18n_key::DATABASE_EDIT_VALUE_F2,
-                                    self.available(),
+                                    self.request_blocker(),
                                 )
                                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                     window.prevent_default();
@@ -701,7 +705,7 @@ impl DatabaseView {
                         },
                     )
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "database-open-value",
                             Icon::Maximize,
                             if self.opens_value_viewer(row, column) {
@@ -709,7 +713,7 @@ impl DatabaseView {
                             } else {
                                 i18n_key::DATABASE_EXPANDED_EDITOR_SHIFT_ENTER
                             },
-                            self.interactive(),
+                            self.interactive_blocker(),
                         )
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
@@ -726,11 +730,11 @@ impl DatabaseView {
                         )),
                     )
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "database-copy-cell",
                             Icon::Copy,
                             i18n_key::DATABASE_COPY_CELL,
-                            self.interactive(),
+                            self.interactive_blocker(),
                         )
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
@@ -836,13 +840,12 @@ impl DatabaseView {
 pub(super) fn action(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
-    enabled: bool,
+    unavailable: Option<&'static str>,
     style: ButtonStyle,
 ) -> Stateful<Div> {
-    ui::text_button_enabled(id, label, style, enabled)
+    ui::text_button_with_reason(id, label, style, unavailable)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .focus(|style| style.border_color(rgb(ui::colors().accent)))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
             cx.stop_propagation();
@@ -879,4 +882,49 @@ pub(super) fn preview(cell: Option<&str>, limit: usize) -> String {
         result.push('…');
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct QueryToolbar {
+        running: bool,
+    }
+
+    impl Render for QueryToolbar {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().flex().child(
+                action(
+                    "database-run-script",
+                    i18n_key::DATABASE_RUN_SCRIPT,
+                    self.running.then_some(
+                        i18n_key::COMMON_WAIT_FOR_THE_CURRENT_DATABASE_REQUEST_OR_CANCEL_IT,
+                    ),
+                    ButtonStyle::Neutral,
+                )
+                .debug_selector(|| "database-run-script".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.running = true;
+                    cx.notify();
+                })),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_running_query_explains_why_run_script_is_unavailable(app: &mut gpui::TestAppContext) {
+        let (toolbar, cx) = app.add_window_view(|_, _| QueryToolbar::default());
+        cx.run_until_parked();
+        let run = cx.debug_bounds("database-run-script").unwrap().center();
+        cx.simulate_click(run, Default::default());
+        assert!(toolbar.read_with(cx, |view, _| view.running));
+        cx.simulate_mouse_move(run, None, Default::default());
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ui-tooltip").is_some());
+    }
 }

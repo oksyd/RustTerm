@@ -175,12 +175,32 @@ impl DatabaseView {
     }
 
     pub(in crate::app::database_view) fn table_editable(&self) -> bool {
-        self.available()
-            && !matches!(&self.config, DatabaseConfig::Sqlite(config) if config.read_only)
-            && self.table_workspace().is_some_and(|table| {
-                table.section == TableAction::Data
-                    && !table.submission_uncertain
-                    && table.schema.as_ref().is_some_and(TableSchema::editable)
+        self.table_edit_blocker().is_none()
+    }
+
+    pub(super) fn table_edit_blocker(&self) -> Option<&'static str> {
+        if let Some(reason) = self.request_blocker() {
+            return Some(reason);
+        }
+        if matches!(&self.config, DatabaseConfig::Sqlite(config) if config.read_only) {
+            return Some(i18n_key::DATABASE_THIS_CONNECTION_IS_READ_ONLY);
+        }
+        let Some(table) = self
+            .table_workspace()
+            .filter(|table| table.section == TableAction::Data)
+        else {
+            return Some(i18n_key::DATABASE_BACK_TO_DATA);
+        };
+        if table.submission_uncertain {
+            return Some(
+                i18n_key::DATABASE_THE_QUERY_OUTCOME_COULD_NOT_BE_CONFIRMED_RELOAD_BEFORE_RETRYING,
+            );
+        }
+        table
+            .schema
+            .as_ref()
+            .map_or(Some(i18n_key::DATABASE_LOADING_TABLE_DATA), |schema| {
+                schema.read_only_reason
             })
     }
 

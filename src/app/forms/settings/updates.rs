@@ -52,7 +52,7 @@ impl SettingsForm {
                         tr(i18n_key::UPDATES_AUTO_DOWNLOAD_PORTABLE),
                         Some(tr(i18n_key::UPDATES_AUTO_DOWNLOAD_PORTABLE_HELP)),
                         self.values.auto_download_portable_updates,
-                        self.values.check_updates,
+                        (!self.values.check_updates).then_some(i18n_key::UPDATES_REQUIRES_CHECKS),
                     )
                     .when(self.values.check_updates, |row| {
                         row.on_click(cx.listener(|this, _, _, cx| {
@@ -183,31 +183,36 @@ impl SettingsForm {
         } else {
             ui::ButtonStyle::Primary
         };
-        ui::text_button_enabled(id, label, style, enabled)
-            .debug_selector(move || id.into())
-            .flex_shrink_0()
-            .px_3()
-            .when(enabled, |button| {
-                button.on_click(cx.listener(move |this, _, window, cx| match action {
-                    Action::Check | Action::Install => {
-                        let Ok(proxy) = this.update_proxy(cx) else {
-                            this.expand_update_proxy(window, cx);
-                            return;
-                        };
-                        let proxy = proxy.to_owned();
-                        this.updates.update(cx, |updates, cx| {
-                            if action == Action::Check {
-                                updates.check(proxy, cx);
-                            } else {
-                                updates.install(proxy, cx);
-                            }
-                        });
-                    }
-                    Action::Manual => cx.open_url(update::RELEASES_URL),
-                    Action::Cancel => this.updates.update(cx, |updates, cx| updates.cancel(cx)),
-                    Action::Restart => cx.emit(SettingsAction::RestartForUpdate),
-                }))
-            })
+        ui::text_button_with_reason(
+            id,
+            label,
+            style,
+            (!enabled).then_some(i18n_key::UPDATES_SAVE_BEFORE_RESTART),
+        )
+        .debug_selector(move || id.into())
+        .flex_shrink_0()
+        .px_3()
+        .when(enabled, |button| {
+            button.on_click(cx.listener(move |this, _, window, cx| match action {
+                Action::Check | Action::Install => {
+                    let Ok(proxy) = this.update_proxy(cx) else {
+                        this.expand_update_proxy(window, cx);
+                        return;
+                    };
+                    let proxy = proxy.to_owned();
+                    this.updates.update(cx, |updates, cx| {
+                        if action == Action::Check {
+                            updates.check(proxy, cx);
+                        } else {
+                            updates.install(proxy, cx);
+                        }
+                    });
+                }
+                Action::Manual => cx.open_url(update::RELEASES_URL),
+                Action::Cancel => this.updates.update(cx, |updates, cx| updates.cancel(cx)),
+                Action::Restart => cx.emit(SettingsAction::RestartForUpdate),
+            }))
+        })
     }
 
     pub(super) fn update_proxy<'a>(&self, cx: &'a App) -> anyhow::Result<&'a str> {

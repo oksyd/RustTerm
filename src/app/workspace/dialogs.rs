@@ -212,8 +212,9 @@ impl Workspace {
                     .child(div().text_color(rgb(ui::colors().muted)).child(format!("{}: {path}", tr(i18n_key::WORKSPACE_GROUP_PARENT))))
                     .child(fields.rows()).into_any_element(), Some(tr(i18n_key::COMMON_SAVE)))
             },
-            Modal::Auth { profile, secret, sentinel_secret, auto_connect, remember, tunnel, .. } => {
-                connection_title = rustterm::trf!(i18n_key::WORKSPACE_AUTH_CONNECT_TO, name = &profile.name);
+            Modal::Auth { profile, reconnect, secret, sentinel_secret, auto_connect, remember, tunnel, .. } => {
+                let name = reconnect.map(|target| self.session_names.name(target.pane(), &profile.name));
+                connection_title = rustterm::trf!(i18n_key::WORKSPACE_AUTH_CONNECT_TO, name = name.as_deref().unwrap_or(&profile.name));
                 let body = if *auto_connect {
                     div().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS)).into_any_element()
                 } else {
@@ -451,18 +452,18 @@ impl Workspace {
                 })
                 .when(matches!(modal, Modal::Profile(form) if form.read(cx).kind != ProfileKind::Local), |footer| {
                     footer
-                        .child(ui::text_button_enabled("test-profile", if running == Some(ProbeScope::Destination) {
+                        .child(ui::text_button_with_reason("test-profile", if running == Some(ProbeScope::Destination) {
                             tr(i18n_key::CONNECTIONS_CANCEL_TEST)
                         } else if matches!(modal, Modal::Profile(form) if form.read(cx).kind == ProfileKind::Sqlite) {
                             tr(i18n_key::DATABASE_CHECK_DATABASE_ACCESS)
                         } else {
                             tr(i18n_key::CONNECTIONS_TEST_CONNECTION)
-                        }, ui::ButtonStyle::Neutral, running != Some(ProbeScope::Gateway))
+                        }, ui::ButtonStyle::Neutral, (running == Some(ProbeScope::Gateway)).then_some(i18n_key::CONNECTIONS_WAIT_FOR_TEST))
                         .on_click(cx.listener(|this, _, window, cx| this.test_profile(ProbeScope::Destination, window, cx))))
                         .child(div().flex_1())
                 })
                 .child(
-                    ui::text_button_enabled(
+                    ui::text_button_with_reason(
                         "cancel-modal",
                         if auth || save_label.is_some() {
                             tr(i18n_key::COMMON_CANCEL)
@@ -470,7 +471,7 @@ impl Workspace {
                             tr(i18n_key::COMMON_CLOSE)
                         },
                         ui::ButtonStyle::Neutral,
-                        !settings || !self.modal_saving,
+                        (settings && self.modal_saving).then_some(i18n_key::WORKSPACE_SAVING),
                     )
                     .when(settings, |button| button.debug_selector(|| "settings-cancel".into()))
                     .track_focus(&self.modal_cancel_focus.clone().tab_stop(!settings || !self.modal_saving))
@@ -482,10 +483,13 @@ impl Workspace {
                 )
                 .when_some(save_label, |d, label| {
                     d.child(
-                        ui::text_button_enabled("save-modal", label, ui::ButtonStyle::Primary, save_enabled)
+                        ui::text_button_with_reason("save-modal", label, ui::ButtonStyle::Primary, (!save_enabled).then_some(
+                            if auth {i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS}
+                            else if self.modal_saving {i18n_key::WORKSPACE_SAVING}
+                            else {i18n_key::SETTINGS_NO_CHANGES}
+                        ))
                             .when(auth, |button| button.debug_selector(|| "connection-auth-submit".into()))
                             .track_focus(&self.modal_save_focus.clone().tab_stop(save_enabled))
-                            .focus(|style| style.border_color(rgb(ui::colors().accent)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if matches!(this.modal, Some(Modal::Auth { .. })) {
                                     this.authenticate(window, cx);

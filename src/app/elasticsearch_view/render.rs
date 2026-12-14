@@ -173,6 +173,9 @@ impl ElasticsearchView {
                                 let query = &this.history[index];
                                 div()
                                     .id(("es-history", index))
+                                    .when_some(query.index.clone(), |row, name| {
+                                        row.tooltip(ui::hint(name))
+                                    })
                                     .h(px(56.))
                                     .px_3()
                                     .py_1()
@@ -223,11 +226,11 @@ impl ElasticsearchView {
             browser = browser
                 .child(div().p_2().child(self.filter.clone()))
                 .child(
-                    ui::text_button_enabled(
+                    ui::text_button_with_reason(
                         "es-refresh",
                         msg::ES_REFRESH,
                         ButtonStyle::Neutral,
-                        self.available(),
+                        self.request_blocker(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )
@@ -274,6 +277,7 @@ impl ElasticsearchView {
                                 let meta = index.attributes.join(" · ");
                                 div()
                                     .id(("es-index", row))
+                                    .tooltip(ui::hint(format!("{name}\n{meta}")))
                                     .h(px(48.))
                                     .px_3()
                                     .flex()
@@ -339,27 +343,35 @@ impl ElasticsearchView {
             .py_2()
             .min_w_0()
             .child(
-                div().flex_1().min_w_0().truncate().child(
-                    self.selected
-                        .clone()
-                        .unwrap_or_else(|| tr(msg::ES_ALL_INDICES).into()),
-                ),
+                div()
+                    .id("es-selected-index")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(self.selected.clone(), |label, name| {
+                        label.tooltip(ui::hint(name))
+                    })
+                    .child(
+                        self.selected
+                            .clone()
+                            .unwrap_or_else(|| tr(msg::ES_ALL_INDICES).into()),
+                    ),
             )
             .child(
-                ui::text_button_enabled(
+                ui::text_button_with_reason(
                     "es-mapping",
                     msg::ES_MAPPING,
                     ButtonStyle::Neutral,
-                    self.available(),
+                    self.request_blocker(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.run(true, cx))),
             )
             .child(
-                ui::text_button_enabled(
+                ui::text_button_with_reason(
                     "es-run",
                     msg::ES_RUN,
                     ButtonStyle::Primary,
-                    self.available(),
+                    self.request_blocker(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.run(false, cx))),
             )
@@ -391,8 +403,15 @@ impl ElasticsearchView {
                 ),
             )
             .child(
-                ui::icon_button_enabled("es-copy", Icon::Copy, msg::ES_COPY, !self.json.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_json(cx))),
+                ui::icon_button_with_reason(
+                    "es-copy",
+                    Icon::Copy,
+                    msg::ES_COPY,
+                    self.json
+                        .is_empty()
+                        .then_some(msg::COMMON_NO_RESPONSE_TO_COPY),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.copy_json(cx))),
             );
         let result = uniform_list(
             "es-json",

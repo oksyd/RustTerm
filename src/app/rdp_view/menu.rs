@@ -497,6 +497,28 @@ impl RdpView {
         Some(menu)
     }
 
+    fn disabled_action_reason(&self, action: Action) -> &'static str {
+        if self.state != State::Connected {
+            return i18n_key::RDP_DESKTOP_REQUIRED;
+        }
+        match action {
+            Action::SendFiles => i18n_key::RDP_ENABLE_CLIPBOARD_FILES,
+            Action::SendClipboard | Action::CopyRemote => {
+                i18n_key::RDP_SHARED_CLIPBOARD_IS_DISABLED_FOR_THIS_CONNECTION
+            }
+            Action::ShareFolder if self.shares.enabled => i18n_key::RDP_SHARE_LIMIT,
+            Action::SharedFolders | Action::ShareFolder | Action::UnshareFolder(_) => {
+                i18n_key::RDP_SHARING_UNAVAILABLE
+            }
+            Action::CancelFiles => i18n_key::RDP_NO_FILES_IN_PROGRESS,
+            Action::MuteAudio => i18n_key::RDP_ENABLE_OUTPUT,
+            Action::Microphone => i18n_key::RDP_ENABLE_INPUT,
+            Action::RelativeMouse => i18n_key::RDP_RELATIVE_UNAVAILABLE,
+            Action::Release => i18n_key::RDP_CONTROL_REQUIRED,
+            _ => i18n_key::RDP_DISPLAY_UNAVAILABLE,
+        }
+    }
+
     fn menu_action_enabled(&self, action: Action) -> bool {
         match action {
             Action::Display | Action::ToolbarMetrics => self.fullscreen,
@@ -932,12 +954,15 @@ impl RdpView {
                                 },
                             ))
                         })
-                        .when_some(action.help(), |row, hint| {
+                        .when(!enabled, |row| {
+                            row.tooltip(ui::hint(tr(self.disabled_action_reason(action))))
+                        })
+                        .when_some(action.help().filter(|_| enabled), |row, hint| {
                             row.tooltip(move |_, cx| {
                                 cx.new(|_| ui::Tooltip(tr(hint).to_owned())).into()
                             })
                         })
-                        .when_some(folder, |row, folder| {
+                        .when_some(folder.filter(|_| enabled), |row, folder| {
                             let path = folder.path.display().to_string();
                             row.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(path.clone())).into())
                         })

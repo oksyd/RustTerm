@@ -3,6 +3,7 @@ use crate::app::ui::{self, ButtonStyle, Icon};
 use gpui::{AnyElement, Div, FontWeight, IntoElement, SharedString, div, prelude::*, px, rgb};
 
 fn detail_row(label: &'static str, value: impl Into<SharedString>) -> Div {
+    let value = value.into();
     div()
         .flex()
         .items_center()
@@ -14,7 +15,14 @@ fn detail_row(label: &'static str, value: impl Into<SharedString>) -> Div {
                 .text_color(rgb(ui::colors().muted))
                 .child(label),
         )
-        .child(div().min_w_0().truncate().child(value.into()))
+        .child(
+            div()
+                .id(label)
+                .min_w_0()
+                .truncate()
+                .tooltip(ui::hint(value.clone()))
+                .child(value),
+        )
 }
 
 fn muted(text: &'static str) -> Div {
@@ -206,21 +214,27 @@ impl PveView {
         if !self.links_editable {
             return None;
         }
-        let current = self.is_selected(id);
+        let unavailable = (!self.is_selected(id)).then_some(msg::PVE_REFRESH_REQUIRED);
         let mut row = div().min_w_0().max_w_full().flex().gap_1().items_center();
         if let Some(label) = self.link_label(id) {
-            let tooltip = format!("{} · {label}", tr(msg::PVE_OPEN_LINKED));
+            let openable = self.can_open_link(id);
+            let hint = unavailable.unwrap_or(if openable {
+                msg::PVE_OPEN_LINKED
+            } else {
+                msg::PVE_START_REQUIRED
+            });
+            let tooltip = format!("{label}\n{}", tr(hint));
             let open = ui::text_button_control(
                 "pve-open-linked",
                 label.to_owned(),
                 ButtonStyle::Neutral,
-                self.can_open_link(id),
+                openable,
             )
             .min_w_0()
             .max_w(px(164.))
             .truncate()
             .debug_selector(|| "pve-open-linked".into())
-            .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
+            .tooltip(ui::hint(tooltip))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.can_open_link(id) {
                     cx.emit(PaneEvent::PveOpenLinked {
@@ -229,11 +243,11 @@ impl PveView {
                     });
                 }
             }));
-            let change = ui::icon_button_enabled(
+            let change = ui::icon_button_with_reason(
                 "pve-change-link",
                 Icon::ChevronDown,
                 msg::PVE_CHANGE_LINK,
-                current,
+                unavailable,
             )
             .debug_selector(|| "pve-change-link".into())
             .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Links, window, cx)));
@@ -241,16 +255,13 @@ impl PveView {
                 .child(open)
                 .child(self.menu_trigger(Menu::Links, change, cx));
         } else {
-            let link = ui::text_button_enabled(
+            let link = ui::text_button_with_reason(
                 "pve-choose-link",
                 msg::PVE_LINK,
                 ButtonStyle::Neutral,
-                current && !self.links.is_empty(),
+                unavailable.or(self.links.is_empty().then_some(msg::PVE_NO_LINKS)),
             )
             .debug_selector(|| "pve-choose-link".into())
-            .when(self.links.is_empty(), |button| {
-                button.tooltip(|_, cx| cx.new(|_| ui::Tooltip(tr(msg::PVE_NO_LINKS).into())).into())
-            })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Links, window, cx)));
             row = row.child(self.menu_trigger(Menu::Links, link, cx));
         }
@@ -297,6 +308,7 @@ impl PveView {
                         )
                         .tab_index(0)
                         .focus(|s| s.bg(rgb(ui::colors().selected)))
+                        .tooltip(ui::hint(name.clone()))
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                         .when(selected, |row| {
                             row.child(ui::icon(Icon::Check).size(px(14.)))
@@ -372,6 +384,30 @@ mod tests {
         });
         cx.run_until_parked();
         (view, cx)
+    }
+
+    #[gpui::test]
+    fn stale_inventory_explains_why_a_new_link_cannot_be_chosen(app: &mut TestAppContext) {
+        let (view, cx) = running_guest(app);
+        view.update(&mut cx.cx, |view, cx| {
+            view.sync_links(
+                Some(&PveConfig::default()),
+                &[(Uuid::new_v4(), "SSH · build".into())],
+                cx,
+            );
+            view.update_inventory(Err(PveError::Timeout), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let link = cx.debug_bounds("pve-choose-link").unwrap().center();
+        cx.simulate_mouse_move(link, None, Default::default());
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ui-tooltip").is_some());
+        cx.simulate_click(link, Default::default());
+        assert!(view.read_with(cx, |view, _| view.menu.is_none()));
     }
 
     #[gpui::test]

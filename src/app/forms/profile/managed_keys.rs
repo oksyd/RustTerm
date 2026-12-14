@@ -59,7 +59,12 @@ impl ProfileForm {
     }
 
     pub(super) fn managed_key_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let enabled = self.managed.storage.is_some() && !self.native_pending;
+        let unavailable = if self.managed.storage.is_none() {
+            Some(key::CONNECTIONS_KEY_STORE_UNAVAILABLE)
+        } else {
+            self.native_pending
+                .then_some(key::COMMON_FINISH_THE_CURRENT_DIALOG_FIRST)
+        };
         let mut controls = div().flex().flex_wrap().gap_1();
         if let Some(id) = self.managed.id {
             let short = id.simple().to_string();
@@ -70,11 +75,11 @@ impl ProfileForm {
                     &short[..8]
                 )))
                 .child(
-                    ui::text_button_enabled(
+                    ui::text_button_with_reason(
                         "replace-managed-key",
                         key::CONNECTIONS_USE_EXTERNAL_KEY,
                         ButtonStyle::Neutral,
-                        enabled,
+                        unavailable,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.native_pending {
@@ -87,21 +92,21 @@ impl ProfileForm {
                     })),
                 )
                 .child(
-                    ui::text_button_enabled(
+                    ui::text_button_with_reason(
                         "export-managed-key",
                         key::CONNECTIONS_EXPORT_PRIVATE_KEY,
                         ButtonStyle::Neutral,
-                        enabled,
+                        unavailable,
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.begin_key_export(window, cx))),
                 );
         } else {
             controls = controls.child(
-                ui::text_button_enabled(
+                ui::text_button_with_reason(
                     "import-managed-key",
                     key::CONNECTIONS_IMPORT_PRIVATE_KEY,
                     ButtonStyle::Neutral,
-                    enabled,
+                    unavailable,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.import_key(cx))),
             );
@@ -119,11 +124,11 @@ impl ProfileForm {
         }
         if self.managed.export.is_none() && !existing.is_empty() {
             controls = controls.child(
-                ui::text_button_enabled(
+                ui::text_button_with_reason(
                     "choose-stored-ssh-key",
                     key::CONNECTIONS_CHOOSE_MANAGED_KEY,
                     ButtonStyle::Neutral,
-                    enabled,
+                    unavailable,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if !this.native_pending {
@@ -143,10 +148,13 @@ impl ProfileForm {
                     .children(existing.into_iter().enumerate().map(|(index, (id, name))| {
                         ui::text_button_control(
                             ("use-managed-key", index),
-                            name,
+                            name.clone(),
                             ButtonStyle::Neutral,
-                            enabled,
+                            unavailable.is_none(),
                         )
+                        .tooltip(ui::hint(
+                            unavailable.map_or(name, |reason| tr(reason).to_owned()),
+                        ))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.native_pending {
                                 return;

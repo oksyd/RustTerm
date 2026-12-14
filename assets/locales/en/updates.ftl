@@ -42,3 +42,4 @@ updates-save-before-restart = Save or discard your settings changes before resta
 updates-restart-help = Restarting closes running sessions. Your normal exit confirmation will appear.
 
 updates-windows-portable = To enable in-app updates, run rustterm.exe from the official Windows ZIP in a writable folder such as your Desktop.
+updates-requires-checks = Turn on automatic update checks first.

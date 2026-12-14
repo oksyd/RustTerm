@@ -183,11 +183,21 @@ impl ElasticsearchView {
     }
 
     fn available(&self) -> bool {
-        !self.closed
-            && self.client.is_some()
-            && self.task.is_none()
-            && !self.window_state.is_locked()
-            && !self.window_state.prompts.is_blocked()
+        self.request_blocker().is_none()
+    }
+
+    fn request_blocker(&self) -> Option<&'static str> {
+        if self.connecting {
+            Some(msg::COMMON_CONNECTING_PROGRESS)
+        } else if self.closed || self.client.is_none() {
+            Some(msg::COMMON_DISCONNECTED)
+        } else if self.task.is_some() {
+            Some(msg::ES_LOADING)
+        } else if self.window_state.is_locked() || self.window_state.prompts.is_blocked() {
+            Some(msg::COMMON_FINISH_THE_CURRENT_DIALOG_FIRST)
+        } else {
+            None
+        }
     }
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus

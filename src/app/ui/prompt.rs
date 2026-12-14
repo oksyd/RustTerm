@@ -124,6 +124,37 @@ fn confirm_with_fields(
     async move { answer.await == Some(1) }
 }
 
+pub(crate) fn transfer_details(
+    title: &str,
+    detail: &str,
+    error: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = Option<usize>> + use<> {
+    let level = if error.is_some() {
+        PromptLevel::Warning
+    } else {
+        PromptLevel::Info
+    };
+    let fields = error
+        .filter(|text| !text.is_empty())
+        .map(|text| CopyField {
+            label: tr(key::COMMON_ERROR_DETAILS).to_owned(),
+            value: text.to_owned(),
+        })
+        .into_iter()
+        .collect();
+    prompt_with_fields(
+        level,
+        title,
+        detail,
+        fields,
+        &[PromptButton::cancel(tr(key::COMMON_CLOSE))],
+        window,
+        cx,
+    )
+}
+
 fn prompt_with_fields(
     level: PromptLevel,
     title: &str,
@@ -133,7 +164,7 @@ fn prompt_with_fields(
     window: &mut Window,
     cx: &mut App,
 ) -> impl Future<Output = Option<usize>> + use<> {
-    // GPUI constructs the view synchronously. Only this prompt owns the fingerprint rows.
+    // GPUI constructs the view synchronously. Only this prompt owns the copyable fields.
     install_with_fields(fields, cx);
     let answer = window.prompt(level, title, Some(detail), actions, cx);
     install(cx);
@@ -357,14 +388,14 @@ impl Render for Dialog {
                     .cursor_pointer()
                     .border_1()
                     .border_color(if self.selected == self.fields.len() + index {
-                        rgb(colors().accent)
+                        rgb(style.focus_border(colors()))
                     } else {
                         rgba(0)
                     })
                     .bg(rgb(background))
                     .text_color(rgb(foreground))
                     .whitespace_normal()
-                    .hover(|s| s.border_color(rgb(colors().accent)))
+                    .hover(|s| s.border_color(rgb(style.focus_border(colors()))))
                     .child(action.label().clone())
                     .on_click(cx.listener(move |_, _, window, cx| {
                         window.prevent_default();
@@ -450,6 +481,36 @@ mod tests {
         assert!(ok.now_or_never().is_none());
         cx.simulate_keystrokes("enter");
     }
+    #[gpui::test]
+    fn copying_error_details_keeps_the_dialog_open_and_omits_context(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|window, cx| {
+            transfer_details(
+                "Transfer failed",
+                "local/download.csv",
+                Some("permission denied"),
+                window,
+                cx,
+            )
+        });
+        let mut answer = std::pin::pin!(answer);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home enter");
+        assert!(answer.as_mut().now_or_never().is_none());
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("permission denied")
+            )
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(answer.now_or_never(), Some(Some(0)));
+    }
+
     #[test]
     fn cancel_is_found_by_intent_even_when_not_the_first_answer() {
         let actions = [PromptButton::new("Save"), PromptButton::cancel("取消")];

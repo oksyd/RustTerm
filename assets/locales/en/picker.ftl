@@ -9,6 +9,7 @@ picker-downloads = Downloads
 picker-filesystem = File system
 picker-edit-path = Edit full path
 picker-filename = File name
+picker-confirm-path-first = Press Enter to open the folder first.
 picker-select-folder = Select folder
 picker-total-size = Total { $size }
 picker-upload-files =

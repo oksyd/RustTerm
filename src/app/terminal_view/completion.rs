@@ -1,28 +1,21 @@
-use super::{TerminalKind, TerminalView};
-use crate::app::pane::PaneEvent;
+use super::TerminalView;
+use crate::app::pane::{CommandCompletion, PaneEvent};
 use gpui::{Context, Window};
 use rustterm::{config::Uuid, session::Command, terminal::ShellCommand};
 use std::time::Duration;
 
 pub(super) const LONG_COMMAND_DURATION: Duration = Duration::from_secs(10);
 
-fn background_completion(
-    kind: TerminalKind,
-    index: usize,
-    run: Uuid,
-    command: ShellCommand,
-) -> Option<PaneEvent> {
-    if command.duration < LONG_COMMAND_DURATION {
-        return None;
-    }
-    if kind == TerminalKind::Ssh && matches!(command.exit_status, Some(0) | None) {
-        return Some(PaneEvent::Activity);
-    }
-    Some(PaneEvent::CommandFinished {
-        index,
-        run,
-        command,
-    })
+fn background_completion(pane: usize, run: Uuid, command: &ShellCommand) -> Option<PaneEvent> {
+    (command.duration >= LONG_COMMAND_DURATION).then_some(PaneEvent::CommandFinished(
+        CommandCompletion {
+            pane,
+            run,
+            command: command.id,
+            seconds: command.duration.as_secs(),
+            exit_status: command.exit_status,
+        },
+    ))
 }
 
 impl TerminalView {
@@ -32,26 +25,26 @@ impl TerminalView {
             return;
         };
         let run = session.id();
+        let pane = self.index;
         let mut completions = session.subscribe_command_completions();
         completions.borrow_and_update();
         self.command_task = Some(cx.spawn(async move |this, cx| {
             while completions.changed().await.is_ok() {
-                let command = completions.borrow_and_update().clone();
+                let event = completions
+                    .borrow_and_update()
+                    .as_ref()
+                    .and_then(|command| background_completion(pane, run, command));
                 let current = this.update(cx, |this, cx| {
                     if this.runs.last().is_none_or(|session| session.id() != run) {
                         return false;
                     }
-                    let Some(command) = command else {
-                        return true;
-                    };
                     cx.notify();
                     let background = !this.visible
                         || !this.window_state.visibility.is_visible()
                         || this.viewed_run + 1 != this.runs.len();
                     if background
                         && !this.window_state.is_locked()
-                        && let Some(event) =
-                            background_completion(this.kind, this.index, run, command)
+                        && let Some(event) = event
                     {
                         this.unread = true;
                         cx.emit(event);
@@ -87,7 +80,7 @@ mod tests {
     use rustterm::terminal::Terminal;
 
     #[test]
-    fn background_ssh_marks_long_commands_unread_and_only_shows_known_failures() {
+    fn all_long_background_commands_carry_their_output_target() {
         let mut terminal = Terminal::new(80, 24, 100);
         let run = Uuid::new_v4();
         for (marker, exit_status) in [("D;0", Some(0)), ("D", None), ("D;42", Some(42))] {
@@ -96,25 +89,16 @@ mod tests {
             let mut command = terminal.command_history().last().unwrap().clone();
             assert_eq!(command.exit_status, exit_status);
             command.duration = LONG_COMMAND_DURATION - Duration::from_millis(1);
-            assert!(background_completion(TerminalKind::Ssh, 7, run, command.clone()).is_none());
+            assert!(background_completion(7, run, &command).is_none());
             command.duration = LONG_COMMAND_DURATION;
             let id = command.id;
-            let event = background_completion(TerminalKind::Ssh, 7, run, command.clone());
-            if exit_status == Some(42) {
-                assert!(
-                    matches!(event, Some(PaneEvent::CommandFinished { index: 7, run: target, command })
-                    if target == run && command.id == id)
-                );
-            } else {
-                assert!(
-                    matches!(event, Some(PaneEvent::Activity)),
-                    "exit status {exit_status:?}"
-                );
-            }
-            assert!(matches!(
-                background_completion(TerminalKind::Local, 7, run, command),
-                Some(PaneEvent::CommandFinished { .. })
-            ));
+            let event = background_completion(7, run, &command);
+            assert!(
+                matches!(event, Some(PaneEvent::CommandFinished(completion))
+                    if completion.run == run && completion.command == id
+                        && completion.pane == 7 && completion.exit_status == exit_status),
+                "exit status {exit_status:?}"
+            );
         }
     }
 }

@@ -227,6 +227,7 @@ impl RedisView {
 
     fn render_key(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let key = &self.keys[index];
+        let name = value::label(key);
         let selected = self.selected_key.as_ref() == Some(key);
         div()
             .id(("redis-key", index))
@@ -264,11 +265,9 @@ impl RedisView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(if key.is_empty() {
-                        "\"\"".into()
-                    } else {
-                        value::label(key)
-                    }),
+                    .id(("redis-key-name", index))
+                    .tooltip(ui::hint(name.clone()))
+                    .child(name),
             )
             .when(selected, |d| {
                 d.when_some(self.info.as_ref(), |d, info| {
@@ -413,6 +412,8 @@ impl RedisView {
             .child(
                 div()
                     .id("redis-section-menu")
+                    .relative()
+                    .child(self.menu_anchor(RedisMenu::Section, cx))
                     .tab_index(0)
                     .h(px(28.))
                     .max_w(px(if self.compact { 72. } else { 150. }))
@@ -457,6 +458,8 @@ impl RedisView {
                     i18n_key::REDIS_REDIS_PANE_ACTIONS,
                 )
                 .tab_index(0)
+                .relative()
+                .child(self.menu_anchor(RedisMenu::Pane, cx))
                 .when(self.menu == Some(RedisMenu::Pane), |d| {
                     d.bg(rgb(ui::colors().selected))
                 })
@@ -479,6 +482,16 @@ impl RedisView {
                 )
             })
             .into_any_element()
+    }
+
+    pub(super) fn menu_anchor(&self, menu: RedisMenu, cx: &Context<Self>) -> gpui::Canvas<()> {
+        ui::popup::measure_button(cx, move |this, bounds| {
+            this.menu_buttons
+                .get_mut(menu as usize)
+                .is_some_and(|slot| slot.replace(bounds) != Some(bounds))
+                && this.menu == Some(menu)
+                && this.menu_position.is_none()
+        })
     }
 
     pub(super) fn toggle_menu(
@@ -509,24 +522,13 @@ impl RedisView {
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu?;
         let actions = self.menu_actions(menu);
-        let top = if matches!(menu, RedisMenu::Pane | RedisMenu::Section) {
-            ui::PANE_HEADER_HEIGHT - 2.
-        } else {
-            ui::PANE_HEADER_HEIGHT + if self.compact { 40. } else { 48. } - 2.
-        };
-        let bounds = ui::popup::fit(
-            self.menu_position
-                .unwrap_or(gpui::point(px(self.viewport_size.0 - 218.), px(top))),
+        let bounds = ui::popup::in_pane(
+            self.menu_buttons.get(menu as usize).copied().flatten(),
+            self.menu_position,
+            self.bounds?,
             gpui::size(
                 px(210.),
                 px(actions.len() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING),
-            ),
-            gpui::Bounds::new(
-                gpui::point(px(4.), px(4.)),
-                gpui::size(
-                    px((self.viewport_size.0 - 8.).max(0.)),
-                    px((self.viewport_size.1 - 8.).max(0.)),
-                ),
             ),
         );
         let popup = ui::popup::surface("redis-actions-popup")
@@ -555,7 +557,7 @@ impl RedisView {
                     }
                 }))
                 .when(!enabled, |button| {
-                    let reason = self.disabled_reason().unwrap_or(match action {
+                    let reason = self.section_blocker().unwrap_or(match action {
                         MenuAction::CopyEntry | MenuAction::EditEntry | MenuAction::DeleteEntry => {
                             i18n_key::COMMON_SELECT_AN_AVAILABLE_ENTRY_FIRST
                         }

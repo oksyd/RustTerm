@@ -175,3 +175,63 @@ fn detached_windows_can_merge_before_an_existing_tab_and_focus_independently(
         assert!(ws.tab_is_active(b));
     });
 }
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn overflow_selects_only_tabs_in_its_own_window(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, main) = super::super::test_support::workspace(app, Default::default());
+    let (other, first_pane, main_pane) = owner.update_in(main, |ws, window, cx| {
+        let main_pane = ws.focused;
+        let mut detached = None;
+        let mut first = None;
+        for i in 0..5 {
+            ws.open_profile(
+                Profile::local(
+                    format!("server {i}"),
+                    LocalConfig {
+                        shell: "/bin/true".into(),
+                        ..Default::default()
+                    },
+                ),
+                None,
+                window,
+                cx,
+            );
+            let tab = ws.tabs[ws.active].id;
+            first.get_or_insert(ws.focused);
+            ws.move_dragged_tab(tab, detached, None, window, cx);
+            detached = Some(ws.host_of_tab(tab).unwrap().window_id());
+        }
+        (
+            ws.detached[&detached.unwrap()].handle.into(),
+            first.unwrap(),
+            main_pane,
+        )
+    });
+    let mut other = gpui::VisualTestContext::from_window(other, main);
+    other.update(|window, _| window.activate_window());
+    other.simulate_resize(size(px(500.), px(460.)));
+    other.run_until_parked();
+    let active = other.debug_bounds("active-workspace-tab").unwrap();
+    let more = other
+        .debug_bounds("all-workspace-tabs")
+        .expect("list hidden sessions");
+    assert!(active.right() <= more.left() && more.right() <= px(500.));
+    other.simulate_click(more.center(), Default::default());
+    other.run_until_parked();
+    let menu = other.debug_bounds("workspace-popup").unwrap();
+    assert!((menu.right() - more.right()).abs() <= px(1.));
+    assert!(main.debug_bounds("workspace-popup").is_none());
+    other.simulate_keystrokes("home enter");
+    other.run_until_parked();
+    other.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert_eq!(ws.focused, main_pane);
+        assert_eq!(
+            ws.detached_active_pane(window.window_handle().window_id()),
+            Some(first_pane)
+        );
+        assert!(ws.menu.is_none());
+        assert!(ws.panes[&first_pane].focus_handle(cx).is_focused(window));
+    });
+}

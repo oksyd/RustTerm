@@ -174,7 +174,8 @@ impl ProfileForm {
                         i18n_key::CONNECTIONS_PRODUCTION_PORTS_DISABLED
                     })),
                     enhancements_allowed && self.auto_forward.enabled,
-                    enhancements_allowed,
+                    (!enhancements_allowed)
+                        .then_some(i18n_key::CONNECTIONS_PRODUCTION_PORTS_DISABLED),
                 )
                 .when(enhancements_allowed, |row| {
                     row.on_click(cx.listener(|this, _, _, cx| {
@@ -186,6 +187,11 @@ impl ProfileForm {
         for (index, rule) in self.forwards.iter().enumerate() {
             let edit = rule.clone();
             let id = rule.id;
+            let label = if rule.name.is_empty() {
+                rule.description()
+            } else {
+                format!("{} · {}", rule.name, rule.description())
+            };
             body = body.child(
                 div()
                     .flex()
@@ -197,11 +203,9 @@ impl ProfileForm {
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.))
-                            .child(if rule.name.is_empty() {
-                                rule.description()
-                            } else {
-                                format!("{} · {}", rule.name, rule.description())
-                            }),
+                            .id(("forward-rule", index))
+                            .tooltip(ui::hint(label.clone()))
+                            .child(label),
                     )
                     .child(
                         ui::icon_button(("ssh-edit-port", index), Icon::Edit, i18n_key::PORTS_EDIT)
@@ -628,7 +632,7 @@ impl ProfileForm {
                                 ),
                             )
                             .child(
-                                ui::text_button_enabled(
+                                ui::text_button_with_reason(
                                     "choose-private-key",
                                     if self.native_pending {
                                         i18n_key::CONNECTIONS_SELECTING
@@ -636,7 +640,9 @@ impl ProfileForm {
                                         i18n_key::COMMON_BROWSE_DIALOG
                                     },
                                     ButtonStyle::Neutral,
-                                    !self.native_pending,
+                                    self.native_pending.then_some(
+                                        i18n_key::COMMON_FINISH_THE_CURRENT_DIALOG_FIRST,
+                                    ),
                                 )
                                 .border_1()
                                 .border_color(rgb(ui::colors().border))
@@ -677,7 +683,7 @@ impl ProfileForm {
             tr(i18n_key::CONNECTIONS_SHELL_INTEGRATION),
             Some(tr(i18n_key::CONNECTIONS_AUTOMATICALLY_INTEGRATES_BASH_ZSH_AND_FISH_WITHOUT_CHANGING_YOUR_STARTUP)),
             enhancements_allowed && self.shell_integration,
-            enhancements_allowed,
+            (!enhancements_allowed).then_some(i18n_key::CONNECTIONS_PRODUCTION_BLOCKED),
         ).when(enhancements_allowed, |row| {
             row.on_click(cx.listener(|this, _, _, cx| {
                 this.shell_integration = !this.shell_integration;

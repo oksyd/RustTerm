@@ -33,6 +33,24 @@ fn click_row(cx: &mut VisualTestContext, selector: &'static str, modifiers: Modi
 }
 
 #[gpui::test]
+fn disabled_upload_explains_why_and_cannot_submit_an_empty_selection(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    let button = cx.debug_bounds("picker-accept").unwrap();
+    cx.simulate_mouse_move(button.center(), None, Default::default());
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ui-tooltip").is_some());
+    accept(cx);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(answer.now_or_never(), Some(None));
+}
+
+#[gpui::test]
 fn open_picker_follows_the_file_icon_preference(app: &mut TestAppContext) {
     use crate::app::ui::{self, Icon};
     use rustterm::config::SftpIconTheme;
@@ -198,6 +216,17 @@ fn selecting_a_location_with_the_mouse_navigates_the_picker(app: &mut TestAppCon
     cx.run_until_parked();
     let button = cx.debug_bounds("picker-locations").unwrap();
     cx.simulate_click(button.center(), Default::default());
+    for width in [860., 620.] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(540.)));
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("picker-locations").unwrap();
+        let menu = cx.debug_bounds("picker-places-menu").unwrap();
+        assert_eq!(menu.left(), trigger.left());
+        assert_eq!(
+            menu.top(),
+            trigger.bottom() + gpui::px(super::ui::popup::GAP)
+        );
+    }
     let place = cx.debug_bounds("picker-place-home").unwrap();
     cx.simulate_click(place.center(), Default::default());
     cx.run_until_parked();

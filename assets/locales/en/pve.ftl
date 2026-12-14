@@ -57,3 +57,6 @@ pve-filters = Filters
 pve-clear-filters = Clear filters
 pve-no-vms = No virtual machines are visible to this account.
 pve-inventory-unavailable = Could not load virtual machines.
+pve-refresh-required = Refresh the virtual machine list before continuing.
+pve-start-required = Start the virtual machine before opening its linked connection.
+pve-power-busy = Wait for the current power operation to finish.

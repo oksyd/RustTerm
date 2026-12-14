@@ -1215,11 +1215,11 @@ impl Render for TextInput {
                     (crate::app::ui::Icon::Eye, i18n_key::SETTINGS_SHOW_PASSWORD)
                 };
                 field.child(
-                    crate::app::ui::icon_button_enabled(
+                    crate::app::ui::icon_button_with_reason(
                         "password-visibility",
                         icon,
                         label,
-                        !self.read_only,
+                        self.read_only.then_some(i18n_key::COMMON_READ_ONLY),
                     )
                     .absolute()
                     .right(px(6.))

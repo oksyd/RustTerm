@@ -9,6 +9,7 @@ picker-downloads = 下载
 picker-filesystem = 文件系统
 picker-edit-path = 编辑完整路径
 picker-filename = 文件名
+picker-confirm-path-first = 请先按回车打开文件夹。
 picker-select-folder = 选择文件夹
 picker-total-size = 合计 { $size }
 picker-upload-files = 上传 { $count } 个文件

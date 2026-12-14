@@ -438,6 +438,7 @@ impl Render for SettingsForm {
                         selected,
                         compact,
                     )
+                    .debug_selector(move || section.label().to_owned())
                     .relative()
                     .when(
                         self.section_dirty(section, cx)
@@ -563,6 +564,38 @@ fn parse_color(value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn narrow_navigation_gives_the_selected_label_room_and_keeps_every_section_clickable(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = app.add_window_view(|_, cx| {
+            let settings = Settings::default();
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+        });
+        cx.simulate_resize(gpui::size(px(560.), px(520.)));
+        cx.run_until_parked();
+        for next in SettingsSection::ALL {
+            let target = cx.debug_bounds(next.label()).unwrap();
+            assert!(target.left() >= px(0.) && target.right() <= px(560.));
+            assert!(target.size.width >= px(32.));
+            cx.simulate_click(target.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(form.read_with(cx, |form, _| form.section), next);
+            let selected = cx.debug_bounds(next.label()).unwrap();
+            let other = if next == SettingsSection::General {
+                SettingsSection::Updates
+            } else {
+                SettingsSection::General
+            };
+            let icon = cx.debug_bounds(other.label()).unwrap();
+            assert!(
+                selected.size.width > icon.size.width,
+                "{next:?}: {selected:?}, {icon:?}"
+            );
+        }
+    }
 
     #[gpui::test]
     fn restoring_the_saved_color_in_a_recovered_draft_clears_unsaved_changes(

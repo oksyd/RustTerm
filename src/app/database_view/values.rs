@@ -96,7 +96,15 @@ impl DatabaseView {
                     .p_2()
                     .border_b_1()
                     .border_color(rgb(ui::colors().border))
-                    .child(div().min_w_0().flex_1().truncate().child(column.to_owned()))
+                    .child(
+                        div()
+                            .id("value-column")
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .tooltip(ui::hint(column.to_owned()))
+                            .child(column.to_owned()),
+                    )
                     .child(
                         div()
                             .text_color(rgb(ui::colors().muted))
@@ -106,20 +114,20 @@ impl DatabaseView {
                             )),
                     )
                     .child(
-                        ui::text_button_enabled(
+                        ui::text_button_with_reason(
                             "database-full-value-copy",
                             i18n_key::DATABASE_COPY_CELL,
                             ui::ButtonStyle::Neutral,
-                            self.interactive(),
+                            self.interactive_blocker(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.copy_cell(cx))),
                     )
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "database-full-value-close",
                             ui::Icon::Close,
                             i18n_key::COMMON_CLOSE_VALUE_ESC,
-                            self.interactive(),
+                            self.interactive_blocker(),
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.close_value(window, cx))),
                     ),

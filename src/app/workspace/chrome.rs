@@ -1,7 +1,7 @@
 pub(in crate::app::workspace) mod tab_drag;
 
 use super::menus::{Menu, MenuAction};
-use super::sidebar::{rdp_target, telnet_target};
+use super::tab_groups::TabGroup;
 use super::{Tab, Workspace};
 use crate::app::pane::{Pane, PaneEvent};
 use crate::app::ui;
@@ -11,7 +11,7 @@ use crate::app::window_frame::WindowFrame;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Decorations, Div, MouseButton, MouseDownEvent, Stateful, Window,
-    WindowControlArea, canvas, div, px, relative, rgb, rgba,
+    WindowControlArea, div, px, rgb, rgba,
 };
 use rustterm::config::{Connection, Uuid};
 use rustterm::i18n::messages as i18n_key;
@@ -48,6 +48,16 @@ const TITLEBAR_BRAND_WIDTH: f32 = 150.;
 const TITLEBAR_BUTTON_VISUAL_SIZE: f32 = 28.;
 const WINDOW_CONTROL_GAP: f32 = 12.;
 const TITLEBAR_RIGHT_PADDING: f32 = 8.;
+
+pub(super) fn window_controls_width(window: &Window) -> f32 {
+    if !cfg!(windows) && !matches!(window.window_decorations(), Decorations::Client { .. }) {
+        return 0.;
+    }
+    let controls = window.window_controls();
+    TITLEBAR_BUTTON_WIDTH
+        * (1 + usize::from(controls.minimize)
+            + usize::from(controls.maximize || window.is_fullscreen())) as f32
+}
 
 fn titlebar_button(
     id: &'static str,
@@ -169,8 +179,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.lock_screen.locked && self.menu.take().is_some() {
-            self.restore_popup_focus(window, cx);
+        if !self.lock_screen.locked && self.dismiss_menu(window, cx).is_some() {
             cx.notify();
         }
         // Ancestor focus handlers prevent Windows' default caption action.
@@ -187,26 +196,28 @@ impl Workspace {
         }
     }
 
-    pub(super) fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_titlebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // GPUI's Windows backend reports Server even with its caption hidden.
         // Keep its native resize frame/shadow, but draw our own title and controls.
-        let custom_titlebar = cfg!(target_os = "windows")
-            || matches!(window.window_decorations(), Decorations::Client { .. });
+        let controls_width = window_controls_width(window);
+        let custom_titlebar = controls_width > 0.;
         let frame = WindowFrame::new(window);
         let corners = frame.corners;
         let application_menu = self.application_menu().filter(|_| !self.lock_screen.locked);
         let show_tabs = !self.lock_screen.locked && application_menu.is_none();
         let width = f32::from(frame.content_size(window.viewport_size()).width);
-        let controls = window.window_controls();
         let show_settings = !self.lock_screen.locked;
-        let show_minimize = custom_titlebar && controls.minimize;
-        let show_maximize = custom_titlebar && (controls.maximize || window.is_fullscreen());
         let actions_width = TITLEBAR_RIGHT_PADDING
-            + TITLEBAR_BUTTON_WIDTH
-                * (usize::from(show_settings)
-                    + usize::from(show_minimize)
-                    + usize::from(show_maximize)
-                    + usize::from(custom_titlebar)) as f32
+            + controls_width
+            + if show_settings {
+                TITLEBAR_BUTTON_WIDTH
+            } else {
+                0.
+            }
             + if show_settings && custom_titlebar {
                 WINDOW_CONTROL_GAP
             } else {
@@ -228,8 +239,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    if !this.lock_screen.locked && this.menu.take().is_some() {
-                        this.restore_popup_focus(window, cx);
+                    if !this.lock_screen.locked && this.dismiss_menu(window, cx).is_some() {
                         window.prevent_default();
                         cx.notify();
                     }
@@ -290,7 +300,6 @@ impl Workspace {
                 .flex_shrink_0()
                 .occlude();
             for (index, (category, label)) in APPLICATION_MENUS.into_iter().enumerate() {
-                let entity = cx.entity();
                 categories = categories.child(
                     div()
                         .id(("titlebar-menu-category", index))
@@ -329,18 +338,7 @@ impl Workspace {
                             this.toggle_menu(category, window, cx);
                         }))
                         .child(tr(label))
-                        .child(
-                            canvas(
-                                move |bounds, _, cx| {
-                                    entity.update(cx, |this, cx| {
-                                        this.record_application_menu_bounds(category, bounds, cx)
-                                    });
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        ),
+                        .child(self.menu_button_bounds(category, cx)),
                 );
             }
             bar = bar.child(categories);
@@ -349,6 +347,7 @@ impl Workspace {
             bar = bar
                 .child(self.render_tabs(
                     (width - TITLEBAR_BRAND_WIDTH - actions_width - 24.).max(0.),
+                    window,
                     cx,
                 ))
                 .child(div().w(px(24.)).h_full().flex_shrink_0());
@@ -482,6 +481,29 @@ impl Workspace {
             title
         }
     }
+    /// Clip the profile name independently so the live SSH session number stays visible.
+    pub(super) fn session_label(&self, id: usize, fallback: &str) -> Div {
+        let name = self
+            .pane_profiles
+            .get(&id)
+            .map_or(fallback, |profile| &profile.name);
+        let suffix = self.session_names.suffix(id);
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .child(div().min_w_0().truncate().child(name.to_owned()))
+            .when(!suffix.is_empty(), |label| {
+                label.child(
+                    div()
+                        .flex_shrink_0()
+                        .debug_selector(|| "session-number".into())
+                        .child(suffix),
+                )
+            })
+    }
+
     fn workspace_tab_label(&self, tab: &Tab, cx: &gpui::App) -> AnyElement {
         let leaves = tab.layout.leaves();
         let mut label = div()
@@ -494,34 +516,11 @@ impl Workspace {
             if index > 0 {
                 label = label.child(div().flex_shrink_0().child(" / "));
             }
-            let name = self
-                .pane_profiles
-                .get(id)
-                .map(|profile| &profile.name)
-                .unwrap_or(&tab.title)
-                .clone();
             let protected = matches!(self.panes.get(id), Some(crate::app::pane::Pane::Terminal(view)) if view.read(cx).production_protected());
-            let suffix = self.session_names.suffix(*id);
             label = label.child(
-                div()
+                self.session_label(*id, &tab.title)
                     .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(name),
-                    )
-                    .when(protected, |label| label.child(ui::production_badge()))
-                    // Keep the distinguishing number visible when the name is clipped.
-                    .when(!suffix.is_empty(), |label| {
-                        label.child(div().flex_shrink_0().child(suffix))
-                    }),
+                    .when(protected, |label| label.child(ui::production_badge())),
             );
         }
         if leaves.len() > 2 {
@@ -544,9 +543,7 @@ impl Workspace {
         let active = self.tab_is_active(id);
         let leaves = tab.layout.leaves();
         let close_ids = leaves.clone();
-        let unread = leaves
-            .iter()
-            .any(|id| self.panes.get(id).is_some_and(|pane| pane.has_unread(cx)));
+        let activity = self.tab_activity_color(&leaves, cx);
         let glyph = if leaves.len() > 1 {
             Icon::SplitHorizontal
         } else {
@@ -580,9 +577,15 @@ impl Workspace {
             .relative()
             .occlude()
             .h_full()
-            .w(px(TAB_WIDTH))
-            .min_w(px(TAB_WIDTH))
-            .flex_shrink_0()
+            .debug_selector(move || {
+                if active {
+                    "active-workspace-tab".into()
+                } else {
+                    format!("workspace-tab-{id}")
+                }
+            })
+            .w(px(MAX_TAB_WIDTH))
+            .min_w(px(MIN_TAB_WIDTH))
             .px(px(12.))
             .flex()
             .items_center()
@@ -611,13 +614,14 @@ impl Workspace {
                 |icon| icon.text_color(rgb(ui::colors().accent)),
             ))
             .child(self.workspace_tab_label(tab, cx))
-            .when(unread, |d| {
+            .when_some(activity, |d, color| {
                 d.child(
                     div()
+                        .debug_selector(move || format!("tab-activity-{id}"))
                         .size(px(5.))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(rgb(ui::colors().accent)),
+                        .bg(rgb(color)),
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -659,16 +663,19 @@ impl Workspace {
                         i18n_key::WORKSPACE_CLOSE_WORKSPACE_TAB_AND_ALL_ITS_PANES,
                     )
                     .size(px(24.))
+                    .when(active, |button| {
+                        button.debug_selector(|| "active-tab-close".into())
+                    })
                     .when(!active, |button| {
                         button
                             .opacity(0.)
                             .group_hover("workspace-tab", |style| style.opacity(1.))
+                            .focus(|style| style.opacity(1.).border_color(rgb(ui::colors().accent)))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            if this.menu.take().is_some() {
-                                this.restore_popup_focus(window, cx);
+                            if this.dismiss_menu(window, cx).is_some() {
                                 cx.notify();
                             }
                             cx.stop_propagation();
@@ -703,49 +710,50 @@ impl Workspace {
         tab_drag::tab(element, id, title, cx.weak_entity()).into_any_element()
     }
 
+    fn tab_group_label(&self, group: &TabGroup) -> (&str, &str) {
+        let profile = group
+            .tabs
+            .first()
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == *id))
+            .and_then(|tab| self.pane_profiles.get(&tab.focused));
+        match profile {
+            Some(profile) => {
+                let short = match &profile.connection {
+                    Connection::Ssh(config) => short_group_name(&config.host),
+                    _ => &profile.name,
+                };
+                (&profile.name, short)
+            }
+            None => ("", ""),
+        }
+    }
+
     fn render_tab_group(
         &self,
         profile: Uuid,
-        group: &super::tab_groups::TabGroup,
+        group: &TabGroup,
+        width: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
         let first = group.tabs[0];
-        let members: Vec<_> = self
-            .tabs
-            .iter()
-            .filter(|tab| group.tabs.contains(&tab.id))
-            .collect();
-        let name = members
-            .iter()
-            .flat_map(|tab| tab.layout.leaves())
-            .find_map(|id| self.pane_profiles.get(&id))
-            .map(|profile| profile.name.clone())
-            .unwrap_or_default();
-        let short_name = members
-            .iter()
-            .flat_map(|tab| tab.layout.leaves())
-            .find_map(|id| self.pane_profiles.get(&id))
-            .and_then(|profile| match &profile.connection {
-                Connection::Ssh(config) => Some(short_group_name(&config.host)),
-                _ => None,
-            })
-            .unwrap_or_else(|| name.clone());
+        let (name, short_name) = self.tab_group_label(group);
         let collapsed = self.collapsed_tab_groups.contains(&profile);
         let active = self
             .tabs
             .get(self.active)
             .is_some_and(|tab| group.tabs.contains(&tab.id));
-        let unread = members
+        let activity = self
+            .tabs
             .iter()
-            .flat_map(|tab| tab.layout.leaves())
-            .any(|id| self.panes.get(&id).is_some_and(|pane| pane.has_unread(cx)));
+            .filter(|tab| group.tabs.contains(&tab.id))
+            .find_map(|tab| self.tab_activity_color(&tab.layout.leaves(), cx));
         let tooltip = rustterm::trf!(
             if collapsed {
                 i18n_key::WORKSPACE_EXPAND_SSH_TAB_GROUP
             } else {
                 i18n_key::WORKSPACE_COLLAPSE_SSH_TAB_GROUP
             },
-            name = name.clone(),
+            name = name,
             count = group.tabs.len()
         );
         let color = self.tab_group_colors.color(profile);
@@ -753,7 +761,7 @@ impl Workspace {
             .id(gpui::SharedString::from(format!("ssh-tab-group-{profile}")))
             .relative()
             .h_full()
-            .w(px(GROUP_WIDTH))
+            .w(px(width))
             .occlude()
             .flex_shrink_0()
             .px_1()
@@ -794,14 +802,20 @@ impl Workspace {
                         })
                         .text_color(rgb(color)),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(short_name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(short_name.to_owned()),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
                             .text_size(px(if collapsed { 10. } else { 12. }))
                             .child(group.tabs.len().to_string()),
                     )
-                    .when(unread, |d| {
+                    .when_some(activity, |d, color| {
                         d.child(
                             div()
                                 .size(px(5.))
@@ -836,7 +850,7 @@ impl Workspace {
             .on_drag(
                 TabDrag {
                     id: first,
-                    title: name,
+                    title: name.to_owned(),
                     whole_group: true,
                 },
                 |drag, _, _, cx| cx.new(|_| drag.clone()),
@@ -847,14 +861,39 @@ impl Workspace {
         tab_drag::drop_slot(element, first).into_any_element()
     }
 
-    pub(super) fn render_tabs(&self, available: f32, cx: &mut Context<Self>) -> AnyElement {
-        let groups = self.tab_groups();
+    pub(super) fn render_tabs(
+        &mut self,
+        available: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let host = window.window_handle().window_id();
+        let main = host == self.main_window.window_id();
+        let menu = Menu::Tabs(host);
+        let (tabs, selected) = self.window_tabs(host);
+        let groups = if main {
+            self.tab_groups()
+        } else {
+            vec![TabGroup {
+                profile: None,
+                tabs: tabs.iter().map(|tab| tab.id).collect(),
+            }]
+        };
         let entries: Vec<_> = groups
             .iter()
             .flat_map(|group| {
                 let folded = group
                     .profile
                     .is_some_and(|profile| self.collapsed_tab_groups.contains(&profile));
+                let group_width = if group.profile.is_some() {
+                    let (_, label) = self.tab_group_label(group);
+                    // Insets, chevron, gaps, count and an unread indicator.
+                    let text = ui::label_width(label, 11., window)
+                        + ui::label_width(&group.tabs.len().to_string(), 12., window);
+                    (text + 49.).ceil().clamp(64., MAX_GROUP_WIDTH)
+                } else {
+                    0.
+                };
                 group
                     .tabs
                     .iter()
@@ -862,11 +901,12 @@ impl Workspace {
                     .map(move |id| StripEntry {
                         id: *id,
                         profile: group.profile,
+                        group_width,
                         folded,
                     })
             })
             .collect();
-        let active = self.tabs.get(self.active).map(|tab| {
+        let active = tabs.get(selected).map(|tab| {
             groups
                 .iter()
                 .find(|group| {
@@ -877,8 +917,8 @@ impl Workspace {
                 })
                 .map_or(tab.id, |group| group.tabs[0])
         });
-        let pinned = self.tabs.iter().filter(|tab| tab.pinned).count();
-        let visible = visible_tab_entries(&entries, pinned, active, (available - 76.).max(0.));
+        let pinned = tabs.iter().filter(|tab| tab.pinned).count();
+        let (visible, show_menu) = plan_strip(&entries, pinned, active, available);
         let mut strip = div()
             .id("tab-strip")
             .relative()
@@ -894,230 +934,69 @@ impl Workspace {
                 && previous != Some(profile)
                 && let Some(group) = groups.iter().find(|group| group.profile == Some(profile))
             {
-                strip = strip.child(self.render_tab_group(profile, group, cx));
+                strip = strip.child(self.render_tab_group(profile, group, entry.group_width, cx));
             }
             previous = entry.profile;
             if !entry.folded
-                && let Some(tab) = self.tabs.iter().find(|tab| tab.id == entry.id)
+                && let Some(tab) = tabs.iter().find(|tab| tab.id == entry.id)
             {
                 strip = strip.child(self.render_workspace_tab(tab, entry.profile, cx));
             }
         }
+        if !show_menu && self.menu == Some(menu) {
+            self.dismiss_menu(window, cx);
+        }
         let strip = strip
-            .child(
-                icon_button(
-                    "new-workspace-tab",
-                    Icon::Plus,
-                    i18n_key::WORKSPACE_NEW_LOCAL_WORKSPACE_TAB_CTRL_SHIFT_T,
-                )
-                .relative()
-                .occlude()
-                .size(px(32.))
-                .mx_1()
-                .tab_index(0)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.pane_event(&PaneEvent::NewTab, window, cx)
-                })),
-            )
-            .when(
-                visible.len() < entries.len() || entries.iter().any(|entry| entry.folded),
-                |strip| {
-                    strip.child(
-                        icon_button(
-                            "all-workspace-tabs",
-                            Icon::ChevronDown,
-                            i18n_key::WORKSPACE_ALL_TABS,
-                        )
-                        .relative()
-                        .occlude()
-                        .size(px(28.))
-                        .tab_index(0)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_menu(Menu::Tabs, window, cx)
-                        })),
+            .when(main, |strip| {
+                strip.child(
+                    icon_button(
+                        "new-workspace-tab",
+                        Icon::Plus,
+                        i18n_key::WORKSPACE_NEW_LOCAL_WORKSPACE_TAB_CTRL_SHIFT_T,
                     )
-                },
-            );
-        tab_drag::strip(strip).into_any_element()
-    }
-    pub(super) fn render_statusbar(
-        &self,
-        dock_width: Option<f32>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let corners = WindowFrame::new(window).corners;
-        let compact = f32::from(window.viewport_size().width) < 760.;
-        let pane = self.panes.get(&self.focused);
-        let profile = self.pane_profiles.get(&self.focused);
-        let state = pane
-            .map(|pane| pane.status_text(cx))
-            .unwrap_or_else(|| tr(i18n_key::WORKSPACE_READY).into());
-        let color = pane
-            .map(|pane| pane.status_color(cx))
-            .unwrap_or(ui::colors().muted);
-        let detail = pane.map(|pane| pane.status_details(cx)).unwrap_or_default();
-        let target = profile
-            .map(|profile| match &profile.connection {
-                Connection::Ssh(ssh) => format!("SSH  {}@{}:{}", ssh.username, ssh.host, ssh.port),
-                Connection::Local(_) => tr(i18n_key::COMMON_LOCAL_TERMINAL).into(),
-                Connection::Pve(config) => format!("Proxmox VE {}", config.endpoint),
-                Connection::Elasticsearch(config) => format!("Elasticsearch {}", config.endpoint),
-                Connection::Redis(redis) => format!("Redis  {}:{}", redis.host, redis.port),
-                Connection::ClickHouse(sql) => {
-                    format!("ClickHouse  {}:{} / {}", sql.host, sql.port, sql.database)
-                }
-                Connection::Mysql(sql) => {
-                    format!("MySQL  {}:{} / {}", sql.host, sql.port, sql.database)
-                }
-                Connection::Postgres(sql) => {
-                    format!("PostgreSQL  {}:{} / {}", sql.host, sql.port, sql.database)
-                }
-                Connection::Sqlite(sql) => format!("SQLite  {}", sql.path.display()),
-                Connection::Telnet(telnet) => telnet_target(telnet),
-                Connection::Rdp(rdp) => rdp_target(rdp),
-            })
-            .unwrap_or_default();
-        let name = self
-            .pane_display_name(self.focused)
-            .or_else(|| match pane {
-                Some(Pane::Terminal(view)) => Some(view.read(cx).display_name().to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let tooltip = format!("{name} · {state}\n{target}\n{detail}");
-        let protocol = profile.map_or(
-            if matches!(pane, Some(Pane::Terminal(view)) if view.read(cx).is_container()) {
-                "Docker"
-            } else {
-                ""
-            },
-            |profile| match &profile.connection {
-                Connection::Ssh(_) => "SSH",
-                Connection::Telnet(_) => "Telnet",
-                Connection::Local(_) => tr(i18n_key::TERMINAL_LOCAL),
-                Connection::Redis(_) => "Redis",
-                Connection::Pve(_) => "Proxmox VE",
-                Connection::Elasticsearch(_) => "Elasticsearch",
-                Connection::Mysql(_) => "MySQL",
-                Connection::ClickHouse(_) => "ClickHouse",
-                Connection::Postgres(_) => "PostgreSQL",
-                Connection::Sqlite(_) => "SQLite",
-                Connection::Rdp(_) => "RDP",
-            },
-        );
-        let label = if protocol.is_empty() {
-            state
-        } else {
-            format!("{protocol} · {state}")
-        };
-        let session_status = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .items_center()
-            .overflow_hidden()
-            .child(match pane {
-                Some(Pane::Rdp(view)) => {
-                    view.update(cx, |view, cx| view.render_status(compact, cx))
-                }
-                _ => div()
-                    .id("focused-pane-status")
-                    .px_3()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(color)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(relative(0.75))
-                            .truncate()
-                            .child(label),
-                    )
-                    .child(div().min_w_0().truncate().child(name))
-                    .into_any_element(),
-            })
-            .when_some(self.resource_summary(), |bar, summary| bar.child(summary))
-            .when(self.saving || self.pending_credentials > 0, |bar| {
-                bar.child(
-                    div()
-                        .px_2()
-                        .text_size(px(10.))
-                        .child(tr(i18n_key::WORKSPACE_SAVING)),
-                )
-            })
-            .when(
-                self.save_confirmation.is_some() && !self.saving && !self.save_failed,
-                |bar| {
-                    bar.child(
-                        div()
-                            .px_2()
-                            .text_size(px(10.))
-                            .text_color(rgb(ui::colors().success))
-                            .child(tr(i18n_key::COMMON_SAVED)),
-                    )
-                },
-            )
-            .when(self.save_failed, |bar| {
-                bar.child(
-                    ui::text_button(
-                        "retry-save",
-                        i18n_key::WORKSPACE_RETRY_SAVING,
-                        ui::ButtonStyle::Neutral,
-                    )
-                    .flex_shrink_0()
-                    .text_size(px(10.))
-                    .text_color(rgb(ui::colors().warning))
-                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                )
-            })
-            .when(self.updates.read(cx).attention(), |bar| {
-                bar.child(
-                    ui::text_button(
-                        "update-available",
-                        i18n_key::UPDATES_TITLE,
-                        ui::ButtonStyle::Neutral,
-                    )
-                    .text_size(px(10.))
-                    .text_color(rgb(ui::colors().accent))
-                    .tooltip({
-                        let text = self.updates.read(cx).message().render();
-                        move |_, cx| cx.new(|_| ui::Tooltip(text.clone())).into()
-                    })
+                    .relative()
+                    .occlude()
+                    .size(px(NEW_TAB_SIZE))
+                    .debug_selector(|| "new-workspace-tab".into())
+                    .mx(px(NEW_TAB_MARGIN))
+                    .tab_index(0)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings(crate::app::forms::SettingsSection::Updates, window, cx)
+                        this.pane_event(&PaneEvent::NewTab, window, cx)
                     })),
                 )
             })
-            .children(self.render_transfer_status(cx));
-        div()
-            .h(px(ui::STATUS_HEIGHT))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .bg(rgb(ui::colors().status))
-            .rounded_bl(corners.bottom_left)
-            .rounded_br(corners.bottom_right)
-            .pl(corners.bottom_left)
-            .border_t_1()
-            .border_color(rgb(ui::colors().border))
-            .text_size(px(11.))
-            .text_color(rgb(ui::colors().muted))
-            .child(session_status)
-            .child(self.render_panel_buttons(dock_width, cx))
-            .into_any_element()
+            .when(show_menu, |strip| {
+                strip.child(
+                    icon_button(
+                        "all-workspace-tabs",
+                        Icon::ChevronDown,
+                        i18n_key::WORKSPACE_ALL_TABS,
+                    )
+                    .relative()
+                    .occlude()
+                    .size(px(TAB_MENU_SIZE))
+                    .debug_selector(|| "all-workspace-tabs".into())
+                    .child(self.menu_button_bounds(menu, cx))
+                    .tab_index(0)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.toggle_menu(menu, window, cx)),
+                    ),
+                )
+            });
+        let strip = strip.when(!main, |strip| {
+            strip.child(
+                div()
+                    .id("detached-window-drag-area")
+                    .min_w(px(NEW_TAB_SIZE + 2. * NEW_TAB_MARGIN))
+                    .flex_1()
+                    .h_full()
+                    .when(window_controls_width(window) > 0., |area| {
+                        area.window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::caption_mouse_down))
+                    }),
+            )
+        });
+        tab_drag::strip(strip).into_any_element()
     }
 }
 
@@ -1137,13 +1016,37 @@ impl gpui::Render for TabDrag {
     }
 }
 
-const TAB_WIDTH: f32 = 180.;
-const GROUP_WIDTH: f32 = 104.;
+const MIN_TAB_WIDTH: f32 = 140.;
+const MAX_TAB_WIDTH: f32 = 180.;
+const NEW_TAB_SIZE: f32 = 32.;
+const NEW_TAB_MARGIN: f32 = 4.;
+const TAB_MENU_SIZE: f32 = 28.;
+const MAX_GROUP_WIDTH: f32 = 104.;
 #[derive(Clone, Copy)]
 struct StripEntry {
     id: usize,
     profile: Option<Uuid>,
+    group_width: f32,
     folded: bool,
+}
+
+fn plan_strip(
+    entries: &[StripEntry],
+    pinned: usize,
+    active: Option<usize>,
+    available: f32,
+) -> (Vec<usize>, bool) {
+    let room = available - NEW_TAB_SIZE - 2. * NEW_TAB_MARGIN;
+    let show_menu = entries.iter().any(|e| e.folded) || strip_width(entries) > room;
+    let width = if show_menu {
+        room - TAB_MENU_SIZE
+    } else {
+        room
+    };
+    (
+        visible_tab_entries(entries, pinned, active, width.max(0.)),
+        show_menu,
+    )
 }
 
 fn visible_tab_entries(
@@ -1169,12 +1072,12 @@ fn strip_width(entries: &[StripEntry]) -> f32 {
         .iter()
         .map(|entry| {
             let group = if entry.profile.is_some() && previous != entry.profile {
-                GROUP_WIDTH
+                entry.group_width
             } else {
                 0.
             };
             previous = entry.profile;
-            group + if entry.folded { 0. } else { TAB_WIDTH }
+            group + if entry.folded { 0. } else { MIN_TAB_WIDTH }
         })
         .sum()
 }
@@ -1206,42 +1109,145 @@ fn visible_strip(
     range
 }
 
-fn short_group_name(host: &str) -> String {
+fn short_group_name(host: &str) -> &str {
     if host.parse::<std::net::IpAddr>().is_ok() {
-        host.to_owned()
+        host
     } else {
-        host.split('.').next().unwrap_or(host).to_owned()
+        host.split('.').next().unwrap_or(host)
     }
 }
 
 #[cfg(test)]
 mod strip_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn resizing_preserves_active_tab_and_close_hit_area_before_using_overflow(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::workspace;
+        use rustterm::config::{LocalConfig, Profile};
+        let (_dir, owner, cx) = workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            for i in 0..2 {
+                ws.open_profile(
+                    Profile::local(
+                        format!("Long connection name — project workspace {i}"),
+                        LocalConfig {
+                            shell: "/bin/true".into(),
+                            ..Default::default()
+                        },
+                    ),
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            assert_eq!(ws.tabs.len(), 3);
+        });
+        cx.update(|window, _| window.activate_window());
+        let mut shared = false;
+        let mut overflow = false;
+        for width in [
+            1200., 910., 870., 830., 790., 750., 710., 670., 630., 590., 550.,
+        ] {
+            cx.simulate_resize(gpui::size(px(width), px(550.)));
+            cx.run_until_parked();
+            let tab = cx.debug_bounds("active-workspace-tab").unwrap();
+            let close = cx.debug_bounds("active-tab-close").unwrap();
+            assert_eq!(close.size, gpui::size(px(24.), px(24.)));
+            assert!(tab.contains(&close.center()) && close.right() <= tab.right());
+            assert!(
+                tab.size.width >= px(MIN_TAB_WIDTH) && tab.size.width <= px(MAX_TAB_WIDTH),
+                "{tab:?}"
+            );
+            let plus = cx.debug_bounds("new-workspace-tab").unwrap();
+            assert!(tab.right() <= plus.left());
+            let menu = cx.debug_bounds("all-workspace-tabs");
+            if let Some(menu) = menu {
+                assert!(menu.left() >= plus.right() && menu.right() < px(width));
+            }
+            shared |= menu.is_none() && tab.size.width < px(MAX_TAB_WIDTH);
+            overflow |= menu.is_some();
+        }
+        assert!(shared && overflow);
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.run_until_parked();
+        assert!(matches!(
+            owner.read_with(cx, |ws, _| ws.menu),
+            Some(Menu::Tabs(_))
+        ));
+        cx.simulate_resize(gpui::size(px(1200.), px(550.)));
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.menu.is_none()));
+        cx.update(|window, app| assert!(!owner.read(app).menu_focus.is_focused(window)));
+    }
+    #[test]
+    fn a_narrow_window_keeps_the_active_ssh_tab_next_to_its_group() {
+        let profile = Some(Uuid::new_v4());
+        let entries = [1, 2, 3].map(|id| StripEntry {
+            group_width: MAX_GROUP_WIDTH,
+            id,
+            profile,
+            folded: false,
+        });
+        assert_eq!(visible_tab_entries(&entries, 0, Some(2), 278.), [1]);
+    }
+
+    #[test]
+    fn regular_tabs_can_share_space_without_sacrificing_the_close_target() {
+        let entries = [1, 2, 3].map(|id| StripEntry {
+            group_width: MAX_GROUP_WIDTH,
+            id,
+            profile: None,
+            folded: false,
+        });
+        assert_eq!(visible_tab_entries(&entries, 0, Some(1), 468.), [0, 1, 2]);
+        let fits = 3. * MIN_TAB_WIDTH + NEW_TAB_SIZE + 2. * NEW_TAB_MARGIN;
+        assert_eq!(
+            plan_strip(&entries, 0, Some(3), fits),
+            (vec![0, 1, 2], false)
+        );
+        assert_eq!(
+            plan_strip(&entries, 0, Some(3), fits - 1.),
+            (vec![1, 2], true)
+        );
+    }
+
     #[test]
     fn overflow_keeps_pins_on_the_left_without_hiding_the_active_regular_tab() {
         let entries: Vec<_> = (1..=6)
             .map(|id| StripEntry {
+                group_width: MAX_GROUP_WIDTH,
                 id,
                 profile: None,
                 folded: false,
             })
             .collect();
         assert_eq!(
-            visible_tab_entries(&entries, 2, Some(6), TAB_WIDTH * 4.),
+            visible_tab_entries(&entries, 2, Some(6), MIN_TAB_WIDTH * 4.),
             [0, 1, 4, 5]
         );
         assert_eq!(
-            visible_tab_entries(&entries, 2, Some(6), TAB_WIDTH * 2.),
+            visible_tab_entries(&entries, 2, Some(6), MIN_TAB_WIDTH * 2.),
             [0, 5]
         );
-        assert_eq!(visible_tab_entries(&entries, 2, Some(6), TAB_WIDTH), [5]);
-        assert_eq!(visible_tab_entries(&entries, 2, Some(2), TAB_WIDTH), [1]);
-        assert!(visible_tab_entries(&entries, 2, Some(6), TAB_WIDTH - 1.).is_empty());
+        assert_eq!(
+            visible_tab_entries(&entries, 2, Some(6), MIN_TAB_WIDTH),
+            [5]
+        );
+        assert_eq!(
+            visible_tab_entries(&entries, 2, Some(2), MIN_TAB_WIDTH),
+            [1]
+        );
+        assert!(visible_tab_entries(&entries, 2, Some(6), MIN_TAB_WIDTH - 1.).is_empty());
         assert!(visible_tab_entries(&[], 0, None, 1000.).is_empty());
         let mut grouped = entries;
         grouped[5].profile = Some(Uuid::new_v4());
         assert_eq!(
-            visible_tab_entries(&grouped, 2, Some(6), TAB_WIDTH * 2. + GROUP_WIDTH),
+            visible_tab_entries(&grouped, 2, Some(6), MIN_TAB_WIDTH * 2. + MAX_GROUP_WIDTH),
             [0, 5]
         );
     }
@@ -1251,21 +1257,25 @@ mod strip_tests {
         let b = Uuid::new_v4();
         let entries = [
             StripEntry {
+                group_width: MAX_GROUP_WIDTH,
                 id: 1,
                 profile: Some(a),
                 folded: false,
             },
             StripEntry {
+                group_width: MAX_GROUP_WIDTH,
                 id: 2,
                 profile: Some(a),
                 folded: false,
             },
             StripEntry {
+                group_width: MAX_GROUP_WIDTH,
                 id: 3,
                 profile: Some(b),
                 folded: false,
             },
             StripEntry {
+                group_width: MAX_GROUP_WIDTH,
                 id: 4,
                 profile: None,
                 folded: false,
@@ -1289,18 +1299,20 @@ mod strip_tests {
     fn folded_groups_and_unavailable_active_ids_remain_accessible() {
         let entries = [
             StripEntry {
+                group_width: MAX_GROUP_WIDTH,
                 id: 1,
                 profile: Some(Uuid::new_v4()),
                 folded: true,
             },
             StripEntry {
+                group_width: MAX_GROUP_WIDTH,
                 id: 2,
                 profile: None,
                 folded: false,
             },
         ];
-        assert_eq!(visible_strip(&entries, Some(99), GROUP_WIDTH), 0..1);
-        assert_eq!(visible_strip(&entries, Some(2), TAB_WIDTH), 1..2);
+        assert_eq!(visible_strip(&entries, Some(99), MAX_GROUP_WIDTH), 0..1);
+        assert_eq!(visible_strip(&entries, Some(2), MIN_TAB_WIDTH), 1..2);
         assert_eq!(short_group_name("app-01.example.test"), "app-01");
         assert_eq!(short_group_name("192.0.2.10"), "192.0.2.10");
         assert_eq!(short_group_name("2001:db8::1"), "2001:db8::1");

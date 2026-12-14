@@ -146,3 +146,7 @@ settings-file-icons = 文件图标
 settings-icons-rustterm = RustTerm
 settings-icons-vscode = VS Code · Seti
 settings-icons-jetbrains = JetBrains
+settings-already-default = 当前已使用默认值。
+settings-no-shortcut = 尚未设置快捷键。
+settings-no-changes = 没有需要保存的修改。
+settings-enter-lock-password = 请输入锁屏密码以解锁 RustTerm。

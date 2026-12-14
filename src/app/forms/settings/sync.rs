@@ -240,15 +240,24 @@ impl SettingsForm {
         inputs
     }
 
+    fn sync_input_required(&self, cx: &App) -> Option<&'static str> {
+        if self.sync.repository.read(cx).value().trim().is_empty() {
+            Some(i18n_key::SYNC_ENTER_REPOSITORY)
+        } else if self.sync.repository_error(cx).is_some() {
+            Some(i18n_key::SYNC_ERROR_REPOSITORY_FORMAT)
+        } else if self.sync.password.read(cx).value().is_empty() {
+            Some(i18n_key::SYNC_ENTER_PASSWORD)
+        } else if self.sync.restore && self.sync.remote_secret.read(cx).value().is_empty() {
+            Some(i18n_key::SYNC_ENTER_REMOTE_SECRET)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn sync_ready(&self, cx: &App) -> bool {
         match self.sync_state(cx) {
             SyncPage::Connected => matches!(self.sync.recovery, Recovery::Closed),
-            SyncPage::Connect => {
-                !self.sync.repository.read(cx).value().trim().is_empty()
-                    && self.sync.repository_error(cx).is_none()
-                    && !self.sync.password.read(cx).value().is_empty()
-                    && (!self.sync.restore || !self.sync.remote_secret.read(cx).value().is_empty())
-            }
+            SyncPage::Connect => self.sync_input_required(cx).is_none(),
             _ => false,
         }
     }
@@ -308,6 +317,24 @@ mod tests {
             }
             form
         })
+    }
+
+    #[gpui::test]
+    fn starting_sync_without_a_repository_explains_the_missing_input(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = sync_page(app, false);
+        cx.simulate_resize(gpui::size(px(920.), px(1100.)));
+        cx.run_until_parked();
+        let button = cx.debug_bounds("run-sync").unwrap();
+        cx.simulate_mouse_move(button.center(), None, Default::default());
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ui-tooltip").is_some());
+        cx.simulate_click(button.center(), Default::default());
+        assert!(!form.read_with(cx, |form, cx| form.sync_ready(cx)));
     }
 
     #[gpui::test]

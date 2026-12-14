@@ -22,6 +22,7 @@ mod render;
 mod resources;
 mod session_names;
 mod sidebar;
+mod status;
 mod tab_groups;
 mod tab_history;
 mod tab_windows;
@@ -149,7 +150,7 @@ pub struct Workspace {
     modal: Option<Modal>,
     modal_error: Option<Message>,
     error: Option<Message>,
-    command_notice: Option<command_notice::CommandNotice>,
+    command_notices: Vec<crate::app::pane::CommandCompletion>,
     confirming_close: bool,
     split_bounds: HashMap<usize, (Axis, Bounds<Pixels>)>,
     dragging: Option<DragTarget>,
@@ -181,7 +182,7 @@ pub struct Workspace {
     menu_focus: FocusHandle,
     menu_scroll: gpui::ScrollHandle,
     submenu_scroll: gpui::ScrollHandle,
-    application_menu_bounds: [Option<Bounds<Pixels>>; 5],
+    menu_button_bounds: [Option<Bounds<Pixels>>; menus::MENU_BUTTON_COUNT],
     workspace_focus: FocusHandle,
     pane_switcher_focus: FocusHandle,
     utility_focus: FocusHandle,
@@ -210,7 +211,6 @@ pub struct Workspace {
     zoomed: Option<usize>,
     immersive_rdp: Option<usize>,
     compact_panes: bool,
-    error_banner_height: f32,
     menu_anchor: gpui::Point<Pixels>,
     modal_observer: Option<Subscription>,
     modal_saving: bool,
@@ -344,7 +344,7 @@ impl Workspace {
             modal: None,
             modal_error: None,
             error: None,
-            command_notice: None,
+            command_notices: Vec::new(),
             confirming_close: false,
             split_bounds: HashMap::new(),
             dragging: None,
@@ -376,7 +376,7 @@ impl Workspace {
             menu_focus: cx.focus_handle(),
             menu_scroll: gpui::ScrollHandle::new(),
             submenu_scroll: gpui::ScrollHandle::new(),
-            application_menu_bounds: [None; 5],
+            menu_button_bounds: [None; menus::MENU_BUTTON_COUNT],
             workspace_focus: cx.focus_handle(),
             pane_switcher_focus: cx.focus_handle(),
             utility_focus: cx.focus_handle(),
@@ -405,7 +405,6 @@ impl Workspace {
             zoomed: None,
             immersive_rdp: None,
             compact_panes: false,
-            error_banner_height: 0.,
             menu_anchor: gpui::Point::default(),
             modal_observer: None,
             modal_saving: false,

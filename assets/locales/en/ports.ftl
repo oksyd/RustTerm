@@ -53,3 +53,4 @@ ports-invalid-address = Select a concrete loopback or local network address.
 ports-finish-edit = Save or cancel the port rule being edited first.
 ports-rules = Forwarding rules
 ports-failed = Failed
+ports-discovery-busy = Service discovery is already in progress.

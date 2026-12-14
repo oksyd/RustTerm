@@ -123,11 +123,11 @@ impl DatabaseView {
                             .child(tr(i18n_key::DATABASE_OBJECTS)),
                     )
                     .child(
-                        ui::icon_button_enabled(
+                        ui::icon_button_with_reason(
                             "database-refresh",
                             Icon::Refresh,
                             i18n_key::DATABASE_REFRESH_TABLE,
-                            self.available(),
+                            self.request_blocker(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_browser(cx))),
                     ),
@@ -150,6 +150,7 @@ impl DatabaseView {
                                 .tab_index(0)
                                 .hover(|s| s.bg(rgb(ui::colors().hover)))
                         })
+                        .tooltip(ui::hint(self.database().to_owned()))
                         .child(ui::icon(Icon::Database).text_color(rgb(self.engine_color())))
                         .child(
                             div()
@@ -181,8 +182,8 @@ impl DatabaseView {
                         .child(
                             render::action(
                                 "database-go",
-                                "Go",
-                                self.available(),
+                                i18n_key::COMMON_GO,
+                                self.request_blocker(),
                                 ButtonStyle::Neutral,
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.change_database(cx))),
@@ -296,6 +297,7 @@ impl DatabaseView {
                     } else {
                         Icon::ChevronRight
                     }))
+                    .tooltip(ui::hint(label.clone()))
                     .child(div().flex_1().truncate().child(label.clone()))
                     .child(div().text_size(px(10.)).child(count.to_string()))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -356,7 +358,11 @@ impl DatabaseView {
                             this.object_menu = Some(ObjectMenu {
                                 table: context_table.clone(),
                                 position: event.position - this.pane_origin,
-                                selected: 0,
+                                selected: if this.available() {
+                                    0
+                                } else {
+                                    dialect::sections(this.engine(), &context_table).len()
+                                },
                             });
                             this.menu_open = false;
                             this.focus.focus(window);
@@ -384,6 +390,7 @@ impl DatabaseView {
             .when(name == self.database(), |r| {
                 r.bg(rgb(ui::colors().selected))
             })
+            .tooltip(ui::hint(name.clone()))
             .child(div().truncate().child(name.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.available() {
@@ -493,19 +500,19 @@ impl DatabaseView {
                 (
                     section.icon(),
                     section.label(self.engine()),
-                    self.available(),
+                    self.request_blocker(),
                 )
             })
             .collect();
         actions.push((
             Icon::Terminal,
             i18n_key::DATABASE_QUERY_OBJECT,
-            self.interactive(),
+            self.interactive_blocker(),
         ));
         actions.push((
             Icon::Copy,
             i18n_key::DATABASE_COPY_OBJECT_NAME,
-            self.interactive(),
+            self.interactive_blocker(),
         ));
         let bounds = ui::popup::fit(
             menu.position,
@@ -518,21 +525,21 @@ impl DatabaseView {
                 gpui::size(px(self.viewport_size.0), px(self.viewport_size.1)),
             ),
         );
-        let popup = ui::popup::surface("database-object-menu")
-            .absolute()
-            .left(bounds.left())
-            .top(bounds.top())
-            .w(bounds.size.width)
-            .max_h(bounds.size.height)
-            .overflow_y_scroll()
-            .map(ui::preserve_scroll_axes)
-            .track_scroll(&self.menu_scroll)
-            .children(
-                actions
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (icon, label, enabled))| {
+        let popup =
+            ui::popup::surface("database-object-menu")
+                .absolute()
+                .left(bounds.left())
+                .top(bounds.top())
+                .w(bounds.size.width)
+                .max_h(bounds.size.height)
+                .overflow_y_scroll()
+                .map(ui::preserve_scroll_axes)
+                .track_scroll(&self.menu_scroll)
+                .children(actions.into_iter().enumerate().map(
+                    |(i, (icon, label, unavailable))| {
+                        let enabled = unavailable.is_none();
                         ui::popup::row(("object-menu", i), enabled, i == menu.selected)
+                            .when_some(unavailable, |row, reason| row.tooltip(ui::hint(tr(reason))))
                             .child(ui::icon(icon))
                             .child(div().flex_1().min_w_0().truncate().child(tr(label)))
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -550,8 +557,8 @@ impl DatabaseView {
                                 }
                                 cx.stop_propagation();
                             }))
-                    }),
-            );
+                    },
+                ));
         Some(
             div()
                 .absolute()

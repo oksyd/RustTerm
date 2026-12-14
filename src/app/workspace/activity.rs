@@ -7,6 +7,21 @@ use gpui::{AnyElement, Context, MouseButton, Window, div, prelude::*, px, rgb, r
 use rustterm::i18n::messages as key;
 use rustterm::i18n::tr;
 
+const BUTTON_WIDTH: f32 = 32.;
+const LABEL_GAP: f32 = 6.;
+const BUTTON_GAP: f32 = 2.;
+
+pub(super) fn panel_width(dock: Option<f32>, window: &Window) -> f32 {
+    dock.unwrap_or_else(|| {
+        // Four buttons, the connections caption, horizontal padding and divider.
+        4. * BUTTON_WIDTH
+            + 3. * BUTTON_GAP
+            + LABEL_GAP
+            + 17.
+            + ui::label_width(tr(key::WORKSPACE_CONNECTIONS), 11., window).ceil()
+    })
+}
+
 impl Workspace {
     pub(super) fn follow_dock_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tool) = self.dock_tool else {
@@ -26,22 +41,19 @@ impl Workspace {
         }
     }
 
-    pub(super) fn render_panel_buttons(
-        &self,
-        dock_width: Option<f32>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_panel_buttons(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let mut buttons = div()
             .id("panel-buttons")
+            .debug_selector(|| "panel-buttons".into())
             .h_full()
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_end()
-            .pl_1()
-            .pr_3()
-            .gap(px(2.))
-            .when_some(dock_width, |d, width| d.w(px(width)))
+            .pl(px(4.))
+            .pr(px(12.))
+            .gap(px(BUTTON_GAP))
+            .w(px(width))
             .border_l_1()
             .border_color(rgb(ui::colors().border));
         let terminal = self.panes.get(&self.focused).and_then(|pane| match pane {
@@ -127,16 +139,19 @@ impl Workspace {
             buttons = buttons.child(
                 div()
                     .id(id)
+                    .debug_selector(move || id.to_owned())
                     .relative()
                     .group("panel-button")
                     .h(px(28.))
-                    .min_w(px(32.))
-                    .flex_shrink_0()
+                    .min_w(px(BUTTON_WIDTH))
+                    .when(tool.is_some(), |button| {
+                        button.w(px(BUTTON_WIDTH)).flex_shrink_0()
+                    })
                     .px(px(8.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.))
+                    .gap(px(LABEL_GAP))
                     .rounded(px(4.))
                     .border_1()
                     .border_color(rgba(0))
@@ -175,7 +190,9 @@ impl Workspace {
                     .child(ui::icon(icon).text_color(rgb(color)).when(enabled, |icon| {
                         icon.group_hover("panel-button", |s| s.text_color(rgb(ui::colors().text)))
                     }))
-                    .when(tool.is_none(), |button| button.child(tr(label)))
+                    .when(tool.is_none(), |button| {
+                        button.child(div().min_w_0().truncate().child(tr(label)))
+                    })
                     .when(forwards > 0, |button| {
                         button.child(
                             div()

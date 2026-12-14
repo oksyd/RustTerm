@@ -80,12 +80,15 @@ impl Workspace {
         };
         match event {
             PaneEvent::Focused(_) => {
+                let acknowledged = self.acknowledge_command(id);
                 if let Some(host) = self.detached.get_mut(&window.window_handle().window_id())
                     && let Some(tab) = host.tabs.get_mut(host.active)
                     && tab.focused != id
                     && tab.layout.leaves().contains(&id)
                 {
                     tab.focused = id;
+                    cx.notify();
+                } else if acknowledged {
                     cx.notify();
                 }
             }
@@ -120,7 +123,7 @@ impl Workspace {
             | PaneEvent::PveLink { .. }
             | PaneEvent::PveCertificateTrusted { .. }
             | PaneEvent::RdpCertificateTrusted { .. }
-            | PaneEvent::CommandFinished { .. } => self.pane_event(event, window, cx),
+            | PaneEvent::CommandFinished(_) => self.pane_event(event, window, cx),
             PaneEvent::Reconnect(_)
             | PaneEvent::ReconnectPlainShell { .. }
             | PaneEvent::DatabaseChanged { .. }
@@ -1134,16 +1137,11 @@ impl Workspace {
             return;
         }
         match event {
-            PaneEvent::CommandFinished {
-                index,
-                run,
-                command,
-            } => {
-                self.command_notice = Some(super::command_notice::CommandNotice {
-                    pane: *index,
-                    run: *run,
-                    command: command.clone(),
-                });
+            PaneEvent::CommandFinished(notice) => {
+                if matches!(self.panes.get(&notice.pane), Some(Pane::Terminal(_))) {
+                    self.acknowledge_command(notice.pane);
+                    self.command_notices.push(*notice);
+                }
             }
             PaneEvent::RevealRemotePath { index, path, .. } => {
                 if self.tool_targets_pane(self.focused, event, cx) {
@@ -1159,6 +1157,7 @@ impl Workspace {
                 }
             }
             PaneEvent::Focused(id) => {
+                self.acknowledge_command(*id);
                 if let Some(tab) = self.tabs.get_mut(self.active)
                     && tab.layout.leaves().contains(id)
                 {
@@ -1288,6 +1287,7 @@ impl Workspace {
         for id in ids {
             self.reset_reconnect(*id);
             self.tools.remove(id);
+            self.acknowledge_command(*id);
             self.command_views.remove(id);
             self.command_subscriptions.remove(id);
             self.files.remove(id);

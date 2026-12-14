@@ -114,6 +114,8 @@ impl FileTransferView {
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(ui::colors().muted))
+                            .id("preview-path")
+                            .tooltip(ui::hint(escaped_name(&preview.path).into_owned()))
                             .child(escaped_name(&preview.path).into_owned()),
                     )
                     .child(

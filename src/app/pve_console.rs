@@ -353,7 +353,12 @@ impl Render for PveConsoleView {
         if self.locked || self.state.is_locked() {
             return root;
         }
-        let active = self.interactive();
+        let unavailable = (!self.interactive()).then_some(match self.display {
+            Display::Connecting => "pve-console-connecting",
+            Display::Closed | Display::Failed(_) => "pve-console-closed",
+            Display::Frame(_) => "common-finish-the-current-dialog-first",
+        });
+        let name = self.vm.label_with_id();
         let bar = div()
             .w_full()
             .flex()
@@ -371,14 +376,16 @@ impl Render for PveConsoleView {
                     .line_clamp(1)
                     .text_ellipsis()
                     .text_sm()
-                    .child(self.vm.label_with_id()),
+                    .id("pve-console-name")
+                    .tooltip(ui::hint(name.clone()))
+                    .child(name),
             )
             .child(
-                ui::text_button_enabled(
+                ui::text_button_with_reason(
                     "pve-console-sas",
                     "pve-console-secure-attention",
                     ui::ButtonStyle::Neutral,
-                    active,
+                    unavailable,
                 )
                 .on_click(cx.listener(|this, _, window, _| {
                     this.focus.focus(window);

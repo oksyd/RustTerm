@@ -22,7 +22,7 @@ pub fn preferences_navigation(compact: bool) -> Div {
 
 pub fn preferences_item(
     id: impl Into<ElementId>,
-    label: impl IntoElement,
+    label: &'static str,
     glyph: Icon,
     selected: bool,
     compact: bool,
@@ -37,7 +37,13 @@ pub fn preferences_item(
         .min_w_0()
         .h(px(38.))
         .px_2()
-        .when(compact, |item| item.flex_1().justify_center())
+        .when(compact, |item| {
+            item.flex_grow()
+                .min_w(px(32.))
+                .justify_center()
+                .when(!selected, |item| item.flex_basis(px(0.)))
+                .tooltip(move |_, cx| cx.new(|_| super::Tooltip(label.to_owned())).into())
+        })
         .rounded(px(4.))
         .border_1()
         .border_color(gpui::transparent_black())
@@ -59,7 +65,9 @@ pub fn preferences_item(
         } else {
             colors().muted
         })))
-        .child(div().min_w_0().truncate().child(label))
+        .when(!compact || selected, |item| {
+            item.child(div().min_w_0().truncate().child(label))
+        })
 }
 
 pub fn preferences_layout(

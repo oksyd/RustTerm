@@ -245,10 +245,21 @@ impl FileTransferView {
         }
 
         let unavailable = self.unavailable_reason(true);
+        let Some(panel) = self.menu_panel else {
+            return div().into_any_element();
+        };
+        let area = ui::popup::in_pane(
+            self.menu_button,
+            None,
+            panel,
+            gpui::size(px(276.), panel.size.height),
+        );
         let popup = surface
-            .w(px(276.))
-            .max_w_full()
-            .max_h_full()
+            .absolute()
+            .left(area.left())
+            .top(area.top())
+            .w(area.size.width)
+            .max_h(area.size.height)
             .children(
                 FileAction::DIRECTORY_ACTIONS
                     .into_iter()
@@ -261,12 +272,6 @@ impl FileTransferView {
         div()
             .absolute()
             .inset_0()
-            .flex()
-            .flex_col()
-            .items_end()
-            .pt(px(40.))
-            .px_2()
-            .pb_1()
             .occlude()
             .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                 this.menu = None;

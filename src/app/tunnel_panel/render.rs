@@ -111,10 +111,7 @@ impl Render for TunnelPanel {
                         .rounded(px(4.))
                         .child(ui::icon(ui::Icon::Ssh))
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .tooltip(|_, cx| {
-                            cx.new(|_| ui::Tooltip(tr(key::PORTS_BACKGROUND).into()))
-                                .into()
-                        })
+                        .tooltip(ui::hint(format!("{name}\n{}", tr(key::PORTS_BACKGROUND))))
                         .when(multiple, |d| {
                             d.bg(rgb(ui::colors().input))
                                 .tab_index(0)
@@ -172,6 +169,7 @@ impl Render for TunnelPanel {
                                 true,
                                 self.source_cursor == index && self.list_focus.is_focused(window),
                             )
+                            .tooltip(ui::hint(name.clone()))
                             .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                             .when(self.selected_connection == index, |d| {
                                 d.child(ui::icon(ui::Icon::Check))
@@ -492,11 +490,13 @@ impl TunnelPanel {
         let allowed = self.controller.protection().allows_enhancements();
         let mut body = div().min_w_0().child(
             ui::dock_section(tr(key::PORTS_CANDIDATES), count).child(
-                ui::icon_button_enabled(
+                ui::icon_button_with_reason(
                     "ports-discover",
                     ui::Icon::Refresh,
                     key::PORTS_REFRESH,
-                    allowed && !self.discovery.scanning,
+                    (!allowed)
+                        .then_some(key::CONNECTIONS_PRODUCTION_PORTS_DISABLED)
+                        .or(self.discovery.scanning.then_some(key::PORTS_DISCOVERY_BUSY)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if !this.state.is_locked() {
@@ -553,7 +553,15 @@ impl TunnelPanel {
                             .items_center()
                             .gap_1()
                             .child(ui::icon(ui::Icon::Folder).size(px(13.)))
-                            .child(div().min_w_0().flex_1().truncate().child(project.clone()))
+                            .child(
+                                div()
+                                    .id(("project-name", index))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .tooltip(ui::hint(project.clone()))
+                                    .child(project.clone()),
+                            )
                             .child(
                                 ui::icon_button(
                                     ("port-project", index),
@@ -590,6 +598,12 @@ impl TunnelPanel {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .id(("service-summary", index))
+                            .tooltip(ui::hint(format!(
+                                "{}\n{}",
+                                service.name,
+                                rustterm::config::ssh::endpoint(&service.host, service.port)
+                            )))
                             .child(div().truncate().child(service.name.clone()))
                             .child(
                                 div()

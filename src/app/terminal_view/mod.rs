@@ -105,6 +105,7 @@ pub struct TerminalView {
     line_height: Pixels,
     bounds: Option<Bounds<Pixels>>,
     header_bounds: Option<Bounds<Pixels>>,
+    menu_button: Option<gpui::Bounds<gpui::Pixels>>,
     resize: ResizeScheduler,
     resize_receipt: Option<ResizeReceipt>,
     requested_revision: u64,

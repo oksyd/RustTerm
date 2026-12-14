@@ -784,3 +784,7 @@ connections-choose-managed-key = 使用已托管的私钥…
 
 connections-managed-key-invalid = 托管 SSH 私钥无效，或与其标识不符。
 connections-managed-key-device-error = 无法访问本设备的托管 SSH 私钥存储。若设备密钥已丢失，请在新的配置目录中恢复。
+connections-argument-limit = 参数数量已达上限，请先移除一个参数。
+connections-variable-limit = 变量数量已达上限，请先移除一个变量。
+connections-key-store-unavailable = 托管密钥存储不可用。
+connections-wait-for-test = 请等待当前连接测试完成，或先取消测试。

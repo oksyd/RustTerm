@@ -393,3 +393,4 @@ redis-value-copied = 值已复制。
 redis-verify-the-ssh-tunnel-host-key = 验证 SSH 隧道主机密钥
 
 redis-via-ssh-host = 经 SSH { $host }
+redis-no-messages = 尚未收到消息。

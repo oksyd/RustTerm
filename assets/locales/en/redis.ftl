@@ -409,3 +409,4 @@ redis-value-copied = Value copied.
 redis-verify-the-ssh-tunnel-host-key = Verify the SSH tunnel host key
 
 redis-via-ssh-host = via SSH { $host }
+redis-no-messages = No messages have arrived yet.
