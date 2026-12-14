@@ -62,7 +62,10 @@ fn new_device_restores_and_conflicting_edits_require_a_choice() {
     let files = prefs.repo(&a).unwrap().read(&tip).unwrap();
     assert!(files.wrapped.starts_with(b"age-encryption.org/v1"));
     assert!(!files.snapshot.windows(15).any(|w| w == b"private.example"));
-    assert!(Session::connect(&b, prefs.clone(), b_password, "wrong sync password").is_err());
+    let rejected = Session::connect(&b, prefs.clone(), b_password, "wrong sync password");
+    assert!(
+        matches!(rejected, Err(err) if matches!(err.downcast_ref(), Some(PasswordError::Backup)))
+    );
     assert!(Preferences::load(&b).unwrap().is_none());
     Session::connect(&b, prefs.clone(), b_password, a_password).unwrap();
     Preferences::disconnect(&b).unwrap();

@@ -1,3 +1,9 @@
+settings-font-size-range = 字号范围为 8 至 40 px。
+settings-line-height-range = 行高倍率范围为 1 至 3。
+settings-history-lines-range = 历史行数范围为 0 至 1,000,000。
+settings-pane-history-range = 每个窗格的历史内存范围为 1 KiB 至 8 GiB。
+settings-global-history-range = 全局历史内存不能超过 64 GiB。
+
 settings-ask-before-pasting-multiple-lines-into-a-terminal = 向终端粘贴多行内容前询问。
 
 settings-background = 背景
@@ -69,6 +75,7 @@ settings-palette-solarized = Solarized Light
 settings-palette-gruvbox = Gruvbox Dark
 settings-palette-nord = Nord
 settings-palette-custom = 已保存的自定义配色
+settings-palette-draft = 自定义草稿
 
 settings-the-new-passwords-do-not-match = 两次输入的新密码不一致。
 
@@ -114,7 +121,7 @@ settings-shortcut-clear = 清除快捷键
 settings-shortcut-default = 恢复默认
 settings-shortcut-hint = 点击当前快捷键后按下新的组合键，按 Esc 取消。
 settings-shortcut-unsupported = 请按下带修饰键的组合键或功能键。
-settings-shortcut-conflict = { $shortcut } 已分配给「{ $action }」。
+settings-shortcut-conflict = 此快捷键已被占用，替换后两项绑定都会改变。
 settings-shortcut-fixed = { $shortcut } 已由「{ $action }」使用，该操作的快捷键固定。
 settings-shortcut-replace = 替换绑定
 settings-shortcut-invalid = 快捷键设置包含重复或已被占用的组合键。

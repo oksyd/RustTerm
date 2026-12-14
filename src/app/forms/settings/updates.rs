@@ -70,7 +70,8 @@ impl SettingsForm {
     fn update_summary(&self, cx: &Context<Self>) -> Div {
         let updates = self.updates.read(cx);
         let action = Action::current(updates);
-        let restart_blocked = action == Some(Action::Restart) && self.is_dirty(cx);
+        let restart_blocked =
+            action == Some(Action::Restart) && (self.is_dirty(cx) || self.has_sync_edits(cx));
         let palette = ui::colors();
         let mut title = format!("RustTerm {}", update::CURRENT_VERSION);
         if updates.updating()
@@ -508,7 +509,11 @@ mod tests {
         click(cx, "check-updates");
         cx.update(|window, cx| {
             let form = form.read(cx);
-            assert_eq!(form.validation_section(cx), Some(SettingsSection::Updates));
+            let error = form.settings(cx).unwrap_err();
+            assert_eq!(
+                crate::app::forms::validation_details(&error).unwrap().0,
+                i18n_key::UPDATES_PROXY
+            );
             assert!(
                 form.inputs(cx)[0]
                     .read(cx)

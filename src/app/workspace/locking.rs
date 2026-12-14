@@ -93,17 +93,38 @@ impl Workspace {
         }
     }
 
-    pub(super) fn reject_lock_change(&mut self, generation: usize, error: LockChangeError) {
+    pub(super) fn reject_lock_change(
+        &mut self,
+        generation: usize,
+        error: LockChangeError,
+        field: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Count failed attempts even when the originating settings dialog has closed.
-        let message = if matches!(error, LockChangeError::IncorrectPassword) {
+        let incorrect = matches!(error, LockChangeError::IncorrectPassword);
+        let message = if incorrect {
             self.rejected_password();
             self.lock_screen.error.take()
         } else {
             Some(Message::from_error(error))
         };
-        if generation == self.modal_generation {
-            self.modal_error = message;
+        if generation != self.modal_generation {
+            return;
         }
+        if incorrect
+            && !self.lock_screen.locked
+            && let Some(Modal::Settings(form)) = &self.modal
+            && let Some(message) = &message
+            && form.update(cx, |form, cx| {
+                form.reveal_field(field, message.clone(), window, cx)
+            })
+        {
+            self.modal_error = None;
+            return;
+        }
+        self.modal_error = message;
+        self.restore_focus(window, cx);
     }
 
     pub(super) fn apply_lock_settings(

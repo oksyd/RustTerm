@@ -283,10 +283,32 @@ impl SettingsForm {
             (i18n_key::SETTINGS_PALETTE_NORD, AnsiPalette::Nord),
         ]
         .map(|(label, palette)| (label, palette.preset()));
-        let saved = &self.initial.terminal_theme;
+        let saved = &self.initial.theme;
         let saved_custom = (!presets.iter().any(|(_, theme)| theme == saved))
             .then(|| (i18n_key::SETTINGS_PALETTE_CUSTOM, saved.clone()));
         let current = self.draft_theme(cx).ok();
+        let editing = self.is_custom_draft(current.as_ref());
+        let draft = if editing {
+            Some(current.as_ref().unwrap_or(&self.values.theme))
+        } else {
+            self.custom_palette.as_ref().map(|draft| &draft.theme)
+        };
+        let button = |label: &'static str, theme: &Theme, selected| {
+            ui::choice_button(label, label, selected, true)
+                .debug_selector(move || label.into())
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .rounded(px(2.))
+                        .overflow_hidden()
+                        .children(
+                            [theme.background, theme.foreground, theme.warn, theme.url]
+                                .map(|color| div().w(px(7.)).h(px(10.)).bg(rgb(color))),
+                        ),
+                )
+        };
         div()
             .flex()
             .flex_wrap()
@@ -296,24 +318,23 @@ impl SettingsForm {
                     .into_iter()
                     .chain(saved_custom)
                     .map(|(label, theme)| {
-                        ui::choice_button(label, label, current.as_ref() == Some(&theme), true)
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .rounded(px(2.))
-                                    .overflow_hidden()
-                                    .children(
-                                        [theme.background, theme.foreground, theme.warn, theme.url]
-                                            .map(|color| div().w(px(7.)).h(px(10.)).bg(rgb(color))),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        button(label, &theme, current.as_ref() == Some(&theme)).on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.apply_terminal_theme(theme.clone(), cx);
-                            }))
+                            }),
+                        )
                     }),
             )
+            .when_some(draft, |choices, theme| {
+                choices.child(
+                    button(i18n_key::SETTINGS_PALETTE_DRAFT, theme, editing).when(
+                        !editing,
+                        |choice| {
+                            choice.on_click(cx.listener(|this, _, _, cx| this.restore_palette(cx)))
+                        },
+                    ),
+                )
+            })
     }
 
     fn theme_picker(&self, cx: &Context<Self>) -> Div {
@@ -511,12 +532,13 @@ impl SettingsForm {
     fn number_control(&self, field: &'static str, unit: &'static str) -> Div {
         div()
             .flex()
-            .items_center()
+            .items_start()
             .gap_2()
-            .child(div().w(px(96.)).child(self.fields.field(field).clone()))
+            .child(div().w(px(144.)).child(self.fields.field(field).clone()))
             .child(
                 div()
                     .w(px(32.))
+                    .pt(px(7.))
                     .text_size(px(11.))
                     .text_color(rgb(ui::colors().muted))
                     .child(tr(unit)),

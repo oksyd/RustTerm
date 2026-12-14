@@ -19,7 +19,8 @@ pub(super) struct Files {
     pub snapshot: Vec<u8>,
 }
 
-pub(super) fn validate_remote(remote: &str) -> Result<()> {
+/// Check a repository address without contacting Git or accessing the repository.
+pub fn validate_remote(remote: &str) -> Result<()> {
     ensure!(
         !remote.is_empty()
             && remote.len() <= 4096

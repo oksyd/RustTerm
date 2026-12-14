@@ -179,24 +179,52 @@ impl Settings {
         }
     }
 
+    fn validate_terminal(&self) -> Result<()> {
+        use i18n_key::*;
+        validate_text(&self.font_family, 256, CONNECTIONS_FONT_FAMILY)
+            .map_err(|error| error.at_field(WORKSPACE_MONOSPACE_FONT))?;
+        if !(8.0..=40.0).contains(&self.font_size) {
+            return Err(invalid(SETTINGS_FONT_SIZE_RANGE).at_field(WORKSPACE_FONT_SIZE));
+        }
+        if !(1.0..=3.0).contains(&self.line_height) {
+            return Err(
+                invalid(SETTINGS_LINE_HEIGHT_RANGE).at_field(WORKSPACE_LINE_HEIGHT_MULTIPLIER)
+            );
+        }
+        if !crate::terminal::valid_word_delimiters(&self.word_delimiters) {
+            return Err(
+                invalid(SETTINGS_WORD_DELIMITERS_INVALID).at_field(SETTINGS_WORD_DELIMITERS)
+            );
+        }
+        if self.history_lines > 1_000_000 {
+            return Err(
+                invalid(SETTINGS_HISTORY_LINES_RANGE).at_field(WORKSPACE_HISTORY_LINE_LIMIT)
+            );
+        }
+        if !(1024..=8 * 1024 * 1024 * 1024).contains(&self.history_bytes) {
+            return Err(
+                invalid(SETTINGS_PANE_HISTORY_RANGE).at_field(WORKSPACE_HISTORY_PER_PANE_MIB)
+            );
+        }
+        if self.global_history_bytes < self.history_bytes {
+            return Err(
+                invalid(CONNECTIONS_THE_GLOBAL_HISTORY_BUDGET_MUST_BE_AT_LEAST_THE_PER)
+                    .at_field(WORKSPACE_GLOBAL_HISTORY_MIB),
+            );
+        }
+        if self.global_history_bytes > 64 * 1024 * 1024 * 1024 {
+            return Err(
+                invalid(SETTINGS_GLOBAL_HISTORY_RANGE).at_field(WORKSPACE_GLOBAL_HISTORY_MIB)
+            );
+        }
+        self.theme.validate()
+    }
+
     pub fn validate(&self) -> Result<()> {
-        crate::update::validate_proxy(&self.update_proxy)
-            .map_err(|_| invalid(i18n_key::UPDATES_INVALID_PROXY))?;
-        validate_text(&self.font_family, 256, i18n_key::CONNECTIONS_FONT_FAMILY)?;
-        if !(8.0..=40.0).contains(&self.font_size) || !(1.0..=3.0).contains(&self.line_height) {
-            return Err(invalid(
-                i18n_key::CONNECTIONS_FONT_SIZE_MUST_BE_8_TO_40_AND_LINE_HEIGHT,
-            ));
-        }
-        if self.history_lines > 1_000_000
-            || !(1024..=8 * 1024 * 1024 * 1024).contains(&self.history_bytes)
-            || self.global_history_bytes < self.history_bytes
-            || self.global_history_bytes > 64 * 1024 * 1024 * 1024
-        {
-            return Err(invalid(
-                i18n_key::CONNECTIONS_INVALID_HISTORY_LINE_LIMIT_OR_MEMORY_BUDGET,
-            ));
-        }
+        self.validate_terminal()?;
+        crate::update::validate_proxy(&self.update_proxy).map_err(|_| {
+            invalid(i18n_key::UPDATES_INVALID_PROXY).at_field(i18n_key::UPDATES_PROXY)
+        })?;
         if !(480.0..=16384.0).contains(&self.window_width)
             || !(300.0..=16384.0).contains(&self.window_height)
         {
@@ -209,17 +237,39 @@ impl Settings {
         {
             return Err(invalid(i18n_key::WORKSPACE_PANEL_WIDTHS_ARE_OUT_OF_RANGE));
         }
-        if !crate::terminal::valid_word_delimiters(&self.word_delimiters) {
-            return Err(invalid(i18n_key::SETTINGS_WORD_DELIMITERS_INVALID));
-        }
-        self.shortcuts.validate()?;
-        self.theme.validate()
+        self.shortcuts.validate()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{AppTheme, Settings};
+
+    #[test]
+    fn invalid_preferences_identify_the_field_to_correct() {
+        use super::i18n_key::*;
+        for (setting, field) in [
+            ("font_family = ''", WORKSPACE_MONOSPACE_FONT),
+            ("font_size = 41", WORKSPACE_FONT_SIZE),
+            ("line_height = 0.5", WORKSPACE_LINE_HEIGHT_MULTIPLIER),
+            ("history_lines = 1000001", WORKSPACE_HISTORY_LINE_LIMIT),
+            ("history_bytes = 100", WORKSPACE_HISTORY_PER_PANE_MIB),
+            ("global_history_bytes = 2048", WORKSPACE_GLOBAL_HISTORY_MIB),
+            (
+                "global_history_bytes = 68719476737",
+                WORKSPACE_GLOBAL_HISTORY_MIB,
+            ),
+            ("word_delimiters = '\t'", SETTINGS_WORD_DELIMITERS),
+            ("update_proxy = 'broken'", UPDATES_PROXY),
+        ] {
+            let settings: Settings = toml::from_str(setting).unwrap();
+            assert_eq!(
+                settings.validate().unwrap_err().field(),
+                Some(field),
+                "{setting}"
+            );
+        }
+    }
 
     #[test]
     fn sftp_icon_theme_round_trips_and_old_settings_keep_the_default() {

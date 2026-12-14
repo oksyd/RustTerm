@@ -184,7 +184,6 @@ connections-file-transfer-is-using-the-terminal-channel-finish-or-cancel = File 
 
 connections-font-family = Font family
 
-connections-font-size-must-be-8-to-40-and-line-height = Font size must be 8 to 40 and line height must be 1 to 3
 
 connections-general = General
 
@@ -214,7 +213,6 @@ connections-invalid-connection-test-settings = Invalid connection test settings
 
 connections-invalid-credential-reference = Invalid credential reference
 
-connections-invalid-history-line-limit-or-memory-budget = Invalid history line limit or memory budget
 
 connections-invalid-hostname-use-the-ascii-form-of-internationalized-domain-names = Invalid hostname; use the ASCII form of internationalized domain names and enter the port separately
 

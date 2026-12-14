@@ -1,7 +1,7 @@
 use super::{SettingsForm, SettingsSection, setting_row};
 use crate::app::ui::{self, ButtonStyle, Icon};
 use gpui::{Context, Div, FocusHandle, KeyDownEvent, Window, div, prelude::*, px, rgb};
-use rustterm::config::{ShortcutAction, ShortcutChord};
+use rustterm::config::{ShortcutAction, ShortcutChord, Shortcuts};
 use rustterm::i18n::{messages as key, tr};
 
 #[derive(Default)]
@@ -11,7 +11,7 @@ enum Edit {
     Recording(ShortcutAction),
     Conflict {
         action: ShortcutAction,
-        chord: ShortcutChord,
+        proposed: Box<Shortcuts>,
         owner: ShortcutAction,
     },
 }
@@ -54,10 +54,12 @@ impl SettingsForm {
         } else if let Some(owner) = self.values.shortcuts.owner(&chord)
             && owner != action
         {
+            let mut proposed = Box::new(self.values.shortcuts.clone());
+            proposed.assign(action, Some(chord));
             self.shortcut_editor.edit = Edit::Conflict {
                 action,
                 owner,
-                chord,
+                proposed,
             };
         } else {
             self.values.shortcuts.assign(action, Some(chord));
@@ -120,12 +122,12 @@ impl SettingsForm {
             ));
             if let Edit::Conflict {
                 action: target,
-                ref chord,
+                ref proposed,
                 owner,
             } = self.shortcut_editor.edit
                 && target == action
             {
-                page = page.child(self.shortcut_conflict(chord, owner, cx));
+                page = page.child(self.shortcut_conflict(action, owner, proposed, cx));
             }
             if recording && let Some(msg) = &self.shortcut_editor.notice {
                 page = page.child(
@@ -149,7 +151,7 @@ impl SettingsForm {
         let label = if recording {
             tr(key::SETTINGS_SHORTCUT_RECORD)
         } else {
-            binding.map_or(tr(key::SETTINGS_SHORTCUT_UNASSIGNED), ShortcutChord::label)
+            binding_label(&self.values.shortcuts, action)
         };
         div()
             .flex()
@@ -200,45 +202,133 @@ impl SettingsForm {
 
     fn shortcut_conflict(
         &self,
-        chord: &ShortcutChord,
+        target: ShortcutAction,
         owner: ShortcutAction,
+        proposed: &Shortcuts,
         cx: &mut Context<Self>,
     ) -> Div {
+        let colors = ui::colors();
+        let cancel = ui::text_button("shortcut-cancel", key::COMMON_CANCEL, ButtonStyle::Neutral)
+            .debug_selector(|| "shortcut-cancel".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.shortcut_editor.cancel();
+                cx.notify();
+            }));
+        let replace = ui::text_button(
+            "shortcut-replace",
+            key::SETTINGS_SHORTCUT_REPLACE,
+            ButtonStyle::Primary,
+        )
+        .debug_selector(|| "shortcut-replace".into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            if let Edit::Conflict { proposed, .. } = std::mem::take(&mut this.shortcut_editor.edit)
+            {
+                this.values.shortcuts = *proposed;
+                cx.notify();
+            }
+        }));
         div()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .gap_2()
+            .p_3()
+            .rounded(px(4.))
+            .bg(rgb(colors.input))
             .child(
                 div()
-                    .text_color(rgb(ui::colors().warning))
-                    .child(rustterm::trf!(
-                        key::SETTINGS_SHORTCUT_CONFLICT,
-                        shortcut = chord.label(),
-                        action = tr(owner.label())
-                    )),
+                    .text_color(rgb(colors.warning))
+                    .child(tr(key::SETTINGS_SHORTCUT_CONFLICT)),
             )
+            .children([target, owner].map(|action| {
+                let unassigned = proposed.binding(action).is_none();
+                div()
+                    .debug_selector(move || {
+                        if unassigned {
+                            "shortcut-preview-unassigned".into()
+                        } else {
+                            "shortcut-preview-assigned".into()
+                        }
+                    })
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .child(tr(action.label()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div().text_color(rgb(colors.muted)).child(
+                                    binding_label(&self.values.shortcuts, action).to_owned(),
+                                ),
+                            )
+                            .child("→")
+                            .child(
+                                div()
+                                    .when(unassigned, |label| label.text_color(rgb(colors.warning)))
+                                    .child(binding_label(proposed, action).to_owned()),
+                            ),
+                    )
+            }))
             .child(
-                ui::text_button(
-                    "shortcut-replace",
-                    key::SETTINGS_SHORTCUT_REPLACE,
-                    ButtonStyle::Primary,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Edit::Conflict { action, chord, .. } =
-                        std::mem::take(&mut this.shortcut_editor.edit)
-                    {
-                        this.values.shortcuts.assign(action, Some(chord));
-                    }
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel)
+                    .child(replace),
             )
-            .child(
-                ui::text_button("shortcut-cancel", key::COMMON_CANCEL, ButtonStyle::Neutral)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.shortcut_editor.cancel();
-                        cx.notify()
-                    })),
-            )
+    }
+}
+
+fn binding_label(shortcuts: &Shortcuts, action: ShortcutAction) -> &str {
+    shortcuts
+        .binding(action)
+        .map_or(tr(key::SETTINGS_SHORTCUT_UNASSIGNED), ShortcutChord::label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::updates::Updates;
+    use rustterm::config::{AppLockConfig, Settings};
+
+    #[gpui::test]
+    fn shortcut_conflicts_show_both_outcomes_before_replacement(app: &mut gpui::TestAppContext) {
+        use ShortcutAction::{Palette, QuickOpen};
+        let (form, cx) = app.add_window_view(|window, cx| {
+            let settings = Settings {
+                check_updates: false,
+                ..Settings::default()
+            };
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            let mut form = SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx);
+            form.select_section(SettingsSection::Shortcuts, window, cx);
+            form
+        });
+        for button in ["shortcut-cancel", "shortcut-replace"] {
+            form.update_in(cx, |form, _, cx| {
+                form.choose_shortcut(QuickOpen, Palette.default_binding(), cx);
+                assert!(!form.is_dirty(cx));
+            });
+            let assigned = cx.debug_bounds("shortcut-preview-assigned").unwrap();
+            let unassigned = cx.debug_bounds("shortcut-preview-unassigned").unwrap();
+            let action = cx.debug_bounds(button).unwrap();
+            assert!(assigned.bottom() <= unassigned.top() && unassigned.bottom() <= action.top());
+            cx.simulate_click(action.center(), Default::default());
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let form = form.read(cx);
+                let saved = form.settings(cx).unwrap().shortcuts;
+                if button == "shortcut-cancel" {
+                    assert_eq!(saved, form.initial.shortcuts);
+                } else {
+                    assert_eq!(saved.binding(QuickOpen), Some(&Palette.default_binding()));
+                    assert!(saved.binding(Palette).is_none());
+                }
+            });
+        }
     }
 }

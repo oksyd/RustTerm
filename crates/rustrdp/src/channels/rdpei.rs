@@ -405,7 +405,13 @@ mod tests {
             &input.pen_at(&pen, now).unwrap().unwrap()[12..15],
             &[3, 4, 12]
         );
-        assert_eq!(input.cancel_pen().unwrap()[14], 34);
+        // The preceding frame offset is variable-length and depends on elapsed time.
+        assert!(
+            input
+                .cancel_pen()
+                .unwrap()
+                .ends_with(&[0, 11, 3, 4, 0x22, 1, 0x42, 0, 0x54])
+        );
         assert!(input.cancel_pen().is_none());
         input.reset();
         input.receive(&[1, 0, 10, 0, 0, 0, 1, 0, 1, 0]).unwrap();

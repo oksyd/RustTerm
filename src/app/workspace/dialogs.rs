@@ -193,11 +193,16 @@ impl Workspace {
             Modal::Settings(form) => (
                 tr(i18n_key::COMMON_SETTINGS),
                 form.clone().into_any_element(),
-                Some(tr(if self.save_failed {
-                    i18n_key::WORKSPACE_RETRY_SAVING
+                if self.save_failed {
+                    Some(tr(i18n_key::WORKSPACE_RETRY_SAVING))
                 } else {
-                    i18n_key::COMMON_SAVE
-                })),
+                    let settings = form.read(cx);
+                    settings.is_dirty(cx).then(|| tr(if settings.continue_sync_after_save(cx) {
+                        i18n_key::SYNC_SAVE_AND_CONTINUE
+                    } else {
+                        i18n_key::COMMON_SAVE
+                    }))
+                },
             ),
             Modal::Group { fields, parent, .. } => {
                 let path = rustterm::config::Group::tree(&self.config.groups).into_iter()
@@ -271,7 +276,9 @@ impl Workspace {
             settings.then(|| SettingsPosition::constrained(self.settings_position.offset, window));
         let profile = matches!(modal, Modal::Profile(_));
         let preferences = settings || profile;
-        let settings_dirty = matches!(modal, Modal::Settings(form) if form.read(cx).is_dirty(cx));
+        let settings_dirty = settings && save_label.is_some() && !self.save_failed;
+        let sync_pending =
+            matches!(modal, Modal::Settings(form) if form.read(cx).has_sync_edits(cx));
         let save_enabled = self.modal_submit_enabled(cx);
         let body = if preferences {
             div()
@@ -438,7 +445,8 @@ impl Workspace {
                         .when(settings, |footer| footer.child(
                             div().flex_1().text_size(px(11.))
                                 .text_color(rgb(ui::colors().muted))
-                                .when(settings_dirty, |status| status.child(tr(i18n_key::CONNECTIONS_UNSAVED_CHANGES))),
+                                .when(settings_dirty, |status| status.child(tr(i18n_key::CONNECTIONS_UNSAVED_CHANGES)))
+                                .when(sync_pending && !settings_dirty, |status| status.child(tr(i18n_key::SYNC_PENDING))),
                         ))
                 })
                 .when(matches!(modal, Modal::Profile(form) if form.read(cx).kind != ProfileKind::Local), |footer| {

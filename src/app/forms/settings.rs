@@ -7,10 +7,11 @@ pub use sync::SyncAction;
 pub(crate) use sync::SyncForm;
 mod shortcuts;
 mod updates;
+mod validation;
 mod word_selection;
 use crate::app::updates::Updates;
 
-use super::{Fields, column, hint, parse_value};
+use super::{Fields, column, field_error, hint, parse_value};
 use crate::app::{
     text_input::{InputEvent, TextInput},
     ui::{self, Icon},
@@ -39,6 +40,11 @@ const COLOR_FIELDS: &[&str] = &[
     i18n_key::WORKSPACE_WARN_COLOR_RGB,
     i18n_key::WORKSPACE_ERROR_COLOR_RGB,
 ];
+struct PaletteDraft {
+    theme: Theme,
+    // Keep the original text, including any unfinished hex value.
+    colors: Vec<String>,
+}
 fn color_fields(theme: &Theme) -> impl Iterator<Item = (&'static str, u32)> {
     COLOR_FIELDS
         .iter()
@@ -94,31 +100,6 @@ pub struct LockChange {
     pub idle_minutes: u32,
 }
 
-#[derive(PartialEq, Eq)]
-struct SettingsDraft {
-    fields: Vec<String>,
-    shortcuts: rustterm::config::Shortcuts,
-    language: Language,
-    tab_switch_order: TabSwitchOrder,
-    quick_open_order: QuickOpenOrder,
-    sftp_follow_directory: bool,
-    sftp_icon_theme: SftpIconTheme,
-    app_theme: AppTheme,
-    terminal_theme: Theme,
-    sidebar_connection_details: bool,
-    line_numbers: bool,
-    line_timestamps: bool,
-    cache_command_output: bool,
-    highlight: bool,
-    highlight_selection_matches: bool,
-    confirm_multiline_paste: bool,
-    restore_workspace: bool,
-    auto_reconnect: bool,
-    status_bar_monitoring: bool,
-    check_updates: bool,
-    auto_download_portable_updates: bool,
-}
-
 struct LockFields {
     configured: bool,
     initial_idle: u32,
@@ -135,7 +116,8 @@ struct LockFields {
 pub struct SettingsForm {
     fields: Fields,
     values: Settings,
-    initial: SettingsDraft,
+    initial: Settings,
+    custom_palette: Option<PaletteDraft>,
     section: SettingsSection,
     shortcut_editor: shortcuts::ShortcutEditor,
     word_preview: Entity<word_selection::WordSelectionPreview>,
@@ -196,36 +178,14 @@ impl SettingsForm {
         delimiter_field.update(cx, |field, cx| field.set_literal(false, cx));
         let word_preview =
             cx.new(|cx| word_selection::WordSelectionPreview::new(delimiter_field, cx));
-        let initial = SettingsDraft {
-            fields: fields.values(cx),
-            shortcuts: settings.shortcuts.clone(),
-            language: settings.language,
-            tab_switch_order: settings.tab_switch_order,
-            quick_open_order: settings.quick_open_order,
-            sftp_follow_directory: settings.sftp_follow_directory,
-            sftp_icon_theme: settings.sftp_icon_theme,
-            app_theme: settings.app_theme,
-            terminal_theme: settings.theme.clone(),
-            sidebar_connection_details: settings.sidebar_connection_details,
-            line_numbers: settings.line_numbers,
-            line_timestamps: settings.line_timestamps,
-            cache_command_output: settings.cache_command_output,
-            highlight: settings.highlight,
-            highlight_selection_matches: settings.highlight_selection_matches,
-            confirm_multiline_paste: settings.confirm_multiline_paste,
-            restore_workspace: settings.restore_workspace,
-            auto_reconnect: settings.auto_reconnect,
-            status_bar_monitoring: settings.status_bar_monitoring,
-            check_updates: settings.check_updates,
-            auto_download_portable_updates: settings.auto_download_portable_updates,
-        };
         let configured = lock.password_hash.is_some();
         let mut form = Self {
             fields,
             updates,
             update_proxy_expanded: false,
             values: settings.clone(),
-            initial,
+            initial: settings.clone(),
+            custom_palette: None,
             section: SettingsSection::General,
             shortcut_editor: shortcuts::ShortcutEditor::new(cx),
             word_preview,
@@ -264,8 +224,9 @@ impl SettingsForm {
         form._subscriptions = inputs
             .iter()
             .map(|input| {
-                cx.subscribe(input, |this, _, event, cx| {
+                cx.subscribe(input, |this, input, event, cx| {
                     if matches!(event, InputEvent::Changed) {
+                        this.clear_related_error(&input, cx);
                         this.refresh_lock_inputs(cx);
                         cx.notify();
                     }
@@ -278,33 +239,51 @@ impl SettingsForm {
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.initial
-            != SettingsDraft {
-                fields: self.fields.values(cx),
-                shortcuts: self.values.shortcuts.clone(),
-                language: self.values.language,
-                tab_switch_order: self.values.tab_switch_order,
-                quick_open_order: self.values.quick_open_order,
-                sftp_follow_directory: self.values.sftp_follow_directory,
-                sftp_icon_theme: self.values.sftp_icon_theme,
-                app_theme: self.values.app_theme,
-                terminal_theme: self
-                    .draft_theme(cx)
-                    .unwrap_or_else(|_| self.values.theme.clone()),
-                sidebar_connection_details: self.values.sidebar_connection_details,
-                line_numbers: self.values.line_numbers,
-                line_timestamps: self.values.line_timestamps,
-                cache_command_output: self.values.cache_command_output,
-                highlight: self.values.highlight,
-                highlight_selection_matches: self.values.highlight_selection_matches,
-                confirm_multiline_paste: self.values.confirm_multiline_paste,
-                restore_workspace: self.values.restore_workspace,
-                auto_reconnect: self.values.auto_reconnect,
-                status_bar_monitoring: self.values.status_bar_monitoring,
-                check_updates: self.values.check_updates,
-                auto_download_portable_updates: self.values.auto_download_portable_updates,
+        SettingsSection::ALL
+            .into_iter()
+            .any(|section| self.section_dirty(section, cx))
+    }
+
+    fn section_dirty(&self, section: SettingsSection, cx: &App) -> bool {
+        let (saved, draft) = (&self.initial, &self.values);
+        match section {
+            SettingsSection::General => {
+                saved.language != draft.language
+                    || saved.tab_switch_order != draft.tab_switch_order
+                    || saved.quick_open_order != draft.quick_open_order
+                    || saved.restore_workspace != draft.restore_workspace
+                    || saved.auto_reconnect != draft.auto_reconnect
+                    || saved.status_bar_monitoring != draft.status_bar_monitoring
             }
-            || self.lock_is_dirty(cx)
+            SettingsSection::Appearance => {
+                saved.sftp_icon_theme != draft.sftp_icon_theme
+                    || saved.app_theme != draft.app_theme
+                    || saved.sidebar_connection_details != draft.sidebar_connection_details
+                    || self.fields.changed_in(FONT_FIELDS, cx)
+                    || !self.draft_theme(cx).is_ok_and(|theme| theme == saved.theme)
+            }
+            SettingsSection::Terminal => {
+                saved.line_numbers != draft.line_numbers
+                    || saved.line_timestamps != draft.line_timestamps
+                    || saved.cache_command_output != draft.cache_command_output
+                    || saved.highlight != draft.highlight
+                    || saved.highlight_selection_matches != draft.highlight_selection_matches
+                    || saved.sftp_follow_directory != draft.sftp_follow_directory
+                    || self.fields.changed_in(TERMINAL_FIELDS, cx)
+            }
+            SettingsSection::Shortcuts => saved.shortcuts != draft.shortcuts,
+            SettingsSection::Security => {
+                saved.confirm_multiline_paste != draft.confirm_multiline_paste
+                    || self.lock_is_dirty(cx)
+            }
+            // Git operations use their own explicit commit action.
+            SettingsSection::Sync => false,
+            SettingsSection::Updates => {
+                saved.check_updates != draft.check_updates
+                    || saved.auto_download_portable_updates != draft.auto_download_portable_updates
+                    || self.fields.changed_in(&[i18n_key::UPDATES_PROXY], cx)
+            }
+        }
     }
 
     pub fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
@@ -317,7 +296,7 @@ impl SettingsForm {
             }
             SettingsSection::Terminal => self.fields.selected_inputs(TERMINAL_FIELDS),
             SettingsSection::Security => self.security_inputs(cx),
-            SettingsSection::Sync => self.sync_inputs(),
+            SettingsSection::Sync => self.sync_inputs(cx),
             SettingsSection::Updates if self.update_proxy_expanded => {
                 self.fields.selected_inputs(&[i18n_key::UPDATES_PROXY])
             }
@@ -350,6 +329,9 @@ impl SettingsForm {
             return;
         }
         self.shortcut_editor.cancel();
+        if self.git_sync_selected() && section != SettingsSection::Sync {
+            self.sync.clear_secrets(cx);
+        }
         self.section = section;
         self.section_focus[section as usize].focus(window);
         if section == SettingsSection::Updates && self.update_proxy(cx).is_err() {
@@ -362,28 +344,16 @@ impl SettingsForm {
         self.scroll_handles[self.section as usize].clone()
     }
 
-    pub fn validation_section(&self, cx: &App) -> Option<SettingsSection> {
-        self.parsed_settings(cx)
-            .err()
-            .map(|(section, _)| section)
-            .or_else(|| {
-                self.lock_change(cx)
-                    .err()
-                    .map(|_| SettingsSection::Security)
-            })
-    }
-
-    pub fn settings(&self, cx: &App) -> anyhow::Result<Settings> {
-        self.parsed_settings(cx).map_err(|(_, error)| error)
-    }
-
     fn draft_theme(&self, cx: &App) -> anyhow::Result<Theme> {
         let color = |label| {
-            parse_color(&self.fields.get(label, cx)).ok_or_else(|| {
-                anyhow::anyhow!(rustterm::msg!(
-                    i18n_key::CONNECTIONS_ENTER_SIX_HEXADECIMAL_DIGITS_FOR_FIELD,
-                    field = Message::new(label)
-                ))
+            parse_color(self.fields.field(label).read(cx).value()).ok_or_else(|| {
+                field_error(
+                    label,
+                    rustterm::msg!(
+                        i18n_key::CONNECTIONS_ENTER_SIX_HEXADECIMAL_DIGITS_FOR_FIELD,
+                        field = Message::new(label)
+                    ),
+                )
             })
         };
         Ok(Theme {
@@ -395,7 +365,21 @@ impl SettingsForm {
         })
     }
 
+    fn is_custom_draft(&self, theme: Option<&Theme>) -> bool {
+        theme.is_none_or(|theme| theme != &self.initial.theme && *theme != theme.ansi.preset())
+    }
+
     fn apply_terminal_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        let current = self.draft_theme(cx).ok();
+        if self.is_custom_draft(current.as_ref()) {
+            self.custom_palette = Some(PaletteDraft {
+                theme: current.unwrap_or_else(|| self.values.theme.clone()),
+                colors: COLOR_FIELDS
+                    .iter()
+                    .map(|field| self.fields.get(field, cx))
+                    .collect(),
+            });
+        }
         for (field, value) in color_fields(&theme) {
             self.fields.field(field).update(cx, |input, cx| {
                 input.set_value(format!("{value:06x}"), cx);
@@ -405,48 +389,17 @@ impl SettingsForm {
         cx.notify();
     }
 
-    fn parsed_settings(&self, cx: &App) -> Result<Settings, (SettingsSection, anyhow::Error)> {
-        let get = |key| self.fields.get(key, cx);
-        let mut settings = self.values.clone();
-        let appearance = || -> anyhow::Result<Settings> {
-            let mut settings = settings.clone();
-            settings.font_family = get(i18n_key::WORKSPACE_MONOSPACE_FONT);
-            settings.font_size = parse_value(
-                i18n_key::WORKSPACE_FONT_SIZE,
-                &get(i18n_key::WORKSPACE_FONT_SIZE),
-            )?;
-            settings.line_height = parse_value(
-                i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER,
-                &get(i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER),
-            )?;
-            settings.theme = self.draft_theme(cx)?;
-            settings.validate()?;
-            Ok(settings)
+    fn restore_palette(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.custom_palette.take() else {
+            return;
         };
-        settings = appearance().map_err(|error| (SettingsSection::Appearance, error))?;
-        let history = || -> anyhow::Result<Settings> {
-            settings.word_delimiters = get(i18n_key::SETTINGS_WORD_DELIMITERS);
-            settings.history_lines = parse_value(
-                i18n_key::WORKSPACE_HISTORY_LINE_LIMIT,
-                &get(i18n_key::WORKSPACE_HISTORY_LINE_LIMIT),
-            )?;
-            settings.history_bytes = parse_mib(
-                i18n_key::WORKSPACE_HISTORY_PER_PANE_MIB,
-                &get(i18n_key::WORKSPACE_HISTORY_PER_PANE_MIB),
-            )?;
-            settings.global_history_bytes = parse_mib(
-                i18n_key::WORKSPACE_GLOBAL_HISTORY_MIB,
-                &get(i18n_key::WORKSPACE_GLOBAL_HISTORY_MIB),
-            )?;
-            settings.validate()?;
-            Ok(settings)
-        };
-        let mut settings = history().map_err(|error| (SettingsSection::Terminal, error))?;
-        settings.update_proxy = self
-            .update_proxy(cx)
-            .map_err(|error| (SettingsSection::Updates, error))?
-            .to_owned();
-        Ok(settings)
+        for (field, value) in COLOR_FIELDS.iter().zip(draft.colors) {
+            self.fields
+                .field(field)
+                .update(cx, |input, cx| input.set_value(value, cx));
+        }
+        self.values.theme = draft.theme;
+        cx.notify();
     }
 }
 
@@ -484,6 +437,23 @@ impl Render for SettingsForm {
                         icon,
                         selected,
                         compact,
+                    )
+                    .relative()
+                    .when(
+                        self.section_dirty(section, cx)
+                            || (section == SettingsSection::Sync && self.has_sync_edits(cx)),
+                        |item| {
+                            item.child(
+                                div()
+                                    .debug_selector(move || format!("dirty-{}", section.label()))
+                                    .absolute()
+                                    .top(px(5.))
+                                    .right(px(5.))
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(rgb(ui::colors().accent)),
+                            )
+                        },
                     )
                     .track_focus(
                         &self.section_focus[section as usize]
@@ -564,16 +534,16 @@ fn format_mib(bytes: usize) -> String {
 fn parse_mib(label: &'static str, text: &str) -> anyhow::Result<usize> {
     let bytes = parse_value::<f64>(label, text)? * 1_048_576.;
     if !bytes.is_finite() || !(0. ..=68_719_476_736.).contains(&bytes) || bytes.fract() != 0. {
-        anyhow::bail!(rustterm::msg!(
-            i18n_key::CONNECTIONS_INVALID_VALUE_FOR_FIELD,
-            field = Message::new(label)
+        return Err(field_error(
+            label,
+            rustterm::msg!(
+                i18n_key::CONNECTIONS_INVALID_VALUE_FOR_FIELD,
+                field = Message::new(label)
+            ),
         ));
     }
-    usize::try_from(bytes as u64).map_err(|_| {
-        anyhow::anyhow!(Message::new(
-            i18n_key::WORKSPACE_HISTORY_BUDGET_IS_TOO_LARGE
-        ))
-    })
+    usize::try_from(bytes as u64)
+        .map_err(|_| field_error(label, i18n_key::WORKSPACE_HISTORY_BUDGET_IS_TOO_LARGE))
 }
 
 pub enum SettingsAction {
@@ -585,7 +555,7 @@ impl gpui::EventEmitter<SettingsAction> for SettingsForm {}
 fn parse_color(value: &str) -> Option<u32> {
     let value = value.trim();
     let value = value.strip_prefix('#').unwrap_or(value);
-    (value.len() == 6)
+    (value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(value, 16).ok())
         .flatten()
 }
@@ -593,6 +563,91 @@ fn parse_color(value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn restoring_the_saved_color_in_a_recovered_draft_clears_unsaved_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = app.add_window_view(|_, cx| {
+            let settings = Settings::default();
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+        });
+        form.update_in(cx, |form, _, cx| {
+            let warn = form
+                .fields
+                .field(i18n_key::WORKSPACE_WARN_COLOR_RGB)
+                .clone();
+            warn.update(cx, |field, cx| field.set_value("#3355AA", cx));
+            form.apply_terminal_theme(rustterm::terminal::AnsiPalette::Nord.preset(), cx);
+            form.restore_palette(cx);
+            assert!(form.is_dirty(cx));
+            warn.update(cx, |field, cx| {
+                field.set_value(format!("#{:06X}", form.initial.theme.warn), cx)
+            });
+            assert_eq!(form.settings(cx).unwrap().theme, form.initial.theme);
+            assert!(!form.is_dirty(cx));
+        });
+    }
+
+    #[test]
+    fn rgb_input_requires_six_hex_digits() {
+        assert_eq!(parse_color("#ABC123"), Some(0xabc123));
+        assert_eq!(parse_color("+12345"), None);
+    }
+
+    #[gpui::test]
+    fn comparing_presets_keeps_custom_colors_and_partial_edits(app: &mut gpui::TestAppContext) {
+        use rustterm::terminal::AnsiPalette;
+        let (form, cx) = app.add_window_view(|window, cx| {
+            let settings = Settings {
+                check_updates: false,
+                ..Settings::default()
+            };
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            let mut form = SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx);
+            form.select_section(SettingsSection::Appearance, window, cx);
+            form
+        });
+        cx.simulate_resize(gpui::size(px(1080.), px(1480.)));
+        let click = |cx: &mut gpui::VisualTestContext, label| {
+            let bounds = cx.debug_bounds(label).expect(label);
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        };
+        click(cx, i18n_key::SETTINGS_PALETTE_NORD);
+        for code in ["#3355AA", "#12"] {
+            form.update_in(cx, |form, _, cx| {
+                assert_eq!(form.values.theme.ansi, AnsiPalette::Nord);
+                form.fields
+                    .field(i18n_key::WORKSPACE_WARN_COLOR_RGB)
+                    .update(cx, |field, cx| field.set_value(code, cx));
+                cx.notify();
+            });
+            click(cx, i18n_key::SETTINGS_PALETTE_GRUVBOX);
+            click(cx, i18n_key::SETTINGS_PALETTE_SOLARIZED);
+            cx.update(|_, cx| {
+                assert_eq!(
+                    form.read(cx).settings(cx).unwrap().theme,
+                    AnsiPalette::SolarizedLight.preset()
+                )
+            });
+            click(cx, "settings-palette-draft");
+            cx.update(|_, cx| {
+                let form = form.read(cx);
+                assert_eq!(
+                    form.fields.get(i18n_key::WORKSPACE_WARN_COLOR_RGB, cx),
+                    code
+                );
+                assert_eq!(form.values.theme.ansi, AnsiPalette::Nord);
+                if code == "#12" {
+                    assert!(form.settings(cx).is_err());
+                } else {
+                    assert_eq!(form.settings(cx).unwrap().theme.warn, 0x3355aa);
+                }
+            });
+        }
+    }
 
     #[gpui::test]
     fn git_sync_is_reachable_without_changing_preferences(app: &mut gpui::TestAppContext) {

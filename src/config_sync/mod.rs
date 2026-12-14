@@ -11,6 +11,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use git::validate_remote;
 use git::{Files, Repository};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +23,14 @@ use std::{
 use zeroize::Zeroizing;
 
 const DOMAIN: &[u8] = b"io.rustterm.git-sync/snapshot/v1";
+
+#[derive(Debug, thiserror::Error)]
+pub enum PasswordError {
+    #[error("{}", tr(key::SYNC_ERROR_PASSWORD_INCORRECT))]
+    Device,
+    #[error("{}", tr(key::SYNC_ERROR_BACKUP_PASSWORD))]
+    Backup,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -395,10 +404,7 @@ fn verify_local_password(paths: &AppPaths, password: &str) -> Result<()> {
     let Some(hash) = &config.app_lock.password_hash else {
         bail!(tr(key::SYNC_ERROR_SET_LOCK))
     };
-    ensure!(
-        app_lock::verify(password, hash)?,
-        tr(key::SYNC_ERROR_PASSWORD_INCORRECT)
-    );
+    ensure!(app_lock::verify(password, hash)?, PasswordError::Device);
     Ok(())
 }
 fn decode(key: &[u8; 32], ciphertext: &[u8]) -> Result<Snapshot> {

@@ -265,7 +265,6 @@ impl TextInput {
         cx.notify();
     }
 
-    #[cfg(test)]
     pub(super) fn validation_message(&self) -> Option<&rustterm::i18n::Message> {
         self.validation_error.as_ref()
     }
@@ -928,7 +927,7 @@ impl TextInput {
         .into_any_element()
     }
 
-    fn scroll_into_view(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+    fn scroll_into_view(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         if !std::mem::take(&mut self.scroll_on_focus) {
             return;
         }
@@ -951,7 +950,8 @@ impl TextInput {
         offset.y = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
         if offset != scroll.offset() {
             let scroll = scroll.clone();
-            window.on_next_frame(move |window, _| {
+            // Apply the measured offset after layout, even in an idle dialog.
+            window.defer(cx, move |window, _| {
                 scroll.set_offset(offset);
                 window.refresh();
             });
@@ -1153,10 +1153,10 @@ impl Render for TextInput {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        input.update(cx, |this, _| {
+                        input.update(cx, |this, cx| {
                             this.layout(bounds, window);
                             if this.validation_error.is_none() {
-                                this.scroll_into_view(bounds, window);
+                                this.scroll_into_view(bounds, window, cx);
                             }
                         });
                     },
@@ -1266,8 +1266,8 @@ impl Render for TextInput {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            error_input.update(cx, |this, _| {
-                                this.scroll_into_view(bounds, window);
+                            error_input.update(cx, |this, cx| {
+                                this.scroll_into_view(bounds, window, cx);
                             });
                         },
                         |_, _, _, _| {},

@@ -1,5 +1,7 @@
 use super::*;
-use rustterm::config_sync::{Preferences, Side};
+use rustterm::config_sync::{Preferences, Side, validate_remote};
+
+mod page;
 
 #[derive(Clone, Copy)]
 pub enum SyncAction {
@@ -8,21 +10,39 @@ pub enum SyncAction {
     Recovery,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncPage {
+    LockRequired,
+    SaveFirst,
+    Working,
+    Connect,
+    Connected,
+    Conflicts,
+}
+
+#[derive(Default)]
+enum Recovery {
+    #[default]
+    Closed,
+    Verify,
+    Ready(Secret),
+    Copied,
+}
+
 pub(crate) struct SyncForm {
     repository: Entity<TextInput>,
-    password: Entity<TextInput>,
+    pub(super) password: Entity<TextInput>,
     remote_secret: Entity<TextInput>,
     saved: Option<Preferences>,
     pub(crate) unlocked: bool,
     pub(crate) busy: bool,
+    configuring_lock: bool,
     pub(crate) feedback: Option<Message>,
     pub(crate) conflicts: Vec<String>,
     include_credentials: bool,
     include_keys: bool,
     restore: bool,
-    pub(crate) recovery: Option<Secret>,
-    copied: bool,
-    reveal: bool,
+    recovery: Recovery,
 }
 
 impl SyncForm {
@@ -34,14 +54,13 @@ impl SyncForm {
             saved: None,
             unlocked: false,
             busy: false,
+            configuring_lock: false,
             feedback: None,
             conflicts: Vec::new(),
             include_credentials: false,
             include_keys: false,
             restore: false,
-            recovery: None,
-            copied: false,
-            reveal: false,
+            recovery: Recovery::Closed,
         }
     }
 
@@ -59,7 +78,7 @@ impl SyncForm {
             field.set_read_only(prefs.is_some(), cx);
         });
         self.saved = prefs;
-        self.restore = false;
+        self.clear_secrets(cx);
     }
 
     pub(super) fn all_inputs(&self) -> [Entity<TextInput>; 3] {
@@ -70,12 +89,28 @@ impl SyncForm {
         ]
     }
 
+    fn scope_changed(&self) -> bool {
+        self.saved.as_ref().is_some_and(|prefs| {
+            self.include_keys != prefs.include_keys
+                || self.include_credentials != prefs.include_credentials
+        })
+    }
+
     pub(crate) fn needs_password(&self) -> bool {
-        !self.unlocked
-            || self.saved.as_ref().is_none_or(|p| {
-                self.include_keys != p.include_keys
-                    || self.include_credentials != p.include_credentials
-            })
+        !self.unlocked || self.saved.is_none() || self.scope_changed()
+    }
+
+    pub(super) fn reveal_restore_input(&mut self) -> &Entity<TextInput> {
+        self.restore = true;
+        &self.remote_secret
+    }
+
+    fn repository_error(&self, cx: &App) -> Option<anyhow::Error> {
+        let address = self.repository.read(cx).value().trim();
+        if address.is_empty() {
+            return None;
+        }
+        validate_remote(address).err()
     }
 
     pub(crate) fn request(&mut self, cx: &mut App) -> (Preferences, Secret, Secret) {
@@ -85,37 +120,47 @@ impl SyncForm {
             include_keys: self.include_keys,
         };
         let password = Secret::new(self.password.read(cx).value().to_owned());
-        let remote = Secret::new(self.remote_secret.read(cx).value().to_owned());
-        self.password.update(cx, |input, cx| input.clear(cx));
-        self.remote_secret.update(cx, |input, cx| input.clear(cx));
-        self.restore = false;
+        let remote = Secret::new(if self.restore {
+            self.remote_secret.read(cx).value().to_owned()
+        } else {
+            String::new()
+        });
+        self.clear_password_inputs(cx);
         (preferences, password, remote)
     }
 
     pub(crate) fn take_recovery_password(&mut self, cx: &mut App) -> Option<Secret> {
-        if !self.reveal || self.password.read(cx).value().is_empty() {
+        if !matches!(self.recovery, Recovery::Verify) || self.password.read(cx).value().is_empty() {
             return None;
         }
         let secret = Secret::new(self.password.read(cx).value().to_owned());
         self.password.update(cx, |input, cx| input.clear(cx));
-        self.reveal = false;
         Some(secret)
     }
 
+    pub(crate) fn recovery_verified(&mut self, key: Secret) {
+        if matches!(self.recovery, Recovery::Verify) {
+            self.recovery = Recovery::Ready(key);
+        }
+    }
+
     pub(crate) fn submit_action(&self) -> SyncAction {
-        if self.reveal && !self.needs_password() {
+        if matches!(self.recovery, Recovery::Verify) {
             SyncAction::Recovery
         } else {
             SyncAction::Run(None)
         }
     }
 
-    pub(crate) fn clear_secrets(&mut self, cx: &mut App) {
+    fn clear_password_inputs(&mut self, cx: &mut App) {
         self.password.update(cx, |input, cx| input.clear(cx));
         self.remote_secret.update(cx, |input, cx| input.clear(cx));
-        self.recovery = None;
-        self.copied = false;
-        self.reveal = false;
+    }
+
+    pub(crate) fn clear_secrets(&mut self, cx: &mut App) {
+        self.clear_password_inputs(cx);
+        self.restore = false;
+        self.recovery = Recovery::Closed;
     }
 }
 
@@ -124,236 +169,297 @@ impl SettingsForm {
         self.section == SettingsSection::Sync
     }
 
-    pub(super) fn sync_inputs(&self) -> Vec<Entity<TextInput>> {
-        if !self.lock.configured || self.sync.busy {
-            return Vec::new();
+    pub(crate) fn has_sync_edits(&self, cx: &App) -> bool {
+        if self.sync.busy {
+            return false;
         }
-        let mut inputs = vec![self.sync.repository.clone()];
-        if self.sync.needs_password() || self.sync.reveal {
-            inputs.push(self.sync.password.clone());
-            if self.sync.restore {
-                inputs.push(self.sync.remote_secret.clone());
+        if self.sync.saved.is_some() {
+            return self.sync.scope_changed();
+        }
+        self.sync.include_keys
+            || self.sync.include_credentials
+            || !self.sync.repository.read(cx).value().trim().is_empty()
+    }
+
+    pub(crate) fn continue_sync_after_save(&self, cx: &App) -> bool {
+        self.git_sync_selected()
+            || self.has_sync_edits(cx)
+            || (self.sync.configuring_lock && self.lock.enabled)
+    }
+
+    pub(crate) fn resume_sync(
+        &mut self,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.values.clone_from(settings);
+        self.initial.clone_from(settings);
+        self.fields.mark_saved(cx);
+        self.custom_palette = None;
+        self.sync.configuring_lock = false;
+        if !self.lock.configured {
+            self.sync.set_binding(None, cx);
+        }
+        self.select_section(SettingsSection::Sync, window, cx);
+    }
+
+    fn sync_state(&self, cx: &App) -> SyncPage {
+        if self.sync.busy {
+            SyncPage::Working
+        } else if self.is_dirty(cx) {
+            SyncPage::SaveFirst
+        } else if !self.lock.configured {
+            SyncPage::LockRequired
+        } else if self.sync.needs_password() {
+            SyncPage::Connect
+        } else if !self.sync.conflicts.is_empty() {
+            SyncPage::Conflicts
+        } else {
+            SyncPage::Connected
+        }
+    }
+
+    pub(super) fn sync_inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
+        let mut inputs = Vec::new();
+        match self.sync_state(cx) {
+            SyncPage::Connect => {
+                if self.sync.saved.is_none() {
+                    inputs.push(self.sync.repository.clone());
+                }
+                inputs.push(self.sync.password.clone());
+                if self.sync.restore {
+                    inputs.push(self.sync.remote_secret.clone());
+                }
             }
+            SyncPage::Connected if matches!(self.sync.recovery, Recovery::Verify) => {
+                inputs.push(self.sync.password.clone());
+            }
+            _ => {}
         }
         inputs
     }
 
     pub(crate) fn sync_ready(&self, cx: &App) -> bool {
-        self.lock.configured
-            && !self.sync.busy
-            && !self.is_dirty(cx)
-            && !self.sync.repository.read(cx).value().trim().is_empty()
-            && (!self.sync.needs_password() || !self.sync.password.read(cx).value().is_empty())
-            && (!self.sync.restore || !self.sync.remote_secret.read(cx).value().is_empty())
+        match self.sync_state(cx) {
+            SyncPage::Connected => matches!(self.sync.recovery, Recovery::Closed),
+            SyncPage::Connect => {
+                !self.sync.repository.read(cx).value().trim().is_empty()
+                    && self.sync.repository_error(cx).is_none()
+                    && !self.sync.password.read(cx).value().is_empty()
+                    && (!self.sync.restore || !self.sync.remote_secret.read(cx).value().is_empty())
+            }
+            _ => false,
+        }
     }
 
-    pub(super) fn sync_page(&self, cx: &Context<Self>) -> Div {
-        let mut page = column();
-        if !self.lock.configured {
-            return page.child(hint(i18n_key::SYNC_NEEDS_LOCK)).child(
-                div().child(
-                    ui::text_button(
-                        "sync-configure-lock",
-                        i18n_key::SYNC_CONFIGURE_LOCK,
-                        ui::ButtonStyle::Primary,
+    pub(crate) fn allows_sync(&self, action: SyncAction, cx: &App) -> bool {
+        if !self.git_sync_selected() {
+            return false;
+        }
+        match action {
+            SyncAction::Run(None) => self.sync_ready(cx),
+            SyncAction::Run(Some(_)) => self.sync_state(cx) == SyncPage::Conflicts,
+            SyncAction::Recovery => {
+                self.sync_state(cx) == SyncPage::Connected
+                    && matches!(self.sync.recovery, Recovery::Verify)
+                    && !self.sync.password.read(cx).value().is_empty()
+            }
+            SyncAction::Disconnect => {
+                self.sync.saved.is_some()
+                    && matches!(
+                        self.sync_state(cx),
+                        SyncPage::Connected | SyncPage::Connect | SyncPage::Conflicts
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.select_section(SettingsSection::Security, window, cx)
-                    })),
-                ),
-            );
-        }
-        let sync = &self.sync;
-        page = page
-            .child(section_heading(i18n_key::SYNC_REPOSITORY))
-            .child(div().child(sync.repository.clone()))
-            .child(hint(i18n_key::SYNC_REPOSITORY_HELP))
-            .child(
-                toggle(
-                    "sync-credentials",
-                    i18n_key::SYNC_SAVED_SECRETS,
-                    Some(i18n_key::SYNC_SAVED_SECRETS_HELP),
-                    sync.include_credentials,
-                )
-                .when(!sync.busy, |row| {
-                    row.on_click(cx.listener(|this, _, _, cx| {
-                        this.sync.include_credentials = !this.sync.include_credentials;
-                        cx.notify();
-                    }))
-                }),
-            )
-            .child(
-                toggle(
-                    "sync-keys",
-                    i18n_key::SYNC_MANAGED_KEYS,
-                    Some(i18n_key::SYNC_MANAGED_KEYS_HELP),
-                    sync.include_keys,
-                )
-                .when(!sync.busy, |row| {
-                    row.on_click(cx.listener(|this, _, _, cx| {
-                        this.sync.include_keys = !this.sync.include_keys;
-                        cx.notify();
-                    }))
-                }),
-            );
-        if sync.needs_password() {
-            page = page
-                .child(section_heading(i18n_key::SYNC_PASSPHRASE))
-                .child(div().child(sync.password.clone()))
-                .child(
-                    div().child(
-                        ui::choice_button(
-                            "sync-restore",
-                            i18n_key::SYNC_RECOVERY_OPTIONAL,
-                            sync.restore,
-                            !sync.busy,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync.restore = !this.sync.restore;
-                            if !this.sync.restore {
-                                this.sync
-                                    .remote_secret
-                                    .update(cx, |input, cx| input.clear(cx));
-                            }
-                            cx.notify();
-                        })),
-                    ),
-                );
-            if sync.restore {
-                page = page.child(div().child(sync.remote_secret.clone()));
             }
         }
-        let ready = self.sync_ready(cx);
-        if sync.busy {
-            page = page.child(hint(i18n_key::SYNC_BUSY));
-        } else if self.is_dirty(cx) {
-            page = page.child(hint(i18n_key::SYNC_SAVE_DRAFT));
-        } else if let Some(feedback) = &sync.feedback {
-            page = page.child(div().text_size(px(12.)).child(feedback.render()));
-        }
-        let mut actions = div().mt_2().flex().flex_wrap().gap_2();
-        if sync.conflicts.is_empty() {
-            let label = if sync.saved.is_some() {
-                i18n_key::SYNC_NOW
-            } else {
-                i18n_key::SYNC_CONNECT
-            };
-            actions = actions.child(
-                ui::text_button_enabled("run-sync", label, ui::ButtonStyle::Primary, ready)
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(SettingsAction::Sync(SyncAction::Run(None)))
-                    })),
-            );
-        } else {
-            page = page
-                .child(section_heading(i18n_key::SYNC_CONFLICTS))
-                .children(
-                    sync.conflicts
-                        .iter()
-                        .map(|path| div().text_size(px(12.)).child(path.clone())),
-                );
-            for (label, side) in [
-                (i18n_key::SYNC_LOCAL, Side::Local),
-                (i18n_key::SYNC_REMOTE, Side::Remote),
-            ] {
-                actions = actions.child(
-                    ui::text_button_enabled(label, label, ui::ButtonStyle::Neutral, ready)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(SettingsAction::Sync(SyncAction::Run(Some(side))))
-                        })),
-                );
-            }
-        }
-        if sync.saved.is_some() {
-            actions =
-                actions.child(
-                    ui::text_button_enabled(
-                        "disconnect-sync",
-                        i18n_key::SYNC_DISCONNECT,
-                        ui::ButtonStyle::Neutral,
-                        !sync.busy,
-                    )
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(SettingsAction::Sync(SyncAction::Disconnect))
-                    })),
-                );
-        }
-        page = page.child(actions);
-        if sync.recovery.is_some() {
-            page = page
-                .child(section_heading(i18n_key::SYNC_RECOVERY))
-                .child(hint(i18n_key::SYNC_RECOVERY_HELP))
-                .child(
-                    div().child(
-                        ui::text_button(
-                            "copy-sync-recovery",
-                            if sync.copied {
-                                i18n_key::SYNC_RECOVERY_COPIED
-                            } else {
-                                i18n_key::SYNC_COPY_RECOVERY
-                            },
-                            ui::ButtonStyle::Neutral,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(key) = &this.sync.recovery {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    key.expose().to_owned(),
-                                ));
-                                this.sync.copied = true;
-                                cx.notify();
-                            }
-                        })),
-                    ),
-                );
-        }
-        if sync.saved.is_some() {
-            if sync.recovery.is_none() && !sync.needs_password() {
-                page = page.child(section_heading(i18n_key::SYNC_RECOVERY));
-                if sync.reveal {
-                    page = page
-                        .child(hint(i18n_key::SYNC_RECOVERY_AUTH))
-                        .child(div().child(sync.password.clone()))
-                        .child(
-                            div().child(
-                                ui::text_button_enabled(
-                                    "unlock-sync-recovery",
-                                    i18n_key::SYNC_UNLOCK_RECOVERY,
-                                    ui::ButtonStyle::Neutral,
-                                    !sync.busy && !sync.password.read(cx).value().is_empty(),
-                                )
-                                .on_click(cx.listener(
-                                    |_, _, _, cx| {
-                                        cx.emit(SettingsAction::Sync(SyncAction::Recovery))
-                                    },
-                                )),
-                            ),
-                        );
-                } else {
-                    page = page.child(
-                        div().child(
-                            ui::text_button_enabled(
-                                "get-sync-recovery",
-                                i18n_key::SYNC_UNLOCK_RECOVERY,
-                                ui::ButtonStyle::Neutral,
-                                !sync.busy,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sync.reveal = true;
-                                cx.notify();
-                            })),
-                        ),
-                    );
-                }
-            }
-            page = page.child(hint(i18n_key::SYNC_PASSWORD_HISTORY));
-        }
-        page
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sync_page(
+        app: &mut gpui::TestAppContext,
+        linked: bool,
+    ) -> (Entity<SettingsForm>, &mut gpui::VisualTestContext) {
+        app.add_window_view(|window, cx| {
+            let settings = Settings {
+                check_updates: false,
+                ..Settings::default()
+            };
+            let lock = AppLockConfig {
+                password_hash: Some("configured".into()),
+                ..Default::default()
+            };
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            let mut form = SettingsForm::new(&settings, &lock, updates, cx);
+            form.select_section(SettingsSection::Sync, window, cx);
+            if linked {
+                form.sync.set_binding(
+                    Some(Preferences {
+                        repository: "https://example.invalid/personal.git".into(),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                form.sync.unlocked = true;
+            }
+            form
+        })
+    }
+
+    #[gpui::test]
+    fn invalid_repositories_do_not_consume_the_password_or_start_sync(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = sync_page(app, false);
+        form.update_in(cx, |form, _, cx| {
+            form.sync
+                .repository
+                .update(cx, |field, cx| field.set_value("not a remote", cx));
+            form.sync
+                .password
+                .update(cx, |field, cx| field.set_value("example", cx));
+            assert!(!form.sync_ready(cx));
+            assert_eq!(form.sync.password.read(cx).value(), "example");
+            form.sync.repository.update(cx, |field, cx| {
+                field.set_value("git@example.invalid:personal.git", cx)
+            });
+            assert!(form.sync_ready(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn conflict_resolution_and_recovery_do_not_share_the_normal_sync_action(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = sync_page(app, true);
+        form.update_in(cx, |form, _, cx| {
+            form.sync.conflicts.push("Terminal".into());
+            cx.notify();
+        });
+        cx.update(|_, cx| {
+            assert!(!form.read(cx).allows_sync(SyncAction::Run(None), cx));
+            assert!(
+                form.read(cx)
+                    .allows_sync(SyncAction::Run(Some(Side::Local)), cx)
+            );
+            assert!(
+                form.read(cx)
+                    .allows_sync(SyncAction::Run(Some(Side::Remote)), cx)
+            );
+        });
+        assert!(cx.debug_bounds("sync-conflict-options").is_some());
+        form.update_in(cx, |form, _, cx| {
+            form.sync.conflicts.clear();
+            cx.notify();
+        });
+        let expand = cx.debug_bounds("sync-recovery-toggle").unwrap();
+        cx.simulate_click(expand.center(), Default::default());
+        form.update_in(cx, |form, window, cx| {
+            assert!(matches!(form.sync.submit_action(), SyncAction::Recovery));
+            assert!(!form.sync_ready(cx));
+            form.sync
+                .password
+                .update(cx, |field, cx| field.set_value("example", cx));
+            form.select_section(SettingsSection::Terminal, window, cx);
+            form.select_section(SettingsSection::Sync, window, cx);
+            assert!(form.sync.password.read(cx).value().is_empty());
+            assert!(form.inputs(cx).is_empty());
+            assert!(form.sync_ready(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_rejected_backup_opens_the_recovery_input_and_focuses_it(app: &mut gpui::TestAppContext) {
+        let (form, cx) = sync_page(app, false);
+        form.update_in(cx, |form, window, cx| {
+            assert_eq!(form.inputs(cx).len(), 2);
+            assert!(form.reveal_field(
+                i18n_key::SYNC_REMOTE_SECRET,
+                i18n_key::SYNC_ERROR_BACKUP_PASSWORD.into(),
+                window,
+                cx,
+            ));
+            assert_eq!(form.inputs(cx).last(), Some(&form.sync.remote_secret));
+            assert!(
+                form.sync
+                    .remote_secret
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            );
+            assert!(!form.sync_ready(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_recovery_key_can_only_be_copied_once_per_verification(app: &mut gpui::TestAppContext) {
+        let (form, cx) = sync_page(app, true);
+        let toggle = cx.debug_bounds("sync-recovery-toggle").unwrap();
+        cx.simulate_click(toggle.center(), Default::default());
+        form.update_in(cx, |form, _, cx| {
+            assert!(!form.allows_sync(SyncAction::Recovery, cx));
+            form.sync
+                .recovery_verified(Secret::new("test recovery key".into()));
+            cx.notify();
+        });
+        let copy = cx.debug_bounds("copy-sync-recovery").unwrap();
+        cx.simulate_click(copy.center(), Default::default());
+        cx.update(|_, cx| {
+            let form = form.read(cx);
+            assert!(matches!(form.sync.recovery, Recovery::Copied));
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("test recovery key")
+            );
+        });
+        for _ in 0..2 {
+            cx.simulate_click(toggle.center(), Default::default());
+        }
+        cx.update(|_, cx| {
+            assert!(matches!(form.read(cx).sync.recovery, Recovery::Verify));
+        });
+    }
+
+    #[gpui::test]
+    fn a_connected_repository_has_no_editable_inputs_until_authentication_is_needed(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = sync_page(app, true);
+        cx.update(|_, cx| {
+            assert!(form.read(cx).inputs(cx).is_empty());
+            assert!(form.read(cx).sync_ready(cx));
+        });
+        let toggle = cx.debug_bounds("sync-credentials").unwrap();
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.update(|_, cx| {
+            let form = form.read(cx);
+            assert_eq!(form.inputs(cx), std::slice::from_ref(&form.sync.password));
+            assert!(!form.sync_ready(cx));
+            assert!(!form.is_dirty(cx));
+            assert!(form.has_sync_edits(cx));
+            assert!(form.sync.include_credentials && !form.sync.include_keys);
+        });
+        let keys = cx.debug_bounds("sync-keys").unwrap();
+        cx.simulate_click(keys.center(), Default::default());
+        cx.update(|_, cx| {
+            let sync = &form.read(cx).sync;
+            assert!(sync.include_credentials && sync.include_keys);
+        });
+        let cancel = cx.debug_bounds("reset-sync-options").unwrap();
+        cx.simulate_click(cancel.center(), Default::default());
+        cx.update(|_, cx| {
+            let form = form.read(cx);
+            assert!(!form.has_sync_edits(cx));
+            assert!(form.sync_ready(cx));
+            assert!(!form.sync.include_credentials && !form.sync.include_keys);
+        });
+    }
 
     #[gpui::test]
     fn restoring_on_a_new_device_keeps_local_and_remote_passwords_separate(
@@ -398,9 +504,9 @@ mod tests {
                 assert!(form.sync_ready(cx));
                 form.sync.include_keys = true;
                 assert!(!form.sync_ready(cx));
-                form.sync.recovery = Some(Secret::new("test recovery secret".into()));
+                form.sync.recovery = Recovery::Ready(Secret::new("test recovery secret".into()));
                 form.clear_lock_secrets(cx);
-                assert!(form.sync.recovery.is_none());
+                assert!(matches!(form.sync.recovery, Recovery::Closed));
             });
         });
     }

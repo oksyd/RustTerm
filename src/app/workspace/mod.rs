@@ -120,6 +120,7 @@ enum DragTarget {
 #[derive(Clone, Copy)]
 enum LeaveAction {
     CloseModal,
+    ContinueSync,
     Exit,
 }
 

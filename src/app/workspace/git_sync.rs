@@ -6,7 +6,7 @@ use rustterm::{
         AppConfig, Secret,
         sync::{rebase_local_edits, same_portable_config},
     },
-    config_sync::{Preferences, Preparation, Session, Side},
+    config_sync::{PasswordError, Preferences, Preparation, Session, Side},
     i18n::{Message, messages as key},
 };
 use std::time::Duration;
@@ -183,37 +183,39 @@ impl Workspace {
             }
             return;
         }
-        if form.read(cx).is_dirty(cx) {
+        if !form.read(cx).allows_sync(action, cx) {
             return;
         }
-        if matches!(action, SyncAction::Recovery) {
-            self.reveal_sync_recovery(&form, cx);
-            return;
-        }
-        if matches!(action, SyncAction::Disconnect) {
-            if let Err(err) = Preferences::disconnect(&self.paths) {
-                self.git_sync.feedback = Some(Message::from_error(err));
-            } else {
-                self.lock_git_sync();
-                self.git_sync.feedback = Some(key::SYNC_DISCONNECTED.into());
-                form.update(cx, |form, cx| {
-                    form.sync.clear_secrets(cx);
-                    form.sync.set_binding(None, cx);
-                });
+        match action {
+            SyncAction::Recovery => self.reveal_sync_recovery(&form, window, cx),
+            SyncAction::Disconnect => {
+                if let Err(err) = Preferences::disconnect(&self.paths) {
+                    self.git_sync.feedback = Some(Message::from_error(err));
+                } else {
+                    self.lock_git_sync();
+                    self.git_sync.feedback = Some(key::SYNC_DISCONNECTED.into());
+                    form.update(cx, |form, cx| form.sync.set_binding(None, cx));
+                }
+                self.update_sync_form(cx);
             }
-            self.update_sync_form(cx);
+            SyncAction::Run(None) if form.read(cx).sync.needs_password() => {
+                self.connect_git_sync(&form, window, cx);
+            }
+            SyncAction::Run(side) => self.prepare_git_sync(side, true, window, cx),
+        }
+    }
+
+    fn connect_git_sync(
+        &mut self,
+        form: &Entity<SettingsForm>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_change_lock_settings(cx) {
             return;
         }
-        let SyncAction::Run(side) = action else {
-            return;
-        };
-        if !form.read(cx).sync_ready(cx) {
-            return;
-        }
-        if !form.read(cx).sync.needs_password() {
-            self.prepare_git_sync(side, true, window, cx);
-            return;
-        }
+        let modal_generation = self.modal_generation;
+        self.modal_error = None;
         let (prefs, password, origin) = form.update(cx, |form, cx| form.sync.request(cx));
         self.git_sync.busy = true;
         self.git_sync.feedback = None;
@@ -238,8 +240,6 @@ impl Workspace {
                             form.update(cx, |form, cx| {
                                 form.sync
                                     .set_binding(Some(session.preferences().clone()), cx);
-                                form.sync.recovery =
-                                    Some(Secret::new(session.recovery_key().to_string()));
                             });
                         }
                         this.git_sync.session = Some(session);
@@ -249,7 +249,15 @@ impl Workspace {
                             this.prepare_git_sync(None, true, window, cx);
                         }
                     }
-                    Err(err) => this.git_sync.feedback = Some(Message::from_error(err)),
+                    Err(err) => match err.downcast::<PasswordError>() {
+                        Ok(reason) => {
+                            // The form needs its editable inputs back before moving focus.
+                            this.update_sync_form(cx);
+                            this.sync_password_error(modal_generation, reason, window, cx);
+                            return;
+                        }
+                        Err(err) => this.git_sync.feedback = Some(Message::from_error(err)),
+                    },
                 }
                 this.update_sync_form(cx);
             });
@@ -257,7 +265,44 @@ impl Workspace {
         .detach();
     }
 
-    fn reveal_sync_recovery(&mut self, form: &Entity<SettingsForm>, cx: &mut Context<Self>) {
+    fn sync_password_error(
+        &mut self,
+        modal_generation: usize,
+        reason: PasswordError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match reason {
+            PasswordError::Device => self.reject_lock_change(
+                modal_generation,
+                super::locking::LockChangeError::IncorrectPassword,
+                key::SYNC_PASSPHRASE,
+                window,
+                cx,
+            ),
+            PasswordError::Backup => {
+                if modal_generation == self.modal_generation
+                    && let Some(Modal::Settings(form)) = &self.modal
+                {
+                    form.update(cx, |form, cx| {
+                        form.reveal_field(
+                            key::SYNC_REMOTE_SECRET,
+                            key::SYNC_ERROR_BACKUP_PASSWORD.into(),
+                            window,
+                            cx,
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    fn reveal_sync_recovery(
+        &mut self,
+        form: &Entity<SettingsForm>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.git_sync.session.clone() else {
             return;
         };
@@ -278,10 +323,11 @@ impl Workspace {
             .background_executor()
             .spawn(async move { rustterm::app_lock::verify(password.expose(), &hash) });
         self.update_sync_form(cx);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let verified = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.git_sync.busy = false;
+                this.update_sync_form(cx);
                 if generation == this.git_sync.generation && !this.lock_screen.locked {
                     match verified {
                         Ok(true) => {
@@ -289,14 +335,17 @@ impl Workspace {
                                 && let Some(Modal::Settings(form)) = &this.modal
                             {
                                 form.update(cx, |form, _| {
-                                    form.sync.recovery =
-                                        Some(Secret::new(session.recovery_key().to_string()));
+                                    form.sync.recovery_verified(Secret::new(
+                                        session.recovery_key().to_string(),
+                                    ));
                                 });
                             }
                         }
-                        Ok(false) => this.reject_lock_change(
+                        Ok(false) => this.sync_password_error(
                             modal_generation,
-                            super::locking::LockChangeError::IncorrectPassword,
+                            PasswordError::Device,
+                            window,
+                            cx,
                         ),
                         Err(err) => {
                             if modal_generation == this.modal_generation {
@@ -305,7 +354,6 @@ impl Workspace {
                         }
                     }
                 }
-                this.update_sync_form(cx);
             });
         })
         .detach();
@@ -441,14 +489,12 @@ impl Workspace {
                                 && let Some(Modal::Settings(form)) = &this.modal
                             {
                                 form.update(cx, |form, cx| {
-                                    let recovery = form.sync.recovery.take();
                                     *form = SettingsForm::new(
                                         &this.config.settings,
                                         &this.config.app_lock,
                                         this.updates.clone(),
                                         cx,
                                     );
-                                    form.sync.recovery = recovery;
                                     form.sync.set_binding(
                                         this.git_sync
                                             .session

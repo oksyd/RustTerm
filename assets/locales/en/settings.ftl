@@ -1,3 +1,9 @@
+settings-font-size-range = Use 8 to 40 px.
+settings-line-height-range = Use a multiplier from 1 to 3.
+settings-history-lines-range = Use 0 to 1,000,000 lines.
+settings-pane-history-range = Use 1 KiB to 8 GiB per pane.
+settings-global-history-range = Use at most 64 GiB.
+
 settings-ask-before-pasting-multiple-lines-into-a-terminal = Ask before pasting multiple lines into a terminal.
 
 settings-background = Background
@@ -69,6 +75,7 @@ settings-palette-solarized = Solarized Light
 settings-palette-gruvbox = Gruvbox Dark
 settings-palette-nord = Nord
 settings-palette-custom = Saved custom palette
+settings-palette-draft = Custom draft
 
 settings-the-new-passwords-do-not-match = The new passwords do not match.
 
@@ -114,7 +121,7 @@ settings-shortcut-clear = Clear shortcut
 settings-shortcut-default = Restore default
 settings-shortcut-hint = Select a shortcut and press the new keys. Press Esc to cancel.
 settings-shortcut-unsupported = Press a modified key or a function key.
-settings-shortcut-conflict = { $shortcut } is assigned to “{ $action }”.
+settings-shortcut-conflict = Shortcut in use. Replacing it will change both bindings.
 settings-shortcut-fixed = { $shortcut } is reserved for “{ $action }”.
 settings-shortcut-replace = Replace binding
 settings-shortcut-invalid = The keyboard shortcuts contain a duplicate or reserved binding.

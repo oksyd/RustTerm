@@ -184,7 +184,6 @@ connections-file-transfer-is-using-the-terminal-channel-finish-or-cancel = 文�
 
 connections-font-family = 字体名称
 
-connections-font-size-must-be-8-to-40-and-line-height = 字号必须在 8..40，行高倍率必须在 1..3
 
 connections-general = 通用
 
@@ -214,7 +213,6 @@ connections-invalid-connection-test-settings = 连接测试设置无效
 
 connections-invalid-credential-reference = 凭证引用无效
 
-connections-invalid-history-line-limit-or-memory-budget = 历史行数或内存预算无效
 
 connections-invalid-hostname-use-the-ascii-form-of-internationalized-domain-names = 主机名无效；国际化域名请使用 ASCII 编码，端口单独填写
 

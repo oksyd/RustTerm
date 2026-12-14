@@ -56,6 +56,9 @@ fn a_late_lock_password_failure_does_not_reach_a_reopened_dialog(app: &mut TestA
         ws.reject_lock_change(
             generation,
             super::super::locking::LockChangeError::IncorrectPassword,
+            i18n_key::SETTINGS_CURRENT_LOCK_PASSWORD,
+            window,
+            cx,
         );
         assert!(ws.modal_error.is_none());
     });
@@ -84,6 +87,257 @@ fn group_validation_stays_in_the_editor(app: &mut TestAppContext) {
     });
     assert!(cx.debug_bounds("modal-error").is_some());
     cx.update(|_, cx| assert!(workspace.read(cx).error.is_none()));
+}
+
+#[gpui::test]
+fn closing_a_pending_repository_draft_does_not_silently_discard_or_connect(
+    app: &mut TestAppContext,
+) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let repository = workspace.update_in(cx, |ws, window, cx| {
+        ws.config.app_lock.password_hash = Some("configured".into());
+        ws.open_settings(SettingsSection::Sync, window, cx);
+        let repository = ws.modal_inputs(cx)[0].clone();
+        repository.update(cx, |field, cx| {
+            field.set_value("git@example.invalid:personal.git", cx)
+        });
+        repository
+    });
+    workspace.update_in(cx, |ws, window, cx| {
+        ws.request_leave_modal(LeaveAction::CloseModal, window, cx);
+    });
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_KEEP_EDITING));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            repository.read(cx).value(),
+            "git@example.invalid:personal.git"
+        );
+        assert!(!workspace.read(cx).modal_submit_enabled(cx));
+        assert!(workspace.read(cx).git_sync.session.is_none());
+    });
+    workspace.update_in(cx, |ws, window, cx| {
+        ws.request_leave_modal(LeaveAction::CloseModal, window, cx);
+    });
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_DISCARD_CHANGES));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(workspace.read(cx).modal.is_none());
+        assert!(workspace.read(cx).git_sync.session.is_none());
+    });
+}
+
+#[gpui::test]
+fn an_incorrect_current_password_returns_to_its_input(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    workspace.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.app_lock.password_hash =
+            Some(rustterm::app_lock::create("example password").unwrap());
+        ws.open_settings(SettingsSection::Security, window, cx);
+    });
+    let toggle = cx.debug_bounds("enable-app-lock").unwrap();
+    cx.simulate_click(toggle.center(), Default::default());
+    cx.simulate_input("wrong password");
+    let current = workspace.update_in(cx, |ws, window, cx| {
+        let input = ws.modal_inputs(cx)[0].clone();
+        ws.save_modal(window, cx);
+        input
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(workspace.read(cx).config.app_lock.password_hash.is_some());
+        assert!(workspace.read(cx).modal_error.is_none());
+        assert!(current.read(cx).focus_handle().is_focused(window));
+        assert_eq!(
+            current.read(cx).validation_message(),
+            Some(&i18n_key::SETTINGS_INCORRECT_LOCK_PASSWORD.into())
+        );
+    });
+}
+
+#[gpui::test]
+fn sync_rejects_a_wrong_device_password_in_place_and_keeps_the_repository(
+    app: &mut TestAppContext,
+) {
+    let (directory, workspace, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(1080.), px(840.)));
+    let address = directory.path().join("repository").display().to_string();
+    let (repository, password) = workspace.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.app_lock.password_hash =
+            Some(rustterm::app_lock::create("example password").unwrap());
+        ws.paths.save_config(&ws.config).unwrap();
+        ws.open_settings(SettingsSection::Sync, window, cx);
+        let inputs = ws.modal_inputs(cx);
+        (inputs[0].clone(), inputs[1].clone())
+    });
+    let input = cx.debug_bounds("sync-address-input").unwrap();
+    cx.simulate_click(input.center(), Modifiers::default());
+    cx.simulate_input(&address);
+    cx.update(|_, cx| assert_eq!(repository.read(cx).value(), address));
+    let input = cx.debug_bounds("sync-password-input").unwrap();
+    cx.simulate_click(input.center(), Modifiers::default());
+    cx.simulate_input("wrong password");
+    cx.update(|_, cx| assert_eq!(password.read(cx).value(), "wrong password"));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert!(!ws.git_sync.busy);
+        assert!(ws.git_sync.session.is_none());
+        assert_eq!(repository.read(cx).value(), address);
+        assert!(ws.modal_error.is_none());
+        assert!(password.read(cx).value().is_empty());
+        assert_eq!(
+            password.read(cx).validation_message(),
+            Some(&i18n_key::SETTINGS_INCORRECT_LOCK_PASSWORD.into())
+        );
+        assert!(password.read(cx).focus_handle().is_focused(window));
+    });
+    cx.simulate_input("retry");
+    cx.update(|_, cx| assert!(password.read(cx).validation_message().is_none()));
+}
+
+#[gpui::test]
+fn setting_up_a_lock_from_sync_returns_to_an_empty_repository_form(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    workspace.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Sync, window, cx);
+    });
+    let setup = cx.debug_bounds("sync-configure-lock").unwrap();
+    cx.simulate_click(setup.center(), Modifiers::default());
+    cx.simulate_input("example password");
+    let confirm = workspace.update_in(cx, |ws, window, cx| {
+        let inputs = ws.modal_inputs(cx);
+        assert_eq!(inputs[0].read(cx).value(), "example password");
+        ws.save_modal(window, cx);
+        inputs[1].clone()
+    });
+    cx.update(|window, cx| {
+        assert!(confirm.read(cx).focus_handle().is_focused(window));
+        assert_eq!(
+            confirm.read(cx).validation_message(),
+            Some(&i18n_key::SETTINGS_THE_NEW_PASSWORDS_DO_NOT_MATCH.into())
+        );
+    });
+    cx.simulate_input("example password");
+    workspace.update_in(cx, |ws, window, cx| ws.save_modal(window, cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.config.app_lock.password_hash.is_some());
+        assert!(!ws.modal_dirty(cx));
+        assert!(
+            matches!(&ws.modal, Some(Modal::Settings(form)) if form.read(cx).git_sync_selected())
+        );
+        let inputs = ws.modal_inputs(cx);
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs.iter().all(|field| field.read(cx).value().is_empty()));
+        assert!(ws.git_sync.session.is_none());
+    });
+}
+
+#[gpui::test]
+fn saving_preferences_from_sync_returns_to_the_sync_page(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    workspace.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::General, window, cx);
+    });
+    let restore = cx.debug_bounds("restore-workspace").unwrap();
+    cx.simulate_click(restore.center(), Modifiers::default());
+    workspace.update_in(cx, |ws, window, cx| {
+        assert!(ws.modal_dirty(cx));
+        ws.open_settings(SettingsSection::Sync, window, cx);
+        ws.save_modal(window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(!ws.config.settings.restore_workspace);
+        assert!(!ws.modal_dirty(cx));
+        assert!(
+            matches!(&ws.modal, Some(Modal::Settings(form)) if form.read(cx).git_sync_selected())
+        );
+        assert!(ws.git_sync.session.is_none());
+    });
+}
+
+#[gpui::test]
+fn settings_footer_tracks_edits_and_keeps_save_retries_available(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    workspace.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Appearance, window, cx);
+    });
+    let dialog = cx.debug_bounds("settings-dialog").unwrap();
+    let close = cx.debug_bounds("settings-cancel").unwrap();
+    assert!(dialog.right() - close.right() < px(30.));
+    let original = cx.update(|_, cx| {
+        workspace.read(cx).modal_inputs(cx)[0]
+            .read(cx)
+            .value()
+            .to_owned()
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Example Mono");
+    cx.run_until_parked();
+    let cancel = cx.debug_bounds("settings-cancel").unwrap();
+    assert!(cancel.right() < close.left());
+    assert!(cx.debug_bounds("dirty-connections-appearance").is_some());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(&original);
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("settings-cancel"), Some(close));
+    workspace.update_in(cx, |ws, _, cx| {
+        ws.save_failed = true;
+        cx.notify();
+    });
+    assert!(cx.debug_bounds("settings-cancel").unwrap().right() < close.left());
+}
+
+#[gpui::test]
+fn saving_from_another_page_reveals_and_focuses_the_invalid_setting(app: &mut TestAppContext) {
+    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(740.), px(520.)));
+    let budget = workspace.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Terminal, window, cx);
+        let budget = ws.modal_inputs(cx).last().unwrap().clone();
+        budget.update(cx, |input, cx| input.set_value("1", cx));
+        ws.open_settings(SettingsSection::Updates, window, cx);
+        budget
+    });
+    workspace.update_in(cx, |ws, window, cx| ws.save_modal(window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("modal-error").is_none());
+    let error = cx.debug_bounds("input-validation-error").unwrap();
+    let previous_height = cx.update(|window, cx| {
+        let Some(Modal::Settings(form)) = &workspace.read(cx).modal else {
+            panic!("the settings draft must remain open");
+        };
+        let scroll = form.read(cx).scroll_handle();
+        let page = scroll.bounds();
+        assert!(budget.read(cx).focus_handle().is_focused(window));
+        assert!(error.top() >= page.top() && error.bottom() <= page.bottom());
+        scroll.max_offset().height
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("512");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let Some(Modal::Settings(form)) = &workspace.read(cx).modal else {
+            panic!("correcting the budget must not close settings");
+        };
+        assert_eq!(budget.read(cx).value(), "512");
+        assert!(budget.read(cx).validation_message().is_none());
+        assert!(form.read(cx).scroll_handle().max_offset().height < previous_height);
+        assert!(!workspace.read(cx).modal_dirty(cx));
+    });
 }
 
 #[gpui::test]

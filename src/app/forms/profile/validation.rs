@@ -1,6 +1,6 @@
 use super::local::{StartupError, StartupField};
 use super::{ProfileForm, ProfileKind};
-use crate::app::forms::FieldError;
+use crate::app::forms::validation_details;
 use gpui::{Context, Window};
 use rustterm::i18n::messages as i18n_key;
 
@@ -37,13 +37,7 @@ impl ProfileForm {
                 return true;
             }
         }
-        let (field, message) = if let Some(error) = error.downcast_ref::<FieldError>() {
-            (error.field, error.message.clone())
-        } else if let Some(rustterm::config::ConfigError::FieldValidation { field, message }) =
-            error.downcast_ref::<rustterm::config::ConfigError>()
-        {
-            (*field, message.clone())
-        } else {
+        let Some((field, message)) = validation_details(error) else {
             return false;
         };
         let input = if field == i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE {

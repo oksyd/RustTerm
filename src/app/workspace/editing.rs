@@ -218,7 +218,9 @@ impl Workspace {
     pub(super) fn modal_dirty(&self, cx: &App) -> bool {
         match &self.modal {
             Some(Modal::Profile(form)) => form.read(cx).is_dirty(cx),
-            Some(Modal::Settings(form)) => form.read(cx).is_dirty(cx),
+            Some(Modal::Settings(form)) => {
+                form.read(cx).is_dirty(cx) || form.read(cx).has_sync_edits(cx)
+            }
             Some(Modal::Group { fields, .. }) => fields.is_dirty(cx),
             _ => false,
         }
@@ -427,15 +429,34 @@ impl Workspace {
             return;
         };
         let generation = self.modal_generation;
+        let sync_pending =
+            matches!(&self.modal, Some(Modal::Settings(form)) if form.read(cx).has_sync_edits(cx));
+        let only_sync = sync_pending
+            && matches!(&self.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx));
+        let mut choices = vec![
+            tr(i18n_key::WORKSPACE_KEEP_EDITING),
+            tr(i18n_key::WORKSPACE_DISCARD_CHANGES),
+        ];
+        if !only_sync {
+            choices.push(tr(if sync_pending {
+                i18n_key::SYNC_SAVE_AND_CONTINUE
+            } else {
+                i18n_key::COMMON_SAVE
+            }));
+        }
         let response = window.prompt(
             PromptLevel::Warning,
-            tr(i18n_key::WORKSPACE_SAVE_YOUR_CHANGES),
-            Some(tr(i18n_key::WORKSPACE_THIS_FORM_CONTAINS_UNSAVED_CHANGES)),
-            &[
-                tr(i18n_key::WORKSPACE_KEEP_EDITING),
-                tr(i18n_key::WORKSPACE_DISCARD_CHANGES),
-                tr(i18n_key::COMMON_SAVE),
-            ],
+            tr(if only_sync {
+                i18n_key::SYNC_DISCARD_TITLE
+            } else {
+                i18n_key::WORKSPACE_SAVE_YOUR_CHANGES
+            }),
+            Some(tr(if sync_pending {
+                i18n_key::SYNC_DISCARD_DETAIL
+            } else {
+                i18n_key::WORKSPACE_THIS_FORM_CONTAINS_UNSAVED_CHANGES
+            })),
+            &choices,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -449,7 +470,15 @@ impl Workspace {
                     }
                     match response {
                         Ok(1) => this.finish_leaving_modal(action, window, cx),
-                        Ok(2) => this.save_modal_then(action, window, cx),
+                        Ok(2) if !only_sync => this.save_modal_then(
+                            if sync_pending {
+                                LeaveAction::ContinueSync
+                            } else {
+                                action
+                            },
+                            window,
+                            cx,
+                        ),
                         _ => {
                             if let Some(input) = this.modal_inputs(cx).first() {
                                 input.read(cx).focus(window);
@@ -468,6 +497,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, LeaveAction::ContinueSync)
+            && !self.lock_screen.locked
+            && let Some(Modal::Settings(form)) = &self.modal
+        {
+            self.modal_error = None;
+            form.update(cx, |form, cx| {
+                form.resume_sync(&self.config.settings, window, cx)
+            });
+            return;
+        }
         self.dismiss_modal(cx);
         self.restore_popup_focus(window, cx);
         if matches!(action, LeaveAction::Exit) {
@@ -524,7 +563,13 @@ impl Workspace {
         {
             return;
         }
-        self.save_modal_then(LeaveAction::CloseModal, window, cx);
+        let action = match &self.modal {
+            Some(Modal::Settings(form)) if form.read(cx).continue_sync_after_save(cx) => {
+                LeaveAction::ContinueSync
+            }
+            _ => LeaveAction::CloseModal,
+        };
+        self.save_modal_then(action, window, cx);
     }
     fn save_modal_then(
         &mut self,
@@ -558,19 +603,16 @@ impl Workspace {
         let (lock_change, credential_change) = match changes {
             Ok(change) => change,
             Err(error) => {
-                let shown = if let Some(Modal::Profile(form)) = &self.modal {
-                    form.update(cx, |form, cx| {
+                let shown = match &self.modal {
+                    Some(Modal::Profile(form)) => form.update(cx, |form, cx| {
                         form.reveal_validation_error(&error, window, cx)
-                    })
-                } else {
-                    false
+                    }),
+                    Some(Modal::Settings(form)) => form.update(cx, |form, cx| {
+                        form.reveal_validation_error(&error, window, cx)
+                    }),
+                    _ => false,
                 };
                 self.modal_error = (!shown).then(|| Message::from_error(error));
-                if let Some(Modal::Settings(form)) = &self.modal
-                    && let Some(section) = form.read(cx).validation_section(cx)
-                {
-                    form.update(cx, |form, cx| form.select_section(section, window, cx));
-                }
                 cx.notify();
                 return;
             }
@@ -651,16 +693,14 @@ impl Workspace {
                     let (saved, binding) = match prepared {
                         Ok(prepared) => prepared,
                         Err(error) => {
-                            this.reject_lock_change(generation, error);
                             this.save_again = false;
-                            if !this.lock_screen.locked
-                                && let Some(Modal::Settings(form)) = &this.modal
-                            {
-                                form.update(cx, |form, cx| {
-                                    form.select_section(SettingsSection::Security, window, cx)
-                                });
-                            }
-                            this.restore_focus(window, cx);
+                            this.reject_lock_change(
+                                generation,
+                                error,
+                                i18n_key::SETTINGS_CURRENT_LOCK_PASSWORD,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                             return;
                         }

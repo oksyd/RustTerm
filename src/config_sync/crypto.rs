@@ -62,10 +62,8 @@ pub(super) fn unwrap_key(wrapped: &[u8], password: &str) -> Result<Zeroizing<[u8
     ensure!(wrapped.len() <= 4096, "Invalid encrypted key");
     let mut identity = age::scrypt::Identity::new(password.to_owned().into());
     identity.set_max_work_factor(17);
-    let bytes = Zeroizing::new(
-        age::decrypt(&identity, wrapped)
-            .map_err(|_| anyhow!(tr(key::SYNC_ERROR_BACKUP_PASSWORD)))?,
-    );
+    let bytes =
+        Zeroizing::new(age::decrypt(&identity, wrapped).map_err(|_| super::PasswordError::Backup)?);
     Ok(Zeroizing::new(
         bytes
             .as_slice()

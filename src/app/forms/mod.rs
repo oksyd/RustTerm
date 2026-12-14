@@ -42,7 +42,19 @@ impl Fields {
             .collect()
     }
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.values(cx) != self.1
+        self.any_changed(cx, |_| true)
+    }
+    fn mark_saved(&mut self, cx: &App) {
+        self.1 = self.values(cx);
+    }
+    fn changed_in(&self, keys: &[&str], cx: &App) -> bool {
+        self.any_changed(cx, |key| keys.contains(&key))
+    }
+    fn any_changed(&self, cx: &App, includes: impl Fn(&str) -> bool) -> bool {
+        self.0
+            .iter()
+            .zip(&self.1)
+            .any(|((key, field), initial)| includes(key) && field.read(cx).value() != initial)
     }
     pub fn inputs(&self) -> Vec<Entity<TextInput>> {
         self.0.iter().map(|(_, input)| input.clone()).collect()
@@ -110,6 +122,18 @@ fn field_error(field: &'static str, message: impl Into<Message>) -> anyhow::Erro
         message: message.into(),
     }
     .into()
+}
+
+fn validation_details(error: &anyhow::Error) -> Option<(&'static str, Message)> {
+    if let Some(error) = error.downcast_ref::<FieldError>() {
+        return Some((error.field, error.message.clone()));
+    }
+    match error.downcast_ref::<rustterm::config::ConfigError>()? {
+        rustterm::config::ConfigError::FieldValidation { field, message } => {
+            Some((*field, message.clone()))
+        }
+        _ => None,
+    }
 }
 
 fn parse_value<T: FromStr>(label: &'static str, text: &str) -> anyhow::Result<T> {

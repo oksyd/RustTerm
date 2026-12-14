@@ -1,5 +1,4 @@
 use super::*;
-use rustterm::i18n::Message;
 use rustterm::i18n::messages as i18n_key;
 
 impl SettingsForm {
@@ -31,21 +30,23 @@ impl SettingsForm {
         let confirm = self.lock.confirm.read(cx).value();
         if self.lock.enabled {
             if self.lock.password_pending && password.is_empty() {
-                anyhow::bail!(Message::new(
+                return Err(field_error(i18n_key::SETTINGS_NEW_LOCK_PASSWORD,
                     i18n_key::CONNECTIONS_PASSWORD_FIELDS_WERE_CLEARED_WHEN_RUSTTERM_LOCKED_RE_ENTER_THE
                 ));
             }
             if password != confirm {
-                anyhow::bail!(Message::new(
-                    i18n_key::SETTINGS_THE_NEW_PASSWORDS_DO_NOT_MATCH
+                return Err(field_error(
+                    i18n_key::SETTINGS_CONFIRM_LOCK_PASSWORD,
+                    i18n_key::SETTINGS_THE_NEW_PASSWORDS_DO_NOT_MATCH,
                 ));
             }
             if (!self.lock.configured || !password.is_empty())
                 && (password.chars().count() < app_lock::MIN_PASSWORD_CHARACTERS
                     || password.len() > app_lock::MAX_PASSWORD_BYTES)
             {
-                anyhow::bail!(Message::new(
-                    i18n_key::SETTINGS_USE_AT_LEAST_8_CHARACTERS_AND_AT_MOST_1024_BYTES
+                return Err(field_error(
+                    i18n_key::SETTINGS_NEW_LOCK_PASSWORD,
+                    i18n_key::SETTINGS_USE_AT_LEAST_8_CHARACTERS_AND_AT_MOST_1024_BYTES,
                 ));
             }
         }
@@ -55,9 +56,10 @@ impl SettingsForm {
             self.lock.idle.read(cx).value(),
         )
         .ok_or_else(|| {
-            anyhow::anyhow!(Message::new(
-                i18n_key::CONNECTIONS_ENTER_AN_IDLE_TIMEOUT_FROM_1_TO_1440_MINUTES
-            ))
+            field_error(
+                i18n_key::CONNECTIONS_IDLE_MINUTES,
+                i18n_key::CONNECTIONS_ENTER_AN_IDLE_TIMEOUT_FROM_1_TO_1440_MINUTES,
+            )
         })?;
         if self.lock.enabled == self.lock.configured
             && idle_minutes == self.lock.initial_idle
@@ -67,8 +69,9 @@ impl SettingsForm {
         }
         let current = self.lock.current.read(cx).value();
         if self.lock.configured && current.is_empty() {
-            anyhow::bail!(Message::new(
-                i18n_key::CONNECTIONS_ENTER_THE_CURRENT_LOCK_PASSWORD_TO_CHANGE_APPLICATION_LOCKING
+            return Err(field_error(
+                i18n_key::SETTINGS_CURRENT_LOCK_PASSWORD,
+                i18n_key::CONNECTIONS_ENTER_THE_CURRENT_LOCK_PASSWORD_TO_CHANGE_APPLICATION_LOCKING,
             ));
         }
         Ok(Some(LockChange {
