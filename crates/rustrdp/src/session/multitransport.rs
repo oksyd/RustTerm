@@ -156,3 +156,88 @@ impl Session {
         Ok(Vec::new())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests::{channel_packet, session};
+
+    fn session_with_reliable_tunnel() -> Session {
+        let base = session();
+        let mut info = base.info;
+        info.channels.push(crate::Channel {
+            id: 1004,
+            name: "drdynvc".into(),
+        });
+        info.message_channel_id = Some(1005);
+        info.multitransport_flags = multitransport::CLIENT_FLAGS;
+        info.suppress_output_supported = true;
+        let mut session = Session::new(base.config, info).unwrap();
+        let mut request = [0; 28];
+        request[0] = 2; // SEC_TRANSPORT_REQ
+        request[4] = 5; // RequestId
+        request[8] = 1; // UDP-R
+        session.receive_message_channel(&request).unwrap();
+        session.complete_multitransport(5, 0).unwrap();
+        session.process(&channel_packet(b"\x50\0\x01\0")).unwrap();
+        session
+    }
+
+    #[test]
+    fn soft_sync_flushes_early_udp_data_only_after_the_tcp_response() {
+        let mut session = session_with_reliable_tunnel();
+        session
+            .process(&channel_packet(b"\x10\x01OPTIONAL\0"))
+            .unwrap();
+        session.process(&channel_packet(b"\x10\x02ECHO\0")).unwrap();
+        let udp = TransportProtocol::Reliable;
+        let echo = b"\x30\x02payload";
+        let packet = multitransport::data_pdu(echo).unwrap();
+        assert!(
+            session
+                .process_tunnel_with_frames(udp, &packet, |_| {})
+                .unwrap()
+                .is_empty()
+        );
+        let sync = [
+            0x80, 0, 22, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+        ];
+        let events = session.process(&channel_packet(&sync)).unwrap();
+        assert!(matches!(events.as_slice(), [
+            Event::MultitransportSynchronized { packets },
+            Event::SendTunnel { protocol, payloads }
+        ] if packets.len() == 1 && *protocol == udp && payloads == &[echo]));
+        assert!(session.is_active());
+    }
+
+    #[test]
+    fn hiding_and_restoring_the_desktop_preserves_mixed_channel_transports() {
+        let mut session = session_with_reliable_tunnel();
+        session.process(&channel_packet(b"\x10\x02ECHO\0")).unwrap();
+        let sync = [0x80, 0, 8, 0, 0, 0, 1, 0, 1, 0];
+        session.process(&channel_packet(&sync)).unwrap();
+        assert!(session.set_display_updates(false).unwrap().is_some());
+        let display = b"\x10\x03Microsoft::Windows::RDS::DisplayControl\0";
+        session.process(&channel_packet(display)).unwrap();
+        let mut caps = vec![0x30, 3];
+        for value in [5_u32, 20, 1, 3840, 2160] {
+            caps.extend(value.to_le_bytes());
+        }
+        session.process(&channel_packet(&caps)).unwrap();
+        assert!(session.display_control_ready());
+        assert!(session.set_display_updates(true).unwrap().is_some());
+        assert!(matches!(
+            session.set_viewport(1920, 1080, 100).unwrap().as_slice(),
+            [Event::Send(_)]
+        ));
+        let echo = b"\x30\x02after-resume";
+        let packet = multitransport::data_pdu(echo).unwrap();
+        let udp = TransportProtocol::Reliable;
+        let events = session
+            .process_tunnel_with_frames(udp, &packet, |_| {})
+            .unwrap();
+        assert!(matches!(events.as_slice(),
+            [Event::SendTunnel { protocol, payloads }]
+                if *protocol == udp && payloads == &[echo]));
+    }
+}

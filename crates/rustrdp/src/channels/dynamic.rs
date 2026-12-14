@@ -71,6 +71,35 @@ impl Kind {
             _ => false,
         }
     }
+
+    fn unexpected_transport(self, origin: Option<TransportProtocol>) -> Error {
+        // Use static labels only. Listener names and payloads are server data.
+        macro_rules! mismatch {
+            ($name:literal) => {
+                Error::Invalid(match origin {
+                    None => concat!($name, " DVC received on unexpected TCP transport"),
+                    Some(TransportProtocol::Reliable) => {
+                        concat!($name, " DVC received on unexpected UDP-R transport")
+                    }
+                    Some(TransportProtocol::Lossy) => {
+                        concat!($name, " DVC received on unexpected UDP-L transport")
+                    }
+                })
+            };
+        }
+        match self {
+            Self::External => mismatch!("application"),
+            Self::Echo => mismatch!("echo"),
+            Self::Display => mismatch!("display control"),
+            Self::Audio => mismatch!("audio input"),
+            Self::Playback => mismatch!("audio playback"),
+            Self::LossyPlayback => mismatch!("lossy audio playback"),
+            Self::Graphics => mismatch!("graphics"),
+            #[cfg(feature = "graphics")]
+            Self::Video(_) => mismatch!("video"),
+            Self::Touch => mismatch!("touch"),
+        }
+    }
 }
 
 struct Channel {
@@ -98,7 +127,6 @@ pub(super) struct DynamicChannels {
     audio_enabled: bool,
     graphics_enabled: bool,
     ready: BTreeSet<TransportProtocol>,
-    default_transport: Option<TransportProtocol>,
     migrated: BTreeSet<TransportProtocol>,
 }
 
@@ -120,7 +148,6 @@ impl DynamicChannels {
             audio_enabled: false,
             graphics_enabled: false,
             ready: BTreeSet::new(),
-            default_transport: None,
             migrated: BTreeSet::new(),
         }
     }
@@ -249,7 +276,7 @@ impl DynamicChannels {
             return Ok(Vec::new());
         };
         if channel.incoming != origin {
-            return Err(Error::Invalid("dynamic channel transport mismatch"));
+            return Err(channel.kind.unexpected_transport(origin));
         }
         if origin == Some(TransportProtocol::Lossy) && channel.fragment.is_some() {
             return Err(Error::Invalid(
@@ -408,8 +435,10 @@ impl DynamicChannels {
                 kind,
                 fragment: None,
                 decoder: LiteDecoder::new(),
-                incoming: origin.or(self.default_transport),
-                outgoing: origin.or(self.default_transport),
+                // MS-RDPEDYC 1.3.3.1: CREATE selects this channel's transport.
+                // An earlier migration applies only to channels already open.
+                incoming: origin,
+                outgoing: origin,
             });
             match kind {
                 Kind::External => actions.push(Action::Event(ChannelEvent::DynamicChannel(
@@ -571,12 +600,10 @@ impl DynamicChannels {
             return Err(Error::Invalid("duplicate ready tunnel"));
         }
         if !soft_sync && protocol == TransportProtocol::Reliable {
-            let selected = TransportProtocol::Reliable;
-            self.default_transport = Some(selected);
-            self.migrated.insert(selected);
+            self.migrated.insert(protocol);
             for channel in &mut self.channels {
-                channel.incoming = Some(selected);
-                channel.outgoing = Some(selected);
+                channel.incoming = Some(protocol);
+                channel.outgoing = Some(protocol);
             }
         }
         Ok(())
@@ -602,22 +629,28 @@ impl DynamicChannels {
             .ready
             .contains(&TransportProtocol::Reliable)
             .then_some(TransportProtocol::Reliable);
+        // MS-RDPEDYC 2.2.5.1.1 lists the server's send routes. An optional
+        // channel may have been declined or closed. Only live channels have
+        // local state to migrate, and a later CREATE can reuse any retired ID.
         for (protocol, ids) in &sync.channels {
-            if !self.ready.contains(protocol)
-                || ids
+            if !self.ready.contains(protocol) {
+                return Err(Error::Invalid(match protocol {
+                    TransportProtocol::Reliable => "soft-sync on unavailable reliable UDP tunnel",
+                    TransportProtocol::Lossy => "soft-sync on unavailable lossy UDP tunnel",
+                }));
+            }
+            if *protocol == TransportProtocol::Lossy
+                && self
+                    .channels
                     .iter()
-                    .any(|id| !self.channels.iter().any(|channel| channel.id == *id))
-                || (*protocol == TransportProtocol::Lossy
-                    && self
-                        .channels
-                        .iter()
-                        .any(|channel| ids.contains(&channel.id) && channel.fragment.is_some()))
+                    .any(|channel| channel.fragment.is_some() && ids.contains(&channel.id))
             {
-                return Err(Error::Invalid("soft-sync unestablished channel or tunnel"));
+                return Err(Error::Invalid(
+                    "fragment migration to lossy dynamic channel",
+                ));
             }
         }
         if sync.channels.is_empty() {
-            self.default_transport = outgoing;
             for channel in &mut self.channels {
                 channel.incoming = outgoing;
                 channel.outgoing = outgoing;
@@ -867,11 +900,136 @@ mod tests {
     }
 
     fn sync(id: u32, protocol: TransportProtocol) -> Vec<u8> {
-        let mut packet = vec![0x80, 0, 18, 0, 0, 0, 3, 0, 1, 0];
-        packet.extend_from_slice(&protocol.tunnel_type().to_le_bytes());
-        packet.extend_from_slice(&1u16.to_le_bytes());
-        packet.extend_from_slice(&id.to_le_bytes());
+        sync_lists(&[(protocol, &[id])])
+    }
+
+    fn sync_lists(lists: &[(TransportProtocol, &[u32])]) -> Vec<u8> {
+        let mut packet = vec![0x80, 0, 0, 0, 0, 0, 3, 0];
+        packet.extend((lists.len() as u16).to_le_bytes());
+        for (protocol, ids) in lists {
+            packet.extend(protocol.tunnel_type().to_le_bytes());
+            packet.extend((ids.len() as u16).to_le_bytes());
+            for id in *ids {
+                packet.extend(id.to_le_bytes());
+            }
+        }
+        let length = (packet.len() - 2) as u32;
+        packet[2..6].copy_from_slice(&length.to_le_bytes());
         packet
+    }
+
+    #[test]
+    fn soft_sync_migrates_live_channels_alongside_declined_and_closed_ids() {
+        use TransportProtocol::Reliable;
+        let mut channels = DynamicChannels::new(Limits::default());
+        create(&mut channels, 7);
+        channels.tunnel_ready(Reliable, true).unwrap();
+        let declined = channels.receive(b"\x10\x01AUDIO_INPUT\0").unwrap();
+        assert!(
+            matches!(declined.as_slice(), [Action::Send(reply)] if reply.ends_with(&CHANNEL_NOT_FOUND.to_le_bytes()))
+        );
+        channels.receive(b"\x10\x02ECHO\0").unwrap();
+        channels.receive(&[0x40, 2]).unwrap();
+        channels.receive(b"\x10\x03ECHO\0").unwrap();
+        channels.receive(b"\x20\x03\x04ab").unwrap();
+
+        let response = channels
+            .receive(&sync_lists(&[(Reliable, &[1, 3, 2])]))
+            .unwrap();
+        assert!(matches!(response.as_slice(), [Action::Synchronize(bytes)]
+            if bytes == &[0x90, 0, 1, 0, 0, 0, 1, 0, 0, 0]));
+        let echo = channels.receive_tunnel(Reliable, b"\x30\x03cd").unwrap();
+        assert!(
+            matches!(echo.as_slice(), [Action::Event(ChannelEvent::SendTunnel {
+            protocol: Reliable, payloads
+        })] if payloads == &[b"\x30\x03abcd"])
+        );
+        assert!(matches!(
+            channels.receive(&caps(7)).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DisplayReady)]
+        ));
+        assert!(
+            channels
+                .receive_tunnel(Reliable, b"\x30\x01ignored")
+                .unwrap()
+                .is_empty()
+        );
+
+        // Reusing a closed ID on TCP must not inherit a stale assignment.
+        channels.receive(&[0x40, 3]).unwrap();
+        channels.receive(b"\x10\x02ECHO\0").unwrap();
+        assert!(
+            matches!(channels.receive(b"\x30\x02ok").unwrap().as_slice(),
+            [Action::Send(reply)] if reply == b"\x30\x02ok")
+        );
+    }
+
+    #[test]
+    fn soft_sync_rejects_an_unavailable_tunnel_before_moving_any_live_channel() {
+        use TransportProtocol::{Lossy, Reliable};
+        let mut channels = DynamicChannels::new(Limits::default());
+        create(&mut channels, 7);
+        channels.receive(b"\x10\x03ECHO\0").unwrap();
+        channels.tunnel_ready(Reliable, true).unwrap();
+        let request = sync_lists(&[(Reliable, &[7]), (Lossy, &[3])]);
+        assert!(channels.receive(&request).is_err());
+        assert!(!channels.tunnel_active(Reliable));
+        assert!(matches!(
+            channels.receive(&caps(7)).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DisplayReady)]
+        ));
+    }
+
+    #[test]
+    fn channels_created_after_migration_use_their_own_create_transport() {
+        use TransportProtocol::Reliable;
+        for soft_sync in [true, false] {
+            let mut channels = DynamicChannels::new(Limits::default());
+            create(&mut channels, 7);
+            channels.tunnel_ready(Reliable, soft_sync).unwrap();
+            if soft_sync {
+                channels
+                    .receive(&[0x80, 0, 8, 0, 0, 0, 1, 0, 1, 0])
+                    .unwrap();
+            }
+            assert!(matches!(
+                channels
+                    .receive_tunnel(Reliable, &caps(7))
+                    .unwrap()
+                    .as_slice(),
+                [Action::Event(ChannelEvent::DisplayReady)]
+            ));
+            // A new DVC may still be opened over the main connection.
+            let created = channels.receive(b"\x10\x03ECHO\0").unwrap();
+            assert!(
+                matches!(created.as_slice(), [Action::Send(reply)] if reply.ends_with(&[0; 4]))
+            );
+            let reply = channels.receive(b"\x30\x03ping").unwrap();
+            assert!(matches!(reply.as_slice(), [Action::Send(data)] if data == b"\x30\x03ping"));
+            channels.receive(&[0x40, 3]).unwrap();
+            channels
+                .receive_tunnel(Reliable, b"\x10\x03ECHO\0")
+                .unwrap();
+            let reply = channels.receive_tunnel(Reliable, b"\x30\x03pong").unwrap();
+            assert!(matches!(reply.as_slice(),
+                [Action::Event(ChannelEvent::SendTunnel { protocol: Reliable, payloads })]
+                    if payloads == &[b"\x30\x03pong"]));
+        }
+    }
+
+    #[test]
+    fn an_explicit_soft_sync_route_rejects_data_on_the_previous_transport() {
+        use TransportProtocol::Reliable;
+        let mut channels = DynamicChannels::new(Limits::default());
+        create(&mut channels, 7);
+        channels.tunnel_ready(Reliable, true).unwrap();
+        channels.receive(&sync(7, Reliable)).unwrap();
+        assert!(matches!(
+            channels.receive(&caps(7)),
+            Err(Error::Invalid(
+                "display control DVC received on unexpected TCP transport"
+            ))
+        ));
     }
 
     #[test]
