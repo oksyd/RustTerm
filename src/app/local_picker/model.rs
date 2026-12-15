@@ -14,6 +14,7 @@ pub(super) use rustterm::session::local_transfer_path as save_target;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PickerMode {
     Files,
+    RdpFile,
     Directory,
     FilesAndDirectories,
     SaveFile,
@@ -22,7 +23,7 @@ pub(crate) enum PickerMode {
 impl PickerMode {
     pub(super) fn accepts(self, is_dir: bool) -> bool {
         match self {
-            Self::Files | Self::SaveFile => !is_dir,
+            Self::Files | Self::RdpFile | Self::SaveFile => !is_dir,
             Self::Directory => is_dir,
             Self::FilesAndDirectories => true,
         }
@@ -102,6 +103,15 @@ impl Directory {
                 // An unreadable or vanished child does not prevent browsing its siblings.
                 continue;
             };
+            if mode == PickerMode::RdpFile
+                && metadata.is_file()
+                && !child
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rdp"))
+            {
+                continue;
+            }
             if metadata.is_dir() || (metadata.is_file() && mode != PickerMode::Directory) {
                 entries.push(Entry {
                     path: child.path(),
@@ -146,7 +156,10 @@ impl Directory {
         self.proposed = None;
         self.anchor = Some(index);
         if !self.selected.remove(&index) {
-            if matches!(self.mode, PickerMode::Directory | PickerMode::SaveFile) {
+            if matches!(
+                self.mode,
+                PickerMode::Directory | PickerMode::SaveFile | PickerMode::RdpFile
+            ) {
                 self.selected.clear();
             }
             self.selected.insert(index);
@@ -159,6 +172,11 @@ impl Directory {
             .get(index)
             .is_some_and(|entry| self.mode.accepts(entry.is_dir))
         {
+            return;
+        }
+        if self.mode == PickerMode::RdpFile {
+            self.selected.clear();
+            self.toggle(index);
             return;
         }
         let anchor = *self.anchor.get_or_insert(index);

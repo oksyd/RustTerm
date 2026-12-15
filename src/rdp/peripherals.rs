@@ -1,7 +1,9 @@
 //! Session-scoped local device broker. Blocking device calls never run on the
 //! desktop, transport or graphics threads. There is no worker for a default profile.
 use super::{RdpConfig, RdpError, Result};
-use rustrdp::{DriveCompletion, DriveRequest, DynamicChannelEvent, Event, Session};
+#[cfg(feature = "rdp-enterprise")]
+use rustrdp::{DriveCompletion, DriveRequest};
+use rustrdp::{DynamicChannelEvent, Event, Session};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -16,28 +18,57 @@ use tokio::sync::{mpsc, oneshot};
 mod camera;
 pub use camera::cameras;
 mod channels;
+#[cfg(feature = "rdp-enterprise")]
 mod devices;
+#[cfg(feature = "rdp-enterprise")]
+mod location;
+#[cfg(feature = "rdp-enterprise")]
 mod printer;
-#[cfg(target_os = "linux")]
+#[cfg(feature = "rdp-enterprise")]
+mod services;
+#[cfg(feature = "rdp-enterprise")]
+pub use printer::printers;
+#[cfg(all(feature = "rdp-enterprise", any(windows, test)))]
+mod portable;
+#[cfg(all(feature = "rdp-enterprise", target_os = "linux"))]
 mod serial;
-#[cfg(windows)]
+#[cfg(all(feature = "rdp-enterprise", windows))]
 #[path = "peripherals/serial_windows.rs"]
 mod serial;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(all(feature = "rdp-enterprise", any(windows, target_os = "linux")))]
 mod smartcard;
 #[cfg(test)]
 mod tests;
+#[cfg(all(feature = "rdp-enterprise", windows))]
+pub use portable::portable_devices;
+#[cfg(feature = "rdp-enterprise")]
 mod usb;
-#[cfg(any(windows, test))]
+#[cfg(all(feature = "rdp-enterprise", target_os = "linux"))]
+pub use usb::portable_devices;
+#[cfg(feature = "rdp-enterprise")]
 mod webauthn;
+
+#[derive(Default)]
+struct Offer {
+    names: Vec<String>,
+    #[cfg(feature = "rdp-enterprise")]
+    peripherals: Vec<rustrdp::Peripheral>,
+    unavailable: Vec<&'static str>,
+}
 
 type Epoch = u64;
 enum Work {
     Channel(Epoch, DynamicChannelEvent),
+    #[cfg(feature = "rdp-enterprise")]
     Device(DriveRequest),
+    #[cfg(feature = "rdp-enterprise")]
+    PrinterXps(u32, u64),
 }
 pub(crate) enum Reply {
     Channel(u32, Epoch, Option<Vec<u8>>),
+    #[cfg(feature = "rdp-enterprise")]
+    UserEvent(u32, Epoch, Box<super::RdpEvent>),
+    #[cfg(feature = "rdp-enterprise")]
     Device(DriveCompletion),
 }
 
@@ -49,7 +80,9 @@ pub(super) struct Host {
     stopped: Arc<AtomicBool>,
     channels: BTreeMap<u32, Epoch>,
     next: Epoch,
+    #[cfg(feature = "rdp-enterprise")]
     pending: BTreeMap<u32, DriveCompletion>,
+    #[cfg(feature = "rdp-enterprise")]
     generation: Option<u64>,
 }
 
@@ -58,13 +91,7 @@ impl Host {
         config: &RdpConfig,
         client: &mut rustrdp::ClientConfig,
     ) -> Result<Self> {
-        if !(config.camera
-            || config.webauthn
-            || config.smart_card
-            || config.printer
-            || config.serial_port.is_some()
-            || config.usb_device.is_some())
-        {
+        if !config.camera && !config.enterprise_devices() {
             return Ok(Self::default());
         }
         let (commands, work) = sync::sync_channel(16);
@@ -76,90 +103,54 @@ impl Host {
         let stopped = host.stopped.clone();
         let timeout = Duration::from_secs(config.timeout_secs);
         let settings = config.clone();
+        let runtime = tokio::runtime::Handle::current();
         std::thread::Builder::new()
             .name("rdp-devices".into())
             .spawn(move || {
-                let mut devices = devices::Devices::new(&settings);
-                let mut channels =
-                    channels::Channels::new(&settings, replies.clone(), stopped.clone());
-                if ready
-                    .send((devices.announcements(), channels.names()))
-                    .is_err()
-                {
+                let _runtime = runtime.enter();
+                let mut channels = channels::Channels::new(&settings, replies, stopped.clone());
+                if ready.send(channels.offer(&settings)).is_err() {
                     return;
                 }
                 while !stopped.load(Ordering::Acquire) {
-                    let task = if devices.deferred() {
-                        match work.recv_timeout(Duration::from_millis(10)) {
-                            Ok(task) => Some(task),
-                            Err(sync::RecvTimeoutError::Timeout) => None,
-                            Err(sync::RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else {
-                        let Ok(task) = work.recv() else { break };
-                        Some(task)
+                    #[cfg(feature = "rdp-enterprise")]
+                    let Some(task) = channels.services.receive(&work, &stopped) else {
+                        break;
                     };
+                    #[cfg(not(feature = "rdp-enterprise"))]
+                    let Ok(task) = work.recv() else { break };
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
                     match task {
-                        Some(Work::Channel(epoch, event)) => channels.handle(epoch, event),
-                        Some(Work::Device(request)) => devices.handle(request, &replies),
-                        None => {}
+                        Work::Channel(epoch, event) => channels.handle(epoch, event),
+                        #[cfg(feature = "rdp-enterprise")]
+                        Work::PrinterXps(id, generation) => {
+                            channels.services.devices.enable_xps(id, generation)
+                        }
+                        #[cfg(feature = "rdp-enterprise")]
+                        Work::Device(request) => channels.services.handle(request),
                     }
-                    if devices.deferred() {
-                        devices.poll(&replies);
-                    }
+                    #[cfg(feature = "rdp-enterprise")]
+                    channels.services.poll();
                 }
             })
             .map_err(|_| RdpError::Runtime)?;
-        let (peripherals, names) = tokio::time::timeout(timeout, hello)
+        let offer = tokio::time::timeout(timeout, hello)
             .await
             .map_err(|_| RdpError::Timeout)?
             .map_err(|_| RdpError::Runtime)?;
-        use crate::i18n::messages as label;
-        use rustrdp::Peripheral;
-        for (requested, present, name) in [
-            (
-                config.camera,
-                names.iter().any(|name| name == rustrdp::camera::ENUMERATOR),
-                label::RDP_CAMERA,
-            ),
-            (
-                config.usb_device.is_some(),
-                names.iter().any(|name| name == rustrdp::usb::CHANNEL_NAME),
-                label::RDP_USB_DEVICE,
-            ),
-            (
-                config.printer,
-                peripherals
-                    .iter()
-                    .any(|p| matches!(p, Peripheral::Printer(_))),
-                label::RDP_PRINTER,
-            ),
-            (
-                config.serial_port.is_some(),
-                peripherals
-                    .iter()
-                    .any(|p| matches!(p, Peripheral::Serial(_))),
-                label::RDP_SERIAL_PORT,
-            ),
-            (
-                config.smart_card,
-                peripherals.contains(&Peripheral::SmartCard),
-                label::RDP_SMART_CARD,
-            ),
-            (config.webauthn, cfg!(windows), label::RDP_WEBAUTHN),
-        ] {
-            if requested && !present {
-                host.unavailable.push(name);
-            }
-        }
-        if peripherals.is_empty() && names.is_empty() {
+        host.unavailable = offer.unavailable;
+        client.dynamic_channels = offer.names;
+        let active = !client.dynamic_channels.is_empty();
+        #[cfg(feature = "rdp-enterprise")]
+        let active = {
+            client.peripherals = offer.peripherals;
+            active || !client.peripherals.is_empty()
+        };
+        if !active {
             host.revoke();
         }
-        client.peripherals = peripherals;
-        client.dynamic_channels = names;
         Ok(host)
     }
 
@@ -175,12 +166,14 @@ impl Host {
         for (id, _) in std::mem::take(&mut self.channels) {
             events.extend(session.close_dynamic_channel(id)?);
         }
+        #[cfg(feature = "rdp-enterprise")]
         for (_, reply) in std::mem::take(&mut self.pending) {
             events.extend(session.complete_drive(reply)?);
         }
         Ok(events)
     }
 
+    #[cfg(feature = "rdp-enterprise")]
     pub(super) fn reset(&mut self, generation: u64) {
         if self
             .generation
@@ -192,6 +185,24 @@ impl Host {
         }
     }
 
+    #[cfg(feature = "rdp-enterprise")]
+    pub(super) fn enable_xps(
+        &mut self,
+        id: u32,
+        generation: u64,
+        session: &mut Session,
+    ) -> Result<Vec<Event>> {
+        if self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(Work::PrinterXps(id, generation)).is_err())
+        {
+            return self.cancel(session);
+        }
+        Ok(Vec::new())
+    }
+
+    #[cfg(feature = "rdp-enterprise")]
     pub(super) fn submit(&mut self, request: DriveRequest) -> Option<DriveCompletion> {
         let denied = failure(&request);
         let id = request.completion_id;
@@ -248,6 +259,11 @@ impl Host {
         }
     }
 
+    #[cfg(feature = "rdp-enterprise")]
+    pub(super) fn current(&self, id: u32, epoch: Epoch) -> bool {
+        self.channels.get(&id) == Some(&epoch) && !self.stopped.load(Ordering::Acquire)
+    }
+
     pub(super) fn apply(
         &mut self,
         reply: Option<Reply>,
@@ -261,6 +277,7 @@ impl Host {
                     Ok(session.close_dynamic_channel(id)?)
                 }
             }
+            #[cfg(feature = "rdp-enterprise")]
             Some(Reply::Device(completion))
                 if self
                     .pending
@@ -285,6 +302,7 @@ impl Drop for Host {
     }
 }
 
+#[cfg(feature = "rdp-enterprise")]
 fn failure(request: &DriveRequest) -> DriveCompletion {
     DriveCompletion {
         generation: request.generation,
@@ -293,7 +311,7 @@ fn failure(request: &DriveRequest) -> DriveCompletion {
         status: 0xc000009d, // STATUS_DEVICE_NOT_CONNECTED
         data: vec![
             0;
-            if matches!(request.major, 0 | 2 | 4) {
+            if matches!(request.major, 0 | 2 | 4 | 17) {
                 5
             } else {
                 4

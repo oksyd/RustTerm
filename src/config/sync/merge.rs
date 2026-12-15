@@ -467,7 +467,7 @@ pub fn rebase_local_edits(
         if let Some(old) = old_refs.get(&profile.id)
             && let Some(now) = live.get(&profile.id)
             && old.credential_references().ne(now.credential_references())
-            && [Role::Login, Role::Gateway]
+            && Role::ALL
                 .into_iter()
                 .any(|role| remote.binding(profile.id, role) != local.binding(profile.id, role))
         {
@@ -477,7 +477,7 @@ pub fn rebase_local_edits(
     let mut combined = remote.clone();
     combined.profiles = portable::profile_entries(&profiles)?;
     for profile in &mut profiles {
-        for role in [Role::Login, Role::Gateway] {
+        for role in Role::ALL {
             if matches!(role, Role::Login)
                 && matches!(&profile.connection,Connection::Ssh(c) if matches!(c.auth,AuthMethod::PrivateKey{..}))
             {

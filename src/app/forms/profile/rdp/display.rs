@@ -49,11 +49,7 @@ impl ProfileForm {
                 }, cx,
             )))
             .when(mode == DisplayMode::VirtualMonitors, |body| {
-                body.child(self.rdp_choices(
-                    "rdp-monitor-count", i18n_key::RDP_VIRTUAL_MONITOR_COUNT, self.rdp.settings.monitor_count,
-                    [(2, "2"), (3, "3"), (4, "4")],
-                    |this, count, _, _| this.rdp.settings.monitor_count = count, cx,
-                ))
+                body.child(self.virtual_monitor_count(dimensions, cx))
                 .child(hint(i18n_key::RDP_EQUAL_SIZED_VIRTUAL_MONITORS_ARRANGED_HORIZONTALLY_COMBINED_WIDTH_CANNOT))
             })
             .when(mode == DisplayMode::LocalMonitors, |body| body.child(self.local_monitor_choices(cx)))
@@ -91,9 +87,60 @@ impl ProfileForm {
                     this.rdp_view.custom_quality = quality == RdpQuality::Custom;
                 }, cx,
             ))
-            .when(self.rdp_view.custom_quality, |body| body.child(self.rdp_performance(cx)))
+            .when(self.rdp_view.custom_quality, |body| body.child(self.rdp_performance(cx)).child(self.desktop_effects(cx)))
             .when(self.rdp.settings.quality() == RdpQuality::Smooth, |body| body.child(hint(i18n_key::RDP_SMOOTHNESS_DESCRIPTION)))
             .into_any_element()
+    }
+
+    fn virtual_monitor_count(
+        &self,
+        dimensions: Option<(u16, u16)>,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let count = self.rdp.settings.monitor_count;
+        let step = |id: &'static str, glyph, label: &'static str, next: u8| {
+            let enabled = (2..=rustrdp::monitor::MAX_MONITORS).contains(&next)
+                && !self.native_pending
+                && !self.prompts.is_blocked();
+            ui::icon_button_enabled(id, glyph, label, enabled)
+                .debug_selector(move || id.to_owned())
+                .when(enabled, |button| {
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.rdp.settings.monitor_count = next;
+                        cx.notify();
+                    }))
+                })
+        };
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(step(
+                "rdp-fewer-displays",
+                Icon::ChevronLeft,
+                i18n_key::RDP_FEWER_DISPLAYS,
+                count.saturating_sub(1),
+            ))
+            .child(div().w(px(28.)).text_center().child(count.to_string()))
+            .child(step(
+                "rdp-more-displays",
+                Icon::ChevronRight,
+                i18n_key::RDP_MORE_DISPLAYS,
+                count.saturating_add(1),
+            ))
+            .when_some(dimensions, |row, (width, height)| {
+                let valid = RdpConfig::virtual_size(width, height, count).is_some();
+                let color = if valid {
+                    ui::colors().muted
+                } else {
+                    ui::colors().danger
+                };
+                row.child(div().ml_2().text_color(rgb(color)).child(format!(
+                    "{} × {height}",
+                    u32::from(width) * u32::from(count)
+                )))
+            });
+        row(i18n_key::RDP_VIRTUAL_MONITOR_COUNT, controls)
     }
 
     fn local_monitor_choices(&self, cx: &Context<Self>) -> AnyElement {
@@ -172,62 +219,139 @@ impl ProfileForm {
             .into_any_element()
     }
 
+    #[cfg(feature = "rdp-enterprise")]
+    fn rdp_gateway_options(&self, saved: bool, cx: &mut Context<Self>) -> AnyElement {
+        let security = &self.rdp.settings.security;
+        column()
+            .child(self.rdp_choices(
+                "rdp-gateway-mode",
+                i18n_key::RDP_GATEWAY_MODE,
+                security.gateway_mode,
+                [
+                    (RdpGatewayMode::Auto, i18n_key::RDP_AUTOMATIC),
+                    (RdpGatewayMode::Kerberos, i18n_key::RDP_AUTH_KERBEROS),
+                ],
+                |this, mode, _, cx| {
+                    if this.rdp.settings.security.gateway_mode != mode {
+                        this.rdp.settings.security.gateway_mode = mode;
+                        this.clear_gateway_password(cx);
+                    }
+                },
+                cx,
+            ))
+            .when(security.gateway_only_kdc(), |body| {
+                body.child(self.fields.selected_rows(&[i18n_key::RDP_KDC]))
+                    .child(hint(i18n_key::RDP_KDC_HELP))
+            })
+            .child(self.fields.selected_rows(&[i18n_key::RDP_GATEWAY_USER]))
+            .when(self.rdg_password_enabled(cx), |body| {
+                let placeholder = if saved {
+                    i18n_key::RDP_GATEWAY_PASSWORD_SAVED
+                } else {
+                    i18n_key::RDP_GATEWAY_PASSWORD
+                };
+                self.rdp_view
+                    .gateway_password
+                    .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+                body.child(row(
+                    i18n_key::RDP_GATEWAY_PASSWORD,
+                    self.rdp_view.gateway_password.clone(),
+                ))
+            })
+            .child(hint(i18n_key::RDP_GATEWAY_CREDENTIALS_HELP))
+            .into_any_element()
+    }
+
     pub(super) fn rdp_advanced(&self, cx: &mut Context<Self>) -> AnyElement {
-        let certificate = self.original.as_ref().and_then(|profile| {
-            let Connection::Rdp(settings) = &profile.connection else {
-                return None;
-            };
-            (!self.rdp.clear_certificate
-                && self.rdp_route(cx)
-                    == (settings.gateway.clone(), settings.broker_targets.clone())
-                && settings.ssh_profile == self.ssh_profile
-                && settings.vpn == self.vpn_config(std::slice::from_ref(profile), cx)
-                && settings.host == self.fields.get(i18n_key::WORKSPACE_HOST, cx)
-                && self
-                    .fields
-                    .get(i18n_key::WORKSPACE_PORT, cx)
-                    .trim()
-                    .parse::<u16>()
-                    == Ok(settings.port))
-            .then_some(settings.certificate_sha256.as_ref())
-            .flatten()
-        });
-        column().child(self.tunnel_picker(cx))
+        let saved = self.saved_rdp_draft(cx);
+        #[cfg(feature = "rdp-enterprise")]
+        let gateway_password = saved
+            .as_ref()
+            .and_then(|s| s.gateway_account.as_ref()?.credential)
+            .is_some();
+        let certificate = saved.and_then(|s| s.certificate_sha256);
+        let settings = &self.rdp.settings;
+        let body = column()
+            .child(self.tunnel_picker(cx))
             .child(self.fields.selected_rows(ADVANCED))
+            .child(hint(i18n_key::RDP_LICENSE_CODE_PAGE_HELP));
+        #[cfg(feature = "rdp-enterprise")]
+        let body = body
+            .child(hint(i18n_key::RDP_PRECONNECTION_HELP))
+            .child(self.rdp_toggle(
+                "rdp-multiparty",
+                i18n_key::RDP_SHARING,
+                settings.session.multiparty,
+                |s| s.session.multiparty = !s.session.multiparty,
+                cx,
+            ))
             .child(hint(i18n_key::RDP_GATEWAY_HELP))
-            .child(self.rdp_toggle("rdp-persistent-bitmap-cache", i18n_key::RDP_PERSISTENT_BITMAP_CACHE, self.rdp.settings.persistent_bitmap_cache, |s| s.persistent_bitmap_cache = !s.persistent_bitmap_cache, cx))
+            .when(self.rdg_enabled(cx), |body| {
+                body.child(self.rdp_gateway_options(gateway_password, cx))
+            });
+        body
+            .child(self.rdp_toggle(
+                "rdp-graphics-qoe",
+                i18n_key::RDP_GRAPHICS_QOE,
+                settings.session.graphics_qoe,
+                |s| s.session.graphics_qoe = !s.session.graphics_qoe,
+                cx,
+            ))
+            .when(!self.rdp.public_mode(), |body| {
+                body.child(self.rdp_toggle(
+                    "rdp-persistent-bitmap-cache",
+                    i18n_key::RDP_PERSISTENT_BITMAP_CACHE,
+                    settings.persistent_bitmap_cache,
+                    |s| s.persistent_bitmap_cache = !s.persistent_bitmap_cache,
+                    cx,
+                ))
+            })
             .child(hint(i18n_key::RDP_NETWORK_KEEPALIVE_HELP))
             .child(self.rdp_toggle(
                 "rdp-prevent-idle",
                 i18n_key::RDP_PREVENT_IDLE,
-                self.rdp.settings.prevent_idle,
-                |settings| settings.prevent_idle = !settings.prevent_idle,
+                settings.prevent_idle,
+                |s| s.prevent_idle = !s.prevent_idle,
                 cx,
             ))
             .child(hint(i18n_key::RDP_PREVENT_IDLE_HELP))
             .child(hint(i18n_key::RDP_SERVER_CERTIFICATES_ARE_VERIFIED_AN_UNTRUSTED_CERTIFICATE_REQUIRES_YOUR))
             .when_some(certificate, |body, certificate| {
-                body.child(row(i18n_key::RDP_TRUSTED_CERTIFICATE_SHA_256, div().text_size(px(10.)).child(certificate.clone())))
-                    .child(ui::text_button("rdp-clear-certificate", i18n_key::RDP_CLEAR_CERTIFICATE_TRUST, ButtonStyle::Neutral)
-                        .tab_index(0)
-                        .border_1().border_color(rgb(ui::colors().border))
-                        .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.native_pending || this.prompts.is_blocked() { return; }
-                            this.rdp.clear_certificate = true;
-                            cx.notify();
-                        })))
+                let (label, clear) = (i18n_key::RDP_TRUSTED_CERTIFICATE_SHA_256, i18n_key::RDP_CLEAR_CERTIFICATE_TRUST);
+                body.child(row(label, div().text_size(px(10.)).child(certificate)))
+                    .child(
+                        ui::text_button("rdp-clear-certificate", clear, ButtonStyle::Neutral)
+                            .tab_index(0)
+                            .border_1().border_color(rgb(ui::colors().border))
+                            .focus(|style| style.border_color(rgb(ui::colors().accent)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.native_pending || this.prompts.is_blocked() {
+                                    return;
+                                }
+                                this.rdp.clear_certificate = true;
+                                cx.notify();
+                            })),
+                    )
             })
-            .when(self.rdp.clear_certificate, |body| body.child(hint(i18n_key::RDP_SAVING_REMOVES_THE_TRUSTED_CERTIFICATE_THE_NEXT_CONNECTION_WILL_VERIFY)))
+            .when(self.rdp.clear_certificate, |body| {
+                body.child(hint(i18n_key::RDP_SAVING_REMOVES_THE_TRUSTED_CERTIFICATE_THE_NEXT_CONNECTION_WILL_VERIFY))
+            })
             .into_any_element()
     }
+
     fn rdp_performance(&self, cx: &mut Context<Self>) -> AnyElement {
         column()
             .child(self.rdp_choices(
                 "rdp-color-depth",
                 i18n_key::RDP_COLOR_DEPTH,
                 self.rdp.settings.color_depth,
-                [(32, i18n_key::RDP_32_BIT), (16, i18n_key::RDP_16_BIT)],
+                [
+                    (32, i18n_key::RDP_32_BIT),
+                    (24, i18n_key::RDP_24_BIT),
+                    (16, i18n_key::RDP_16_BIT),
+                    (15, i18n_key::RDP_15_BIT),
+                    (8, i18n_key::RDP_8_BIT),
+                ],
                 |this, depth, _, _| this.rdp.settings.color_depth = depth,
                 cx,
             ))
@@ -257,5 +381,58 @@ impl ProfileForm {
                 cx,
             ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn virtual_monitor_controls_reach_the_protocol_limit_and_keep_the_layout_valid(
+    app: &mut gpui::TestAppContext,
+) {
+    let profile = Profile::rdp(
+        "Desktop",
+        RdpConfig {
+            username: "user".into(),
+            monitor_count: 15,
+            width: 1920,
+            height: 1080,
+            dynamic_resolution: false,
+            ..Default::default()
+        },
+    );
+    let (form, cx) = app.add_window_view(|_, cx| {
+        ProfileForm::new(
+            Some(profile.clone()),
+            crate::app::forms::ProfileKind::Rdp,
+            vec![],
+            vec![],
+            None,
+            Default::default(),
+            cx,
+        )
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        form.update(cx, |form, cx| {
+            form.rdp_view.page = navigation::RdpPage::Display;
+            cx.notify();
+        });
+    });
+    for (id, expected) in [
+        ("rdp-more-displays", 16),
+        ("rdp-more-displays", 16),
+        ("rdp-fewer-displays", 15),
+    ] {
+        cx.run_until_parked();
+        let point = cx.debug_bounds(id).expect("monitor count control").center();
+        cx.simulate_click(point, Default::default());
+        cx.update(|_, cx| {
+            let config = form
+                .read(cx)
+                .rdp_config(std::slice::from_ref(&profile), cx)
+                .unwrap();
+            assert_eq!(config.monitor_count, expected);
+            assert_eq!(config.width, 1920);
+        });
     }
 }

@@ -1,6 +1,13 @@
 //! Validated virtual desktop topology, shared by initial and dynamic negotiation.
 use crate::{Error, Limits, Result};
 
+/// Maximum number of entries in MS-RDPBCGR TS_UD_CS_MONITOR.
+pub const MAX_MONITORS: u8 = 16;
+/// Per-monitor dimension limit in MS-RDPEDISP 2.2.2.2.1.
+pub const MAX_MONITOR_AXIS: u16 = 8192;
+/// Maximum width or height of the union in MS-RDPBCGR TS_UD_CS_MONITOR.
+pub const MAX_VIRTUAL_AXIS: u16 = 32766;
+
 /// MS-RDPBCGR TS_MONITOR_DEF and MS-RDPEGFX RESETGRAPHICS use the same
 /// signed, inclusive rectangles. Ignore unusable optional geometry without
 /// losing a valid desktop, but always require the full array on the wire.
@@ -10,7 +17,7 @@ pub(crate) fn server_layout(
     width: u16,
     height: u16,
 ) -> Result<Option<Vec<[i32; 4]>>> {
-    if count > 16 {
+    if count > u32::from(MAX_MONITORS) {
         return Err(Error::Limit("monitor count"));
     }
     let mut primary = None;
@@ -83,7 +90,7 @@ impl Monitor {
 /// adjacency, per-monitor attributes and the caller's allocation limits.
 pub fn validate(monitors: &[Monitor], limits: Limits) -> Result<(u16, u16)> {
     if monitors.is_empty()
-        || monitors.len() > 16
+        || monitors.len() > usize::from(MAX_MONITORS)
         || monitors.iter().filter(|m| m.primary).count() != 1
     {
         return Err(Error::Invalid("monitor count or primary monitor"));
@@ -93,8 +100,8 @@ pub fn validate(monitors: &[Monitor], limits: Limits) -> Result<(u16, u16)> {
     let mut right = i64::MIN;
     let mut bottom = i64::MIN;
     for (index, monitor) in monitors.iter().enumerate() {
-        if !(200..=8192).contains(&monitor.width)
-            || !(200..=8192).contains(&monitor.height)
+        if !(200..=MAX_MONITOR_AXIS).contains(&monitor.width)
+            || !(200..=MAX_MONITOR_AXIS).contains(&monitor.height)
             || !monitor.width.is_multiple_of(2)
             || !matches!(monitor.orientation, 0 | 90 | 180 | 270)
             || !(100..=500).contains(&monitor.scale)
@@ -122,6 +129,9 @@ pub fn validate(monitors: &[Monitor], limits: Limits) -> Result<(u16, u16)> {
     }
     let width = u16::try_from(right - left).map_err(|_| Error::Limit("monitor desktop width"))?;
     let height = u16::try_from(bottom - top).map_err(|_| Error::Limit("monitor desktop height"))?;
+    if width > MAX_VIRTUAL_AXIS || height > MAX_VIRTUAL_AXIS {
+        return Err(Error::Limit("virtual desktop dimensions"));
+    }
     limits.frame_bytes(width, height)?;
     // All monitors must touch the connected desktop, including corner adjacency.
     let mut reached = vec![false; monitors.len()];

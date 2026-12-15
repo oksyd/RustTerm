@@ -34,7 +34,16 @@ fn identity(config: &RdpConfig, certificate: &str) -> Option<[u8; 32]> {
         config.color_depth,
     ))
     .ok()?;
-    Some(Sha256::digest(context).into())
+    let mut hash = Sha256::new_with_prefix(context);
+    if let Some(route) = &config.load_balance_info {
+        hash.update(route.as_bytes());
+    }
+    #[cfg(feature = "rdp-enterprise")]
+    if let Some(pdu) = config.session.preconnection().ok()? {
+        hash.update(b"\0preconnection\0");
+        hash.update(pdu);
+    }
+    Some(hash.finalize().into())
 }
 
 fn device_key(vault: &impl CredentialStore) -> Option<Zeroizing<[u8; 32]>> {

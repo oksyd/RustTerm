@@ -2,12 +2,13 @@
 //! of the displayed pane without re-entering the GPUI window from its subclass.
 use super::super::{
     RdpCommand, RdpSender, RdpView, Window, WindowState,
-    win_touch::{NativePen, NativeTouch, TouchHook},
+    digitizer::{NativePen, NativeTouch, TouchHook},
 };
 use super::{ContactIds, Surface};
 use gpui::{Bounds, Pixels};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 use tokio_util::sync::CancellationToken;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, NID_EXTERNAL_PEN, NID_INTEGRATED_PEN, NID_READY, SM_DIGITIZER,
     SM_MAXIMUMTOUCHES,
@@ -18,7 +19,7 @@ struct Target {
     surface: Option<Surface>,
     session: Option<(CancellationToken, RdpSender)>,
     ids: ContactIds,
-    pen_ready: bool,
+    pen_ready: u8,
 }
 
 impl Target {
@@ -38,7 +39,7 @@ impl Target {
         let (Some(surface), Some((channel, sender))) = (self.surface, &self.session) else {
             return false;
         };
-        if !self.pen_ready || channel.is_cancelled() {
+        if p.slot >= self.pen_ready || channel.is_cancelled() {
             return false;
         }
         let release = matches!(
@@ -54,6 +55,7 @@ impl Target {
         let command = RdpCommand::Pen {
             channel: channel.clone(),
             frame: rustrdp::PenFrame {
+                device_id: p.slot,
                 x,
                 y,
                 phase: p.phase,
@@ -127,7 +129,9 @@ impl DesktopTouch {
         window: &Window,
         state: &WindowState,
         desktop: bool,
+        _cx: &gpui::App,
     ) -> Self {
+        #[cfg(windows)]
         let capacity = if desktop {
             // SM_MAXIMUMTOUCHES is the aggregate contact count for all attached digitizers.
             unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) }.clamp(0, i32::from(u8::MAX)) as u8
@@ -135,11 +139,19 @@ impl DesktopTouch {
             0
         };
         let target: Rc<RefCell<Target>> = Default::default();
+        #[cfg(windows)]
         let digitizer = if desktop {
             (unsafe { GetSystemMetrics(SM_DIGITIZER) }) as u32
         } else {
             0
         };
+        #[cfg(target_os = "linux")]
+        let (capacity, pen) = if desktop {
+            TouchHook::capabilities(_cx)
+        } else {
+            (0, false)
+        };
+        #[cfg(windows)]
         let pen =
             digitizer & NID_READY != 0 && digitizer & (NID_INTEGRATED_PEN | NID_EXTERNAL_PEN) != 0;
         let pen_target = target.clone();
@@ -152,6 +164,8 @@ impl DesktopTouch {
             .then(|| {
                 TouchHook::install(
                     window,
+                    #[cfg(target_os = "linux")]
+                    _cx,
                     move |x, y| hit.borrow().hit(&display, x, y),
                     move |at, contacts| input.borrow_mut().send(&activity, capacity, at, contacts),
                     move |sample, captured| {
@@ -173,9 +187,10 @@ impl DesktopTouch {
         window: &Window,
         state: &WindowState,
         desktop: bool,
+        _cx: &gpui::App,
     ) {
         self.deactivate();
-        let next = Self::new(window, state, desktop);
+        let next = Self::new(window, state, desktop, _cx);
         {
             let mut target = self.target.borrow_mut();
             let mut moved = next.target.borrow_mut();
@@ -196,13 +211,28 @@ impl DesktopTouch {
     pub(in crate::app::rdp_view) fn set_channel(
         &self,
         channel: Option<CancellationToken>,
-        pen: bool,
+        pen: u8,
         sender: Option<&RdpSender>,
     ) {
         self.deactivate();
         let mut target = self.target.borrow_mut();
         target.pen_ready = pen;
         target.session = channel.zip(sender.cloned());
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::app::rdp_view) fn promoted(
+        &self,
+        position: gpui::Point<Pixels>,
+        pressed: Option<bool>,
+    ) -> bool {
+        let Some(surface) = self.target.borrow().surface else {
+            return false;
+        };
+        let pixel = |p: Pixels| (f32::from(p) * surface.scale).floor() as i32;
+        self.hook
+            .as_ref()
+            .is_some_and(|hook| hook.promoted(pixel(position.x), pixel(position.y), pressed))
     }
 
     pub(in crate::app::rdp_view) fn deactivate(&self) {
@@ -252,6 +282,12 @@ impl RdpView {
                 self.touch.deactivate();
             }
             self.touch.target.borrow_mut().surface = Some(surface);
+            #[cfg(target_os = "linux")]
+            if self.touch.target.borrow().session.is_some()
+                && let Some(hook) = &self.touch.hook
+            {
+                hook.activate(window);
+            }
         } else {
             self.touch.deactivate();
         }

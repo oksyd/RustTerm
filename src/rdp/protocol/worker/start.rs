@@ -28,6 +28,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         } = redirection;
         let startup::Ready {
             config,
+            broker,
             gateway_idle,
             mut session,
             bitmap_cache,
@@ -91,8 +92,19 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
                 .map_err(|_| RdpError::Runtime)??,
             )
         };
-        let mut playback = if config.audio_output {
+        let mut playback = if config.audio_output.local() {
             audio::Playback::new(audio_muted).ok()
+        } else {
+            None
+        };
+        let mut initial_outputs = std::collections::VecDeque::new();
+        #[cfg(feature = "rdp-enterprise")]
+        let sharing = if config.session.multiparty {
+            if !session.static_channel_open(rustrdp::StaticChannelName::MULTIPARTY) {
+                return Err(RdpError::Protocol("multiparty channel unavailable"));
+            }
+            initial_outputs.extend(session.set_view_only(true)?);
+            Some(Box::default())
         } else {
             None
         };
@@ -101,7 +113,13 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             .send(RdpEvent::Connected)
             .await
             .map_err(|_| RdpError::Disconnected)?;
-        let mut initial_outputs = std::collections::VecDeque::new();
+        let refresh_ready = session.info().refresh_rect_supported();
+        if refresh_ready {
+            events
+                .send(RdpEvent::RefreshReady(true))
+                .await
+                .map_err(|_| RdpError::Disconnected)?;
+        }
         let relative_mouse_ready = session.info().relative_mouse();
         if relative_mouse_ready {
             events
@@ -117,7 +135,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
                 .map_err(|_| RdpError::Disconnected)?;
         }
         let acknowledgements = session.acknowledge_all_graphics_output()?;
-        performance.acknowledged_frames += acknowledgements.len() as u64;
+        performance.acknowledged_frames += session.take_acknowledged_frame_count();
         initial_outputs.extend(acknowledgements);
         if session.touch_ready() {
             initial_outputs.push_back(Event::TouchReady(true));
@@ -135,7 +153,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             )
             .await?;
         }
-        if config.audio_output && playback.is_none() {
+        if config.audio_output.local() && playback.is_none() {
             notify_rejection(
                 RdpError::AudioUnavailable,
                 None,
@@ -153,6 +171,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         let input_order = input_worker.order.clone();
         let worker = Worker {
             config,
+            broker,
             events,
             presented,
             session: bitmap_cache::CachedSession::new(session, bitmap_cache),
@@ -166,6 +185,9 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             touch_channel: None,
             display_control_ready,
             relative_mouse_ready,
+            refresh_ready,
+            #[cfg(feature = "rdp-enterprise")]
+            sharing,
             desktop_activity,
             activation_deadline,
             performance,

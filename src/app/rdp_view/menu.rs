@@ -50,6 +50,9 @@ enum Action {
     Actual,
     Monitors,
     VirtualMonitors,
+    RefreshDesktop,
+    #[cfg(feature = "rdp-enterprise")]
+    SharingControl,
     SendClipboard,
     SendFiles,
     SharedFolders,
@@ -91,7 +94,7 @@ fn popup_bounds(trigger: Page, pane: Bounds<Pixels>, button: Bounds<Pixels>) -> 
     )
 }
 
-const ACTIONS: [Action; 14] = [
+const ACTIONS: &[Action] = &[
     Action::Display,
     Action::Release,
     Action::SendClipboard,
@@ -103,18 +106,21 @@ const ACTIONS: [Action; 14] = [
     Action::Microphone,
     Action::RelativeMouse,
     Action::SecureAttention,
+    #[cfg(feature = "rdp-enterprise")]
+    Action::SharingControl,
     Action::ConnectionInfo,
     Action::KeyboardHelp,
     Action::Disconnect,
 ];
 
-const DISPLAY_ACTIONS: [Action; 6] = [
+const DISPLAY_ACTIONS: [Action; 7] = [
     Action::Back,
     Action::Dynamic,
     Action::Fit,
     Action::Actual,
     Action::Monitors,
     Action::VirtualMonitors,
+    Action::RefreshDesktop,
 ];
 
 impl Page {
@@ -129,7 +135,7 @@ impl Page {
 
     fn actions(self, fullscreen: bool) -> &'static [Action] {
         match self {
-            Self::Actions if fullscreen => &ACTIONS,
+            Self::Actions if fullscreen => ACTIONS,
             Self::Actions => &ACTIONS[2..],
             Self::SharedFolders => &[Action::Back, Action::ShareFolder],
             Self::Display if fullscreen => &DISPLAY_ACTIONS,
@@ -169,6 +175,7 @@ impl Action {
             Self::Dynamic => Some(i18n_key::RDP_DISPLAY_DYNAMIC_HELP),
             Self::RelativeMouse => Some(i18n_key::RDP_RELATIVE_MOUSE_HELP),
             Self::Monitors => Some(i18n_key::RDP_DISPLAY_MONITORS_HELP),
+            Self::RefreshDesktop => Some(i18n_key::RDP_REFRESH_DESKTOP_HELP),
             Self::VirtualMonitors => Some(i18n_key::RDP_DISPLAY_VIRTUAL_HELP),
             Self::Fit => Some(i18n_key::RDP_SCALE_DESKTOP_TO_FIT_THE_PANE),
             Self::Actual => {
@@ -412,6 +419,9 @@ impl RdpView {
             )
             .filter(|(_, action)| match action {
                 Action::SharedFolders => self.shares.enabled,
+                Action::RefreshDesktop => self.displays.refresh_ready,
+                #[cfg(feature = "rdp-enterprise")]
+                Action::SharingControl => self.sharing.is_some(),
                 Action::Monitors => self.displays.ready,
                 Action::RelativeMouse => self.relative.supported,
                 Action::VirtualMonitors => self.displays.ready && self.config.monitor_count > 1,
@@ -557,9 +567,15 @@ impl RdpView {
                             .as_ref()
                             .is_some_and(|transfer| transfer.available))
             }
-            Action::MuteAudio => self.state == State::Connected && self.config.audio_output,
+            Action::MuteAudio => self.state == State::Connected && self.config.audio_output.local(),
             Action::Microphone => self.state == State::Connected && self.config.audio_input,
             Action::RelativeMouse => self.state == State::Connected && self.relative.supported,
+            #[cfg(feature = "rdp-enterprise")]
+            Action::SharingControl => {
+                self.state == State::Connected
+                    && self.sharing.is_some_and(|s| s.joined && !s.paused)
+            }
+            Action::RefreshDesktop => self.displays.refresh_ready && self.state == State::Connected,
             Action::SecureAttention | Action::ConnectionInfo => self.state == State::Connected,
             Action::SendClipboard | Action::CopyRemote => {
                 self.state == State::Connected && self.config.clipboard
@@ -621,6 +637,15 @@ impl RdpView {
                     .relative
                     .enabled
                     .then_some(i18n_key::RDP_RELATIVE_MOUSE_HELP);
+            }
+            #[cfg(feature = "rdp-enterprise")]
+            Action::SharingControl => {
+                if let Some(status) = self.sharing {
+                    self.send(RdpCommand::RequestInteraction(!status.interactive), cx);
+                }
+            }
+            Action::RefreshDesktop => {
+                self.send(RdpCommand::RefreshDesktop, cx);
             }
             Action::Monitors => self.select_local_displays(cx),
             Action::VirtualMonitors => self.request_virtual_layout(cx),
@@ -886,6 +911,16 @@ impl RdpView {
                         },
                         Icon::Key,
                     ),
+                    #[cfg(feature = "rdp-enterprise")]
+                    Action::SharingControl => (
+                        if self.sharing.is_some_and(|s| s.interactive) {
+                            i18n_key::RDP_SHARING_RELEASE
+                        } else {
+                            i18n_key::RDP_SHARING_REQUEST
+                        },
+                        Icon::Desktop,
+                    ),
+                    Action::RefreshDesktop => (i18n_key::RDP_REFRESH_DESKTOP, Icon::Refresh),
                     Action::SecureAttention => (i18n_key::RDP_SEND_CTRL_ALT_DEL, Icon::Key),
                     Action::RelativeMouse => (i18n_key::RDP_RELATIVE_MOUSE, Icon::Check),
                     Action::ConnectionInfo => (i18n_key::RDP_CONNECTION_INFORMATION, Icon::Desktop),
@@ -1071,6 +1106,11 @@ impl RdpView {
             |depth| rustterm::trf!(i18n_key::RDP_DEPTH_BIT, depth = depth),
         );
         let mut rows = Vec::new();
+        #[cfg(feature = "rdp-enterprise")]
+        if let Some(status) = self.sharing {
+            rows.push((i18n_key::RDP_PARTICIPANTS, status.participants.to_string()));
+            rows.push((i18n_key::RDP_SHARING, sharing_text(status).to_owned()));
+        }
         if self.config.remote_app.is_none() {
             if let Some(ssh) = self.live_metrics.ssh_detail() {
                 rows.push((i18n_key::RDP_QUALITY_SSH_RTT, ssh));

@@ -1,4 +1,4 @@
-//! Single active pen as negotiated by MS-RDPEI version 2.0.
+//! MS-RDPEI 2.0 single pen and 3.0 simultaneous pen injection.
 use super::{Error, Result, TouchInput, finish_packet, frame_header, put_integer};
 use std::time::Instant;
 
@@ -24,6 +24,8 @@ pub enum PenPhase {
 /// A sample from a single digitizer pen, in remote virtual desktop pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PenFrame {
+    /// Stable slot in 0..4. Must be zero without negotiated multipen support.
+    pub device_id: u8,
     /// Monotonic time of the OS sample.
     pub captured_at: Instant,
     /// Position relative to the remote virtual desktop origin.
@@ -56,8 +58,8 @@ pub struct PenAttributes {
 }
 
 impl TouchInput {
-    pub(in crate::channels) fn pen_ready(&self) -> bool {
-        self.ready() && self.pen_negotiated
+    pub(in crate::channels) fn pen_capacity(&self) -> u8 {
+        if self.ready() { self.pen_devices } else { 0 }
     }
 
     pub(in crate::channels) fn pen_at(
@@ -65,11 +67,12 @@ impl TouchInput {
         sample: &PenFrame,
         now: Instant,
     ) -> Result<Option<Vec<u8>>> {
-        if !self.pen_ready() {
+        if sample.device_id >= self.pen_capacity() {
             return Ok(None);
         }
         let mut pen = *sample;
-        let last = self.last_pen;
+        let index = usize::from(sample.device_id);
+        let last = self.pens[index];
         let engaged = last.is_some_and(|p| matches!(p.phase, PenPhase::Down | PenPhase::Update));
         use PenPhase::*;
         let flags = match (engaged, pen.phase) {
@@ -98,49 +101,77 @@ impl TouchInput {
         {
             (pen.x, pen.y) = (previous.x, previous.y);
         }
-        let mut packet = frame_header(8, 1, pen.captured_at, now, &mut self.previous_pen_frame);
-        let fields = 1
-            | (u8::from(pen.attributes.pressure.is_some()) << 1)
-            | (u8::from(pen.attributes.rotation.is_some()) << 2)
-            | (u8::from(pen.attributes.tilt_x.is_some()) << 3)
-            | (u8::from(pen.attributes.tilt_y.is_some()) << 4);
-        packet.extend([0, fields]); // deviceId is zero for single-pen injection.
-        put_integer(&mut packet, i64::from(pen.x), 2, true);
-        put_integer(&mut packet, i64::from(pen.y), 2, true);
-        packet.extend([
-            flags,
-            u8::from(pen.attributes.barrel)
-                | (u8::from(pen.attributes.eraser) << 1)
-                | (u8::from(pen.attributes.inverted) << 2),
-        ]);
-        if let Some(p) = pen.attributes.pressure {
-            put_integer(&mut packet, i64::from(p), 2, false);
+        self.pens[index] = Some(pen);
+        let packet = self.pen_packet(pen.captured_at, now, Some((pen.device_id, flags)));
+        if matches!(pen.phase, Leave | Up | Cancel) {
+            self.pens[index] = None;
         }
-        if let Some(r) = pen.attributes.rotation {
-            put_integer(&mut packet, i64::from(r), 1, false);
+        Ok(Some(packet))
+    }
+
+    fn pen_packet(
+        &mut self,
+        captured: Instant,
+        now: Instant,
+        changed: Option<(u8, u8)>,
+    ) -> Vec<u8> {
+        let mut packet = frame_header(
+            8,
+            self.pens.iter().flatten().count(),
+            captured,
+            now,
+            &mut self.previous_pen_frame,
+        );
+        for pen in self.pens.iter().flatten() {
+            let contact = matches!(pen.phase, PenPhase::Down | PenPhase::Update);
+            let flags = match changed {
+                Some((id, flags)) if pen.device_id == id => flags,
+                Some(_) if contact => 0x1a,
+                Some(_) => 0x0a,
+                None if contact => 0x24,
+                None => 0x22,
+            };
+            encode(&mut packet, pen, flags);
         }
-        for tilt in [pen.attributes.tilt_x, pen.attributes.tilt_y]
-            .into_iter()
-            .flatten()
-        {
-            put_integer(&mut packet, i64::from(tilt), 1, true);
-        }
-        self.last_pen = (!matches!(pen.phase, Leave | Up | Cancel)).then_some(pen);
-        Ok(Some(finish_packet(packet)))
+        finish_packet(packet)
     }
 
     pub(in crate::channels) fn cancel_pen(&mut self) -> Option<Vec<u8>> {
-        let previous = self.last_pen?;
+        if self.pen_capacity() == 0 || self.pens.iter().all(Option::is_none) {
+            return None;
+        }
         let now = Instant::now();
-        self.pen_at(
-            &PenFrame {
-                captured_at: now,
-                phase: PenPhase::Cancel,
-                ..previous
-            },
-            now,
-        )
-        .ok()
+        let packet = self.pen_packet(now, now, None);
+        self.pens.fill(None);
+        Some(packet)
+    }
+}
+
+fn encode(packet: &mut Vec<u8>, pen: &PenFrame, flags: u8) {
+    let fields = 1
+        | (u8::from(pen.attributes.pressure.is_some()) << 1)
+        | (u8::from(pen.attributes.rotation.is_some()) << 2)
+        | (u8::from(pen.attributes.tilt_x.is_some()) << 3)
+        | (u8::from(pen.attributes.tilt_y.is_some()) << 4);
+    packet.extend([pen.device_id, fields]);
+    put_integer(packet, i64::from(pen.x), 2, true);
+    put_integer(packet, i64::from(pen.y), 2, true);
+    packet.extend([
+        flags,
+        u8::from(pen.attributes.barrel)
+            | (u8::from(pen.attributes.eraser) << 1)
+            | (u8::from(pen.attributes.inverted) << 2),
+    ]);
+    if let Some(p) = pen.attributes.pressure {
+        put_integer(packet, i64::from(p), 2, false);
+    }
+    if let Some(r) = pen.attributes.rotation {
+        put_integer(packet, i64::from(r), 1, false);
+    }
+    for tilt in [pen.attributes.tilt_x, pen.attributes.tilt_y]
+        .into_iter()
         .flatten()
+    {
+        put_integer(packet, i64::from(tilt), 1, true);
     }
 }

@@ -214,8 +214,8 @@ impl Workspace {
                     reconnect,
                     view: self.config.rdp_views.get(&profile.id).copied(),
                     ssh,
-                    config: config.clone(),
-                    secret,
+                    config: (**config).clone(),
+                    secret: secret.into(),
                 };
                 self.add_rdp(profile, launch, Some(id), None, window, cx);
             }
@@ -244,6 +244,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.closing || self.window_state.is_locked() || self.modal.is_some() {
+            return;
+        }
+        if let Connection::Rdp(config) = &profile.connection
+            && let Err(error) = rustterm::rdp::check_support(config)
+        {
+            self.error = Some(Message::from_error(error));
+            cx.notify();
             return;
         }
         let restart = match &profile.connection {
@@ -399,7 +406,8 @@ impl Workspace {
             references.push((profile_reference(&tunnel.profile), tunnel.secret.clone()));
         }
         self.remember_popup_focus(window, cx);
-        let sentinel_secret = matches!(&profile.connection, Connection::Redis(config) if config.topology == rustterm::config::RedisTopology::Sentinel)
+        let secondary_secret = (matches!(&profile.connection, Connection::Redis(config) if config.topology == rustterm::config::RedisTopology::Sentinel)
+            || profile.connection.rdp_gateway_account().is_some_and(|a|a.credential.is_none()))
             .then(|| cx.new(|cx| TextInput::new("", true, cx)));
         let auto_connect = !reenter_password
             && can_connect_with_saved_credentials(
@@ -411,7 +419,7 @@ impl Workspace {
             reconnect: retry,
             split,
             secret: field,
-            sentinel_secret,
+            secondary_secret,
             credentials: Default::default(),
             auto_connect,
             remember: false,
@@ -544,6 +552,7 @@ impl Workspace {
         let Some(Modal::Auth {
             profile,
             secret,
+            secondary_secret,
             tunnel,
             ..
         }) = &self.modal
@@ -561,6 +570,12 @@ impl Workspace {
                     && self.credential_state(input) == CredentialState::Manual
                     && input.read(cx).value().is_empty())
                 .then_some(input)
+            })
+            .or_else(|| {
+                secondary_secret.as_ref().filter(|field| {
+                    profile.connection.rdp_gateway_account().is_some()
+                        && field.read(cx).value().is_empty()
+                })
             })
     }
 
@@ -608,7 +623,7 @@ impl Workspace {
             reconnect: retry,
             split,
             secret,
-            sentinel_secret,
+            secondary_secret,
             remember,
             tunnel,
             ..
@@ -681,7 +696,7 @@ impl Workspace {
                 let launch = RedisLaunch {
                     config: config.clone(),
                     secret: (!value.expose().is_empty()).then_some(value),
-                    sentinel_secret: sentinel_secret.and_then(|input| {
+                    sentinel_secret: secondary_secret.and_then(|input| {
                         let secret = Secret::new(input.read(cx).value().to_owned());
                         input.update(cx, |input, cx| input.clear(cx));
                         (!secret.expose().is_empty()).then_some(secret)
@@ -695,8 +710,15 @@ impl Workspace {
                     reconnect: None,
                     view: self.config.rdp_views.get(&profile.id).copied(),
                     ssh,
-                    config: config.clone(),
-                    secret: value,
+                    config: (**config).clone(),
+                    secret: rustterm::rdp::RdpSecrets {
+                        desktop: value,
+                        gateway: secondary_secret.map(|field| {
+                            let password = Secret::new(field.read(cx).value().to_owned());
+                            field.update(cx, |input, cx| input.clear(cx));
+                            password
+                        }),
+                    },
                 };
                 self.add_rdp(profile, launch, reconnect, split, window, cx);
             }
@@ -837,6 +859,9 @@ impl Workspace {
     }
 
     pub(super) fn can_save_connection_credential(&self, profile: &Profile) -> bool {
+        if matches!(&profile.connection,Connection::Rdp(config) if !config.can_save_password()) {
+            return false;
+        }
         let Some((engine, config)) = profile.connection.sql() else {
             return true;
         };
@@ -959,14 +984,16 @@ fn trust_server_certificate(original: &Profile, current: &mut Profile, fingerpri
 
 pub(super) fn needs_password(profile: &Profile) -> bool {
     matches!(&profile.connection, Connection::Ssh(config) if matches!(config.auth, AuthMethod::Password { .. }))
-        || matches!(profile.connection, Connection::Rdp(_) | Connection::Pve(_))
+        || matches!(profile.connection, Connection::Pve(_))
+        || matches!(&profile.connection,Connection::Rdp(config) if config.requires_password())
         || matches!(&profile.connection, Connection::Elasticsearch(config) if config.auth != rustterm::config::ElasticsearchAuth::None)
 }
 
 fn can_connect_with_saved_credentials(profile: &Profile, tunnel: Option<&Profile>) -> bool {
-    (profile_reference(profile).is_some() || matches!(profile.connection, Connection::Telnet(_)) || matches!(&profile.connection, Connection::Elasticsearch(config) if config.auth == rustterm::config::ElasticsearchAuth::None))
+    (profile_reference(profile).is_some() || matches!(&profile.connection,Connection::Rdp(config) if !config.requires_password()) || matches!(profile.connection, Connection::Telnet(_)) || matches!(&profile.connection, Connection::Elasticsearch(config) if config.auth == rustterm::config::ElasticsearchAuth::None))
         // Sentinel has a separate, session-only password that the user may need
         // to supply even when the Redis data-node password is saved.
+        && profile.connection.rdp_gateway_account().is_none_or(|a|a.credential.is_some())
         && !matches!(&profile.connection, Connection::Redis(config)
             if config.topology == rustterm::config::RedisTopology::Sentinel)
         && tunnel.is_none_or(|profile| {
@@ -975,7 +1002,8 @@ fn can_connect_with_saved_credentials(profile: &Profile, tunnel: Option<&Profile
 }
 
 pub(super) fn credential_optional(profile: &Profile) -> bool {
-    matches!(&profile.connection, Connection::Telnet(_))
+    matches!(&profile.connection,Connection::Rdp(config) if !config.requires_password())
+        || matches!(&profile.connection, Connection::Telnet(_))
         || matches!(&profile.connection, Connection::Elasticsearch(config) if config.auth == rustterm::config::ElasticsearchAuth::None)
         || matches!(
             &profile.connection,
@@ -1403,6 +1431,24 @@ mod tests {
                 profile.name
             );
         }
+    }
+
+    #[test]
+    fn tls_interactive_login_never_fetches_or_prompts_for_a_desktop_password() {
+        let mut config = rustterm::config::RdpConfig::default();
+        config.security.authentication = rustterm::config::RdpAuthentication::Tls;
+        let profile = Profile::rdp("Interactive", config);
+        assert!(!needs_password(&profile));
+        assert!(credential_optional(&profile));
+        assert!(can_connect_with_saved_credentials(&profile, None));
+        let tunnel = Profile::ssh(
+            "Jump",
+            SshConfig {
+                auth: AuthMethod::Password { credential: None },
+                ..Default::default()
+            },
+        );
+        assert!(!can_connect_with_saved_credentials(&profile, Some(&tunnel)));
     }
 
     #[test]

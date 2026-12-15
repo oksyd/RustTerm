@@ -71,12 +71,12 @@ impl Store {
             rop: 0,
         }))
     }
-    pub(super) fn transfer(
+    pub(super) fn transfer<P: super::indexed::Pixel>(
         &mut self,
         region: &Region,
         area: Damage,
         start: [usize; 2],
-        surface: &mut [[u8; 4]],
+        surface: &mut [P],
         stride: usize,
     ) -> bool {
         if self.pixels.is_empty() {
@@ -91,9 +91,9 @@ impl Store {
             for x in 0..usize::from(area.width) {
                 let saved = &mut self.pixels[base + x * GRANULARITY];
                 if region.restore {
-                    surface[dest + x] = *saved;
+                    surface[dest + x] = P::from_color(*saved);
                 } else {
-                    *saved = surface[dest + x];
+                    *saved = surface[dest + x].color();
                 }
             }
         }

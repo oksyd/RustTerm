@@ -57,6 +57,7 @@ enum Step {
 
 pub(super) struct Worker<'a, R> {
     config: RdpConfig,
+    broker: handoff::BrokerSession,
     events: &'a mpsc::Sender<RdpEvent>,
     presented: &'a mut watch::Receiver<Option<rustrdp::FrameToken>>,
     session: bitmap_cache::CachedSession,
@@ -70,6 +71,9 @@ pub(super) struct Worker<'a, R> {
     touch_channel: Option<tokio_util::sync::DropGuard>,
     display_control_ready: bool,
     relative_mouse_ready: bool,
+    refresh_ready: bool,
+    #[cfg(feature = "rdp-enterprise")]
+    sharing: Option<Box<rustrdp::multiparty::Sharing>>,
     desktop_activity: crate::rdp::keepalive::DesktopActivity,
     activation_deadline: Option<Instant>,
     performance: RdpPerformance,
@@ -331,12 +335,25 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             }
             Incoming::Presented(Some(token)) => {
                 let outputs = self.session.acknowledge_frame(&token)?;
-                self.performance.acknowledged_frames += outputs.len() as u64;
+                self.performance.acknowledged_frames +=
+                    self.session.take_acknowledged_frame_count();
                 outputs
             }
             Incoming::Presented(None) => return Ok(Step::Skip),
             Incoming::Delivered(value) => return self.delivered(value).await,
             Incoming::Capture(value) => return self.captured(value).await,
+            #[cfg(feature = "rdp-enterprise")]
+            Incoming::Device(Some(peripherals::Reply::UserEvent(id, epoch, event))) => {
+                if !self.media.locked.load(Ordering::Acquire)
+                    && self.media.peripherals.current(id, epoch)
+                {
+                    self.events
+                        .send(*event)
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
+                return Ok(Step::Skip);
+            }
             Incoming::Device(reply) => {
                 let reply = if self.media.locked.load(Ordering::Acquire) {
                     None

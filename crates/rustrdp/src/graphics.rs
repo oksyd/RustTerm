@@ -551,12 +551,15 @@ impl Graphics {
             changed_entries[i] = *target != color;
             *target = color;
         }
-        let Some(indices) = &self.indices else {
-            return Ok(false);
-        };
         if !changed_entries.contains(&true) {
             return Ok(false);
         }
+        if let Some(orders) = &mut self.orders {
+            orders.palette_changed();
+        }
+        let Some(indices) = &self.indices else {
+            return Ok(false);
+        };
         let width = usize::from(self.width);
         let updated = |&index: &u16| changed_entries[usize::from(index)];
         let cursor = &self.underlay;

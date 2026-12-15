@@ -146,13 +146,10 @@ impl Workspace {
                         });
                     },
                     Some(event) = certificate_events.recv() => {
-                        if let RdpEvent::CertificateChallenge { host, port, fingerprint, previous_fingerprint, reply } = event {
-                            let detail = match previous_fingerprint {
-                                Some(previous) => rustterm::msg!(i18n_key::RDP_THE_RDP_SERVER_CERTIFICATE_HAS_CHANGED_SERVER_HOST_PORT_SAVED, host=host, port=port, previous=previous, fingerprint=fingerprint),
-                                None => rustterm::msg!(i18n_key::RDP_SERVER_HOST_PORT_CERTIFICATE_SHA_256_FINGERPRINT_VERIFY_THIS_FINGERPRINT, host=host, port=port, fingerprint=fingerprint),
-                            };
+                        if let RdpEvent::CertificateChallenge {host,port,fingerprint,previous_fingerprint,reply}=event {
+                            let (title,detail)=crate::app::ui::prompt::rdp_trust(&host,port,&fingerprint,previous_fingerprint.as_deref());
                             let _ = this.update_in(cx, |this, window, cx| {
-                                this.prompt_probe_trust(id, ProbeTrust::Rdp { detail, reply }, window, cx);
+                                this.prompt_probe_trust(id, ProbeTrust::Rdp { title,detail,reply }, window, cx);
                             });
                         }
                     },
@@ -184,7 +181,7 @@ impl Workspace {
         }
         let mut profile = form.profile(&self.config.profiles, cx)?;
         let credentials = form.secret_for_test(&self.config.profiles, cx)?;
-        let vpn_secret = form.vpn_password_override(&self.config.profiles, cx)?;
+        let vpn_secret = form.route_password_override(&self.config.profiles, cx)?;
         let tunnel = profile.connection.ssh_profile().map(|id| {
             self.config.profiles.iter()
                 .find(|saved| saved.id == id && matches!(saved.connection, Connection::Ssh(_)))
@@ -287,6 +284,7 @@ fn resolve_secret(
 enum ProbeTrust {
     Ssh(HostKeyChallenge),
     Rdp {
+        title: &'static str,
         detail: Message,
         reply: oneshot::Sender<CertificateDecision>,
     },
@@ -301,10 +299,10 @@ impl ProbeTrust {
                 window,
                 cx,
             )),
-            Self::Rdp { detail, .. } => {
+            Self::Rdp { title, detail, .. } => {
                 let response = window.prompt(
                     PromptLevel::Warning,
-                    tr(i18n_key::CONNECTIONS_VERIFY_RDP_CERTIFICATE),
+                    tr(title),
                     Some(&detail.render()),
                     &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::RDP_TRUST_ONCE)],
                     cx,

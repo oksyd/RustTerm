@@ -440,7 +440,8 @@ impl Picker {
             Purpose::CopyToRemoteClipboard => tr(key::COMMON_COPY).into(),
             Purpose::ShareReadOnlyFolder => tr(key::PICKER_CONFIRM_SHARE).into(),
             Purpose::DownloadDirectory => tr(key::PICKER_SELECT_FOLDER).into(),
-            Purpose::SaveFile(_) => tr(key::COMMON_SAVE).into(),
+            Purpose::OpenRdp => tr(key::RDP_FILE_OPEN).into(),
+            Purpose::SaveFile(_) | Purpose::SaveRdp(_) => tr(key::COMMON_SAVE).into(),
         };
         let unavailable = self.accept_unavailable(cx);
         let info = if self.purpose.selects_sources() && count != 0 {
@@ -461,6 +462,14 @@ impl Picker {
             .flex()
             .flex_col()
             .gap_2()
+            .when(matches!(self.purpose, Purpose::SaveRdp(_)), |d| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(c.muted))
+                        .child(tr(key::RDP_FILE_EXPORT_NOTICE)),
+                )
+            })
             .when_some(self.filename.clone(), |d, input| {
                 d.child(
                     div()

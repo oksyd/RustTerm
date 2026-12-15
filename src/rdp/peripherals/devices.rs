@@ -3,32 +3,53 @@ use rustrdp::Peripheral;
 
 #[derive(Default)]
 pub(super) struct Devices {
-    printer: Option<super::printer::Printer>,
+    printers: Vec<super::printer::Printer>,
     #[cfg(any(windows, target_os = "linux"))]
     smartcard: Option<super::smartcard::SmartCard>,
     #[cfg(any(windows, target_os = "linux"))]
-    serial: Option<(Peripheral, super::serial::Serial)>,
+    ports: Vec<(Peripheral, super::serial::Serial)>,
     pending: usize,
 }
 
 impl Devices {
     pub(super) fn new(config: &RdpConfig) -> Self {
         Self {
-            printer: config
-                .printer
-                .then(super::printer::Printer::local)
-                .flatten(),
+            printers: super::printer::Printer::selected(config),
             #[cfg(any(windows, target_os = "linux"))]
             smartcard: config
                 .smart_card
                 .then(super::smartcard::SmartCard::new)
                 .flatten(),
             #[cfg(any(windows, target_os = "linux"))]
-            serial: config.serial_port.as_deref().and_then(|path| {
-                let serial = super::serial::Serial::new(path)?;
-                let name = if cfg!(windows) { path } else { "COM1" };
-                Some((Peripheral::Serial(name.to_owned()), serial))
-            }),
+            ports: config
+                .serial_ports
+                .iter()
+                .enumerate()
+                .filter_map(|(i, path)| {
+                    let port = super::serial::Serial::new(path)?;
+                    let name = if cfg!(windows) {
+                        path.clone()
+                    } else {
+                        format!("COM{}", i + 1)
+                    };
+                    Some((Peripheral::Serial(name), port))
+                })
+                .chain(
+                    config
+                        .parallel_ports
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, path)| {
+                            let port = super::serial::Serial::parallel(path)?;
+                            let name = if cfg!(windows) {
+                                path.clone()
+                            } else {
+                                format!("LPT{}", i + 1)
+                            };
+                            Some((Peripheral::Parallel(name), port))
+                        }),
+                )
+                .collect(),
             pending: 0,
         }
     }
@@ -39,13 +60,20 @@ impl Devices {
             list.push(Peripheral::SmartCard);
         }
         #[cfg(any(windows, target_os = "linux"))]
-        if let Some((device, _)) = &self.serial {
-            list.push(device.clone());
-        }
-        if let Some(printer) = &self.printer {
-            list.push(printer.device.clone());
-        }
+        list.extend(self.ports.iter().map(|(device, _)| device.clone()));
+        list.extend(self.printers.iter().map(|p| p.device.clone()));
         list
+    }
+    pub(super) fn xps_count(&self) -> usize {
+        self.printers.iter().filter(|p| p.supports_xps()).count()
+    }
+    pub(super) fn xps_driver(&self, id: u32) -> Option<&dyn rustrdp::xps::Driver> {
+        self.printers.iter().find(|p| p.device.id() == id)?.driver()
+    }
+    pub(super) fn enable_xps(&mut self, id: u32, generation: u64) {
+        if let Some(printer) = self.printers.iter_mut().find(|p| p.device.id() == id) {
+            printer.enable_xps(generation);
+        }
     }
     pub(super) fn deferred(&self) -> bool {
         self.pending != 0
@@ -62,15 +90,11 @@ impl Devices {
     pub(super) fn handle(&mut self, request: DriveRequest, tx: &mpsc::Sender<Reply>) {
         let id = request.device_id;
         let mut reply = failure(&request);
-        if let Some(printer) = &mut self.printer
-            && id == printer.device.id()
-        {
+        if let Some(printer) = self.printers.iter_mut().find(|p| p.device.id() == id) {
             reply = printer.handle(&request);
         }
         #[cfg(any(windows, target_os = "linux"))]
-        if let Some((device, port)) = &mut self.serial
-            && id == device.id()
-        {
+        if let Some((_, port)) = self.ports.iter_mut().find(|(device, _)| device.id() == id) {
             reply = port.handle(&request);
         }
         #[cfg(any(windows, target_os = "linux"))]
@@ -93,10 +117,14 @@ mod tests {
     #[test]
     fn only_the_selected_queue_receives_one_complete_job() {
         let directory = tempfile::tempdir().unwrap();
-        let printer = super::super::printer::Printer::to_directory(directory.path());
+        let other = tempfile::tempdir().unwrap();
+        let mut printer = super::super::printer::Printer::to_directory(directory.path());
+        printer.device = Peripheral::printer_queue(2, "Test", "Second", false, false).unwrap();
+        let first = super::super::printer::Printer::to_directory(other.path());
+        let first_id = first.device.id();
         let id = printer.device.id();
         let mut devices = Devices {
-            printer: Some(printer),
+            printers: vec![first, printer],
             ..Default::default()
         };
         let (tx, mut rx) = mpsc::channel(1);
@@ -126,6 +154,8 @@ mod tests {
         let created = request(id, 0, 0, vec![0; 32]);
         assert_eq!(created.status, 0);
         let file = u32::from_le_bytes(created.data[..4].try_into().unwrap());
+        assert_ne!(request(first_id, 2, file, vec![0; 32]).status, 0);
+        assert!(std::fs::read_dir(other.path()).unwrap().next().is_none());
         let payload = b"%!PS-Adobe-3.0\nshowpage\n";
         let mut write = vec![0; 32];
         write[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());

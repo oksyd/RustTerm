@@ -17,6 +17,12 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         .await
                         .map_err(|_| RdpError::Disconnected)?;
                 }
+                Event::Logon(message) => {
+                    self.events
+                        .send(RdpEvent::Logon(message))
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
                 Event::KeyboardIme(ime) => {
                     self.events
                         .send(RdpEvent::KeyboardIme(ime))
@@ -34,6 +40,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         .send(RdpEvent::ReconnectTicket(cookie.map(|cookie| {
                             RdpReconnectTicket {
                                 cookie,
+                                broker_session: self.broker.id,
                                 config: Arc::new(self.config.clone()),
                                 fingerprint: self.sidebands.fingerprint().to_owned(),
                             }
@@ -47,12 +54,15 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     self.events
                         .send(RdpEvent::TouchReady {
                             channel,
-                            pen: self.session.pen_ready(),
+                            pen: self.session.pen_capacity(),
                         })
                         .await
                         .map_err(|_| RdpError::Disconnected)?;
                 }
                 Event::RemoteApp(event) => {
+                    if matches!(&event, rustrdp::remote_app::RemoteAppEvent::Window(_)) {
+                        self.graphics.clock.graphics_dirty(Instant::now());
+                    }
                     self.events
                         .send(RdpEvent::RemoteApp(event))
                         .await
@@ -80,6 +90,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     self.media.capture = None;
                 }
                 Event::Drives(state) => {
+                    #[cfg(feature = "rdp-enterprise")]
                     self.media.peripherals.reset(state.generation);
                     if !state.hotplug {
                         self.media.pending_shares = tokio::task::JoinSet::new();
@@ -101,12 +112,56 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         .await
                         .map_err(|_| RdpError::Disconnected)?;
                 }
+                #[cfg(feature = "rdp-enterprise")]
+                Event::StaticChannel {
+                    name: rustrdp::StaticChannelName::MULTIPARTY,
+                    data,
+                } => {
+                    let sharing = self
+                        .sharing
+                        .as_mut()
+                        .ok_or(RdpError::Protocol("unsolicited sharing update"))?;
+                    let before = sharing.status();
+                    sharing.receive(&data)?;
+                    let after = sharing.status();
+                    if after.interactive != before.interactive {
+                        outputs.extend(self.session.set_view_only(!after.interactive)?);
+                        if after.interactive {
+                            self.session.resume_input();
+                        } else {
+                            self.input_worker.desktop_deactivated();
+                        }
+                    }
+                    if after != before || after.response.is_some() {
+                        self.events
+                            .send(RdpEvent::Sharing(after))
+                            .await
+                            .map_err(|_| RdpError::Disconnected)?;
+                    }
+                }
+                Event::StaticChannel { .. } => {
+                    return Err(RdpError::Protocol("unregistered static channel"));
+                }
+                #[cfg(feature = "rdp-enterprise")]
+                Event::PrinterXps {
+                    device_id,
+                    generation,
+                } => {
+                    outputs.extend(self.media.peripherals.enable_xps(
+                        device_id,
+                        generation,
+                        &mut self.session,
+                    )?);
+                }
+                #[cfg(not(feature = "rdp-enterprise"))]
+                Event::PrinterXps { .. } => return Err(RdpError::Protocol("unregistered printer")),
                 Event::DynamicChannel(event) => {
                     if self.media.locked.load(Ordering::Acquire) {
                         outputs.extend(self.media.peripherals.cancel(&mut self.session)?);
                     }
                     outputs.extend(self.media.peripherals.channel(event, &mut self.session)?);
                 }
+                #[cfg(feature = "rdp-enterprise")]
                 Event::DriveRequest(request) if rustrdp::Peripheral::owns(request.device_id) => {
                     if self.media.locked.load(Ordering::Acquire) {
                         outputs.extend(self.media.peripherals.cancel(&mut self.session)?);

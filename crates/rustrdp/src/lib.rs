@@ -1,12 +1,12 @@
 //! An RDP client protocol engine with caller-owned transport, authentication and UI.
 //!
-//! The caller negotiates NLA, verifies the TLS peer and completes CredSSP before
-//! starting [`Connector`]. This crate never opens a socket, accesses a clipboard,
-//! starts a thread or accepts a server certificate on the caller's behalf.
+//! The caller selects a [`connection::NegotiationMode`] and authenticates the
+//! server. This crate never opens a socket, accesses a clipboard or trusts
+//! a server certificate on the caller's behalf.
 //!
 //! # Driving a connection
 //!
-//! Use [`connection::negotiation_request`] and
+//! For NLA, use [`connection::negotiation_request`] and
 //! [`connection::parse_negotiation_response`] before TLS, then authenticate the
 //! peer and complete CredSSP on the same transport. Create a [`Connector`] with
 //! the selected [`SecurityProtocol`], send [`Connector::start`], and feed each
@@ -16,6 +16,7 @@
 //! Check [`Connector::server_redirection`] or [`Session::server_redirection`]
 //! before feeding each primary-transport frame to follow authenticated handoffs.
 //! RDSTLS negotiation is explicit and never enabled on an ordinary NLA request.
+//! TLS-only mode uses interactive sign-in on the server.
 //!
 //! A transport can use [`wire::frame_size`] to separate partial or coalesced
 //! frames. The caller supplies receive/send queue bounds, timeouts, cancellation
@@ -45,6 +46,8 @@
 //! alone does not enable it for a connection.
 //! RDP 4.0–6.1 bulk receive decompression and lossy planar decoding require no dependencies
 //! and are enabled through [`ClientConfig`], independently of Cargo features.
+//! The optional `enterprise` feature adds RD Gateway, RDS broker routing,
+//! shared-session control and non-filesystem RDPDR device protocols.
 //! With the `parallel` feature, the caller can supply a shared Rayon pool for
 //! rendering independent Progressive tiles through `Session::set_graphics_thread_pool`.
 //!
@@ -59,8 +62,8 @@
 //! Use [`Connector::with_persistent_bitmap_cache`] with an authenticated peer's
 //! cache and [`Session::take_persistent_bitmaps`] at shutdown for both classic
 //! and graphics pipeline bitmaps. Protect the exported pixels as private data.
-//! Standard RemoteApp uses RAIL and windowing orders. Enhanced RemoteApp
-//! is unsupported. The host supplies the transport. Optional codecs
+//! RemoteApp uses RAIL window orders and can map RDPGFX surfaces to individual
+//! windows. The host supplies the transport. Optional codecs
 //! and CAL exchanges still need broader real-server interoperability validation.
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -80,43 +83,63 @@ mod channels;
 mod clipboard;
 pub mod compression;
 pub mod connection;
+mod desktop;
+pub use desktop::{AudioOutput, DesktopOptions, KeyboardLayout};
 mod drive;
+#[cfg(feature = "enterprise")]
+mod peripheral;
+#[cfg(feature = "enterprise")]
+pub use peripheral::{Peripheral, PrintRequest};
+#[cfg(feature = "enterprise")]
 pub mod gateway;
 #[cfg(feature = "graphics")]
 mod gfx;
 pub mod graphics;
 mod input;
+#[cfg(feature = "enterprise")]
+pub mod location;
+mod logon;
+pub use logon::LogonNotification;
 pub mod monitor;
+#[cfg(feature = "enterprise")]
+pub mod multiparty;
 pub mod multitransport;
+#[cfg(feature = "enterprise")]
+pub mod pnp;
 #[cfg(feature = "auto-reconnect")]
 mod reconnect;
 pub mod remote_app;
 mod session;
+#[cfg(feature = "enterprise")]
 pub mod smartcard;
 mod time_zone;
 pub mod udp;
+#[cfg(feature = "enterprise")]
 pub mod usb;
+#[cfg(feature = "enterprise")]
 pub mod webauthn;
 pub mod wire;
+#[cfg(feature = "enterprise")]
+pub mod xps;
 mod zgfx;
 
 #[cfg(feature = "auto-reconnect")]
 pub use reconnect::AutoReconnectCookie;
 
-pub use channels::DynamicChannelEvent;
 pub use channels::audio::{AudioEvent, AudioFormat, AudioSamples, AudioToken};
 pub use channels::audio_input::{CaptureEvent, CaptureRequest};
 pub use channels::clipboard::encode_clipboard_file_descriptors;
 pub use channels::rdpei::{
     PenAttributes, PenFrame, PenPhase, TouchAttributes, TouchContact, TouchFrame, TouchPhase,
 };
+pub use channels::{DynamicChannelEvent, StaticChannelName};
 pub use clipboard::{
     ClipboardContent, ClipboardFile, ClipboardFileRequest, MAX_CLIPBOARD_FILE_CHUNK,
     MAX_CLIPBOARD_FILES,
 };
 pub use compression::BulkCompression;
 pub use connection::{Connector, HandshakeOutput, NegotiationResponse, SecurityProtocol};
-pub use drive::{DriveCompletion, DriveList, DriveRequest, MAX_DRIVES, Peripheral, PrintRequest};
+pub use drive::{DriveCompletion, DriveList, DriveLock, DriveRange, DriveRequest, MAX_DRIVES};
 #[cfg(feature = "graphics")]
 pub use gfx::GraphicsFrameTiming;
 #[cfg(feature = "graphics")]
@@ -256,8 +279,14 @@ impl Limits {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u16)]
 pub enum ColorDepth {
+    /// Indexed palette color.
+    Bpp8 = 8,
+    /// RGB555 color.
+    Bpp15 = 15,
     /// RGB565 color, using 16 bits per pixel.
     Bpp16 = 16,
+    /// RGB888 color, using 24 bits per pixel.
+    Bpp24 = 24,
     /// Full RGB color, using 32 bits per pixel.
     #[default]
     Bpp32 = 32,
@@ -270,6 +299,8 @@ impl ColorDepth {
     }
 }
 
+const MAX_EXTERNAL_CHANNELS: usize = 96;
+
 /// Protocol preferences. Passwords and TLS policy belong to the transport caller.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -279,9 +310,14 @@ pub struct ClientConfig {
     pub domain: String,
     /// Nonempty client computer name, up to 15 UTF-16 code units.
     pub client_name: String,
+    /// Desktop preferences used in GCC, Client Info and Confirm Active.
+    pub desktop: DesktopOptions,
+    /// Windows ANSI code page of the license server, if known. Applies only to new CAL requests.
+    #[cfg(feature = "licensing")]
+    pub license_code_page: Option<u16>,
     /// Local time zone for servers that redirect it. None preserves anonymous UTC.
     pub time_zone: Option<ClientTimeZone>,
-    /// Launch one published application using Standard RemoteApp (no graphics pipeline).
+    /// Launch a published application. Enable the graphics pipeline for Enhanced RemoteApp.
     pub remote_app: Option<remote_app::RemoteApp>,
     /// Requested initial desktop width in pixels; default 1280.
     pub width: u16,
@@ -297,17 +333,17 @@ pub struct ClientConfig {
     pub clipboard: bool,
     /// Enable file clipboard transfers in both directions; requires `clipboard`. Default false.
     pub clipboard_files: bool,
-    /// Request audio playback and its control channel; default false.
+    /// Playback destination. The default is off.
     /// PCM and G.711 are always supported; `audio-codecs` adds AAC and ADPCM.
     /// Decoded samples exposed to the caller are always 16-bit PCM.
-    pub audio_output: bool,
+    pub audio_output: AudioOutput,
     /// Initial multi-monitor topology; empty uses the width/height single monitor.
     pub monitors: Vec<Monitor>,
     /// Permit microphone capture requests; default false.
     pub audio_input: bool,
     /// Local touch digitizer contact capacity. Zero disables the MS-RDPEI listener.
     pub touch_max_contacts: u8,
-    /// Offer single active-pen redirection when the local client can provide pen samples.
+    /// Offer pen redirection. RDPEI 2.0 accepts one pen and 3.0 can negotiate multiple pens.
     pub pen_input: bool,
     /// Advertise auto-reconnect and return session-bound cookies to the caller.
     #[cfg(feature = "auto-reconnect")]
@@ -315,18 +351,23 @@ pub struct ClientConfig {
     /// Explicitly shared device names. The caller supplies all filesystem access.
     pub shared_drives: Vec<String>,
     /// Optional RDPDR devices with host-provided I/O.
+    #[cfg(feature = "enterprise")]
     pub peripherals: Vec<Peripheral>,
     /// Negotiate session-local drive changes even if there are no initial drives.
     pub live_drives: bool,
     /// Extra reliable DVC listeners owned by the caller. Server-created instances
     /// are delivered separately through [Event::DynamicChannel].
     pub dynamic_channels: Vec<String>,
+    /// Additional static virtual channels requested at connection establishment.
+    pub static_channels: Vec<StaticChannelName>,
     /// Request the Display Control channel; default true.
     pub dynamic_resolution: bool,
     /// Enable the RDP Graphics Pipeline and its video codecs. Requires the
     /// `graphics` feature and presentation-driven acknowledgements.
     /// Disabled by default.
     pub graphics_pipeline: bool,
+    /// Send optional frame timing diagnostics to servers negotiating RDPGFX 10 or later.
+    pub graphics_qoe: bool,
     /// Optional platform H.264 decoder for negotiated AVC420 and AVC444 updates.
     #[cfg(feature = "graphics")]
     pub avc_decoder: Option<Avc420Factory>,
@@ -358,6 +399,9 @@ impl Default for ClientConfig {
             username: String::new(),
             domain: String::new(),
             client_name: "RustRDP".into(),
+            desktop: DesktopOptions::default(),
+            #[cfg(feature = "licensing")]
+            license_code_page: None,
             time_zone: None,
             remote_app: None,
             width: 1280,
@@ -366,9 +410,10 @@ impl Default for ClientConfig {
             desktop_scale: 100,
             clipboard: true,
             clipboard_files: false,
-            audio_output: false,
+            audio_output: AudioOutput::Off,
             dynamic_resolution: true,
             graphics_pipeline: false,
+            graphics_qoe: false,
             #[cfg(feature = "graphics")]
             avc_decoder: None,
             multitransport: false,
@@ -379,9 +424,11 @@ impl Default for ClientConfig {
             #[cfg(feature = "auto-reconnect")]
             auto_reconnect: false,
             shared_drives: Vec::new(),
+            #[cfg(feature = "enterprise")]
             peripherals: Vec::new(),
             live_drives: false,
             dynamic_channels: Vec::new(),
+            static_channels: Vec::new(),
             bulk_compression: None,
             allow_lossy_bitmaps: false,
             frame_acknowledgements: None,
@@ -391,6 +438,17 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    fn auto_reconnect_enabled(&self) -> bool {
+        #[cfg(feature = "auto-reconnect")]
+        {
+            self.auto_reconnect
+        }
+        #[cfg(not(feature = "auto-reconnect"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn primary_scale(&self) -> u32 {
         self.monitors
             .iter()
@@ -405,7 +463,18 @@ impl ClientConfig {
     /// [`Connector::new`] always performs this validation as well.
     pub fn validate(&self) -> Result<()> {
         self.limits.frame_bytes(self.width, self.height)?;
-        if self.dynamic_channels.len() > 32
+        self.desktop.validate(self.remote_app.is_some())?;
+        if self.static_channels.len() > self.limits.max_static_channels
+            || self.static_channels.len() > 31
+            || self.static_channels.iter().enumerate().any(|(i, name)| {
+                self.static_channels[..i]
+                    .iter()
+                    .any(|other| name.as_str().eq_ignore_ascii_case(other.as_str()))
+            })
+        {
+            return Err(Error::Invalid("static channel listeners"));
+        }
+        if self.dynamic_channels.len() > MAX_EXTERNAL_CHANNELS
             || self.dynamic_channels.iter().any(|name| {
                 name.is_empty()
                     || name.len() > 255
@@ -417,9 +486,9 @@ impl ClientConfig {
         }
         if let Some(app) = &self.remote_app {
             app.validate()?;
-            if self.graphics_pipeline || self.dynamic_resolution || !self.monitors.is_empty() {
+            if self.dynamic_resolution || !self.monitors.is_empty() {
                 return Err(Error::Unsupported(
-                    "RemoteApp requires a fixed single bitmap desktop",
+                    "RemoteApp requires a fixed single desktop",
                 ));
             }
         }
@@ -447,7 +516,28 @@ impl ClientConfig {
         {
             return Err(Error::Invalid("initial monitor desktop dimensions"));
         }
-        if self.peripherals.len() > 3
+        #[cfg(feature = "licensing")]
+        if self
+            .license_code_page
+            .is_some_and(|page| !connection::licensing::supports_code_page(page))
+        {
+            return Err(Error::Invalid("licensing code page"));
+        }
+        #[cfg(feature = "enterprise")]
+        if self.peripherals.len() > 64
+            || self
+                .peripherals
+                .iter()
+                .filter(|p| p.printer_flags() & 2 != 0)
+                .count()
+                > 1
+            || self
+                .peripherals
+                .iter()
+                .map(|p| p.data().len().saturating_add(20))
+                .sum::<usize>()
+                + 8
+                > self.limits.max_channel_message
             || self.peripherals.iter().enumerate().any(|(i, p)| {
                 !p.valid()
                     || self.peripherals[..i]
@@ -520,11 +610,18 @@ pub struct ConnectionInfo {
     pub(crate) nscodec: bool,
     pub(crate) frame_acknowledgements: bool,
     pub(crate) suppress_output_supported: bool,
+    pub(crate) refresh_rect_supported: bool,
+    pub(crate) rail_support: u32,
     pub(crate) message_channel_id: Option<u16>,
     pub(crate) multitransport_flags: u32,
 }
 
 impl ConnectionInfo {
+    /// Whether the server accepts explicit requests to repaint screen regions.
+    pub fn refresh_rect_supported(&self) -> bool {
+        self.refresh_rect_supported
+    }
+
     /// Current remote desktop width in pixels.
     pub fn width(&self) -> u16 {
         self.width

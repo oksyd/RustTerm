@@ -155,18 +155,27 @@ impl Camera {
     }
     /// Announce a camera using a private, session-scoped channel name.
     pub fn enumerate(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        self.enumerate_at(data, 0)
+    }
+    /// Session-scoped channel name for one selected camera (MS-RDPECAM 2.1).
+    pub fn channel(index: usize) -> String {
+        format!("RDCamera_RustTerm_{index}")
+    }
+    /// Announce one member of a multi-camera enumeration. No local device paths
+    /// or identifiers are included in the device-added message.
+    pub fn enumerate_at(&mut self, data: &[u8], index: usize) -> Result<Vec<u8>> {
         if data != [1, 4] || self.0 != State::Negotiating {
             return Err(Error::Invalid("camera version"));
         }
         self.0 = State::Idle;
         let mut msg = vec![1, 5];
         msg.extend(
-            "RustTerm Camera"
+            format!("RustTerm Camera {}", index.saturating_add(1))
                 .encode_utf16()
                 .chain([0])
                 .flat_map(u16::to_le_bytes),
         );
-        msg.extend(DEVICE.as_bytes());
+        msg.extend(Self::channel(index).as_bytes());
         msg.push(0);
         Ok(msg)
     }
@@ -384,6 +393,23 @@ mod tests {
         assert_eq!(
             camera.device(&[1, 11, 0]).unwrap(),
             Request::Reply(vec![1, 2, 3, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn camera_enumeration_assigns_each_selected_device_a_distinct_private_channel() {
+        let mut cameras = [Camera::default(), Camera::default()];
+        for (index, camera) in cameras.iter_mut().enumerate() {
+            assert_eq!(camera.begin(), [1, 3]);
+            let message = camera.enumerate_at(&[1, 4], index).unwrap();
+            assert!(message.ends_with(format!("RDCamera_RustTerm_{index}\0").as_bytes()));
+            assert!(camera.enumerate_at(&[1, 4], index).is_err());
+        }
+        let mode = MediaType::new(VideoFormat::Mjpeg, (320, 240), (25, 1)).unwrap();
+        cameras[1].activated(vec![mode]).unwrap();
+        assert_ne!(
+            cameras[0].device(&[1, 9]).unwrap(),
+            cameras[1].device(&[1, 9]).unwrap()
         );
     }
 

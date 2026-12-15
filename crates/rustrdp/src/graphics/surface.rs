@@ -1,6 +1,8 @@
 use crate::{Error, Limits, Result, wire::Reader};
 
-use super::{Graphics, OpenFrame, SurfaceCallback, bitmap, nscodec};
+#[cfg(test)]
+use super::nscodec;
+use super::{Graphics, OpenFrame, SurfaceCallback, bitmap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameMarker {
@@ -93,26 +95,13 @@ fn decode(data: &[u8], limits: Limits, supported: u32, nscodec: bool) -> Result<
         let top = usize::from(input.u16_le()?);
         let right = usize::from(input.u16_le()?);
         let bottom = usize::from(input.u16_le()?);
-        let depth = u16::from(input.u8()?);
-        let flags = input.u8()?;
-        input.skip(1)?;
-        let codec = input.u8()?;
-        let width = input.u16_le()?;
-        let height = input.u16_le()?;
-        let length = input.u32_le()? as usize;
-        if flags & !1 != 0 {
-            return Err(Error::Invalid("surface bitmap flags"));
-        }
+        let bitmap = bitmap::Extended::read(&mut input)?;
+        let (width, height) = (bitmap.width, bitmap.height);
         let bytes = limits.frame_bytes(width, height)?;
         decoded_bytes = decoded_bytes
             .checked_add(bytes)
             .filter(|bytes| *bytes <= limits.max_bitmap_bytes)
             .ok_or(Error::Limit("surface bitmap update size"))?;
-        if flags & 1 != 0 {
-            // TS_COMPRESSED_BITMAP_HEADER_EX contains only identifiers/timestamps.
-            input.skip(24)?;
-        }
-        let data = input.take(length)?;
         let width = usize::from(width);
         let height = usize::from(height);
         let (visible_width, visible_height) = if kind == 6 {
@@ -124,37 +113,7 @@ fn decode(data: &[u8], limits: Limits, supported: u32, nscodec: bool) -> Result<
             // SET_SURFACE_BITS uses the encoded dimensions, not the right/bottom hints.
             (width, height)
         };
-        let pixels = match codec {
-            0 => {
-                if !matches!(depth, 8 | 15 | 16 | 24 | 32) {
-                    return Err(Error::Unsupported("surface bitmap color depth"));
-                }
-                // Unencoded surface scan lines are packed, without TS_BITMAP_DATA padding.
-                let stride = width * usize::from(depth.div_ceil(8));
-                if data.len() != stride * height {
-                    return Err(Error::Invalid("raw surface bitmap length"));
-                }
-                bitmap::Pixels::Raw {
-                    data,
-                    stride,
-                    depth,
-                }
-            }
-            // MS-RDPNSC 3.1.8 permits RGB24 and ARGB32 images in a 32-bpp session.
-            1 if nscodec && matches!(depth, 24 | 32) => {
-                let planes = nscodec::Planes::parse(data, width, height)?;
-                // Narrow, padded RLE planes can exceed the bitmap's share of
-                // the update budget. Retain packed pixels in that case.
-                if planes.owned_bytes() > bytes {
-                    bitmap::Pixels::Bgra(planes.bottom_up_bitmap()?)
-                } else {
-                    bitmap::Pixels::NsCodec(Box::new(planes))
-                }
-            }
-            1 if !nscodec => return Err(Error::Unsupported("unnegotiated NSCodec")),
-            1 => return Err(Error::Invalid("NSCodec color depth")),
-            _ => return Err(Error::Unsupported("surface bitmap codec")),
-        };
+        let pixels = bitmap.pixels(nscodec)?;
         commands.push(Command::Bits(bitmap::Bitmap {
             left,
             top,

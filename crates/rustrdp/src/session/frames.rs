@@ -61,6 +61,7 @@ pub(super) enum Acknowledgement {
     #[cfg(feature = "graphics")]
     Graphics {
         total: u32,
+        queued: u32,
     },
 }
 
@@ -85,6 +86,7 @@ pub(super) struct Acknowledgements {
     next_sequence: u64,
     latest_surface_sequence: u64,
     pending: VecDeque<(u64, u32, Acknowledgement)>,
+    pub(super) confirmed: u64,
 }
 
 impl Acknowledgements {
@@ -95,6 +97,7 @@ impl Acknowledgements {
             next_sequence: 0,
             latest_surface_sequence: 0,
             pending: VecDeque::new(),
+            confirmed: 0,
         }
     }
 
@@ -119,8 +122,13 @@ impl Acknowledgements {
     }
 
     #[cfg(feature = "graphics")]
-    pub fn complete_graphics(&mut self, frame_id: u32, total: u32) -> Result<FrameToken> {
-        self.push(frame_id, Acknowledgement::Graphics { total })
+    pub fn complete_graphics(
+        &mut self,
+        frame_id: u32,
+        total: u32,
+        queued: u32,
+    ) -> Result<FrameToken> {
+        self.push(frame_id, Acknowledgement::Graphics { total, queued })
     }
 
     fn push(&mut self, frame_id: u32, kind: Acknowledgement) -> Result<FrameToken> {
@@ -201,9 +209,13 @@ impl Acknowledgements {
                 events.extend(encode(id, kind)?);
             }
         }
+        let count = self.pending.len();
         self.pending.retain(|&(sequence, _, kind)| {
             sequence > through || (!presented && kind.waits_for_presentation())
         });
+        self.confirmed = self
+            .confirmed
+            .saturating_add((count - self.pending.len()) as u64);
         Ok(events)
     }
 }
@@ -225,7 +237,7 @@ mod tests {
         for id in 1..=64 {
             assert!(
                 !receipts
-                    .complete_graphics(id, id)
+                    .complete_graphics(id, id, 0)
                     .unwrap()
                     .requires_presentation()
             );
@@ -238,7 +250,13 @@ mod tests {
         let mut encoded = Vec::new();
         receipts
             .acknowledge_with(Consumed::AllCopied, |id, kind| {
-                assert_eq!(kind, Acknowledgement::Graphics { total: id });
+                assert_eq!(
+                    kind,
+                    Acknowledgement::Graphics {
+                        total: id,
+                        queued: 0
+                    }
+                );
                 encoded.push(id);
                 Ok(Vec::new())
             })
@@ -252,19 +270,19 @@ mod tests {
         let mut receipts = Acknowledgements::new(true);
         let first = receipts.complete(10).unwrap().unwrap();
         let last = receipts.complete(10).unwrap().unwrap();
-        let gfx = receipts.complete_graphics(10, 1).unwrap();
+        let gfx = receipts.complete_graphics(10, 1, 0).unwrap();
         assert!(gfx.requires_presentation());
         assert_eq!(ids(receipts.acknowledge(&first, &info()).unwrap()), [10]);
         assert!(
             receipts
-                .complete_graphics(11, 2)
+                .complete_graphics(11, 2, 0)
                 .unwrap()
                 .requires_presentation()
         );
         assert_eq!(ids(receipts.acknowledge(&last, &info()).unwrap()), [10]);
         assert!(
             !receipts
-                .complete_graphics(12, 3)
+                .complete_graphics(12, 3, 0)
                 .unwrap()
                 .requires_presentation()
         );
@@ -272,7 +290,7 @@ mod tests {
         receipts.reset(true);
         assert!(
             !receipts
-                .complete_graphics(13, 1)
+                .complete_graphics(13, 1, 0)
                 .unwrap()
                 .requires_presentation()
         );
@@ -283,7 +301,7 @@ mod tests {
     fn output_consumption_leaves_legacy_frames_pending_until_presentation() {
         let mut acknowledgements = Acknowledgements::new(true);
         let legacy = acknowledgements.complete(1).unwrap().unwrap();
-        let graphics = acknowledgements.complete_graphics(2, 1).unwrap();
+        let graphics = acknowledgements.complete_graphics(2, 1, 0).unwrap();
         assert!(legacy.requires_presentation());
         assert!(graphics.requires_presentation());
         // A failed encoder must leave both types retryable.
@@ -300,7 +318,16 @@ mod tests {
                 Ok(Vec::new())
             })
             .unwrap();
-        assert_eq!(encoded, [(2, Acknowledgement::Graphics { total: 1 })]);
+        assert_eq!(
+            encoded,
+            [(
+                2,
+                Acknowledgement::Graphics {
+                    total: 1,
+                    queued: 0
+                }
+            )]
+        );
         assert_eq!(acknowledgements.pending.len(), 1);
         acknowledgements
             .acknowledge_with(Consumed::CopiedThrough(&legacy), |_, _| {
@@ -358,8 +385,8 @@ mod tests {
     fn pipeline_receipts_preserve_counts_without_legacy_ack_negotiation() {
         let mut acknowledgements = Acknowledgements::new(false);
         assert_eq!(acknowledgements.complete(1).unwrap(), None);
-        let first = acknowledgements.complete_graphics(91, 1).unwrap();
-        let second = acknowledgements.complete_graphics(3, 2).unwrap();
+        let first = acknowledgements.complete_graphics(91, 1, 0).unwrap();
+        let second = acknowledgements.complete_graphics(3, 2, 0).unwrap();
         assert!(!first.requires_presentation());
         assert!(!second.requires_presentation());
         let mut encoded = Vec::new();
@@ -372,8 +399,20 @@ mod tests {
         assert_eq!(
             encoded,
             [
-                (91, Acknowledgement::Graphics { total: 1 }),
-                (3, Acknowledgement::Graphics { total: 2 })
+                (
+                    91,
+                    Acknowledgement::Graphics {
+                        total: 1,
+                        queued: 0
+                    }
+                ),
+                (
+                    3,
+                    Acknowledgement::Graphics {
+                        total: 2,
+                        queued: 0
+                    }
+                )
             ]
         );
         assert!(

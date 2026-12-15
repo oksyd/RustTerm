@@ -55,6 +55,8 @@ pub(super) enum MenuAction {
     NewPostgres,
     NewSqlite,
     NewRdp,
+    ImportRdp,
+    ExportRdp,
     NewGroup,
     NewSubgroup,
     EditGroup,
@@ -162,6 +164,7 @@ impl Menu {
                         ),
                         MenuItem::new(i18n_key::COMMON_NEW_CONNECTION, "", NewConnection),
                         MenuItem::new(i18n_key::WORKSPACE_QUICK_OPEN_CONNECTION, "", QuickOpen),
+                        MenuItem::new(i18n_key::RDP_FILE_IMPORT, "", ImportRdp),
                         MenuItem::new(i18n_key::WORKSPACE_NEW_GROUP, "", NewGroup),
                         MenuItem::new(i18n_key::COMMON_SETTINGS_DIALOG, "Ctrl+,", Settings),
                         MenuItem::new(i18n_key::WORKSPACE_COMMAND_PALETTE, "", Palette),
@@ -342,6 +345,22 @@ impl Workspace {
                     action: MenuAction::ActivateTab(tab.id),
                 })
                 .collect(),
+            Menu::Profile(_)
+                if menu
+                    .profile(&self.config.profiles)
+                    .is_some_and(|p| matches!(p.connection, Connection::Rdp(_))) =>
+            {
+                let mut items = menu.items().to_vec();
+                let delete = items
+                    .iter()
+                    .position(|i| i.action == MenuAction::DeleteProfile)
+                    .unwrap_or(items.len());
+                items.insert(
+                    delete,
+                    MenuItem::new(i18n_key::RDP_FILE_EXPORT, "", MenuAction::ExportRdp),
+                );
+                items
+            }
             _ => menu.items().to_vec(),
         }
     }
@@ -635,6 +654,12 @@ impl Workspace {
                 .and_then(|id| self.config.groups.iter().find(|g| g.id == id))
                 .is_some_and(|g| action != GroupToRoot || g.parent.is_some());
         }
+        if action == ExportRdp {
+            return self
+                .menu
+                .and_then(|menu| menu.profile(&self.config.profiles))
+                .is_some_and(|p| matches!(p.connection, Connection::Rdp(_)));
+        }
         if matches!(action, NewConnection) {
             return self.application_menu() == Some(Menu::File);
         }
@@ -831,6 +856,12 @@ impl Workspace {
             NewClickHouse => self.edit_profile(None, ProfileKind::ClickHouse, window, cx),
             NewPostgres => self.edit_profile(None, ProfileKind::Postgres, window, cx),
             NewSqlite => self.edit_profile(None, ProfileKind::Sqlite, window, cx),
+            ImportRdp => self.pick_rdp_file(None, window, cx),
+            ExportRdp => {
+                if let Some(profile) = profile {
+                    self.pick_rdp_file(Some(profile), window, cx)
+                }
+            }
             NewRdp => self.edit_profile(None, ProfileKind::Rdp, window, cx),
             NewGroup => self.edit_group(None, None, window, cx),
             NewSubgroup => self.edit_group(None, group, window, cx),

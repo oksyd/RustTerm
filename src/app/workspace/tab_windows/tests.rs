@@ -98,6 +98,7 @@ fn workspace(
                 profile: Profile::local("Local", LocalConfig::default()),
                 panes,
                 restore: false,
+                rdp_file: None,
                 exit_update: Default::default(),
             },
             window,

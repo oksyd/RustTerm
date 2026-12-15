@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 
 pub(super) enum Handoff {
     RdsTls(Delegation),
+    #[cfg(feature = "rdp-enterprise")]
     Broker {
         session_id: u32,
         targets: Vec<String>,
@@ -15,8 +16,44 @@ pub(super) enum Handoff {
     },
 }
 
+/// The actual X.224 route on this leg, never inherited across redirects.
+#[derive(Default)]
+pub(super) struct BrokerSession {
+    pub id: Option<u32>,
+    #[cfg(feature = "rdp-enterprise")]
+    route: Option<Zeroizing<Vec<u8>>>,
+}
+impl BrokerSession {
+    pub fn new(_config: &RdpConfig, next: Option<&Handoff>) -> Self {
+        #[cfg(feature = "rdp-enterprise")]
+        let route = match next {
+            None => _config
+                .load_balance_info
+                .as_deref()
+                .map(|s| Zeroizing::new(s.as_bytes().to_vec())),
+            Some(Handoff::Broker { routing, .. }) => routing.clone(),
+            Some(Handoff::RdsTls(_)) => None,
+        };
+        Self {
+            id: next.map(Handoff::session_id),
+            #[cfg(feature = "rdp-enterprise")]
+            route,
+        }
+    }
+    pub fn parse(&self, data: &[u8]) -> Result<Option<Handoff>> {
+        Handoff::parse(
+            data,
+            #[cfg(feature = "rdp-enterprise")]
+            self.route.as_ref().map(|b| b.trim_suffix(b"\r\n")),
+        )
+    }
+}
+
 impl Handoff {
-    pub fn parse(data: &[u8]) -> Result<Option<Self>> {
+    fn parse(
+        data: &[u8],
+        #[cfg(feature = "rdp-enterprise")] sent: Option<&[u8]>,
+    ) -> Result<Option<Self>> {
         let mut header = data;
         take(&mut header, 2)?;
         let length = header.len();
@@ -25,7 +62,7 @@ impl Handoff {
         }
         let session_id = u32(&mut header)?;
         let flags = u32(&mut header)?;
-        if flags & 0x80 != 0 {
+        if flags & 0x80 != 0 && flags & 0x1000 == 0 {
             return Ok(None); // LB_NOREDIRECT is informational.
         }
         if flags & 0x4000 != 0 {
@@ -33,19 +70,30 @@ impl Handoff {
                 .map(Self::RdsTls)
                 .map(Some);
         }
-        let broker = rustrdp::connection::BrokerRedirection::parse(data)?;
-        Ok(Some(Self::Broker {
-            session_id,
-            targets: broker.targets,
-            username: broker.username,
-            domain: broker.domain,
-            routing: broker.routing_token.map(|t| Zeroizing::new(t.to_vec())),
-        }))
+        #[cfg(not(feature = "rdp-enterprise"))]
+        return Err(RdpError::Unsupported(
+            "RDS Connection Broker (rdp-enterprise)",
+        ));
+        #[cfg(feature = "rdp-enterprise")]
+        {
+            let Some(broker) = rustrdp::connection::BrokerRedirection::parse_for_route(data, sent)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Self::Broker {
+                session_id,
+                targets: broker.targets,
+                username: broker.username,
+                domain: broker.domain,
+                routing: broker.routing_token.map(|t| Zeroizing::new(t.to_vec())),
+            }))
+        }
     }
 
     pub fn session_id(&self) -> u32 {
         match self {
             Self::RdsTls(delegation) => delegation.session_id,
+            #[cfg(feature = "rdp-enterprise")]
             Self::Broker { session_id, .. } => *session_id,
         }
     }
@@ -57,6 +105,7 @@ impl Handoff {
                 config.domain.clone_from(&delegation.domain);
                 config.certificate_sha256 = Some(delegation.certificate_pin.clone());
             }
+            #[cfg(feature = "rdp-enterprise")]
             Self::Broker {
                 targets,
                 username,
@@ -107,15 +156,15 @@ impl Handoff {
         Ok(())
     }
 
-    pub fn request(&self) -> Result<Zeroizing<Vec<u8>>> {
-        use rustrdp::connection::{broker_request, negotiation_request, redirection_request};
+    pub fn request(
+        &self,
+        _mode: rustrdp::connection::NegotiationMode,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        use rustrdp::connection::redirection_request;
         let request = match self {
             Self::RdsTls(delegation) => redirection_request(&delegation.routing)?,
-            Self::Broker {
-                routing: Some(token),
-                ..
-            } => broker_request(token)?,
-            Self::Broker { routing: None, .. } => negotiation_request(),
+            #[cfg(feature = "rdp-enterprise")]
+            Self::Broker { routing, .. } => _mode.request(routing.as_deref().map(Vec::as_slice))?,
         };
         Ok(Zeroizing::new(request))
     }
@@ -258,7 +307,23 @@ mod tests {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
 
+    #[cfg(not(feature = "rdp-enterprise"))]
     #[test]
+    fn desktop_clients_do_not_follow_cross_host_broker_redirects() {
+        let mut packet = vec![0, 0, 0, 4, 0, 0, 23, 0, 0, 0, 0, 1, 0, 0];
+        let target = utf16("node.example.org\0");
+        packet.extend((target.len() as u32).to_le_bytes());
+        packet.extend(target);
+        let len = (packet.len() - 2) as u16;
+        packet[4..6].copy_from_slice(&len.to_le_bytes());
+        assert!(matches!(
+            BrokerSession::default().parse(&packet),
+            Err(RdpError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "rdp-enterprise")]
     fn broker_can_split_but_not_change_a_qualified_account() {
         let mut config = RdpConfig {
             host: "cluster.example".into(),
@@ -281,6 +346,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "rdp-enterprise")]
     fn broker_must_match_an_explicit_session_host_and_the_original_account() {
         let mut packet = vec![0, 0, 0, 4, 0, 0, 23, 0, 0, 0, 5, 1, 0, 0];
         for field in ["192.0.2.44\0", "User\0", "NODE.example\0"] {
@@ -290,7 +356,7 @@ mod tests {
         }
         let len = (packet.len() - 2) as u16;
         packet[4..6].copy_from_slice(&len.to_le_bytes());
-        let next = Handoff::parse(&packet).unwrap().unwrap();
+        let next = BrokerSession::default().parse(&packet).unwrap().unwrap();
         let mut config = super::super::RdpConfig {
             host: "broker.example".into(),
             username: "user".into(),
@@ -310,7 +376,7 @@ mod tests {
         assert!(config.certificate_sha256.is_none());
         assert_eq!(next.session_id(), 23);
         packet[10] |= 0x80;
-        assert!(Handoff::parse(&packet).unwrap().is_none());
+        assert!(BrokerSession::default().parse(&packet).unwrap().is_none());
     }
 
     fn packet(domain: bool, terminated_certificate: bool) -> (Vec<u8>, Vec<u8>) {
@@ -356,7 +422,9 @@ mod tests {
         for domain in [false, true] {
             for terminated in [false, true] {
                 let (packet, cert) = packet(domain, terminated);
-                let Some(Handoff::RdsTls(handoff)) = Handoff::parse(&packet).unwrap() else {
+                let Some(Handoff::RdsTls(handoff)) =
+                    BrokerSession::default().parse(&packet).unwrap()
+                else {
                     panic!("expected a delegated RDSTLS target");
                 };
                 assert_eq!(handoff.username, "handoff-user");
@@ -373,20 +441,20 @@ mod tests {
     fn malformed_or_unsupported_handoffs_fail_without_exposing_tokens() {
         let (packet, _) = packet(false, false);
         for length in 0..packet.len() {
-            assert!(Handoff::parse(&packet[..length]).is_err());
+            assert!(BrokerSession::default().parse(&packet[..length]).is_err());
         }
         for flags in [0x0001_c017u32, 0x0001_8016, 0x0001_c056] {
             let mut changed = packet.clone();
             changed[10..14].copy_from_slice(&flags.to_le_bytes());
             assert!(matches!(
-                Handoff::parse(&changed),
+                BrokerSession::default().parse(&changed),
                 Err(RdpError::Unsupported(_))
             ));
         }
         let mut oversized = packet;
         oversized[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
-            Handoff::parse(&oversized),
+            BrokerSession::default().parse(&oversized),
             Err(RdpError::Limit(_))
         ));
         assert!(certificate_pin(&[0; 12]).is_err());

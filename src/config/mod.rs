@@ -38,7 +38,10 @@ pub use managed_keys::{KeyExport, ManagedKeys};
 pub use paths::{AppPaths, cache_dir, config_dir};
 pub use profiles::{Connection, Group, Profile};
 pub use pve::{PveAuth, PveConfig, PveVmConnection};
-pub use rdp::{RdpConfig, RdpQuality, RdpRemoteApp, RdpSharedFolder};
+pub use rdp::{
+    RdpAuthentication, RdpConfig, RdpGatewayAccount, RdpGatewayIdentity, RdpGatewayMode,
+    RdpKeyboard, RdpQuality, RdpRemoteApp, RdpSecurity, RdpSession, RdpSharedFolder, RdpShortcuts,
+};
 pub use recents::RecentConnections;
 pub use redis::{RedisConfig, RedisEndpoint, RedisTopology};
 pub use settings::{

@@ -69,7 +69,7 @@ impl Snapshot {
             if !self.data.profiles.contains_key(&profile.id) {
                 continue;
             }
-            for role in [Role::Login, Role::Gateway] {
+            for role in Role::ALL {
                 let binding = self.data.binding(profile.id, role);
                 let compatible = binding.is_some() && binding == old.binding(profile.id, role);
                 let prior = existing

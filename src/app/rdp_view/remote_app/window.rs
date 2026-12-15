@@ -13,6 +13,10 @@ pub(super) struct ApplicationWindow {
     pub window_state: WindowState,
     surface: surface::Surface,
     pub limits: SizeLimits,
+    pub(super) follow_layout: bool,
+    layout: u32,
+    #[cfg(windows)]
+    ime: Option<keyboard::ime::Context>,
     owner: WeakEntity<RdpView>,
     sender: RdpSender,
     focus: FocusHandle,
@@ -82,6 +86,15 @@ impl ApplicationWindow {
                 }));
                 if window.is_window_active() {
                     this.focus.focus(window);
+                    this.sync_layout(cx);
+                    #[cfg(windows)]
+                    if let Some(status) = this
+                        .owner
+                        .upgrade()
+                        .and_then(|owner| owner.read(cx).keyboard.remote_ime)
+                    {
+                        this.sync_ime(status, window);
+                    }
                 }
                 cx.notify();
             }),
@@ -100,6 +113,10 @@ impl ApplicationWindow {
         let this = Self {
             remote,
             owner,
+            follow_layout: false,
+            layout: keyboard::layout(cx).layout,
+            #[cfg(windows)]
+            ime: None,
             sender,
             window_state,
             clipboard,
@@ -153,7 +170,41 @@ impl ApplicationWindow {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn sync_ime(&mut self, status: rustrdp::KeyboardIme, window: &Window) {
+        if self.enabled()
+            && window.is_window_active()
+            && self.focus.is_focused(window)
+            && self.preedit.is_empty()
+            && let Some(hwnd) = crate::app::window_controls::native_handle(window)
+        {
+            keyboard::ime::Context::sync(&mut self.ime, hwnd, status);
+        }
+    }
+
+    fn sync_layout(&mut self, cx: &App) {
+        if !self.follow_layout {
+            return;
+        }
+        let layout = keyboard::layout(cx);
+        if layout.layout != 0
+            && self.layout != layout.layout
+            && self.send(RdpCommand::RemoteApp(RemoteAppCommand::InputProfile(
+                rustrdp::remote_app::InputProfile::Keyboard {
+                    layout: layout.layout,
+                    language: layout.language,
+                },
+            )))
+        {
+            self.layout = layout.layout;
+        }
+    }
+
     pub fn release(&mut self) {
+        #[cfg(windows)]
+        {
+            self.ime = None;
+        }
         let _ = self.sender.try_send(RdpCommand::ReleaseAll);
         self.keys.clear();
         self.modifiers = Modifiers::default();
@@ -203,7 +254,7 @@ impl ApplicationWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !cfg!(target_os = "linux") || !self.enabled() {
+        if !self.enabled() {
             return;
         }
         self.local_move = start;
@@ -212,7 +263,17 @@ impl ApplicationWindow {
             self.release();
             return;
         }
+        #[cfg(windows)]
+        {
+            self.local_move = if kind == 9 {
+                crate::app::window_controls::start_move(window)
+            } else {
+                crate::app::window_controls::start_resize(window, kind)
+            };
+        }
+        #[cfg(not(windows))]
         use gpui::ResizeEdge;
+        #[cfg(not(windows))]
         match kind {
             1 => window.start_window_resize(ResizeEdge::Left),
             2 => window.start_window_resize(ResizeEdge::Right),
@@ -396,6 +457,7 @@ impl ApplicationWindow {
         if !self.enabled() || self.local_move || !self.preedit.is_empty() {
             return;
         }
+        self.sync_layout(cx);
         let key = &event.keystroke;
         if self.clipboard && super::super::input::copy_shortcut(&key.key, key.modifiers) {
             let _ = self.owner.update(cx, |owner, cx| {

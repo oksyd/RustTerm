@@ -10,6 +10,7 @@ mod scale;
 #[cfg(test)]
 mod tests;
 mod wavelet;
+mod windows;
 
 use std::{
     collections::BTreeMap,
@@ -140,6 +141,7 @@ impl From<Damage> for Rect {
 }
 
 struct Surface {
+    alpha: bool,
     width: u16,
     height: u16,
     pixels: Vec<u8>,
@@ -153,6 +155,7 @@ pub(crate) struct OutputMapping {
     pub(crate) target: (u16, u16),
     pub(crate) scale: Option<scale::Scale>,
     pending: bool,
+    window: Option<windows::Window>,
 }
 
 impl Surface {
@@ -360,7 +363,7 @@ use crate::CachedBitmap;
 pub(crate) enum FrameEvent {
     MonitorLayout(Vec<[i32; 4]>),
     Begin(u32),
-    End { id: u32, total: u32 },
+    End { id: u32, total: u32, queued: u32 },
     Reset { width: u16, height: u16 },
 }
 
@@ -424,6 +427,10 @@ pub(crate) struct Gfx {
     clear: clear::Decoder,
     rfx: rfx::Decoder,
     decoded_frames: u32,
+    pub(crate) report_qoe: bool,
+    pub(crate) remote_app: bool,
+    clock_origin: Option<Instant>,
+    last_qoe: Option<(u32, [u8; 12])>,
     open_timing: Option<(Instant, GraphicsFrameTiming)>,
     frame_timing: GraphicsFrameTiming,
     codec: Option<crate::GraphicsCodec>,
@@ -455,6 +462,10 @@ impl Gfx {
             clear: clear::Decoder::new(),
             rfx: rfx::Decoder::new(),
             decoded_frames: 0,
+            report_qoe: false,
+            remote_app: false,
+            clock_origin: None,
+            last_qoe: None,
             open_timing: None,
             frame_timing: GraphicsFrameTiming::default(),
             codec: None,
@@ -508,9 +519,35 @@ impl Gfx {
         self.progressive.end_frame();
         self.open_timing = None;
     }
-    pub(crate) fn acknowledge(id: u32, total: u32) -> Vec<u8> {
+    // MS-RDPEGFX 2.2.2.21 and 3.3.5.21. Only the latest decoded
+    // frame is eligible, even when a receipt commits several frames.
+    pub(crate) fn qoe(&self, id: u32, total: u32) -> Option<Vec<u8>> {
+        let (last, body) = self.last_qoe?;
+        (id == last && total == self.decoded_frames).then(|| pdu(0x16, &body))
+    }
+
+    fn timing_receipt(&mut self, id: u32, start: Instant, end: Instant, composed: Instant) {
+        let origin = *self.clock_origin.get_or_insert(start);
+        let stamp = start.saturating_duration_since(origin).as_millis() as u32;
+        let elapsed = |a: Instant, b: Instant| {
+            let span = b.saturating_duration_since(a);
+            if span > Duration::from_secs(65) {
+                0
+            } else {
+                span.as_millis() as u16
+            }
+        };
+        let mut body = [0; 12];
+        body[..4].copy_from_slice(&id.to_le_bytes());
+        body[4..8].copy_from_slice(&stamp.to_le_bytes());
+        body[8..10].copy_from_slice(&elapsed(start, end).to_le_bytes());
+        body[10..].copy_from_slice(&elapsed(end, composed).to_le_bytes());
+        self.last_qoe = Some((id, body));
+    }
+
+    pub(crate) fn acknowledge(id: u32, total: u32, queued: u32) -> Vec<u8> {
         let mut body = Vec::with_capacity(12);
-        for field in [0, id, total] {
+        for field in [queued, id, total] {
             body.extend_from_slice(&field.to_le_bytes());
         }
         pdu(0x0d, &body)
@@ -757,7 +794,8 @@ impl Gfx {
                     let id = body.u16_le()?;
                     let width = body.u16_le()?;
                     let height = body.u16_le()?;
-                    pixel_format(body.u8()?)?;
+                    let format = body.u8()?;
+                    pixel_format(format)?;
                     let bytes = self.limits.frame_bytes(width, height)?;
                     if self.surfaces.contains_key(&id) {
                         return Err(Error::Invalid("duplicate graphics surface"));
@@ -779,6 +817,7 @@ impl Gfx {
                     self.surfaces.insert(
                         id,
                         Surface {
+                            alpha: format == 0x21,
                             width,
                             height,
                             pixels,
@@ -812,19 +851,27 @@ impl Gfx {
                 12 => {
                     let id = body.u32_le()?;
                     body.finish()?;
+                    let end = (self.report_qoe && self.version.is_some_and(|v| v >= 0x000a_0002))
+                        .then(&mut now);
                     graphics.end_frame(id)?;
                     self.progressive.end_frame();
-                    output_changed |= self.compose(graphics);
+                    output_changed |= self.compose(graphics)?;
                     // Exclude snapshot and presentation work in the caller's END callback.
-                    let timing = self
-                        .open_timing
-                        .take()
-                        .map(|(start, wire)| (now() - start, wire));
+                    self.last_qoe = None;
+                    let timing = self.open_timing.take().map(|(start, wire)| {
+                        let composed = now();
+                        if let Some(end) = end {
+                            self.timing_receipt(id, start, end, composed);
+                        }
+                        (composed.saturating_duration_since(start), wire)
+                    });
                     self.decoded_frames = self.decoded_frames.wrapping_add(1);
                     on_frame(
                         FrameEvent::End {
                             id,
                             total: self.decoded_frames,
+                            // Bytes already buffered behind this END, excluding non-GFX channels.
+                            queued: reader.remaining_len().min((u32::MAX - 1) as usize) as u32,
                         },
                         graphics,
                     )?;
@@ -832,6 +879,7 @@ impl Gfx {
                         self.frame_timing.record(span, wire);
                     }
                 }
+                0x15 | 0x18 => self.map_window(&mut body, kind == 0x18)?,
                 0x0f | 0x17 => {
                     let id = body.u16_le()?;
                     let reserved = body.u16_le()?;
@@ -860,6 +908,7 @@ impl Gfx {
                     };
                     surface.mapping = Some(OutputMapping {
                         origin: (x, y),
+                        window: None,
                         target,
                         scale: (source != target).then(|| scale::Scale::new(source, target)),
                         pending: true,
@@ -881,7 +930,7 @@ impl Gfx {
             }
         }
         if !graphics.frame_in_progress() {
-            output_changed |= self.compose(graphics);
+            output_changed |= self.compose(graphics)?;
         }
         Ok(output_changed)
     }
@@ -957,23 +1006,28 @@ impl Gfx {
         destination.put_points(body, count, size, source.pixels_from(rect), stride)
     }
 
-    fn compose(&mut self, graphics: &mut Graphics) -> bool {
+    fn compose(&mut self, graphics: &mut Graphics) -> Result<bool> {
         let mut changed = false;
         for (&id, surface) in &mut self.surfaces {
             if let Some(mapping) = &mut surface.mapping
                 && (std::mem::take(&mut mapping.pending) || !surface.damage.regions().is_empty())
             {
-                changed |= graphics.compose(
-                    id,
-                    &surface.pixels,
-                    usize::from(surface.width),
-                    &mut surface.damage,
-                    mapping,
-                );
+                if mapping.window.is_some() {
+                    mapping.compose_window(&surface.pixels, surface.width, surface.alpha)?;
+                    changed = true;
+                } else {
+                    changed |= graphics.compose(
+                        id,
+                        &surface.pixels,
+                        usize::from(surface.width),
+                        &mut surface.damage,
+                        mapping,
+                    );
+                }
             }
             surface.damage.clear();
         }
-        changed
+        Ok(changed)
     }
 
     fn wire_to_surface(&mut self, reader: &mut Reader<'_>) -> Result<()> {

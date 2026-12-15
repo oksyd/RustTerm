@@ -69,6 +69,16 @@ impl Scale {
         y: usize,
         dest: &mut [[u8; 4]],
     ) {
+        self.sample::<false>(pixels, stride, x, y, dest);
+    }
+    pub(super) fn sample<const ALPHA: bool>(
+        &self,
+        pixels: &[[u8; 4]],
+        stride: usize,
+        x: usize,
+        y: usize,
+        dest: &mut [[u8; 4]],
+    ) {
         let row = &self.y[y];
         let top = &pixels[usize::from(row.first) * stride..];
         let bottom = &pixels[usize::from(row.last) * stride..];
@@ -77,13 +87,15 @@ impl Scale {
             let left = usize::from(col.first);
             let right = usize::from(col.last);
             let wx = u32::from(col.weight);
-            for c in 0..3 {
+            for c in 0..if ALPHA { 4 } else { 3 } {
                 let blend = |line: &[[u8; 4]]| {
                     u32::from(line[left][c]) * (256 - wx) + u32::from(line[right][c]) * wx
                 };
                 out[c] = ((blend(top) * (256 - wy) + blend(bottom) * wy + 32768) >> 16) as u8;
             }
-            out[3] = 255;
+            if !ALPHA {
+                out[3] = 255;
+            }
         }
     }
 }

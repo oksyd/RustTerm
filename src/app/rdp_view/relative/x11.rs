@@ -8,7 +8,7 @@ use x11rb::{
         Event,
         xfixes::ConnectionExt as _,
         xinput::{self, ConnectionExt as _, DeviceClassData, ValuatorMode},
-        xproto::{AtomEnum, ConnectionExt as _, EventMask, GrabMode, GrabStatus},
+        xproto::{ConnectionExt as _, EventMask, GrabMode, GrabStatus},
     },
     rust_connection::RustConnection,
 };
@@ -23,23 +23,7 @@ impl Lock {
     pub(super) fn new() -> Option<Self> {
         let (connection, screen) = x11rb::connect(None).ok()?;
         let root = connection.setup().roots.get(screen)?.root;
-        // GPUI cannot return a raw window handle on X11. Require our focused
-        // client window, and never grab another process's pointer.
-        let window = connection.get_input_focus().ok()?.reply().ok()?.focus;
-        let pid = connection
-            .intern_atom(true, b"_NET_WM_PID")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
-        let owner = connection
-            .get_property(false, window, pid, AtomEnum::CARDINAL, 0, 1)
-            .ok()?
-            .reply()
-            .ok()?;
-        if owner.value32()?.next()? != std::process::id() {
-            return None;
-        }
+        let window = super::super::x11::focused_window(&connection)?;
         let version = connection
             .xinput_xi_query_version(2, 1)
             .ok()?

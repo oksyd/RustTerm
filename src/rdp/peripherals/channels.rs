@@ -1,25 +1,24 @@
 //! Route complete, unframed DVC messages by the name negotiated by rustrdp.
-use super::{Epoch, RdpConfig, Reply, camera, mpsc, usb};
-use rustrdp::DynamicChannelEvent;
+#[cfg(feature = "rdp-enterprise")]
+use super::services;
+use super::{Epoch, Offer, RdpConfig, Reply, camera, mpsc};
+use rustrdp::{DynamicChannelEvent, camera::Camera};
 use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::AtomicBool};
 
-#[derive(Clone, Copy)]
 enum Service {
     Enumerator,
-    Camera,
-    Usb,
-    #[cfg(windows)]
-    WebAuthn,
+    Camera(usize),
+    #[cfg(feature = "rdp-enterprise")]
+    Enterprise(services::Service),
 }
 
 pub(super) struct Channels {
     replies: mpsc::Sender<Reply>,
     opened: BTreeMap<u32, Service>,
-    camera: Option<camera::Capture>,
-    usb: Option<usb::Usb>,
-    #[cfg(windows)]
-    webauthn: Option<super::webauthn::Authenticator>,
+    cameras: Vec<camera::Capture>,
+    #[cfg(feature = "rdp-enterprise")]
+    pub(super) services: services::Services,
 }
 
 impl Channels {
@@ -29,108 +28,96 @@ impl Channels {
         stopped: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            #[cfg(feature = "rdp-enterprise")]
+            services: services::Services::new(config, replies.clone()),
             replies,
             opened: BTreeMap::new(),
-            camera: config
-                .camera
-                .then(|| camera::Capture::available(config.camera_device.as_deref(), stopped))
-                .flatten(),
-            usb: config
-                .usb_device
-                .as_deref()
-                .and_then(crate::config::rdp::usb_ids)
-                .and_then(usb::Usb::new),
-            #[cfg(windows)]
-            webauthn: config
-                .webauthn
-                .then(super::webauthn::Authenticator::default),
+            cameras: camera::Capture::selected(config, stopped),
         }
     }
 
-    pub(super) fn names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        if self.camera.is_some() {
-            names.extend([
-                rustrdp::camera::ENUMERATOR.into(),
-                rustrdp::camera::DEVICE.into(),
-            ]);
+    pub(super) fn offer(&self, config: &RdpConfig) -> Offer {
+        let mut offer = Offer::default();
+        if !self.cameras.is_empty() {
+            offer.names.push(rustrdp::camera::ENUMERATOR.into());
+            offer
+                .names
+                .extend((0..self.cameras.len()).map(Camera::channel));
         }
-        if self.usb.is_some() {
-            names.extend([
-                rustrdp::usb::CHANNEL_NAME.to_owned(),
-                rustrdp::usb::CHANNEL_NAME.to_owned(),
-            ]);
+        if config.camera && self.cameras.len() != config.camera_devices.len().max(1) {
+            offer.unavailable.push(crate::i18n::messages::RDP_CAMERA);
         }
-        #[cfg(windows)]
-        if self.webauthn.is_some() {
-            names.extend([
-                rustrdp::webauthn::CHANNEL.to_owned(),
-                rustrdp::webauthn::CHANNEL.to_owned(),
-            ]);
-        }
-        names
+        #[cfg(feature = "rdp-enterprise")]
+        self.services.advertise(config, &mut offer);
+        offer
     }
 
-    fn open(&mut self, id: u32, name: &str) -> Option<Vec<Vec<u8>>> {
+    fn open(&mut self, id: u32, _epoch: Epoch, name: &str) -> Option<Vec<Vec<u8>>> {
         let (service, replies) = match name {
-            rustrdp::camera::ENUMERATOR => (
-                Service::Enumerator,
-                vec![self.camera.as_mut()?.protocol.begin().to_vec()],
-            ),
-            rustrdp::camera::DEVICE if self.camera.as_ref()?.protocol.announced() => {
-                (Service::Camera, vec![])
+            rustrdp::camera::ENUMERATOR => {
+                let mut version = None;
+                for camera in &mut self.cameras {
+                    camera.release();
+                    version = Some(camera.protocol.begin());
+                }
+                (Service::Enumerator, vec![version?.to_vec()])
             }
-            rustrdp::usb::CHANNEL_NAME => (Service::Usb, self.usb.as_mut()?.open(id)?),
-            #[cfg(windows)]
-            rustrdp::webauthn::CHANNEL if self.webauthn.is_some() => (Service::WebAuthn, vec![]),
-            _ => return None,
+            _ => {
+                if let Some((index, _)) = self
+                    .cameras
+                    .iter()
+                    .enumerate()
+                    .find(|(i, c)| c.protocol.announced() && name == Camera::channel(*i))
+                {
+                    (Service::Camera(index), vec![])
+                } else {
+                    #[cfg(feature = "rdp-enterprise")]
+                    {
+                        let (service, replies) = self.services.open(id, _epoch, name)?;
+                        (Service::Enterprise(service), replies)
+                    }
+                    #[cfg(not(feature = "rdp-enterprise"))]
+                    return None;
+                }
+            }
         };
         self.opened.insert(id, service);
         Some(replies)
     }
     fn data(&mut self, id: u32, _epoch: Epoch, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-        match self.opened.get(&id)? {
-            Service::Enumerator => {
-                Some(vec![self.camera.as_mut()?.protocol.enumerate(bytes).ok()?])
-            }
-            Service::Camera => Some(vec![self.camera.as_mut()?.message(bytes)?]),
-            Service::Usb => self.usb.as_mut()?.data(id, bytes),
-            #[cfg(windows)]
-            Service::WebAuthn => {
-                self.webauthn
-                    .as_mut()?
-                    .message(id, _epoch, bytes, self.replies.clone())
-            }
+        match self.opened.get_mut(&id)? {
+            Service::Enumerator => self
+                .cameras
+                .iter_mut()
+                .enumerate()
+                .map(|(i, c)| c.protocol.enumerate_at(bytes, i).ok())
+                .collect(),
+            Service::Camera(index) => Some(vec![self.cameras.get_mut(*index)?.message(bytes)?]),
+            #[cfg(feature = "rdp-enterprise")]
+            Service::Enterprise(service) => self.services.data(service, id, _epoch, bytes),
         }
     }
 
     pub(super) fn handle(&mut self, epoch: Epoch, event: DynamicChannelEvent) {
         let (id, result) = match event {
-            DynamicChannelEvent::Opened { id, name } => (id, self.open(id, &name)),
+            DynamicChannelEvent::Opened { id, name } => (id, self.open(id, epoch, &name)),
             DynamicChannelEvent::Data { id, data } => (id, self.data(id, epoch, &data)),
             DynamicChannelEvent::Closed { id } => {
                 match self.opened.remove(&id) {
-                    Some(Service::Camera) => {
-                        if let Some(camera) = &mut self.camera {
+                    Some(Service::Camera(index)) => {
+                        if let Some(camera) = self.cameras.get_mut(index) {
                             camera.release();
                         }
                     }
                     Some(Service::Enumerator) => {
-                        if let Some(camera) = &mut self.camera {
+                        for camera in &mut self.cameras {
                             camera.reset();
                         }
+                        self.opened
+                            .retain(|_, service| !matches!(service, Service::Camera(_)));
                     }
-                    Some(Service::Usb) => {
-                        if let Some(usb) = &mut self.usb {
-                            usb.close(id);
-                        }
-                    }
-                    #[cfg(windows)]
-                    Some(Service::WebAuthn) => {
-                        if let Some(auth) = &mut self.webauthn {
-                            auth.close(id);
-                        }
-                    }
+                    #[cfg(feature = "rdp-enterprise")]
+                    Some(Service::Enterprise(service)) => self.services.close(id, service),
                     None => {}
                 }
                 return;

@@ -117,7 +117,7 @@ impl Default for ToolbarPosition {
 }
 
 impl ToolbarPosition {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn touch_bounds(&self) -> Bounds<Pixels> {
         self.bounds
     }
@@ -422,9 +422,9 @@ impl RdpView {
             return None;
         }
         let index = self.index;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let touch = self.touch.capacity() > 0;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let touch = false;
         #[cfg(test)]
         let touch = touch || cx.has_global::<tests::Touchscreen>();

@@ -150,7 +150,7 @@ impl Snapshot {
         if include_credentials {
             let mut credentials = BTreeMap::new();
             for profile in &config.profiles {
-                for slot in [Role::Login, Role::Gateway] {
+                for slot in Role::ALL {
                     let Some(reference) = slot.reference(profile) else {
                         continue;
                     };
@@ -201,19 +201,30 @@ impl Snapshot {
 enum Role {
     Login,
     Gateway,
+    RdpGateway,
 }
 
 impl Role {
+    const ALL: [Self; 3] = [Self::Login, Self::Gateway, Self::RdpGateway];
     fn reference(self, profile: &Profile) -> Option<crate::config::CredentialRef> {
         match self {
             Self::Login => profile.connection.credential_ref(),
             Self::Gateway => profile.connection.vpn_gateway().and_then(|g| g.credential),
+            Self::RdpGateway => profile
+                .connection
+                .rdp_gateway_account()
+                .and_then(|g| g.credential),
         }
     }
     fn assign(self, profile: &mut Profile, value: Option<crate::config::CredentialRef>) {
         match self {
             Self::Login => {
                 profile.connection.set_credential(value);
+            }
+            Self::RdpGateway => {
+                if let Some(account) = profile.connection.rdp_gateway_account_mut() {
+                    account.credential = value;
+                }
             }
             Self::Gateway => {
                 if let Some(vpn) = profile.connection.vpn_gateway_mut() {
@@ -229,6 +240,7 @@ impl Role {
             match role {
                 "login" => Self::Login,
                 "vpn" => Self::Gateway,
+                "rdg" => Self::RdpGateway,
                 _ => return None,
             },
         ))
@@ -238,6 +250,7 @@ impl Role {
         let role = match self {
             Self::Login => "login",
             Self::Gateway => "vpn",
+            Self::RdpGateway => "rdg",
         };
         format!("{id}/{role}")
     }
@@ -275,6 +288,15 @@ impl Document {
         let options = connection.get("options")?;
         let mut identity = match role {
             Role::Gateway => Value::Object(options.get("vpn")?.as_object()?.clone()),
+            Role::RdpGateway => {
+                if connection.get("type")?.as_str()? != "rdp"
+                    || options.get("gateway_account").is_none()
+                {
+                    return None;
+                }
+                let rdp: super::RdpConfig = serde_json::from_value(options.clone()).ok()?;
+                serde_json::to_value(rdp.gateway_identity()?).ok()?
+            }
             Role::Login => {
                 let supported = if connection.get("type")?.as_str()? == "ssh" {
                     matches!(

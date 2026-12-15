@@ -68,9 +68,15 @@ pub(crate) enum ChannelEvent {
     },
     Audio(AudioEvent),
     DynamicChannel(DynamicChannelEvent),
+    StaticChannel(StaticChannelName, Vec<u8>),
     Capture(audio_input::CaptureEvent),
     DriveRequest(crate::DriveRequest),
     Drives(crate::DriveList),
+    #[cfg(feature = "enterprise")]
+    PrinterXps {
+        device_id: u32,
+        generation: u64,
+    },
     DisplayReady,
     RemoteApp(crate::remote_app::RemoteAppEvent),
     #[cfg(feature = "graphics")]
@@ -111,6 +117,49 @@ enum Kind {
     Audio,
     Device,
     Rail,
+    External(StaticChannelName),
+}
+
+impl Kind {
+    fn built_in(name: &str) -> Option<Self> {
+        Some(match name {
+            "cliprdr" => Self::Clipboard,
+            "drdynvc" => Self::Dynamic,
+            "rdpsnd" => Self::Audio,
+            "rdpdr" => Self::Device,
+            "rail" => Self::Rail,
+            _ => return None,
+        })
+    }
+}
+
+/// Caller-registered CHANNEL_DEF name (MS-RDPBCGR 2.2.1.3.4.1).
+/// The bytes include the required NUL terminator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct StaticChannelName([u8; 8]);
+impl StaticChannelName {
+    /// MS-RDPEMC participant channel.
+    #[cfg(feature = "enterprise")]
+    pub const MULTIPARTY: Self = Self(*b"encomsp\0");
+    /// Validate a portable, printable channel name without reserving a built-in endpoint.
+    pub fn new(name: &str) -> Result<Self> {
+        if name.is_empty()
+            || name.len() > 7
+            || !name.bytes().all(|b| b.is_ascii_graphic())
+            || Kind::built_in(&name.to_ascii_lowercase()).is_some()
+        {
+            return Err(Error::Invalid("static channel listener"));
+        }
+        let mut bytes = [0; 8];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(Self(bytes))
+    }
+    /// Name without the terminating NUL or padding.
+    pub fn as_str(&self) -> &str {
+        str::from_utf8(&self.0)
+            .unwrap_or_default()
+            .trim_end_matches('\0')
+    }
 }
 
 struct Fragment {
@@ -132,11 +181,6 @@ impl Channels {
             return Err(Error::Limit("static channel count"));
         }
         let mut entries = Vec::with_capacity(channels.len());
-        let mut clipboard = false;
-        let mut dynamic = false;
-        let mut audio = false;
-        let mut device = false;
-        let mut rail = false;
         for channel in channels {
             if entries
                 .iter()
@@ -144,24 +188,32 @@ impl Channels {
             {
                 return Err(Error::Invalid("duplicate static channel ID"));
             }
-            let (kind, seen) = match channel.name.as_str() {
-                "cliprdr" => (Kind::Clipboard, &mut clipboard),
-                "drdynvc" => (Kind::Dynamic, &mut dynamic),
-                "rdpsnd" => (Kind::Audio, &mut audio),
-                "rdpdr" => (Kind::Device, &mut device),
-                "rail" => (Kind::Rail, &mut rail),
-                _ => return Err(Error::Unsupported("static channel")),
-            };
-            if *seen {
+            let kind = Kind::built_in(&channel.name)
+                .or_else(|| {
+                    config
+                        .static_channels
+                        .iter()
+                        .find(|name| name.as_str() == channel.name)
+                        .copied()
+                        .map(Kind::External)
+                })
+                .ok_or(Error::Unsupported("static channel"))?;
+            if entries.iter().any(|entry| entry.kind == kind) {
                 return Err(Error::Invalid("duplicate static channel name"));
             }
-            *seen = true;
             entries.push(StaticChannel {
                 id: channel.id,
                 kind,
                 fragment: None,
             });
         }
+        let device = Device::new(
+            &config.client_name,
+            config.shared_drives.clone(),
+            config.live_drives,
+        );
+        #[cfg(feature = "enterprise")]
+        let device = device.with_peripherals(config.peripherals.clone());
         let mut result = Self {
             channels: entries,
             clipboard: Clipboard::new(
@@ -170,13 +222,8 @@ impl Channels {
                 limits.max_channel_message,
             ),
             dynamic: DynamicChannels::new(limits),
-            audio: Audio::with_playback(limits.max_channel_message, config.audio_output),
-            device: Device::new(
-                &config.client_name,
-                config.shared_drives.clone(),
-                config.live_drives,
-            )
-            .with_peripherals(config.peripherals.clone()),
+            audio: Audio::with_playback(limits.max_channel_message, config.audio_output.local()),
+            device,
             rail: rail::Rail::new(config),
             limits,
             chunk_size: 0,
@@ -187,6 +234,10 @@ impl Channels {
         result.dynamic.configure(config);
         result.set_chunk_size(chunk_size)?;
         Ok(result)
+    }
+
+    pub fn set_rail_support(&mut self, support: u32) {
+        self.rail.set_support(support);
     }
 
     pub fn set_chunk_size(&mut self, size: usize) -> Result<()> {
@@ -245,6 +296,12 @@ impl Channels {
             Kind::Audio => self.audio.receive(&message)?,
             Kind::Device => self.device.receive(&message)?,
             Kind::Rail => self.rail.receive(&message)?,
+            Kind::External(name) => {
+                return Ok(vec![ChannelEvent::StaticChannel(
+                    name,
+                    message.into_owned(),
+                )]);
+            }
         };
         self.events(channel_id, actions)
     }
@@ -362,8 +419,12 @@ impl Channels {
     pub fn touch_ready(&self) -> bool {
         !self.suspended && self.dynamic.touch_ready()
     }
-    pub fn pen_ready(&self) -> bool {
-        !self.suspended && self.dynamic.pen_ready()
+    pub fn pen_devices(&self) -> u8 {
+        if self.suspended {
+            0
+        } else {
+            self.dynamic.pen_devices()
+        }
     }
     pub fn digitizer_input(
         &mut self,
@@ -477,6 +538,18 @@ impl Channels {
         let id = self.channel_id(Kind::Rail)?;
         let actions = self.rail.command(command)?;
         self.events(id, actions)
+    }
+
+    pub fn static_channel_open(&self, name: StaticChannelName) -> bool {
+        self.channel_id(Kind::External(name)).is_ok()
+    }
+    pub fn send_static(
+        &mut self,
+        name: StaticChannelName,
+        data: Vec<u8>,
+    ) -> Result<Vec<ChannelEvent>> {
+        let channel = self.channel_id(Kind::External(name))?;
+        self.events(channel, vec![Action::Send(data)])
     }
 
     fn channel_id(&self, kind: Kind) -> Result<u16> {

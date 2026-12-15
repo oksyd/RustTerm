@@ -79,6 +79,9 @@ pub(super) fn portable_profile(original: &Profile) -> Option<Profile> {
         _ => {}
     }
     profile.connection.set_credential(None);
+    if let Some(account) = profile.connection.rdp_gateway_account_mut() {
+        account.credential = None;
+    }
     if let Some(vpn) = profile.connection.vpn_gateway_mut() {
         vpn.credential = None;
     }
@@ -145,7 +148,14 @@ pub fn same_portable_config(a: &AppConfig, b: &AppConfig) -> bool {
                 (
                     p.id,
                     p.connection.credential_ref(),
-                    p.connection.vpn_gateway().and_then(|g| g.credential),
+                    p.connection
+                        .vpn_gateway()
+                        .and_then(|g| g.credential)
+                        .or_else(|| {
+                            p.connection
+                                .rdp_gateway_account()
+                                .and_then(|a| a.credential)
+                        }),
                 )
             })
     }
@@ -202,6 +212,9 @@ pub(super) fn auth_identity(connection: &Value) -> Vec<Value> {
         "token_id",
         "ssh_profile",
         "gateway",
+        "gateway_account",
+        "security",
+        "load_balance_info",
         "broker_targets",
         "vpn",
         "jump_hosts",
@@ -214,6 +227,18 @@ pub(super) fn auth_identity(connection: &Value) -> Vec<Value> {
         if let Some(value) = options.get(key) {
             fields.insert(key.into(), value.clone());
         }
+    }
+    for key in ["preconnection_id", "preconnection_blob", "multiparty"] {
+        if let Some(value) = options["session"].get(key) {
+            fields.insert(key.into(), value.clone());
+        }
+    }
+    if options
+        .pointer("/session/public_mode")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        fields.insert("public_mode".into(), Value::Bool(true));
     }
     vec![connection["type"].clone(), Value::Object(fields)]
 }
@@ -347,11 +372,16 @@ fn copy_rdp_local_settings(to: &mut crate::config::RdpConfig, from: &crate::conf
     to.shared_folders.clone_from(&from.shared_folders);
     to.local_monitors.clone_from(&from.local_monitors);
     to.camera = from.camera;
-    to.camera_device.clone_from(&from.camera_device);
+    to.camera_devices.clone_from(&from.camera_devices);
     to.smart_card = from.smart_card;
     to.webauthn = from.webauthn;
+    to.location = from.location;
     to.printer = from.printer;
+    to.printer_queues.clone_from(&from.printer_queues);
     to.persistent_bitmap_cache = from.persistent_bitmap_cache;
-    to.serial_port.clone_from(&from.serial_port);
-    to.usb_device.clone_from(&from.usb_device);
+    to.serial_ports.clone_from(&from.serial_ports);
+    to.parallel_ports.clone_from(&from.parallel_ports);
+    to.portable = from.portable;
+    to.portable_devices.clone_from(&from.portable_devices);
+    to.usb_devices.clone_from(&from.usb_devices);
 }

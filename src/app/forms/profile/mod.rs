@@ -477,10 +477,18 @@ impl ProfileForm {
         }
         // Parent summaries and the suggested name follow edits without changing
         // the stored draft or overwriting a name supplied by the user.
-        for (_, input) in &form.fields.0 {
+        for (_label, input) in &form.fields.0 {
+            #[cfg(feature = "rdp-enterprise")]
+            let label = *_label;
             form.input_subscriptions
-                .push(cx.subscribe(input, |_, _, event, cx| {
+                .push(cx.subscribe(input, move |_this, _, event, cx| {
                     if matches!(event, crate::app::text_input::InputEvent::Changed) {
+                        #[cfg(feature = "rdp-enterprise")]
+                        if matches!(label, i18n_key::RDP_GATEWAY | i18n_key::RDP_GATEWAY_USER)
+                            || label == i18n_key::RDP_KDC && _this.rdp.gateway_uses_kdc()
+                        {
+                            _this.clear_gateway_password(cx);
+                        }
                         cx.notify();
                     }
                 }));
@@ -530,7 +538,15 @@ impl ProfileForm {
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.draft(cx) != self.initial
+        #[cfg(feature = "rdp-enterprise")]
+        if self.rdg_password_enabled(cx)
+            && (self.rdp_view.gateway_password_cleared
+                || !self.rdp_view.gateway_password.read(cx).value().is_empty())
+        {
+            return true;
+        }
+        self.rdp.imported
+            || self.draft(cx) != self.initial
             || self.pve_certificate.is_some()
             || self.credential_dirty(cx)
             || (self.vpn_enabled
@@ -584,7 +600,7 @@ impl ProfileForm {
                 Connection::Postgres(self.sql_config(SqlEngine::Postgres, current_profiles, cx)?)
             }
             ProfileKind::Sqlite => Connection::Sqlite(self.sqlite_config(cx)?),
-            ProfileKind::Rdp => Connection::Rdp(self.rdp_config(current_profiles, cx)?),
+            ProfileKind::Rdp => Connection::Rdp(Box::new(self.rdp_config(current_profiles, cx)?)),
         };
         Ok(Profile {
             id: self.id,

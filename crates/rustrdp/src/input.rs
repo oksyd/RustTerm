@@ -750,6 +750,8 @@ mod tests {
             surface_commands: 0,
             nscodec: false,
             frame_acknowledgements: false,
+            refresh_rect_supported: false,
+            rail_support: 0,
             suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,

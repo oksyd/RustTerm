@@ -250,6 +250,21 @@ pub(super) fn set_basic(file: &File, times: [u64; 4], attrs: u32) -> IoResult<()
     })
 }
 
+pub(super) fn file_id(file: &File) -> IoResult<(u64, [u8; 16])> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo};
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: info is the fixed-sized output for FileIdInfo on this live handle.
+    check(unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+        )
+    })?;
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
 fn standard(file: &File) -> IoResult<FILE_STANDARD_INFO> {
     let mut info = FILE_STANDARD_INFO::default();
     // SAFETY: info is a writable FILE_STANDARD_INFO for the open handle.
@@ -414,6 +429,7 @@ pub(super) fn status(error: io::Error) -> u32 {
         Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => NOT_FOUND,
         Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS) => 0xc0000035,
         Some(ERROR_SHARING_VIOLATION) => 0xc0000043,
+        Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION) => locks::CONFLICT,
         Some(ERROR_DIR_NOT_EMPTY) => 0xc0000101,
         Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) => 0xc000007f,
         Some(ERROR_DIRECTORY) => 0xc0000103,
@@ -454,4 +470,50 @@ fn attributes_only_root_open_does_not_grant_directory_listing() {
         info.AccessFlags & (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES),
         FILE_READ_ATTRIBUTES
     );
+}
+
+pub(super) fn lock(file: &File, range: DriveRange, exclusive: Option<bool>) -> IoResult<()> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
+        },
+        System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0},
+    };
+    if range.length == 0 {
+        return Ok(());
+    }
+    let mut offset = OVERLAPPED {
+        Anonymous: OVERLAPPED_0 {
+            Anonymous: OVERLAPPED_0_0 {
+                Offset: range.offset as u32,
+                OffsetHigh: (range.offset >> 32) as u32,
+            },
+        },
+        ..Default::default()
+    };
+    let handle = file.as_raw_handle();
+    let low = range.length as u32;
+    let high = (range.length >> 32) as u32;
+    // SAFETY: the pinned handle was opened for synchronous I/O. The stack
+    // OVERLAPPED and file remain alive for the whole nonblocking operation.
+    let ok = unsafe {
+        match exclusive {
+            Some(write) => LockFileEx(
+                handle,
+                LOCKFILE_FAIL_IMMEDIATELY | if write { LOCKFILE_EXCLUSIVE_LOCK } else { 0 },
+                0,
+                low,
+                high,
+                &mut offset,
+            ),
+            None => UnlockFileEx(handle, 0, low, high, &mut offset),
+        }
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    Err(match status(io::Error::last_os_error()) {
+        locks::CONFLICT => locks::BUSY,
+        error => error,
+    })
 }

@@ -4,33 +4,75 @@ use super::credentials::{CredentialRef, validate_reference};
 use super::{Result, invalid, known_hosts, validate_path, validate_text};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+mod security;
+mod session;
+pub use security::{
+    RdpAuthentication, RdpGatewayAccount, RdpGatewayIdentity, RdpGatewayMode, RdpSecurity,
+};
+mod file;
+use session::audio_output;
+pub use session::{RdpKeyboard, RdpSession, RdpShortcuts};
 
 /// Remote desktop settings. Passwords are stored separately in the OS vault.
 /// A certificate pin is created only after explicitly trusting a server certificate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RdpConfig {
+    #[serde(skip_serializing_if = "RdpSecurity::is_default")]
+    pub security: RdpSecurity,
+    #[serde(skip_serializing_if = "RdpSession::is_default")]
+    pub session: RdpSession,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_account: Option<Box<RdpGatewayAccount>>,
+    /// Override only for RDS license servers with a known ANSI code page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license_code_page: Option<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub broker_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_balance_info: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub persistent_bitmap_cache: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub printer: bool,
+    /// An empty list selects only the system default printer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub printer_queues: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub smart_card: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub camera: bool,
-    /// Host-local opaque identifier. A missing explicit device never selects another camera.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub camera_device: Option<String>,
+    /// Host-local opaque identifiers. A missing selection never activates another camera.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        alias = "camera_device",
+        deserialize_with = "device_list"
+    )]
+    pub camera_devices: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub portable: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub portable_devices: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub webauthn: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usb_device: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub serial_port: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub location: bool,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        alias = "usb_device",
+        deserialize_with = "device_list"
+    )]
+    pub usb_devices: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        alias = "serial_port",
+        deserialize_with = "device_list"
+    )]
+    pub serial_ports: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parallel_ports: Vec<String>,
     pub host: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vpn: Option<super::CstpGateway>,
@@ -55,7 +97,8 @@ pub struct RdpConfig {
     pub clipboard_files: bool,
     // Preserve the previous Windows default for profiles without an audio preference.
     #[cfg_attr(windows, serde(default))]
-    pub audio_output: bool,
+    #[serde(with = "audio_output")]
+    pub audio_output: rustrdp::AudioOutput,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mute_audio_in_background: bool,
     pub audio_input: bool,
@@ -82,16 +125,26 @@ pub struct RdpConfig {
 impl Default for RdpConfig {
     fn default() -> Self {
         Self {
+            session: Default::default(),
+            security: Default::default(),
             gateway: None,
+            gateway_account: None,
+            license_code_page: None,
             broker_targets: Vec::new(),
+            load_balance_info: None,
             persistent_bitmap_cache: false,
             printer: false,
+            printer_queues: Vec::new(),
             smart_card: false,
             camera: false,
-            camera_device: None,
+            camera_devices: Vec::new(),
+            portable: false,
+            portable_devices: Vec::new(),
             webauthn: false,
-            usb_device: None,
-            serial_port: None,
+            location: false,
+            usb_devices: Vec::new(),
+            serial_ports: Vec::new(),
+            parallel_ports: Vec::new(),
             vpn: None,
             host: "localhost".into(),
             ssh_profile: None,
@@ -110,7 +163,7 @@ impl Default for RdpConfig {
             compression: true,
             clipboard: true,
             clipboard_files: Self::SUPPORTS_CLIPBOARD_FILES,
-            audio_output: cfg!(any(target_os = "linux", windows)),
+            audio_output: cfg!(any(target_os = "linux", windows)).into(),
             mute_audio_in_background: false,
             audio_input: false,
             redirect_time_zone: false,
@@ -165,8 +218,8 @@ pub enum RdpQuality {
 }
 
 impl RdpConfig {
-    /// Per-axis limit shared by saved profiles, viewport resizing and the decoder.
-    pub const MAX_DESKTOP_AXIS: u16 = 8192;
+    /// Per-axis limit of an individual monitor, including a resizable window.
+    pub const MAX_DESKTOP_AXIS: u16 = rustrdp::monitor::MAX_MONITOR_AXIS;
     /// Pixel budget for one complete desktop, including all its monitors.
     pub const MAX_DESKTOP_PIXELS: usize = 33_554_432;
 
@@ -210,6 +263,31 @@ impl RdpConfig {
         self.supports_window_resize() && self.dynamic_resolution
     }
 
+    /// Initial canvas before resolving a host's physical monitor selection.
+    pub fn desktop_size(&self) -> Option<(u16, u16)> {
+        let count = if self.remote_app.is_some() {
+            1
+        } else {
+            self.monitor_count
+        };
+        Self::virtual_size(self.width, self.height, count)
+    }
+
+    /// The same bounds apply in the editor, the view and the wire configuration.
+    pub fn virtual_size(width: u16, height: u16, count: u8) -> Option<(u16, u16)> {
+        if !(1..=rustrdp::monitor::MAX_MONITORS).contains(&count)
+            || !(320..=Self::MAX_DESKTOP_AXIS).contains(&width)
+            || !(200..=Self::MAX_DESKTOP_AXIS).contains(&height)
+            || count > 1 && !width.is_multiple_of(2)
+        {
+            return None;
+        }
+        let total = width.checked_mul(u16::from(count))?;
+        (total <= rustrdp::monitor::MAX_VIRTUAL_AXIS
+            && usize::from(total) * usize::from(height) <= Self::MAX_DESKTOP_PIXELS)
+            .then_some((total, height))
+    }
+
     pub fn supports_window_resize(&self) -> bool {
         self.remote_app.is_none() && self.local_monitors.is_none() && self.monitor_count == 1
     }
@@ -220,10 +298,41 @@ impl RdpConfig {
         (Self::MAX_DESKTOP_AXIS, Self::MAX_DESKTOP_AXIS)
     }
 
+    pub(crate) fn enterprise_devices(&self) -> bool {
+        self.webauthn
+            || self.portable
+            || self.location
+            || self.smart_card
+            || self.printer
+            || !self.serial_ports.is_empty()
+            || !self.parallel_ports.is_empty()
+            || !self.usb_devices.is_empty()
+    }
+
+    pub fn requires_enterprise(&self) -> bool {
+        self.gateway.is_some()
+            || self.gateway_account.is_some()
+            || self.load_balance_info.is_some()
+            || !self.broker_targets.is_empty()
+            || self.security.requires_kdc()
+            || self.security.restricted_admin
+            || self.session.preconnection_id.is_some()
+            || self.session.preconnection_blob.is_some()
+            || self.session.multiparty
+            || self.enterprise_devices()
+    }
+
     pub fn same_server(&self, other: &Self) -> bool {
         super::CstpGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
+            && self.security.gateway_mode == other.security.gateway_mode
             && self.gateway == other.gateway
+            && self.gateway_account.as_ref().map(|a| &a.username)
+                == other.gateway_account.as_ref().map(|a| &a.username)
             && self.broker_targets == other.broker_targets
+            && self.load_balance_info == other.load_balance_info
+            && self.session.multiparty == other.session.multiparty
+            && self.session.preconnection_id == other.session.preconnection_id
+            && self.session.preconnection_blob == other.session.preconnection_blob
             && self.host == other.host
             && self.port == other.port
             && self.ssh_profile == other.ssh_profile
@@ -231,16 +340,70 @@ impl RdpConfig {
 
     /// Presentation preferences and rotating vault references do not change identity.
     pub fn same_auth_identity(&self, other: &Self) -> bool {
-        self.same_server(other) && self.username == other.username && self.domain == other.domain
+        self.security == other.security
+            && self.session.public_mode == other.session.public_mode
+            && self.same_server(other)
+            && self.username == other.username
+            && self.domain == other.domain
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields(true)
+    }
+
+    fn validate_fields(&self, require_username: bool) -> Result<()> {
+        self.session.validate(self.remote_app.is_some())?;
+        self.validate_security()?;
+        if self.session.public_mode && (self.credential.is_some() || self.persistent_bitmap_cache) {
+            return Err(
+                invalid(i18n_key::RDP_PUBLIC_MODE_CONFLICT).at_field(i18n_key::RDP_PUBLIC_MODE)
+            );
+        }
+        if self
+            .license_code_page
+            .is_some_and(|page| !rustrdp::connection::licensing::supports_code_page(page))
+        {
+            return Err(invalid(i18n_key::RDP_LICENSE_CODE_PAGE_INVALID)
+                .at_field(i18n_key::RDP_LICENSE_CODE_PAGE));
+        }
         if let Some(gateway) = &self.gateway
             && (self.vpn.is_some()
                 || self.ssh_profile.is_some()
                 || !crate::rdp::validate_gateway(gateway))
         {
             return Err(invalid(i18n_key::RDP_GATEWAY_INVALID).at_field(i18n_key::RDP_GATEWAY));
+        }
+        if self.session.preconnection_blob.as_ref().is_some_and(|s| {
+            s.trim().is_empty()
+                || s.chars().any(char::is_control)
+                || s.encode_utf16().count() > 2048
+        }) {
+            return Err(invalid(i18n_key::RDP_PRECONNECTION_INVALID)
+                .at_field(i18n_key::RDP_PRECONNECTION_BLOB));
+        }
+        if self.session.multiparty
+            && (self.remote_app.is_some()
+                || (self.session.preconnection_id.is_none()
+                    && self.session.preconnection_blob.is_none()))
+        {
+            return Err(invalid(i18n_key::RDP_SHARING_REQUIRES_TARGET)
+                .at_field(i18n_key::RDP_PRECONNECTION_ID));
+        }
+        if let Some(token) = &self.load_balance_info
+            && (token.trim() != token
+                || !token.is_ascii()
+                || token
+                    .get(..17)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Cookie: mstshash="))
+                || self
+                    .security
+                    .negotiation()
+                    .request(Some(token.as_bytes()))
+                    .is_err())
+        {
+            return Err(
+                invalid(i18n_key::RDP_COLLECTION_INVALID).at_field(i18n_key::RDP_COLLECTION)
+            );
         }
         if self.broker_targets.len() > 64
             || self
@@ -252,23 +415,28 @@ impl RdpConfig {
                 invalid(i18n_key::RDP_BROKER_INVALID).at_field(i18n_key::RDP_BROKER_TARGETS)
             );
         }
-        if self.camera_device.as_ref().is_some_and(|id| {
-            id.len() != 64 || !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        }) {
+        let local_id =
+            |id: &str| id.len() == 64 && id.bytes().all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f'));
+        if !valid_devices(&self.portable_devices, local_id)
+            || self.portable && self.portable_devices.is_empty()
+        {
+            return Err(invalid(i18n_key::RDP_PORTABLE_INVALID).at_field(i18n_key::RDP_PORTABLE));
+        }
+        if !valid_devices(&self.camera_devices, local_id) {
             return Err(invalid(i18n_key::RDP_CAMERA_INVALID).at_field(i18n_key::RDP_CAMERA));
         }
-        if self
-            .usb_device
-            .as_ref()
-            .is_some_and(|id| usb_ids(id).is_none())
-        {
+        if !valid_devices(&self.usb_devices, |id| usb_ids(id).is_some()) {
             return Err(invalid(i18n_key::RDP_USB_INVALID).at_field(i18n_key::RDP_USB_DEVICE));
         }
-        if self
-            .serial_port
-            .as_ref()
-            .is_some_and(|port| !valid_serial(port))
-        {
+        if !valid_devices(&self.printer_queues, valid_printer) {
+            return Err(invalid(i18n_key::RDP_PRINTER_INVALID).at_field(i18n_key::RDP_PRINTER));
+        }
+        if !valid_devices(&self.parallel_ports, valid_parallel) {
+            return Err(
+                invalid(i18n_key::RDP_PARALLEL_INVALID).at_field(i18n_key::RDP_PARALLEL_PORT)
+            );
+        }
+        if !valid_devices(&self.serial_ports, valid_serial) {
             return Err(invalid(i18n_key::RDP_SERIAL_INVALID).at_field(i18n_key::RDP_SERIAL_PORT));
         }
         if let Some(vpn) = &self.vpn {
@@ -281,7 +449,7 @@ impl RdpConfig {
             return Err(invalid(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE));
         }
         if let Some(displays) = &self.local_monitors
-            && (displays.len() > 16
+            && (displays.len() > usize::from(rustrdp::monitor::MAX_MONITORS)
                 || displays.iter().enumerate().any(|(i, id)| {
                     id.is_empty()
                         || id.len() > 1024
@@ -296,8 +464,10 @@ impl RdpConfig {
         }
         known_hosts::normalize_host(&self.host)
             .map_err(|error| error.at_field(i18n_key::WORKSPACE_HOST))?;
-        validate_text(&self.username, 255, i18n_key::RDP_RDP_USERNAME)
-            .map_err(|error| error.at_field(i18n_key::WORKSPACE_USERNAME))?;
+        if require_username && self.requires_password() || !self.username.is_empty() {
+            validate_text(&self.username, 255, i18n_key::RDP_RDP_USERNAME)
+                .map_err(|error| error.at_field(i18n_key::WORKSPACE_USERNAME))?;
+        }
         if let Some(domain) = &self.domain {
             validate_text(domain, 255, i18n_key::RDP_RDP_DOMAIN)
                 .map_err(|error| error.at_field(i18n_key::RDP_DOMAIN_OPTIONAL))?;
@@ -316,9 +486,10 @@ impl RdpConfig {
             return Err(invalid(i18n_key::RDP_KEEPALIVE_INVALID)
                 .at_field(i18n_key::RDP_NETWORK_KEEPALIVE_SECONDS));
         }
-        if !matches!(self.color_depth, 16 | 32) {
-            return Err(invalid(i18n_key::RDP_RDP_COLOR_DEPTH_MUST_BE_16_OR_32_BITS)
-                .at_field(i18n_key::RDP_COLOR_DEPTH));
+        if !matches!(self.color_depth, 8 | 15 | 16 | 24 | 32) {
+            return Err(
+                invalid(i18n_key::RDP_COLOR_DEPTH_INVALID).at_field(i18n_key::RDP_COLOR_DEPTH)
+            );
         }
         if self
             .desktop_scale
@@ -335,26 +506,15 @@ impl RdpConfig {
                     .at_field(i18n_key::RDP_LOCAL_REFRESH_LIMIT),
             );
         }
-        let monitor_count = if self.remote_app.is_some() {
-            1
-        } else {
-            self.monitor_count
-        };
         let (max_width, max_height) = if self.remote_app.is_some() {
             (3840, 2160)
         } else {
             (Self::MAX_DESKTOP_AXIS, Self::MAX_DESKTOP_AXIS)
         };
+        let valid_count = (1..=rustrdp::monitor::MAX_MONITORS).contains(&self.monitor_count);
         let valid_width = (320..=max_width).contains(&self.width);
         let valid_height = (200..=max_height).contains(&self.height);
-        if !valid_width
-            || !valid_height
-            || !(1..=4).contains(&self.monitor_count)
-            || (monitor_count > 1 && !self.width.is_multiple_of(2))
-            || u32::from(self.width) * u32::from(monitor_count) > u32::from(Self::MAX_DESKTOP_AXIS)
-            || usize::from(self.width) * usize::from(self.height) * usize::from(monitor_count)
-                > Self::MAX_DESKTOP_PIXELS
-        {
+        if !valid_width || !valid_height || !valid_count || self.desktop_size().is_none() {
             let message = if self.remote_app.is_some() && (!valid_width || !valid_height) {
                 i18n_key::RDP_REMOTE_APP_RESOLUTION_LIMITS
             } else {
@@ -364,8 +524,8 @@ impl RdpConfig {
                 i18n_key::RDP_DESKTOP_WIDTH_PIXELS
             } else if !valid_height {
                 i18n_key::RDP_DESKTOP_HEIGHT_PIXELS
-            } else if !(1..=4).contains(&self.monitor_count) {
-                i18n_key::RDP_REMOTE_MONITORS_1_4
+            } else if !valid_count {
+                i18n_key::RDP_VIRTUAL_MONITOR_COUNT
             } else {
                 i18n_key::RDP_DESKTOP_WIDTH_PIXELS
             }));
@@ -440,6 +600,48 @@ pub(crate) fn usb_ids(id: &str) -> Option<(u16, u16)> {
     Some((parse(vendor)?, parse(product)?))
 }
 
+fn device_list<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Selection {
+        Single(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<Selection>::deserialize(d)? {
+        Some(Selection::Single(one)) => vec![one],
+        Some(Selection::Many(many)) => many,
+        None => Vec::new(),
+    })
+}
+
+pub(crate) fn valid_printer(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.trim() == name
+        && !name.starts_with('-')
+        && !name.contains(['/', '\\', ':', ','])
+        && !name.chars().any(char::is_control)
+}
+
+fn valid_devices(devices: &[String], valid: impl Fn(&str) -> bool) -> bool {
+    devices.len() <= 16
+        && devices
+            .iter()
+            .enumerate()
+            .all(|(i, d)| valid(d) && !devices[..i].iter().any(|v| v.eq_ignore_ascii_case(d)))
+}
+
+fn valid_parallel(port: &str) -> bool {
+    ["LPT", "/dev/lp", "/dev/usb/lp"].iter().any(|prefix| {
+        port.strip_prefix(prefix).is_some_and(|n| {
+            n.parse::<u8>()
+                .is_ok_and(|v| n == v.to_string() && (*prefix != "LPT" || (1..=9).contains(&v)))
+        })
+    })
+}
+
 fn valid_serial(port: &str) -> bool {
     ["COM", "/dev/ttyUSB", "/dev/ttyACM", "/dev/ttyS"]
         .iter()
@@ -457,10 +659,61 @@ fn default_read_only_share() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{RdpConfig, RdpQuality, RdpRemoteApp};
+    use super::{RdpAuthentication, RdpConfig, RdpQuality, RdpRemoteApp};
     use crate::config::CredentialRef;
     use crate::i18n::messages as i18n_key;
     use uuid::Uuid;
+
+    #[test]
+    fn rdp_authentication_does_not_fall_back_or_inherit_saved_credentials() {
+        let mut rdp = RdpConfig {
+            username: "user".into(),
+            host: "desktop.example.org".into(),
+            ..Default::default()
+        };
+        let standard = rdp.clone();
+        assert_eq!(rdp.security.authentication, RdpAuthentication::Ntlm);
+        rdp.security.restricted_admin = true;
+        rdp.validate().unwrap();
+        assert!(!rdp.same_auth_identity(&standard));
+        rdp.security.authentication = RdpAuthentication::Tls;
+        assert!(rdp.validate().is_err());
+        rdp.security.restricted_admin = false;
+        rdp.credential = Some(CredentialRef::new());
+        assert!(rdp.validate().is_err());
+        rdp.credential = None;
+        rdp.username.clear();
+        rdp.validate().unwrap();
+        let saved = toml::to_string(&rdp).unwrap();
+        assert_eq!(toml::from_str::<RdpConfig>(&saved).unwrap(), rdp);
+    }
+
+    #[test]
+    fn multiport_settings_preserve_existing_profiles_and_reject_unscoped_paths() {
+        let decode =
+            |s: &str| toml::from_str::<RdpConfig>(&format!("username='user'\n{s}")).unwrap();
+        assert_eq!(decode("serial_port='COM5'").serial_ports, ["COM5"]);
+        for valid in [
+            "printer=true\nprinter_queues=['Office Color','LaserJet']",
+            "serial_ports=['COM2','COM4']\nparallel_ports=['LPT1','LPT2']",
+            "serial_ports=['/dev/ttyS0','/dev/ttyACM2']\nparallel_ports=['/dev/lp0','/dev/usb/lp1']",
+        ] {
+            assert!(decode(valid).validate().is_ok());
+        }
+        for bad in [
+            "printer_queues=['Office','office']",
+            "printer_queues=['//server/printer']",
+            "printer_queues=['-o test']",
+            "serial_ports=['COM1','COM1']",
+            "parallel_ports=['/dev/tty0']",
+            "parallel_ports=['LPT0']",
+            "parallel_ports=['/dev/lp0/../tty1']",
+            "parallel_ports=['/dev/null']",
+            "parallel_ports=['LPT01']",
+        ] {
+            assert!(decode(bad).validate().is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn rdp_routes_and_peripherals_require_explicit_scoped_settings() {
@@ -481,8 +734,12 @@ mod tests {
             "broker_targets = ['*']",
             "serial_port = '/etc/passwd'",
             "usb_device = '*'",
+            "usb_devices = ['1234:ABcd','1234:abcd']",
             "camera_device = '/dev/video0'",
             "camera_device = ''",
+            "portable = true",
+            "portable = true\nportable_devices = ['*']",
+            "portable_devices = ['/dev/fd/1']",
         ] {
             assert!(decode(bad).unwrap().validate().is_err(), "{bad}");
         }
@@ -492,13 +749,21 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+        let portable = decode(&format!(
+            "portable = true\nportable_devices = ['{}']",
+            "aa".repeat(32)
+        ))
+        .unwrap();
+        assert!(portable.validate().is_ok());
+        let many = decode("usb_devices = ['abcd:0123','1234:abcd']").unwrap();
+        assert!(many.validate().is_ok());
         let selected = decode(&format!(
             "camera = true\ncamera_device = '{}'",
             "af".repeat(32)
         ))
         .unwrap();
         assert!(selected.validate().is_ok());
-        assert_eq!(selected.camera_device, Some("af".repeat(32)));
+        assert_eq!(selected.camera_devices, ["af".repeat(32)]);
     }
 
     #[test]
@@ -543,19 +808,48 @@ mod tests {
         assert_eq!(legacy.clipboard_files, cfg!(target_os = "linux"));
     }
 
+    #[test]
+    fn public_sessions_reject_stored_passwords_and_bitmap_persistence() {
+        let mut profile = RdpConfig {
+            username: "operator".into(),
+            ..Default::default()
+        };
+        profile.session.public_mode = true;
+        profile.validate().unwrap();
+        profile.persistent_bitmap_cache = true;
+        assert!(profile.validate().is_err());
+        profile.persistent_bitmap_cache = false;
+        profile.credential = Some(CredentialRef::new());
+        assert!(profile.validate().is_err());
+    }
+
+    #[test]
+    fn server_playback_round_trips_and_legacy_booleans_remain_valid() {
+        for (value, expected) in [
+            ("true", rustrdp::AudioOutput::Client),
+            ("false", rustrdp::AudioOutput::Off),
+            ("'server'", rustrdp::AudioOutput::Server),
+        ] {
+            let config: RdpConfig = toml::from_str(&format!("audio_output = {value}")).unwrap();
+            assert_eq!(config.audio_output, expected);
+            let reopened: RdpConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(reopened.audio_output, expected);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_playback_defaults_preserve_legacy_and_explicit_preferences() {
-        assert!(RdpConfig::default().audio_output);
+        assert!(RdpConfig::default().audio_output.local());
         for (settings, enabled) in [
             ("host = 'example.test'", false),
             ("audio_output = false", false),
             ("audio_output = true", true),
         ] {
             let saved: RdpConfig = toml::from_str(settings).unwrap();
-            assert_eq!(saved.audio_output, enabled);
+            assert_eq!(saved.audio_output.local(), enabled);
             let reopened: RdpConfig = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
-            assert_eq!(reopened.audio_output, enabled);
+            assert_eq!(reopened.audio_output.local(), enabled);
         }
     }
 
@@ -684,7 +978,15 @@ mod tests {
             username: "operator".into(),
             ..RdpConfig::default()
         };
-        for color_depth in [0, 8, 24, 48] {
+        for color_depth in [8, 15, 16, 24, 32] {
+            RdpConfig {
+                color_depth,
+                ..valid.clone()
+            }
+            .validate()
+            .unwrap();
+        }
+        for color_depth in [0, 4, 17, 48] {
             let error = RdpConfig {
                 color_depth,
                 ..valid.clone()
@@ -822,6 +1124,9 @@ mod tests {
             (7680, 4320, 1),
             (4096, 8192, 1),
             (2160, 3840, 3),
+            (2160, 3840, 4),
+            (3840, 2160, 3),
+            (1920, 1080, 16),
         ] {
             RdpConfig {
                 width,
@@ -832,7 +1137,15 @@ mod tests {
             .validate()
             .unwrap();
         }
-        for (width, height, monitor_count) in [(8192, 4097, 1), (4097, 8192, 1), (2160, 3840, 4)] {
+        for (width, height, monitor_count) in [
+            (8192, 4097, 1),
+            (4097, 8192, 1),
+            (4096, 2160, 4),
+            (8192, 200, 4),
+            (1280, 720, 17),
+            (2048, 720, 16),
+            (1920, 1200, 16),
+        ] {
             assert!(
                 RdpConfig {
                     width,

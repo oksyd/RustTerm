@@ -480,7 +480,14 @@ fn every_offered_version_decodes_the_baseline_desktop() {
             ]);
             let mut completed = 0;
             gfx.receive(&commands, &mut output, |event, graphics| {
-                if matches!(event, FrameEvent::End { id: 1, total: 1 }) {
+                if matches!(
+                    event,
+                    FrameEvent::End {
+                        id: 1,
+                        total: 1,
+                        ..
+                    }
+                ) {
                     completed += 1;
                     assert_eq!(graphics.pixels(), [11, 22, 33, 255].repeat(4));
                 }
@@ -1365,6 +1372,74 @@ fn frame_timing_tracks_only_completed_frames_and_their_bitmap_commands() {
     assert_eq!(gfx.take_frame_timing().unwrap().span, ms(7));
 }
 
+fn map_window(
+    surface: u16,
+    window: u64,
+    mapped: (u32, u32),
+    target: Option<(u32, u32)>,
+) -> Vec<u8> {
+    let mut body = surface.to_le_bytes().to_vec();
+    body.extend(window.to_le_bytes());
+    body.extend(mapped.0.to_le_bytes());
+    body.extend(mapped.1.to_le_bytes());
+    if let Some((w, h)) = target {
+        body.extend(w.to_le_bytes());
+        body.extend(h.to_le_bytes());
+    }
+    pdu(if target.is_some() { 0x18 } else { 0x15 }, &body)
+}
+#[test]
+fn enhanced_remote_app_maps_only_completed_regions_and_rejects_id_aliases() {
+    let (mut gfx, mut desktop) = setup();
+    let pixels = desktop.pixels().to_vec();
+    let mut apply = |g: &mut Gfx, commands: Vec<Vec<u8>>| {
+        g.receive(&message(commands), &mut desktop, |_, _| Ok(()))
+    };
+    assert!(apply(&mut gfx, vec![map_window(1, 42, (2, 2), None)]).is_err());
+    gfx.remote_app = true;
+    for invalid in [
+        map_window(4, 42, (1, 1), None),
+        map_window(1, 1 << 32 | 42, (1, 1), None),
+        map_window(1, 42, (3, 2), None),
+        map_window(1, 42, (0, 1), None),
+        map_window(1, 42, (1, 1), Some((0, 1))),
+    ] {
+        assert!(apply(&mut gfx, vec![invalid]).is_err());
+    }
+    apply(
+        &mut gfx,
+        vec![
+            start(7),
+            map_window(1, 42, (1, 2), None),
+            fill([1, 2, 3, 0]),
+        ],
+    )
+    .unwrap();
+    assert!(gfx.window_image(42).is_none());
+    assert!(apply(&mut gfx, vec![pdu(12, &7u32.to_le_bytes())]).unwrap());
+    let first = gfx.window_image(42).unwrap().clone();
+    assert_eq!(first.size(), (1, 2));
+    assert_eq!(first.pixels(), [1, 2, 3, 255].repeat(2));
+    apply(
+        &mut gfx,
+        vec![
+            start(8),
+            map_window(1, 42, (2, 2), Some((4, 4))),
+            fill([11, 22, 33, 0]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(gfx.window_image(42).unwrap(), &first);
+    apply(&mut gfx, vec![pdu(12, &8u32.to_le_bytes())]).unwrap();
+    let second = gfx.window_image(42).unwrap();
+    assert_eq!(second.size(), (4, 4));
+    assert_eq!(second.pixels(), [11, 22, 33, 255].repeat(16));
+    assert_eq!(first.pixels(), [1, 2, 3, 255].repeat(2));
+    apply(&mut gfx, vec![pdu(10, &1u16.to_le_bytes())]).unwrap();
+    assert!(gfx.window_image(42).is_none());
+    assert_eq!(desktop.pixels(), pixels);
+}
+
 #[test]
 fn frame_callbacks_observe_each_complete_frame_in_a_coalesced_message() {
     let (mut gfx, mut output) = setup();
@@ -1381,7 +1456,7 @@ fn frame_callbacks_observe_each_complete_frame_in_a_coalesced_message() {
         fill([7, 8, 9, 0]),
     ]);
     gfx.receive(&packet, &mut output, |event, graphics| {
-        if let FrameEvent::End { id, total } = event {
+        if let FrameEvent::End { id, total, .. } = event {
             frames.push((id, total, graphics.pixels().to_vec()));
         }
         Ok(())
@@ -1428,7 +1503,7 @@ fn unknown_commands_leave_negotiation_and_framing_checks_intact() {
     );
     assert_eq!(
         gfx.receive(&message([pdu(0x18, &[0; 26])]), &mut output, |_, _| Ok(())),
-        Err(Error::Unsupported("graphics PDU type"))
+        Err(Error::Invalid("unnegotiated RemoteApp mapping"))
     );
 }
 
@@ -1924,8 +1999,32 @@ fn invalid_surface_bounds_and_expansion_are_rejected() {
 }
 
 #[test]
+fn qoe_uses_decode_start_clock_and_separates_composition_from_decode() {
+    let (mut gfx, mut output) = setup();
+    gfx.report_qoe = true;
+    let origin = Instant::now();
+    let mut times = [1, 8, 11, 66_000, 131_001, 196_002].into_iter();
+    let mut now = || origin + Duration::from_millis(times.next().unwrap());
+    for (id, timestamp, decode, compose) in [(3u32, 0u32, 7u16, 3u16), (7, 65_999, 0, 0)] {
+        gfx.receive_with_clock(
+            &message([start(id), pdu(12, &id.to_le_bytes())]),
+            &mut output,
+            |_, _| Ok(()),
+            &mut now,
+        )
+        .unwrap();
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend(timestamp.to_le_bytes());
+        body.extend(decode.to_le_bytes());
+        body.extend(compose.to_le_bytes());
+        assert_eq!(gfx.qoe(id, gfx.decoded_frames), Some(pdu(0x16, &body)));
+    }
+    assert!(gfx.qoe(3, 1).is_none());
+}
+
+#[test]
 fn graphics_acknowledgement_has_received_id_and_decoded_count() {
-    let bytes = Gfx::acknowledge(17, 23);
+    let bytes = Gfx::acknowledge(17, 23, 0);
     assert_eq!(
         bytes,
         &[

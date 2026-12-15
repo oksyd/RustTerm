@@ -2,7 +2,16 @@ use super::*;
 use rustrdp::KeyboardLocks;
 
 #[cfg(windows)]
-mod ime;
+pub(super) mod ime;
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn host_layout_uses_known_xkb_ids_without_guessing_unrecognized_variants() {
+    assert_eq!(xkb_layout("English (US)"), 0x0409);
+    assert_eq!(xkb_layout("English (Dvorak)"), 0x10409);
+    assert_eq!(xkb_layout("German"), 0x0407);
+    assert_eq!(xkb_layout("Unknown"), 0);
+}
 
 #[derive(Default)]
 pub(super) struct KeyboardState {
@@ -181,6 +190,85 @@ impl RdpView {
             }
         }
         true
+    }
+}
+
+/// Snapshot on the UI thread. A connection worker may use a different Windows HKL.
+pub(super) fn layout(cx: &App) -> rustrdp::KeyboardLayout {
+    let name = cx.keyboard_layout().id();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardType};
+        let layout = u32::from_str_radix(name, 16).unwrap_or_default();
+        // SAFETY: these APIs only read keyboard information for the current thread.
+        let (language, kind, subtype, keys) = unsafe {
+            (
+                GetKeyboardLayout(0) as usize as u16,
+                GetKeyboardType(0),
+                GetKeyboardType(1),
+                GetKeyboardType(2),
+            )
+        };
+        rustrdp::KeyboardLayout {
+            layout,
+            language,
+            kind: if (1..=8).contains(&kind) {
+                kind as u32
+            } else {
+                4
+            },
+            subtype: subtype as u32,
+            function_keys: if keys > 0 { keys as u32 } else { 12 },
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let layout = xkb_layout(name);
+        rustrdp::KeyboardLayout {
+            layout,
+            language: layout as u16,
+            ..Default::default()
+        }
+    }
+}
+
+// XKB reports the active layout's full display name, not its two-letter group.
+// Map only known equivalents. Unknown variants preserve the account default.
+#[cfg(not(windows))]
+fn xkb_layout(name: &str) -> u32 {
+    match name {
+        "English (US)" => 0x0409,
+        "English (UK)" => 0x0809,
+        "English (Dvorak)" => 0x10409,
+        "English (US, intl., with dead keys)" => 0x20409,
+        "Chinese" => 0x0804,
+        "Japanese" => 0x0411,
+        "Korean" => 0x0412,
+        "German" => 0x0407,
+        "German (Switzerland)" => 0x0807,
+        "French" => 0x040c,
+        "French (Canada)" => 0x1009,
+        "French (Switzerland)" => 0x100c,
+        "Spanish" => 0x040a,
+        "Spanish (Latin American)" => 0x080a,
+        "Portuguese" => 0x0816,
+        "Portuguese (Brazil)" => 0x10416,
+        "Italian" => 0x0410,
+        "Russian" => 0x0419,
+        "Ukrainian" => 0x0422,
+        "Polish" => 0x0415,
+        "Dutch" => 0x0413,
+        "Swedish" => 0x041d,
+        "Danish" => 0x0406,
+        "Norwegian" => 0x0414,
+        "Finnish" => 0x040b,
+        "Hungarian" => 0x040e,
+        "Czech" => 0x0405,
+        "Greek" => 0x0408,
+        "Turkish" => 0x041f,
+        "Hebrew" => 0x040d,
+        "Arabic" => 0x0401,
+        _ => 0,
     }
 }
 

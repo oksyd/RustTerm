@@ -135,7 +135,7 @@ rdp-domain-optional = Domain (optional)
 
 rdp-enable-clipboard-sharing-to-copy-files = Enable clipboard sharing to copy files.
 
-rdp-equal-sized-virtual-monitors-arranged-horizontally-combined-width-cannot = Equal-sized virtual monitors, arranged horizontally. Combined width cannot exceed 8192 pixels.
+rdp-equal-sized-virtual-monitors-arranged-horizontally-combined-width-cannot = Equal-sized screens arranged horizontally, up to 32,766 pixels wide in total.
 
 rdp-exclusive-keyboard-control-is-unavailable-ordinary-input-goes-to-the = Exclusive keyboard control is unavailable. Ordinary input goes to the remote desktop; the Super key stays local.
 
@@ -198,7 +198,7 @@ rdp-paste-shortcut-sent-to-the-remote-desktop = Paste shortcut sent to the remot
 
 rdp-pause-microphone = Pause microphone
 
-rdp-play-remote-audio-on-this-computer = Play remote audio on this computer
+rdp-audio-playback = Audio playback
 
 rdp-rdp-authentication-failed = RDP authentication failed
 rdp-credssp-server-error = The RDP server reported a CredSSP authentication error
@@ -209,7 +209,7 @@ rdp-authorization-denied = The server denied this account permission to open a r
 
 rdp-rdp-certificate-fingerprint-must-contain-exactly-64-hexadecimal-characters = RDP certificate fingerprint must contain exactly 64 hexadecimal characters
 
-rdp-rdp-color-depth-must-be-16-or-32-bits = RDP color depth must be 16 or 32 bits
+rdp-color-depth-invalid = Choose 8, 15, 16, 24 or 32 bits per pixel.
 
 rdp-rdp-connection-timeout-must-be-between-1-and-600-seconds = RDP connection timeout must be between 1 and 600 seconds
 
@@ -274,8 +274,6 @@ rdp-fetching-remote-clipboard = Getting remote clipboard…
 rdp-remote-desktop-actions = Remote desktop actions
 
 rdp-remote-desktop-scaling = Remote desktop scaling
-
-rdp-remote-monitors-1-4 = Remote monitors (1–4)
 
 rdp-remote-resolution = Remote resolution
 
@@ -406,7 +404,7 @@ rdp-trust-once = Trust once
 
 rdp-trusted-certificate-sha-256 = Trusted certificate SHA-256
 
-rdp-desktop-layout-limits = Use 1–4 monitors of at least 320 × 200 pixels each. The entire desktop can span up to 8192 pixels on either axis and 33,554,432 pixels in total. Multiple monitors require even widths.
+rdp-desktop-layout-limits = Use 1–16 monitors, each 320 × 200 to 8192 × 8192 pixels. The desktop is limited to 32,766 pixels per axis and 33,554,432 pixels overall. Multiple monitors require even widths.
 
 rdp-use-copy-instead-of-cut-to-send-files-to-the = Use Copy instead of Cut to send files to the remote desktop
 
@@ -564,7 +562,7 @@ rdp-gateway = RD Gateway (host or host:port)
 
 rdp-broker-targets = Trusted RDS hosts (comma-separated)
 
-rdp-gateway-help = The gateway uses your desktop credentials over HTTPS. Only list session hosts you trust to receive them.
+rdp-gateway-help = Only list session hosts you trust to receive your desktop credentials.
 
 rdp-gateway-invalid = Enter a valid HTTPS gateway without a path and disable SSH and VPN tunnels.
 
@@ -572,30 +570,30 @@ rdp-broker-invalid = Enter up to 64 host names or IP addresses without ports or 
 
 rdp-persistent-bitmap-cache = Reuse encrypted graphics cache on this computer
 
-rdp-camera = Share a camera
+rdp-camera = Share cameras
 rdp-camera-source = Camera
 rdp-camera-default = Default device
 rdp-camera-invalid = Invalid camera identifier. Select the device again.
-rdp-camera-missing = The selected camera is unavailable. No other camera will be shared.
+rdp-camera-missing = Some selected cameras are unavailable.
 rdp-camera-empty = No cameras found. Check the device and access permissions.
 rdp-license-store = Cannot open the local RDS license store. Check the system credential vault and state directory permissions.
 rdp-license-write = The RDS license was accepted but could not be saved locally. Check free space and directory permissions.
 
-rdp-printer = Share the default printer
+rdp-printer = Share printers
 
 rdp-smart-card = Share smart card readers
 
-rdp-webauthn = Allow Windows Hello and passkeys (WebAuthn)
+rdp-webauthn = Passkeys and security keys (WebAuthn)
 
-rdp-usb-device = USB device (VID:PID)
+rdp-usb-device = USB devices (VID:PID)
 
-rdp-serial-port = Serial port
+rdp-serial-port = Serial ports
 
-rdp-usb-invalid = Enter one USB vendor and product ID, such as 1234:abcd.
+rdp-usb-invalid = Enter distinct VID:PID pairs separated by commas, such as 1234:abcd.
 
-rdp-serial-invalid = Enter a COM port or a local ttyUSB, ttyACM or ttyS device path.
+rdp-serial-invalid = Enter unique COM, ttyUSB, ttyACM or ttyS ports, separated by commas.
 
-rdp-devices-help = Leave blank to disable. A remote session can control shared devices. USB requires a unique vendor-specific device and may interrupt local use. Reconnect after unlocking to share devices again. Serial port examples include COM3 and /dev/ttyUSB0.
+rdp-devices-help = Separate devices with commas. Leave blank to disable. Examples include COM3, /dev/ttyUSB0, LPT1 and /dev/lp0. Remote use may interrupt local access. Reconnect after unlocking to restore sharing.
 
 rdp-device-unavailable = Local device unavailable. Check the device and access permissions.
 rdp-share-limit = Remove a shared folder before adding another.
@@ -608,3 +606,267 @@ rdp-relative-unavailable = Relative mouse input is unavailable in this session.
 rdp-display-unavailable = Display reconfiguration is unavailable in this session.
 rdp-no-files-in-progress = No file transfer is in progress.
 rdp-sharing-unavailable = Shared folders are unavailable in this session.
+
+rdp-logon-busy = Session { $id } is busy. Check the remote sign-in screen.
+
+rdp-logon-refused = Session { $id } refused the disconnect request.
+
+rdp-logon-permission = You do not have permission to join session { $id }.
+
+rdp-logon-contention = Another user is using session { $id }.
+
+rdp-logon-reconnect = Choose how to reconnect to session { $id } on the remote screen.
+
+rdp-logon-terminating = Session { $id } is ending.
+
+rdp-logon-denied = The server denied sign-in.
+
+rdp-logon-credentials = Check your credentials on the remote sign-in screen ({ $status }).
+
+rdp-logon-change = Change your password on the remote sign-in screen ({ $status }).
+
+rdp-logon-failed = Sign-in failed. Check the remote screen ({ $status }).
+
+rdp-logon-warning = Check the warning on the remote sign-in screen ({ $status }).
+
+rdp-license-code-page-invalid = Unsupported RDS licensing code page.
+
+rdp-refresh-desktop = Refresh remote desktop
+
+rdp-refresh-desktop-help = Ask the server to redraw the desktop if part of the picture is missing.
+
+rdp-8-bit = 8-bit
+
+rdp-15-bit = 15-bit
+
+rdp-24-bit = 24-bit
+
+rdp-local-computer = This computer
+
+rdp-remote-computer = Remote computer
+
+rdp-startup-program = Start program
+
+rdp-startup-invalid = Enter a program before setting its working directory. Each field is limited to 255 UTF-16 units.
+
+rdp-public-mode = Public mode
+
+rdp-public-mode-conflict = Public mode cannot use saved RDP passwords or a persistent bitmap cache.
+
+rdp-public-mode-help = Ask for the desktop password on each connection and keep bitmaps in memory only.
+
+rdp-local-shortcuts = Local shortcuts · Ctrl+Alt releases
+
+rdp-session-tab = Session
+
+rdp-admin-session = Connect for administration
+
+rdp-keyboard-layout = Keyboard layout
+
+rdp-account-layout = Account default
+
+rdp-local-layout = Match this computer
+
+rdp-system-keys = System shortcuts
+
+rdp-fullscreen-only = In full screen only
+
+rdp-startup-directory = Working directory
+
+rdp-license-code-page = License server code page
+
+rdp-license-code-page-help = Leave blank for automatic selection. Set an ANSI code page only if your license server requires it.
+
+rdp-wallpaper = Desktop background
+
+rdp-full-window-drag = Show window contents while dragging
+
+rdp-menu-animations = Menu animations
+
+rdp-window-themes = Visual styles
+
+rdp-cursor-shadow = Pointer shadow
+
+rdp-cursor-blink = Cursor blinking
+
+rdp-font-smoothing = Font smoothing
+
+rdp-file-invalid = Invalid or unsupported RDP connection file.
+
+rdp-file-import = Import RDP file…
+
+rdp-file-export = Export RDP file…
+
+rdp-file-notice = Check the server and startup program. NLA is on. Passwords, certificate exceptions and devices are excluded. Reselect specific displays here.
+
+rdp-file-export-notice = Includes connection and startup settings. Excludes passwords and local devices. Selected and virtual screens export as a single display.
+
+rdp-file-route = RDP files cannot represent the SSH or VPN route for this connection.
+
+rdp-file-read-failed = Could not open the RDP file. Select a regular file up to 1 MiB.
+
+rdp-file-exists = A file with this name already exists. Choose another name.
+
+rdp-file-write-failed = Could not save the RDP file.
+
+rdp-fullscreen-on-connect = Open in full screen
+
+rdp-file-open = Open
+
+rdp-file-arguments = Open one RDP file without additional shell or pane arguments.
+
+rdp-collection = Collection routing token (loadbalanceinfo)
+
+rdp-collection-invalid = Enter up to 239 printable ASCII characters for the routing token. Do not enter a username cookie.
+
+rdp-authentication = Sign-in method
+
+rdp-auth-ntlm = NLA · NTLM
+
+rdp-auth-tls = TLS · Interactive
+
+rdp-interactive-help = For servers without NLA. Verify the certificate, then sign in on the remote desktop.
+
+rdp-interactive-conflict = Interactive sign-in does not use a saved desktop password or Restricted Admin.
+
+rdp-restricted-admin = Restricted Admin
+
+rdp-restricted-admin-help = Require server support. Do not delegate your password to the desktop.
+
+rdp-file-auth-policy = This RDP file cannot enforce the selected sign-in policy.
+
+rdp-kdc = KDC or HTTPS proxy
+
+rdp-auth-kerberos = Kerberos
+
+rdp-kdc-help = Use tcp://dc.example.org:88 or https://proxy.example.org/KdcProxy. Kerberos only.
+
+rdp-kdc-invalid = Enter a TCP KDC or HTTPS KDC proxy for Kerberos.
+
+rdp-kdc-failed = Could not complete the exchange with the configured Kerberos KDC.
+
+rdp-kerberos-target = Kerberos requires the desktop’s fully qualified DNS name.
+
+rdp-kerberos-domain = Enter a domain or use user@domain.
+
+rdp-gateway-user = Gateway account (optional)
+
+rdp-gateway-password = Gateway password
+
+rdp-gateway-password-saved = Gateway password saved. Enter a new one to replace it.
+
+rdp-gateway-password-required = Enter the RD Gateway password in the connection settings.
+
+rdp-gateway-account-invalid = Check the gateway address and account. Public mode cannot save passwords.
+
+rdp-gateway-password-for = Gateway password for { $user }
+
+rdp-gateway-credentials-help = Leave the account blank to use the desktop credentials. With a separate account, leave the password blank to enter it when connecting.
+
+rdp-gateway-mode = Gateway mode
+
+rdp-kerberos-gateway = Enter the gateway’s fully qualified name and a domain account for Kerberos.
+
+rdp-auth-card = Smart card
+
+rdp-card-pin = Smart card PIN
+
+rdp-card-pin-help = The PIN is used for this sign-in only. Smart card redirection is required.
+
+rdp-card-certificate = Sign-in certificate
+
+rdp-card-select = Select a sign-in certificate on this device.
+
+rdp-card-missing = No matching certificate. Insert the card and refresh. OpenSC is required.
+
+rdp-card-policy = Smart card sign-in requires a separate gateway account and cannot use saved passwords or Restricted Admin.
+
+rdp-card-unavailable = The selected smart card is unavailable or blocked by gateway policy.
+
+rdp-graphics-qoe = Send frame timings to the server (QoE)
+
+rdp-remote-app-notifications = Notification area
+
+rdp-remote-app-notification = Application notification
+
+rdp-preconnection-id = Preconnection ID (optional)
+
+rdp-preconnection-blob = Preconnection target (optional)
+
+rdp-preconnection-help = Use a session ID or VM identifier only when required. These fields are sent before TLS. Never enter secrets.
+
+rdp-preconnection-invalid = Use a single-line target of at most 2048 UTF-16 units.
+
+rdp-preconnection-export = Numeric session IDs and multiparty sessions cannot be exported to RDP files.
+
+rdp-sharing = Multiparty session
+
+rdp-sharing-requires-target = Select a desktop and enter a preconnection ID or target for sharing.
+
+rdp-sharing-request = Request control
+
+rdp-sharing-release = Switch to view only
+
+rdp-participants = Participants
+
+rdp-sharing-paused = Sharing paused
+
+rdp-sharing-waiting = Waiting for the sharing host
+
+rdp-sharing-denied = The host declined the permission change
+
+rdp-sharing-active = Interactive
+
+rdp-sharing-view = View only
+
+rdp-parallel-port = Parallel ports
+
+rdp-parallel-invalid = Enter unique LPT1–LPT9 or local /dev/lp and /dev/usb/lp port names, separated by commas.
+
+rdp-printer-invalid = Choose up to 16 distinct local printers.
+
+rdp-printer-default = System default
+
+rdp-printer-source = Printers
+
+rdp-printer-missing = Some selected printers are unavailable.
+
+rdp-printer-empty = No installed printers found.
+
+rdp-location = Share this device’s location
+
+rdp-key-register = Create a passkey for { $site }?
+
+rdp-key-sign = Sign in to { $site }?
+
+rdp-key-list = Share passkey names for { $site }?
+
+rdp-key-use = The remote desktop is requesting access to a local authenticator. Continue only if you started this request.
+
+rdp-key-list-help = The remote desktop will receive account names and credential IDs for this site.
+
+rdp-key-pin = Security key PIN for { $site }
+
+rdp-key-pin-help = Your PIN is sent only to your local security key.
+
+rdp-portable = Share portable devices (MTP/PTP)
+
+rdp-portable-source = Selected devices
+
+rdp-portable-clear = Clear selection
+
+rdp-portable-missing = Some devices are disconnected. Reattach to share them.
+
+rdp-portable-empty = No accessible devices. Unlock the device and enable file or photo transfer.
+
+rdp-portable-invalid = Select up to 16 portable devices or turn off sharing.
+
+    Check this fingerprint with the server administrator before continuing.
+
+    Check the new fingerprint with the server administrator before continuing.
+
+rdp-fewer-displays = Remove a virtual monitor
+
+rdp-more-displays = Add a virtual monitor
+
+rdp-enterprise-required = This connection requires RustTerm built with the rdp-enterprise feature.

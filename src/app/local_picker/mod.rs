@@ -22,6 +22,8 @@ use std::{
 
 pub(super) enum Purpose {
     UploadFiles,
+    OpenRdp,
+    SaveRdp(String),
     UploadItems,
     CopyToRemoteClipboard,
     ShareReadOnlyFolder,
@@ -35,7 +37,8 @@ impl Purpose {
             Self::UploadFiles => PickerMode::Files,
             Self::UploadItems | Self::CopyToRemoteClipboard => PickerMode::FilesAndDirectories,
             Self::DownloadDirectory | Self::ShareReadOnlyFolder => PickerMode::Directory,
-            Self::SaveFile(_) => PickerMode::SaveFile,
+            Self::OpenRdp => PickerMode::RdpFile,
+            Self::SaveFile(_) | Self::SaveRdp(_) => PickerMode::SaveFile,
         }
     }
 
@@ -52,6 +55,7 @@ struct PickerHistory {
     upload: Option<PathBuf>,
     download: Option<PathBuf>,
     share: Option<PathBuf>,
+    rdp: Option<PathBuf>,
 }
 
 impl Global for PickerHistory {}
@@ -63,6 +67,8 @@ pub(super) fn pick(
     cx: &mut App,
 ) -> impl Future<Output = Option<Vec<PathBuf>>> + use<> {
     let key = match purpose {
+        Purpose::OpenRdp => key::RDP_FILE_IMPORT,
+        Purpose::SaveRdp(_) => key::RDP_FILE_EXPORT,
         Purpose::UploadFiles | Purpose::UploadItems => key::PICKER_UPLOAD_TO,
         Purpose::CopyToRemoteClipboard => key::PICKER_COPY_TO_REMOTE_CLIPBOARD,
         Purpose::ShareReadOnlyFolder => key::PICKER_SHARE_READ_ONLY,
@@ -70,7 +76,9 @@ pub(super) fn pick(
     };
     let title = rustterm::trf!(key, connection = connection);
     let history = cx.default_global::<PickerHistory>();
-    let last = if matches!(purpose, Purpose::ShareReadOnlyFolder) {
+    let last = if matches!(purpose, Purpose::OpenRdp | Purpose::SaveRdp(_)) {
+        &history.rdp
+    } else if matches!(purpose, Purpose::ShareReadOnlyFolder) {
         &history.share
     } else if purpose.selects_sources() {
         &history.upload
@@ -170,7 +178,7 @@ impl Picker {
             })
         };
         let path_input = input(key::PICKER_EDIT_PATH, "", cx);
-        let filename = if let Purpose::SaveFile(name) = &purpose {
+        let filename = if let Purpose::SaveFile(name) | Purpose::SaveRdp(name) = &purpose {
             Some(input(key::PICKER_FILENAME, name, cx))
         } else {
             None
@@ -447,7 +455,9 @@ impl Picker {
             return;
         }
         let history = cx.default_global::<PickerHistory>();
-        if matches!(self.purpose, Purpose::ShareReadOnlyFolder) {
+        if matches!(self.purpose, Purpose::OpenRdp | Purpose::SaveRdp(_)) {
+            history.rdp = Some(dir.path.clone());
+        } else if matches!(self.purpose, Purpose::ShareReadOnlyFolder) {
             history.share = Some(dir.path.clone());
         } else if self.purpose.selects_sources() {
             history.upload = Some(dir.path.clone());

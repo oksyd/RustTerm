@@ -1,7 +1,10 @@
 //! Release updates use authenticated HTTPS, bounded downloads, verified archives,
 //! and transactional installation for Linux packages and Windows portable ZIPs.
+#[cfg(not(windows))]
 mod debian;
+#[cfg(not(windows))]
 mod install;
+#[cfg(any(windows, test))]
 mod portable;
 #[cfg(windows)]
 mod windows;
@@ -11,7 +14,10 @@ pub use windows::{cleanup_completed_updates, recover_interrupted_update, run_upd
 mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(not(windows))]
 pub use install::Installation;
+#[cfg(windows)]
+pub use portable::Installation;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -22,6 +28,12 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+
+impl Installation {
+    pub fn current() -> Result<Self> {
+        Self::at_executable(&std::env::current_exe()?)
+    }
+}
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_URL: &str = "https://github.com/oksyd/RustTerm/releases";
@@ -296,17 +308,15 @@ pub fn download_and_install(
     mut progress: impl FnMut(Progress),
 ) -> Result<()> {
     installation.validate()?;
+    let (extension, filename) = if installation.is_portable() {
+        (".zip", "release.zip")
+    } else if installation.is_debian() {
+        (".deb", "rustterm-update.deb")
+    } else {
+        (".tar.gz", "release.tar.gz")
+    };
     ensure!(
-        release
-            .archive
-            .name
-            .ends_with(if installation.is_portable() {
-                ".zip"
-            } else if installation.is_debian() {
-                ".deb"
-            } else {
-                ".tar.gz"
-            }),
+        release.archive.name.ends_with(extension),
         "The update package does not match the installation method"
     );
     let agent = client(proxy, Duration::from_secs(20 * 60))?;
@@ -328,13 +338,7 @@ pub fn download_and_install(
     let staging = tempfile::Builder::new()
         .prefix("rustterm-update-")
         .tempdir()?;
-    let archive_path = staging.path().join(if installation.is_portable() {
-        "release.zip"
-    } else if installation.is_debian() {
-        "rustterm-update.deb"
-    } else {
-        "release.tar.gz"
-    });
+    let archive_path = staging.path().join(filename);
     let mut archive = File::create(&archive_path)?;
     let mut response = agent.get(&release.archive.browser_download_url).call()?;
     copy_archive(
@@ -349,9 +353,10 @@ pub fn download_and_install(
     drop(archive);
     progress(Progress::Verifying);
     cancelled(cancel)?;
-    let package = if installation.is_portable() {
-        portable::unpack(&archive_path, staging.path(), release)?
-    } else if installation.is_debian() {
+    #[cfg(windows)]
+    let package = portable::unpack(&archive_path, staging.path(), release)?;
+    #[cfg(not(windows))]
+    let package = if installation.is_debian() {
         debian::verify_package(&archive_path, &release.version)?;
         archive_path
     } else {
@@ -361,9 +366,10 @@ pub fn download_and_install(
     installation.validate()?;
     let _installing = cancel.begin_install()?;
     progress(Progress::Installing);
-    if installation.is_portable() {
-        installation.prepare_portable(&package, &release.version)?;
-    } else if installation.is_debian() {
+    #[cfg(windows)]
+    installation.prepare_portable(&package, &release.version)?;
+    #[cfg(not(windows))]
+    if installation.is_debian() {
         debian::install(&package, &release.version, proxy)?;
     } else {
         installation.install(&package)?;

@@ -127,6 +127,7 @@ impl State {
                 info.frameId,
                 NativePen {
                     id,
+                    slot: 0,
                     x: pos.x,
                     y: pos.y,
                     phase,

@@ -135,7 +135,7 @@ rdp-domain-optional = 域（可选）
 
 rdp-enable-clipboard-sharing-to-copy-files = 请先启用共享剪贴板，再复制文件。
 
-rdp-equal-sized-virtual-monitors-arranged-horizontally-combined-width-cannot = 各虚拟屏幕尺寸相同，水平排列，总宽度不超过 8192 像素。
+rdp-equal-sized-virtual-monitors-arranged-horizontally-combined-width-cannot = 等尺寸屏幕水平排列，总宽度不超过 32,766 像素。
 
 rdp-exclusive-keyboard-control-is-unavailable-ordinary-input-goes-to-the = 当前无法独占键盘。普通输入发送到远程桌面，Super（Win）键由本机处理。
 
@@ -198,7 +198,7 @@ rdp-paste-shortcut-sent-to-the-remote-desktop = 已向远程桌面发送粘贴�
 
 rdp-pause-microphone = 暂停麦克风
 
-rdp-play-remote-audio-on-this-computer = 在本机播放远程声音
+rdp-audio-playback = 声音播放
 
 rdp-rdp-authentication-failed = RDP 身份验证失败
 rdp-credssp-server-error = RDP 服务器返回了 CredSSP 身份验证错误
@@ -209,7 +209,7 @@ rdp-authorization-denied = 服务器拒绝了此账户的远程桌面访问权�
 
 rdp-rdp-certificate-fingerprint-must-contain-exactly-64-hexadecimal-characters = RDP 证书指纹必须恰好包含 64 个十六进制字符
 
-rdp-rdp-color-depth-must-be-16-or-32-bits = RDP 色深必须为 16 位或 32 位
+rdp-color-depth-invalid = 请选择 8、15、16、24 或 32 位色深。
 
 rdp-rdp-connection-timeout-must-be-between-1-and-600-seconds = RDP 连接超时必须在 1 到 600 秒之间
 
@@ -266,8 +266,6 @@ rdp-fetching-remote-clipboard = 正在获取远程剪贴板内容…
 rdp-remote-desktop-actions = 远程桌面操作
 
 rdp-remote-desktop-scaling = 远程桌面缩放
-
-rdp-remote-monitors-1-4 = 远程显示器数量（1–4）
 
 rdp-remote-resolution = 远程分辨率
 
@@ -394,7 +392,7 @@ rdp-trust-once = 仅信任本次
 
 rdp-trusted-certificate-sha-256 = 已信任证书 SHA-256
 
-rdp-desktop-layout-limits = 可使用 1–4 台显示器，每台至少为 320 × 200 像素。整个桌面的宽度和高度均不得超过 8192 像素，总像素数不得超过 33,554,432。多屏时，每台显示器的宽度须为偶数。
+rdp-desktop-layout-limits = 每台显示器为 320 × 200 至 8192 × 8192 像素，可横排 1–16 台。桌面单边最多 32,766 像素，总计不超过 33,554,432 像素。多屏时宽度须为偶数。
 
 rdp-use-copy-instead-of-cut-to-send-files-to-the = 发送文件到远程桌面时请使用“复制”，而非“剪切”
 
@@ -552,7 +550,7 @@ rdp-gateway = RD 网关（主机或主机:端口）
 
 rdp-broker-targets = 信任的 RDS 主机（用逗号分隔）
 
-rdp-gateway-help = 网关通过 HTTPS 使用远程桌面账号和密码。请只填写允许接收这些凭据的 RDS 会话主机。
+rdp-gateway-help = 请只填写允许接收桌面凭据的会话主机。
 
 rdp-gateway-invalid = 请输入不含路径的 HTTPS 网关，并关闭 SSH 隧道和 VPN。
 
@@ -564,26 +562,26 @@ rdp-camera = 共享摄像头
 rdp-camera-source = 摄像头
 rdp-camera-default = 默认设备
 rdp-camera-invalid = 摄像头标识无效，请重新选择设备。
-rdp-camera-missing = 已选摄像头不可用，不会自动切换到其他摄像头。
+rdp-camera-missing = 部分选中的摄像头不可用。
 rdp-camera-empty = 未找到可用的摄像头，请检查设备及访问权限。
 rdp-license-store = 无法读取本机 RDS 许可证，请检查系统凭据库和本地状态目录权限。
 rdp-license-write = 本次 RDS 许可证已生效，但未能保存到本机。请检查磁盘空间和目录权限。
 
-rdp-printer = 共享默认打印机
+rdp-printer = 共享打印机
 
 rdp-smart-card = 共享智能卡读卡器
 
-rdp-webauthn = 允许使用 Windows Hello 和通行密钥（WebAuthn）
+rdp-webauthn = 通行密钥与安全密钥（WebAuthn）
 
 rdp-usb-device = USB 设备（VID:PID）
 
 rdp-serial-port = 串口
 
-rdp-usb-invalid = 请输入一组 USB 厂商和产品 ID，例如 1234:abcd。
+rdp-usb-invalid = 请输入不重复的 VID:PID，例如 1234:abcd，多台设备用逗号分隔。
 
-rdp-serial-invalid = 请输入 COM 端口，或 ttyUSB、ttyACM、ttyS 设备的完整路径。
+rdp-serial-invalid = 请输入不重复的 COM、ttyUSB、ttyACM 或 ttyS 端口，用逗号分隔。
 
-rdp-devices-help = 留空即关闭。远程会话可控制共享设备，USB 仅支持唯一匹配的厂商专用设备，可能被独占。锁屏后需重新连接才能再次共享。串口可填 COM3 或 /dev/ttyUSB0。
+rdp-devices-help = 多个设备用逗号分隔，留空关闭。例如 COM3、/dev/ttyUSB0、LPT1、/dev/lp0。共享可能中断本机使用，解锁后需重连以恢复共享。
 
 rdp-device-unavailable = 本地设备不可用，请检查设备及访问权限
 rdp-share-limit = 共享目录数量已达上限，请先移除一个。
@@ -596,3 +594,267 @@ rdp-relative-unavailable = 当前会话不支持相对鼠标输入。
 rdp-display-unavailable = 当前会话暂时无法调整显示布局。
 rdp-no-files-in-progress = 当前没有进行中的文件传输。
 rdp-sharing-unavailable = 当前会话无法使用共享文件夹。
+
+rdp-logon-busy = 会话 { $id } 正忙，请查看远程登录屏幕。
+
+rdp-logon-refused = 会话 { $id } 拒绝了断开请求。
+
+rdp-logon-permission = 无权加入会话 { $id }。
+
+rdp-logon-contention = 其他用户正在使用会话 { $id }。
+
+rdp-logon-reconnect = 请在远程屏幕选择如何重新连接会话 { $id }。
+
+rdp-logon-terminating = 会话 { $id } 正在结束。
+
+rdp-logon-denied = 服务器拒绝登录。
+
+rdp-logon-credentials = 请在远程登录屏幕核对凭据（{ $status }）。
+
+rdp-logon-change = 请在远程登录屏幕更改密码（{ $status }）。
+
+rdp-logon-failed = 登录失败，请查看远程屏幕（{ $status }）。
+
+rdp-logon-warning = 请查看远程登录屏幕上的警告（{ $status }）。
+
+rdp-license-code-page-invalid = 不支持此 RDS 许可证代码页。
+
+rdp-refresh-desktop = 刷新远程桌面
+
+rdp-refresh-desktop-help = 画面缺失时，请求服务器重新绘制桌面。
+
+rdp-8-bit = 8 位
+
+rdp-15-bit = 15 位
+
+rdp-24-bit = 24 位
+
+rdp-local-computer = 本机
+
+rdp-remote-computer = 远程计算机
+
+rdp-startup-program = 启动程序
+
+rdp-startup-invalid = 请先填写启动程序，再设置工作目录。每项最多 255 个 UTF-16 代码单元。
+
+rdp-public-mode = 公共模式
+
+rdp-public-mode-conflict = 公共模式不能使用已保存的 RDP 密码或持久位图缓存。
+
+rdp-public-mode-help = 每次连接都询问桌面密码，位图仅在内存中缓存。
+
+rdp-local-shortcuts = 快捷键留在本机 · Ctrl+Alt 释放
+
+rdp-session-tab = 会话
+
+rdp-admin-session = 连接到管理会话
+
+rdp-keyboard-layout = 键盘布局
+
+rdp-account-layout = 远程账户默认
+
+rdp-local-layout = 跟随本机
+
+rdp-system-keys = 系统快捷键
+
+rdp-fullscreen-only = 仅全屏时
+
+rdp-startup-directory = 工作目录
+
+rdp-license-code-page = 许可证服务器代码页
+
+rdp-license-code-page-help = 留空自动选择。仅当许可证服务器有要求时填写 ANSI 代码页。
+
+rdp-wallpaper = 桌面背景
+
+rdp-full-window-drag = 拖动时显示窗口内容
+
+rdp-menu-animations = 菜单动画
+
+rdp-window-themes = 视觉样式
+
+rdp-cursor-shadow = 指针阴影
+
+rdp-cursor-blink = 光标闪烁
+
+rdp-font-smoothing = 字体平滑
+
+rdp-file-invalid = RDP 连接文件无效或包含不支持的设置。
+
+rdp-file-import = 导入 RDP 文件…
+
+rdp-file-export = 导出 RDP 文件…
+
+rdp-file-notice = 请核对服务器和启动程序。默认开启 NLA，未导入密码、证书例外和设备。指定屏幕需重选。
+
+rdp-file-export-notice = 包含连接和启动设置，不含密码和本机设备。指定屏幕和虚拟布局按单屏导出。
+
+rdp-file-route = RDP 文件无法保留此连接的 SSH 或 VPN 路由。
+
+rdp-file-read-failed = 无法打开 RDP 文件，请选择不超过 1 MiB 的普通文件。
+
+rdp-file-exists = 同名文件已存在，请使用其他名称。
+
+rdp-file-write-failed = 无法保存 RDP 文件。
+
+rdp-fullscreen-on-connect = 连接时进入全屏
+
+rdp-file-open = 打开
+
+rdp-file-arguments = 打开 RDP 文件时不能同时指定 Shell 或分屏参数。
+
+rdp-collection = 集合路由标识（loadbalanceinfo）
+
+rdp-collection-invalid = 请输入最多 239 个可打印 ASCII 字符作为路由标识，不能使用用户名 Cookie。
+
+rdp-authentication = 登录方式
+
+rdp-auth-ntlm = NLA · NTLM
+
+rdp-auth-tls = TLS · 交互登录
+
+rdp-interactive-help = 用于不支持 NLA 的服务器。核验证书后，在远程桌面内登录。
+
+rdp-interactive-conflict = 交互登录无法使用已保存的桌面密码或受限管理模式。
+
+rdp-restricted-admin = 受限管理
+
+rdp-restricted-admin-help = 要求服务器支持，不向远程桌面委派密码。
+
+rdp-file-auth-policy = RDP 文件无法强制执行所选的登录策略。
+
+rdp-kdc = KDC 或 HTTPS 代理
+
+rdp-auth-kerberos = Kerberos
+
+rdp-kdc-help = 例如 tcp://dc.example.org:88 或 https://proxy.example.org/KdcProxy。仅使用 Kerberos。
+
+rdp-kdc-invalid = 请为 Kerberos 指定 TCP KDC 或 HTTPS KDC 代理。
+
+rdp-kdc-failed = 无法与指定的 Kerberos KDC 完成通信。
+
+rdp-kerberos-target = Kerberos 需要远程桌面的完整域名。
+
+rdp-kerberos-domain = 请指定域，或使用 user@domain。
+
+rdp-gateway-user = 网关账号（可选）
+
+rdp-gateway-password = 网关密码
+
+rdp-gateway-password-saved = 已保存网关密码，输入新密码可替换。
+
+rdp-gateway-password-required = 请在连接设置中输入远程桌面网关密码。
+
+rdp-gateway-account-invalid = 请检查网关地址和账号。公共模式不能保存密码。
+
+rdp-gateway-password-for = 网关密码（{ $user }）
+
+rdp-gateway-credentials-help = 账号留空时使用桌面凭据。使用独立账号时，密码可在连接时输入。
+
+rdp-gateway-mode = 网关模式
+
+rdp-kerberos-gateway = 请为 Kerberos 指定网关的完整域名和域账号。
+
+rdp-auth-card = 智能卡
+
+rdp-card-pin = 智能卡 PIN
+
+rdp-card-pin-help = PIN 仅用于本次登录。需要启用智能卡重定向。
+
+rdp-card-certificate = 登录证书
+
+rdp-card-select = 请在本机选择登录证书。
+
+rdp-card-missing = 未找到匹配的证书。请插卡后刷新，此功能需要 OpenSC。
+
+rdp-card-policy = 智能卡登录需要独立的网关账号，不能使用已保存的密码或受限管理模式。
+
+rdp-card-unavailable = 所选智能卡不可用或网关策略禁止使用。
+
+rdp-graphics-qoe = 向服务器发送帧耗时（QoE）
+
+rdp-remote-app-notifications = 通知区域
+
+rdp-remote-app-notification = 应用通知
+
+rdp-preconnection-id = 预连接 ID（可选）
+
+rdp-preconnection-blob = 预连接目标（可选）
+
+rdp-preconnection-help = 仅在需要时填写会话 ID 或虚拟机标识。这些字段在 TLS 建立前发送，请勿填写密码或密钥。
+
+rdp-preconnection-invalid = 预连接目标须为单行，且不超过 2048 个 UTF-16 单元。
+
+rdp-preconnection-export = RDP 文件不支持导出数字预连接 ID 或多方共享设置。
+
+rdp-sharing = 多方共享会话
+
+rdp-sharing-requires-target = 多方共享需要使用完整桌面，并填写预连接 ID 或目标。
+
+rdp-sharing-request = 请求控制
+
+rdp-sharing-release = 切换为仅查看
+
+rdp-participants = 参与者
+
+rdp-sharing-paused = 共享已暂停
+
+rdp-sharing-waiting = 等待共享主机
+
+rdp-sharing-denied = 主机拒绝了权限变更
+
+rdp-sharing-active = 可操作
+
+rdp-sharing-view = 仅查看
+
+rdp-parallel-port = 并口
+
+rdp-parallel-invalid = 请输入不重复的 LPT1–LPT9、/dev/lp 或 /dev/usb/lp 设备名，用逗号分隔。
+
+rdp-printer-invalid = 请选择最多 16 台不同的本地打印机。
+
+rdp-printer-default = 系统默认打印机
+
+rdp-printer-source = 打印机
+
+rdp-printer-missing = 部分选中的打印机不可用。
+
+rdp-printer-empty = 未找到已安装的打印机。
+
+rdp-location = 共享本机位置
+
+rdp-key-register = 为 { $site } 创建通行密钥？
+
+rdp-key-sign = 登录 { $site }？
+
+rdp-key-list = 共享 { $site } 的通行密钥名称？
+
+rdp-key-use = 远程桌面请求使用本机认证器。仅在你主动发起操作时继续。
+
+rdp-key-list-help = 远程桌面将收到该网站的账户名和凭据标识。
+
+rdp-key-pin = 用于 { $site } 的安全密钥 PIN
+
+rdp-key-pin-help = PIN 仅用于本机安全密钥验证。
+
+rdp-portable = 共享便携设备（MTP/PTP）
+
+rdp-portable-source = 选定设备
+
+rdp-portable-clear = 清空选择
+
+rdp-portable-missing = 部分设备已断开，重新连接后可共享。
+
+rdp-portable-empty = 未找到可用设备。请解锁设备并开启文件或照片传输。
+
+rdp-portable-invalid = 请选择 1 至 16 台便携设备，或关闭共享。
+
+    请先向管理员核实公钥指纹。
+
+    请先向管理员核实新的公钥指纹。
+
+rdp-fewer-displays = 减少一台虚拟屏幕
+
+rdp-more-displays = 增加一台虚拟屏幕
+
+rdp-enterprise-required = 此连接需要启用 rdp-enterprise 特性的 RustTerm。

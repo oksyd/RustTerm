@@ -11,6 +11,9 @@ pub(super) struct Rail {
     dimensions: (u16, u16),
     started: bool,
     result_received: bool,
+    graphics: bool,
+    keyboard: crate::KeyboardLayout,
+    support: u32,
 }
 
 impl Rail {
@@ -20,7 +23,26 @@ impl Rail {
             dimensions: (config.width, config.height),
             started: false,
             result_received: false,
+            graphics: config.graphics_pipeline,
+            support: 1,
+            keyboard: config.desktop.keyboard,
         }
+    }
+
+    pub fn set_support(&mut self, support: u32) {
+        self.support = support;
+    }
+
+    fn input_profile(&self, profile: crate::remote_app::InputProfile) -> Result<Vec<Action>> {
+        if self.support & crate::remote_app::shell::IME == 0 {
+            return Ok(Vec::new());
+        }
+        let (data, mode) = profile.encode()?;
+        let mut actions = vec![Action::Send(pdu(17, &data))];
+        if let Some(mode) = mode {
+            actions.push(Action::Send(pdu(18, &mode)));
+        }
+        Ok(actions)
     }
 
     pub fn receive(&mut self, data: &[u8]) -> Result<Vec<Action>> {
@@ -40,12 +62,15 @@ impl Rail {
                 return Err(Error::Invalid("RAIL order length"));
             }
             let mut body = Reader::new(reader.take(length - 4)?);
-            if !self.started && kind != 5 {
+            if !self.started && !matches!(kind, 5 | 0x13) {
                 return Err(Error::Invalid("RAIL message before handshake"));
             }
             match kind {
-                5 => {
+                5 | 0x13 => {
                     let _server_build = body.u32_le()?;
+                    if kind == 0x13 && body.u32_le()? & 1 != 0 && !self.graphics {
+                        return Err(Error::Invalid("unnegotiated Enhanced RemoteApp"));
+                    }
                     body.finish()?;
                     if self.started {
                         return Err(Error::Invalid("duplicate RAIL handshake"));
@@ -53,9 +78,7 @@ impl Rail {
                     // The first client message MUST be a handshake. Build 0
                     // identifies a non-Windows implementation; no host data.
                     actions.push(Action::Send(pdu(5, &0u32.to_le_bytes())));
-                    // Standard RAIL only. Do not claim local move/size, Enhanced
-                    // RemoteApp, IME synchronization or shell integration.
-                    let flags = 0x410u32 | u32::from(application.local_move_size);
+                    let flags = 0x30u32 | u32::from(application.local_move_size);
                     actions.push(Action::Send(pdu(0x0b, &flags.to_le_bytes())));
                     for (param, value) in [(0x25u32, 1), (0x100b, 1), (0x45, 0), (0x21, 0)] {
                         let mut bytes = param.to_le_bytes().to_vec();
@@ -72,6 +95,14 @@ impl Rail {
                         work.extend_from_slice(&n.to_le_bytes());
                     }
                     actions.push(Action::Send(pdu(3, &work)));
+                    if self.keyboard.layout != 0 {
+                        actions.extend(self.input_profile(
+                            crate::remote_app::InputProfile::Keyboard {
+                                layout: self.keyboard.layout,
+                                language: self.keyboard.language,
+                            },
+                        )?);
+                    }
                     actions.push(Action::Send(execute(application)?));
                     self.started = true;
                     continue;
@@ -132,6 +163,16 @@ impl Rail {
                         },
                     )));
                 }
+                16 if self.support & crate::remote_app::shell::SHELL != 0 => {
+                    actions.push(Action::Event(ChannelEvent::RemoteApp(
+                        RemoteAppEvent::Taskbar(crate::remote_app::TaskbarTab::parse(&mut body)?),
+                    )))
+                }
+                18 if self.support & crate::remote_app::shell::SERVER_IME != 0 => {
+                    actions.push(Action::Event(ChannelEvent::RemoteApp(RemoteAppEvent::Ime(
+                        crate::remote_app::ImeStatus::parse(&mut body)?,
+                    ))))
+                }
                 _ => return Err(Error::Unsupported("RAIL server order")),
             }
             body.finish()?;
@@ -145,6 +186,13 @@ impl Rail {
         }
         let mut body = Vec::with_capacity(12);
         let kind = match command {
+            RemoteAppCommand::InputProfile(profile) => return self.input_profile(profile),
+            RemoteAppCommand::Notify { id, action } => {
+                for field in [id.owner, id.icon, action as u32] {
+                    body.extend_from_slice(&field.to_le_bytes());
+                }
+                6
+            }
             RemoteAppCommand::Activate { window_id, enabled } => {
                 body.extend_from_slice(&window_id.to_le_bytes());
                 body.push(u8::from(enabled));
@@ -226,7 +274,7 @@ mod tests {
             })
             .collect();
         assert_eq!(packets[0], [5, 0, 8, 0, 0, 0, 0, 0]);
-        assert_eq!(packets[1], [11, 0, 8, 0, 0x10, 4, 0, 0]);
+        assert_eq!(packets[1], [11, 0, 8, 0, 0x30, 0, 0, 0]);
         // MS-RDPERP 4.4.1: empty high-contrast color scheme includes its terminator.
         assert_eq!(
             packets[6],
@@ -240,6 +288,101 @@ mod tests {
             ][..]
         );
         assert!(rail.receive(&[5, 0, 8, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn enhanced_handshake_uses_the_existing_initialization_sequence_once() {
+        for flags in [0u32, 1, 0x7f] {
+            let mut rail = Rail::new(&ClientConfig {
+                graphics_pipeline: true,
+                ..config()
+            });
+            let mut packet = vec![0x13, 0, 12, 0, 10, 0, 0, 0];
+            packet.extend(flags.to_le_bytes());
+            let actions = rail.receive(&packet).unwrap();
+            assert!(matches!(&actions[0], Action::Send(p) if p[0] == 5));
+            assert!(matches!(actions.last(), Some(Action::Send(p)) if p[0] == 1));
+            assert!(rail.receive(&packet).is_err());
+        }
+        let mut rail = Rail::new(&ClientConfig {
+            graphics_pipeline: false,
+            ..config()
+        });
+        assert!(
+            rail.receive(&[0x13, 0, 12, 0, 10, 0, 0, 0, 1, 0, 0, 0])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn shell_and_ime_orders_follow_negotiation() {
+        use crate::remote_app::{ImeStatus, InputProfile, TaskbarTab};
+        let mut client = config();
+        client.desktop.keyboard.layout = 0x10409;
+        let mut rail = Rail::new(&client);
+        rail.set_support(0x1d);
+        let actions = rail.receive(&[5, 0, 8, 0, 0, 0, 0, 0]).unwrap();
+        let packet = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Send(p) if p[0] == 17 => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(packet.len(), 46);
+        assert_eq!(packet[..10], [17, 0, 46, 0, 2, 0, 0, 0, 9, 4]);
+        assert_eq!(packet[10..42], [0; 32]);
+        assert_eq!(packet[42..], [9, 4, 1, 0]);
+        let tab = rail
+            .receive(&[16, 0, 16, 0, 1, 0, 0, 0, 7, 0, 0, 0, 42, 0, 0, 0])
+            .unwrap();
+        assert!(matches!(
+            &tab[..],
+            [Action::Event(ChannelEvent::RemoteApp(
+                RemoteAppEvent::Taskbar(TaskbarTab::Register { owner: 7, tab: 42 })
+            ))]
+        ));
+        let status = ImeStatus {
+            open: true,
+            conversion: 9,
+            sentence: 2,
+            kana: 0,
+        };
+        let message = [18, 0, 20, 0, 1, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+        assert!(
+            matches!(&rail.receive(&message).unwrap()[..],[Action::Event(ChannelEvent::RemoteApp(RemoteAppEvent::Ime(s)))] if *s==status)
+        );
+        let profile = InputProfile::Processor {
+            language: 0x804,
+            clsid: [1; 16],
+            profile: [2; 16],
+            status,
+        };
+        let out = rail
+            .command(RemoteAppCommand::InputProfile(profile))
+            .unwrap();
+        assert!(matches!(&out[..],[Action::Send(p),Action::Send(m)] if p.len()==46 && *m==message));
+        rail.set_support(1);
+        assert!(
+            rail.command(RemoteAppCommand::InputProfile(profile))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(rail.receive(&message).is_err());
+    }
+
+    #[test]
+    fn notification_click_uses_the_icon_and_owner_not_the_active_window() {
+        use crate::remote_app::{NotificationId, NotifyAction};
+        let mut rail = Rail::new(&config());
+        rail.receive(&[5, 0, 8, 0, 0, 0, 0, 0]).unwrap();
+        let actions = rail
+            .command(RemoteAppCommand::Notify {
+                id: NotificationId { owner: 7, icon: 4 },
+                action: NotifyAction::DoubleClick,
+            })
+            .unwrap();
+        assert!(matches!(&actions[..],[Action::Send(p)] if p==&[6,0,16,0,7,0,0,0,4,0,0,0,3,2,0,0]));
     }
 
     #[test]

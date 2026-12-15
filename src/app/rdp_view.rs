@@ -7,11 +7,11 @@ use gpui::{
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
-    config::{RdpConfig, RdpViewMode as Zoom, RdpViewState, Secret, Settings},
+    config::{RdpConfig, RdpViewMode as Zoom, RdpViewState, Settings},
     i18n::{Message, tr},
     rdp::{
         RdpClient, RdpClipboardAction, RdpClipboardEvent, RdpCommand, RdpDesktopLayout, RdpEvent,
-        RdpFrame, RdpMouseButton, RdpPasteShortcut, RdpSender,
+        RdpFrame, RdpMouseButton, RdpPasteShortcut, RdpSecrets, RdpSender,
     },
 };
 use std::{
@@ -40,16 +40,32 @@ mod monitor_windows;
 mod performance;
 mod relative;
 mod remote_app;
+#[cfg(feature = "rdp-enterprise")]
+fn sharing_text(status: rustrdp::multiparty::Status) -> &'static str {
+    tr(if status.paused {
+        i18n_key::RDP_SHARING_PAUSED
+    } else if !status.joined {
+        i18n_key::RDP_SHARING_WAITING
+    } else if status.response.is_some_and(|code| code != 0) {
+        i18n_key::RDP_SHARING_DENIED
+    } else if status.interactive {
+        i18n_key::RDP_SHARING_ACTIVE
+    } else {
+        i18n_key::RDP_SHARING_VIEW
+    })
+}
 mod remote_files;
 mod render;
 pub(super) use render::retire_images;
+#[cfg(any(windows, target_os = "linux", test))]
+mod digitizer;
 mod switcher;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod touch;
 #[cfg(target_os = "linux")]
 mod wayland_span;
-#[cfg(any(windows, test))]
-mod win_touch;
+#[cfg(target_os = "linux")]
+mod x11;
 use switcher::DesktopSession;
 #[cfg(test)]
 mod test_support;
@@ -59,7 +75,7 @@ pub struct RdpLaunch {
     pub ssh: Option<rustterm::session::SshOptions>,
     pub config: RdpConfig,
     pub view: Option<RdpViewState>,
-    pub secret: Secret,
+    pub secret: RdpSecrets,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,6 +202,7 @@ pub struct RdpView {
     menu_index: usize,
     menu_scroll: gpui::ScrollHandle,
     state: State,
+    start_fullscreen: bool,
     applications: remote_app::Applications,
     sender: Option<RdpSender>,
     frames: Option<watch::Receiver<Option<Arc<RdpFrame>>>>,
@@ -203,7 +220,7 @@ pub struct RdpView {
     quality: Option<performance::Quality>,
     hide_local_pointer: bool,
     cursor: cursor::CursorOverlay,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     touch: touch::DesktopTouch,
     desktop_size: (u16, u16),
     negotiated_color_depth: Option<u16>,
@@ -235,6 +252,9 @@ pub struct RdpView {
     closed: bool,
     error: Option<Message>,
     notice: Option<&'static str>,
+    logon: Option<Message>,
+    #[cfg(feature = "rdp-enterprise")]
+    sharing: Option<rustrdp::multiparty::Status>,
     clipboard: clipboard::ClipboardState,
     file_clipboard_read: Option<FileClipboardRead>,
     file_transfer: Option<FileTransferStatus>,
@@ -262,7 +282,7 @@ pub struct RdpView {
     _subscriptions: Vec<Subscription>,
     _visibility_task: Task<()>,
     event_window: std::rc::Rc<std::cell::Cell<gpui::AnyWindowHandle>>,
-    pending_launch: Option<(Secret, Option<rustterm::session::SshOptions>)>,
+    pending_launch: Option<(RdpSecrets, Option<rustterm::session::SshOptions>)>,
     event_task: Option<Task<()>>,
     frame_task: Option<Task<()>>,
     pointer_task: Option<Task<()>>,
@@ -293,15 +313,8 @@ impl RdpView {
             index,
             title,
             pane_close_visible: false,
-            desktop_size: (
-                launch.config.width
-                    * u16::from(if launch.config.remote_app.is_some() {
-                        1
-                    } else {
-                        launch.config.monitor_count
-                    }),
-                launch.config.height,
-            ),
+            // A failed launch still needs a nonzero placeholder for its error view.
+            desktop_size: launch.config.desktop_size().unwrap_or((320, 200)),
             config: launch.config.clone(),
             desktop_scale: resolved_desktop_scale(
                 launch.config.desktop_scale,
@@ -309,11 +322,12 @@ impl RdpView {
             ),
             device_scale: window.scale_factor(),
             negotiated_color_depth: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             touch: touch::DesktopTouch::new(
                 window,
                 &window_state,
                 launch.config.remote_app.is_none(),
+                cx,
             ),
             window_state,
             focus,
@@ -327,6 +341,9 @@ impl RdpView {
             menu_index: 0,
             menu_scroll: gpui::ScrollHandle::new(),
             state: State::Connecting,
+            start_fullscreen: launch.config.session.fullscreen
+                && launch.config.remote_app.is_none()
+                && launch.reconnect.is_none(),
             applications: remote_app::Applications::default(),
             sender: None,
             frames: None,
@@ -380,6 +397,9 @@ impl RdpView {
             closed: false,
             error: None,
             notice: None,
+            logon: None,
+            #[cfg(feature = "rdp-enterprise")]
+            sharing: None,
             clipboard: clipboard::ClipboardState::default(),
             file_clipboard_read: None,
             file_transfer: None,
@@ -531,6 +551,7 @@ impl RdpView {
                 #[cfg(target_os = "linux")]
                 this.clear_monitor_windows();
                 this.close_application_windows(cx);
+                this.applications.shell.clear(window);
                 this.drop_control();
                 if let Some(sender) = this.sender.take() {
                     sender.close();
@@ -575,7 +596,7 @@ impl RdpView {
         self.release_control(cx);
         #[cfg(target_os = "linux")]
         self.clear_monitor_windows();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.touch.deactivate();
         self.toolbar_task = None;
         self.toolbar_focus.reset_return();
@@ -602,11 +623,10 @@ impl RdpView {
         self.device_scale = window.scale_factor();
         self.physical_modifiers = window.modifiers();
         #[cfg(windows)]
-        {
-            input::win32_wheel::install(window);
-            self.touch
-                .rehost(window, state, self.config.remote_app.is_none());
-        }
+        input::win32_wheel::install(window);
+        #[cfg(any(windows, target_os = "linux"))]
+        self.touch
+            .rehost(window, state, self.config.remote_app.is_none(), cx);
         (self._subscriptions, self._visibility_task) =
             Self::bind_window(&self.focus, &self.menu_focus, state, window, cx);
         if let Some((secret, ssh)) = self.pending_launch.take() {
@@ -743,7 +763,7 @@ impl RdpView {
     }
 
     fn sync_audio_mute(&mut self, cx: &mut Context<Self>) {
-        if self.config.audio_output && self.is_running() {
+        if self.config.audio_output.local() && self.is_running() {
             self.send(RdpCommand::SetAudioMuted(self.effective_audio_mute()), cx);
         }
     }
@@ -905,6 +925,10 @@ impl RdpView {
     }
 
     fn input_enabled(&self) -> bool {
+        #[cfg(feature = "rdp-enterprise")]
+        if self.sharing.is_some_and(|s| !s.interactive || s.paused) {
+            return false;
+        }
         !self.window_state.is_locked()
             && (self.surface_visible()
                 || (self.config.remote_app.is_some() && self.applications.active.is_some()))

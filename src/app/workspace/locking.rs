@@ -220,6 +220,7 @@ impl Workspace {
     fn open_initial(&mut self, startup: Startup, window: &mut Window, cx: &mut Context<Self>) {
         let Startup {
             profile: initial,
+            rdp_file,
             panes,
             restore,
             ..
@@ -243,6 +244,9 @@ impl Workspace {
             }
         }
         self.opening_initial_tabs = false;
+        if let Some(path) = rdp_file {
+            self.open_rdp_file(path, window, cx);
+        }
     }
 
     pub(super) fn note_activity(&mut self) {

@@ -97,7 +97,9 @@ fn caption_drag_releases_capture_and_posts_one_native_move() {
         SetCapture(window.0);
     }
     assert_eq!(unsafe { GetCapture() }, window.0);
-    assert!(unsafe { start_move_handle(window.0, POINT { x: -1234, y: -56 }) });
+    assert!(unsafe {
+        start_gesture_handle(window.0, POINT { x: -1234, y: -56 }, SC_MOVE | HTCAPTION)
+    });
     assert!(unsafe { GetCapture() }.is_null());
     let mut msg = MSG::default();
     assert_ne!(
@@ -112,4 +114,23 @@ fn caption_drag_releases_capture_and_posts_one_native_move() {
         unsafe { PeekMessageW(&mut msg, window.0, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE) },
         0
     );
+}
+
+#[test]
+fn native_resize_only_accepts_a_valid_edge() {
+    let window = TestWindow::new();
+    for edge in 1..=8 {
+        let command = resize_command(edge).unwrap();
+        // SAFETY: the HWND belongs to this test's UI thread.
+        assert!(unsafe { start_gesture_handle(window.0, POINT { x: -9, y: 1 }, command) });
+        let mut msg = MSG::default();
+        assert_ne!(
+            unsafe { PeekMessageW(&mut msg, window.0, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE) },
+            0
+        );
+        assert_eq!(msg.wParam, (SC_SIZE | u32::from(edge)) as usize);
+    }
+    for edge in [0, 9, 0xffff] {
+        assert!(resize_command(edge).is_none());
+    }
 }

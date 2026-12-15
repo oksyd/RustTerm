@@ -4,7 +4,7 @@ use gpui::Window;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::native_handle;
+pub(super) use windows::{native_handle, start_resize};
 
 /// A fullscreen window must first leave fullscreen through GPUI, which owns
 /// its saved styles and bounds. Maximizing/restoring is a separate operation.

@@ -501,11 +501,12 @@ fn ready(
         width: 320,
         height: 200,
         timeout_secs: 2,
-        audio_output: false,
+        audio_output: rustrdp::AudioOutput::Off,
         audio_input: false,
         ..RdpConfig::default()
     };
     startup::Ready {
+        broker: Default::default(),
         peripherals: Default::default(),
         gateway_idle: None,
         config,
@@ -728,6 +729,10 @@ async fn mixed_startup_frames_acknowledge_copied_gfx_after_activation_in_either_
         ready.startup_events.push(Event::KeyboardIme(ime));
         let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
         assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(RdpEvent::RefreshReady(true))
+        ));
         let mut budget = InteractionBudget::new();
         let Some(Incoming::Outputs(outgoing)) = worker.next(&mut budget).await.unwrap() else {
             panic!(
@@ -1545,16 +1550,17 @@ async fn empty_graphics_frames_acknowledge_without_republishing_or_replacing_vis
     let start = |id: u8| gfx_pdu(11, &[0, 0, 0, 0, id, 0, 0, 0]);
     let end = |id: u8| gfx_pdu(12, &[id, 0, 0, 0]);
     let fill = |blue: u8| gfx_pdu(4, &[1, 0, blue, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0]);
-    for (id, pdus) in [
-        (1, vec![start(1), end(1)]),
-        (2, vec![start(2), fill(42), end(2), start(3)]),
-        (3, vec![end(3), start(4), fill(99)]),
+    // Queue depth counts the decoded GFX PDUs following this frame's END.
+    for (id, queued, pdus) in [
+        (1, 0, vec![start(1), end(1)]),
+        (2, 16, vec![start(2), fill(42), end(2), start(3)]),
+        (3, 40, vec![end(3), start(4), fill(99)]),
     ] {
         let Step::Outputs(outputs) = worker.process_packet(gfx_packet(pdus), None).await.unwrap()
         else {
             panic!("expected graphics output");
         };
-        let ack = gfx_pdu(13, &[0, 0, 0, 0, id, 0, 0, 0, id, 0, 0, 0]);
+        let ack = gfx_pdu(13, &[queued, 0, 0, 0, id, 0, 0, 0, id, 0, 0, 0]);
         assert!(
             outputs
                 .iter()
@@ -1728,8 +1734,9 @@ async fn coalesced_gfx_frames_that_restore_the_displayed_desktop_keep_the_next_s
         panic!("expected graphics output");
     };
     outputs.extend(restored);
-    for id in 1..=3 {
-        let ack = gfx_pdu(13, &[0, 0, 0, 0, id, 0, 0, 0, id, 0, 0, 0]);
+    // The first END precedes a 16-byte START, 24-byte fill and 12-byte END.
+    for (id, queued) in [(1, 52), (2, 0), (3, 0)] {
+        let ack = gfx_pdu(13, &[queued, 0, 0, 0, id, 0, 0, 0, id, 0, 0, 0]);
         assert!(
             outputs
                 .iter()
@@ -1929,6 +1936,10 @@ async fn live_monitor_switch_uses_server_limits_and_the_open_display_control_cha
         .await
         .unwrap();
     assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::RefreshReady(true))
+    ));
     assert!(!worker.session.display_control_ready());
     let mut caps = vec![0x30, 8];
     for field in [5_u32, 20, 2, 1920, 1080] {
@@ -2096,6 +2107,10 @@ async fn runtime_preserves_early_pixels_input_and_fragmented_server_disconnect()
         };
         let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
         assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(RdpEvent::RefreshReady(true))
+        ));
         assert!(cursor.borrow().is_some());
         let (finished, completion) = oneshot::channel();
         let run = async {
@@ -2288,6 +2303,10 @@ async fn reconnect_ticket_is_returned_only_to_the_original_verified_endpoint_and
         .await
         .unwrap();
     assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::RefreshReady(true))
+    ));
     // MCS Send Data Indication on the fixture's global channel, Save Session
     // Info / INFOTYPE_LOGON_EXTENDED_INFO containing ARC_SC_PRIVATE_PACKET.
     let mut pdu = vec![
@@ -2302,7 +2321,32 @@ async fn reconnect_ticket_is_returned_only_to_the_original_verified_endpoint_and
     let Ok(RdpEvent::ReconnectTicket(Some(ticket))) = received.try_recv() else {
         panic!("expected session ticket")
     };
-    assert!(ticket.clone().for_peer(&config, "new-cert").is_none());
+    assert!(ticket.clone().for_peer(&config, "new-cert", None).is_none());
+    assert!(
+        ticket
+            .clone()
+            .for_peer(&config, "original-cert", Some(12))
+            .is_none()
+    );
+    let mut target = ticket.clone();
+    target.broker_session = Some(12);
+    assert!(
+        target
+            .clone()
+            .for_peer(&config, "original-cert", None)
+            .is_none()
+    );
+    assert!(
+        target
+            .clone()
+            .for_peer(&config, "original-cert", Some(13))
+            .is_none()
+    );
+    assert!(
+        target
+            .for_peer(&config, "original-cert", Some(12))
+            .is_some()
+    );
     for change in [
         RdpConfig {
             username: "other".into(),
@@ -2317,9 +2361,14 @@ async fn reconnect_ticket_is_returned_only_to_the_original_verified_endpoint_and
             ..config.clone()
         },
     ] {
-        assert!(ticket.clone().for_peer(&change, "original-cert").is_none());
+        assert!(
+            ticket
+                .clone()
+                .for_peer(&change, "original-cert", None)
+                .is_none()
+        );
     }
-    assert!(ticket.for_peer(&config, "original-cert").is_some());
+    assert!(ticket.for_peer(&config, "original-cert", None).is_some());
     worker.input_worker.finish(&mut commands).await.unwrap();
 }
 
@@ -2346,6 +2395,10 @@ async fn digitizer_frames_and_release_barriers_reach_the_negotiated_wire_in_orde
         .await
         .unwrap();
     assert!(matches!(received.try_recv(), Ok(RdpEvent::Connected)));
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::RefreshReady(true))
+    ));
     let (finished, completion) = oneshot::channel();
     let run = async {
         let result = worker.run().await;
@@ -2373,7 +2426,7 @@ async fn digitizer_frames_and_release_barriers_reach_the_negotiated_wire_in_orde
         }
         let Some(RdpEvent::TouchReady {
             channel: Some(first),
-            pen: true,
+            pen: 1,
         }) = received.recv().await
         else {
             panic!("expected negotiated touch availability");
@@ -2405,6 +2458,7 @@ async fn digitizer_frames_and_release_barriers_reach_the_negotiated_wire_in_orde
         let pen = |phase| RdpCommand::Pen {
             channel: first.clone(),
             frame: rustrdp::PenFrame {
+                device_id: 0,
                 captured_at: std::time::Instant::now(),
                 x: 5,
                 y: 6,

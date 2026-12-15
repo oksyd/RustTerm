@@ -175,7 +175,7 @@ impl Workspace {
             Some(Modal::Auth {
                 profile,
                 secret,
-                sentinel_secret,
+                secondary_secret,
                 tunnel,
                 ..
             }) => {
@@ -187,7 +187,7 @@ impl Workspace {
                 if editable(profile, secret) {
                     inputs.push(secret.clone());
                 }
-                inputs.extend(sentinel_secret.iter().cloned());
+                inputs.extend(secondary_secret.iter().cloned());
                 if let Some(tunnel) = tunnel
                     && editable(&tunnel.profile, &tunnel.secret)
                 {
@@ -375,6 +375,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.window_state.is_locked() {
+            return;
+        }
+        if let Some(Connection::Rdp(config)) = profile.as_ref().map(|p| &p.connection)
+            && let Err(error) = rustterm::rdp::check_support(config)
+        {
+            self.error = Some(rustterm::i18n::Message::from_error(error));
+            cx.notify();
             return;
         }
         self.remember_popup_focus(window, cx);
@@ -594,7 +601,7 @@ impl Workspace {
                     Some(credential_commit::ProfileCredentials {
                         id: form.id(),
                         destination: form.credential_change(cx)?,
-                        vpn_password: form.vpn_password_override(&self.config.profiles, cx)?,
+                        route_password: form.route_password_override(&self.config.profiles, cx)?,
                     }),
                 ))
             }

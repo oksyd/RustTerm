@@ -34,13 +34,21 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// Vault entries owned or shared by this connection and its VPN gateway.
+    /// Vault entries owned or shared by this connection and its gateway.
     pub fn credential_references(&self) -> impl Iterator<Item = CredentialRef> {
-        self.connection.credential_ref().into_iter().chain(
-            self.connection
-                .vpn_gateway()
-                .and_then(|gateway| gateway.credential),
-        )
+        self.connection
+            .credential_ref()
+            .into_iter()
+            .chain(
+                self.connection
+                    .vpn_gateway()
+                    .and_then(|gateway| gateway.credential),
+            )
+            .chain(
+                self.connection
+                    .rdp_gateway_account()
+                    .and_then(|account| account.credential),
+            )
     }
 
     pub fn pve(name: impl Into<String>, config: PveConfig) -> Self {
@@ -96,7 +104,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
-            connection: Connection::Rdp(config),
+            connection: Connection::Rdp(Box::new(config)),
         }
     }
     pub fn clickhouse(name: impl Into<String>, config: SqlConfig) -> Self {
@@ -152,7 +160,7 @@ pub enum Connection {
     ClickHouse(SqlConfig),
     Postgres(SqlConfig),
     Sqlite(SqliteConfig),
-    Rdp(RdpConfig),
+    Rdp(Box<RdpConfig>),
 }
 
 impl Connection {
@@ -219,6 +227,18 @@ impl Connection {
         }
     }
 
+    pub fn rdp_gateway_account(&self) -> Option<&super::RdpGatewayAccount> {
+        match self {
+            Self::Rdp(c) => c.gateway_account.as_deref(),
+            _ => None,
+        }
+    }
+    pub fn rdp_gateway_account_mut(&mut self) -> Option<&mut super::RdpGatewayAccount> {
+        match self {
+            Self::Rdp(c) => c.gateway_account.as_deref_mut(),
+            _ => None,
+        }
+    }
     pub fn vpn_gateway(&self) -> Option<&super::CstpGateway> {
         match self {
             Self::Ssh(c) => c.vpn.as_ref(),

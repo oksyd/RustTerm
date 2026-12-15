@@ -440,7 +440,7 @@ impl Workspace {
             profile,
             reconnect,
             secret,
-            sentinel_secret,
+            secondary_secret,
             tunnel,
             auto_connect,
             ..
@@ -459,7 +459,7 @@ impl Workspace {
                     .get(&retry.pane())
                     .is_some_and(|retry| retry.connecting)
             });
-        if (!auto_connect && !recovering) || sentinel_secret.is_some() {
+        if (!auto_connect && !recovering) || secondary_secret.is_some() {
             return;
         }
         let ready = |profile: &Profile, input: &Entity<TextInput>| {
@@ -1074,6 +1074,7 @@ mod tests {
                     profile,
                     panes: 1,
                     restore: false,
+                    rdp_file: None,
                     exit_update: Default::default(),
                 },
                 window,
@@ -1121,7 +1122,7 @@ mod tests {
                 profile.clone(),
                 RdpLaunch {
                     config: config.clone(),
-                    secret: Secret::new(String::new()),
+                    secret: Secret::new(String::new()).into(),
                     ssh: None,
                     reconnect: None,
                     view: None,

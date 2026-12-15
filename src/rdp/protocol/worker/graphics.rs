@@ -123,10 +123,11 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             }
             frame
         } else {
-            self.graphics
-                .completed
-                .take()
-                .map(|completed| self.graphics.snapshot.frame(completed.acknowledgement))
+            self.graphics.completed.take().map(|completed| {
+                let mut frame = self.graphics.snapshot.frame(completed.acknowledgement);
+                frame.attach_windows(&self.session);
+                frame
+            })
         };
         let elapsed = started.elapsed();
         self.performance.snapshot_time += elapsed;
@@ -186,7 +187,9 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             if tunnel.is_none()
                 && let Some(payload) = self.session.server_redirection(&packet)?
             {
-                return Ok(crate::rdp::handoff::Handoff::parse(payload)?
+                return Ok(self
+                    .broker
+                    .parse(payload)?
                     .map_or(Step::Skip, Step::Redirect));
             }
             let started = Instant::now();
@@ -240,7 +243,8 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             // to receipt, and must not add a display interval to the RTT.
             if self.session.is_active() && (received_receipt || !was_active) {
                 let acknowledgements = self.session.acknowledge_all_graphics_output()?;
-                self.performance.acknowledged_frames += acknowledgements.len() as u64;
+                self.performance.acknowledged_frames +=
+                    self.session.take_acknowledged_frame_count();
                 outputs.extend(acknowledgements);
             }
             let elapsed = started.elapsed().saturating_sub(snapshot_time);
@@ -266,6 +270,14 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             self.relative_mouse_ready = relative;
             self.events
                 .send(RdpEvent::RelativeMouseReady(relative))
+                .await
+                .map_err(|_| RdpError::Disconnected)?;
+        }
+        let refresh = self.session.info().refresh_rect_supported();
+        if self.session.is_active() && self.refresh_ready != refresh {
+            self.refresh_ready = refresh;
+            self.events
+                .send(RdpEvent::RefreshReady(refresh))
                 .await
                 .map_err(|_| RdpError::Disconnected)?;
         }

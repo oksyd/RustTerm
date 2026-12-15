@@ -8,9 +8,10 @@ use crate::{
 struct ServerCapabilities {
     multifragment: bool,
     large_pointer: u16,
-    persistent_cache: bool,
+    bitmap_cache: Option<crate::graphics::gdi::CacheV2>,
     rail: u32,
     window_list: u32,
+    icons: (u8, u16),
 }
 
 const NSCODEC_GUID: [u8; 16] = [
@@ -54,9 +55,13 @@ pub(super) fn activate_cached(
     // have been checked, so malformed reactivation cannot resize the display.
     let mut negotiated = info.clone();
     let mut capabilities = demand_active(config, &mut negotiated, packet)?;
-    let send_list = capabilities.persistent_cache && !reactivation;
-    capabilities.persistent_cache &=
-        cache.is_some() && config.remote_app.is_none() && negotiated.color_depth > 8;
+    let send_list = capabilities.bitmap_cache.is_some() && !reactivation;
+    if config.remote_app.is_some() || negotiated.color_depth <= 8 {
+        capabilities.bitmap_cache = None;
+    } else if let Some(negotiated) = &mut capabilities.bitmap_cache {
+        negotiated.send_list = send_list;
+        negotiated.persistent = cache.is_some();
+    }
     let mut packets = vec![confirm_active(config, &negotiated, &capabilities)?];
     let mut synchronize = [1, 0, 0, 0];
     synchronize[2..4].copy_from_slice(&negotiated.server_id.to_le_bytes());
@@ -86,7 +91,7 @@ pub(super) fn activate_cached(
                     entries,
                     &negotiated,
                     config.limits,
-                    capabilities.persistent_cache,
+                    capabilities.bitmap_cache.is_some_and(|v| v.persistent),
                 )
             })
             .unwrap_or_default();
@@ -197,9 +202,10 @@ fn demand_active(
     let mut server = ServerCapabilities {
         multifragment: false,
         large_pointer: 0,
-        persistent_cache: false,
+        bitmap_cache: None,
         rail: 0,
         window_list: 0,
+        icons: (0, 0),
     };
     info.fastpath_input = false;
     info.unicode_input = false;
@@ -210,6 +216,7 @@ fn demand_active(
     info.surface_commands = 0;
     info.nscodec = false;
     info.frame_acknowledgements = false;
+    info.refresh_rect_supported = false;
     info.suppress_output_supported = false;
     for _ in 0..count {
         let kind = usize::from(caps.u16_le()?);
@@ -230,7 +237,8 @@ fn demand_active(
                 if cap.u16_le()? != 0x0200 {
                     return Err(Error::Unsupported("capability protocol version"));
                 }
-                cap.skip(13)?;
+                cap.skip(12)?;
+                info.refresh_rect_supported = cap.u8()? != 0;
                 info.suppress_output_supported = cap.u8()? != 0;
             }
             2 => {
@@ -257,7 +265,7 @@ fn demand_active(
                 cap.skip(82)?;
             }
             18 => {
-                server.persistent_cache = cap.u8()? & 1 != 0;
+                server.bitmap_cache = (cap.u8()? & 1 != 0).then(Default::default);
                 cap.skip(3)?;
             }
             20 => {
@@ -276,7 +284,10 @@ fn demand_active(
             23 => server.rail = cap.u32_le()?,
             24 => {
                 server.window_list = cap.u32_le()?;
-                cap.skip(3)?;
+                server.icons = (
+                    cap.u8()?.min(crate::remote_app::ICON_CACHES),
+                    cap.u16_le()?.min(crate::remote_app::ICON_ENTRIES),
+                );
             }
             26 => {
                 let _server_max_request = cap.u32_le()?;
@@ -323,11 +334,22 @@ fn demand_active(
         return Err(Error::Unsupported("server RemoteApp capabilities"));
     }
     if config.remote_app.is_some() {
+        use crate::remote_app::shell::{HANDSHAKE_EX, IME, SERVER_IME, SHELL};
+        let mut flags = 1 | SHELL;
+        if server.rail & IME != 0 {
+            flags |= IME | SERVER_IME;
+        }
+        if config.graphics_pipeline {
+            flags |= HANDSHAKE_EX;
+        }
+        info.rail_support = flags & server.rail;
         info.surface_commands &= !0x10;
     } // no per-desktop frame markers
     // NSCodec always discards chroma bits, even at color-loss level 1.
-    info.nscodec &=
-        config.allow_lossy_bitmaps && info.color_depth == 32 && info.surface_commands & 0x42 != 0;
+    info.nscodec &= config.allow_lossy_bitmaps
+        && info.color_depth == 32
+        && (info.surface_commands & 0x42 != 0
+            || (config.remote_app.is_none() && server.bitmap_cache.is_some()));
     info.frame_acknowledgements &=
         config.frame_acknowledgements.is_some() && info.surface_commands & 0x10 != 0;
     Ok(server)
@@ -349,14 +371,20 @@ fn confirm_active(
     let mut count = 0;
 
     let mut general = [0; 20];
-    general[..2].copy_from_slice(&4u16.to_le_bytes()); // UNIX
+    // TS_GENERAL_CAPABILITYSET. Do not claim an X server on Wayland.
+    general[..4].copy_from_slice(&match std::env::consts::OS {
+        "windows" => [1, 0, 3, 0],
+        "ios" => [5, 0, 0, 0],
+        "macos" => [6, 0, 0, 0],
+        "android" => [7, 0, 0, 0],
+        _ if cfg!(unix) => [4, 0, 0, 0],
+        _ => [0; 4],
+    });
     general[4..6].copy_from_slice(&0x0200u16.to_le_bytes());
     // Microsoft servers require LONG_CREDENTIALS_SUPPORTED together with
     // FASTPATH_OUTPUT_SUPPORTED (MS-RDPBCGR 6, notes 24–25). Save Session Info
     // already accepts the long logon form during activation and active sessions.
-    let flags = 0x0405u16;
-    #[cfg(feature = "auto-reconnect")]
-    let flags = flags | if config.auto_reconnect { 0x0008 } else { 0 };
+    let flags = 0x0405u16 | u16::from(config.auto_reconnect_enabled()) << 3;
     general[10..12].copy_from_slice(&flags.to_le_bytes());
     capability(&mut caps, &mut count, 1, &general);
 
@@ -381,11 +409,11 @@ fn confirm_active(
             info.color_depth,
             &mut orders,
             &mut cache_caps,
-            server.persistent_cache,
+            server.bitmap_cache,
         );
     }
-    let classic = config.remote_app.is_none() && info.color_depth > 8;
-    let nine_grid = if classic {
+    let classic = config.remote_app.is_none();
+    let nine_grid = if classic && info.color_depth > 8 {
         crate::graphics::gdi::nine_grid_capability(config.limits, &mut orders)
     } else {
         None
@@ -394,10 +422,13 @@ fn confirm_active(
     capability(
         &mut caps,
         &mut count,
-        if server.persistent_cache { 19 } else { 4 },
+        if server.bitmap_cache.is_some() { 19 } else { 4 },
         &cache_caps,
     );
 
+    if classic && info.color_depth == 8 {
+        capability(&mut caps, &mut count, 10, &[6, 0, 0, 0]);
+    }
     let cache = config.limits.max_pointer_cache as u16;
     let mut pointer = [0; 6];
     pointer[..2].copy_from_slice(&1u16.to_le_bytes());
@@ -413,8 +444,8 @@ fn confirm_active(
         | if info.fastpath_input { 0x0028 } else { 0 }
         | if info.unicode_input { 0x0010 } else { 0 };
     input[..2].copy_from_slice(&flags.to_le_bytes());
-    input[8..12].copy_from_slice(&4u32.to_le_bytes());
-    input[16..20].copy_from_slice(&12u32.to_le_bytes());
+    input[4..8].copy_from_slice(&config.desktop.keyboard.layout.to_le_bytes());
+    input[8..20].copy_from_slice(&config.desktop.keyboard.hardware());
     capability(&mut caps, &mut count, 13, &input);
     capability(&mut caps, &mut count, 15, &u32::from(classic).to_le_bytes());
     let glyphs = if classic {
@@ -440,9 +471,11 @@ fn confirm_active(
     channel[4..8].copy_from_slice(&(info.vc_chunk_size as u32).to_le_bytes());
     capability(&mut caps, &mut count, 20, &channel);
     if config.remote_app.is_some() {
-        capability(&mut caps, &mut count, 23, &1u32.to_le_bytes());
+        capability(&mut caps, &mut count, 23, &info.rail_support.to_le_bytes());
         let mut windows = [0; 7];
         windows[..4].copy_from_slice(&server.window_list.min(2).to_le_bytes());
+        windows[4] = server.icons.0;
+        windows[5..].copy_from_slice(&server.icons.1.to_le_bytes());
         capability(&mut caps, &mut count, 24, &windows);
     }
     capability(&mut caps, &mut count, 12, &[0; 4]); // no beep
@@ -604,6 +637,8 @@ mod tests {
             surface_commands: 0,
             nscodec: false,
             frame_acknowledgements: false,
+            refresh_rect_supported: false,
+            rail_support: 0,
             suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
@@ -740,14 +775,65 @@ mod tests {
         let caps = confirmed_caps(&response[0]);
         assert_eq!(
             caps.iter().find(|(kind, _)| *kind == 23).unwrap().1,
-            1u32.to_le_bytes()
+            0x1du32.to_le_bytes()
         );
         assert_eq!(
             caps.iter().find(|(kind, _)| *kind == 24).unwrap().1,
-            [2, 0, 0, 0, 0, 0, 0]
+            [2, 0, 0, 0, 3, 12, 0]
         );
         assert_eq!(info.surface_commands, 0x42);
         assert!(!info.frame_acknowledgements);
+    }
+
+    #[test]
+    fn refresh_rect_uses_the_negotiated_flag_and_inclusive_screen_coordinates() {
+        use crate::graphics::Damage;
+        for supported in [false, true] {
+            let mut info = info();
+            let mut server = demand(None, false);
+            let general = server.windows(4).position(|p| p == [1, 0, 24, 0]).unwrap();
+            server[general + 4 + 18] = u8::from(supported);
+            server[general + 4 + 19] = 1;
+            let config = ClientConfig::default();
+            activate(&config, &mut info, &server, false).unwrap();
+            let mut s = crate::Session::new(config, info.clone()).unwrap();
+            let pixel = Damage {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            };
+            let area = Damage {
+                x: 0,
+                y: 1,
+                width: 2,
+                height: 1,
+            };
+            let expected = wire::share_data(
+                info.user_id,
+                info.io_channel_id,
+                info.share_id,
+                33,
+                &[2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0],
+            )
+            .unwrap();
+            assert_eq!(
+                s.refresh_rect(&[pixel, area]).unwrap(),
+                supported.then_some(expected)
+            );
+            if supported {
+                for bad in [
+                    vec![],
+                    vec![area; 256],
+                    vec![Damage { x: 1, ..area }],
+                    vec![Damage { height: 0, ..area }],
+                ] {
+                    assert!(s.refresh_rect(&bad).is_err());
+                }
+            }
+            s.set_display_updates(false).unwrap();
+            assert!(s.refresh_rect(&[area]).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -898,9 +984,10 @@ mod tests {
         let server = ServerCapabilities {
             multifragment: true,
             large_pointer: 3,
-            persistent_cache: false,
+            bitmap_cache: None,
             rail: 0,
             window_list: 0,
+            icons: (0, 0),
         };
         for depth in [32, 24, 16, 8] {
             info.color_depth = depth;
@@ -912,7 +999,13 @@ mod tests {
                 .filter_map(|(i, n)| (*n == 1).then_some(i))
                 .collect();
             if depth == 8 {
-                assert!(supported.is_empty() && cap(16) == &[0; 48] && cap(17) == &[0; 8]);
+                assert!(
+                    supported.contains(&0) && supported.contains(&3) && supported.contains(&27)
+                );
+                assert!(!supported.contains(&7));
+                assert_eq!(&cap(4)[24..28], &[88, 2, 0, 1]);
+                assert_eq!(cap(17)[0], 1);
+                assert_eq!(cap(10), &[6, 0, 0, 0]);
                 continue;
             }
             assert_eq!(
@@ -934,20 +1027,59 @@ mod tests {
         }
     }
     #[test]
+    fn keyboard_description_matches_client_core_and_input_capabilities() {
+        let mut config = ClientConfig::default();
+        config.desktop.keyboard = crate::KeyboardLayout {
+            layout: 0x10407,
+            language: 0x407,
+            kind: 7,
+            subtype: 2,
+            function_keys: 15,
+        };
+        let mcs = crate::Connector::new(config.clone(), crate::SecurityProtocol::Hybrid)
+            .unwrap()
+            .start()
+            .unwrap();
+        let core = mcs.windows(4).position(|b| b == [1, 192, 234, 0]).unwrap();
+        assert_eq!(&mcs[core + 16..core + 20], &0x10407u32.to_le_bytes());
+        let server = ServerCapabilities {
+            multifragment: true,
+            large_pointer: 0,
+            bitmap_cache: None,
+            rail: 0,
+            window_list: 0,
+            icons: (0, 0),
+        };
+        let pdu = confirm_active(&config, &info(), &server).unwrap();
+        let caps = confirmed_caps(&pdu);
+        let input = &caps.iter().find(|(id, _)| *id == 13).unwrap().1;
+        assert_eq!(
+            &input[4..20],
+            &[7, 4, 1, 0, 7, 0, 0, 0, 2, 0, 0, 0, 15, 0, 0, 0]
+        );
+        assert_eq!(&mcs[core + 56..core + 68], &input[8..20]);
+    }
+    #[test]
     fn confirm_active_advertises_complete_fast_path_output_support() {
         let config = ClientConfig::default();
         let info = info();
         let server = ServerCapabilities {
             multifragment: true,
             large_pointer: 3,
-            persistent_cache: false,
+            bitmap_cache: None,
             rail: 0,
             window_list: 0,
+            icons: (0, 0),
         };
         let packet = confirm_active(&config, &info, &server).unwrap();
         let caps = confirmed_caps(&packet);
         let general = &caps.iter().find(|(kind, _)| *kind == 1).unwrap().1;
         assert_eq!(general.len(), 20);
+        if cfg!(windows) {
+            assert_eq!(&general[..4], &[1, 0, 3, 0]);
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(&general[..4], &[4, 0, 0, 0]);
+        }
         assert_eq!(u16::from_le_bytes([general[10], general[11]]), 0x0405);
     }
     #[test]
@@ -961,6 +1093,16 @@ mod tests {
             let length = u16::from_le_bytes([demand[pos], demand[pos + 1]]);
             demand[pos..pos + 2].copy_from_slice(&(length + inc).to_le_bytes());
         }
+        let volatile = activate_cached(&config, &mut info, &demand, false, None).unwrap();
+        let caps = confirmed_caps(&volatile[0]);
+        let rev2 = &caps.iter().find(|(k, _)| *k == 19).unwrap().1;
+        assert_eq!(&rev2[..4], &[3, 0, 0, 3]);
+        assert_eq!(rev2[15], 0);
+        assert_eq!(volatile.len(), 6);
+        let resumed = activate_cached(&config, &mut info, &demand, true, None).unwrap();
+        let caps = confirmed_caps(&resumed[0]);
+        assert_eq!(caps.iter().find(|(k, _)| *k == 19).unwrap().1[0], 2);
+        assert_eq!(resumed.len(), 5);
         let item = |key, origin| crate::CachedBitmap {
             key,
             origin,
@@ -977,7 +1119,10 @@ mod tests {
             activate_cached(&config, &mut info, &demand, false, Some(&mut cache)).unwrap();
         let caps = confirmed_caps(&packets[0]);
         let rev2 = &caps.iter().find(|(k, _)| *k == 19).unwrap().1;
-        assert_eq!(&rev2[..4], &[1, 0, 0, 3]);
+        let order = &caps.iter().find(|(k, _)| *k == 3).unwrap().1;
+        assert_eq!(order[30] & 0x80, 0x80);
+        assert_eq!(&order[66..68], &[2, 0]);
+        assert_eq!(&rev2[..4], &[3, 0, 0, 3]);
         assert_eq!(rev2[15] & 128, 128);
         assert!(caps.iter().all(|(k, _)| *k != 4));
         assert_eq!(packets.len(), 7);

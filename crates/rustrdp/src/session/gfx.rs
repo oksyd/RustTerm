@@ -23,8 +23,9 @@ impl Session {
                     events.push(Event::ServerMonitorLayout(layout))
                 }
                 FrameEvent::Begin(frame_id) => events.push(Event::GraphicsFrameBegin { frame_id }),
-                FrameEvent::End { id, total } => {
-                    let acknowledgement = Some(acknowledgements.complete_graphics(id, total)?);
+                FrameEvent::End { id, total, queued } => {
+                    let acknowledgement =
+                        Some(acknowledgements.complete_graphics(id, total, queued)?);
                     if let Some(callback) = on_frame.as_deref_mut() {
                         GraphicsFrame::deliver(graphics, id, 32, acknowledgement.clone(), callback);
                     }

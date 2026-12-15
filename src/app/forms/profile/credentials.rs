@@ -63,10 +63,15 @@ impl ProfileForm {
             self.credentials.mode,
             self.credentials.cleared_on_lock,
             self.vpn_password_cleared,
+            #[cfg(feature = "rdp-enterprise")]
+            self.rdp_view.gateway_password_cleared,
         )
     }
 
-    fn supports_credential(&self) -> bool {
+    fn supports_credential(&self, cx: &App) -> bool {
+        if self.kind == ProfileKind::Rdp {
+            return self.rdp_requires_password(cx);
+        }
         if self.kind == ProfileKind::Elasticsearch {
             return self.es_auth != rustterm::config::ElasticsearchAuth::None;
         }
@@ -77,7 +82,6 @@ impl ProfileForm {
                 | ProfileKind::Mysql
                 | ProfileKind::Postgres
                 | ProfileKind::ClickHouse
-                | ProfileKind::Rdp
         ) || self.kind == ProfileKind::Ssh
             && matches!(
                 self.ssh_auth,
@@ -86,6 +90,9 @@ impl ProfileForm {
     }
 
     fn saved_credential(&self, cx: &App) -> Option<CredentialRef> {
+        if self.kind == ProfileKind::Rdp {
+            return self.saved_rdp_draft(cx)?.credential;
+        }
         let original = self.original.as_ref()?;
         let mut profiles = vec![original.clone()];
         if let Some(tunnel) = self
@@ -100,7 +107,7 @@ impl ProfileForm {
     }
 
     pub(super) fn credential_input_visible(&self, cx: &App) -> bool {
-        self.supports_credential()
+        self.supports_credential(cx)
             && self.credentials.mode != Mode::Remove
             && (self.credentials.mode == Mode::Replace
                 || self.credentials.cleared_on_lock
@@ -109,14 +116,17 @@ impl ProfileForm {
     }
 
     pub(super) fn credential_dirty(&self, cx: &App) -> bool {
-        self.supports_credential()
+        self.supports_credential(cx)
             && (self.credentials.mode != Mode::Keep
                 || self.credentials.cleared_on_lock
                 || !self.credentials.input.read(cx).value().is_empty())
     }
 
     pub fn credential_change(&self, cx: &App) -> anyhow::Result<CredentialChange> {
-        if !self.supports_credential() {
+        if self.kind == ProfileKind::Rdp && (self.rdp.public_mode() || self.rdp.card_logon()) {
+            return Ok(CredentialChange::Keep);
+        }
+        if !self.supports_credential(cx) {
             return Ok(CredentialChange::Keep);
         }
         let value = self.credentials.input.read(cx).value();
@@ -145,7 +155,7 @@ impl ProfileForm {
         cx: &App,
     ) -> anyhow::Result<(Option<CredentialRef>, Option<Secret>)> {
         let profile = self.profile(current_profiles, cx)?;
-        if !self.supports_credential() {
+        if !self.supports_credential(cx) {
             return Ok((None, None));
         }
         let value = self.credentials.input.read(cx).value();
@@ -171,6 +181,14 @@ impl ProfileForm {
     }
 
     pub fn clear_sensitive(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "rdp-enterprise")]
+        {
+            self.rdp_view.gateway_password_cleared |=
+                !self.rdp_view.gateway_password.read(cx).value().is_empty();
+            self.rdp_view
+                .gateway_password
+                .update(cx, |field, cx| field.clear(cx));
+        }
         self.vpn_password_cleared |= !self.vpn_password.read(cx).value().is_empty();
         self.vpn_password.update(cx, |input, cx| input.clear(cx));
         self.credentials.cleared_on_lock |= self.credentials.mode == Mode::Replace
@@ -182,13 +200,32 @@ impl ProfileForm {
     }
 
     pub(super) fn credential_editor(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.supports_credential() {
+        if !self.supports_credential(cx) {
             return div().into_any_element();
         }
+        if self.kind == ProfileKind::Rdp && (self.rdp.public_mode() || self.rdp.card_logon()) {
+            return column()
+                .child(row(
+                    if self.rdp.card_logon() {
+                        i18n_key::RDP_CARD_PIN
+                    } else if !self.rdp.uses_nla() {
+                        i18n_key::RDP_GATEWAY_PASSWORD
+                    } else {
+                        i18n_key::WORKSPACE_PASSWORD
+                    },
+                    self.credentials.input.clone(),
+                ))
+                .child(hint(if self.rdp.card_logon() {
+                    i18n_key::RDP_CARD_PIN_HELP
+                } else {
+                    i18n_key::RDP_PUBLIC_MODE_HELP
+                }))
+                .into_any_element();
+        }
         let saved = self.saved_credential(cx).is_some();
-        let label = if self.kind == ProfileKind::Pve
-            && self.pve_auth == super::pve::AuthMode::ApiToken
-        {
+        let label = if self.kind == ProfileKind::Rdp && !self.rdp.uses_nla() {
+            i18n_key::RDP_GATEWAY_PASSWORD
+        } else if self.kind == ProfileKind::Pve && self.pve_auth == super::pve::AuthMode::ApiToken {
             i18n_key::PVE_TOKEN_SECRET
         } else if self.kind == ProfileKind::Elasticsearch
             && self.es_auth == rustterm::config::ElasticsearchAuth::ApiKey

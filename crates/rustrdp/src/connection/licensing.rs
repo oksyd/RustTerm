@@ -136,15 +136,15 @@ enum State {
 }
 
 /// One bounded licensing exchange. A processing error permanently fails it.
-/// Enable only after the transport peer and CredSSP public-key binding have been
-/// verified. Licensing certificates are authenticated inside that TLS channel;
-/// their signatures are checked separately and do not establish network trust.
+/// The transport authenticates the peer before exposing any CAL. Licensing
+/// certificates alone cannot establish network trust.
 pub(super) struct LicenseClient {
     identity: LicenseIdentity,
     entropy: Option<LicenseEntropy>,
     cached: Option<IssuedLicense>,
     username: String,
     machine: String,
+    code_page: Option<u16>,
     limit: usize,
     state: State,
     version: u8,
@@ -173,6 +173,7 @@ impl LicenseClient {
             cached,
             username: config.username.clone(),
             machine: config.client_name.clone(),
+            code_page: config.license_code_page,
             limit,
             state: State::AwaitRequest,
             version: 3,
@@ -267,8 +268,12 @@ impl LicenseClient {
             body.extend_from_slice(&keys.mac(hardware.as_slice())?);
             0x12
         } else {
-            put_blob(&mut body, 15, &encode_ansi(&self.username)?)?;
-            put_blob(&mut body, 16, &encode_ansi(&self.machine)?)?;
+            let page = self
+                .code_page
+                .unwrap_or_else(|| default_page(&self.username, &self.machine));
+            let encoding = code_page(page).ok_or(Error::Invalid("licensing code page"))?;
+            put_blob(&mut body, 15, &encode_ansi(&self.username, encoding)?)?;
+            put_blob(&mut body, 16, &encode_ansi(&self.machine, encoding)?)?;
             0x13
         };
         let reply = self.reply(kind, &body)?;
@@ -517,16 +522,59 @@ fn ansi_z(bytes: &[u8]) -> Result<&[u8]> {
     Ok(value)
 }
 
-fn encode_ansi(text: &str) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(text.len() + 1);
-    for character in text.chars() {
-        let value = u8::try_from(u32::from(character))
-            .map_err(|_| Error::Unsupported("licensing identity outside ISO-8859-1"))?;
-        if value == 0 {
-            return Err(Error::Invalid("licensing identity"));
+/// Whether the requested Windows ANSI code page can be used in a new license request.
+pub fn supports_code_page(page: u16) -> bool {
+    code_page(page).is_some()
+}
+
+fn code_page(page: u16) -> Option<&'static encoding_rs::Encoding> {
+    use encoding_rs::*;
+    Some(match page {
+        874 => WINDOWS_874,
+        932 => SHIFT_JIS,
+        936 => GBK,
+        949 => EUC_KR,
+        950 => BIG5,
+        1250..=1258 => return Encoding::for_label(format!("windows-{page}").as_bytes()),
+        65001 => UTF_8,
+        _ => return None,
+    })
+}
+
+// MS-RDPELE provides no server code page. Prefer a script-specific ANSI page
+// for unambiguous scripts, then the Simplified Chinese page for Han-only names.
+// Explicit server settings take precedence, including for Traditional Chinese.
+fn default_page(user: &str, machine: &str) -> u16 {
+    let mut han = false;
+    for ch in user.chars().chain(machine.chars()) {
+        match ch {
+            '\u{3040}'..='\u{30ff}' | '\u{ff61}'..='\u{ff9f}' => return 932,
+            '\u{ac00}'..='\u{d7af}' => return 949,
+            '\u{4e00}'..='\u{9fff}' => han = true,
+            '\u{0400}'..='\u{04ff}' => return 1251,
+            '\u{0370}'..='\u{03ff}' => return 1253,
+            '\u{0590}'..='\u{05ff}' => return 1255,
+            '\u{0600}'..='\u{06ff}' => return 1256,
+            '\u{0e00}'..='\u{0e7f}' => return 874,
+            _ => {}
         }
-        bytes.push(value);
     }
+    if han { 936 } else { 1252 }
+}
+
+fn encode_ansi(text: &str, encoding: &'static encoding_rs::Encoding) -> Result<Vec<u8>> {
+    let (bytes, _, replaced) = encoding.encode(text);
+    if replaced
+        || encoding
+            .decode_without_bom_handling_and_without_replacement(&bytes)
+            .as_deref()
+            != Some(text)
+    {
+        return Err(Error::Unsupported(
+            "licensing identity outside configured code page",
+        ));
+    }
+    let mut bytes = bytes.into_owned();
     bytes.push(0);
     Ok(bytes)
 }

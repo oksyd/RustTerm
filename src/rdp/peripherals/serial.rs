@@ -1,5 +1,5 @@
-//! Linux serial port redirection. MS-RDPESP 2.2.2 reuses the MS-RDPEFS IRP bodies.
-//! The peer sees COM1 only and cannot supply the path opened on this host.
+//! Linux serial and parallel port redirection. MS-RDPESP 2.2.2 reuses the MS-RDPEFS IRP bodies.
+//! The peer sees DOS port names only and cannot supply a local path.
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     termios::{
@@ -20,6 +20,7 @@ include!("serial/requests.rs");
 pub(super) struct Serial {
     path: PathBuf,
     identity: (u64, u64, u64),
+    parallel: bool,
     next_handle: u32,
     active: Option<Port>,
 }
@@ -28,7 +29,7 @@ struct Port {
     generation: u64,
     handle: u32,
     file: File,
-    original: Termios,
+    original: Option<Termios>,
     timeouts: [u8; 20],
     chars: [u8; 6],
     handflow: [u8; 16],
@@ -36,8 +37,10 @@ struct Port {
 
 impl Drop for Port {
     fn drop(&mut self) {
-        let _ = termios::tcsetattr(&self.file, OptionalActions::Now, &self.original);
-        let _ = termios::ioctl_tiocnxcl(&self.file);
+        if let Some(original) = &self.original {
+            let _ = termios::tcsetattr(&self.file, OptionalActions::Now, original);
+            let _ = termios::ioctl_tiocnxcl(&self.file);
+        }
     }
 }
 
@@ -53,10 +56,25 @@ impl Serial {
         if !path.starts_with("/dev/tty") && !(cfg!(test) && path.starts_with("/dev/pts/")) {
             return None;
         }
+        Self::bind(path, false)
+    }
+
+    pub(super) fn parallel(path: &str) -> Option<Self> {
+        if !["/dev/lp", "/dev/usb/lp"].iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }) {
+            return None;
+        }
+        Self::bind(path, true)
+    }
+
+    fn bind(path: &str, parallel: bool) -> Option<Self> {
         let identity = identity(&std::fs::symlink_metadata(path).ok()?)?;
         Some(Self {
             path: path.into(),
             identity,
+            parallel,
             next_handle: 0,
             active: None,
         })
@@ -72,36 +90,19 @@ impl Serial {
         if identity(&file.metadata().map_err(|_| DENIED)?) != Some(self.identity) {
             return Err(DENIED);
         }
-        let original = termios::tcgetattr(&file).map_err(|_| DENIED)?;
-        termios::ioctl_tiocexcl(&file).map_err(|_| BUSY)?;
-        let mut settings = original.clone();
-        settings.make_raw();
-        settings
-            .control_modes
-            .insert(Control::CREAD | Control::CLOCAL);
-        settings
-            .control_modes
-            .remove(Control::CRTSCTS | Control::CSTOPB);
-        settings.input_modes.remove(InputModes::IXOFF);
-        self.next_handle = self.next_handle.wrapping_add(1).max(1);
-        let chars = [
-            0,
-            0,
-            0,
-            0,
-            settings.special_codes[SpecialCodeIndex::VSTART],
-            settings.special_codes[SpecialCodeIndex::VSTOP],
-        ];
-        let port = Port {
+        self.next_handle = self.next_handle.checked_add(1).ok_or(IO_ERROR)?;
+        let mut port = Port {
             generation,
             handle: self.next_handle,
             file,
-            original,
+            original: None,
             timeouts: [0; 20],
-            chars,
+            chars: [0; 6],
             handflow: [0; 16],
         };
-        port.apply(&settings)?;
+        if !self.parallel {
+            port.configure_serial()?;
+        }
         self.active = Some(port);
         Ok(count(
             self.next_handle,
@@ -115,6 +116,51 @@ impl Serial {
 }
 
 impl Port {
+    fn configure_serial(&mut self) -> Result<()> {
+        let file = &self.file;
+        let original = termios::tcgetattr(file).map_err(|_| DENIED)?;
+        termios::ioctl_tiocexcl(file).map_err(|_| BUSY)?;
+        let mut settings = original.clone();
+        settings.make_raw();
+        settings
+            .control_modes
+            .insert(Control::CREAD | Control::CLOCAL);
+        settings
+            .control_modes
+            .remove(Control::CRTSCTS | Control::CSTOPB);
+        settings.input_modes.remove(InputModes::IXOFF);
+        self.chars = [
+            0,
+            0,
+            0,
+            0,
+            settings.special_codes[SpecialCodeIndex::VSTART],
+            settings.special_codes[SpecialCodeIndex::VSTOP],
+        ];
+        self.original = Some(original);
+        self.apply(&settings)
+    }
+
+    fn parallel_control(&self, code: u32, input: &[u8]) -> Result<Vec<u8>> {
+        use std::os::fd::AsRawFd;
+        if code != 0x00160004 || !input.is_empty() {
+            return Err(NOT_SUPPORTED);
+        }
+        let mut status: libc::c_int = 0;
+        // SAFETY: LPGETSTATUS takes one writable int on a pinned printer port.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), 0x060b, &mut status) } < 0 {
+            return Err(IO_ERROR);
+        }
+        let mut result = if status & 0x10 != 0 { 0x80 } else { 0x08 };
+        if status & 0x20 != 0 {
+            result |= 0x04;
+        }
+        if status & 0x80 == 0 {
+            result |= 0x40;
+        }
+        Ok(vec![result])
+    }
+
     fn apply(&self, settings: &Termios) -> Result<()> {
         termios::tcsetattr(&self.file, OptionalActions::Now, settings).map_err(|_| IO_ERROR)
     }
@@ -167,6 +213,9 @@ impl Port {
     }
 
     fn control(&mut self, code: u32, input: &[u8]) -> Result<Vec<u8>> {
+        if self.original.is_none() {
+            return self.parallel_control(code, input);
+        }
         let mut settings = termios::tcgetattr(&self.file).map_err(|_| IO_ERROR)?;
         match code {
             0x1b0004 if input.len() == 4 => {

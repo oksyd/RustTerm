@@ -73,10 +73,12 @@ pub struct Startup {
     profile: Profile,
     panes: usize,
     restore: bool,
+    rdp_file: Option<PathBuf>,
     exit_update: ExitUpdate,
 }
 
 struct Options {
+    rdp_file: Option<PathBuf>,
     activate_existing: bool,
     panes: usize,
     font: Option<String>,
@@ -87,11 +89,12 @@ struct Options {
 }
 impl Options {
     fn should_restore_workspace(&self) -> bool {
-        self.shell.is_none() && self.args.is_empty() && self.panes == 1
+        self.rdp_file.is_none() && self.shell.is_none() && self.args.is_empty() && self.panes == 1
     }
 
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>> {
         let mut options = Self {
+            rdp_file: None,
             activate_existing: true,
             panes: 1,
             font: None,
@@ -148,11 +151,24 @@ impl Options {
                     options.args = args.collect();
                     break;
                 }
+                _ if !arg.starts_with('-')
+                    && options.rdp_file.is_none()
+                    && std::path::Path::new(&arg)
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("rdp")) =>
+                {
+                    options.rdp_file = Some(PathBuf::from(arg));
+                }
                 _ => bail!(trf!(
                     i18n_key::COMMON_UNKNOWN_ARGUMENT_ARG_USE_HELP_FOR_USAGE,
                     arg = arg
                 )),
             }
+        }
+        if options.rdp_file.is_some()
+            && (options.shell.is_some() || !options.args.is_empty() || options.panes != 1)
+        {
+            bail!(tr(i18n_key::RDP_FILE_ARGUMENTS));
         }
         Ok(Some(options))
     }
@@ -275,6 +291,7 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
     let startup = Startup {
         profile: initial,
         panes: options.panes,
+        rdp_file: options.rdp_file,
         restore,
         exit_update: exit_update.clone(),
     };
@@ -422,6 +439,22 @@ mod tests {
         .unwrap();
         assert_eq!(o.args, ["-c", "echo '$HOME'"]);
     }
+    #[test]
+    fn rdp_file_argument_opens_a_single_draft_after_unlock() {
+        let file = "团队.RDP";
+        let options = Options::parse([file.to_owned()]).unwrap().unwrap();
+        assert!(!options.should_restore_workspace());
+        assert!(!options.activate_existing);
+        assert_eq!(options.rdp_file, Some(PathBuf::from(file)));
+        for args in [
+            vec![file, file],
+            vec!["--shell", "sh", file],
+            vec![file, "--", "-c"],
+        ] {
+            assert!(Options::parse(args.into_iter().map(str::to_owned)).is_err());
+        }
+    }
+
     #[test]
     fn explicit_shell_intent_disables_workspace_restore() {
         for args in [

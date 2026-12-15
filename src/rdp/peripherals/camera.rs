@@ -1,4 +1,4 @@
-//! Select one local camera by a machine-local token. No hardware path, friendly
+//! Select local cameras by machine-local tokens. No hardware path, friendly
 //! name or serial number is included in the remote device announcement.
 use rustrdp::camera::{Camera, MediaType, Request, Response, VideoFormat};
 use sha2::{Digest, Sha256};
@@ -42,7 +42,7 @@ pub fn cameras() -> Vec<(String, String)> {
     Vec::new()
 }
 
-fn choices(mut list: Vec<(String, String)>) -> Vec<(String, String)> {
+pub(super) fn choices(mut list: Vec<(String, String)>) -> Vec<(String, String)> {
     use std::collections::BTreeMap;
     let mut counts = BTreeMap::new();
     for (id, _) in &list {
@@ -152,19 +152,31 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn available(id: Option<&str>, stopped: Arc<AtomicBool>) -> Option<Self> {
+    pub(super) fn selected(config: &super::RdpConfig, stopped: Arc<AtomicBool>) -> Vec<Self> {
+        if !config.camera {
+            return vec![];
+        }
         #[cfg(any(target_os = "linux", windows))]
         {
-            let (device, _) = select(platform::devices(), id)?;
-            Some(Self {
-                protocol: Camera::default(),
-                stopped,
-                device,
-                source: None,
-            })
+            let available = platform::devices();
+            let selected = &config.camera_devices;
+            (0..selected.len().max(1))
+                .filter_map(|i| {
+                    let (device, _) = select(
+                        available.iter().map(|(device, _)| (device.clone(), ())),
+                        selected.get(i).map(String::as_str),
+                    )?;
+                    Some(Self {
+                        protocol: Camera::default(),
+                        stopped: stopped.clone(),
+                        device,
+                        source: None,
+                    })
+                })
+                .collect()
         }
         #[cfg(not(any(target_os = "linux", windows)))]
-        None
+        Vec::new()
     }
     pub(super) fn reset(&mut self) {
         self.release();

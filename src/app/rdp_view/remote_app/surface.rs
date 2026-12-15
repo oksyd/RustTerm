@@ -1,4 +1,4 @@
-//! Retain obscured pixels separately for each Standard RemoteApp window.
+//! Tile per-window GFX images or retain visible portions of a shared RAIL desktop.
 use rustrdp::remote_app::{Rect, RemoteWindow};
 use rustterm::rdp::{RdpFrame, RdpTile};
 use std::sync::{Arc, Weak};
@@ -73,7 +73,7 @@ impl Surface {
     /// Returns whether the dimensions or visible pixels of this window changed.
     pub fn update(&mut self, window: &RemoteWindow, frame: &RdpFrame) -> bool {
         let unchanged_geometry = self.last_window.as_ref() == Some(window);
-        if unchanged_geometry && self.last_frame == frame.sequence {
+        if unchanged_geometry && (window.image.is_some() || self.last_frame == frame.sequence) {
             return false;
         }
         self.last_frame = frame.sequence;
@@ -102,6 +102,15 @@ impl Surface {
                     }));
                 }
             }
+        }
+        if let Some(image) = &window.image {
+            self.last_sources.clear();
+            let x = i64::from(region.left) - i64::from(window.offset.0);
+            let y = i64::from(region.top) - i64::from(window.offset.1);
+            for tile in &mut self.tiles {
+                changed |= copy_image(tile, image, x, y);
+            }
+            return changed;
         }
         let visible: Vec<_> = match &window.visibility {
             Some(rects) => rects
@@ -168,6 +177,39 @@ impl Surface {
     }
 }
 
+// RAIL geometry and GFX resizes travel over different channels. Never copy
+// out of bounds or retain a previous surface beyond the new image's edges.
+fn copy_image(
+    tile: &mut Arc<RdpTile>,
+    image: &rustrdp::remote_app::WindowImage,
+    x: i64,
+    y: i64,
+) -> bool {
+    let (width, height) = image.size();
+    let left = x + i64::from(tile.x);
+    let top = y + i64::from(tile.y);
+    let start = (-left).clamp(0, i64::from(tile.width)) as usize * 4;
+    let end = (i64::from(width) - left).clamp(0, i64::from(tile.width)) as usize * 4;
+    let stride = usize::from(tile.width) * 4;
+    let rows = tile.height;
+    const CLEAR: [u8; TILE as usize * 4] = [0; TILE as usize * 4];
+    let mut update = TileUpdate::Unchanged(tile);
+    for row in 0..rows {
+        let dst = usize::from(row) * stride;
+        let source_y = top + i64::from(row);
+        if start == end || !(0..i64::from(height)).contains(&source_y) {
+            update = update.copy_row(dst, &CLEAR[..stride]);
+            continue;
+        }
+        let src = (source_y as usize * usize::from(width) + left.max(0) as usize) * 4;
+        update = update
+            .copy_row(dst, &CLEAR[..start])
+            .copy_row(dst + start, &image.pixels()[src..src + (end - start)])
+            .copy_row(dst + end, &CLEAR[..stride - end]);
+    }
+    matches!(update, TileUpdate::Changed(_))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +249,25 @@ mod tests {
             hide_local_pointer: false,
             remote_windows: vec![],
         }
+    }
+
+    #[test]
+    fn enhanced_remote_app_uses_its_own_pixels_even_when_obscured() {
+        let mut remote = window();
+        remote.visibility = Some(Vec::new());
+        remote.style = 0x00c0_0000;
+        remote.client_offset = (2, 1);
+        remote.client_size = (1, 2);
+        remote.image =
+            Some(rustrdp::remote_app::WindowImage::new(2, 2, (0..16).collect()).unwrap());
+        let mut surface = Surface::default();
+        assert!(surface.update(&remote, &frame(1, 88)));
+        assert_eq!(surface.tiles[0].pixels, [4, 5, 6, 7, 12, 13, 14, 15]);
+        assert!(!surface.update(&remote, &frame(2, 99)));
+        remote.image = None;
+        remote.visibility = window().visibility;
+        assert!(surface.update(&remote, &frame(3, 66)));
+        assert_eq!(surface.tiles[0].pixels, [66; 8]);
     }
 
     #[test]

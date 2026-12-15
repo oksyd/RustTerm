@@ -15,14 +15,14 @@ use windows_sys::Win32::{
 
 /// The default IMM context may be shared by every window on this thread.
 /// Only change a private context and restore the original association on release.
-pub(super) struct Context {
+pub(in crate::app::rdp_view) struct Context {
     hwnd: HWND,
     private: HIMC,
     previous: HIMC,
 }
 
 impl Context {
-    pub(super) fn sync(slot: &mut Option<Self>, hwnd: HWND, status: KeyboardIme) {
+    pub(in crate::app::rdp_view) fn sync(slot: &mut Option<Self>, hwnd: HWND, status: KeyboardIme) {
         // SAFETY: called on the owning GPUI thread with its live window. We
         // never activate a different keyboard layout or create a background IME.
         if unsafe { GetFocus() != hwnd || ImmIsIME(GetKeyboardLayout(0)) == 0 } {

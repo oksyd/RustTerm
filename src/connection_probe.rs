@@ -244,7 +244,10 @@ async fn run(
         vpn_secret,
         ssh,
     } = request;
-    if vpn_secret.is_some() && profile.connection.vpn_gateway().is_none() {
+    if vpn_secret.is_some()
+        && profile.connection.vpn_gateway().is_none()
+        && profile.connection.rdp_gateway_account().is_none()
+    {
         return Err(ProbeError::InvalidConfig);
     }
     match profile.connection {
@@ -312,7 +315,8 @@ async fn run(
             ))
         }
         Connection::Rdp(config) => {
-            let connection = crate::connection_route::Prepared::resolve(config, ssh)
+            crate::rdp::check_support(&config)?;
+            let connection = crate::connection_route::Prepared::resolve(*config, ssh)
                 .map_err(|_| ProbeError::InvalidConfig)?;
             let connection = connection
                 .try_map_ssh(async |ssh| {
@@ -534,6 +538,25 @@ mod tests {
             cancel,
         )
         .await
+    }
+
+    #[cfg(not(feature = "rdp-enterprise"))]
+    #[tokio::test]
+    async fn rdp_feature_check_precedes_ssh_route_resolution() {
+        let profile = Profile::rdp(
+            "Office",
+            RdpConfig {
+                smart_card: true,
+                ssh_profile: Some(uuid::Uuid::new_v4()),
+                username: "desktop".into(),
+                ..Default::default()
+            },
+        );
+        let error = probe(profile, CancellationToken::new()).await.unwrap_err();
+        assert!(
+            matches!(error, ProbeError::Rdp(RdpError::EnterpriseRequired)),
+            "{error}"
+        );
     }
 
     #[tokio::test]

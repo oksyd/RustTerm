@@ -10,39 +10,197 @@ mod isochronous;
 
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub(super) struct Usb(Client<Adapter>);
+use super::{Epoch, Reply, mpsc};
+use std::collections::BTreeMap;
+type Physical = rusb::Device<Context>;
+
+enum Choice {
+    Raw((u16, u16)),
+    #[cfg(target_os = "linux")]
+    Media(String),
+}
+
+pub(super) struct Usb {
+    client: Client<Adapter>,
+    context: Context,
+    choices: Vec<Choice>,
+    connected: BTreeMap<usize, Physical>,
+    epochs: BTreeMap<u32, Epoch>,
+}
+
+#[cfg(target_os = "linux")]
+fn media_interfaces(interfaces: impl IntoIterator<Item = [u8; 3]>) -> bool {
+    let mut items = interfaces.into_iter().peekable();
+    // Redirecting a composite USB device transfers all interfaces, including
+    // e.g. an unrelated debugging interface. Never do that for a media grant.
+    items.peek().is_some() && items.all(|class| class == [6, 1, 1])
+}
+
+#[cfg(target_os = "linux")]
+fn media_id(ids: (u16, u16), serial: Option<&str>, address: (u8, u8)) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(ids.0.to_be_bytes());
+    hash.update(ids.1.to_be_bytes());
+    if let Some(s) = serial.filter(|s| !s.is_empty()) {
+        hash.update([1]);
+        hash.update(s.as_bytes());
+    } else {
+        // Scope serial-less devices to this attachment.
+        hash.update([0, address.0, address.1]);
+    }
+    hex::encode(hash.finalize())
+}
+
+#[cfg(target_os = "linux")]
+fn media(d: &Physical) -> Option<(String, String)> {
+    let cfg = d.active_config_descriptor().ok()?;
+    if !media_interfaces(cfg.interfaces().flat_map(|i| {
+        i.descriptors()
+            .map(|s| [s.class_code(), s.sub_class_code(), s.protocol_code()])
+    })) {
+        return None;
+    }
+    let descriptor = d.device_descriptor().ok()?;
+    let ids = (descriptor.vendor_id(), descriptor.product_id());
+    let adapter = Adapter {
+        physical: d.clone(),
+        claim: None,
+        media: true,
+    };
+    let h = adapter.access(&cfg)?;
+    let serial = h.read_serial_number_string_ascii(&descriptor).ok();
+    let token = media_id(ids, serial.as_deref(), (d.bus_number(), d.address()));
+    let label = h
+        .read_product_string_ascii(&descriptor)
+        .ok()
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .unwrap_or_else(|| format!("MTP/PTP {:04x}:{:04x}", ids.0, ids.1));
+    Some((token, label))
+}
+
+/// Accessible portable devices identified without persisting local names.
+#[cfg(target_os = "linux")]
+pub fn portable_devices() -> Vec<(String, String)> {
+    let Some(list) = Context::new().and_then(|cx| cx.devices()).ok() else {
+        return vec![];
+    };
+    super::camera::choices(list.iter().filter_map(|d| media(&d)).collect())
+}
 
 impl Usb {
-    pub(super) fn new(ids: (u16, u16)) -> Option<Self> {
-        let context = Context::new().ok()?;
-        let list = context.devices().ok()?;
-        let physical = single(list.iter().filter(|d| {
-            d.device_descriptor()
-                .is_ok_and(|desc| (desc.vendor_id(), desc.product_id()) == ids)
-        }))?;
-        let adapter = Adapter {
-            physical,
-            claim: None,
+    pub(super) fn new(config: &super::RdpConfig) -> Option<Self> {
+        let choices = config
+            .usb_devices
+            .iter()
+            .filter_map(|v| crate::config::rdp::usb_ids(v).map(Choice::Raw));
+        #[cfg(target_os = "linux")]
+        let choices = choices.chain(
+            config
+                .portable_devices
+                .iter()
+                .filter(|_| config.portable)
+                .cloned()
+                .map(Choice::Media),
+        );
+        let choices = choices.collect::<Vec<_>>();
+        if choices.is_empty() {
+            return None;
+        }
+        let mut usb = Self {
+            client: Client::empty(),
+            context: Context::new().ok()?,
+            choices,
+            connected: BTreeMap::new(),
+            epochs: BTreeMap::new(),
         };
-        let config = adapter.physical.active_config_descriptor().ok()?;
-        // Probe access and suitability without claiming a device on a server
-        // that might never negotiate USB redirection.
-        adapter.describe(&config)?;
-        adapter.access(&config)?;
-        Some(Self(Client::new(adapter)))
+        usb.refresh(None);
+        Some(usb)
     }
 
-    pub(super) fn open(&mut self, id: u32) -> Option<Vec<Vec<u8>>> {
-        self.0.open(id).ok()?;
+    pub(super) fn available(&self, media: bool) -> usize {
+        self.connected
+            .keys()
+            .filter(|&&i| matches!(self.choices[i], Choice::Raw(_)) != media)
+            .count()
+    }
+
+    pub(super) fn channel_count(&self) -> usize {
+        self.choices.len() + 1
+    }
+    pub(super) fn active(&self) -> bool {
+        !self.epochs.is_empty()
+    }
+
+    pub(super) fn refresh(&mut self, replies: Option<&mpsc::Sender<Reply>>) {
+        let Ok(list) = self.context.devices() else {
+            return;
+        };
+        for (index, choice) in self.choices.iter().enumerate() {
+            if let Some(current) = self.connected.get(&index) {
+                if list.iter().any(|d| d.as_raw() == current.as_raw()) {
+                    continue;
+                }
+                self.connected.remove(&index);
+                if let Some(id) = self.client.remove(index)
+                    && let Some(epoch) = self.epochs.remove(&id)
+                    && let Some(tx) = replies
+                {
+                    let _ = tx.blocking_send(Reply::Channel(id, epoch, None));
+                }
+            }
+            let Some(physical) = single(list.iter().filter(|d| {
+                match choice {
+                    Choice::Raw(ids) => d
+                        .device_descriptor()
+                        .is_ok_and(|desc| (desc.vendor_id(), desc.product_id()) == *ids),
+                    #[cfg(target_os = "linux")]
+                    Choice::Media(token) => media(d).is_some_and(|(id, _)| id == *token),
+                }
+            })) else {
+                continue;
+            };
+            if self
+                .connected
+                .values()
+                .any(|d| d.as_raw() == physical.as_raw())
+            {
+                continue;
+            }
+            let adapter = Adapter {
+                physical: physical.clone(),
+                claim: None,
+                media: !matches!(choice, Choice::Raw(_)),
+            };
+            let Ok(cfg) = physical.active_config_descriptor() else {
+                continue;
+            };
+            if adapter.describe(&cfg).is_none() || adapter.access(&cfg).is_none() {
+                continue;
+            }
+            let Ok(request) = self.client.insert(index, adapter) else {
+                continue;
+            };
+            self.connected.insert(index, physical);
+            if let Some((id, msg)) = request
+                && let Some(&epoch) = self.epochs.get(&id)
+                && let Some(tx) = replies
+            {
+                let _ = tx.blocking_send(Reply::Channel(id, epoch, Some(msg)));
+            }
+        }
+    }
+    pub(super) fn open(&mut self, id: u32, epoch: Epoch) -> Option<Vec<Vec<u8>>> {
+        self.client.open(id).ok()?;
+        self.epochs.insert(id, epoch);
         Some(Vec::new())
     }
-
     pub(super) fn data(&mut self, id: u32, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-        self.0.receive(id, bytes).ok()
+        self.client.receive(id, bytes).ok()
     }
-
     pub(super) fn close(&mut self, id: u32) {
-        self.0.close(id);
+        self.epochs.remove(&id);
+        self.client.close(id);
     }
 }
 
@@ -54,7 +212,11 @@ fn single<T>(values: impl IntoIterator<Item = T>) -> Option<T> {
 
 fn allowed(class: u8, interfaces: impl IntoIterator<Item = u8>) -> bool {
     let mut classes = interfaces.into_iter().peekable();
-    matches!(class, 0 | 0xef | 0xff) && classes.peek().is_some() && classes.all(|c| c == 0xff)
+    // Still image, printer and vendor interfaces only. Never detach a
+    // kernel driver or expose composite keyboards, disks or security keys.
+    matches!(class, 0 | 6 | 7 | 0xef | 0xff)
+        && classes.peek().is_some()
+        && classes.all(|c| matches!(c, 6 | 7 | 0xff))
 }
 
 fn bcd(v: rusb::Version) -> u16 {
@@ -65,6 +227,7 @@ fn bcd(v: rusb::Version) -> u16 {
 struct Adapter {
     physical: rusb::Device<Context>,
     claim: Option<DeviceHandle<Context>>,
+    media: bool,
 }
 
 impl Adapter {
@@ -132,6 +295,9 @@ impl Adapter {
                     endpoints,
                 });
             }
+        }
+        if self.media && !interfaces.iter().all(|s| s.class == [6, 1, 1]) {
+            return None;
         }
         let mut location = Vec::from(d.vendor_id().to_be_bytes());
         location.extend(d.product_id().to_be_bytes());
@@ -255,6 +421,29 @@ mod tests {
         assert!(!allowed(0, []));
         assert!(allowed(0xff, [255]));
         assert!(allowed(0, [255, 255]));
+        for class in [6, 7] {
+            assert!(allowed(0, [class]));
+            assert!(allowed(class, [class]));
+            assert!(!allowed(class, [class, 3]));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portable_selection_excludes_unrelated_interfaces_and_does_not_store_a_serial() {
+        assert!(media_interfaces([[6, 1, 1]]));
+        for other in [[3, 1, 1], [255, 66, 1], [8, 6, 80], [0, 0, 0]] {
+            assert!(!media_interfaces([[6, 1, 1], other]));
+        }
+        assert!(!media_interfaces([]));
+        let a = media_id((0x1234, 0x1111), Some("camera-A"), (2, 4));
+        assert_eq!(a, media_id((0x1234, 0x1111), Some("camera-A"), (1, 5)));
+        assert_ne!(a, media_id((0x1234, 0x1111), Some("camera-B"), (2, 4)));
+        assert!(!a.contains("camera"));
+        assert_ne!(
+            media_id((0x1234, 0x1111), None, (2, 4)),
+            media_id((0x1234, 0x1111), None, (2, 5))
+        );
     }
 
     #[test]

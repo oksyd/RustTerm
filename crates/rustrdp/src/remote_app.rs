@@ -1,8 +1,11 @@
-//! Standard RemoteApp (MS-RDPERP): RAIL control and windowing orders.
-//!
-//! Graphics use the ordinary desktop bitmap/surface stream. Coordinates below
-//! are remote desktop coordinates, not local window-manager coordinates.
+//! RemoteApp (MS-RDPERP). RAIL control, window orders and Enhanced RemoteApp
+//! images. Window coordinates are relative to the remote desktop.
 
+pub(crate) mod shell;
+pub use shell::{ImeStatus, InputProfile, TaskbarTab};
+mod icons;
+pub use icons::{Balloon, Notification, NotificationId, NotifyAction};
+pub(crate) use icons::{CACHES as ICON_CACHES, ENTRIES as ICON_ENTRIES};
 mod orders;
 pub(crate) use orders::Windows;
 #[cfg(test)]
@@ -56,6 +59,53 @@ pub struct Rect {
     pub bottom: i32,
 }
 
+/// Immutable BGRA pixels of an Enhanced RemoteApp window at a frame boundary.
+#[derive(Clone)]
+pub struct WindowImage {
+    size: (u16, u16),
+    pixels: std::sync::Arc<Vec<u8>>,
+}
+impl WindowImage {
+    /// Create a complete, tightly packed BGRA window image.
+    pub fn new(width: u16, height: u16, pixels: Vec<u8>) -> Result<Self> {
+        if width == 0
+            || height == 0
+            || (usize::from(width) * usize::from(height)).checked_mul(4) != Some(pixels.len())
+        {
+            return Err(Error::Invalid("RemoteApp window image dimensions"));
+        }
+        Ok(Self {
+            size: (width, height),
+            pixels: std::sync::Arc::new(pixels),
+        })
+    }
+    /// Width and height after any server-requested scaling.
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+    /// Complete rows in top-to-bottom order.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+    #[cfg(feature = "graphics")]
+    pub(crate) fn reuse(self) -> Option<Vec<u8>> {
+        std::sync::Arc::into_inner(self.pixels)
+    }
+}
+impl std::fmt::Debug for WindowImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowImage")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for WindowImage {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.pixels, &other.pixels)
+    }
+}
+impl Eq for WindowImage {}
+
 /// Complete window state, with absent fields retained from previous orders.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteWindow {
@@ -89,6 +139,8 @@ pub struct RemoteWindow {
     pub window_rects: Vec<Rect>,
     /// None until the first visibility update; Some(empty) means fully obscured.
     pub visibility: Option<Vec<Rect>>,
+    /// Complete offscreen content when the server selected Enhanced RemoteApp.
+    pub image: Option<WindowImage>,
 }
 
 impl RemoteWindow {
@@ -125,6 +177,15 @@ pub enum SystemCommand {
 /// Local window-manager operations sent over RAIL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteAppCommand {
+    /// Change the input profile when the server supports language synchronization.
+    InputProfile(InputProfile),
+    /// Deliver a notification-area interaction to its remote owner.
+    Notify {
+        /// Visible icon within this session.
+        id: NotificationId,
+        /// The input event to send.
+        action: NotifyAction,
+    },
     /// Notify the server of keyboard focus.
     Activate {
         /// Target window identifier.
@@ -151,6 +212,23 @@ pub enum RemoteAppCommand {
 /// Remote application lifecycle and window-manager notifications.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteAppEvent {
+    /// The server's input processor state changed.
+    Ime(ImeStatus),
+    /// Remote taskbar tab registration or change.
+    Taskbar(TaskbarTab),
+    /// Merged notification state, including any balloon text.
+    Notification(Notification),
+    /// A remote notification icon was deleted.
+    NotificationDeleted(NotificationId),
+    /// New or replaced taskbar image for a known window.
+    WindowIcon {
+        /// The window owning the icon.
+        window_id: u32,
+        /// An overlay rather than the application image.
+        overlay: bool,
+        /// None when the icon was removed.
+        image: Option<WindowImage>,
+    },
     /// Zero result means launch succeeded; nonzero is TS_RAIL_EXEC_RESULT.
     ExecuteResult {
         /// Protocol result code.

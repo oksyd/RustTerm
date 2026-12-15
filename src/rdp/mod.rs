@@ -10,6 +10,8 @@ mod audio;
 #[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported/audio.rs"]
 mod audio;
+#[cfg(feature = "rdp-enterprise")]
+mod card;
 mod clipboard_image;
 mod commands;
 mod connection_error;
@@ -18,6 +20,7 @@ mod downloads;
 #[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported/downloads.rs"]
 mod downloads;
+mod endpoints;
 mod file_transfer;
 #[cfg(any(target_os = "linux", windows))]
 mod files;
@@ -25,9 +28,12 @@ mod files;
 #[path = "unsupported/files.rs"]
 mod files;
 mod frames;
+#[cfg(feature = "rdp-enterprise")]
 mod gateway;
 mod handoff;
 mod input_worker;
+#[cfg(feature = "rdp-enterprise")]
+mod kdc;
 mod keepalive;
 pub mod monitors;
 mod peripherals;
@@ -43,12 +49,18 @@ mod transport;
 #[cfg(any(windows, target_os = "linux", test))]
 mod video;
 
+#[cfg(feature = "rdp-enterprise")]
+pub use card::smart_card_certificates;
 pub use clipboard_image::{
     MAX_CLIPBOARD_IMAGE_PIXELS, clipboard_content_from_image, clipboard_dib_from_rgba,
 };
 pub use connection_error::{ConnectionFailure, ConnectionStage};
-pub(crate) use gateway::{validate_broker_target, validate_gateway};
+pub(crate) use endpoints::{validate_broker_target, validate_gateway};
 pub use peripherals::cameras;
+#[cfg(feature = "rdp-enterprise")]
+pub use peripherals::{portable_devices, printers};
+#[cfg(feature = "rdp-enterprise")]
+pub(crate) use transport::udp::GatewayUdp;
 
 use crate::config::{RdpConfig, Secret};
 use std::sync::{
@@ -78,6 +90,8 @@ pub enum RdpError {
     },
     #[error("{}", crate::i18n::tr(i18n_key::RDP_INVALID_RDP_CONNECTION_SETTINGS))]
     InvalidConfig,
+    #[error("{}", crate::i18n::tr(i18n_key::RDP_ENTERPRISE_REQUIRED))]
+    EnterpriseRequired,
     #[error("{}", crate::i18n::tr(i18n_key::RDP_LOCAL_MONITORS_INVALID))]
     MonitorSelection,
     #[error("{}", crate::i18n::tr(i18n_key::RDP_LICENSE_STORE))]
@@ -111,6 +125,12 @@ pub enum RdpError {
     NlaRequired,
     #[error("{}", crate::i18n::tr(i18n_key::RDP_RDP_AUTHENTICATION_FAILED))]
     Authentication,
+    #[error("{}", crate::i18n::tr(i18n_key::RDP_KDC_FAILED))]
+    Kdc,
+    #[error("{}", crate::i18n::tr(i18n_key::RDP_CARD_UNAVAILABLE))]
+    CardUnavailable,
+    #[error("{}", crate::i18n::tr(i18n_key::RDP_GATEWAY_PASSWORD_REQUIRED))]
+    GatewayPassword,
     #[error("{message}: {0}", message = crate::i18n::tr(i18n_key::RDP_CREDSSP_NEGOTIATION_REJECTED))]
     CredSspNegotiation(sspi::credssp::NStatusCode),
     #[error("{message}: {0}", message = connection_error::credssp_message(*.0))]
@@ -203,6 +223,14 @@ pub enum RdpError {
 }
 pub type Result<T> = std::result::Result<T, RdpError>;
 
+/// Check availability at the point of use. Both builds share the same on-disk profiles.
+pub fn check_support(config: &RdpConfig) -> Result<()> {
+    if !cfg!(feature = "rdp-enterprise") && config.requires_enterprise() {
+        return Err(RdpError::EnterpriseRequired);
+    }
+    Ok(())
+}
+
 impl RdpError {
     pub fn diagnostic_code(&self) -> &'static str {
         match self {
@@ -212,12 +240,16 @@ impl RdpError {
             Self::LicenseStore => "rdp-license-store",
             Self::LicenseWrite => "rdp-license-write",
             Self::InvalidConfig => "rdp-error-invalid-config",
+            Self::EnterpriseRequired => "rdp-enterprise-required",
             Self::Connection => "rdp-error-connection",
             Self::Network { failure, .. } => failure.code(),
             Self::Tls => "rdp-error-tls",
             Self::CertificateRejected => "rdp-error-certificate-rejected",
             Self::NlaRequired => "rdp-error-nla-required",
             Self::Authentication => "rdp-error-authentication",
+            Self::Kdc => "rdp-error-kdc",
+            Self::CardUnavailable => "rdp-error-smart-card",
+            Self::GatewayPassword => "rdp-error-gateway-password",
             Self::CredSspNegotiation(_) => "rdp-error-credssp-negotiation",
             Self::CredSspStatus(_) => "rdp-error-credssp-status",
             Self::CredSspClient(_) => "rdp-error-credssp-client",
@@ -419,20 +451,40 @@ pub enum CertificateDecision {
     Reject,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "rdp-enterprise")]
+pub enum SecurityKeyUse {
+    Register,
+    Sign,
+    List,
+    Pin,
+}
+
 pub enum RdpEvent {
+    #[cfg(feature = "rdp-enterprise")]
+    SecurityKey {
+        rp: String,
+        action: SecurityKeyUse,
+        answer: tokio::sync::oneshot::Sender<Option<Secret>>,
+    },
+    #[cfg(all(windows, feature = "rdp-enterprise"))]
+    LocationAccess(tokio::sync::oneshot::Sender<bool>),
     SharedFolders {
         enabled: bool,
         folders: Vec<(u32, crate::config::RdpSharedFolder)>,
     },
     /// Display Control is available only after the server sends capabilities.
     DisplayControlReady(bool),
+    RefreshReady(bool),
+    #[cfg(feature = "rdp-enterprise")]
+    Sharing(rustrdp::multiparty::Status),
     /// A layout passed protocol validation. Presentation still waits for its framebuffer.
     MonitorLayoutSubmitted,
     MonitorLayoutRejected,
     ReconnectTicket(Option<RdpReconnectTicket>),
     TouchReady {
         channel: Option<CancellationToken>,
-        pen: bool,
+        pen: u8,
     },
     SshHostKey(crate::session::HostKeyChallenge),
     RemoteApp(rustrdp::remote_app::RemoteAppEvent),
@@ -443,6 +495,7 @@ pub enum RdpEvent {
     RelativeMouseReady(bool),
     KeyboardIndicators(rustrdp::KeyboardLocks),
     KeyboardIme(rustrdp::KeyboardIme),
+    Logon(Option<rustrdp::LogonNotification>),
     ServerMonitorLayout(Vec<[i32; 4]>),
     Disconnected,
     Failed(RdpError),
@@ -655,6 +708,9 @@ pub enum RdpCommand {
         x: u16,
         y: u16,
     },
+    RefreshDesktop,
+    #[cfg(feature = "rdp-enterprise")]
+    RequestInteraction(bool),
     Resize {
         width: u16,
         height: u16,
@@ -1048,6 +1104,7 @@ impl RdpHandle {
 #[derive(Clone)]
 pub struct RdpReconnectTicket {
     cookie: rustrdp::AutoReconnectCookie,
+    broker_session: Option<u32>,
     config: Arc<RdpConfig>,
     fingerprint: String,
 }
@@ -1063,11 +1120,27 @@ impl RdpReconnectTicket {
         self,
         config: &RdpConfig,
         fingerprint: &str,
+        broker_session: Option<u32>,
     ) -> Option<rustrdp::AutoReconnectCookie> {
-        (self.fingerprint == fingerprint
+        (self.broker_session == broker_session
+            && self.fingerprint == fingerprint
             && self.config.same_auth_identity(config)
             && self.config.remote_app == config.remote_app)
             .then_some(self.cookie)
+    }
+}
+
+/// Per-attempt credentials. Never copied to a connection profile or debug log.
+pub struct RdpSecrets {
+    pub desktop: Secret,
+    pub gateway: Option<Secret>,
+}
+impl From<Secret> for RdpSecrets {
+    fn from(desktop: Secret) -> Self {
+        Self {
+            desktop,
+            gateway: None,
+        }
     }
 }
 
@@ -1105,6 +1178,7 @@ impl From<Option<std::path::PathBuf>> for RdpDirectories {
 /// Locally available devices and their initial state, scoped to this connection.
 #[derive(Clone, Copy, Default)]
 pub struct RdpLocalDevices {
+    pub keyboard: rustrdp::KeyboardLayout,
     pub audio_muted: bool,
     pub touch_max_contacts: u8,
     pub pen_input: bool,
@@ -1177,12 +1251,14 @@ impl RdpClient {
     /// CredSSP and the normal certificate validation still run on the new transport.
     pub fn connect_with_recovery(
         config: RdpConfig,
-        password: Secret,
+        password: impl Into<RdpSecrets>,
         directories: impl Into<RdpDirectories>,
         ssh: Option<crate::session::SshOptions>,
         devices: RdpLocalDevices,
         reconnect: Option<RdpReconnectTicket>,
     ) -> Result<RdpHandle> {
+        check_support(&config)?;
+        let password = password.into();
         let connection = crate::connection_route::Prepared::resolve(config, ssh)
             .map_err(|_| RdpError::InvalidConfig)?;
         let (mut config, route) = connection.into_parts();
@@ -1291,6 +1367,15 @@ pub(crate) async fn probe(
     events: &mpsc::Sender<RdpEvent>,
 ) -> Result<()> {
     let (mut config, route) = connection.into_parts();
+    let mut vpn_secret = vpn_secret;
+    let password = RdpSecrets {
+        desktop: password,
+        gateway: if config.gateway_account.is_some() {
+            vpn_secret.take()
+        } else {
+            None
+        },
+    };
     let tunnel = route.into_option().map(protocol::Tunnel::Ssh).or_else(|| {
         config
             .vpn
@@ -1347,6 +1432,50 @@ async fn open_ssh_tunnel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enterprise_profiles_round_trip_and_require_an_enabled_build() {
+        for setting in [
+            serde_json::json!({"gateway": "gateway.example.org"}),
+            serde_json::json!({"broker_targets": ["desktop.example.org"]}),
+            serde_json::json!({"load_balance_info": "tsv://MS Terminal Services Plugin.1.Office"}),
+            serde_json::json!({"security": {"restricted_admin": true}}),
+            serde_json::json!({"security": {"authentication": "kerberos", "kdc": "tcp://dc.example.org"}}),
+            serde_json::json!({"session": {"preconnection_id": 7}}),
+            serde_json::json!({"session": {"preconnection_blob": "Office"}}),
+            serde_json::json!({"printer": true}),
+            serde_json::json!({"serial_ports": ["COM1"]}),
+            serde_json::json!({"parallel_ports": ["LPT1"]}),
+            serde_json::json!({"usb_devices": ["abcd:0123"]}),
+            serde_json::json!({"portable": true, "portable_devices": ["ab".repeat(32)]}),
+            serde_json::json!({"webauthn": true}),
+            serde_json::json!({"location": true}),
+            serde_json::json!({"smart_card": true}),
+            serde_json::json!({"session": {"multiparty": true, "preconnection_id": 7}}),
+        ] {
+            let mut config: RdpConfig = serde_json::from_value(setting).unwrap();
+            config.host = "desktop.example.org".into();
+            config.username = "user@example.org".into();
+            config.validate().unwrap();
+            let stored = toml::to_string(&config).unwrap();
+            let loaded: RdpConfig = toml::from_str(&stored).unwrap();
+            assert_eq!(config, loaded);
+            #[cfg(feature = "rdp-enterprise")]
+            check_support(&loaded).unwrap();
+            #[cfg(not(feature = "rdp-enterprise"))]
+            assert!(
+                matches!(
+                    RdpClient::connect_with_cache_directory(
+                        loaded,
+                        Secret::new(String::new()),
+                        None
+                    ),
+                    Err(RdpError::EnterpriseRequired)
+                ),
+                "{stored}"
+            );
+        }
+    }
 
     #[test]
     fn transport_flushes_input_while_all_workers_start_decoding() {

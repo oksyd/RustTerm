@@ -121,8 +121,8 @@ enum State {
 pub(super) struct TouchInput {
     capacity: u8,
     pub(super) pen_enabled: bool,
-    pen_negotiated: bool,
-    last_pen: Option<PenFrame>,
+    pen_devices: u8,
+    pens: [Option<PenFrame>; 4],
     previous_pen_frame: Option<Instant>,
     state: State,
     active: Vec<TouchContact>,
@@ -134,8 +134,8 @@ impl TouchInput {
         Self {
             capacity,
             pen_enabled: false,
-            pen_negotiated: false,
-            last_pen: None,
+            pen_devices: 0,
+            pens: [None; 4],
             previous_pen_frame: None,
             state: State::AwaitingServer,
             active: Vec::new(),
@@ -177,14 +177,19 @@ impl TouchInput {
                 if !valid {
                     return Ok(None);
                 }
-                // Prefer the single-pen protocol only when an attached pen can supply its frames.
-                self.pen_negotiated = self.pen_enabled && version >= 0x20000;
-                let supported = if self.pen_negotiated {
-                    0x20000
+                let features = if input.is_empty() { 0 } else { input.u32_le()? };
+                self.pen_devices = match (self.pen_enabled, version, features & 1) {
+                    (true, 0x30000, 1) => 4,
+                    (true, 0x20000 | 0x30000, _) => 1,
+                    _ => 0,
+                };
+                let supported = if self.pen_devices > 0 {
+                    0x30000
                 } else {
                     0x10001
                 };
-                let mut reply = vec![2, 0, 16, 0, 0, 0, 1, 0, 0, 0];
+                let flags = if self.pen_devices == 4 { 5 } else { 1 };
+                let mut reply = vec![2, 0, 16, 0, 0, 0, flags, 0, 0, 0];
                 reply.extend_from_slice(&version.min(supported).to_le_bytes());
                 reply.extend_from_slice(&u16::from(self.capacity).to_le_bytes());
                 self.state = State::Running;
@@ -373,14 +378,75 @@ mod tests {
     }
 
     #[test]
+    fn multipen_requires_the_server_feature_and_releases_all_devices_together() {
+        let mut input = TouchInput::new(10);
+        input.pen_enabled = true;
+        let ready = input.receive(SC_READY).unwrap().unwrap();
+        assert_eq!(&ready[6..], &[5, 0, 0, 0, 0, 0, 3, 0, 10, 0]);
+        let now = Instant::now();
+        let sample = |device_id, phase| PenFrame {
+            device_id,
+            captured_at: now,
+            x: device_id as u16 + 2,
+            y: 5,
+            phase,
+            attributes: PenAttributes::default(),
+        };
+        for id in 0..4 {
+            let frame = input
+                .pen_at(&sample(id, PenPhase::Down), now)
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame[8], id + 1);
+            assert!(frame.ends_with(&[id, 1, id + 2, 5, 0x19, 0]));
+        }
+        assert!(
+            input
+                .pen_at(&sample(4, PenPhase::Down), now)
+                .unwrap()
+                .is_none()
+        );
+        let packet = input
+            .pen_at(&sample(1, PenPhase::Up), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &packet[10..],
+            &[
+                0, 1, 2, 5, 26, 0, 1, 1, 3, 5, 4, 0, 2, 1, 4, 5, 26, 0, 3, 1, 5, 5, 26, 0
+            ]
+        );
+        let cancelled = input.cancel_pen().unwrap();
+        assert_eq!(cancelled[8], 3);
+        assert!(cancelled.ends_with(&[0, 1, 2, 5, 36, 0, 2, 1, 4, 5, 36, 0, 3, 1, 5, 5, 36, 0]));
+        assert!(input.cancel_pen().is_none());
+        input.reset();
+        let ready = input
+            .receive(&[1, 0, 10, 0, 0, 0, 0, 0, 3, 0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ready[6..], &[1, 0, 0, 0, 0, 0, 3, 0, 10, 0]);
+        assert!(
+            input
+                .pen_at(&sample(1, PenPhase::Down), now)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn pen_requires_at_least_version_two_and_uses_a_single_device() {
         use pen::{PenFrame, PenPhase};
         let mut input = TouchInput::new(0);
         input.pen_enabled = true;
-        let ready = input.receive(SC_READY).unwrap().unwrap();
+        let ready = input
+            .receive(&[1, 0, 10, 0, 0, 0, 0, 0, 2, 0])
+            .unwrap()
+            .unwrap();
         assert_eq!(&ready[6..], &[1, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
         let now = Instant::now();
         let mut pen = PenFrame {
+            device_id: 0,
             captured_at: now,
             x: 3,
             y: 4,
@@ -415,7 +481,7 @@ mod tests {
         assert!(input.cancel_pen().is_none());
         input.reset();
         input.receive(&[1, 0, 10, 0, 0, 0, 1, 0, 1, 0]).unwrap();
-        assert!(!input.pen_ready());
+        assert!(input.pen_capacity() == 0);
         assert!(input.pen_at(&pen, now).unwrap().is_none());
     }
 

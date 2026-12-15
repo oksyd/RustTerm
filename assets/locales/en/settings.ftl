@@ -119,7 +119,9 @@ settings-shortcut-record = Press a shortcut…
 settings-shortcut-unassigned = Unassigned
 settings-shortcut-clear = Clear shortcut
 settings-shortcut-default = Restore default
-settings-shortcut-hint = Select a shortcut and press the new keys. Press Esc to cancel.
+settings-shortcut-hint =
+    Shortcuts work only when RustTerm is active.
+    Select a shortcut and press the new keys. Press Esc to cancel.
 settings-shortcut-unsupported = Press a modified key or a function key.
 settings-shortcut-conflict = Shortcut in use. Replacing it will change both bindings.
 settings-shortcut-fixed = { $shortcut } is reserved for “{ $action }”.

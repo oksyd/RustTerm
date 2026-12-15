@@ -60,7 +60,7 @@ struct Connection {
 
 /// Owns optional UDP connections without blocking the main RDP handshake or I/O.
 pub(in crate::rdp) struct Sidebands {
-    peer: Option<SocketAddr>,
+    peer: Option<udp::Route>,
     name: String,
     fingerprint: String,
     deadline: Duration,
@@ -83,7 +83,7 @@ impl Sidebands {
     ) -> Self {
         let (sender, events) = mpsc::channel(EVENT_CAPACITY);
         Self {
-            peer,
+            peer: peer.map(udp::Route::Direct),
             name,
             fingerprint,
             deadline,
@@ -94,12 +94,17 @@ impl Sidebands {
         }
     }
 
+    #[cfg(feature = "rdp-enterprise")]
+    pub fn via_gateway(mut self, gateway: std::sync::Arc<udp::GatewayUdp>) -> Self {
+        self.peer = Some(udp::Route::Gateway(gateway));
+        self
+    }
     pub fn open(
         &mut self,
         request: Request,
         handshake_deadline: Option<tokio::time::Instant>,
     ) -> bool {
-        let Some(peer) = self.peer else {
+        let Some(peer) = self.peer.clone() else {
             return false;
         };
         if self.connections.contains_key(&request.protocol) {

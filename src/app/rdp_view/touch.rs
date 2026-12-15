@@ -1,4 +1,4 @@
-use super::{Zoom, win_touch::NativeTouch};
+use super::{Zoom, digitizer::NativeTouch};
 use gpui::{Bounds, Pixels, point, px};
 use rustrdp::{TouchAttributes, TouchContact, TouchPhase};
 
@@ -109,9 +109,9 @@ impl ContactIds {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod desktop;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) use desktop::DesktopTouch;
 
 #[cfg(test)]

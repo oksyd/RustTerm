@@ -572,3 +572,151 @@ fn hatched_patblt_respects_the_origin_and_hollow_brush_leaves_pixels_alone() {
         assert_eq!(display.pixels().as_chunks::<4>().0, before);
     }
 }
+
+#[test]
+fn revision_three_waiting_list_and_memblt_draw_in_the_right_orientation() {
+    let mut msg = vec![2, 0, 3, 55, 0, 0x30, 0x0c, 8, 0xff, 0x7f];
+    msg.extend(234u64.to_le_bytes());
+    msg.extend([32, 0, 0, 0, 5, 0, 2, 0, 40, 0, 0, 0]);
+    msg.extend([7, 11, 19, 0].repeat(5));
+    msg.extend([1, 2, 3, 0].repeat(5));
+    msg.extend([
+        9, 13, 0xff, 1, 0, 0, 0, 0, 0, 0, 5, 0, 1, 0, 0xcc, 0, 0, 0, 0, 0xff, 0x7f,
+    ]);
+    let mut g = Graphics::new(5, 1, Limits::default()).unwrap();
+    assert!(g.orders(&msg, false, 32).unwrap());
+    assert_eq!(g.pixels(), [7, 11, 19, 255].repeat(5));
+    assert!(g.take_classic_bitmaps().is_empty());
+    msg[8] = 0;
+    assert!(g.orders(&msg, false, 32).is_err());
+}
+#[test]
+fn revision_three_persists_tightly_packed_rows_and_skips_the_extended_header() {
+    let mut msg = vec![1, 0, 3, 45, 0, 0x2a, 0, 8, 3, 0];
+    msg.extend(123u64.to_le_bytes());
+    msg.extend([24, 1, 0, 0, 1, 0, 2, 0, 6, 0, 0, 0]);
+    msg.extend([0; 24]);
+    msg.extend([6, 7, 8, 10, 20, 30]);
+    let mut g = Graphics::new(5, 1, Limits::default()).unwrap();
+    for n in 0..msg.len() {
+        assert!(g.orders(&msg[..n], false, 24).is_err());
+    }
+    g.orders(&msg, false, 24).unwrap();
+    let saved = g.take_classic_bitmaps();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].key, 123);
+    assert_eq!(saved[0].pixels, [10, 20, 30, 255, 6, 7, 8, 255]);
+}
+
+#[test]
+fn revision_three_nscodec_requires_negotiation_and_retains_the_original_rows() {
+    let data = include_bytes!("../fixtures/nscodec.bin");
+    let mut msg = vec![1, 0, 3];
+    msg.extend((15 + data.len() as u16).to_le_bytes());
+    msg.extend([0x32, 0, 8, 0, 0]);
+    msg.extend(7u64.to_le_bytes());
+    msg.extend([32, 0, 0, 1, 15, 0, 10, 0]);
+    msg.extend((data.len() as u32).to_le_bytes());
+    msg.extend(data);
+    let mut g = Graphics::new(15, 10, Limits::default()).unwrap();
+    assert!(g.orders(&msg, false, 32).is_err());
+    g.orders_with_codecs(&msg, false, 32, true).unwrap();
+    let saved = g.take_classic_bitmaps();
+    let expected: Vec<_> = include_bytes!("../fixtures/nscodec.bgra")
+        .chunks_exact(60)
+        .rev()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(saved[0].pixels, expected);
+}
+
+// MS-RDPEGDI 2.2.2.2.1.1.1.8 and 2.2.2.2.1.2.4. Indexed drawing
+// orders refer to palette entries, even after an overlapping screen copy.
+#[test]
+fn indexed_gdi_orders_preserve_indices_for_palette_changes_and_rops() {
+    let mut display = Graphics::new(4, 1, Limits::default()).unwrap();
+    let palette = [
+        2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 77, 88, 99, 21, 34, 55, 56, 76, 96,
+    ];
+    display.palette_update(&palette).unwrap();
+    let opaque = [1, 0, 9, 10, 0x7c, 2, 0, 1, 0, 1, 231, 47];
+    assert!(display.orders(&opaque, false, 8).unwrap());
+    let a = [99, 88, 77, 255];
+    assert_eq!(display.pixels()[..8], [a, a].concat());
+    // PATINVERT: index 1 XOR 3 is index 2, not the XOR of their RGB values.
+    let pat = [1, 0, 9, 1, 0x5d, 0, 1, 0, 1, 0, 1, 0, 0x5a, 3, 15, 23];
+    assert!(display.orders(&pat, false, 8).unwrap());
+    let b = [55, 34, 21, 255];
+    assert_eq!(display.pixels()[..8], [a, b].concat());
+    let copy = [1, 0, 9, 2, 0x1d, 1, 0, 3, 0, 1, 0, 0xcc];
+    display.orders(&copy, false, 8).unwrap();
+    let mut second = palette;
+    second[11..14].copy_from_slice(&[42, 53, 64]);
+    assert!(display.palette_update(&second).unwrap());
+    let c = [64, 53, 42, 255];
+    assert_eq!(display.pixels(), [c, c, b, [0, 0, 0, 255]].concat());
+}
+
+#[test]
+fn indexed_memblt_uses_the_selected_cached_palette_in_order() {
+    let mut display = Graphics::new(2, 1, Limits::default()).unwrap();
+    display
+        .palette_update(&[2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 42, 53, 64, 21, 34, 55])
+        .unwrap();
+    let table = |color| {
+        let mut data = vec![3, 0xfc, 3, 0, 0, 1, 5, 0, 1];
+        let mut entries = [[0u8; 4]; 256];
+        entries[7] = color;
+        data.extend(entries.concat());
+        data
+    };
+    let mut orders = vec![
+        5, 0, 3, 6, 0, 0, 0, 0, 0, 0, 4, 1, 8, 4, 0, 0, 0, 7, 7, 7, 7,
+    ];
+    let mem = |x| {
+        [
+            9, 13, 0xff, 1, 0, 5, x, 0, 0, 0, 1, 0, 1, 0, 0xcc, 0, 0, 0, 0, 0, 0,
+        ]
+    };
+    orders.extend(table([64, 53, 42, 8]));
+    orders.extend(mem(0));
+    orders.extend(table([55, 34, 21, 0]));
+    orders.extend(mem(1));
+    assert!(display.orders(&orders, false, 8).unwrap());
+    assert_eq!(display.pixels(), [64, 53, 42, 255, 55, 34, 21, 255]);
+    let before = display.pixels().to_vec();
+    for (index, count) in [(6, 256u16), (0, 255)] {
+        let mut bad = vec![1, 0];
+        bad.extend(table([0; 4]));
+        bad[8] = index;
+        bad[9..11].copy_from_slice(&count.to_le_bytes());
+        assert!(display.orders(&bad, false, 8).is_err());
+        assert_eq!(display.pixels(), before);
+    }
+}
+
+#[test]
+fn rgb555_cache_accepts_server_pixel_depth_and_two_byte_container_only_in_15_bit_sessions() {
+    for bpp in [15, 16] {
+        let mut display = Graphics::new(2, 1, Limits::default()).unwrap();
+        // The revision 1 cache in xrdp 0.10 supplies 15 rather than the
+        // 16-bit storage width in TS_CACHE_BITMAP_UNCOMPRESSED.
+        let mut orders = vec![
+            2, 0, 3, 6, 0, 0, 0, 0, 0, 0, 2, 1, bpp, 4, 0, 0, 0, 0, 0x7c, 0xe0, 3,
+        ];
+        orders.extend([
+            9, 13, 0xff, 1, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0xcc, 0, 0, 0, 0, 0, 0,
+        ]);
+        display.orders(&orders, false, 15).unwrap();
+        assert_eq!(display.pixels(), [0, 0, 255, 255, 0, 255, 0, 255]);
+        if bpp == 15 {
+            assert!(
+                Graphics::new(2, 1, Limits::default())
+                    .unwrap()
+                    .orders(&orders, false, 16)
+                    .is_err()
+            );
+        }
+    }
+}

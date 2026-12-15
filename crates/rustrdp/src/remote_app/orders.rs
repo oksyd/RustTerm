@@ -1,5 +1,7 @@
 //! MS-RDPERP 2.2.1: bounded Alternate Secondary Windowing Orders.
-use super::{Rect, RemoteAppEvent, RemoteWindow, unicode};
+use super::{
+    Notification, NotificationId, Rect, RemoteAppEvent, RemoteWindow, icons::Icons, unicode,
+};
 use crate::{Error, Result, wire::Reader};
 use std::collections::BTreeMap;
 
@@ -9,6 +11,8 @@ const MAX_RECTS: usize = 4096;
 #[derive(Default)]
 pub(crate) struct Windows {
     windows: BTreeMap<u32, RemoteWindow>,
+    icons: Icons,
+    notifications: BTreeMap<NotificationId, Notification>,
 }
 
 impl Windows {
@@ -48,9 +52,11 @@ impl Windows {
             let flags = order.u32_le()?;
             match flags & 0x0700_0000 {
                 0x0100_0000 => self.window(flags, &mut order, &mut events)?,
-                0x0200_0000 => notification(flags, &mut order)?,
+                0x0200_0000 => self.notification(flags, &mut order, &mut events)?,
                 0x0400_0000 => {
                     if flags & 1 != 0 {
+                        self.windows.clear();
+                        self.notifications.clear();
                         events.push(RemoteAppEvent::Suspended);
                     } else {
                         let active_window = if flags & 0x20 != 0 {
@@ -84,6 +90,10 @@ impl Windows {
                             + 16 * (w.window_rects.len()
                                 + w.visibility.as_ref().map_or(0, Vec::len))
                     }
+                    Some(RemoteAppEvent::Notification(n)) => n.bytes() + 128,
+                    Some(RemoteAppEvent::WindowIcon { image: Some(i), .. }) => {
+                        i.pixels().len() + 64
+                    }
                     _ => 2048,
                 };
                 if event_bytes > 4 * 1024 * 1024 {
@@ -102,11 +112,16 @@ impl Windows {
         events: &mut Vec<RemoteAppEvent>,
     ) -> Result<()> {
         let id = r.u32_le()?;
-        if flags & 0x4000_0000 != 0 {
-            return icon(r);
-        }
-        if flags & 0x8000_0000 != 0 {
-            return r.skip(3);
+        if flags & 0xc000_0000 != 0 {
+            let image = self.icons.read(flags, r)?;
+            if self.windows.contains_key(&id) {
+                events.push(RemoteAppEvent::WindowIcon {
+                    window_id: id,
+                    overlay: flags & 0x10_0000 != 0,
+                    image,
+                });
+            }
+            return Ok(());
         }
         if flags & 0x2000_0000 != 0 {
             self.windows.remove(&id);
@@ -212,6 +227,13 @@ impl Windows {
         {
             return Err(Error::Limit("RemoteApp total rectangles"));
         }
+        if flags & 0x20_0000 != 0 {
+            events.push(RemoteAppEvent::WindowIcon {
+                window_id: id,
+                overlay: true,
+                image: None,
+            });
+        }
         self.windows.insert(id, window.clone());
         events.push(RemoteAppEvent::Window(window));
         Ok(())
@@ -255,51 +277,45 @@ fn rects(r: &mut Reader<'_>) -> Result<Vec<Rect>> {
     Ok(rects)
 }
 
-// Icon suppression is advisory on older servers. Validate/consume these orders
-// without decoding or allocating icon bitmaps. No icon caches are advertised.
-fn icon(r: &mut Reader<'_>) -> Result<()> {
-    r.skip(3)?;
-    let bpp = r.u8()?;
-    if !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
-        return Err(Error::Invalid("RemoteApp icon depth"));
+impl Windows {
+    pub(crate) fn has_notification(&self, id: NotificationId) -> bool {
+        self.notifications.get(&id).is_some_and(|icon| !icon.hidden)
     }
-    r.skip(4)?;
-    let palette = if bpp <= 8 {
-        usize::from(r.u16_le()?)
-    } else {
-        0
-    };
-    let mask = usize::from(r.u16_le()?);
-    let color = usize::from(r.u16_le()?);
-    r.skip(mask + palette + color)
-}
 
-fn notification(flags: u32, r: &mut Reader<'_>) -> Result<()> {
-    r.skip(8)?;
-    if flags & 0x2000_0000 != 0 {
-        return Ok(());
+    fn notification(
+        &mut self,
+        flags: u32,
+        r: &mut Reader<'_>,
+        events: &mut Vec<RemoteAppEvent>,
+    ) -> Result<()> {
+        let id = NotificationId {
+            owner: r.u32_le()?,
+            icon: r.u32_le()?,
+        };
+        if flags & 0x2000_0000 != 0 {
+            r.finish()?;
+            self.notifications.remove(&id);
+            events.push(RemoteAppEvent::NotificationDeleted(id));
+            return Ok(());
+        }
+        let mut icon = if flags & 0x1000_0000 != 0 {
+            if self.notifications.len() >= MAX_WINDOWS && !self.notifications.contains_key(&id) {
+                return Err(Error::Limit("notification icons"));
+            }
+            Notification {
+                id,
+                ..Default::default()
+            }
+        } else {
+            self.notifications.get(&id).cloned().unwrap_or_default()
+        };
+        icon.update(flags, r, &mut self.icons)?;
+        if flags & 0x1000_0000 != 0 || self.notifications.contains_key(&id) {
+            self.notifications.insert(id, icon.clone());
+            events.push(RemoteAppEvent::Notification(icon));
+        }
+        Ok(())
     }
-    if flags & 8 != 0 {
-        r.skip(4)?;
-    }
-    if flags & 1 != 0 {
-        unicode(r)?;
-    }
-    if flags & 2 != 0 {
-        r.skip(8)?;
-        unicode(r)?;
-        unicode(r)?;
-    }
-    if flags & 4 != 0 {
-        r.skip(4)?;
-    }
-    if flags & 0x4000_0000 != 0 {
-        icon(r)?;
-    }
-    if flags & 0x8000_0000 != 0 {
-        r.skip(3)?;
-    }
-    Ok(())
 }
 
 fn margin(r: &mut Reader<'_>) -> Result<u32> {
@@ -420,6 +436,60 @@ pub(crate) mod tests {
                 .is_err()
         );
         assert_eq!(windows.snapshot(), before);
+    }
+
+    #[test]
+    fn notification_cache_updates_visibility_and_lifetime_without_an_owner_window() {
+        use crate::remote_app::{NotificationId, RemoteAppEvent::*};
+        let mut windows = Windows::default();
+        let id = NotificationId { owner: 5, icon: 7 };
+        let header = [5, 0, 0, 0, 7, 0, 0, 0];
+        let mut new = header.to_vec();
+        new.extend([4, 0, 0, 0, 2, 0, b'M', 0]); // version 4, tooltip
+        new.extend([
+            1, 0, 0, 32, 1, 0, 2, 0, 0, 0, 8, 0, 1, 2, 3, 255, 4, 5, 6, 255,
+        ]);
+        let events = windows.receive(&order(0x5200_0009, &new), false).unwrap();
+        let Notification(icon) = &events[0] else {
+            panic!("no notification")
+        };
+        assert_eq!(icon.id, id);
+        assert_eq!(icon.tooltip, "M");
+        assert_eq!(
+            icon.image.as_ref().unwrap().pixels(),
+            [4, 5, 6, 255, 1, 2, 3, 255]
+        );
+        assert!(windows.has_notification(id));
+        let mut change = header.to_vec();
+        change.extend([1, 0, 0, 0, 1, 0, 0]);
+        let events = windows
+            .receive(&order(0x8200_0004, &change), false)
+            .unwrap();
+        let Notification(hidden) = &events[0] else {
+            panic!("missing update")
+        };
+        assert!(hidden.hidden);
+        assert_eq!(icon.image, hidden.image);
+        assert!(!windows.has_notification(id));
+        assert_eq!(
+            windows
+                .receive(&order(0x2200_0000, &header), false)
+                .unwrap(),
+            [NotificationDeleted(id)]
+        );
+        let mut invalid = new.clone();
+        invalid[20..22].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(
+            windows
+                .receive(&order(0x5200_0009, &invalid), false)
+                .is_err()
+        );
+        assert!(!windows.has_notification(id));
+        windows.receive(&created(), false).unwrap();
+        windows.receive(&order(0x5200_0009, &new), false).unwrap();
+        windows.receive(&order(0x0400_0001, &[]), false).unwrap();
+        assert!(!windows.has_notification(id));
+        assert!(windows.snapshot().is_empty());
     }
 
     #[test]

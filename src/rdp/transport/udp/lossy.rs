@@ -1,6 +1,6 @@
 //! DTLS association bound to the main RDP connection's server certificate.
 
-use super::{RdpError, Request, Result, TunnelPdu, multitransport, tls};
+use super::{Datagram, RdpError, Request, Result, Route, TunnelPdu, multitransport, tls};
 use rtc_dtls::{
     config::{ConfigBuilder, ExtendedMasterSecretType},
     crypto_provider,
@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::UdpSocket,
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
@@ -65,7 +64,7 @@ impl Writer {
     }
 }
 
-fn handshake_config(
+pub(super) fn handshake_config(
     peer: SocketAddr,
     name: String,
     fingerprint: String,
@@ -96,26 +95,28 @@ fn handshake_config(
 }
 
 pub(super) async fn connect(
-    peer: SocketAddr,
+    route: Route,
     name: String,
     fingerprint: String,
     request: Request,
 ) -> Result<Tunnel> {
-    let local: SocketAddr = if peer.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    }
-    .parse()
-    .map_err(|_| RdpError::Connection)?;
-    let socket = UdpSocket::bind(local)
-        .await
+    let (socket, udp) = Datagram::connect(
+        route,
+        Config {
+            initial_sequence: super::random_sequence(),
+            mode: Mode::Lossy,
+            cookie_hash: None,
+        },
+    )
+    .await?;
+    let local = socket
+        .socket
+        .local_addr()
         .map_err(|_| RdpError::Connection)?;
-    socket
-        .connect(peer)
-        .await
+    let peer = socket
+        .socket
+        .peer_addr()
         .map_err(|_| RdpError::Connection)?;
-    let local = socket.local_addr().map_err(|_| RdpError::Connection)?;
     let config = handshake_config(peer, name, fingerprint)?;
     let endpoint = Endpoint::new(local, rtc_shared::TransportProtocol::UDP, None);
     let (send, receive) = mpsc::channel(64);
@@ -123,7 +124,7 @@ pub(super) async fn connect(
     let (ready, completed) = oneshot::channel();
     let task = Arc::new(Task(tokio::spawn(async move {
         if let Err(error) = drive(
-            socket,
+            (socket, udp),
             request,
             endpoint,
             config,
@@ -151,7 +152,7 @@ pub(super) async fn connect(
 }
 
 async fn drive(
-    socket: UdpSocket,
+    (mut socket, mut udp): (Datagram, Connection),
     request: Request,
     mut dtls: Endpoint,
     config: Arc<rtc_dtls::config::HandshakeConfig>,
@@ -159,16 +160,11 @@ async fn drive(
     incoming: mpsc::Sender<Result<Bytes>>,
     ready: oneshot::Sender<Result<()>>,
 ) -> Result<()> {
-    let peer = socket.peer_addr().map_err(|_| RdpError::Connection)?;
+    let peer = socket
+        .socket
+        .peer_addr()
+        .map_err(|_| RdpError::Connection)?;
     let started = Instant::now();
-    let mut udp = Connection::new(
-        Config {
-            initial_sequence: super::random_sequence(),
-            mode: Mode::Lossy,
-            cookie_hash: None,
-        },
-        0,
-    );
     let mut secured = false;
     let mut ready = Some(ready);
     let mut created = false;

@@ -72,11 +72,12 @@ async fn gateway_https_child() {
         gateway: Some(listener.local_addr().unwrap().to_string()),
         ..Default::default()
     };
-    let client = Gateway::new(&config, Arc::new(Secret::new("temporary".into()))).unwrap();
+    let client = Gateway::new(&config, Arc::new(Secret::new("temporary".into())), None).unwrap();
+    let tls = Arc::new(tls);
     let (done, finished) = tokio::sync::oneshot::channel();
     let server = async {
         let (stream, _) = listener.accept().await.unwrap();
-        let handshake = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+        let handshake = tokio_rustls::TlsAcceptor::from(tls.clone())
             .accept(stream)
             .await;
         if !trusted {
@@ -124,6 +125,16 @@ async fn gateway_https_child() {
     })
     .await
     .unwrap();
+    if trusted {
+        for (seed, chunked) in [(100, false), (10, true)] {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                paired_gateway(&listener, tls.clone(), &client, &config, seed, chunked),
+            )
+            .await
+            .unwrap();
+        }
+    }
 }
 
 async fn upgrade(stream: &mut TlsStream<TcpStream>) {
@@ -223,6 +234,7 @@ fn ntlm_authentication_is_bound_to_one_exchange_and_cannot_downgrade() {
         endpoint: "gw.example".into(),
         account: r"EXAMPLE\tester".into(),
         password: Arc::new(Secret::new("temporary".into())),
+        kerberos: None,
     };
     let cert = CertificateDer::from_pem_slice(include_bytes!(
         "../../../tests/fixtures/elasticsearch/server.pem"
@@ -277,4 +289,209 @@ fn ntlm_authentication_is_bound_to_one_exchange_and_cannot_downgrade() {
     }
     headers.insert(WWW_AUTHENTICATE, "Basic".parse().unwrap());
     assert!(phase.request(&headers, &gateway, &mut ntlm).is_err());
+}
+
+async fn http_head(stream: &mut TlsStream<TcpStream>) -> String {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        bytes.push(stream.read_u8().await.unwrap());
+        assert!(bytes.len() < 16384);
+    }
+    String::from_utf8(bytes).unwrap().to_ascii_lowercase()
+}
+
+async fn authenticate_http(stream: &mut TlsStream<TcpStream>, method: &str) -> String {
+    let mut id = String::new();
+    for authenticated in [false, true] {
+        let head = http_head(stream).await;
+        assert!(head.starts_with(&format!("{method} /remotedesktopgateway/ http/1.1\r\n")));
+        assert_eq!(head.contains("authorization: basic "), authenticated);
+        let guid = head
+            .lines()
+            .find_map(|l| l.strip_prefix("rdg-connection-id: "))
+            .unwrap()
+            .to_owned();
+        if !authenticated {
+            id = guid;
+            stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic\r\nContent-Length: 3\r\n\r\nabc").await.unwrap();
+        } else {
+            assert_eq!(guid, id);
+        }
+    }
+    id
+}
+
+async fn http_chunk(s: &mut TlsStream<TcpStream>) -> Vec<u8> {
+    let mut n = String::new();
+    loop {
+        let byte = s.read_u8().await.unwrap();
+        if byte == 13 {
+            break;
+        }
+        n.push(byte as char);
+    }
+    assert_eq!(s.read_u8().await.unwrap(), 10);
+    let mut packet = vec![0; usize::from_str_radix(&n, 16).unwrap()];
+    s.read_exact(&mut packet).await.unwrap();
+    assert_eq!(s.read_u16().await.unwrap(), 0x0d0a);
+    packet
+}
+
+async fn respond(stream: &mut TlsStream<TcpStream>, chunked: bool, data: &[u8]) {
+    if chunked {
+        stream
+            .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+            .await
+            .unwrap();
+    }
+    stream.write_all(data).await.unwrap();
+    if chunked {
+        stream.write_all(b"\r\n").await.unwrap();
+    }
+}
+
+async fn paired_gateway(
+    listener: &TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    client: &Gateway,
+    config: &RdpConfig,
+    seed: usize,
+    chunked: bool,
+) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let accept = async || {
+        acceptor
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap()
+    };
+    let server = async {
+        let mut websocket = accept().await;
+        assert!(
+            http_head(&mut websocket)
+                .await
+                .contains("upgrade: websocket")
+        );
+        websocket
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        drop(websocket);
+        let mut out = accept().await;
+        let id = authenticate_http(&mut out, "rdg_out_data").await;
+        let headers = if chunked {
+            "Transfer-Encoding: chunked\r\n"
+        } else {
+            ""
+        };
+        out.write_all(format!("HTTP/1.1 200 OK\r\n{headers}\r\n").as_bytes())
+            .await
+            .unwrap();
+        respond(&mut out, chunked, &vec![0x42; seed]).await;
+        let mut input = accept().await;
+        assert_eq!(authenticate_http(&mut input, "rdg_in_data").await, id);
+        input
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let stream = http_head(&mut input).await;
+        assert!(stream.starts_with("rdg_in_data /remotedesktopgateway/ http/1.1"));
+        assert!(stream.contains("transfer-encoding: chunked") && stream.contains(&id));
+        for (kind, body) in [
+            (1, vec![0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
+            (4, vec![0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]),
+            (6, vec![0, 0, 0, 0, 3, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0]),
+            (8, vec![0; 8]),
+        ] {
+            let request = http_chunk(&mut input).await;
+            assert_eq!(request[0], kind);
+            if kind == 4 {
+                assert_eq!(request[8] & 0x20, 0x20);
+            }
+            let mut reply = vec![kind + 1, 0, 0, 0, (body.len() + 8) as u8, 0, 0, 0];
+            reply.extend(body);
+            for fragment in reply.chunks(3) {
+                respond(&mut out, chunked, fragment).await;
+            }
+        }
+        assert_eq!(&http_chunk(&mut input).await[10..], b"abc");
+        let mut coalesced = rustrdp::gateway::encode_data(b"hello").unwrap();
+        coalesced.extend(rustrdp::gateway::encode_data(b"!").unwrap());
+        respond(&mut out, chunked, &coalesced).await;
+        assert_eq!(http_chunk(&mut input).await[0], 16);
+        respond(&mut out, chunked, &rustrdp::gateway::close(true)).await;
+        assert!(http_chunk(&mut input).await.is_empty());
+    };
+    let desktop = async {
+        let mut stream = client.open(config).await.unwrap();
+        let NetworkStream::Gateway { policy, .. } = &stream else {
+            panic!()
+        };
+        assert_eq!(policy.redirection_flags, Some(8));
+        stream.write_all(b"abc").await.unwrap();
+        let mut data = [0; 6];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"hello!");
+    };
+    tokio::join!(desktop, server);
+}
+
+#[tokio::test]
+async fn gateway_kerberos_offers_only_negotiate_and_requires_mutual_authentication() {
+    use hyper::header::{HeaderMap, WWW_AUTHENTICATE};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut config = RdpConfig {
+        host: "192.0.2.1".into(),
+        username: "user".into(),
+        gateway: Some("edge.example.org".into()),
+        gateway_account: Some(Box::new(crate::config::RdpGatewayAccount {
+            username: "edge@example.org".into(),
+            credential: None,
+        })),
+        ..Default::default()
+    };
+    config.security.gateway_mode = crate::config::RdpGatewayMode::Kerberos;
+    config.security.kdc = Some(format!("tcp://{}", listener.local_addr().unwrap()));
+    config.validate().unwrap();
+    let gateway = Gateway::new(
+        &config,
+        Arc::new(Secret::new("desktop".into())),
+        Some(Secret::new("gateway".into())),
+    )
+    .unwrap();
+    let cert = CertificateDer::from_pem_slice(include_bytes!(
+        "../../../tests/fixtures/elasticsearch/server.pem"
+    ))
+    .unwrap();
+    let mut exchange = auth::Exchange::new(&gateway, "edge.example.org", &cert).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(WWW_AUTHENTICATE, "Negotiate, NTLM, Basic".parse().unwrap());
+    // HTTP Negotiate uses an optimistic service ticket. An unavailable
+    // KDC must fail the request, even when Basic and NTLM were also offered.
+    let receive = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let len = stream.read_u32().await.unwrap();
+        assert!((1..65536).contains(&len));
+        let mut bytes = vec![0; len as usize];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes[0], 0x6a);
+        assert!(bytes.windows(11).any(|s| s == b"EXAMPLE.ORG"));
+        assert!(bytes.windows(4).any(|s| s == b"edge"));
+        assert!(
+            !bytes
+                .windows(7)
+                .any(|s| s == b"NTLMSSP" || s == b"desktop" || s == b"gateway")
+        );
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(exchange.respond(&headers, &gateway), receive)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(RdpError::Kdc)));
+    assert!(exchange.confirm(&HeaderMap::new()).await.is_err());
+    headers.insert(WWW_AUTHENTICATE, "SSPI_NTLM, NTLM, Basic".parse().unwrap());
+    assert!(exchange.respond(&headers, &gateway).await.is_err());
+    config.gateway = None;
+    assert!(config.validate().is_err());
 }

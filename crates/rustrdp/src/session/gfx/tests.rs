@@ -118,9 +118,13 @@ fn outgoing_dynamic(events: Vec<Event>) -> Vec<Vec<u8>> {
 }
 
 fn session() -> Session {
+    session_with(0x000a_0701, 0x82, false)
+}
+fn session_with(version: u32, flags: u32, qoe: bool) -> Session {
     let baseline = crate::session::tests::session();
     let mut config = baseline.config;
     config.graphics_pipeline = true;
+    config.graphics_qoe = qoe;
     config.allow_lossy_bitmaps = true;
     config.frame_acknowledgements = std::num::NonZeroU32::new(3);
     let mut info = baseline.info;
@@ -139,7 +143,7 @@ fn session() -> Session {
     assert_eq!(&responses[1][..4], &[0x30, 7, 0x12, 0]);
 
     let mut caps = Vec::new();
-    for value in [0x000a_0701u32, 4, 0x82] {
+    for value in [version, 4, flags] {
         caps.extend(value.to_le_bytes());
     }
     session
@@ -151,6 +155,42 @@ fn session() -> Session {
         ]))
         .unwrap();
     session
+}
+
+#[test]
+fn qoe_follows_regular_receipts_only_for_the_latest_supported_frame() {
+    for (version, flags, enabled, expected) in [
+        (0x0008_0004, 2, true, false),
+        (0x000a_0701, 0x82, false, false),
+        (0x000a_0701, 0x82, true, true),
+    ] {
+        let mut session = session_with(version, flags, enabled);
+        let packet = graphics_packet(
+            frame(70, [1, 2, 3, 0])
+                .into_iter()
+                .chain(frame(2, [4, 5, 6, 0])),
+        );
+        session.process(&packet).unwrap();
+        let packets = outgoing_dynamic(session.acknowledge_all_graphics_output().unwrap());
+        assert_eq!(packets.len(), 2 + usize::from(expected));
+        assert_eq!(session.take_acknowledged_frame_count(), 2);
+        assert_eq!(session.take_acknowledged_frame_count(), 0);
+        assert_eq!(packets[0][2], 13);
+        assert_eq!(packets[1][2], 13);
+        if expected {
+            assert_eq!(
+                &packets[2][..14],
+                &[0x30, 7, 0x16, 0, 0, 0, 20, 0, 0, 0, 2, 0, 0, 0]
+            );
+            assert_eq!(packets[2].len(), 22);
+        }
+        assert!(
+            session
+                .acknowledge_all_graphics_output()
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -298,9 +338,10 @@ fn graphics_channel_frames_acknowledge_after_consumption_without_legacy_capabili
     assert_eq!(session.graphics_codec(), Some(GraphicsCodec::Raw));
     let packets = outgoing_dynamic(session.acknowledge_frame(&frames[1].2).unwrap());
     assert_eq!(packets.len(), 2);
-    for (packet, (id, total)) in packets.iter().zip([(70u32, 1u32), (2, 2)]) {
+    let pending = frame(2, [4, 5, 6, 0]).iter().map(Vec::len).sum::<usize>() as u32;
+    for (packet, (id, total, queued)) in packets.iter().zip([(70u32, 1u32, pending), (2, 2, 0)]) {
         let mut expected = vec![0x30, 7];
-        let mut ack = 0u32.to_le_bytes().to_vec();
+        let mut ack = queued.to_le_bytes().to_vec();
         ack.extend(id.to_le_bytes());
         ack.extend(total.to_le_bytes());
         expected.extend(pdu(13, &ack));
@@ -315,6 +356,7 @@ fn copied_graphics_output_acknowledges_only_completed_frames_before_presentation
     let mut session = session();
     let mut next = frame(20, [8, 9, 10, 0]);
     let next_end = next.pop().unwrap();
+    let pending = next.iter().map(Vec::len).sum::<usize>() as u32;
     let packet = graphics_packet(frame(19, [1, 2, 3, 0]).into_iter().chain(next));
     let mut output = None;
     session
@@ -330,7 +372,7 @@ fn copied_graphics_output_acknowledges_only_completed_frames_before_presentation
     assert_eq!(&pixels[..4], &[1, 2, 3, 255]);
     let packets = outgoing_dynamic(session.acknowledge_graphics_output(&receipt).unwrap());
     let mut expected = vec![0x30, 7];
-    let mut ack = 0u32.to_le_bytes().to_vec();
+    let mut ack = pending.to_le_bytes().to_vec();
     ack.extend(19u32.to_le_bytes());
     ack.extend(1u32.to_le_bytes());
     expected.extend(pdu(13, &ack));

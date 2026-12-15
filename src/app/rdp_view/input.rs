@@ -241,7 +241,7 @@ impl RdpView {
 
     pub(super) fn release_input(&mut self) {
         self.relative.release();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.touch.deactivate();
         #[cfg(windows)]
         if let super::control::KeyboardControl::Active(capture) = &self.control {
@@ -630,6 +630,10 @@ impl RdpView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "linux")]
+        if self.touch.promoted(position, Some(pressed)) {
+            return;
+        }
         self.track_pointer_button(button, pressed);
         if pressed {
             self.interrupt_release_gesture();
@@ -696,6 +700,10 @@ impl RdpView {
     }
 
     pub(super) fn mouse_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.touch.promoted(position, None) {
+            return;
+        }
         if !self.relative.enabled
             && self.remote_input_enabled()
             && let Some((x, y)) = self.remote_position(position, !self.pressed_buttons.is_empty())
@@ -1220,7 +1228,7 @@ impl RdpView {
 
     pub(super) fn toggle_audio_mute(&mut self, cx: &mut Context<Self>) {
         if !self.window_state.is_locked()
-            && self.config.audio_output
+            && self.config.audio_output.local()
             && self.state == State::Connected
         {
             self.audio_muted = !self.audio_muted;

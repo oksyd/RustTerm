@@ -296,6 +296,46 @@ pub(super) fn status(error: io::Error) -> u32 {
     }
 }
 
+fn ofd(file: &File, range: DriveRange, kind: i32, cmd: i32) -> IoResult<i16> {
+    // SAFETY: flock is a plain integer record. Zero all ABI-specific padding.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = kind as i16;
+    lock.l_whence = libc::SEEK_SET as i16;
+    lock.l_start = range.offset as libc::off_t;
+    lock.l_len = range.length as libc::off_t;
+    // SAFETY: cmd is F_OFD_GETLK or F_OFD_SETLK, both take a live flock pointer.
+    if unsafe { libc::fcntl(file.as_raw_fd(), cmd, &mut lock) } == -1 {
+        let error = io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            Some(libc::EACCES | libc::EAGAIN) => locks::BUSY,
+            Some(libc::EINVAL | libc::EOPNOTSUPP) => NOT_SUPPORTED,
+            _ => status(error),
+        });
+    }
+    Ok(lock.l_type)
+}
+
+pub(super) fn lock(file: &File, range: DriveRange, exclusive: Option<bool>) -> IoResult<()> {
+    // A zero lock has no I/O effect. POSIX length zero would lock the rest of the file.
+    if range.length == 0 {
+        return Ok(());
+    }
+    let kind = match exclusive {
+        Some(true) => libc::F_WRLCK,
+        Some(false) => libc::F_RDLCK,
+        None => libc::F_UNLCK,
+    };
+    ofd(file, range, kind, libc::F_OFD_SETLK).map(drop)
+}
+
+pub(super) fn check_lock(file: &File, range: DriveRange, write: bool) -> IoResult<()> {
+    let kind = if write { libc::F_WRLCK } else { libc::F_RDLCK };
+    match ofd(file, range, kind, libc::F_OFD_GETLK)? as i32 {
+        libc::F_UNLCK => Ok(()),
+        _ => Err(locks::CONFLICT),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

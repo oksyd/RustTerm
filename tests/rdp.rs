@@ -27,7 +27,7 @@ fn saved_rdp_desktop() {
     config.clipboard = false;
     config.prevent_idle = false;
     config.clipboard_files = false;
-    config.audio_output = false;
+    config.audio_output = rustrdp::AudioOutput::Off;
     config.audio_input = false;
     config.shared_folders.clear();
     if let Ok(quality) = std::env::var("RUSTTERM_TEST_RDP_QUALITY") {
@@ -38,7 +38,7 @@ fn saved_rdp_desktop() {
             _ => panic!("quality must be clear, smooth or bandwidth"),
         });
     }
-    let mut handle = RdpClient::connect(config, password).unwrap();
+    let mut handle = RdpClient::connect(*config, password).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     let mut connected = false;
     let mut decoded_and_acknowledged = false;

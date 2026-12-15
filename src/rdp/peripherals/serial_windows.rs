@@ -1,4 +1,4 @@
-//! A single explicitly selected COM device. The peer never supplies an NT path.
+//! One explicitly selected COM or LPT device. The peer never supplies an NT path.
 use rustrdp::{DriveCompletion, DriveRequest};
 use std::{
     fs::{File, OpenOptions},
@@ -13,6 +13,7 @@ include!("serial/requests.rs");
 
 pub(super) struct Serial {
     path: String,
+    parallel: bool,
     active: Option<Port>,
     next_handle: u32,
 }
@@ -21,12 +22,21 @@ struct Port {
     file: File,
     generation: u64,
     handle: u32,
+    parallel: bool,
 }
 
 impl Serial {
     pub(super) fn new(name: &str) -> Option<Self> {
-        let number = name.strip_prefix("COM")?.parse::<u16>().ok()?;
-        if !(1..=256).contains(&number) || name != format!("COM{number}") {
+        Self::bind(name, false)
+    }
+    pub(super) fn parallel(name: &str) -> Option<Self> {
+        Self::bind(name, true)
+    }
+    fn bind(name: &str, parallel: bool) -> Option<Self> {
+        let prefix = if parallel { "LPT" } else { "COM" };
+        let number = name.strip_prefix(prefix)?.parse::<u16>().ok()?;
+        let max = if parallel { 9 } else { 256 };
+        if !(1..=max).contains(&number) || name != format!("{prefix}{number}") {
             return None;
         }
         let name16: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -48,6 +58,7 @@ impl Serial {
         }
         Some(Self {
             path: format!(r"\\.\{name}"),
+            parallel,
             active: None,
             next_handle: 0,
         })
@@ -66,7 +77,7 @@ impl Serial {
             ..Default::default()
         };
         // SAFETY: the port handle and timeout settings live through this synchronous call.
-        if unsafe { SetCommTimeouts(file.as_raw_handle(), &timeout) } == 0 {
+        if !self.parallel && unsafe { SetCommTimeouts(file.as_raw_handle(), &timeout) } == 0 {
             return Err(IO_ERROR);
         }
         self.next_handle = self.next_handle.checked_add(1).ok_or(IO_ERROR)?;
@@ -74,6 +85,7 @@ impl Serial {
             file,
             generation,
             handle: self.next_handle,
+            parallel: self.parallel,
         });
         Ok(count(
             self.next_handle,
@@ -100,8 +112,13 @@ impl Port {
             .map_err(|_| IO_ERROR)
     }
     fn control(&mut self, code: u32, input: &[u8]) -> Result<Vec<u8>> {
-        // MS-RDPESP serial functions only. In particular no caller-defined IOCTLs.
+        // MS-RDPESP 2.2.2.6. Keep each IOCTL on its device class.
+        if self.parallel != (code >> 16 == 0x16) {
+            return Err(NOT_SUPPORTED);
+        }
         let length = match code {
+            0x160004 | 0x16000c | 0x160010 | 0x160024 | 0x160028 | 0x160030 | 0x160054 => 0,
+            0x160008 if input.first().is_some_and(|flags| flags & !3 == 0) => 1,
             0x1b0004 | 0x1b0044 | 0x1b004c => 4,
             0x1b0008 => 8,
             0x1b000c => 3,
@@ -131,7 +148,7 @@ impl Port {
         }
         let mut out = vec![0; 1024];
         let mut n = 0;
-        // SAFETY: only synchronous serial controls with checked input and bounded output are accepted.
+        // SAFETY: only synchronous port controls with checked input and bounded output are accepted.
         if unsafe {
             DeviceIoControl(
                 self.file.as_raw_handle(),

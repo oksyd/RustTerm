@@ -15,6 +15,8 @@ pub(super) const PREFIX: &str = ".rustterm-update-";
 
 #[cfg(windows)]
 mod cloud;
+mod installation;
+pub use installation::Installation;
 
 #[derive(Debug)]
 pub(super) struct Prepared {

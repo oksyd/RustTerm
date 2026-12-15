@@ -1,4 +1,5 @@
 //! RDP drive requests on one bounded worker, confined to open directory handles.
+mod locks;
 use super::{RdpError, Result};
 use crate::config::RdpSharedFolder;
 #[cfg(target_os = "linux")]
@@ -8,7 +9,7 @@ mod platform;
 #[path = "shared_drives/windows.rs"]
 mod platform;
 use platform::{Enumeration, status};
-use rustrdp::{DriveCompletion, DriveRequest};
+use rustrdp::{DriveCompletion, DriveLock, DriveRange, DriveRequest};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
@@ -153,6 +154,7 @@ struct Handle {
     desired: u32,
     #[cfg(target_os = "linux")]
     sharing: u32,
+    locks: Vec<(DriveRange, bool)>,
     enumeration: Option<(Enumeration, String)>,
 }
 struct OpenEntry<'a> {
@@ -178,10 +180,15 @@ struct FileInfo {
     allocated: u64,
     links: u32,
 }
+enum Pending {
+    Watch(platform::Watch),
+    Lock(DriveLock),
+}
+
 struct Worker {
     mounts: Mounts,
     handles: HashMap<u32, Handle>,
-    watches: Vec<(DriveRequest, platform::Watch)>,
+    pending: Vec<(DriveRequest, Pending)>,
 }
 
 fn completion(request: &DriveRequest, result: IoResult<Vec<u8>>) -> DriveCompletion {
@@ -208,9 +215,9 @@ impl Worker {
         let mut worker = Self {
             mounts: updates.borrow_and_update().clone(),
             handles: HashMap::new(),
-            watches: Vec::new(),
+            pending: Vec::new(),
         };
-        // Only check kernel notification queues while a server watch is outstanding.
+        // Never block CLOSE or UNLOCK behind a waiting lock or a watch.
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -220,8 +227,8 @@ impl Worker {
                     if changed.is_err() { break; }
                     worker.update_mounts(updates.borrow_and_update().clone());
                 }
-                _ = tick.tick(), if !worker.watches.is_empty() => {
-                    worker.poll_watches(&locked, None, &tx).await;
+                _ = tick.tick(), if !worker.pending.is_empty() => {
+                    worker.poll_pending(&locked, None, &tx).await;
                 }
                 request = rx.recv() => {
                     let Some(request) = request else { break };
@@ -236,17 +243,18 @@ impl Worker {
                     }
                     let result = if locked.load(Ordering::Acquire) && request.major != 2 {
                         Err(DENIED)
-                    } else if (request.major, request.minor) == (12, 2) {
-                        match worker.watch(&request) {
-                            Ok(watch) => {
-                                worker.watches.push((request, watch));
+                    } else if request.major == 17 || (request.major, request.minor) == (12, 2) {
+                        match worker.begin(&request) {
+                            Ok(Some(pending)) => {
+                                worker.pending.push((request, pending));
                                 continue;
                             }
+                            Ok(None) => Ok(vec![0;5]),
                             Err(status) => Err(status)
                         }
                     } else {
                         if request.major == 2 {
-                            worker.poll_watches(&locked, Some((request.device_id, request.file_id)), &tx).await;
+                            worker.poll_pending(&locked, Some((request.device_id, request.file_id)), &tx).await;
                         }
                         worker.process(&request)
                     };
@@ -259,18 +267,41 @@ impl Worker {
     fn update_mounts(&mut self, mounts: Mounts) {
         if self.mounts.generation != mounts.generation {
             self.handles.clear();
-            self.watches.clear();
+            self.pending.clear();
         } else {
             self.handles
                 .retain(|_, handle| mounts.roots.contains_key(&handle.device));
-            self.watches
+            self.pending
                 .retain(|(request, _)| mounts.roots.contains_key(&request.device_id));
         }
         self.mounts = mounts;
     }
 
+    fn begin(&mut self, request: &DriveRequest) -> IoResult<Option<Pending>> {
+        if request.major == 17 {
+            let lock = request.lock_request().map_err(|_| INVALID)?;
+            return match locks::apply(&mut self.handles, request, &lock) {
+                Ok(()) => Ok(None),
+                Err(locks::BUSY) if matches!(lock, DriveLock::Acquire { wait: true, .. }) => {
+                    if self.pending.len() >= MAX_PENDING_REQUESTS / 2 {
+                        return Err(0xc000009a);
+                    }
+                    Ok(Some(Pending::Lock(lock)))
+                }
+                Err(status) => Err(status),
+            };
+        }
+        self.watch(request).map(Pending::Watch).map(Some)
+    }
+
     fn watch(&self, request: &DriveRequest) -> IoResult<platform::Watch> {
-        if self.watches.len() >= 32 {
+        if self
+            .pending
+            .iter()
+            .filter(|(_, op)| matches!(op, Pending::Watch(_)))
+            .count()
+            >= 32
+        {
             return Err(0xc000009a); // STATUS_INSUFFICIENT_RESOURCES
         }
         let handle = self
@@ -292,28 +323,34 @@ impl Worker {
         platform::Watch::new(&handle.file, subtree, filter)
     }
 
-    async fn poll_watches(
+    async fn poll_pending(
         &mut self,
         locked: &AtomicBool,
         close: Option<(u32, u32)>,
         tx: &mpsc::Sender<DriveCompletion>,
     ) {
         let mut index = 0;
-        while let Some((request, watch)) = self.watches.get_mut(index) {
+        while let Some((request, pending)) = self.pending.get_mut(index) {
             let result = match close {
                 Some(id) if id == (request.device_id, request.file_id) => Some(Err(0xc0000120)),
                 Some(_) => None,
                 None if locked.load(Ordering::Acquire) => Some(Err(DENIED)),
-                None => watch.poll(),
+                None => match pending {
+                    Pending::Watch(watch) => watch.poll().map(|r| r.map(sized)),
+                    Pending::Lock(lock) => match locks::apply(&mut self.handles, request, lock) {
+                        Err(locks::BUSY) => None,
+                        result => Some(result.map(|()| vec![0; 5])),
+                    },
+                },
             };
             if let Some(result) = result {
                 let data = if result.is_ok() && locked.load(Ordering::Acquire) {
                     Err(DENIED)
                 } else {
-                    result.map(sized)
+                    result
                 };
                 let response = completion(request, data);
-                self.watches.swap_remove(index);
+                self.pending.remove(index);
                 if tx.send(response).await.is_err() {
                     break;
                 }
@@ -331,7 +368,7 @@ impl Worker {
         }
         let handle = self
             .handles
-            .get_mut(&request.file_id)
+            .get(&request.file_id)
             .filter(|h| h.device == request.device_id)
             .ok_or(0xc0000008u32)?;
         match request.major {
@@ -349,6 +386,7 @@ impl Worker {
                 if length > MAX_IO || offset > i64::MAX as u64 {
                     return Err(INVALID);
                 }
+                self.check_io(handle, offset, length, false)?;
                 let mut data = vec![0; length];
                 let n = platform::read_at(&handle.file, &mut data, offset).map_err(status)?;
                 data.truncate(n);
@@ -370,6 +408,7 @@ impl Worker {
                 }
                 let data = r.take(length)?;
                 r.end()?;
+                self.check_io(handle, offset, length, true)?;
                 platform::write_at(&handle.file, data, offset).map_err(status)?;
                 let mut reply = (length as u32).to_le_bytes().to_vec();
                 reply.push(0);
@@ -391,6 +430,7 @@ impl Worker {
                 Ok(sized(data))
             }
             6 => {
+                let handle = self.handles.get_mut(&request.file_id).ok_or(INVALID)?;
                 if root.folder.read_only {
                     return Err(DENIED);
                 }
@@ -452,6 +492,7 @@ impl Worker {
             }
             12 if request.minor == 1 && !handle.list_directory => Err(DENIED),
             12 if request.minor == 1 => {
+                let handle = self.handles.get_mut(&request.file_id).ok_or(INVALID)?;
                 let class = r.u32()?;
                 let initial = r.u8()? != 0;
                 let length = r.u32()? as usize;
@@ -573,6 +614,7 @@ impl Worker {
                 #[cfg(target_os = "linux")]
                 sharing,
                 enumeration: None,
+                locks: Vec::new(),
             },
         );
         let mut result = id.to_le_bytes().to_vec();
@@ -712,7 +754,14 @@ fn sized(data: Vec<u8>) -> Vec<u8> {
     out
 }
 fn error_body(major: u32) -> Vec<u8> {
-    vec![0; if matches!(major, 0 | 2 | 4) { 5 } else { 4 }]
+    vec![
+        0;
+        if matches!(major, 0 | 2 | 4 | 17) {
+            5
+        } else {
+            4
+        }
+    ]
 }
 struct Reader<'a> {
     data: &'a [u8],

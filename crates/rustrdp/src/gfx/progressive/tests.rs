@@ -919,6 +919,7 @@ fn later_progressive_bitmap_does_not_overwrite_an_intervening_repaint() {
     let left = packet(std::slice::from_ref(&tile), [0, 0, 32, 64], 6, None);
     let right = packet(&[tile], [32, 0, 32, 64], 6, None);
     let mut surface = super::super::Surface {
+        alpha: false,
         width: 64,
         height: 64,
         pixels: vec![0; 64 * 64 * 4],

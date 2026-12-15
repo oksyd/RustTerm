@@ -19,12 +19,14 @@ targets = ["x86_64-unknown-linux-gnu"]
 [features]
 default = []
 auto-reconnect = ["dep:hmac", "dep:md-5", "dep:zeroize"]
+enterprise = []
 graphics = ["dep:openh264"]
 parallel = ["graphics", "dep:rayon-core"]
 audio-codecs = ["dep:symphonia-core", "dep:symphonia-codec-aac", "dep:symphonia-codec-adpcm", "dep:fdk-aac"]
-licensing = ["dep:rsa", "dep:md-5", "dep:sha1", "dep:sha2", "dep:rc4", "dep:x509-cert", "dep:zeroize", "dep:subtle"]
+licensing = ["dep:encoding_rs", "dep:rsa", "dep:md-5", "dep:sha1", "dep:sha2", "dep:rc4", "dep:x509-cert", "dep:zeroize", "dep:subtle"]
 
 [dependencies]
+encoding_rs = { version = "0.8.44", optional = true }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"], optional = true }
 fdk-aac = { version = "0.8.0", default-features = false, optional = true }
 openh264 = { version = "0.9.10", default-features = false, features = ["source"], optional = true }

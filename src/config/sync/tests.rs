@@ -501,11 +501,16 @@ fn sync_does_not_grant_a_remote_host_access_to_another_machines_devices() {
         RdpConfig {
             printer: true,
             camera: true,
-            camera_device: Some("ab".repeat(32)),
+            location: true,
+            camera_devices: vec!["ab".repeat(32)],
+            printer_queues: vec!["My office".into()],
             smart_card: true,
             webauthn: true,
-            serial_port: Some("COM3".to_owned()),
-            usb_device: Some("1234:abcd".to_owned()),
+            serial_ports: vec!["COM3".to_owned()],
+            parallel_ports: vec!["LPT1".into()],
+            portable: true,
+            portable_devices: vec!["aa".repeat(32)],
+            usb_devices: vec!["1234:abcd".to_owned()],
             persistent_bitmap_cache: true,
             gateway: Some("gateway.example".into()),
             ..Default::default()
@@ -515,9 +520,114 @@ fn sync_does_not_grant_a_remote_host_access_to_another_machines_devices() {
     let Connection::Rdp(rdp) = portable.connection else {
         panic!()
     };
-    assert!(!rdp.printer && !rdp.camera && !rdp.smart_card && !rdp.webauthn);
-    assert!(rdp.camera_device.is_none());
-    assert!(rdp.serial_port.is_none() && rdp.usb_device.is_none());
+    assert!(!rdp.portable && rdp.portable_devices.is_empty());
+    assert!(!rdp.location && !rdp.printer && !rdp.camera && !rdp.smart_card && !rdp.webauthn);
+    assert!(rdp.camera_devices.is_empty() && rdp.printer_queues.is_empty());
+    assert!(
+        rdp.serial_ports.is_empty() && rdp.parallel_ports.is_empty() && rdp.usb_devices.is_empty()
+    );
     assert!(!rdp.persistent_bitmap_cache);
     assert_eq!(rdp.gateway.as_deref(), Some("gateway.example"));
+}
+
+#[test]
+fn rdp_gateway_and_desktop_restore_as_separate_secrets() {
+    use crate::config::{CredentialRef, RdpConfig, RdpGatewayAccount, Secret};
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let (va, vb) = (TestVault::default(), TestVault::default());
+    let mut config = AppConfig::default();
+    let login = CredentialRef::new();
+    let gateway = CredentialRef::new();
+    va.set(login, &Secret::new("desktop-value".into())).unwrap();
+    va.set(gateway, &Secret::new("gateway-value".into()))
+        .unwrap();
+    let profile = Profile::rdp(
+        "office",
+        RdpConfig {
+            host: "desktop.example.org".into(),
+            username: "desk".into(),
+            credential: Some(login),
+            gateway: Some("gateway.example.org".into()),
+            gateway_account: Some(Box::new(RdpGatewayAccount {
+                username: "gate".into(),
+                credential: Some(gateway),
+            })),
+            ..Default::default()
+        },
+    );
+    let id = profile.id;
+    config.profiles.push(profile);
+    let remote = Snapshot::capture(&config, &pa, &va, true, false).unwrap();
+    let gateway_binding = remote.data.binding(id, Role::RdpGateway).unwrap();
+    let mut edited = config.clone();
+    let Connection::Rdp(rdp) = &mut edited
+        .profiles
+        .iter_mut()
+        .find(|p| p.id == id)
+        .unwrap()
+        .connection
+    else {
+        panic!()
+    };
+    rdp.security.restricted_admin = true;
+    let edited = Snapshot::capture(&edited, &pa, &va, true, false).unwrap();
+    assert_eq!(
+        edited.data.binding(id, Role::RdpGateway),
+        Some(gateway_binding)
+    );
+    assert_ne!(
+        edited.data.binding(id, Role::Login),
+        remote.data.binding(id, Role::Login)
+    );
+    let b = AppConfig::default();
+    let local = Snapshot::capture(&b, &pb, &vb, true, false).unwrap();
+    let merged = Snapshot::merge(None, &local, &remote, None).unwrap();
+    let restored = merged.restore(&b, &pb, &vb, true, false).unwrap();
+    let connection = &restored
+        .profiles
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap()
+        .connection;
+    assert_eq!(
+        vb.get(connection.credential_ref().unwrap())
+            .unwrap()
+            .expose(),
+        "desktop-value"
+    );
+    assert_eq!(
+        vb.get(
+            connection
+                .rdp_gateway_account()
+                .unwrap()
+                .credential
+                .unwrap()
+        )
+        .unwrap()
+        .expose(),
+        "gateway-value"
+    );
+}
+
+#[test]
+fn synced_card_profiles_require_local_consent_before_using_the_reader() {
+    use crate::config::{RdpAuthentication, RdpConfig};
+    let mut config = RdpConfig {
+        host: "desktop.example.org".into(),
+        username: "user@example.org".into(),
+        smart_card: true,
+        ..Default::default()
+    };
+    config.security.kdc = Some("tcp://dc.example.org".into());
+    config.security.authentication = RdpAuthentication::SmartCard;
+    config.security.card_certificate = Some("ad".repeat(32));
+    let profile = Profile::rdp("Desktop", config);
+    let portable = super::portable::portable_profile(&profile).unwrap();
+    let Connection::Rdp(settings) = portable.connection else {
+        panic!()
+    };
+    settings.validate().unwrap();
+    assert!(settings.security.card_logon() && !settings.smart_card);
+    assert!(!settings.can_save_password());
 }

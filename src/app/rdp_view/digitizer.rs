@@ -1,9 +1,12 @@
-//! Win32 touch frames are routed to the pane where each contact began.
+//! Native digitizer frames are routed to the pane where each contact began.
 use rustrdp::{TouchAttributes, TouchPhase};
 use std::{collections::BTreeMap, time::Instant};
 
+#[cfg(target_os = "linux")]
+mod linux;
 mod pen;
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+pub(super) use linux::TouchHook;
 pub(super) use pen::NativePen;
 #[cfg(windows)]
 mod native;
@@ -19,6 +22,7 @@ pub(super) struct NativeTouch {
     pub attributes: TouchAttributes,
 }
 
+#[cfg(any(windows, test))]
 fn attributes(
     point: (i32, i32),
     area: Option<[i32; 4]>,
@@ -141,6 +145,7 @@ impl Contacts {
         }
     }
 
+    #[cfg(any(windows, test))]
     fn lose_capture(
         &mut self,
         id: u32,

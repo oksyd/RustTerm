@@ -119,6 +119,18 @@ pub(super) struct SnapshotAudit {
     pub mismatched_tiles: u64,
 }
 
+impl RdpFrame {
+    pub(super) fn attach_windows(&mut self, session: &rustrdp::Session) {
+        self.remote_windows = session.remote_windows();
+        if self.remote_windows.iter().any(|w| w.image.is_some()) {
+            self.hide_local_pointer = matches!(
+                session.graphics().pointer().image,
+                rustrdp::graphics::Pointer::Hidden
+            );
+        }
+    }
+}
+
 impl FrameSnapshot {
     pub fn separate_pointer(&self) -> bool {
         self.separate_pointer
@@ -205,7 +217,7 @@ impl FrameSnapshot {
         };
         session.take_graphics_damage();
         let mut frame = self.frame(acknowledgement);
-        frame.remote_windows = session.remote_windows();
+        frame.attach_windows(session);
         Ok(Some(frame))
     }
 
@@ -223,7 +235,7 @@ impl FrameSnapshot {
             && completed
                 .acknowledgement
                 .as_ref()
-                .is_none_or(|token| !token.requires_presentation())
+                .is_none_or(|token| self.separate_pointer && !token.requires_presentation())
         {
             return Ok(None);
         }

@@ -134,8 +134,38 @@ pub struct Connection {
 impl Connection {
     /// Begins a handshake. Drain [`Self::poll_transmit`] to send the initial SYN.
     pub fn new(config: Config, now_ms: u64) -> Self {
-        let initial = u64::from(config.initial_sequence);
         let syn = wire::syn(config.initial_sequence, config.mode, config.cookie_hash);
+        let mut connection = Self::initial(config, now_ms);
+        connection.controls.push_back(syn);
+        connection
+    }
+
+    // MS-TSGU 2.2.11.2 carries the original SYN parameters. The gateway
+    // finished the handshake. Repeating it would start another connection.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn relayed(mode: Mode, send: u32, receive: u32, mtu: usize) -> Self {
+        let mut connection = Self::initial(
+            Config {
+                initial_sequence: send,
+                mode,
+                cookie_hash: None,
+            },
+            0,
+        );
+        connection.establish(
+            &wire::SynAck {
+                initial: receive,
+                mtu,
+                window: WINDOW,
+                version: Version::V1,
+            },
+            0,
+        );
+        connection
+    }
+
+    fn initial(config: Config, now_ms: u64) -> Self {
+        let initial = u64::from(config.initial_sequence);
         Self {
             config,
             version: None,
@@ -159,7 +189,7 @@ impl Connection {
             ack_floor: 0,
             pending: VecDeque::new(),
             inflight: BTreeMap::new(),
-            controls: VecDeque::from([syn]),
+            controls: VecDeque::new(),
             events: VecDeque::new(),
             queued_data: 0,
             congestion_window: 4,
@@ -247,6 +277,37 @@ impl Connection {
         self.receive_with(bytes, now_ms, wire::modern_mut)
     }
 
+    fn establish(&mut self, syn: &wire::SynAck, now_ms: u64) {
+        self.peer_initial = Some(syn.initial);
+        self.version = Some(syn.version);
+        self.peer_window = syn.window;
+        self.mtu = syn.mtu;
+        self.code_floor = u64::from(syn.initial) + 1;
+        self.code_highest = u64::from(syn.initial);
+        if syn.version == Version::V3 {
+            // UDP2 starts a separate sequence space. Its first DATA/AOA,
+            // not the legacy SYN ISN, establishes the peer's coded base.
+            self.code_floor = 1 << 16;
+            self.code_highest = 1 << 16;
+        } else {
+            self.recovery.insert(u64::from(syn.initial), Vec::new());
+        }
+        self.receive_next = if syn.version == Version::V3 {
+            1
+        } else {
+            self.code_floor
+        };
+        self.next_source = if syn.version == Version::V3 {
+            1
+        } else {
+            self.next_source
+        };
+        self.receive_highest = self.receive_next - 1;
+        self.ack_floor = self.receive_highest;
+        self.sample_rtt(now_ms.saturating_sub(self.first_syn).max(1));
+        self.events.push_back(Event::Connected);
+    }
+
     fn receive_with<B: AsRef<[u8]>>(
         &mut self,
         datagram: B,
@@ -272,34 +333,7 @@ impl Connection {
                     return Err(Error::Invalid("changed UDP handshake"));
                 }
             } else {
-                self.peer_initial = Some(syn.initial);
-                self.version = Some(syn.version);
-                self.peer_window = syn.window;
-                self.mtu = syn.mtu;
-                self.code_floor = u64::from(syn.initial) + 1;
-                self.code_highest = u64::from(syn.initial);
-                if syn.version == Version::V3 {
-                    // UDP2 starts a separate sequence space. Its first DATA/AOA,
-                    // not the legacy SYN ISN, establishes the peer's coded base.
-                    self.code_floor = 1 << 16;
-                    self.code_highest = 1 << 16;
-                } else {
-                    self.recovery.insert(u64::from(syn.initial), Vec::new());
-                }
-                self.receive_next = if syn.version == Version::V3 {
-                    1
-                } else {
-                    self.code_floor
-                };
-                self.next_source = if syn.version == Version::V3 {
-                    1
-                } else {
-                    self.next_source
-                };
-                self.receive_highest = self.receive_next - 1;
-                self.ack_floor = self.receive_highest;
-                self.sample_rtt(now_ms.saturating_sub(self.first_syn).max(1));
-                self.events.push_back(Event::Connected);
+                self.establish(&syn, now_ms);
             }
             self.last_receive = now_ms;
             if syn.version != Version::V3 && self.controls.len() < 4 {

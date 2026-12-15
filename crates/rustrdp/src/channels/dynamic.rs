@@ -160,6 +160,7 @@ impl DynamicChannels {
         self.audio_enabled = config.audio_input;
         self.playback = config
             .audio_output
+            .local()
             .then(|| Audio::dynamic(self.limits.max_channel_message));
         self.compress = config.bulk_compression.is_some();
         self.touch = (config.touch_max_contacts != 0 || config.pen_input).then(|| {
@@ -250,8 +251,8 @@ impl DynamicChannels {
         if !matches!(command, 2 | 3) && !compressed {
             return Err(Error::Unsupported("dynamic channel command"));
         }
-        let channel = self.channels.iter_mut().find(|channel| channel.id == id);
-        let maximum = match channel.as_ref().map(|channel| channel.kind) {
+        let index = self.channels.iter().position(|channel| channel.id == id);
+        let maximum = match index.map(|i| self.channels[i].kind) {
             Some(Kind::Display) => 64 * 1024,
             Some(Kind::Audio) => 256 * 1024 + 1,
             Some(Kind::Playback | Kind::LossyPlayback) => usize::from(u16::MAX) + 4,
@@ -272,9 +273,25 @@ impl DynamicChannels {
         }
         // Some servers send DATA for optional listeners even after CREATE was
         // declined. With no recipient there is nothing to buffer or acknowledge.
-        let Some(channel) = channel else {
+        let Some(index) = index else {
             return Ok(Vec::new());
         };
+        // Adding listeners must not multiply the budget for pending external PDUs.
+        if let Some(length) = first
+            && self.channels[index].kind == Kind::External
+            && self.channels.len() > 32
+        {
+            let pending = self
+                .channels
+                .iter()
+                .filter(|ch| ch.kind == Kind::External)
+                .filter_map(|ch| ch.fragment.as_ref())
+                .fold(length, |total, part| total.saturating_add(part.length));
+            if pending > self.limits.max_channel_message.saturating_mul(32) {
+                return Err(Error::Limit("application DVC fragment budget"));
+            }
+        }
+        let channel = &mut self.channels[index];
         if channel.incoming != origin {
             return Err(channel.kind.unexpected_transport(origin));
         }
@@ -341,14 +358,17 @@ impl DynamicChannels {
                 .as_mut()
                 .ok_or(Error::Invalid("audio playback channel"))?
                 .receive_packet(&message, channel.kind == Kind::LossyPlayback)?,
-            Kind::Touch => self
-                .touch
-                .as_mut()
-                .ok_or(Error::Invalid("touch channel"))?
-                .receive(&message)?
-                .into_iter()
-                .map(Action::Send)
-                .collect(),
+            Kind::Touch => {
+                let touch = self.touch.as_mut().ok_or(Error::Invalid("touch channel"))?;
+                let running = touch.ready();
+                let reply = touch.receive(&message)?;
+                let pens = if !running && touch.ready() {
+                    touch.cancel_pen()
+                } else {
+                    None
+                };
+                reply.into_iter().chain(pens).map(Action::Send).collect()
+            }
             Kind::Graphics => {
                 #[cfg(feature = "graphics")]
                 return Ok(vec![Action::Event(ChannelEvent::GraphicsData(
@@ -414,7 +434,7 @@ impl DynamicChannels {
                     .iter()
                     .filter(|c| c.kind == Kind::External)
                     .count()
-                    < 32 =>
+                    < crate::MAX_EXTERNAL_CHANNELS =>
             {
                 Some(Kind::External)
             }
@@ -560,8 +580,8 @@ impl DynamicChannels {
         self.touch.as_ref().is_some_and(TouchInput::ready)
     }
 
-    pub(super) fn pen_ready(&self) -> bool {
-        self.touch.as_ref().is_some_and(TouchInput::pen_ready)
+    pub(super) fn pen_devices(&self) -> u8 {
+        self.touch.as_ref().map_or(0, TouchInput::pen_capacity)
     }
 
     pub(super) fn digitizer_input(&mut self, frame: DigitizerInput<'_>) -> Result<Vec<Action>> {
@@ -1032,6 +1052,33 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn many_application_dvcs_share_the_existing_partial_message_budget() {
+        let config = ClientConfig {
+            dynamic_channels: vec!["TEST".into()],
+            ..Default::default()
+        };
+        let mut channels = DynamicChannels::new(config.limits);
+        channels.configure(&config);
+        channels.receive(&[0x50, 0, 1, 0]).unwrap();
+        for id in 1..=48 {
+            let mut request = header_with_id(1, id);
+            request.extend(b"TEST\0");
+            assert_eq!(channels.receive(&request).unwrap().len(), 2);
+        }
+        let first = |id: u8| {
+            let mut p = vec![0x28, id];
+            p.extend((config.limits.max_channel_message as u32).to_le_bytes());
+            p.push(1);
+            p
+        };
+        for id in 1..=32 {
+            assert!(channels.receive(&first(id)).unwrap().is_empty());
+        }
+        assert!(matches!(channels.receive(&first(33)), Err(Error::Limit(_))));
+        channels.close_external(1).unwrap();
+        assert!(channels.receive(&first(33)).unwrap().is_empty());
+    }
     #[test]
     fn application_dvcs_require_registration_and_keep_duplicate_instances_separate() {
         let config = ClientConfig {

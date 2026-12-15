@@ -2,6 +2,88 @@ use crate::{Error, Limits, Result, wire::Reader};
 
 use super::{nscodec, planar, rle};
 
+/// TS_BITMAP_DATA_EX, shared by surface commands and bitmap cache revision 3.
+pub(super) struct Extended<'a> {
+    pub width: u16,
+    pub height: u16,
+    pub depth: u16,
+    codec: u8,
+    data: &'a [u8],
+}
+impl<'a> Extended<'a> {
+    pub fn read(input: &mut Reader<'a>) -> Result<Self> {
+        let depth = u16::from(input.u8()?);
+        let flags = input.u8()?;
+        input.skip(1)?;
+        let codec = input.u8()?;
+        let width = input.u16_le()?;
+        let height = input.u16_le()?;
+        let length = input.u32_le()? as usize;
+        if flags & !1 != 0 {
+            return Err(Error::Invalid("surface bitmap flags"));
+        }
+        if flags & 1 != 0 {
+            // TS_COMPRESSED_BITMAP_HEADER_EX contains only identifiers/timestamps.
+            input.skip(24)?;
+        }
+        let data = input.take(length)?;
+
+        Ok(Self {
+            width,
+            height,
+            depth,
+            codec,
+            data,
+        })
+    }
+    pub fn pixels(self, nscodec: bool) -> Result<Pixels<'a>> {
+        let Self {
+            width,
+            height,
+            depth,
+            codec,
+            data,
+        } = self;
+        // Dimensions and decoded size checked by the consuming order.
+        let width = usize::from(width);
+        let height = usize::from(height);
+        let bytes = width * height * 4;
+        let pixels = match codec {
+            0 => {
+                if !matches!(depth, 8 | 15 | 16 | 24 | 32) {
+                    return Err(Error::Unsupported("surface bitmap color depth"));
+                }
+                // Unencoded surface scan lines are packed, without TS_BITMAP_DATA padding.
+                let stride = width * usize::from(depth.div_ceil(8));
+                if data.len() != stride * height {
+                    return Err(Error::Invalid("raw surface bitmap length"));
+                }
+                Pixels::Raw {
+                    data,
+                    stride,
+                    depth,
+                }
+            }
+            // MS-RDPNSC 3.1.8 permits RGB24 and ARGB32 images in a 32-bpp session.
+            1 if nscodec && matches!(depth, 24 | 32) => {
+                let planes = nscodec::Planes::parse(data, width, height)?;
+                // Narrow, padded RLE planes can exceed the bitmap's share of
+                // the update budget. Retain packed pixels in that case.
+                if planes.owned_bytes() > bytes {
+                    Pixels::Bgra(planes.bottom_up_bitmap()?)
+                } else {
+                    Pixels::NsCodec(Box::new(planes))
+                }
+            }
+            1 if !nscodec => return Err(Error::Unsupported("unnegotiated NSCodec")),
+            1 => return Err(Error::Invalid("NSCodec color depth")),
+            _ => return Err(Error::Unsupported("surface bitmap codec")),
+        };
+
+        Ok(pixels)
+    }
+}
+
 pub(super) struct Bitmap<'a> {
     pub left: usize,
     pub top: usize,

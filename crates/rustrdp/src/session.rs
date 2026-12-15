@@ -62,6 +62,13 @@ impl GraphicsFrame<'_> {
 pub enum Event {
     /// Activity on a caller-registered dynamic channel.
     DynamicChannel(crate::DynamicChannelEvent),
+    /// Complete, reassembled message from a registered static virtual channel.
+    StaticChannel {
+        /// Registered channel name.
+        name: crate::StaticChannelName,
+        /// Payload after virtual-channel decompression and reassembly.
+        data: Vec<u8>,
+    },
     /// The server requested that these keyboard lock indicators be shown locally.
     KeyboardIndicators(crate::KeyboardLocks),
     /// The server supplied a new input method open state and conversion mode.
@@ -69,6 +76,8 @@ pub enum Event {
     /// Server-confirmed monitor rectangles in framebuffer pixels, primary first.
     /// Each entry is [left, top, right, bottom] with exclusive right and bottom.
     ServerMonitorLayout(Vec<[i32; 4]>),
+    /// Winlogon has a message, or cleared the last message on progress or success.
+    Logon(Option<crate::LogonNotification>),
     /// A new auto-reconnect verifier, or None when the server rejects the old one.
     /// Replace any earlier cookie and keep it only in volatile memory.
     #[cfg(feature = "auto-reconnect")]
@@ -165,6 +174,13 @@ pub enum Event {
     DriveRequest(crate::DriveRequest),
     /// Current drive IDs, capability changes and server-initiated resets.
     Drives(crate::DriveList),
+    /// The server selected XPS for a specific advertised print queue.
+    PrinterXps {
+        /// Queue identifier used for subsequent requests.
+        device_id: u32,
+        /// Device negotiation epoch. XPS selection does not survive reactivation.
+        generation: u64,
+    },
     /// A queued local request could not be satisfied; the connection remains open.
     RequestRejected(Error),
     /// Server activation completed with these actual desktop dimensions.
@@ -208,6 +224,7 @@ pub struct Session {
     input: SessionInput,
     channels: Channels,
     reported_touch_ready: bool,
+    view_only: bool,
     remote_windows: crate::remote_app::Windows,
     bulk: Option<(BulkCompression, BulkDecoder)>,
     fragment: Option<Fragment>,
@@ -253,8 +270,13 @@ impl Session {
             graphics_cache: crate::gfx::BitmapCacheSize::Small,
             persistent_bitmaps: None,
             graphics: Graphics::new(info.width, info.height, config.limits)?,
-            channels: Channels::new(&info.channels, &config, info.vc_chunk_size)?,
+            channels: {
+                let mut channels = Channels::new(&info.channels, &config, info.vc_chunk_size)?;
+                channels.set_rail_support(info.rail_support);
+                channels
+            },
             reported_touch_ready: false,
+            view_only: false,
             remote_windows: crate::remote_app::Windows::default(),
             bulk: config
                 .bulk_compression
@@ -288,7 +310,16 @@ impl Session {
     }
     /// Snapshot of the currently known RemoteApp windows, synchronized with graphics.
     pub fn remote_windows(&self) -> Vec<crate::remote_app::RemoteWindow> {
-        self.remote_windows.snapshot()
+        let windows = self.remote_windows.snapshot();
+        #[cfg(feature = "graphics")]
+        let mut windows = windows;
+        #[cfg(feature = "graphics")]
+        if let Some(gfx) = &self.gfx {
+            for window in &mut windows {
+                window.image = gfx.window_image(window.id).cloned();
+            }
+        }
+        windows
     }
     /// Latest BGRA framebuffer, including any software-rendered remote pointer.
     pub fn graphics(&self) -> &Graphics {
@@ -398,6 +429,45 @@ impl Session {
         self.last_display_updates == Some(false)
     }
 
+    /// Ask the server to repaint damaged regions (MS-RDPBCGR 2.2.11.2).
+    /// Returns no packet during activation, display suppression, or when the
+    /// server did not advertise support. Rectangles must be on the current desktop.
+    pub fn refresh_rect(&self, areas: &[crate::graphics::Damage]) -> Result<Option<Vec<u8>>> {
+        if !self.info.refresh_rect_supported
+            || !self.is_active()
+            || self.display_updates_suppressed()
+        {
+            return Ok(None);
+        }
+        let count = u8::try_from(areas.len()).map_err(|_| Error::Limit("refresh rectangles"))?;
+        if count == 0 {
+            return Err(Error::Invalid("empty refresh request"));
+        }
+        let mut data = Vec::with_capacity(4 + 8 * areas.len());
+        data.extend([count, 0, 0, 0]);
+        let edge = |pos: u16, length: u16, limit: u16| {
+            pos.checked_add(length)
+                .filter(|&n| length > 0 && n <= limit)
+                .map(|n| n - 1)
+                .ok_or(Error::Invalid("refresh rectangle"))
+        };
+        for area in areas {
+            let right = edge(area.x, area.width, self.graphics.width())?;
+            let bottom = edge(area.y, area.height, self.graphics.height())?;
+            for coord in [area.x, area.y, right, bottom] {
+                data.extend(coord.to_le_bytes());
+            }
+        }
+        wire::share_data(
+            self.info.user_id,
+            self.info.io_channel_id,
+            self.info.share_id,
+            33,
+            &data,
+        )
+        .map(Some)
+    }
+
     /// Encode a Suppress Output PDU for an active server that supports it.
     ///
     /// Reapply the desired state after activation and after a frame ends. A
@@ -465,6 +535,17 @@ impl Session {
         mut on_frame: Option<&mut FrameCallback<'_>>,
     ) -> Result<Vec<Event>> {
         let result = self.process_packet(packet, &mut on_frame);
+        #[cfg(feature = "graphics")]
+        if self.config.remote_app.is_some()
+            && let Ok(events) = &result
+            && let Some(gfx) = &mut self.gfx
+        {
+            for event in events {
+                if let Event::RemoteApp(crate::remote_app::RemoteAppEvent::Deleted(id)) = event {
+                    gfx.forget_window(*id);
+                }
+            }
+        }
         if result.is_err() {
             self.input.close();
             self.state = State::Closed;
@@ -588,6 +669,11 @@ impl Session {
         self.acknowledge_completed_frame(frames::Consumed::AllCopied)
     }
 
+    /// Drain the number of successfully acknowledged logical frames.
+    /// Each frame counts once regardless of fragmentation or QoE reports.
+    pub fn take_acknowledged_frame_count(&mut self) -> u64 {
+        std::mem::take(&mut self.frame_acknowledgements.confirmed)
+    }
     fn acknowledge_completed_frame(
         &mut self,
         consumed: frames::Consumed<'_>,
@@ -608,19 +694,26 @@ impl Session {
                     &id.to_le_bytes(),
                 )?)]),
                 #[cfg(feature = "graphics")]
-                frames::Acknowledgement::Graphics { total } => channels
-                    .send_graphics(crate::gfx::Gfx::acknowledge(id, total))?
-                    .into_iter()
-                    .map(|action| match action {
-                        ChannelEvent::Send { channel_id, data } => {
-                            wire::mcs_send_data(info.user_id, channel_id, &data).map(Event::Send)
-                        }
-                        ChannelEvent::SendTunnel { protocol, payloads } => {
-                            Ok(Event::SendTunnel { protocol, payloads })
-                        }
-                        _ => Err(Error::Invalid("graphics acknowledgement action")),
-                    })
-                    .collect(),
+                frames::Acknowledgement::Graphics { total, queued } => {
+                    let mut packets =
+                        channels.send_graphics(crate::gfx::Gfx::acknowledge(id, total, queued))?;
+                    if let Some(qoe) = self.gfx.as_ref().and_then(|gfx| gfx.qoe(id, total)) {
+                        packets.extend(channels.send_graphics(qoe)?);
+                    }
+                    packets
+                        .into_iter()
+                        .map(|action| match action {
+                            ChannelEvent::Send { channel_id, data } => {
+                                wire::mcs_send_data(info.user_id, channel_id, &data)
+                                    .map(Event::Send)
+                            }
+                            ChannelEvent::SendTunnel { protocol, payloads } => {
+                                Ok(Event::SendTunnel { protocol, payloads })
+                            }
+                            _ => Err(Error::Invalid("graphics acknowledgement action")),
+                        })
+                        .collect()
+                }
             })
     }
 
@@ -634,7 +727,7 @@ impl Session {
             return Err(Error::Invalid("closed session"));
         }
         // A Deactivate/Demand Active pair temporarily stops desktop input.
-        if !self.is_active() {
+        if self.view_only || !self.is_active() {
             return Ok(Vec::new());
         }
         let moves_pointer = matches!(
@@ -662,11 +755,36 @@ impl Session {
         self.graphics.set_pointer_composition(enabled);
     }
 
+    /// Restrict the session to observation, including independently encoded input.
+    /// Transmit the returned release packets in order. When restoring control,
+    /// call [Self::resume_input] after queuing all pending release packets.
+    pub fn set_view_only(&mut self, enabled: bool) -> Result<Vec<Event>> {
+        if self.view_only == enabled {
+            return Ok(Vec::new());
+        }
+        self.view_only = enabled;
+        if !enabled {
+            return Ok(Vec::new());
+        }
+        self.input.suspend();
+        if !self.is_active() {
+            return Ok(Vec::new());
+        }
+        let mut events = self.cancel_digitizers()?;
+        events.extend(
+            self.input
+                .release_after_activation(&self.info)?
+                .into_iter()
+                .map(Event::Send),
+        );
+        Ok(events)
+    }
+
     /// Enable concurrent input after queuing all returned activation packets.
     /// Reactivation and terminal errors suspend it automatically. Calling this
     /// while inactive or after a protocol error does not enable input.
     pub fn resume_input(&self) {
-        if self.is_active() {
+        if !self.view_only && self.is_active() {
             self.input.resume(&self.info);
         }
     }
@@ -696,7 +814,7 @@ impl Session {
         if matches!(self.state, State::Closed) {
             return Err(Error::Invalid("closed session"));
         }
-        if !self.is_active() {
+        if self.view_only || !self.is_active() {
             return Ok(Vec::new());
         }
         Ok(self
@@ -902,7 +1020,7 @@ impl Session {
     /// Sends one native digitizer sample on the negotiated input dynamic channel.
     /// Samples arriving while touch is unavailable are discarded.
     pub fn touch_frame(&mut self, frame: &crate::TouchFrame) -> Result<Vec<Event>> {
-        if !self.touch_ready() {
+        if self.view_only || !self.touch_ready() {
             return Ok(Vec::new());
         }
         self.channel_operation(|channels| {
@@ -920,14 +1038,23 @@ impl Session {
         })
     }
 
-    /// Whether native single-pen redirection was negotiated for this desktop.
+    /// Whether native pen redirection was negotiated for this desktop.
     pub fn pen_ready(&self) -> bool {
-        self.is_active() && self.channels.pen_ready()
+        self.pen_capacity() != 0
+    }
+
+    /// Maximum simultaneous pen devices accepted by the server, or zero when inactive.
+    pub fn pen_capacity(&self) -> u8 {
+        if self.is_active() {
+            self.channels.pen_devices()
+        } else {
+            0
+        }
     }
 
     /// Send one digitizer pen sample while the input channel permits it.
     pub fn pen_frame(&mut self, frame: &crate::PenFrame) -> Result<Vec<Event>> {
-        if !self.pen_ready() {
+        if self.view_only || !self.pen_ready() {
             return Ok(Vec::new());
         }
         self.channel_operation(|channels| {
@@ -985,6 +1112,20 @@ impl Session {
     /// Complete one previously issued shared-drive request.
     pub fn complete_drive(&mut self, completion: crate::DriveCompletion) -> Result<Vec<Event>> {
         self.channel_operation(|channels| channels.complete_drive(completion))
+    }
+
+    /// Whether the server allocated a channel requested in [ClientConfig::static_channels].
+    pub fn static_channel_open(&self, name: crate::StaticChannelName) -> bool {
+        !matches!(self.state, State::Closed) && self.channels.static_channel_open(name)
+    }
+
+    /// Send one message, fragmented at the negotiated static-channel chunk size.
+    pub fn send_static_channel(
+        &mut self,
+        name: crate::StaticChannelName,
+        data: Vec<u8>,
+    ) -> Result<Vec<Event>> {
+        self.channel_operation(|channels| channels.send_static(name, data))
     }
 
     /// Send one message on a live, caller-registered dynamic channel.
@@ -1057,8 +1198,19 @@ impl Session {
                 }
                 ChannelEvent::Audio(event) => events.push(Event::Audio(event)),
                 ChannelEvent::DynamicChannel(event) => events.push(Event::DynamicChannel(event)),
+                ChannelEvent::StaticChannel(name, data) => {
+                    events.push(Event::StaticChannel { name, data })
+                }
                 ChannelEvent::Capture(event) => events.push(Event::Capture(event)),
                 ChannelEvent::Drives(state) => events.push(Event::Drives(state)),
+                #[cfg(feature = "enterprise")]
+                ChannelEvent::PrinterXps {
+                    device_id,
+                    generation,
+                } => events.push(Event::PrinterXps {
+                    device_id,
+                    generation,
+                }),
                 ChannelEvent::DriveRequest(request) => events.push(Event::DriveRequest(request)),
                 ChannelEvent::RequestRejected(error) => events.push(Event::RequestRejected(error)),
                 ChannelEvent::RemoteApp(event) => events.push(Event::RemoteApp(event)),
@@ -1071,6 +1223,8 @@ impl Session {
                         self.graphics_cache,
                     );
                     gfx.avc_decoder = self.config.avc_decoder;
+                    gfx.report_qoe = self.config.graphics_qoe;
+                    gfx.remote_app = self.config.remote_app.is_some();
                     let mut actions = self.channels.send_graphics(gfx.capabilities())?;
                     if let Some(previous) = self.persistent_bitmaps.as_mut()
                         && let Some(offer) = gfx.offer_cache(std::mem::take(previous))
@@ -1134,6 +1288,7 @@ impl Session {
                     self.persistent_bitmaps.as_mut(),
                 )?;
                 self.channels.set_chunk_size(self.info.vc_chunk_size)?;
+                self.channels.set_rail_support(self.info.rail_support);
                 self.graphics.resize(self.info.width, self.info.height)?;
                 self.input.resize(self.info.width, self.info.height);
                 self.frame_acknowledgements
@@ -1182,12 +1337,14 @@ impl Session {
             return Err(Error::Invalid("inactive session"));
         }
         use crate::remote_app::RemoteAppCommand;
-        let id = match &command {
+        let known = match &command {
+            RemoteAppCommand::InputProfile(_) => self.config.remote_app.is_some(),
+            RemoteAppCommand::Notify { id, .. } => self.remote_windows.has_notification(*id),
             RemoteAppCommand::Activate { window_id, .. }
             | RemoteAppCommand::System { window_id, .. }
-            | RemoteAppCommand::Move { window_id, .. } => *window_id,
+            | RemoteAppCommand::Move { window_id, .. } => self.remote_windows.contains(*window_id),
         };
-        if !self.remote_windows.contains(id) {
+        if !known {
             return Err(Error::Invalid("unknown RemoteApp window"));
         }
         let actions = self.channels.remote_app(command)?;
@@ -1219,14 +1376,19 @@ impl Session {
             }
             let mut logon = Reader::new(payload);
             match logon.u32_le()? {
-                #[cfg(feature = "auto-reconnect")]
-                3 if self.config.auto_reconnect => {
-                    if let Some(cookie) = crate::AutoReconnectCookie::from_logon(logon.remaining())?
+                0..=2 => events.push(Event::Logon(None)),
+                3 => {
+                    let info = crate::logon::extended(logon.remaining())?;
+                    if let Some(message) = info.notification {
+                        events.push(Event::Logon(message));
+                    }
+                    #[cfg(feature = "auto-reconnect")]
+                    if self.config.auto_reconnect
+                        && let Some(cookie) = crate::AutoReconnectCookie::from_server(info.cookie)?
                     {
                         events.push(Event::AutoReconnect(Some(cookie)));
                     }
                 }
-                0..=3 => {}
                 _ => return Err(Error::Invalid("logon information type")),
             }
             return Ok(false);
@@ -1259,7 +1421,7 @@ impl Session {
             2 => match reader.u16_le()? {
                 0 => drawing_orders(
                     &mut self.graphics,
-                    self.info.color_depth,
+                    &self.info,
                     self.config
                         .remote_app
                         .is_some()
@@ -1483,14 +1645,14 @@ impl Session {
 
 fn drawing_orders(
     graphics: &mut Graphics,
-    color_depth: u16,
+    info: &ConnectionInfo,
     windows: Option<&mut crate::remote_app::Windows>,
     data: &[u8],
     slow: bool,
     events: &mut Vec<Event>,
 ) -> Result<bool> {
     let Some(windows) = windows else {
-        return graphics.orders(data, slow, color_depth);
+        return graphics.orders_with_codecs(data, slow, info.color_depth, info.nscodec);
     };
     events.extend(
         windows
@@ -1522,7 +1684,7 @@ impl FastPathOutput<'_> {
             0 => {
                 return drawing_orders(
                     self.graphics,
-                    self.info.color_depth,
+                    self.info,
                     self.windows.as_deref_mut(),
                     data,
                     false,
@@ -2071,11 +2233,85 @@ mod tests {
             surface_commands: 0,
             nscodec: false,
             frame_acknowledgements: false,
+            refresh_rect_supported: false,
+            rail_support: 0,
             suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
         };
         Session::new(config, info).unwrap()
+    }
+
+    #[test]
+    fn view_only_revokes_queued_input_until_control_is_explicitly_restored() {
+        let mut desktop = session();
+        desktop.resume_input();
+        let input = desktop.input_controller();
+        let key = Input::Key {
+            scancode: 42,
+            pressed: true,
+        };
+        let encoded = input.encode(key.clone()).unwrap().unwrap();
+        assert!(encoded.generation.is_valid());
+        assert!(!desktop.set_view_only(true).unwrap().is_empty());
+        assert!(!encoded.generation.is_valid());
+        desktop.resume_input();
+        assert!(input.encode(key.clone()).unwrap().is_none());
+        assert!(desktop.input(key.clone()).unwrap().is_empty());
+        assert!(desktop.keep_awake().unwrap().is_empty());
+        assert!(desktop.set_view_only(true).unwrap().is_empty());
+        desktop.set_view_only(false).unwrap();
+        desktop.resume_input();
+        assert!(input.encode(key).unwrap().is_some());
+    }
+
+    #[test]
+    fn static_listeners_are_explicit_and_reassemble_one_message_per_channel() {
+        use crate::StaticChannelName;
+        for bad in [
+            "", "12345678", "x\0y", "a\r", "🎞", "rdpdr", "RAIL", "ClipRdr", "drdynvc", "RDPSND",
+        ] {
+            assert!(StaticChannelName::new(bad).is_err());
+        }
+        let name = StaticChannelName::new("example").unwrap();
+        let base = session();
+        let mut config = base.config;
+        config.static_channels = vec![name, name];
+        assert!(config.validate().is_err());
+        config.static_channels.pop();
+        let mut info = base.info;
+        info.channels = vec![crate::Channel {
+            name: name.as_str().into(),
+            id: 1004,
+        }];
+        let mut session = Session::new(config, info).unwrap();
+        assert!(session.static_channel_open(name));
+        assert!(
+            session
+                .send_static_channel(StaticChannelName::new("other").unwrap(), vec![1])
+                .is_err()
+        );
+        let mut packets = session.send_static_channel(name, vec![7; 3201]).unwrap();
+        assert_eq!(packets.len(), 3);
+        for (i, event) in packets.iter_mut().enumerate() {
+            let Event::Send(bytes) = event else {
+                panic!("wire packet")
+            };
+            bytes[7] = 0x68;
+            bytes[8..10].copy_from_slice(&1u16.to_be_bytes()); // server initiator 1002
+            let events = session.process(bytes).unwrap();
+            if i < 2 {
+                assert!(events.is_empty());
+            } else {
+                assert_eq!(
+                    events,
+                    [Event::StaticChannel {
+                        name,
+                        data: vec![7; 3201]
+                    }]
+                );
+            }
+        }
     }
 
     #[test]
@@ -2556,6 +2792,25 @@ mod tests {
     }
 
     #[test]
+    fn extended_logon_reports_winlogon_even_without_reconnect() {
+        let mut session = session();
+        let mut data = 3u32.to_le_bytes().to_vec();
+        data.extend(18u16.to_le_bytes());
+        for n in [2u32, 8, 0xffff_fff8, 7] {
+            data.extend(n.to_le_bytes());
+        }
+        data.extend([0; 570]);
+        let events = session.process(&slow(38, &data)).unwrap();
+        assert_eq!(
+            events,
+            [Event::Logon(Some(crate::LogonNotification::Busy(7)))]
+        );
+        assert!(session.is_active());
+        data[10] = 7;
+        assert!(session.process(&slow(38, &data)).is_err());
+    }
+
+    #[test]
     fn long_logon_notification_preserves_the_finalization_sequence() {
         let mut session = session();
         session.state = State::Activating(ActivationFinalizer::new(&session.info));
@@ -2581,7 +2836,12 @@ mod tests {
             (38, &logon),
             (20, &[2, 0, 0, 0, 0, 0, 0, 0]),
         ] {
-            assert!(session.process(&slow(kind, payload)).unwrap().is_empty());
+            let events = session.process(&slow(kind, payload)).unwrap();
+            if kind == 38 {
+                assert_eq!(events, [Event::Logon(None)]);
+            } else {
+                assert!(events.is_empty());
+            }
             assert!(!session.is_active());
         }
         session.process(&slow(40, &[0; 8])).unwrap();

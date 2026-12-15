@@ -5,8 +5,8 @@ mod worker;
 
 pub(super) fn desktop_limits() -> rustrdp::Limits {
     rustrdp::Limits {
-        max_width: RdpConfig::MAX_DESKTOP_AXIS,
-        max_height: RdpConfig::MAX_DESKTOP_AXIS,
+        max_width: rustrdp::monitor::MAX_VIRTUAL_AXIS,
+        max_height: rustrdp::monitor::MAX_VIRTUAL_AXIS,
         max_bitmap_bytes: MAX_FRAME_PIXELS * 4,
         max_channel_message: crate::rdp::MAX_CLIPBOARD_CONTENT_BYTES + 8,
         ..rustrdp::Limits::default()
@@ -44,27 +44,52 @@ type Stream = Framed<TlsStream<NetworkStream>>;
 pub(super) enum Tunnel {
     Ssh(TunnelConnector),
     Vpn(crate::session::CstpRoute),
+    #[cfg(feature = "rdp-enterprise")]
     Gateway(Arc<gateway::Gateway>),
 }
 
 impl Tunnel {
-    fn configured(
+    async fn configured(
         config: &RdpConfig,
-        password: &Arc<Secret>,
+        _password: &Arc<Secret>,
+        independent: Option<Secret>,
         route: Option<Self>,
     ) -> Result<Option<Self>> {
         if config.gateway.is_none() {
+            if independent.is_some() {
+                return Err(RdpError::InvalidConfig);
+            }
             return Ok(route);
         }
-        if route.is_some() {
-            return Err(RdpError::InvalidConfig);
+        #[cfg(not(feature = "rdp-enterprise"))]
+        return Err(RdpError::EnterpriseRequired);
+        #[cfg(feature = "rdp-enterprise")]
+        {
+            if route.is_some() {
+                return Err(RdpError::InvalidConfig);
+            }
+            let mut independent = independent;
+            if independent.is_none()
+                && let Some(reference) = config.gateway_account.as_ref().and_then(|a| a.credential)
+            {
+                use crate::config::{CredentialStore, ProcessCredentialStore};
+                independent = Some(
+                    tokio::task::spawn_blocking(move || {
+                        ProcessCredentialStore::new().get(reference)
+                    })
+                    .await
+                    .map_err(|_| RdpError::GatewayPassword)?
+                    .map_err(|_| RdpError::GatewayPassword)?,
+                );
+            }
+            let gateway = gateway::Gateway::new(config, _password.clone(), independent)?;
+            Ok(Some(Self::Gateway(Arc::new(gateway))))
         }
-        let gateway = gateway::Gateway::new(config, password.clone())?;
-        Ok(Some(Self::Gateway(Arc::new(gateway))))
     }
 
     async fn open(&self, config: &RdpConfig) -> Result<NetworkStream> {
         match self {
+            #[cfg(feature = "rdp-enterprise")]
             Self::Gateway(gateway) => gateway.open(config).await,
             Self::Ssh(ssh) => ssh
                 .open(config.host.clone(), config.port)
@@ -197,15 +222,21 @@ pub(super) struct RedirectionState {
 
 pub(super) async fn run(
     config: RdpConfig,
-    password: Secret,
+    secrets: RdpSecrets,
     mut commands: commands::Receiver,
     events: &mpsc::Sender<RdpEvent>,
     frames: watch::Sender<Option<Arc<RdpFrame>>>,
     mut presented: watch::Receiver<Option<rustrdp::FrameToken>>,
     mut redirection: RedirectionState,
 ) -> Result<()> {
-    let password = Arc::new(password);
-    redirection.tunnel = Tunnel::configured(&config, &password, redirection.tunnel.take())?;
+    let password = Arc::new(secrets.desktop);
+    redirection.tunnel = Tunnel::configured(
+        &config,
+        &password,
+        secrets.gateway,
+        redirection.tunnel.take(),
+    )
+    .await?;
     let mut password = Some(password);
     let mut config = config;
     let mut handoff: Option<super::handoff::Handoff> = None;
@@ -219,7 +250,7 @@ pub(super) async fn run(
             }
         }
         let attempt = ConnectionAttempt {
-            reconnect: redirection.reconnect.take(),
+            reconnect: redirection.reconnect.clone(),
             config: config.clone(),
             password: if config.broker_targets.is_empty() {
                 password.take()
@@ -418,14 +449,20 @@ pub(super) async fn notify_rejection(
 
 pub(super) async fn probe(
     config: RdpConfig,
-    password: Secret,
+    secrets: RdpSecrets,
     events: &mpsc::Sender<RdpEvent>,
     tunnel: Option<Tunnel>,
 ) -> Result<()> {
-    let password = Arc::new(password);
-    let tunnel = Tunnel::configured(&config, &password, tunnel)?;
+    let password = Arc::new(secrets.desktop);
+    let tunnel = Tunnel::configured(&config, &password, secrets.gateway, tunnel).await?;
     let (mut framed, negotiation, public_key) =
         begin_trusted(&config, events, tunnel.as_ref()).await?;
+    #[cfg(feature = "rdp-enterprise")]
+    let mut config = config;
+    #[cfg(feature = "rdp-enterprise")]
+    if let NetworkStream::Gateway { policy, .. } = framed.get_ref().get_ref().0 {
+        gateway::apply_policy(&mut config, policy);
+    }
     timeout(
         Duration::from_secs(config.timeout_secs),
         nla(
@@ -434,6 +471,7 @@ pub(super) async fn probe(
             &config,
             &password,
             public_key,
+            tunnel.as_ref(),
         ),
     )
     .await
@@ -494,15 +532,11 @@ async fn begin(
     challenge: tls::Challenge,
     tunnel: Option<&Tunnel>,
 ) -> Result<(Stream, NegotiationResponse, Vec<u8>)> {
-    begin_with_request(
-        config,
-        pin,
-        challenge,
-        &rustrdp::connection::negotiation_request(),
-        false,
-        tunnel,
-    )
-    .await
+    let request = config
+        .security
+        .negotiation()
+        .request(config.load_balance_info.as_deref().map(str::as_bytes))?;
+    begin_with_request(config, pin, challenge, &request, false, tunnel).await
 }
 
 async fn begin_with_request(
@@ -554,6 +588,10 @@ async fn begin_with_request(
     let mut framed = Framed::new(socket);
     framed.set_stage(ConnectionStage::Negotiation);
     let response = connection_step(deadline, ConnectionStage::Negotiation, async {
+        #[cfg(feature = "rdp-enterprise")]
+        if !redirected && let Some(preconnection) = config.session.preconnection()? {
+            framed.write(&preconnection).await?;
+        }
         framed.write(request).await?;
         framed.read_pdu().await
     })
@@ -561,7 +599,7 @@ async fn begin_with_request(
     let negotiation = if redirected {
         rustrdp::connection::parse_redirection_negotiation_response(&response)?
     } else {
-        rustrdp::connection::parse_negotiation_response_details(&response)?
+        config.security.negotiation().response(&response)?
     };
     let name = rustls::pki_types::ServerName::try_from(config.host.clone())
         .map_err(|_| RdpError::InvalidConfig)?;
@@ -611,35 +649,65 @@ async fn nla(
     config: &RdpConfig,
     password: &Secret,
     key: Vec<u8>,
+    _tunnel: Option<&Tunnel>,
 ) -> Result<()> {
-    use sspi::{
-        credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest},
-        generator::GeneratorState,
+    use sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest};
+    if protocol == SecurityProtocol::Tls {
+        if config.security.uses_nla() {
+            return Err(RdpError::Protocol("missing CredSSP"));
+        }
+        return Ok(());
+    }
+    let password_identity = || -> Result<sspi::Credentials> {
+        Ok(sspi::AuthIdentity {
+            username: sspi::Username::new(&config.username, config.domain.as_deref())
+                .map_err(sspi::Error::from)?,
+            password: password.expose().to_owned().into(),
+        }
+        .into())
     };
-    let identity = sspi::AuthIdentity {
-        username: sspi::Username::new(&config.username, config.domain.as_deref())
-            .map_err(sspi::Error::from)?,
-        password: password.expose().to_owned().into(),
+    #[cfg(feature = "rdp-enterprise")]
+    let (identity, _reader) = if config.security.card_logon() {
+        let (identity, reader) = card::credential(config, password).await?;
+        (identity, Some(reader))
+    } else {
+        (password_identity()?, None)
+    };
+    #[cfg(not(feature = "rdp-enterprise"))]
+    let identity = password_identity()?;
+    let mode = ClientMode::Ntlm(sspi::ntlm::NtlmConfig::default());
+    #[cfg(feature = "rdp-enterprise")]
+    let (kdc, mode) = if config.security.kerberos() {
+        let url = config.security.kdc_url().ok_or(RdpError::InvalidConfig)?;
+        (
+            Some(kdc::Kdc::new(url.clone(), _tunnel)),
+            ClientMode::Negotiate(kdc::kerberos_config(url)),
+        )
+    } else {
+        (None, mode)
     };
     let mut client = CredSspClient::new(
         key,
-        identity.into(),
-        CredSspMode::WithCredentials,
-        ClientMode::Ntlm(sspi::ntlm::NtlmConfig::default()),
+        identity,
+        if cfg!(feature = "rdp-enterprise") && config.security.restricted_admin {
+            CredSspMode::CredentialLess
+        } else {
+            CredSspMode::WithCredentials
+        },
+        mode,
         format!("TERMSRV/{}", config.host),
     )?;
     let mut request = TsRequest::default();
     loop {
-        let result = {
-            let mut generator = client.process(request);
-            match generator.start() {
-                GeneratorState::Completed(result) => result?,
-                // NTLM has no outbound KDC/HTTP request. Never follow server-provided endpoints.
-                GeneratorState::Suspended(_) => {
-                    return Err(RdpError::Unsupported("CredSSP outbound request"));
-                }
+        #[cfg(not(feature = "rdp-enterprise"))]
+        let result = match client.process(request).start() {
+            sspi::generator::GeneratorState::Completed(result) => result?,
+            sspi::generator::GeneratorState::Suspended(_) => {
+                return Err(RdpError::Unsupported("CredSSP outbound request"));
             }
         };
+        #[cfg(feature = "rdp-enterprise")]
+        let result = kdc::Kdc::resolve(kdc.as_ref(), client.process(request)).await?;
         let (reply, finished) = match result {
             ClientState::ReplyNeeded(reply) => (reply, false),
             ClientState::FinalMessage(reply) => (reply, true),
@@ -775,9 +843,16 @@ pub(super) fn input(command: RdpCommand) -> rustrdp::Result<Input> {
         },
         RdpCommand::ReleaseAll => Input::ReleaseAll,
         RdpCommand::PasteRemote(shortcut) => shortcut.input(),
+        #[cfg(feature = "rdp-enterprise")]
+        RdpCommand::RequestInteraction(_) => {
+            return Err(rustrdp::Error::Invalid(
+                "interaction request is a channel command",
+            ));
+        }
         RdpCommand::AwaitKeyboardSnapshot(_)
         | RdpCommand::Touch { .. }
         | RdpCommand::Pen { .. }
+        | RdpCommand::RefreshDesktop
         | RdpCommand::Resize { .. }
         | RdpCommand::SetDesktopLayout(_)
         | RdpCommand::SetMonitorLayout(_)
@@ -1047,6 +1122,53 @@ mod tests {
             queued.command,
             RdpCommand::Key { scancode: 8, .. }
         ));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rdp-enterprise")]
+    async fn session_selection_is_only_sent_to_the_original_host_before_x224() {
+        use tokio::io::AsyncReadExt;
+        for redirected in [false, true] {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if !redirected {
+                    let mut pre = [0; 32];
+                    socket.read_exact(&mut pre).await.unwrap();
+                    assert_eq!(
+                        pre,
+                        [
+                            32, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 84, 0, 101, 0,
+                            115, 0, 116, 0, 86, 0, 77, 0, 0, 0
+                        ]
+                    );
+                }
+                let mut x224 = [0; 19];
+                socket.read_exact(&mut x224).await.unwrap();
+                assert_eq!(x224.as_slice(), rustrdp::connection::negotiation_request());
+            });
+            let mut config = RdpConfig {
+                host: address.ip().to_string(),
+                port: address.port(),
+                timeout_secs: 2,
+                ..Default::default()
+            };
+            config.session.preconnection_blob = Some("TestVM".into());
+            let request = rustrdp::connection::negotiation_request();
+            let _ = begin_with_request(
+                &config,
+                None,
+                Arc::new(Mutex::new(None)),
+                &request,
+                redirected,
+                None,
+            )
+            .await;
+            peer.await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -226,14 +226,32 @@ fn invalid_lengths_sequence_and_unbounded_retries_are_rejected() {
 }
 
 #[test]
+fn new_cal_request_can_encode_a_chinese_username_and_computer_name() {
+    let mut config = config();
+    config.username = "用户".into();
+    config.client_name = "桌面".into();
+    let mut client = LicenseClient::new(&config, identity(), entropy(), None).unwrap();
+    let reply = client.process(&request()).unwrap().into_reply();
+    assert!(
+        reply
+            .ends_with(b"\x0f\x00\x05\x00\xd3\xc3\xbb\xa7\x00\x10\x00\x05\x00\xd7\xc0\xc3\xe6\x00")
+    );
+}
+
+#[test]
 fn non_ansi_usernames_are_never_silently_corrupted() {
     let mut config = config();
     config.username = "user\u{100}".into();
     let mut client = LicenseClient::new(&config, identity(), entropy(), None).unwrap();
     assert_eq!(
         client.process(&request()).unwrap_err(),
-        Error::Unsupported("licensing identity outside ISO-8859-1")
+        Error::Unsupported("licensing identity outside configured code page")
     );
+    config.license_code_page = Some(65001);
+    let mut utf8 = LicenseClient::new(&config, identity(), entropy(), None).unwrap();
+    let reply = utf8.process(&request()).unwrap().into_reply();
+    assert!(reply.windows(7).any(|w| w == b"user\xc4\x80\x00"));
+    config.license_code_page = Some(1252);
     // Reusing an existing CAL needs no ANSI username field.
     let mut client = LicenseClient::new(&config, identity(), entropy(), Some(cached())).unwrap();
     assert_eq!(client.process(&request()).unwrap().into_reply()[4], 0x12);

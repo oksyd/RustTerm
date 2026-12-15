@@ -57,6 +57,14 @@ fn main() {
     .expect("Windows application icon resource compilation failed");
 }
 
+fn write_generated(name: &str, contents: String) -> Result<()> {
+    let path = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?).join(name);
+    if !fs::read(&path).is_ok_and(|existing| existing == contents.as_bytes()) {
+        fs::write(path, contents)?;
+    }
+    Ok(())
+}
+
 fn release_layout() -> Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -87,14 +95,13 @@ fn release_layout() -> Result<()> {
             return Err(format!("invalid or duplicate release filename: {name}").into());
         }
     }
-    fs::write(
-        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("windows_release.rs"),
+    write_generated(
+        "windows_release.rs",
         format!(
             "pub(super) const BINARY: &str = {:?};\npub(super) const MANIFEST: &str = {:?};\npub(super) const FILES: &[&str] = &{files:?};\n",
             layout.binary, layout.manifest,
         ),
-    )?;
-    Ok(())
+    )
 }
 
 fn build() -> Result<()> {
@@ -140,7 +147,11 @@ fn build() -> Result<()> {
     let source = root.join("src");
     println!("cargo:rerun-if-changed={}", source.display());
     for path in files_with_extension(&source, "rs")? {
-        let tokens: TokenStream = fs::read_to_string(&path)?
+        let text = fs::read_to_string(&path)?;
+        if !may_translate(&text) {
+            continue;
+        }
+        let tokens: TokenStream = text
             .parse()
             .map_err(|error| format!("{}: {error}", path.display()))?;
         validate_calls(tokens, &path, baseline, &constants)?;
@@ -198,11 +209,7 @@ fn build() -> Result<()> {
         writeln!(generated, "pub const {constant}: &str = {id:?};")?;
     }
     generated.push_str("}\n");
-    fs::write(
-        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("i18n_catalogs.rs"),
-        generated,
-    )?;
-    Ok(())
+    write_generated("i18n_catalogs.rs", generated)
 }
 
 // Keep referenced messages, including their attributes, available to Fluent when
@@ -460,6 +467,18 @@ fn compare_catalogs(baseline: &Catalog, translated: &Catalog) -> Result<()> {
     Ok(())
 }
 
+const TRANSLATE: &str = "tr";
+const FORMAT: &str = "trf";
+const MESSAGE: &str = "msg";
+
+fn may_translate(source: &str) -> bool {
+    // Only rule out files without a candidate identifier. Comments, strings and
+    // whitespace between an identifier and its arguments are handled by the parser.
+    source
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|name| matches!(name, TRANSLATE | FORMAT | MESSAGE))
+}
+
 fn validate_calls(
     tokens: TokenStream,
     path: &Path,
@@ -469,14 +488,15 @@ fn validate_calls(
     let tokens: Vec<_> = tokens.into_iter().collect();
     for (index, token) in tokens.iter().enumerate() {
         if let TokenTree::Ident(name) = token {
-            let name = name.to_string();
-            let arguments = match (name.as_str(), tokens.get(index + 1), tokens.get(index + 2)) {
-                ("tr", Some(TokenTree::Group(arguments)), _) => Some((arguments, false)),
-                (
-                    "trf" | "msg",
-                    Some(TokenTree::Punct(mark)),
-                    Some(TokenTree::Group(arguments)),
-                ) if mark.as_char() == '!' => Some((arguments, true)),
+            let arguments = match (tokens.get(index + 1), tokens.get(index + 2)) {
+                (Some(TokenTree::Group(arguments)), _) if name == TRANSLATE => {
+                    Some((arguments, false))
+                }
+                (Some(TokenTree::Punct(mark)), Some(TokenTree::Group(arguments)))
+                    if mark.as_char() == '!' && (name == FORMAT || name == MESSAGE) =>
+                {
+                    Some((arguments, true))
+                }
                 _ => None,
             };
             if let Some((arguments, formatted)) = arguments {

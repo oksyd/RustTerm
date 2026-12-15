@@ -212,13 +212,13 @@ impl Workspace {
                     .child(div().text_color(rgb(ui::colors().muted)).child(format!("{}: {path}", tr(i18n_key::WORKSPACE_GROUP_PARENT))))
                     .child(fields.rows()).into_any_element(), Some(tr(i18n_key::COMMON_SAVE)))
             },
-            Modal::Auth { profile, reconnect, secret, sentinel_secret, auto_connect, remember, tunnel, .. } => {
+            Modal::Auth { profile, reconnect, secret, secondary_secret, auto_connect, remember, tunnel, .. } => {
                 let name = reconnect.map(|target| self.session_names.name(target.pane(), &profile.name));
                 connection_title = rustterm::trf!(i18n_key::WORKSPACE_AUTH_CONNECT_TO, name = name.as_deref().unwrap_or(&profile.name));
                 let body = if *auto_connect {
                     div().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS)).into_any_element()
                 } else {
-                    self.credential_fields(profile, secret, sentinel_secret.as_ref(), *remember, tunnel.as_deref(), cx)
+                    self.credential_fields(profile, secret, secondary_secret.as_ref(), *remember, tunnel.as_deref(), cx)
                 };
                 (connection_title.as_str(), body, (!auto_connect).then(|| tr(i18n_key::COMMON_CONNECT)))
             }

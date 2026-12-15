@@ -1,68 +1,31 @@
 //! HTTPS RD Gateway endpoint and RDS session-host trust boundaries.
+use super::endpoints::{endpoint, validate_broker_target};
 use super::{RdpConfig, RdpError, Result, Secret};
 use crate::session::stream::NetworkStream;
 use rustrdp::gateway::Policy;
-use std::{
-    net::{IpAddr, Ipv6Addr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 mod auth;
 mod transport;
 #[cfg(test)]
 mod transport_tests;
 
-pub(crate) fn validate_broker_target(value: &str) -> bool {
-    value.parse::<IpAddr>().is_ok()
-        || (value.len() <= 253
-            && value.bytes().any(|byte| byte.is_ascii_alphabetic())
-            && value.split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            }))
-}
-
-pub(crate) fn validate_gateway(value: &str) -> bool {
-    endpoint(value).is_some()
-}
-
-fn endpoint(value: &str) -> Option<&str> {
-    let authority = value.trim_prefix("https://").trim_suffix('/');
-    let port = if let Some(ip) = authority.strip_prefix('[') {
-        let (host, tail) = ip.split_once(']')?;
-        host.parse::<Ipv6Addr>().ok()?;
-        tail
-    } else {
-        let (host, tail) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-        if !validate_broker_target(host) {
-            return None;
-        }
-        tail
-    };
-    if !port.is_empty() {
-        let digits = port.strip_prefix(':')?;
-        if !digits.bytes().all(|c| c.is_ascii_digit()) || digits.parse::<u16>().ok()? == 0 {
-            return None;
-        }
-    }
-    Some(authority)
-}
-
 /// Gateway identity is tied to the saved profile, never to a broker's
 /// temporary desktop identity or delegated RDSTLS password token.
+#[derive(Clone)]
 pub(super) struct Gateway {
     endpoint: String,
     account: String,
     password: Arc<Secret>,
+    kerberos: Option<url::Url>,
 }
 
 impl Gateway {
-    pub fn new(config: &RdpConfig, password: Arc<Secret>) -> Result<Self> {
+    pub fn new(
+        config: &RdpConfig,
+        desktop: Arc<Secret>,
+        independent: Option<Secret>,
+    ) -> Result<Self> {
         if config.vpn.is_some()
             || config.ssh_profile.is_some()
             || !validate_broker_target(&config.host)
@@ -74,10 +37,25 @@ impl Gateway {
             .as_deref()
             .and_then(endpoint)
             .ok_or(RdpError::InvalidConfig)?;
-        let account = sspi::Username::new(&config.username, config.domain.as_deref())
-            .map_err(|_| RdpError::InvalidConfig)?;
+        let (account, password) = match (&config.gateway_account, independent) {
+            (None, None) if !config.security.card_logon() => (
+                sspi::Username::new(&config.username, config.domain.as_deref()),
+                desktop,
+            ),
+            (Some(account), Some(password)) if !password.expose().is_empty() => (
+                sspi::Username::new(&account.username, None),
+                Arc::new(password),
+            ),
+            _ => return Err(RdpError::GatewayPassword),
+        };
+        let account = account.map_err(|_| RdpError::InvalidConfig)?;
         Ok(Self {
             endpoint: endpoint.to_owned(),
+            kerberos: if config.security.gateway_mode == crate::config::RdpGatewayMode::Kerberos {
+                Some(config.security.kdc_url().ok_or(RdpError::InvalidConfig)?)
+            } else {
+                None
+            },
             account: account.inner().to_owned(),
             password,
         })
@@ -105,21 +83,27 @@ pub(super) fn apply_policy(config: &mut RdpConfig, policy: &Policy) -> Restricti
     }
     if all || flags & 2 != 0 {
         config.printer = false;
+        config.printer_queues.clear();
     }
     if all || flags & 4 != 0 {
-        config.serial_port = None;
+        config.serial_ports.clear();
+        config.parallel_ports.clear();
     }
     if all || flags & 8 != 0 {
         config.clipboard = false;
         config.clipboard_files = false;
     }
     if all || flags & 16 != 0 {
-        config.usb_device = None;
+        config.portable = false;
+        config.portable_devices.clear();
+        config.usb_devices.clear();
         config.camera = false;
+        config.camera_devices.clear();
     }
     if all {
         config.smart_card = false;
         config.webauthn = false;
+        config.location = false;
         config.audio_input = false;
     }
     let idle_timeout = policy
@@ -134,6 +118,33 @@ pub(super) fn apply_policy(config: &mut RdpConfig, policy: &Policy) -> Restricti
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gateway_never_reuses_the_desktop_password_for_an_independent_account() {
+        use crate::config::RdpGatewayAccount;
+        let mut c = RdpConfig {
+            host: "desktop.example.org".into(),
+            username: "desk".into(),
+            gateway: Some("gateway.example.org".into()),
+            gateway_account: Some(Box::new(RdpGatewayAccount {
+                username: r"EDGE\gate".into(),
+                credential: None,
+            })),
+            ..Default::default()
+        };
+        let target = Arc::new(Secret::new("desktop".into()));
+        assert!(Gateway::new(&c, target.clone(), None).is_err());
+        let gateway =
+            Gateway::new(&c, target.clone(), Some(Secret::new("gateway".into()))).unwrap();
+        assert_eq!(gateway.account, r"EDGE\gate");
+        assert_eq!(gateway.password.expose(), "gateway");
+        c.gateway_account = None;
+        assert!(Gateway::new(&c, target.clone(), Some(Secret::new("other".into()))).is_err());
+        assert_eq!(
+            Gateway::new(&c, target, None).unwrap().password.expose(),
+            "desktop"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -147,13 +158,18 @@ mod tests {
             printer: true,
             smart_card: true,
             webauthn: true,
-            usb_device: Some("1234:abcd".into()),
-            serial_port: Some("COM1".into()),
+            location: true,
+            portable: true,
+            portable_devices: vec!["aa".repeat(32)],
+            usb_devices: vec!["1234:abcd".into()],
+            serial_ports: vec!["COM1".into()],
+            parallel_ports: vec!["LPT2".into()],
             clipboard: true,
             clipboard_files: true,
             ..Default::default()
         };
-        let gateway = Gateway::new(&config, Arc::new(Secret::new("temporary".into()))).unwrap();
+        let gateway =
+            Gateway::new(&config, Arc::new(Secret::new("temporary".into())), None).unwrap();
         assert_eq!(gateway.endpoint, "gateway.example:4443");
         assert_eq!(gateway.account, "DOMAIN\\user");
         let policy = Policy {
@@ -163,7 +179,8 @@ mod tests {
         let restrictions = apply_policy(&mut config, &policy);
         assert!(!restrictions.live_drives && !config.clipboard_files);
         assert!(config.clipboard && config.printer);
-        assert!(!config.camera && config.usb_device.is_none());
+        assert!(!config.camera && config.usb_devices.is_empty());
+        assert!(!config.portable && config.portable_devices.is_empty());
         let policy = Policy {
             redirection_flags: Some(0x40000000),
             idle_timeout_minutes: Some(2),
@@ -173,59 +190,13 @@ mod tests {
             restrictions.idle_timeout,
             Some(std::time::Duration::from_secs(120))
         );
-        assert!(!config.clipboard && !config.printer && !config.smart_card && !config.webauthn);
-        assert!(config.serial_port.is_none());
-    }
-
-    #[test]
-    fn gateway_endpoints_reject_credentials_paths_and_ambiguous_authorities() {
-        for valid in [
-            "gateway",
-            "gw.example:8443",
-            "https://gw.example/",
-            "192.0.2.44",
-            "[2001:db8::1]:443",
-        ] {
-            assert!(validate_gateway(valid), "{valid}");
-        }
-        for invalid in [
-            "",
-            "https://",
-            "http://gw",
-            "gw:",
-            "gw:0",
-            "gw:65536",
-            "gw:abc",
-            "gw:443:22",
-            "bad name",
-            "gw\\server",
-            "gw?x",
-            "user:pwd@gw",
-            "gw/a",
-            "[gw]",
-            "[::1]more",
-            "gw\r\n",
-        ] {
-            assert!(!validate_gateway(invalid), "{invalid}");
-        }
-        for valid in ["server-1.example", "192.0.2.1", "2001:db8::1"] {
-            assert!(validate_broker_target(valid), "{valid}");
-        }
-        for invalid in [
-            "*.example",
-            ".example",
-            "host..org",
-            "host:3389",
-            "host.",
-            "https://host/",
-            "-abc",
-            "abc-",
-            "user@domain",
-            "127.1",
-            "001.2.3.4",
-            "host\0",
-        ] {
-            assert!(!validate_broker_target(invalid), "{invalid}");
-        }
+        assert!(
+            !config.location
+                && !config.clipboard
+                && !config.printer
+                && !config.smart_card
+                && !config.webauthn
+        );
+        assert!(config.serial_ports.is_empty() && config.parallel_ports.is_empty());
     }
 }

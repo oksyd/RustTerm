@@ -2,21 +2,23 @@
 //!
 //! Layouts and state transitions follow [MS-RDPBCGR] sections 2.2.1 and 3.2.5.3:
 //! <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/5073f4ed-1e93-45e1-b039-6e30c385867c>.
-//! The caller verifies TLS and completes CredSSP (or RDSTLS for a trusted handoff)
-//! before calling [`Connector::start`].
+//! For enhanced security the caller verifies TLS and completes any selected
+//! CredSSP or RDSTLS exchange before calling [`Connector::start`].
 //! No password is accepted, retained or retransmitted by this protocol engine.
 
 mod activation;
+#[cfg(feature = "enterprise")]
+mod broker;
 mod gcc;
 #[cfg(feature = "licensing")]
 pub mod licensing;
 mod message_channel;
 mod redirection;
 
+#[cfg(feature = "enterprise")]
+pub use broker::{BrokerRedirection, broker_request};
 pub(crate) use redirection::payload as redirection_payload;
-pub use redirection::{
-    BrokerRedirection, broker_request, parse_redirection_negotiation_response, redirection_request,
-};
+pub use redirection::{parse_redirection_negotiation_response, redirection_request};
 
 pub(crate) use activation::{ActivationFinalizer, reactivate};
 pub(crate) use message_channel::{Message, MessageChannel};
@@ -27,16 +29,69 @@ use crate::{
     wire::{self, Reader},
 };
 
-/// Security mode to authenticate on the TLS transport before starting RDP.
+/// Negotiated security layer for this RDP connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SecurityProtocol {
+    /// TLS with interactive logon on the remote desktop, explicitly selected.
+    Tls = 1,
     /// TLS with CredSSP authentication.
     Hybrid = 2,
     /// TLS/CredSSP followed by an Early User Authorization Result.
     HybridEx = 8,
     /// TLS with a server-issued RDSTLS handoff token, after a trusted redirection.
     RdsTls = 4,
+}
+
+/// Security policy used for both halves of an X.224 exchange. Every policy
+/// rejects protocols it did not request, including server-initiated downgrades.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NegotiationMode {
+    /// Require CredSSP.
+    #[default]
+    Nla,
+    /// Require a positive capability response before using empty TSPasswordCreds.
+    #[cfg(feature = "enterprise")]
+    RestrictedAdmin,
+    /// Require TLS, leaving authentication to the desktop logon screen.
+    TlsOnly,
+    /// A trusted handoff with a server-supplied routing and authentication token.
+    RdsTls,
+}
+
+impl NegotiationMode {
+    /// Encode MS-RDPBCGR 2.2.1.1. Routing information precedes TLS.
+    pub fn request(self, route: Option<&[u8]>) -> Result<Vec<u8>> {
+        let mut packet = vec![3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0];
+        if let Some(token) = route {
+            let token = token.trim_suffix(b"\r\n");
+            if token.is_empty() || token.len() > 239 || token.iter().any(u8::is_ascii_control) {
+                return Err(Error::Invalid("redirection routing token"));
+            }
+            let length = 21 + token.len();
+            packet[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+            packet[4] = (length - 5) as u8;
+            packet.extend_from_slice(token);
+            packet.extend_from_slice(b"\r\n");
+        } else if self == Self::RdsTls {
+            return Err(Error::Invalid("missing RDSTLS routing token"));
+        }
+        let (protocols, flags) = match self {
+            Self::Nla => (gcc::REQUESTED_PROTOCOLS, 0),
+            #[cfg(feature = "enterprise")]
+            Self::RestrictedAdmin => (gcc::REQUESTED_PROTOCOLS, 1),
+            Self::TlsOnly => (SecurityProtocol::Tls as u32, 0),
+            Self::RdsTls => (SecurityProtocol::RdsTls as u32, 0),
+        };
+        packet.extend_from_slice(&[1, flags, 8, 0]);
+        packet.extend_from_slice(&protocols.to_le_bytes());
+        Ok(packet)
+    }
+
+    /// Validate a complete Connection Confirm against this exact request policy.
+    pub fn response(self, packet: &[u8]) -> Result<NegotiationResponse> {
+        negotiation_response(packet, self)
+    }
 }
 
 /// Server capabilities selected by the X.224 negotiation response.
@@ -46,6 +101,35 @@ pub struct NegotiationResponse {
     pub protocol: SecurityProtocol,
     /// Whether initial monitor layout and extended monitor attributes may be sent.
     pub extended_client_data_supported: bool,
+}
+
+/// Select the server-side process before X.224 using MS-RDPEPS 2.2.1.
+/// None encodes version 1. A string selects version 2 and is NUL terminated
+/// for VM selection. The packet precedes TLS, so it must not contain secrets.
+#[cfg(feature = "enterprise")]
+pub fn preconnection_pdu(id: u32, selector: Option<&str>) -> Result<Vec<u8>> {
+    let mut packet = vec![0; 16];
+    packet[8] = if selector.is_some() { 2 } else { 1 };
+    packet[12..].copy_from_slice(&id.to_le_bytes());
+    if let Some(selector) = selector {
+        if selector.contains('\0') {
+            return Err(Error::Invalid("preconnection selector"));
+        }
+        let count = selector.encode_utf16().count() + usize::from(!selector.is_empty());
+        let count = u16::try_from(count).map_err(|_| Error::Limit("preconnection selector"))?;
+        packet.extend_from_slice(&count.to_le_bytes());
+        if count != 0 {
+            packet.extend(
+                selector
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes),
+            );
+        }
+    }
+    let length = packet.len() as u32;
+    packet[..4].copy_from_slice(&length.to_le_bytes());
+    Ok(packet)
 }
 
 /// X.224 connection request advertising only TLS with CredSSP authentication.
@@ -64,10 +148,10 @@ pub fn parse_negotiation_response(packet: &[u8]) -> Result<SecurityProtocol> {
 /// Validate negotiation and retain display capability flags for
 /// [`Connector::from_negotiation`].
 pub fn parse_negotiation_response_details(packet: &[u8]) -> Result<NegotiationResponse> {
-    negotiation_response(packet, false)
+    NegotiationMode::Nla.response(packet)
 }
 
-fn negotiation_response(packet: &[u8], redirected: bool) -> Result<NegotiationResponse> {
+fn negotiation_response(packet: &[u8], mode: NegotiationMode) -> Result<NegotiationResponse> {
     let mut reader = Reader::new(packet);
     if reader.u8()? != 3 || reader.u8()? != 0 || usize::from(reader.u16_be()?) != packet.len() {
         return Err(Error::Invalid("negotiation TPKT header"));
@@ -89,7 +173,16 @@ fn negotiation_response(packet: &[u8], redirected: bool) -> Result<NegotiationRe
     }
     let value = reader.u32_le()?;
     reader.finish()?;
+    let redirected = mode == NegotiationMode::RdsTls;
+    #[cfg(feature = "enterprise")]
+    if kind == 2 && mode == NegotiationMode::RestrictedAdmin && flags & 8 == 0 {
+        return Err(Error::Unsupported("restricted admin mode"));
+    }
     let protocol = match (kind, value) {
+        (2, 1) if mode == NegotiationMode::TlsOnly => SecurityProtocol::Tls,
+        (2, _) if mode == NegotiationMode::TlsOnly => {
+            return Err(Error::Unsupported("server did not select TLS"));
+        }
         (2, 2) if !redirected => SecurityProtocol::Hybrid,
         (2, 8) if !redirected => SecurityProtocol::HybridEx,
         (2, 4) if redirected => SecurityProtocol::RdsTls,
@@ -195,7 +288,9 @@ impl Connector {
     /// when reconnecting in response to an authenticated Server Redirection PDU.
     #[must_use]
     pub fn with_server_redirection(mut self, session_id: Option<u32>) -> Self {
-        self.cluster = Some(gcc::Cluster { session_id });
+        self.cluster = Some(gcc::Cluster {
+            session_id: session_id.or(self.config.desktop.admin.then_some(0)),
+        });
         self
     }
 
@@ -282,14 +377,19 @@ impl Connector {
             surface_commands: 0,
             nscodec: false,
             frame_acknowledgements: false,
+            refresh_rect_supported: false,
+            rail_support: 0,
             suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
         };
+        let cluster = config.desktop.admin.then_some(gcc::Cluster {
+            session_id: Some(0),
+        });
         Ok(Self {
             config,
             protocol: negotiation.protocol,
-            cluster: None,
+            cluster,
             pointer_composition: true,
             #[cfg(feature = "auto-reconnect")]
             reconnect: None,
@@ -387,8 +487,8 @@ impl Connector {
         Ok(())
     }
 
-    /// Start after authenticated TLS/CredSSP, including the HYBRID_EX early
-    /// authorization result when that protocol was selected.
+    /// Start after negotiation and any external security exchange, including
+    /// the HYBRID_EX early authorization result when selected.
     pub fn start(&mut self) -> Result<Vec<u8>> {
         let state = std::mem::replace(&mut self.state, State::Failed);
         if !matches!(state, State::Ready) {
@@ -753,24 +853,31 @@ fn client_info(
     let domain = utf16z(&config.domain);
     let username = utf16z(&config.username);
     let mut body = vec![0x40, 0, 0, 0]; // SEC_INFO_PKT, Basic Security Header
-    body.extend_from_slice(&0u32.to_le_bytes()); // language follows the server account
+    body.extend_from_slice(&u32::from(config.desktop.keyboard.language).to_le_bytes());
     // Mouse, Unicode, maximized shell and Windows keys;
-    // Disable unused video redirection and request encrypted traffic.
+    // Request encrypted traffic.
     // INFO_AUTOLOGON is intentionally absent: CredSSP already delegated credentials.
     let mut flags: u32 = 0x0000_0001
         | 0x0000_0002
         | 0x0000_0010
         | 0x0000_0020
+        | 0x0000_0040 // INFO_LOGONNOTIFY
+        | 0x0001_0000 // INFO_LOGONERRORS
         | 0x0000_0100
         | 0x0000_4000
-        | 0x0002_0000
-        | 0x0040_0000;
-    if !config.audio_output {
-        flags |= 0x0008_0000; // INFO_NOAUDIOPLAYBACK
-    }
+        | 0x0002_0000;
+    flags |= 0x0040_0000; // INFO_VIDEO_DISABLE (TSMF only)
+    flags |= match config.audio_output {
+        crate::AudioOutput::Off => 0x0008_0000, // INFO_NOAUDIOPLAYBACK
+        crate::AudioOutput::Server => 0x0000_2000, // INFO_REMOTECONSOLEAUDIO
+        crate::AudioOutput::Client => 0,
+    };
     if config.remote_app.is_some() {
-        flags |= 0x0000_8000;
-    } // INFO_RAIL
+        flags |= 0x0000_8000; // INFO_RAIL
+        if config.graphics_pipeline {
+            flags |= 0x0200_0000;
+        } // INFO_HIDEF_RAIL_SUPPORTED
+    }
     if config.audio_input {
         flags |= 0x0020_0000; // INFO_AUDIOCAPTURE (MS-RDPEAI)
     }
@@ -780,10 +887,16 @@ fn client_info(
     body.extend_from_slice(&flags.to_le_bytes());
     body.extend_from_slice(&((domain.len() - 2) as u16).to_le_bytes());
     body.extend_from_slice(&((username.len() - 2) as u16).to_le_bytes());
-    body.extend_from_slice(&[0; 6]); // password, alternate shell, working directory lengths
+    let shell = utf16z(&config.desktop.alternate_shell);
+    let directory = utf16z(&config.desktop.working_directory);
+    body.extend_from_slice(&[0; 2]); // no clear-text password
+    body.extend_from_slice(&((shell.len() - 2) as u16).to_le_bytes());
+    body.extend_from_slice(&((directory.len() - 2) as u16).to_le_bytes());
     body.extend_from_slice(&domain);
     body.extend_from_slice(&username);
-    body.extend_from_slice(&[0; 6]); // three mandatory empty Unicode strings
+    body.extend_from_slice(&[0; 2]);
+    body.extend_from_slice(&shell);
+    body.extend_from_slice(&directory);
 
     // The protocol engine does not know the caller's local socket/path. The
     // unspecified IPv4 address conveys that without leaking local metadata.
@@ -801,7 +914,7 @@ fn client_info(
     body.extend_from_slice(&0u32.to_le_bytes()); // clientSessionId (ignored)
     // Font smoothing is independent of bitmap compression and color quality.
     // Omitting this opt-in can leave Windows text without ClearType rendering.
-    body.extend_from_slice(&0x0000_0080u32.to_le_bytes()); // PERF_ENABLE_FONT_SMOOTHING
+    body.extend_from_slice(&config.desktop.performance_flags().to_le_bytes());
     if let Some(cookie) = cookie {
         body.extend_from_slice(&28u16.to_le_bytes());
         body.extend_from_slice(cookie);
@@ -847,6 +960,28 @@ fn valid_client_license(packet: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    #[cfg(feature = "enterprise")]
+    fn session_selection_matches_both_ms_rdpeps_section_4_examples() {
+        assert_eq!(
+            super::preconnection_pdu(0xeec699eb, None).unwrap(),
+            [16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 235, 153, 198, 238]
+        );
+        assert_eq!(
+            super::preconnection_pdu(0, Some("TestVM")).unwrap(),
+            [
+                32, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 84, 0, 101, 0, 115, 0, 116,
+                0, 86, 0, 77, 0, 0, 0
+            ]
+        );
+        assert_eq!(
+            super::preconnection_pdu(5, Some("🖥")).unwrap()[16..18],
+            [3, 0]
+        );
+        assert_eq!(super::preconnection_pdu(5, Some("")).unwrap().len(), 18);
+        assert!(super::preconnection_pdu(0, Some("vm\0other")).is_err());
+        assert!(super::preconnection_pdu(0, Some(&"x".repeat(65535))).is_err());
+    }
     use super::*;
 
     fn hex(value: &str) -> Vec<u8> {
@@ -1153,6 +1288,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tls_only_and_nla_request_only_the_selected_protocols() {
+        use NegotiationMode::*;
+        for route in [None, Some(b"tsv://collection".as_slice())] {
+            let packet = Nla.request(route).unwrap();
+            assert_eq!(packet.len(), usize::from(packet[4]) + 5);
+            assert!(packet.ends_with(&[1, 0, 8, 0, 10, 0, 0, 0]));
+            assert!(
+                TlsOnly
+                    .request(route)
+                    .unwrap()
+                    .ends_with(&[1, 0, 8, 0, 1, 0, 0, 0])
+            );
+        }
+        let mut confirm = hex("03 00 00 13 0e d0 00 00 00 00 00 02 01 08 00 08 00 00 00");
+        assert!(TlsOnly.response(&confirm).is_err());
+        confirm[15] = 1;
+        assert_eq!(
+            TlsOnly.response(&confirm).unwrap().protocol,
+            SecurityProtocol::Tls
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn restricted_admin_requires_an_explicit_capability_with_and_without_broker() {
+        use NegotiationMode::*;
+        for route in [None, Some(b"tsv://collection".as_slice())] {
+            let packet = RestrictedAdmin.request(route).unwrap();
+            assert!(packet.ends_with(&[1, 1, 8, 0, 10, 0, 0, 0]));
+            assert_eq!(packet.len(), usize::from(packet[4]) + 5);
+            assert_eq!(
+                &packet[11..packet.len() - 8],
+                if route.is_some() {
+                    b"tsv://collection\r\n".as_slice()
+                } else {
+                    b""
+                }
+            );
+        }
+        let mut confirm = hex("03 00 00 13 0e d0 00 00 00 00 00 02 01 08 00 02 00 00 00");
+        assert!(RestrictedAdmin.response(&confirm).is_err());
+        confirm[12] = 9;
+        assert_eq!(
+            RestrictedAdmin.response(&confirm).unwrap().protocol,
+            SecurityProtocol::Hybrid
+        );
+        confirm[15] = 8;
+        assert_eq!(
+            RestrictedAdmin.response(&confirm).unwrap().protocol,
+            SecurityProtocol::HybridEx
+        );
+        confirm[15] = 1;
+        assert!(RestrictedAdmin.response(&confirm).is_err());
+    }
+
+    #[test]
+    fn plain_rdp_security_is_never_a_fallback() {
+        use NegotiationMode::*;
+        for confirm in [
+            hex("03 00 00 0b 06 d0 00 00 00 00 00"),
+            hex("03 00 00 13 0e d0 00 00 00 00 00 02 00 08 00 00 00 00 00"),
+        ] {
+            for policy in [
+                TlsOnly,
+                Nla,
+                #[cfg(feature = "enterprise")]
+                RestrictedAdmin,
+                RdsTls,
+            ] {
+                assert!(policy.response(&confirm).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn negotiation_never_downgrades_from_nla() {
         let confirm = hex("03 00 00 13 0e d0 00 00 00 00 00 02 00 08 00 02 00 00 00");
         assert_eq!(
@@ -1292,7 +1502,7 @@ pub(crate) mod tests {
             for audio_output in [false, true] {
                 let config = ClientConfig {
                     audio_input,
-                    audio_output,
+                    audio_output: audio_output.into(),
                     ..ClientConfig::default()
                 };
                 let mut packet = client_info(&config, &connector.info, None).unwrap();
@@ -1574,13 +1784,72 @@ pub(crate) mod tests {
         assert_eq!(info.u16_le().unwrap(), 0); // working directory belongs in Execute
     }
 
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn enhanced_remote_app_offers_rail_and_per_window_graphics_together() {
+        let config = ClientConfig {
+            remote_app: Some(crate::remote_app::RemoteApp {
+                program: "||app".to_owned(),
+                ..Default::default()
+            }),
+            dynamic_resolution: false,
+            graphics_pipeline: true,
+            frame_acknowledgements: std::num::NonZeroU32::new(3),
+            ..Default::default()
+        };
+        let mut connector = Connector::new(config.clone(), SecurityProtocol::Hybrid).unwrap();
+        connector.info.user_id = 1001;
+        connector.info.io_channel_id = 1003;
+        let packet = client_info(&config, &connector.info, None).unwrap();
+        let mut mcs = Reader::new(wire::x224_payload(&packet).unwrap());
+        mcs.skip(6).unwrap();
+        let _ = wire::per_length(&mut mcs).unwrap();
+        mcs.skip(8).unwrap();
+        assert_eq!(mcs.u32_le().unwrap() & 0x0200_8000, 0x0200_8000);
+    }
+
+    #[test]
+    fn desktop_preferences_reach_the_matching_unicode_and_performance_fields() {
+        let mut config = ClientConfig::default();
+        config.desktop.keyboard.layout = 0x10407;
+        config.desktop.keyboard.language = 0x407;
+        config.desktop.alternate_shell = "cmd.exe".into();
+        config.desktop.working_directory = r"C:\文档".into();
+        config.desktop.wallpaper = false;
+        config.desktop.menu_animations = false;
+        config.desktop.show_window_contents = false;
+        config.audio_output = crate::AudioOutput::Server;
+        let mut c = Connector::new(config.clone(), SecurityProtocol::Hybrid).unwrap();
+        c.info.user_id = 1001;
+        c.info.io_channel_id = 1003;
+        let mut packet = client_info(&config, &c.info, None).unwrap();
+        packet[7] = 0x68;
+        let mut r = Reader::new(wire::mcs_indication(&packet).unwrap().2);
+        r.skip(4).unwrap();
+        assert_eq!(r.u32_le().unwrap(), 0x407);
+        assert_eq!(r.u32_le().unwrap() & 0x82000, 0x2000);
+        assert_eq!(r.take(10).unwrap(), [0, 0, 0, 0, 0, 0, 14, 0, 10, 0]);
+        assert_eq!(r.take(6).unwrap(), [0; 6]);
+        assert_eq!(r.take(16).unwrap(), utf16z("cmd.exe"));
+        assert_eq!(r.take(12).unwrap(), utf16z(r"C:\文档"));
+        let bytes = r.remaining();
+        assert_eq!(&bytes[bytes.len() - 4..], &0x87u32.to_le_bytes());
+        assert!(!gcc::requested_channels(&config).contains(&"rdpsnd"));
+        config.desktop.alternate_shell = "x".repeat(255);
+        assert!(config.validate().is_ok());
+        config.desktop.alternate_shell.push('z');
+        assert!(config.validate().is_err());
+        config.desktop.alternate_shell = "bad\0path".into();
+        assert!(config.validate().is_err());
+    }
+
     #[test]
     fn client_info_contains_no_password_or_autologon() {
         for audio_output in [false, true] {
             let config = ClientConfig {
                 username: "user\u{100}".into(),
                 domain: "example".into(),
-                audio_output,
+                audio_output: audio_output.into(),
                 ..ClientConfig::default()
             };
             let mut connector = Connector::new(config.clone(), SecurityProtocol::Hybrid).unwrap();
@@ -1593,6 +1862,8 @@ pub(crate) mod tests {
             reader.skip(4).unwrap();
             let flags = reader.u32_le().unwrap();
             assert_eq!(flags & 0x88, 0);
+            assert_eq!(flags & 0x10040, 0x10040);
+            assert_ne!(flags & 0x0040_0000, 0);
             assert_eq!(flags & 0x0008_0000 != 0, !audio_output);
             let domain_length = reader.u16_le().unwrap();
             let username_length = reader.u16_le().unwrap();

@@ -8,13 +8,17 @@ const INVALID: Error = Error::Invalid("WebAuthn call");
 /// Name of the WebAuthn dynamic virtual channel.
 pub const CHANNEL: &str = "WebAuthN_Channel";
 
-/// A decoded WebAuthn RPC. Enumeration of stored credentials is not offered.
+/// A decoded WebAuthn RPC. Metadata queries also require local approval.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command<'a> {
     /// Report supported platform API version.
     Version,
     /// Query local platform authenticator availability.
     Available,
+    /// Request public credential metadata for exactly this relying party.
+    Credentials(&'a str),
+    /// Request available authenticator metadata.
+    Authenticators,
     /// Cancel a specific local operation.
     Cancel([u8; 16]),
     /// Register or authenticate with local user consent.
@@ -42,6 +46,8 @@ pub struct Operation<'a> {
     pub attachment: u32,
     /// Requested user verification policy.
     pub verification: u32,
+    /// A local authenticator PIN is mandatory for this registration.
+    pub require_pin: bool,
     /// Remote cancellation identifier, never treated as a native pointer.
     pub cancellation: Option<[u8; 16]>,
 }
@@ -61,12 +67,38 @@ pub struct Registration<'a> {
     pub resident: bool,
 }
 
+fn validate_rp(rp: &str) -> Result<&str> {
+    if rp.len() > 253
+        || rp.split('.').any(|s| {
+            s.is_empty()
+                || s.len() > 63
+                || s.starts_with('-')
+                || s.ends_with('-')
+                || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+    {
+        return Err(INVALID);
+    }
+    Ok(rp)
+}
+
 /// Decode one complete RPC including the nested CTAP request.
 pub fn parse(data: &[u8]) -> Result<Command<'_>> {
     let outer = Value::parse(data)?;
     let get = |name| outer.get(Text(name)).ok_or(INVALID);
     let command = get("command")?.num()?;
     match command {
+        9 => {
+            let rp = validate_rp(get("rpId")?.text()?)?;
+            if !matches!(
+                outer.get(Text("thirdPartyPayment")),
+                None | Some(Bool(false))
+            ) {
+                return Ok(Command::Unsupported);
+            }
+            return Ok(Command::Credentials(rp));
+        }
+        12 => return Ok(Command::Authenticators),
         8 => return Ok(Command::Version),
         6 => return Ok(Command::Available),
         7 => {
@@ -95,25 +127,34 @@ pub fn parse(data: &[u8]) -> Result<Command<'_>> {
             .map(|n| n.unwrap_or(0))
     };
     let activation = number("attachment")?;
-    let verification = number("userVerification")?;
+    let mut verification = number("userVerification")?;
     if activation > 2 || verification > 3 {
         return Ok(Command::Unsupported);
     }
     let registering = kind == 1;
+    let flags = outer
+        .get(Text("flags"))
+        .map(Value::num)
+        .transpose()?
+        .unwrap_or_default();
+    let require_pin = registering && flags & 0x0010_0000 != 0;
+    let options = ctap.get(Int(if registering { 7 } else { 5 }));
+    let uv = match options.and_then(|o| o.get(Text("uv"))) {
+        Some(Bool(value)) => *value,
+        None => false,
+        _ => return Err(INVALID),
+    };
+    if uv || require_pin || flags & 0x0040_0000 != 0 {
+        verification = 1;
+    } else if flags & 0x0080_0000 != 0 && verification != 1 {
+        verification = 2;
+    }
     let rp = if registering {
         item(2)?.get(Text("id")).ok_or(INVALID)?.text()?
     } else {
         item(1)?.text()?
     };
-    if rp.len() > 253
-        || rp.split('.').any(|s| {
-            s.is_empty()
-                || s.len() > 63
-                || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
-    {
-        return Err(INVALID);
-    }
+    let rp = validate_rp(rp)?;
     let hash = item(if registering { 1 } else { 2 })?
         .bytes()?
         .try_into()
@@ -195,6 +236,7 @@ pub fn parse(data: &[u8]) -> Result<Command<'_>> {
             .unwrap_or(0),
         attachment: activation,
         verification,
+        require_pin,
         cancellation,
     }))
 }
@@ -219,6 +261,90 @@ fn response(body: Value<'_>) -> Vec<u8> {
     ])
     .encode(&mut msg);
     msg
+}
+
+/// Public metadata returned by a locally approved, RP-scoped query (MS-RDPEWA 2.2.2.2).
+pub struct CredentialInfo<'a> {
+    /// Relying party ID as supplied by the local provider.
+    pub rp: &'a str,
+    /// Relying party display name.
+    pub rp_name: &'a str,
+    /// Opaque public credential identifier.
+    pub id: &'a [u8],
+    /// Opaque user handle.
+    pub user_id: &'a [u8],
+    /// User name.
+    pub user: &'a str,
+    /// User display name.
+    pub display: &'a str,
+    /// Whether the authenticator permits credential removal.
+    pub removable: bool,
+    /// Whether the platform reports this credential as backed up.
+    pub backed_up: bool,
+}
+
+/// Encode a single site's public passkey metadata, refusing mixed-site results.
+pub fn credentials(rp: &str, records: &[CredentialInfo<'_>]) -> Result<Vec<u8>> {
+    validate_rp(rp)?;
+    if records.len() > 128 {
+        return Err(INVALID);
+    }
+    let mut items = Vec::with_capacity(records.len());
+    for item in records {
+        if !item.rp.eq_ignore_ascii_case(rp)
+            || !(1..=4096).contains(&item.id.len())
+            || !(1..=64).contains(&item.user_id.len())
+            || [item.rp_name, item.user, item.display]
+                .iter()
+                .any(|s| s.len() > 1024 || s.contains('\0'))
+        {
+            return Err(INVALID);
+        }
+        items.push(Map(vec![
+            (Int(0), Int(2)),
+            (Int(1), Bytes(item.id)),
+            (
+                Int(2),
+                Map(vec![
+                    (Text("id"), Text(item.rp)),
+                    (Text("name"), Text(item.rp_name)),
+                ]),
+            ),
+            (
+                Int(3),
+                Map(vec![
+                    (Text("id"), Bytes(item.user_id)),
+                    (Text("name"), Text(item.user)),
+                    (Text("displayName"), Text(item.display)),
+                ]),
+            ),
+            (Int(4), Bool(item.removable)),
+            (Int(5), Bool(item.backed_up)),
+        ]));
+    }
+    let mut msg = status(0);
+    Array(items).encode(&mut msg);
+    if msg.len() > 1024 * 1024 {
+        return Err(INVALID);
+    }
+    Ok(msg)
+}
+
+/// Translate a CTAP authenticator's format, raw data and CBOR statement directly.
+pub fn attestation_parts(format: &str, data: &[u8], statement: &[u8]) -> Result<Vec<u8>> {
+    let stmt = Value::parse(statement)?;
+    if !matches!(stmt, Map(_))
+        || format.is_empty()
+        || format.len() > 32
+        || !(37..=65535).contains(&data.len())
+    {
+        return Err(INVALID);
+    }
+    Ok(response(Map(vec![
+        (Int(1), Text(format)),
+        (Int(2), Bytes(data)),
+        (Int(3), stmt),
+    ])))
 }
 
 /// Encode a signed assertion supplied by a local authenticator.
@@ -276,6 +402,95 @@ mod tests {
 #[cfg(test)]
 mod authenticators {
     use super::*;
+    #[test]
+    fn invalid_metadata_requests_and_embedded_nuls_cannot_select_all_sites() {
+        for rp in [
+            "",
+            "foo\0.invalid",
+            "https://example.org",
+            "-example.org",
+            "example-.org",
+            "*.example.org",
+        ] {
+            let mut call = vec![];
+            Map(vec![(Text("command"), Int(9)), (Text("rpId"), Text(rp))]).encode(&mut call);
+            assert!(parse(&call).is_err(), "{rp}");
+        }
+    }
+
+    #[test]
+    fn rpc_and_ctap_requirements_cannot_be_downgraded_by_optional_parameters() {
+        for (flags, uv) in [(0x400000, false), (0, true)] {
+            let mut ctap = vec![2];
+            Map(vec![
+                (Int(1), Text("login.example")),
+                (Int(2), Bytes(&[1; 32])),
+                (Int(5), Map(vec![(Text("uv"), Bool(uv))])),
+            ])
+            .encode(&mut ctap);
+            let mut call = vec![];
+            Map(vec![
+                (Text("command"), Int(5)),
+                (Text("request"), Bytes(&ctap)),
+                (Text("clientDataJSON"), Bytes(b"{}")),
+                (Text("flags"), Int(flags)),
+                (
+                    Text("webAuthNPara"),
+                    Map(vec![(Text("userVerification"), Int(3))]),
+                ),
+            ])
+            .encode(&mut call);
+            let Command::Authenticate(op) = parse(&call).unwrap() else {
+                panic!()
+            };
+            assert_eq!(op.verification, 1);
+        }
+    }
+    #[test]
+    fn site_scoped_metadata_has_its_own_hresult_and_cbor_array() {
+        let mut request = vec![];
+        Map(vec![
+            (Text("command"), Int(9)),
+            (Text("rpId"), Text("example.org")),
+        ])
+        .encode(&mut request);
+        let Command::Credentials(rp) = parse(&request).unwrap() else {
+            panic!()
+        };
+        let mut record = CredentialInfo {
+            rp,
+            rp_name: "Example",
+            id: b"key",
+            user_id: b"id",
+            user: "name",
+            display: "Name",
+            removable: true,
+            backed_up: false,
+        };
+        let msg = credentials(rp, std::slice::from_ref(&record)).unwrap();
+        assert_eq!(&msg[..4], &[0; 4]);
+        let data = Value::parse(&msg[4..]).unwrap();
+        let first = &data.array().unwrap()[0];
+        assert_eq!(first.get(Int(1)), Some(&Bytes(b"key")));
+        assert_eq!(
+            first.get(Int(2)).unwrap().get(Text("id")),
+            Some(&Text("example.org"))
+        );
+        assert_eq!(first.get(Int(4)), Some(&Bool(true)));
+        assert_eq!(credentials(rp, &[]).unwrap(), [0, 0, 0, 0, 0x80]);
+        record.rp = "other.example";
+        assert!(credentials(rp, &[record]).is_err());
+        assert_eq!(attestation_parts("none", &[1; 37], &[0xa0]).unwrap(), {
+            let mut obj = vec![];
+            Map(vec![
+                (Text("fmt"), Text("none")),
+                (Text("authData"), Bytes(&[1; 37])),
+                (Text("attStmt"), Map(vec![])),
+            ])
+            .encode(&mut obj);
+            attestation(&obj).unwrap()
+        });
+    }
     #[test]
     fn get_assertion_round_trip_keeps_the_rp_and_credential() {
         let mut ctap = vec![2];

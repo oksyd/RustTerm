@@ -1,7 +1,14 @@
 //! Authenticated RDP multitransport over a bounded reliable UDP byte stream.
 
 use super::super::{RdpError, Result, tls};
+mod datagram;
+#[cfg(feature = "rdp-enterprise")]
+mod gateway;
 mod lossy;
+use datagram::Datagram;
+pub(in crate::rdp) use datagram::Route;
+#[cfg(feature = "rdp-enterprise")]
+pub(crate) use gateway::GatewayUdp;
 use rustrdp::multitransport::{self, Request, TransportProtocol, TunnelPdu};
 use rustrdp::udp::{Config, Connection, Event, Mode};
 use sha2::{Digest, Sha256};
@@ -16,7 +23,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
-    net::UdpSocket,
     sync::oneshot,
     task::JoinHandle,
     time::{Instant, sleep_until, timeout},
@@ -31,7 +37,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The certificate fingerprint comes from the already authenticated TCP stream.
 pub(in crate::rdp) async fn connect(
-    peer: SocketAddr,
+    peer: Route,
     server_name: String,
     certificate_fingerprint: String,
     request: Request,
@@ -194,27 +200,13 @@ pub(in crate::rdp) struct ReliableStream {
 }
 
 impl ReliableStream {
-    async fn connect(peer: SocketAddr, cookie: [u8; 16]) -> Result<Self> {
-        let local: SocketAddr = if peer.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        }
-        .parse()
-        .map_err(|_| RdpError::Connection)?;
-        let socket = UdpSocket::bind(local)
-            .await
-            .map_err(|_| RdpError::Connection)?;
-        socket
-            .connect(peer)
-            .await
-            .map_err(|_| RdpError::Connection)?;
+    async fn connect(peer: Route, cookie: [u8; 16]) -> Result<Self> {
         let config = Config {
             initial_sequence: random_sequence(),
             mode: Mode::Reliable,
             cookie_hash: Some(Sha256::digest(cookie).into()),
         };
-        let connection = Connection::new(config, 0);
+        let (socket, connection) = Datagram::connect(peer, config).await?;
         let (stream, network) = tokio::io::duplex(STREAM_CAPACITY);
         let (ready, connected) = oneshot::channel();
         let driver = tokio::spawn(async move {
@@ -258,7 +250,7 @@ impl AsyncWrite for ReliableStream {
 }
 
 async fn drive(
-    socket: UdpSocket,
+    mut socket: Datagram,
     stream: DuplexStream,
     mut connection: Connection,
     ready: oneshot::Sender<()>,
@@ -393,6 +385,7 @@ async fn write_received(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
 
     thread_local! {
         pub(super) static STREAM_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -425,7 +418,7 @@ mod tests {
         ack.extend(version.to_be_bytes());
         connection.receive(&ack, 0).unwrap();
         let driver = tokio::spawn(async move {
-            drive(socket, pipe, connection, ready, receive_capacity)
+            drive(socket.into(), pipe, connection, ready, receive_capacity)
                 .await
                 .unwrap();
         });
@@ -598,7 +591,7 @@ mod tests {
         });
         let mut stream = timeout(
             Duration::from_secs(2),
-            ReliableStream::connect(peer, [9; 16]),
+            ReliableStream::connect(Route::Direct(peer), [9; 16]),
         )
         .await
         .unwrap()

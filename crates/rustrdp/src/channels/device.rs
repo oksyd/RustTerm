@@ -4,7 +4,7 @@ use crate::{Error, Result, wire::Reader};
 
 use super::{Action, ChannelEvent};
 use crate::{DriveCompletion, DriveRequest};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const CORE: u16 = 0x4472;
 const SERVER_ANNOUNCE: u16 = 0x496e;
@@ -24,12 +24,14 @@ pub(super) struct Device {
     confirmed: bool,
     announced: bool,
     await_logon: bool,
-    printer_accepted: bool,
+    #[cfg(feature = "enterprise")]
+    printer_accepted: BTreeSet<u32>,
     hotplug: bool,
     can_remove: bool,
     drives: BTreeMap<u32, String>,
+    #[cfg(feature = "enterprise")]
     peripherals: Vec<crate::Peripheral>,
-    enabled: std::collections::BTreeSet<u32>,
+    enabled: BTreeSet<u32>,
     last_id: u32,
     pending: BTreeMap<u32, (u32, u32)>,
     generation: u64,
@@ -44,9 +46,11 @@ impl Device {
             confirmed: false,
             announced: false,
             await_logon: false,
-            printer_accepted: false,
+            #[cfg(feature = "enterprise")]
+            printer_accepted: BTreeSet::new(),
             hotplug,
             can_remove: false,
+            #[cfg(feature = "enterprise")]
             peripherals: Vec::new(),
             enabled: Default::default(),
             last_id: drives.len() as u32,
@@ -56,6 +60,7 @@ impl Device {
         }
     }
 
+    #[cfg(feature = "enterprise")]
     pub(super) fn with_peripherals(mut self, peripherals: Vec<crate::Peripheral>) -> Self {
         self.peripherals = peripherals;
         self
@@ -64,12 +69,27 @@ impl Device {
     pub(super) fn receive(&mut self, data: &[u8]) -> Result<Vec<Action>> {
         let mut reader = Reader::new(data);
         let component = reader.u16_le()?;
-        if component == 0x5052
-            && self
-                .peripherals
-                .iter()
-                .any(|p| matches!(p, crate::Peripheral::Printer(_)))
-        {
+        #[cfg(feature = "enterprise")]
+        if component == 0x5052 && self.peripherals.iter().any(|p| p.is_printer()) {
+            if reader.u16_le()? == 0x5543 {
+                let device_id = reader.u32_le()?;
+                reader.skip(4)?;
+                reader.finish()?;
+                if !self.announced
+                    || self.await_logon
+                    || !self.enabled.contains(&device_id)
+                    || !self
+                        .peripherals
+                        .iter()
+                        .any(|p| p.id() == device_id && p.printer_flags() & 0x10 != 0)
+                {
+                    return Err(Error::Invalid("unnegotiated printer XPS mode"));
+                }
+                return Ok(vec![Action::Event(ChannelEvent::PrinterXps {
+                    device_id,
+                    generation: self.generation,
+                })]);
+            }
             // Printer cache updates are optional. Do not persist remote printer metadata.
             return Ok(Vec::new());
         }
@@ -86,7 +106,8 @@ impl Device {
                 self.confirmed = false;
                 self.announced = false;
                 self.await_logon = false;
-                self.printer_accepted = false;
+                #[cfg(feature = "enterprise")]
+                self.printer_accepted.clear();
                 self.pending.clear();
                 self.enabled.clear();
                 self.generation = self
@@ -125,7 +146,7 @@ impl Device {
                     return Err(Error::Limit("device capabilities"));
                 }
                 let mut general = None;
-                let mut enabled = std::collections::BTreeSet::new();
+                let mut enabled = BTreeSet::new();
                 let mut drive_capability = false;
                 let mut extended = 0;
                 for _ in 0..count {
@@ -153,23 +174,32 @@ impl Device {
                         general = Some(version);
                     } else if kind == 4 && length == 8 && matches!(version, 1 | 2) {
                         drive_capability = true;
-                    } else if length == 8
+                    } else if cfg!(feature = "enterprise")
+                        && length == 8
                         && version == 1
-                        && let Some(device) =
-                            self.peripherals.iter().find(|p| p.capability() == kind)
+                        && matches!(kind, 2 | 3 | 5)
                     {
-                        enabled.insert(device.id());
+                        enabled.insert(kind);
                     }
                 }
                 reader.finish()?;
                 let version = general.ok_or(Error::Invalid("missing general device capability"))?;
                 self.can_remove = self.hotplug && drive_capability && extended & 1 != 0;
-                self.await_logon = extended & 4 != 0 && !enabled.is_empty();
-                self.enabled = enabled;
+                #[cfg(feature = "enterprise")]
+                {
+                    self.enabled = self
+                        .peripherals
+                        .iter()
+                        .filter(|p| enabled.contains(&p.capability()))
+                        .map(crate::Peripheral::id)
+                        .collect();
+                    self.await_logon = extended & 4 != 0 && !self.enabled.is_empty();
+                    enabled.retain(|kind| self.peripherals.iter().any(|p| p.capability() == *kind));
+                }
                 let redirect = self.can_remove || !self.drives.is_empty();
                 let mut response = Vec::new();
                 response.extend_from_slice(
-                    &(1u16 + u16::from(redirect) + self.enabled.len() as u16).to_le_bytes(),
+                    &(1u16 + u16::from(redirect) + enabled.len() as u16).to_le_bytes(),
                 );
                 response.extend_from_slice(&0u16.to_le_bytes());
                 response.extend_from_slice(&1u16.to_le_bytes());
@@ -183,15 +213,14 @@ impl Device {
                 response.extend_from_slice(&(6 | u32::from(self.can_remove)).to_le_bytes()); // DISPLAY_NAME | USER_LOGGEDON.
                 response.extend_from_slice(&[0; 8]); // No asynchronous device I/O.
                 if version == 2 {
+                    #[cfg(feature = "enterprise")]
                     let special = self.enabled.contains(&crate::Peripheral::SmartCard.id());
+                    #[cfg(not(feature = "enterprise"))]
+                    let special = false;
                     response.extend_from_slice(&u32::from(special).to_le_bytes());
                 }
-                for peripheral in self
-                    .peripherals
-                    .iter()
-                    .filter(|p| self.enabled.contains(&p.id()))
-                {
-                    response.extend_from_slice(&peripheral.capability().to_le_bytes());
+                for kind in enabled {
+                    response.extend_from_slice(&kind.to_le_bytes());
                     response.extend_from_slice(&[8, 0, 1, 0, 0, 0]);
                 }
                 if redirect {
@@ -233,12 +262,17 @@ impl Device {
                 let id = reader.u32_le()?;
                 let status = reader.u32_le()?;
                 reader.finish()?;
+                #[cfg(feature = "enterprise")]
                 if self.enabled.contains(&id) {
                     if self.is_printer(id) {
                         if !self.announced || self.await_logon {
                             return Err(Error::Invalid("premature printer confirmation"));
                         }
-                        self.printer_accepted = status == 0;
+                        if status == 0 {
+                            self.printer_accepted.insert(id);
+                        } else {
+                            self.printer_accepted.remove(&id);
+                        }
                     }
                     if status != 0 {
                         self.enabled.remove(&id);
@@ -272,8 +306,11 @@ impl Device {
                 {
                     return Err(Error::Invalid("unannounced drive request"));
                 }
-                if (self.is_printer(device_id) && !self.printer_accepted)
-                    || (self.await_logon && !crate::Peripheral::owns(device_id))
+                #[cfg(feature = "enterprise")]
+                if self.is_printer(device_id) && !self.printer_accepted.contains(&device_id) {
+                    return Ok(vec![unavailable(device_id, completion_id, major)]);
+                }
+                if (self.await_logon && device_id < crate::drive::PERIPHERAL_ID)
                     || (!self.drives.contains_key(&device_id) && !self.enabled.contains(&device_id))
                 {
                     return Ok(vec![unavailable(device_id, completion_id, major)]);
@@ -357,7 +394,7 @@ impl Device {
         let id = self
             .last_id
             .checked_add(1)
-            .filter(|&id| !crate::Peripheral::owns(id))
+            .filter(|&id| id < crate::drive::PERIPHERAL_ID)
             .ok_or(Error::Limit("drive device IDs"))?;
         let announcement = device_list(std::iter::once((id, &name)));
         self.drives.insert(id, name);
@@ -409,10 +446,11 @@ impl Device {
         }
     }
 
+    #[cfg(feature = "enterprise")]
     fn is_printer(&self, id: u32) -> bool {
         self.peripherals
             .iter()
-            .any(|p| p.id() == id && matches!(p, crate::Peripheral::Printer(_)))
+            .any(|p| p.id() == id && p.is_printer())
     }
 
     fn send_devices(&self, actions: &mut Vec<Action>, phase: Phase) {
@@ -427,26 +465,33 @@ impl Device {
                 .take(drives)
                 .map(|(&id, name)| (id, name)),
         );
-        let mut count = drives as u32;
-        for device in self
-            .peripherals
-            .iter()
-            .filter(|p| self.enabled.contains(&p.id()))
-        {
-            let printer = matches!(device, crate::Peripheral::Printer(_));
-            if (phase == Phase::BeforeLogon && printer) || (phase == Phase::AfterLogon && !printer)
+        #[cfg(not(feature = "enterprise"))]
+        let count = drives as u32;
+        #[cfg(feature = "enterprise")]
+        let count = {
+            let mut count = drives as u32;
+            for device in self
+                .peripherals
+                .iter()
+                .filter(|p| self.enabled.contains(&p.id()))
             {
-                continue;
+                let printer = device.is_printer();
+                if (phase == Phase::BeforeLogon && printer)
+                    || (phase == Phase::AfterLogon && !printer)
+                {
+                    continue;
+                }
+                count += 1;
+                packet.extend(device.kind().to_le_bytes());
+                packet.extend(device.id().to_le_bytes());
+                let mut name = [0; 8];
+                name[..device.name().len()].copy_from_slice(device.name().as_bytes());
+                packet.extend(name);
+                packet.extend((device.data().len() as u32).to_le_bytes());
+                packet.extend(device.data());
             }
-            count += 1;
-            packet.extend(device.kind().to_le_bytes());
-            packet.extend(device.id().to_le_bytes());
-            let mut name = [0; 8];
-            name[..device.name().len()].copy_from_slice(device.name().as_bytes());
-            packet.extend(name);
-            packet.extend((device.data().len() as u32).to_le_bytes());
-            packet.extend(device.data());
-        }
+            count
+        };
         if count > 0 || phase != Phase::AfterLogon {
             packet[4..8].copy_from_slice(&count.to_le_bytes());
             actions.push(Action::Send(packet));
@@ -468,7 +513,14 @@ fn unavailable(device: u32, completion: u32, major: u32) -> Action {
     let mut body = device.to_le_bytes().to_vec();
     body.extend_from_slice(&completion.to_le_bytes());
     body.extend_from_slice(&0xc000009du32.to_le_bytes()); // STATUS_DEVICE_NOT_CONNECTED
-    body.resize(if matches!(major, 0 | 2 | 4) { 17 } else { 16 }, 0);
+    body.resize(
+        if matches!(major, 0 | 2 | 4 | 17) {
+            17
+        } else {
+            16
+        },
+        0,
+    );
     Action::Send(pdu(0x4943, &body))
 }
 
@@ -526,6 +578,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "enterprise")]
     fn print_jobs_require_logon_and_queue_acceptance() {
         let printer = crate::Peripheral::Printer(vec![0; 24]);
         let id = printer.id();
@@ -557,6 +610,69 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "enterprise")]
+    fn multiple_ports_and_printers_share_one_capability_per_class_but_not_confirmations() {
+        use crate::Peripheral;
+        let first = Peripheral::printer_queue(1, "A", "First", true, true).unwrap();
+        let second = Peripheral::printer_queue(2, "B", "Second", false, false).unwrap();
+        let (a, b) = (first.id(), second.id());
+        let all = vec![
+            first,
+            second,
+            Peripheral::Serial("COM1".into()),
+            Peripheral::Parallel("LPT1".into()),
+            Peripheral::Serial("COM12".into()),
+        ];
+        let mut config = crate::ClientConfig {
+            peripherals: all.clone(),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        config.peripherals.push(Peripheral::Serial("COM12".into()));
+        assert!(config.validate().is_err());
+        let mut device = Device::new("PC", vec![], false).with_peripherals(all);
+        device.receive(&identity_pdu(SERVER_ANNOUNCE, 42)).unwrap();
+        let mut caps = capabilities();
+        caps[4] = 3;
+        caps.extend([2, 0, 8, 0, 1, 0, 0, 0, 3, 0, 8, 0, 1, 0, 0, 0]);
+        let responses = device.receive(&caps).unwrap();
+        let Action::Send(response) = &responses[0] else {
+            panic!()
+        };
+        assert_eq!(response[4], 3);
+        let announced = device.receive(&identity_pdu(CLIENT_CONFIRM, 42)).unwrap();
+        let Action::Send(list) = &announced[0] else {
+            panic!()
+        };
+        assert_eq!(list[4], 5);
+        for name in ["PRN1", "PRN2", "COM1", "LPT1", "COM12"] {
+            assert!(list.windows(name.len()).any(|p| p == name.as_bytes()));
+        }
+        let msg = |id: u32| {
+            [id, 0, 34, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        device.receive(&pdu(0x6472, &msg(a)[..8])).unwrap();
+        assert!(matches!(
+            &device.receive(&pdu(0x4952, &msg(b))).unwrap()[..],
+            [Action::Send(_)]
+        ));
+        let xps = |id: u32| {
+            [0x55435052, id, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert!(device.receive(&xps(b)).is_err());
+        assert!(
+            matches!(&device.receive(&xps(a)).unwrap()[..],[Action::Event(ChannelEvent::PrinterXps{device_id,..})] if *device_id==a)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "enterprise")]
     fn peripherals_require_server_capabilities_and_stay_out_of_the_drive_list() {
         let mut device = Device::new("PC", vec![], true).with_peripherals(vec![
             crate::Peripheral::SmartCard,
@@ -678,6 +794,28 @@ mod tests {
                 Action::Event(ChannelEvent::RequestRejected(Error::Server(0xc0000022)))
             ));
         }
+    }
+
+    #[test]
+    fn shared_drives_negotiate_only_the_requested_class_even_when_all_are_offered() {
+        let mut device = Device::new("PC", vec!["SHARE".into()], false);
+        device.receive(&identity_pdu(SERVER_ANNOUNCE, 42)).unwrap();
+        let mut offer = capabilities();
+        offer[4] = 5;
+        for class in [2, 3, 4, 5] {
+            offer.extend([class, 0, 8, 0, 1, 0, 0, 0]);
+        }
+        let reply = device.receive(&offer).unwrap();
+        let Action::Send(caps) = &reply[0] else {
+            panic!("expected device capabilities")
+        };
+        assert_eq!(&caps[4..6], &2u16.to_le_bytes());
+        assert_eq!(&caps[48..], &[0, 0, 0, 0, 4, 0, 8, 0, 2, 0, 0, 0]);
+        let listed = device.receive(&identity_pdu(CLIENT_CONFIRM, 42)).unwrap();
+        let Action::Send(devices) = &listed[0] else {
+            panic!("expected drive announcement")
+        };
+        assert_eq!(&devices[4..12], &[1, 0, 0, 0, 8, 0, 0, 0]);
     }
 
     #[test]

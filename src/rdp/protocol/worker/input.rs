@@ -163,6 +163,31 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }
                 return Ok(Step::Skip);
             }
+            #[cfg(feature = "rdp-enterprise")]
+            RdpCommand::RequestInteraction(enable) => {
+                let Some(sharing) = &self.sharing else {
+                    return Ok(Step::Skip);
+                };
+                if !sharing.status().joined || self.media.locked.load(Ordering::Acquire) {
+                    return Ok(Step::Skip);
+                }
+                self.session.send_static_channel(
+                    rustrdp::StaticChannelName::MULTIPARTY,
+                    sharing.request_control(enable)?,
+                )
+            }
+            RdpCommand::RefreshDesktop => {
+                let desktop = self.session.graphics();
+                let area = rustrdp::graphics::Damage {
+                    x: 0,
+                    y: 0,
+                    width: desktop.width(),
+                    height: desktop.height(),
+                };
+                self.session
+                    .refresh_rect(&[area])
+                    .map(|packet| packet.into_iter().map(Event::Send).collect())
+            }
             RdpCommand::Resize { width, height } => self.session.resize(width & !1, height),
             RdpCommand::SetMonitorLayout(monitors) => {
                 // A closed DVC must not retain a stale topology for a later channel.

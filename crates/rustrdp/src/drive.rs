@@ -56,176 +56,75 @@ pub struct DriveList {
     pub devices: Vec<u32>,
 }
 
-/// Opt-in non-filesystem devices. One of each type can share RDPDR with drives.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Peripheral {
-    /// The device data is an encoded RDPDR_PRINTER_ANNOUNCE packet.
-    Printer(Vec<u8>),
-    /// Remote DOS name. The local port path stays with the host.
-    Serial(String),
-    /// Expose the host smart-card resource manager.
-    SmartCard,
+/// The upper half of the device ID space is reserved for non-filesystem devices.
+pub(crate) const PERIPHERAL_ID: u32 = 0x8000_0000;
+
+/// A byte range in an MS-RDPEFS lock request. Zero length never means to EOF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveRange {
+    /// Starting byte position.
+    pub offset: u64,
+    /// Number of bytes affected.
+    pub length: u64,
 }
 
-impl Peripheral {
-    /// Preserve the low range for dynamically added drives.
-    pub const fn id(&self) -> u32 {
-        0x8000_0000 | self.kind()
-    }
-
-    /// True for I/O directed at an announced peripheral instead of a drive.
-    pub const fn owns(id: u32) -> bool {
-        id >= 0x8000_0000
-    }
-
-    pub(crate) const fn kind(&self) -> u32 {
-        match self {
-            Self::Printer(_) => 4,
-            Self::Serial(_) => 1,
-            Self::SmartCard => 32,
-        }
-    }
-
-    pub(crate) const fn capability(&self) -> u16 {
-        match self {
-            Self::Printer(_) => 2,
-            Self::Serial(_) => 3,
-            Self::SmartCard => 5,
-        }
-    }
-
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Self::Printer(_) => "PRN1",
-            Self::Serial(name) => name,
-            Self::SmartCard => "SCARD",
-        }
-    }
-
-    pub(crate) fn data(&self) -> &[u8] {
-        match self {
-            Self::Printer(bytes) => bytes,
-            _ => &[],
-        }
-    }
-
-    pub(crate) fn valid(&self) -> bool {
-        match self {
-            Self::Printer(bytes) => (24..=65536).contains(&bytes.len()),
-            Self::Serial(name) => name.strip_prefix("COM").is_some_and(|n| {
-                !n.is_empty()
-                    && n.len() <= 4
-                    && n.bytes().all(|b| b.is_ascii_digit())
-                    && !n.starts_with('0')
-            }),
-            Self::SmartCard => true,
-        }
-    }
-}
-
-#[cfg(test)]
-mod printer_tests {
-    use super::*;
-    #[test]
-    fn default_printer_has_terminated_unicode_fields_and_no_cached_settings() {
-        let Peripheral::Printer(packet) = Peripheral::printer("Test", "Local").unwrap() else {
-            panic!()
-        };
-        assert_eq!(
-            &packet[..24],
-            &[
-                2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0
-            ]
-        );
-        assert_eq!(&packet[24..], b"T\0e\0s\0t\0\0\0L\0o\0c\0a\0l\0\0\0");
-        assert!(Peripheral::printer("Test\0", "Local").is_err());
-    }
-}
-
-impl Peripheral {
-    /// MS-RDPEPC default printer using a server-side driver and Unicode names.
-    pub fn printer(driver: &str, name: &str) -> crate::Result<Self> {
-        fn field(text: &str) -> crate::Result<Vec<u8>> {
-            if text.is_empty() || text.len() > 1024 || text.contains('\0') {
-                return Err(crate::Error::Invalid("printer name"));
-            }
-            Ok(text
-                .encode_utf16()
-                .chain([0])
-                .flat_map(u16::to_le_bytes)
-                .collect())
-        }
-        let driver = field(driver)?;
-        let name = field(name)?;
-        let mut bytes: Vec<u8> = [2, 0, 0, driver.len() as u32, name.len() as u32, 0]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        bytes.extend(driver);
-        bytes.extend(name);
-        Ok(Self::Printer(bytes))
-    }
-}
-
-/// MS-RDPEPC operations. A printer cannot open an arbitrary file.
+/// Validated MS-RDPEFS 2.2.3.3.12 request.
 #[derive(Debug, PartialEq, Eq)]
-pub enum PrintRequest<'a> {
-    /// Create a job for the default printer.
-    Create,
-    /// Write a chunk to the current spool file.
-    Write(&'a [u8]),
-    /// Commit a job.
-    Close,
-    /// Printer control has no output buffer.
-    Control,
+pub enum DriveLock {
+    /// Acquire shared or exclusive locks on one file handle.
+    Acquire {
+        /// Deny reads in addition to writes by other handles.
+        exclusive: bool,
+        /// Queue the request if the ranges are busy.
+        wait: bool,
+        /// One or more ranges in wire order.
+        ranges: Vec<DriveRange>,
+    },
+    /// Release the specified previously acquired ranges.
+    Release(Vec<DriveRange>),
 }
 
 impl DriveRequest {
-    /// Validate the IRP body before allocating a local job or performing I/O.
-    pub fn print_request(&self) -> crate::Result<PrintRequest<'_>> {
-        let invalid = crate::Error::Invalid("printer IRP");
-        let mut reader = crate::wire::Reader::new(&self.data);
-        let op = match self.major {
-            0 if self.file_id == 0 => {
-                reader.skip(28)?;
-                if reader.u32_le()? != 0 {
-                    return Err(invalid);
-                }
-                PrintRequest::Create
-            }
-            4 => {
-                let length = reader.u32_le()? as usize;
-                reader.skip(28)?;
-                PrintRequest::Write(reader.take(length)?)
-            }
-            2 => {
-                reader.skip(32)?;
-                PrintRequest::Close
-            }
-            14 => {
-                reader.skip(4)?;
-                let n = reader.u32_le()? as usize;
-                reader.skip(24 + n)?;
-                PrintRequest::Control
-            }
-            _ => return Err(invalid),
-        };
-        reader.finish()?;
-        Ok(op)
-    }
-
-    /// Complete a printer IRP, including the required create/write/close padding.
-    pub fn print_reply(&self, status: u32, value: u32) -> DriveCompletion {
-        let mut data = value.to_le_bytes().to_vec();
-        if matches!(self.major, 0 | 2 | 4) {
-            data.push(0);
+    /// Decode a lock IRP without interpreting padding as flags or file offsets.
+    pub fn lock_request(&self) -> crate::Result<DriveLock> {
+        let invalid = || crate::Error::Invalid("drive lock IRP");
+        let mut r = crate::wire::Reader::new(&self.data);
+        let op = r.u32_le()?;
+        let wait = r.u32_le()? & 1 != 0;
+        let count = r.u32_le()? as usize;
+        r.skip(20)?;
+        if self.major != 17
+            || !(2..=5).contains(&op)
+            || !(1..=256).contains(&count)
+            || r.remaining_len() != count * 16
+        {
+            return Err(invalid());
         }
-        DriveCompletion {
-            generation: self.generation,
-            device_id: self.device_id,
-            completion_id: self.completion_id,
-            status,
-            data,
+        let mut ranges = Vec::with_capacity(count);
+        let mut number = || -> crate::Result<u64> {
+            Ok(u64::from_le_bytes(
+                r.take(8)?.try_into().map_err(|_| invalid())?,
+            ))
+        };
+        for _ in 0..count {
+            let length = number()?;
+            let offset = number()?;
+            if offset
+                .checked_add(length)
+                .is_none_or(|end| end > i64::MAX as u64)
+            {
+                return Err(invalid());
+            }
+            ranges.push(DriveRange { offset, length });
+        }
+        if op <= 3 {
+            Ok(DriveLock::Acquire {
+                exclusive: op == 3,
+                wait,
+                ranges,
+            })
+        } else {
+            Ok(DriveLock::Release(ranges))
         }
     }
 }

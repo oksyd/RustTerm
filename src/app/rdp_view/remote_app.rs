@@ -1,5 +1,6 @@
 //! Native windows belonging to one RDP session. Closing a window asks the remote
 //! application to close; only a server deletion actually destroys the local view.
+mod shell;
 mod surface;
 mod window;
 
@@ -19,6 +20,7 @@ type SizeLimits = ((u16, u16), (u16, u16));
 #[derive(Default)]
 pub(super) struct Applications {
     windows: BTreeMap<u32, RemoteWindow>,
+    pub(super) shell: shell::Shell,
     native: BTreeMap<u32, WindowHandle<ApplicationWindow>>,
     limits: BTreeMap<u32, SizeLimits>,
     pub(super) active: Option<u32>,
@@ -36,6 +38,30 @@ impl RdpView {
     ) {
         self.applications.parent = Some(window.window_handle());
         match event {
+            RemoteAppEvent::Taskbar(tab) => self.applications.shell.tabs.apply(tab),
+            RemoteAppEvent::Ime(status) => {
+                let ime = rustrdp::KeyboardIme {
+                    open: status.open,
+                    conversion_mode: status.conversion,
+                };
+                self.keyboard.remote_ime = Some(ime);
+                #[cfg(windows)]
+                for handle in self.applications.native.values() {
+                    let _ = handle.update(cx, |app, window, _| app.sync_ime(ime, window));
+                }
+            }
+            RemoteAppEvent::Notification(icon) => self.notification(icon, window, cx),
+            RemoteAppEvent::NotificationDeleted(id) => {
+                render::retire_images(window, self.applications.shell.remove(id))
+            }
+            RemoteAppEvent::WindowIcon {
+                window_id,
+                overlay,
+                image,
+            } => self
+                .applications
+                .shell
+                .replace_window(window, window_id, overlay, image),
             RemoteAppEvent::ExecuteResult { result, status } => {
                 self.applications.launched = result == 0;
                 if result != 0 {
@@ -60,6 +86,12 @@ impl RdpView {
             }
             RemoteAppEvent::Deleted(id) => {
                 self.applications.windows.remove(&id);
+                self.applications.shell.tabs.remove(id);
+                for overlay in [false, true] {
+                    self.applications
+                        .shell
+                        .replace_window(window, id, overlay, None);
+                }
                 self.applications.limits.remove(&id);
                 if let Some(handle) = self.applications.native.remove(&id) {
                     let _ = handle.update(cx, |view, window, _| view.remove(window));
@@ -85,6 +117,9 @@ impl RdpView {
             }
             RemoteAppEvent::Suspended => {
                 self.applications.suspended = true;
+                self.applications.windows.clear();
+                self.applications.limits.clear();
+                self.applications.shell.clear(window);
                 self.notice = Some(i18n_key::RDP_REMOTE_APP_SUSPENDED);
                 self.close_application_windows(cx);
             }
@@ -248,6 +283,8 @@ impl RdpView {
             }) {
                 Ok(handle) => {
                     let _ = handle.update(cx, |view, _, _| {
+                        view.follow_layout =
+                            self.config.session.keyboard == rustterm::config::RdpKeyboard::Local;
                         view.limits = limits;
                         view.desktop_size = self.desktop_size;
                     });
@@ -326,6 +363,9 @@ impl RdpView {
 
     pub(super) fn application_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
+            .id("remote-app-panel")
+            .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .p_4()
@@ -340,19 +380,38 @@ impl RdpView {
             })
             .children(
                 self.applications
-                    .windows
-                    .values()
-                    .filter(|remote| remote.style & 0x00c0_0000 != 0)
-                    .map(|remote| {
+                    .shell
+                    .tabs
+                    .order(
+                        self.applications
+                            .windows
+                            .values()
+                            .filter(|remote| remote.style & 0x00c0_0000 != 0)
+                            .map(|remote| remote.id),
+                    )
+                    .into_iter()
+                    .filter_map(|(id, active)| {
+                        self.applications.windows.get(&id).map(|w| (w, active))
+                    })
+                    .map(|(remote, active)| {
                         let id = remote.id;
                         div()
                             .id(("remote-app-window", id as usize))
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgb(ui::colors().surface))
+                            .bg(rgb(if active {
+                                ui::colors().selected
+                            } else {
+                                ui::colors().surface
+                            }))
+                            .when(self.applications.shell.tabs.is_tab(id), |row| row.ml_3())
                             .cursor_pointer()
-                            .child(remote.title.clone())
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .children(self.applications.shell.window_image(id))
+                            .child(div().truncate().child(remote.title.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.send(
                                     RdpCommand::RemoteApp(RemoteAppCommand::System {
@@ -369,6 +428,7 @@ impl RdpView {
                             }))
                     }),
             )
+            .children(self.notification_area(cx))
             .when_some(self.error.as_ref(), |panel, error| {
                 panel.child(
                     div()

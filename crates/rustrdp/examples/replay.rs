@@ -79,8 +79,11 @@ fn main() -> rustrdp::Result<()> {
                     | Event::Capture(_)
                     | Event::TouchReady(_)
                     | Event::KeyboardIndicators(_)
+                    | Event::Logon(_)
                     | Event::KeyboardIme(_)
                     | Event::Drives(_)
+                    | Event::PrinterXps { .. }
+                    | Event::StaticChannel { .. }
                     | Event::DynamicChannel(_)
                     | Event::DriveRequest(_) => {
                         // This headless replay has no redirected peripherals.

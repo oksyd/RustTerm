@@ -1,4 +1,5 @@
 use super::*;
+use rustterm::config::Secret;
 use std::net::{Ipv4Addr, TcpListener};
 use std::time::Instant;
 
@@ -98,7 +99,7 @@ pub(super) fn connected_desktop(
         let launch = RdpLaunch {
             reconnect: None,
             config,
-            secret: Secret::new(String::new()),
+            secret: Secret::new(String::new()).into(),
             ssh: None,
             view: None,
         };

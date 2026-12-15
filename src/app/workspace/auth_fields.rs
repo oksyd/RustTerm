@@ -52,6 +52,12 @@ pub(super) fn credential(connection: &Connection) -> Option<CredentialField> {
             },
         },
         Connection::Redis(_) => password(key::REDIS_REDIS_PASSWORD),
+        Connection::Rdp(c) if c.security.card_logon() => CredentialField {
+            hint: Some(key::RDP_CARD_PIN_HELP),
+            ..password(key::RDP_CARD_PIN)
+        },
+        Connection::Rdp(c) if !c.requires_password() => return None,
+        Connection::Rdp(c) if !c.security.uses_nla() => password(key::RDP_GATEWAY_PASSWORD),
         Connection::Rdp(_) => password(key::RDP_RDP_PASSWORD),
         Connection::ClickHouse(_) | Connection::Mysql(_) | Connection::Postgres(_) => {
             password(key::DATABASE_DATABASE_PASSWORD)
@@ -217,12 +223,12 @@ mod tests {
 
     #[test]
     fn identities_keep_the_account_port_and_database_that_receive_credentials() {
-        let desktop = Connection::Rdp(RdpConfig {
+        let desktop = Connection::Rdp(Box::new(RdpConfig {
             username: "reader".into(),
             domain: Some("EXAMPLE".into()),
             host: "2001:db8::1".into(),
             ..Default::default()
-        });
+        }));
         assert_eq!(
             identity(&desktop),
             r"RDP · EXAMPLE\reader@[2001:db8::1]:3389"

@@ -1,4 +1,5 @@
-//! MS-TSGU 2.2.10 and 3.3.5, HTTP transport over a secure WebSocket.
+//! MS-TSGU HTTP, WebSocket and UDP transports.
+pub mod udp;
 
 use crate::{Error, Result, wire::Reader};
 
@@ -30,6 +31,8 @@ pub struct Opening {
     channel: Vec<u8>,
     policy: Policy,
     idle_timeout: bool,
+    udp: bool,
+    authorization: Option<udp::Authorization>,
 }
 
 impl Opening {
@@ -60,9 +63,27 @@ impl Opening {
                 channel,
                 policy: Policy::default(),
                 idle_timeout: false,
+                udp: false,
+                authorization: None,
             },
             handshake,
         ))
+    }
+
+    /// Offer RDGUDP during tunnel creation. Enable only with DTLS support.
+    pub fn enable_udp(&mut self) {
+        if matches!(self.phase, Phase::Version) {
+            self.udp = true;
+        }
+    }
+
+    /// Take the side-channel authorization once the HTTP channel is ready.
+    pub fn take_udp(&mut self) -> Option<udp::Authorization> {
+        if matches!(self.phase, Phase::Ready) {
+            self.authorization.take()
+        } else {
+            None
+        }
     }
 
     /// Process exactly one response. Send the returned packet before continuing.
@@ -95,7 +116,7 @@ impl Opening {
                     }
                     (Phase::Challenge, authentication(&respond(&[])?)?)
                 } else {
-                    tunnel()
+                    tunnel(self.udp)
                 }
             }
             (Phase::Challenge, 3) => {
@@ -113,7 +134,7 @@ impl Opening {
                     return Err(Error::Invalid("gateway NTLM completion"));
                 }
                 input.finish()?;
-                tunnel()
+                tunnel(self.udp)
             }
             (Phase::Tunnel, 5) => {
                 input.skip(2)?;
@@ -122,7 +143,9 @@ impl Opening {
                 if fields & 1 != 0 {
                     input.skip(4)?;
                 }
-                self.idle_timeout = fields & 2 != 0 && input.u32_le()? & 2 != 0;
+                let caps = if fields & 2 != 0 { input.u32_le()? } else { 0 };
+                self.idle_timeout = caps & 2 != 0;
+                self.udp &= caps & 0x20 != 0;
                 input.finish()?;
                 let mut request = vec![0, 0];
                 unicode(&mut request, "RustTerm")?;
@@ -147,13 +170,14 @@ impl Opening {
                 if fields & 1 != 0 {
                     input.skip(4)?;
                 }
-                if fields & 2 != 0 {
-                    input.skip(2)?;
-                }
-                if fields & 4 != 0 {
-                    blob(&mut input)?;
-                }
+                let port = (fields & 4 != 0).then(|| input.u16_le()).transpose()?;
+                let cookie = (fields & 2 != 0).then(|| blob(&mut input)).transpose()?;
                 input.finish()?;
+                if self.udp
+                    && let Some((port, cookie)) = port.zip(cookie)
+                {
+                    self.authorization = udp::Authorization::new(port, cookie);
+                }
                 self.phase = Phase::Ready;
                 return Ok(None);
             }
@@ -169,9 +193,9 @@ impl Opening {
     }
 }
 
-fn tunnel() -> (Phase, Vec<u8>) {
-    // Only advertise idle timeout. No NAP, consent, reauthentication or UDP.
-    (Phase::Tunnel, packet(4, &[2, 0, 0, 0, 0, 0, 0, 0]))
+fn tunnel(udp: bool) -> (Phase, Vec<u8>) {
+    let caps = 2 | if udp { 0x20 } else { 0 };
+    (Phase::Tunnel, packet(4, &[caps, 0, 0, 0, 0, 0, 0, 0]))
 }
 
 fn authentication(token: &[u8]) -> Result<Vec<u8>> {
@@ -330,6 +354,95 @@ mod tests {
         let policy = opening.policy().unwrap();
         assert_eq!(policy.redirection_flags, Some(8));
         assert_eq!(policy.idle_timeout_minutes, Some(30));
+    }
+
+    #[test]
+    fn channel_fields_follow_ms_tsgu_flags_even_when_only_one_is_sent() {
+        for body in [
+            vec![0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 1, 2, 3], // cookie
+            vec![0, 0, 0, 0, 4, 0, 0, 0, 63, 13],        // port
+        ] {
+            let (mut opening, _) = Opening::start("desk", 3390).unwrap();
+            opening
+                .accept(&server(2, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]))
+                .unwrap();
+            opening.accept(&server(5, &[0; 10])).unwrap();
+            opening.accept(&server(7, &[0; 8])).unwrap();
+            assert!(opening.accept(&server(9, &body)).unwrap().is_none());
+            assert!(opening.policy().is_some());
+        }
+    }
+
+    #[test]
+    fn authorized_udp_requires_mutual_capability_and_splits_connect_at_one_thousand_bytes() {
+        use crate::udp::{Event, Mode, Version};
+        for (client, server_flags) in [(false, 32), (true, 0), (true, 32)] {
+            let (mut opening, _) = Opening::start("desk", 3390).unwrap();
+            if client {
+                opening.enable_udp();
+            }
+            let req = opening
+                .accept(&server(2, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req[8], if client { 34 } else { 2 });
+            opening
+                .accept(&server(
+                    5,
+                    &[0, 0, 0, 0, 0, 0, 2, 0, 0, 0, server_flags, 0, 0, 0],
+                ))
+                .unwrap();
+            opening.accept(&server(7, &[0; 8])).unwrap();
+            assert!(opening.take_udp().is_none());
+            let mut body = vec![0, 0, 0, 0, 7, 0, 0, 0, 5, 0, 0, 0, 63, 13, 0xd0, 7];
+            body.extend([73; 2000]);
+            opening.accept(&server(9, &body)).unwrap();
+            let permission = opening.take_udp();
+            assert!(opening.take_udp().is_none());
+            if !client || server_flags == 0 {
+                assert!(permission.is_none());
+                continue;
+            }
+            let permission = permission.unwrap();
+            assert_eq!(permission.port(), 3391);
+            for mode in [Mode::Reliable, Mode::Lossy] {
+                let pending = permission.connect(3390, mode, 55).unwrap();
+                let parts = pending.fragments();
+                assert_eq!(parts.len(), 3);
+                assert_eq!(&parts[0][..10], &[5, 0, 238, 3, 0, 0, 3, 0, 232, 3]);
+                assert_eq!(parts[0].len(), 1132);
+                assert_eq!(
+                    &parts[0][10..22],
+                    &[1, 0, 224, 7, 62, 13, 208, 7, 208, 4, 208, 4]
+                );
+                assert_eq!(parts[0][22], u8::from(mode == Mode::Lossy));
+                assert_eq!(&parts[0][26..30], &[55, 0, 0, 0]);
+                assert_eq!(&parts[2][..10], &[5, 0, 26, 0, 2, 0, 3, 0, 20, 0]);
+                assert_eq!(&parts[2][10..], &[73; 20]);
+                let mut response = vec![
+                    2, 0, 16, 0, 208, 4, 208, 4, 88, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                ];
+                assert!(pending.accept(&response).is_err());
+                response[12] = 0;
+                let (mut udp, tunnel) = pending.accept(&response).unwrap();
+                assert_eq!(udp.version(), Some(Version::V1));
+                assert_eq!(udp.poll_event(), Some(Event::Connected));
+                assert!(udp.poll_transmit(0).is_none());
+                udp.send(b"transfer").unwrap();
+                let bytes = udp.poll_transmit(1).unwrap();
+                let packet = tunnel.wrap(&bytes).unwrap();
+                assert_eq!(packet[0], 3);
+                assert_eq!(tunnel.unwrap(&packet).unwrap(), Some(&bytes[..]));
+                assert!(tunnel.unwrap(&packet[..packet.len() - 1]).is_err());
+                assert!(
+                    tunnel
+                        .unwrap(&[4, 0, 8, 0, 5, 0, 0, 0, 0, 0, 0, 0])
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(tunnel.wrap(&[0; 1133]).is_err());
+            }
+        }
     }
 
     #[test]

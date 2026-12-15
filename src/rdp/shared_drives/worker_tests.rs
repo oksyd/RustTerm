@@ -349,7 +349,8 @@ fn live_share_uses_pinned_read_only_root_and_withdraws_open_handles() {
         width: 320,
         height: 200,
         clipboard: false,
-        dynamic_resolution: true,
+        // The replay grants two channels, rdpdr followed by rdpsnd.
+        dynamic_resolution: false,
         live_drives: true,
         shared_drives: vec!["Local1".into()],
         ..Default::default()
@@ -371,7 +372,7 @@ fn live_share_uses_pinned_read_only_root_and_withdraws_open_handles() {
             0,
             1,
             3,
-            237,
+            236,
             0x70,
             (8 + data.len()) as u8,
         ];
@@ -482,4 +483,124 @@ fn rename_notifications_preserve_utf16_and_record_alignment() {
     assert_eq!(&data[16..20], &[0; 4]);
     assert_eq!(&data[20..24], &5u32.to_le_bytes());
     assert_eq!(&data[28..], &utf16("new"));
+}
+
+fn lock_ranges(id: u32, operation: u32, wait: bool, ranges: &[(u64, u64)]) -> DriveRequest {
+    let mut data = operation.to_le_bytes().to_vec();
+    data.extend(u32::from(wait).to_le_bytes());
+    data.extend((ranges.len() as u32).to_le_bytes());
+    data.extend([0; 20]);
+    for &(offset, length) in ranges {
+        data.extend(length.to_le_bytes());
+        data.extend(offset.to_le_bytes());
+    }
+    request(17, id, data)
+}
+
+#[test]
+fn byte_locks_protect_overlapping_io_and_unlock_exact_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), b"abcdefgh").unwrap();
+    let mut w = worker(dir.path(), false);
+    let a = w.open("file", 1, true);
+    let b = w.open("file", 1, true);
+    let read = |id, start: u64| {
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.extend(start.to_le_bytes());
+        data.extend([0; 20]);
+        request(3, id, data)
+    };
+    assert_eq!(
+        w.process(lock_ranges(a, 3, false, &[(1, 3)])),
+        Ok(vec![0; 5])
+    );
+    assert_eq!(
+        w.process(lock_ranges(b, 2, false, &[(3, 2)])),
+        Err(0xc0000055)
+    );
+    assert_eq!(w.process(read(b, 2)), Err(0xc0000054));
+    assert_eq!(w.process(read(a, 2)).unwrap()[4], b'c');
+    assert_eq!(w.process(read(b, 4)).unwrap()[4], b'e');
+    assert_eq!(
+        w.process(lock_ranges(a, 4, false, &[(1, 2)])),
+        Err(0xc000007e)
+    );
+    w.process(lock_ranges(a, 4, false, &[(1, 3)])).unwrap();
+    for id in [a, b] {
+        w.process(lock_ranges(id, 2, false, &[(0, 4)])).unwrap();
+    }
+    let mut write = read(a, 1);
+    write.major = 4;
+    write.data.push(b'x');
+    assert_eq!(w.process(write), Err(0xc0000054));
+    assert!(w.process(lock_ranges(a, 3, false, &[(4, 0)])).is_ok());
+    assert_eq!(w.process(read(b, 6)).unwrap()[4], b'g');
+    w.process(lock_ranges(a, 5, false, &[(0, 4), (4, 0)]))
+        .unwrap();
+    w.process(request(2, b, vec![])).unwrap();
+    assert!(w.process(lock_ranges(a, 3, false, &[(0, 4)])).is_ok());
+    for bad in [
+        lock_ranges(a, 1, false, &[(0, 3)]),
+        lock_ranges(a, 3, false, &[(u64::MAX, 1)]),
+        lock_ranges(a, 2, false, &[]),
+    ] {
+        assert_eq!(w.process(bad), Err(INVALID));
+    }
+}
+
+#[test]
+fn byte_locks_follow_the_open_file_when_a_name_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    std::fs::write(&original, b"abc").unwrap();
+    let mut w = worker(dir.path(), false);
+    let owner = w.open("original", 1, true);
+    w.process(lock_ranges(owner, 3, false, &[(0, 1)])).unwrap();
+    std::fs::rename(&original, dir.path().join("moved")).unwrap();
+    std::fs::write(&original, b"xyz").unwrap();
+    let replaced = w.open("original", 1, true);
+    let moved = w.open("moved", 1, true);
+    let write = |id| {
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.extend([0; 28]);
+        data.push(b'!');
+        request(4, id, data)
+    };
+    w.process(write(replaced)).unwrap();
+    assert_eq!(w.process(write(moved)), Err(0xc0000054));
+    w.process(request(2, owner, vec![])).unwrap();
+    w.process(write(moved)).unwrap();
+    assert_eq!(std::fs::read(original).unwrap(), b"!yz");
+    assert_eq!(std::fs::read(dir.path().join("moved")).unwrap(), b"!bc");
+}
+
+#[test]
+fn waiting_locks_do_not_block_unlock_close_or_session_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = worker(dir.path(), false);
+    let a = w.open("file", 2, true);
+    let b = w.open("file", 1, true);
+    let c = w.open("file", 1, true);
+    w.process(lock_ranges(a, 3, false, &[(0, 20)])).unwrap();
+    for (id, completion_id) in [(b, 21), (c, 22)] {
+        let mut req = lock_ranges(id, 3, true, &[(1, 1)]);
+        req.completion_id = completion_id;
+        w.drives.request(req).unwrap();
+    }
+    w.drives.request(request(2, c, vec![])).unwrap();
+    let cancelled = next_reply(&mut w);
+    assert_eq!(
+        (cancelled.completion_id, cancelled.status),
+        (22, 0xc0000120)
+    );
+    assert_eq!(next_reply(&mut w).status, 0);
+    w.process(lock_ranges(a, 4, false, &[(0, 20)])).unwrap();
+    let grant = next_reply(&mut w);
+    assert_eq!((grant.completion_id, grant.status), (21, 0));
+    let mut req = lock_ranges(a, 3, true, &[(1, 1)]);
+    req.completion_id = 23;
+    w.drives.request(req).unwrap();
+    w.locked.store(true, Ordering::Release);
+    let denied = next_reply(&mut w);
+    assert_eq!((denied.completion_id, denied.status), (23, DENIED));
 }

@@ -290,7 +290,10 @@ fn rdp_profiles_round_trip_with_vault_references_and_normalized_certificate_pins
     let decoded: AppConfig = toml::from_str(&encoded).unwrap();
     decoded.validate().unwrap();
     assert_eq!(decoded.profiles[0].id, profile_id);
-    assert_eq!(decoded.profiles[0].connection, Connection::Rdp(settings));
+    assert_eq!(
+        decoded.profiles[0].connection,
+        Connection::Rdp(Box::new(settings))
+    );
     assert!(decoded.uses_credential(reference));
     assert!(!decoded.uses_credential(CredentialRef(Uuid::from_u128(71))));
 

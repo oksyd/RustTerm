@@ -1,5 +1,6 @@
-//! MS-TSGU 1.3.2.1.1, 3.3.5.1 and 3.3.5.3. One verified TLS connection
-//! carries the duplex channel. The inner CredSSP exchange is independent.
+//! MS-TSGU 1.3.2.1.1, 3.3.5.1 and 3.3.5.3. WebSocket and paired HTTPS
+//! use the same authenticated tunnel and desktop policy.
+mod http;
 use super::{Gateway, NetworkStream, RdpConfig, RdpError, Result, auth};
 use crate::rdp::tls;
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +30,79 @@ use tokio_util::sync::CancellationToken;
 type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 const MAX_MESSAGE: usize = 128 * 1024;
 
+type Secure = TlsStream<TcpStream>;
+struct Peer {
+    host: String,
+    address: std::net::SocketAddr,
+    cert: rustls::pki_types::CertificateDer<'static>,
+    connector: TlsConnector,
+}
+impl Peer {
+    async fn reopen(&self) -> Result<Secure> {
+        let tcp = TcpStream::connect(self.address)
+            .await
+            .map_err(|_| RdpError::Connection)?;
+        tcp.set_nodelay(true).map_err(|_| RdpError::Connection)?;
+        let name = rustls::pki_types::ServerName::try_from(self.host.clone())
+            .map_err(|_| RdpError::InvalidConfig)?;
+        let stream = self
+            .connector
+            .connect(name, tcp)
+            .await
+            .map_err(|_| RdpError::Tls)?;
+        if stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            != Some(&self.cert)
+        {
+            return Err(RdpError::Tls);
+        }
+        Ok(stream)
+    }
+}
+
+enum Outbound {
+    WebSocket(futures_util::stream::SplitSink<Socket, Message>),
+    Http(Box<Secure>),
+}
+enum Inbound {
+    WebSocket(futures_util::stream::SplitStream<Socket>),
+    Http(http::Reader),
+}
+impl Outbound {
+    async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+        match self {
+            Self::WebSocket(s) => s
+                .send(Message::Binary(packet.into()))
+                .await
+                .map_err(|_| RdpError::Connection),
+            Self::Http(s) => http::chunk(s, &packet).await,
+        }
+    }
+    async fn close(&mut self) -> Result<()> {
+        match self {
+            Self::WebSocket(s) => s.close().await.map_err(|_| RdpError::Connection),
+            Self::Http(s) => http::chunk(s, &[]).await,
+        }
+    }
+}
+impl Inbound {
+    async fn receive(&mut self) -> Result<Bytes> {
+        match self {
+            Self::Http(reader) => reader.packet().await,
+            Self::WebSocket(s) => loop {
+                match s.next().await {
+                    Some(Ok(Message::Binary(bytes))) => return Ok(bytes),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    _ => return Err(RdpError::Connection),
+                }
+            },
+        }
+    }
+}
+
 pub(super) async fn connect(gateway: &Gateway, config: &RdpConfig) -> Result<NetworkStream> {
     let authority = gateway
         .endpoint
@@ -52,20 +126,46 @@ pub(super) async fn connect(gateway: &Gateway, config: &RdpConfig) -> Result<Net
         .peer_certificates()
         .and_then(|chain| chain.first())
         .ok_or(RdpError::Tls)?;
-    let mut ntlm = auth::ntlm(gateway, host, cert)?;
-    let (mut socket, extended) = upgrade(stream, gateway, &mut ntlm).await?;
+    let address = stream
+        .get_ref()
+        .0
+        .peer_addr()
+        .map_err(|_| RdpError::Connection)?;
+    let peer = Peer {
+        host: host.to_owned(),
+        address,
+        cert: cert.clone(),
+        connector,
+    };
+    let exchange = auth::Exchange::new(gateway, &peer.host, &peer.cert)?;
+    let (mut sender, mut receiver, extended) = match upgrade(stream, gateway, exchange).await? {
+        Some((socket, extended)) => {
+            let (send, receive) = socket.split();
+            (
+                Outbound::WebSocket(send),
+                Inbound::WebSocket(receive),
+                extended,
+            )
+        }
+        None => http::connect(&peer, gateway).await?,
+    };
+    let mut ntlm = extended
+        .then(|| auth::ntlm(gateway, &peer.host, &peer.cert))
+        .transpose()?;
     let (mut opening, mut outbound) = if extended {
         Opening::start_ntlm(&config.host, config.port)?
     } else {
         Opening::start(&config.host, config.port)?
     };
+    opening.enable_udp();
     loop {
-        socket
-            .send(Message::Binary(outbound.into()))
-            .await
-            .map_err(|_| RdpError::Connection)?;
-        let bytes = receive(&mut socket).await?;
-        let Some(next) = opening.accept_with_ntlm(&bytes, &mut ntlm)? else {
+        sender.send(outbound).await?;
+        let bytes = receiver.receive().await?;
+        let next = match &mut ntlm {
+            Some(provider) => opening.accept_with_ntlm(&bytes, provider)?,
+            None => opening.accept(&bytes)?,
+        };
+        let Some(next) = next else {
             break;
         };
         outbound = next;
@@ -76,10 +176,19 @@ pub(super) async fn connect(gateway: &Gateway, config: &RdpConfig) -> Result<Net
     let (stream, bridge) = tokio::io::duplex(64 * 1024);
     let stop = CancellationToken::new();
     let guard = stop.clone().drop_guard();
-    tokio::spawn(relay(socket, bridge, stop));
+    tokio::spawn(relay(sender, receiver, bridge, stop));
     Ok(NetworkStream::Gateway {
         stream,
         policy,
+        sideband: opening.take_udp().map(|authorization| {
+            Arc::new(crate::rdp::GatewayUdp::new(
+                peer.address,
+                peer.host,
+                tls::fingerprint(&peer.cert),
+                config.port,
+                authorization,
+            ))
+        }),
         _stop: guard,
     })
 }
@@ -110,12 +219,11 @@ fn verify_upgrade(headers: &HeaderMap, key: &str) -> Result<()> {
 async fn upgrade(
     stream: TlsStream<TcpStream>,
     gateway: &Gateway,
-    ntlm: &mut impl FnMut(&[u8]) -> rustrdp::Result<Vec<u8>>,
-) -> Result<(Socket, bool)> {
+    mut exchange: auth::Exchange,
+) -> Result<Option<(Socket, bool)>> {
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| RdpError::Connection)?;
-    let mut phase = auth::Phase::Anonymous;
     let requests = async {
         let connection_id = uuid::Uuid::new_v4().braced().to_string();
         let mut authorization = None;
@@ -143,61 +251,63 @@ async fn upgrade(
                 .map_err(|_| RdpError::Connection)?;
             match response.status() {
                 StatusCode::UNAUTHORIZED => {
-                    authorization = Some(phase.request(response.headers(), gateway, ntlm)?);
+                    authorization = Some(exchange.respond(response.headers(), gateway).await?);
                     Limited::new(response.into_body(), 64 * 1024)
                         .collect()
                         .await
                         .map_err(|_| RdpError::Connection)?;
                 }
-                StatusCode::SWITCHING_PROTOCOLS if phase != auth::Phase::Challenge => {
+                StatusCode::SWITCHING_PROTOCOLS => {
+                    exchange.confirm(response.headers()).await?;
                     verify_upgrade(response.headers(), &key)?;
                     return hyper::upgrade::on(response)
                         .await
+                        .map(Some)
                         .map_err(|_| RdpError::Connection);
                 }
                 StatusCode::FORBIDDEN => return Err(RdpError::AuthorizationDenied),
-                StatusCode::OK => return Err(RdpError::Unsupported("gateway without WebSocket")),
+                StatusCode::OK
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::NOT_FOUND
+                | StatusCode::UPGRADE_REQUIRED
+                | StatusCode::NOT_IMPLEMENTED
+                | StatusCode::BAD_REQUEST
+                    if exchange.can_switch() =>
+                {
+                    return Ok(None);
+                }
                 _ => return Err(RdpError::Protocol("gateway HTTP status")),
             }
         }
     };
-    let ((), io) = tokio::try_join!(
-        async {
-            connection
-                .with_upgrades()
-                .await
-                .map_err(|_| RdpError::Connection)
-        },
-        requests
-    )?;
+    let io = {
+        tokio::pin!(requests);
+        tokio::select! {
+            biased;
+            result=&mut requests=>result?,
+            _=connection.with_upgrades()=>requests.await?,
+        }
+    };
+    let Some(io) = io else {
+        return Ok(None);
+    };
     let limits = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
     let socket =
         WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Client, Some(limits)).await;
-    Ok((socket, phase == auth::Phase::Extended))
+    Ok(Some((socket, exchange.extended())))
 }
 
-async fn receive(socket: &mut Socket) -> Result<Bytes> {
-    loop {
-        match socket.next().await {
-            Some(Ok(Message::Binary(bytes))) => return Ok(bytes),
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            _ => return Err(RdpError::Connection),
-        }
-    }
-}
-
-async fn relay(socket: Socket, bridge: DuplexStream, stop: CancellationToken) {
-    let (mut sender, mut receiver) = socket.split();
+async fn relay(
+    mut sender: Outbound,
+    mut receiver: Inbound,
+    bridge: DuplexStream,
+    stop: CancellationToken,
+) {
     let (mut reader, mut writer) = tokio::io::split(bridge);
     let inbound = async {
-        while let Some(Ok(record)) = receiver.next().await {
-            let bytes = match record {
-                Message::Binary(bytes) => bytes,
-                Message::Ping(_) | Message::Pong(_) => continue,
-                _ => return None,
-            };
+        while let Ok(bytes) = receiver.receive().await {
             match gateway::decode(&bytes).ok()? {
                 Incoming::Data(data) => writer.write_all(data).await.ok()?,
                 Incoming::KeepAlive => {}
@@ -219,7 +329,7 @@ async fn relay(socket: Socket, bridge: DuplexStream, stop: CancellationToken) {
                     Err(_) => gateway::keepalive(),
                     Ok(Err(_)) => return None,
                 };
-            sender.send(Message::Binary(packet.into())).await.ok()?;
+            sender.send(packet).await.ok()?;
         }
     };
     let response = tokio::select! {
@@ -229,21 +339,11 @@ async fn relay(socket: Socket, bridge: DuplexStream, stop: CancellationToken) {
     };
     if let Some(reply) = response {
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
-            sender
-                .send(Message::Binary(gateway::close(reply).into()))
-                .await?;
+            sender.send(gateway::close(reply)).await?;
             if !reply {
-                // MS-TSGU 3.7.5.4. Discard subsequent channel data until the
-                // server acknowledges, bounded in case the transport stalls.
-                while let Some(Ok(record)) = receiver.next().await {
-                    match record {
-                        Message::Binary(bytes)
-                            if matches!(gateway::decode(&bytes), Ok(Incoming::Closed(_))) =>
-                        {
-                            break;
-                        }
-                        Message::Close(_) => break,
-                        _ => {}
+                while let Ok(bytes) = receiver.receive().await {
+                    if matches!(gateway::decode(&bytes), Ok(Incoming::Closed(_))) {
+                        break;
                     }
                 }
             }

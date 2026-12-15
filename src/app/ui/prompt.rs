@@ -7,6 +7,8 @@ pub use ssh::{
 };
 
 use super::{ButtonStyle, colors, metrics, scrollable};
+#[cfg(feature = "rdp-enterprise")]
+use crate::app::text_input::TextInput;
 use gpui::{
     AnyEntity, AnyWeakEntity, AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity,
     EventEmitter, FocusHandle, Focusable, Global, KeyDownEvent, PromptButton, PromptLevel,
@@ -15,8 +17,38 @@ use gpui::{
 use rustterm::i18n::{messages as key, tr};
 use std::collections::HashMap;
 
+pub(crate) fn rdp_trust(
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+    previous: Option<&str>,
+) -> (&'static str, rustterm::i18n::Message) {
+    let title = key::RDP_VERIFY_RDP_SERVER_CERTIFICATE;
+    let detail = match previous {
+        Some(previous) => rustterm::msg!(
+            key::RDP_THE_RDP_SERVER_CERTIFICATE_HAS_CHANGED_SERVER_HOST_PORT_SAVED,
+            host = host,
+            port = port,
+            previous = previous,
+            fingerprint = fingerprint
+        ),
+        None => rustterm::msg!(
+            key::RDP_SERVER_HOST_PORT_CERTIFICATE_SHA_256_FINGERPRINT_VERIFY_THIS_FINGERPRINT,
+            host = host,
+            port = port,
+            fingerprint = fingerprint
+        ),
+    };
+    (title, detail)
+}
+
 pub fn install(cx: &mut App) {
-    install_with_fields(Vec::new(), cx);
+    install_with_fields(
+        Vec::new(),
+        #[cfg(feature = "rdp-enterprise")]
+        None,
+        cx,
+    );
 }
 
 struct CancelAction {
@@ -74,7 +106,11 @@ struct CopyField {
     value: String,
 }
 
-fn install_with_fields(fields: Vec<CopyField>, cx: &mut App) {
+fn install_with_fields(
+    fields: Vec<CopyField>,
+    #[cfg(feature = "rdp-enterprise")] pin: Option<Entity<TextInput>>,
+    cx: &mut App,
+) {
     cx.set_prompt_builder(move |level, message, detail, actions, handle, window, cx| {
         let explicit_cancel = cancel_index(actions);
         let cancel = explicit_cancel.or_else(|| (actions.len() == 1).then_some(0));
@@ -85,6 +121,8 @@ fn install_with_fields(fields: Vec<CopyField>, cx: &mut App) {
             actions: actions.to_vec(),
             selected: fields.len() + cancel.unwrap_or(0),
             fields: fields.clone(),
+            #[cfg(feature = "rdp-enterprise")]
+            pin: pin.clone(),
             copied: None,
             cancel,
             focus: cx.focus_handle(),
@@ -165,10 +203,92 @@ fn prompt_with_fields(
     cx: &mut App,
 ) -> impl Future<Output = Option<usize>> + use<> {
     // GPUI constructs the view synchronously. Only this prompt owns the copyable fields.
-    install_with_fields(fields, cx);
+    install_with_fields(
+        fields,
+        #[cfg(feature = "rdp-enterprise")]
+        None,
+        cx,
+    );
     let answer = window.prompt(level, title, Some(detail), actions, cx);
     install(cx);
     async move { answer.await.ok() }
+}
+
+#[cfg(feature = "rdp-enterprise")]
+pub(crate) fn security_key(
+    rp: &str,
+    action: rustterm::rdp::SecurityKeyUse,
+    mut answer: tokio::sync::oneshot::Sender<Option<rustterm::config::Secret>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use rustterm::{config::Secret, rdp::SecurityKeyUse};
+    let handle = window.window_handle();
+    if answer.is_closed()
+        || cx
+            .default_global::<CancelablePrompts>()
+            .0
+            .get(&handle)
+            .is_some_and(|a| a.view.is_upgradable())
+    {
+        return;
+    }
+    let (title, detail) = match action {
+        SecurityKeyUse::Register => (key::RDP_KEY_REGISTER, key::RDP_KEY_USE),
+        SecurityKeyUse::Sign => (key::RDP_KEY_SIGN, key::RDP_KEY_USE),
+        SecurityKeyUse::List => (key::RDP_KEY_LIST, key::RDP_KEY_LIST_HELP),
+        SecurityKeyUse::Pin => (key::RDP_KEY_PIN, key::RDP_KEY_PIN_HELP),
+    };
+    let pin = (action == SecurityKeyUse::Pin).then(|| cx.new(|cx| TextInput::new("", true, cx)));
+    install_with_fields(Vec::new(), pin.clone(), cx);
+    let response = window.prompt(
+        PromptLevel::Warning,
+        &rustterm::trf!(title, site = rp),
+        Some(tr(detail)),
+        &[
+            PromptButton::cancel(tr(key::COMMON_CANCEL)),
+            PromptButton::new(tr(key::COMMON_CONTINUE)),
+        ],
+        cx,
+    );
+    install(cx);
+    let prompt = cx
+        .default_global::<CancelablePrompts>()
+        .0
+        .get(&handle)
+        .map(|a| a.view.clone());
+    window
+        .spawn(cx, async move |cx| {
+            let accepted = tokio::select! {
+                _=answer.closed()=>{
+                    let _=cx.update(|window,cx|{
+                        if prompt.as_ref().is_some_and(|p|p.is_upgradable()){
+                            dismiss(window,cx);
+                        }
+                    });
+                    return;
+                },
+                result=response=>result==Ok(1),
+            };
+            let secret = cx
+                .update(|_, cx| {
+                    let secret = pin.map(|input| {
+                        input.update(cx, |input, cx| {
+                            let value = Secret::new(input.value().into());
+                            input.clear(cx);
+                            value
+                        })
+                    });
+                    if !accepted || secret.as_ref().is_some_and(|s| s.expose().is_empty()) {
+                        return None;
+                    }
+                    Some(secret.unwrap_or_else(|| Secret::new(String::new())))
+                })
+                .ok()
+                .flatten();
+            let _ = answer.send(secret);
+        })
+        .detach();
 }
 
 fn cancel_index(actions: &[PromptButton]) -> Option<usize> {
@@ -201,6 +321,8 @@ struct Dialog {
     message: String,
     detail: Option<String>,
     fields: Vec<CopyField>,
+    #[cfg(feature = "rdp-enterprise")]
+    pin: Option<Entity<TextInput>>,
     copied: Option<usize>,
     actions: Vec<PromptButton>,
     selected: usize,
@@ -221,6 +343,23 @@ impl Dialog {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "rdp-enterprise")]
+        if let Some(pin) = &self.pin
+            && pin.read(cx).focus_handle().is_focused(window)
+        {
+            match event.keystroke.key.as_str() {
+                "enter" | "return" if !pin.read(cx).is_composing() => {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if !pin.read(cx).value().is_empty() {
+                        cx.emit(PromptResponse(1));
+                    }
+                    return;
+                }
+                "escape" => {}
+                _ => return,
+            }
+        }
         // No keystroke from a confirmation can reach a terminal beneath it.
         window.prevent_default();
         cx.stop_propagation();
@@ -301,6 +440,10 @@ impl Render for Dialog {
                         .child(detail),
                 )
             });
+        #[cfg(feature = "rdp-enterprise")]
+        if let Some(input) = &self.pin {
+            body = body.child(input.clone());
+        }
         for (index, field) in self.fields.iter().enumerate() {
             body = body.child(
                 div()
@@ -440,7 +583,11 @@ impl Render for Dialog {
 }
 impl EventEmitter<PromptResponse> for Dialog {}
 impl Focusable for Dialog {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        #[cfg(feature = "rdp-enterprise")]
+        if let Some(pin) = &self.pin {
+            return pin.read(_cx).focus_handle();
+        }
         self.focus.clone()
     }
 }
@@ -449,6 +596,49 @@ impl Focusable for Dialog {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[test]
+    fn certificate_review_identifies_the_changed_pin() {
+        let (_, detail) = rdp_trust("desktop.test", 3389, "newpin", Some("oldpin"));
+        let text = detail.render();
+        for value in ["desktop.test", "oldpin", "newpin", "SHA-256"] {
+            assert!(text.contains(value), "{text}");
+        }
+    }
+
+    #[gpui::test]
+    #[cfg(feature = "rdp-enterprise")]
+    fn passkey_requests_default_to_deny_and_dismiss_when_the_remote_request_is_cancelled(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::rdp::SecurityKeyUse;
+        let cx = app.add_empty_window();
+        let (answer, mut result) = tokio::sync::oneshot::channel();
+        cx.update(|window, cx| {
+            window.activate_window();
+            install(cx);
+            security_key("example.org", SecurityKeyUse::List, answer, window, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(result.try_recv().unwrap().is_none());
+        let (answer, result) = tokio::sync::oneshot::channel();
+        cx.update(|window, cx| {
+            security_key("example.org", SecurityKeyUse::Pin, answer, window, cx)
+        });
+        drop(result);
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| dismiss(window, cx)));
+        let (answer, mut result) = tokio::sync::oneshot::channel();
+        cx.update(|window, cx| {
+            security_key("example.org", SecurityKeyUse::Pin, answer, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_input("1234");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(result.try_recv().unwrap().unwrap().expose(), "1234");
+    }
 
     #[gpui::test]
     fn locking_cancels_an_overwrite_confirmation_without_activating_a_lone_ok_action(

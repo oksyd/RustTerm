@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, sync::Arc};
 mod brush;
 mod cache;
 mod glyph;
+mod indexed;
 mod nine_grid;
 mod save;
 pub(crate) use glyph::glyph_capability;
@@ -20,10 +21,18 @@ pub(crate) use cache::prepare_keys;
 // TS_BITMAPCACHE_CAPABILITYSET, revision 1. Entries are allocated on demand.
 const CACHES: [(u16, u16); 3] = [(600, 256), (300, 1024), (262, 4096)];
 
-pub(crate) fn advertise(depth: u16, orders: &mut [u8; 84], cache: &mut [u8; 36], persistent: bool) {
-    if depth <= 8 {
-        return;
-    }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CacheV2 {
+    pub send_list: bool,
+    pub persistent: bool,
+}
+
+pub(crate) fn advertise(
+    depth: u16,
+    orders: &mut [u8; 84],
+    cache: &mut [u8; 36],
+    revision2: Option<CacheV2>,
+) {
     // MS-RDPBCGR 2.2.7.1.3: use negotiation indices, not the order IDs.
     // PatBlt includes OpaqueRect.
     orders[32..37].fill(1);
@@ -31,13 +40,15 @@ pub(crate) fn advertise(depth: u16, orders: &mut [u8; 84], cache: &mut [u8; 36],
     for index in [8, 11, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27] {
         orders[32 + index] = 1;
     }
-    if persistent {
-        cache[0] = 1;
+    if let Some(policy) = revision2 {
+        orders[30] |= 0x80; // ORDERFLAGS_EXTRA_FLAGS
+        orders[66] |= 0x02; // ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT
+        cache[0] = 2 | u8::from(policy.send_list);
         cache[3] = CACHES.len() as u8;
         for (cell, (count, _)) in cache[4..].as_chunks_mut::<4>().0.iter_mut().zip(CACHES) {
             cell[..2].copy_from_slice(&count.to_le_bytes());
         }
-        cache[15] = 0x80; // Cache 2 is persistent.
+        cache[15] = u8::from(policy.persistent) << 7;
         return;
     }
     for (cell, (count, pixels)) in cache[24..].as_chunks_mut::<4>().0.iter_mut().zip(CACHES) {
@@ -58,6 +69,7 @@ pub(super) struct State {
     mem3: Fields,
     brushes: brush::Cache,
     save: save::Store,
+    tables: Option<Box<indexed::Tables>>,
     grid: nine_grid::Cache,
     glyphs: glyph::Cache,
     multi: [vector::Multi; 4],
@@ -97,7 +109,7 @@ struct Image {
 enum Source {
     Solid,
     Screen,
-    Cached(Arc<Image>),
+    Cached(Arc<Image>, Option<Arc<[u8; 256]>>),
     Glyph(Arc<glyph::Glyph>),
     Save(save::Region),
     Grid(Arc<nine_grid::Transform>),
@@ -114,11 +126,23 @@ struct Draw {
 }
 
 impl Graphics {
+    #[cfg(test)]
     pub(crate) fn orders(&mut self, data: &[u8], slow: bool, depth: u16) -> Result<bool> {
-        if depth <= 8 {
-            return Err(Error::Unsupported("indexed drawing orders"));
-        }
+        self.orders_with_codecs(data, slow, depth, false)
+    }
+    pub(crate) fn orders_with_codecs(
+        &mut self,
+        data: &[u8],
+        slow: bool,
+        depth: u16,
+        nscodec: bool,
+    ) -> Result<bool> {
         let state = self.orders.get_or_insert_with(Box::default);
+        if depth == 8 {
+            state.tables.get_or_insert_with(Box::default);
+        } else {
+            state.tables = None;
+        }
         let mut r = Reader::new(data);
         if slow {
             r.skip(2)?;
@@ -141,11 +165,18 @@ impl Graphics {
             {
                 continue;
             }
+            let start = draws.len();
             match control & 3 {
                 1 => {
-                    let start = draws.len();
-                    let (w, h) = state.surfaces.dimensions(self.width, self.height)?;
-                    state.primary(&mut r, control, w, h, &mut draws, &mut work)?;
+                    let dimensions = state.surfaces.dimensions(self.width, self.height)?;
+                    state.primary(
+                        &mut r,
+                        control,
+                        dimensions,
+                        &self.palette,
+                        &mut draws,
+                        &mut work,
+                    )?;
                     if draws.len() > 65536 {
                         return Err(Error::Limit("drawing primitives"));
                     }
@@ -161,15 +192,19 @@ impl Graphics {
                             .checked_sub(pixels)
                             .ok_or(Error::Limit("drawing pixels"))?;
                     }
-                    if draws.len() > start
-                        && let Some(target) = state.surfaces.target(&mut remaining)?
-                    {
-                        for draw in draws.drain(start..) {
-                            draw.paint(&mut target.pixels, target.width, &mut state.save);
-                        }
-                    }
                 }
-                3 => state.secondary(&mut r, depth, self.limits, &mut remaining, &self.palette)?,
+                3 => state.secondary(
+                    &mut r,
+                    depth,
+                    nscodec,
+                    self.limits,
+                    &mut remaining,
+                    if depth == 8 {
+                        &indexed::INDICES
+                    } else {
+                        &self.palette
+                    },
+                )?,
                 2 => state.surfaces.alternate(
                     &mut r,
                     control >> 2,
@@ -179,31 +214,44 @@ impl Graphics {
                 )?,
                 _ => return Err(Error::Unsupported("drawing order control")),
             }
+            if draws.len() > start
+                && let Some(target) = state.surfaces.target(&mut remaining)?
+            {
+                for draw in draws.drain(start..) {
+                    draw.paint(&mut target.pixels, target.width, &mut state.save);
+                }
+            }
         }
         r.finish()?;
         if draws.is_empty() {
             return Ok(false);
+        }
+        if depth == 8 && draws.iter().any(|draw| draw.requires_true_color()) {
+            return Err(Error::Unsupported("direct color order on indexed desktop"));
         }
         self.restore_pointer();
         let mut changed = false;
         for draw in draws {
             let area = draw.area;
             let stride = usize::from(self.width);
-            if !draw.paint(
-                self.pixels.as_chunks_mut::<4>().0,
-                stride,
-                &mut self.orders.get_or_insert_with(Box::default).save,
-            ) {
+            let save = &mut self.orders.get_or_insert_with(Box::default).save;
+            let pixels = self.pixels.as_chunks_mut::<4>().0;
+            if depth == 8 {
+                let indices = self.indices.get_or_insert_with(|| vec![256; pixels.len()]);
+                if !draw.blit(indices, stride, save) {
+                    continue;
+                }
+                indexed::present(area, stride, indices, pixels, &self.palette);
+            } else if !draw.paint(pixels, stride, save) {
                 continue;
-            }
-            changed = true;
-            if let Some(indices) = self.indices.as_deref_mut() {
+            } else if let Some(indices) = self.indices.as_deref_mut() {
                 for row in usize::from(area.y)..usize::from(area.y) + usize::from(area.height) {
                     let start = row * stride + usize::from(area.x);
                     indices[start..start + usize::from(area.width)].fill(256);
                 }
             }
 
+            changed = true;
             #[cfg(feature = "graphics")]
             self.record_overwrite(area, None);
             self.damage.add(area);
@@ -214,6 +262,12 @@ impl Graphics {
 }
 
 impl State {
+    pub(super) fn palette_changed(&mut self) {
+        if let Some(tables) = &mut self.tables {
+            tables.invalidate()
+        }
+    }
+
     pub(super) fn reset_history(&mut self) {
         *self = Self {
             cache: std::mem::take(&mut self.cache),
@@ -225,6 +279,7 @@ impl State {
         &mut self,
         r: &mut Reader<'_>,
         desktop_depth: u16,
+        nscodec: bool,
         limits: Limits,
         remaining: &mut usize,
         palette: &[[u8; 4]; 256],
@@ -234,24 +289,31 @@ impl State {
         let length = i32::from(r.u16_le()? as i16) + 7;
         let flags = r.u16_le()?;
         let kind = r.u8()?;
-        let mut body = Reader::new(r.take(
+        let body = Reader::new(r.take(
             usize::try_from(length).map_err(|_| Error::Invalid("secondary order length"))?,
         )?);
+        if kind == 1 {
+            return self
+                .tables
+                .as_mut()
+                .ok_or(Error::Invalid("unexpected color table"))?
+                .insert(body);
+        }
         if kind == 7 {
             return self.brushes.insert(body, desktop_depth, palette);
         }
         if kind == 3 {
             return self.glyphs.insert(body, flags);
         }
-        let cache::Header {
+        let entry = cache::Entry::read(body, kind, flags, desktop_depth)?;
+        let cache::Entry {
             cache,
             index,
             w,
             h,
-            depth,
-            size,
             key,
-        } = cache::Header::read(&mut body, kind, flags, desktop_depth)?;
+            ..
+        } = entry;
         let (slots, max_pixels) = *CACHES
             .get(usize::from(cache))
             .ok_or(Error::Invalid("bitmap cache ID"))?;
@@ -268,13 +330,10 @@ impl State {
             .ok_or(Error::Limit("cached bitmap pixels"))?;
         let width = usize::from(w);
         let height = usize::from(h);
-        let encoding = if matches!(kind, 2 | 5) {
-            1 | (flags & 0x400)
-        } else {
-            0
-        };
-        let bitmap = bitmap::cache_entry(body.take(size)?, width, height, depth, encoding)?;
-        body.finish()?;
+        let bitmap = entry.decode(nscodec)?;
+        if desktop_depth == 8 && !bitmap.indexed() {
+            return Err(Error::Invalid("indexed bitmap cache depth"));
+        }
         let mut image = Image {
             key,
             width,
@@ -282,7 +341,7 @@ impl State {
             pixels: vec![[0; 4]; pixels],
         };
         for (row, line) in image.pixels.chunks_exact_mut(width).enumerate() {
-            bitmap.paint_row(row, line, None, &[[0; 4]; 256]);
+            bitmap.paint_row(row, line, None, palette);
         }
         self.cache.insert((cache, index), Arc::new(image));
         Ok(())
@@ -292,8 +351,8 @@ impl State {
         &mut self,
         r: &mut Reader<'_>,
         control: u8,
-        width: u16,
-        height: u16,
+        (width, height): (u16, u16),
+        palette: &[[u8; 4]; 256],
         draws: &mut Vec<Draw>,
         work: &mut usize,
     ) -> Result<()> {
@@ -366,16 +425,12 @@ impl State {
         let source = match kind {
             2 => Source::Screen,
             13 | 14 if fields.cache_id as u8 == 0xff => {
-                Source::Cached(self.surfaces.get(fields.index)?.clone())
+                Source::Cached(self.surfaces.get(fields.index)?.clone(), None)
             }
             13 | 14 => {
                 let id = fields.cache_id as u8;
                 let slot = if fields.index == 0x7fff {
-                    CACHES
-                        .get(usize::from(id))
-                        .ok_or(Error::Invalid("bitmap cache ID"))?
-                        .0
-                        - 1
+                    cache::last_slot(id)?
                 } else {
                     fields.index
                 };
@@ -383,7 +438,12 @@ impl State {
                     .cache
                     .get(&(id, slot))
                     .ok_or(Error::Invalid("bitmap cache miss"))?;
-                Source::Cached(image.clone())
+                let map = self
+                    .tables
+                    .as_mut()
+                    .map(|tables| tables.lookup(fields.cache_id >> 8, palette, work))
+                    .transpose()?;
+                Source::Cached(image.clone(), map)
             }
             _ => Source::Solid,
         };
@@ -532,7 +592,7 @@ impl Fields {
             }
             Source::Screen => (sx, sy, i32::from(width), i32::from(height)),
             // MS-RDPEGDI 2.2.2.2.1.1.2.9: cached sources use an inverted Y.
-            Source::Cached(image) => (
+            Source::Cached(image, _) => (
                 sx,
                 image.height as i32 - h - sy,
                 image.width as i32,
@@ -613,12 +673,24 @@ impl Brush {
 }
 
 impl Draw {
+    fn requires_true_color(&self) -> bool {
+        matches!(self.source, Source::Grid(_))
+    }
     fn paint(self, pixels: &mut [[u8; 4]], stride: usize, save: &mut save::Store) -> bool {
         let area = self.area;
         if let Source::Grid(transform) = &self.source {
             transform.paint(area, pixels, stride);
             return true;
         }
+        self.blit(pixels, stride, save)
+    }
+    fn blit<P: indexed::Pixel>(
+        self,
+        pixels: &mut [P],
+        stride: usize,
+        save: &mut save::Store,
+    ) -> bool {
+        let area = self.area;
         if let Source::Save(region) = &self.source {
             return save.transfer(region, area, [self.sx, self.sy], pixels, stride);
         }
@@ -634,7 +706,7 @@ impl Draw {
             let start = (y + row) * stride + x;
             let src = (self.sy + row) * stride + self.sx;
             if let Source::Glyph(glyph) = &self.source {
-                let color = self.brush.color(0, 0);
+                let color = P::from_color(self.brush.color(0, 0));
                 for col in 0..w {
                     if glyph.bit(self.sx + col, self.sy + row) {
                         pixels[start + col] = color;
@@ -643,12 +715,12 @@ impl Draw {
             } else if self.rop == 0xcc && screen {
                 pixels.copy_within(src..src + w, start);
             } else if self.rop == 0xcc
-                && let Source::Cached(image) = &self.source
+                && let Source::Cached(image, None) = &self.source
             {
                 let from = (self.sy + row) * image.width + self.sx;
-                pixels[start..start + w].copy_from_slice(&image.pixels[from..from + w]);
+                P::copy_colors(&mut pixels[start..start + w], &image.pixels[from..from + w]);
             } else if self.rop == 0xf0 && self.brush.style == 0 {
-                pixels[start..start + w].fill(self.brush.color(0, 0));
+                pixels[start..start + w].fill(P::from_color(self.brush.color(0, 0)));
             } else {
                 for j in 0..w {
                     let col = if screen && x > self.sx { w - 1 - j } else { j };
@@ -656,9 +728,14 @@ impl Draw {
                         Source::Solid | Source::Glyph(_) | Source::Save(_) | Source::Grid(_) => {
                             [0; 4]
                         }
-                        Source::Screen => pixels[src + col],
-                        Source::Cached(image) => {
-                            image.pixels[(self.sy + row) * image.width + self.sx + col]
+                        Source::Screen => pixels[src + col].color(),
+                        Source::Cached(image, map) => {
+                            let color = image.pixels[(self.sy + row) * image.width + self.sx + col];
+                            if let Some(map) = map {
+                                indexed::INDICES[map[usize::from(color[2])] as usize]
+                            } else {
+                                color
+                            }
                         }
                     };
                     if self.brush.transparent && self.brush.background_at(x + col, y + row) {
@@ -671,7 +748,8 @@ impl Draw {
                     } else {
                         self.brush.color(x + col, y + row)
                     };
-                    pixels[start + col] = raster(self.rop, p, source, pixels[start + col]);
+                    pixels[start + col] =
+                        P::from_color(raster(self.rop, p, source, pixels[start + col].color()));
                 }
             }
         }

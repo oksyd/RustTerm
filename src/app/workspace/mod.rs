@@ -17,6 +17,7 @@ mod panes;
 mod persistence;
 mod ports;
 mod probing;
+mod rdp_file;
 mod recovery;
 mod render;
 mod resources;
@@ -92,7 +93,7 @@ enum Modal {
         reconnect: Option<Reconnect>,
         split: Option<(usize, Axis)>,
         secret: Entity<TextInput>,
-        sentinel_secret: Option<Entity<TextInput>>,
+        secondary_secret: Option<Entity<TextInput>>,
         credentials: HashMap<gpui::EntityId, CredentialState>,
         auto_connect: bool,
         remember: bool,

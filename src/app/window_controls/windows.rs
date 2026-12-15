@@ -5,8 +5,8 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::ReleaseCapture,
         WindowsAndMessaging::{
-            GetCursorPos, HTCAPTION, IsZoomed, PostMessageW, SC_MOVE, SW_MAXIMIZE, SW_RESTORE,
-            ShowWindowAsync, WM_SYSCOMMAND,
+            GetCursorPos, HTCAPTION, IsZoomed, PostMessageW, SC_MOVE, SC_SIZE, SW_MAXIMIZE,
+            SW_RESTORE, ShowWindowAsync, WM_SYSCOMMAND,
         },
     },
 };
@@ -49,6 +49,19 @@ unsafe fn toggle_maximize_handle(hwnd: HWND) -> bool {
 }
 
 pub(super) fn start_move(window: &Window) -> bool {
+    start_gesture(window, SC_MOVE | HTCAPTION)
+}
+
+fn resize_command(edge: u16) -> Option<u32> {
+    (1..=8).contains(&edge).then_some(SC_SIZE | u32::from(edge))
+}
+
+pub(in crate::app) fn start_resize(window: &Window, edge: u16) -> bool {
+    !window.is_fullscreen()
+        && resize_command(edge).is_some_and(|command| start_gesture(window, command))
+}
+
+fn start_gesture(window: &Window, command: u32) -> bool {
     let Some(hwnd) = native_handle(window) else {
         return false;
     };
@@ -58,11 +71,11 @@ pub(super) fn start_move(window: &Window) -> bool {
         if GetCursorPos(&mut point) == 0 {
             return false;
         }
-        start_move_handle(hwnd, point)
+        start_gesture_handle(hwnd, point, command)
     }
 }
 
-unsafe fn start_move_handle(hwnd: HWND, point: POINT) -> bool {
+unsafe fn start_gesture_handle(hwnd: HWND, point: POINT, command: u32) -> bool {
     // Client mouse-down may have captured the pointer. Transfer the gesture
     // to Windows so it owns dragging, drag-to-restore and edge snapping.
     // SAFETY: caller supplies a live HWND belonging to the current UI thread.
@@ -74,7 +87,7 @@ unsafe fn start_move_handle(hwnd: HWND, point: POINT) -> bool {
         PostMessageW(
             hwnd,
             WM_SYSCOMMAND,
-            (SC_MOVE | HTCAPTION) as usize,
+            command as usize,
             screen_position(point),
         ) != 0
     }

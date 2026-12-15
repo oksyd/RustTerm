@@ -29,7 +29,7 @@ impl SaveError {
 pub(super) struct ProfileCredentials {
     pub id: Uuid,
     pub destination: CredentialChange,
-    pub vpn_password: Option<Secret>,
+    pub route_password: Option<Secret>,
 }
 
 pub(super) struct SaveOutcome {
@@ -86,12 +86,18 @@ fn commit(
                     }
                 }
             }
-            if let Some(password) = changes.vpn_password {
-                let gateway = profile
-                    .connection
-                    .vpn_gateway_mut()
-                    .ok_or(SaveError::InvalidTarget)?;
-                gateway.credential = Some(save_secret(password)?);
+            if let Some(password) = changes.route_password {
+                let credential = if let Some(account) = profile.connection.rdp_gateway_account_mut()
+                {
+                    &mut account.credential
+                } else {
+                    &mut profile
+                        .connection
+                        .vpn_gateway_mut()
+                        .ok_or(SaveError::InvalidTarget)?
+                        .credential
+                };
+                *credential = Some(save_secret(password)?);
             }
         }
         save_config(&config).map_err(SaveError::from)
@@ -174,6 +180,55 @@ mod tests {
     }
 
     #[test]
+    fn rdp_gateway_has_its_own_vault_reference_and_never_aliases_the_desktop() {
+        use rustterm::config::{Connection, Profile, RdpConfig, RdpGatewayAccount};
+        let mut profile = Profile::rdp(
+            "office",
+            RdpConfig {
+                host: "desktop.example.org".into(),
+                username: "desktop".into(),
+                gateway: Some("gateway.example.org".into()),
+                gateway_account: Some(Box::new(RdpGatewayAccount {
+                    username: "gateway".into(),
+                    credential: None,
+                })),
+                ..Default::default()
+            },
+        );
+        let vault = Vault::default();
+        let id = profile.id;
+        let app = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let result = commit(
+            app,
+            Some(ProfileCredentials {
+                id,
+                destination: CredentialChange::Store(Secret::new("desk-value".into())),
+                route_password: Some(Secret::new("gate-value".into())),
+            }),
+            &vault,
+            |_| Ok(()),
+        );
+        result.result.unwrap();
+        profile = result.config.profiles[0].clone();
+        let Connection::Rdp(c) = &profile.connection else {
+            panic!()
+        };
+        let desktop = c.credential.unwrap();
+        let gate = c.gateway_account.as_ref().unwrap().credential.unwrap();
+        assert_ne!(gate, desktop);
+        assert_eq!(
+            profile.credential_references().collect::<Vec<_>>(),
+            [desktop, gate]
+        );
+        assert_eq!(vault.get(gate).unwrap().expose(), "gate-value");
+        assert_eq!(vault.get(desktop).unwrap().expose(), "desk-value");
+        let stored = toml::to_string(&profile).unwrap();
+        assert!(!stored.contains("gate-value") && !stored.contains("desk-value"));
+    }
+    #[test]
     fn destination_and_gateway_passwords_commit_together_under_distinct_references() {
         let (mut config, id, _, vault) = fixture();
         let rustterm::config::Connection::Ssh(ssh) = &mut config.profiles[0].connection else {
@@ -189,7 +244,7 @@ mod tests {
             Some(ProfileCredentials {
                 id,
                 destination: CredentialChange::Store(Secret::new("destination".into())),
-                vpn_password: Some(Secret::new("gateway".into())),
+                route_password: Some(Secret::new("gateway".into())),
             }),
             &vault,
             |candidate| {
@@ -214,7 +269,7 @@ mod tests {
             Some(ProfileCredentials {
                 id,
                 destination: CredentialChange::Store(Secret::new("new password".into())),
-                vpn_password: None,
+                route_password: None,
             }),
             &vault,
             |candidate| {
@@ -240,7 +295,7 @@ mod tests {
                 Some(ProfileCredentials {
                     id,
                     destination: CredentialChange::Store(Secret::new("new password".into())),
-                    vpn_password: None,
+                    route_password: None,
                 }),
                 &vault,
                 |_| {
@@ -289,7 +344,7 @@ mod tests {
                 Some(ProfileCredentials {
                     id,
                     destination: change,
-                    vpn_password: None,
+                    route_password: None,
                 }),
                 &vault,
                 |candidate| {

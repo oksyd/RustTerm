@@ -40,14 +40,20 @@ impl ProfileForm {
         let Some((field, message)) = validation_details(error) else {
             return false;
         };
-        let input = if field == i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE {
-            self.credentials.input.clone()
-        } else if field == i18n_key::CONNECTIONS_CSTP_PASSWORD {
-            self.vpn_password.clone()
-        } else if let Some((_, input)) = self.fields.0.iter().find(|(label, _)| *label == field) {
-            input.clone()
-        } else {
-            return false;
+        let input = match field {
+            i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE => {
+                self.credentials.input.clone()
+            }
+            #[cfg(feature = "rdp-enterprise")]
+            i18n_key::RDP_GATEWAY_PASSWORD => self.rdp_view.gateway_password.clone(),
+            i18n_key::CONNECTIONS_CSTP_PASSWORD => self.vpn_password.clone(),
+            _ => {
+                let Some((_, input)) = self.fields.0.iter().find(|(label, _)| *label == field)
+                else {
+                    return false;
+                };
+                input.clone()
+            }
         };
         for (_, field) in &self.fields.0 {
             field.update(cx, |field, cx| field.clear_validation_error(cx));
@@ -57,6 +63,10 @@ impl ProfileForm {
             .update(cx, |input, cx| input.clear_validation_error(cx));
         self.vpn_password
             .update(cx, |input, cx| input.clear_validation_error(cx));
+        #[cfg(feature = "rdp-enterprise")]
+        self.rdp_view
+            .gateway_password
+            .update(cx, |field, cx| field.clear_validation_error(cx));
         if self.kind == ProfileKind::Rdp {
             self.reveal_rdp_field(field);
         } else {

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 pub(super) enum KeyboardControl {
     Released,
+    LocalShortcuts,
     Pending {
         capture: InputCapture,
         // Ordinary input resumes before the compositor grants system shortcuts again.
@@ -17,6 +18,7 @@ pub(super) enum KeyboardControl {
 
 pub(super) enum ResumeControl {
     Exclusive,
+    LocalShortcuts,
     Limited(Message),
 }
 
@@ -139,6 +141,7 @@ impl RdpView {
             && matches!(
                 self.control,
                 KeyboardControl::Active(_)
+                    | KeyboardControl::LocalShortcuts
                     | KeyboardControl::Limited(_)
                     | KeyboardControl::Pending { resumed: true, .. }
             )
@@ -207,6 +210,7 @@ impl RdpView {
             KeyboardControl::Pending { resumed: true, .. } | KeyboardControl::Active(_) => {
                 Some(ResumeControl::Exclusive)
             }
+            KeyboardControl::LocalShortcuts => Some(ResumeControl::LocalShortcuts),
             KeyboardControl::Limited(reason) => Some(ResumeControl::Limited(reason.clone())),
             _ => None,
         }
@@ -254,7 +258,9 @@ impl RdpView {
         let Some(sender) = &self.sender else {
             return;
         };
-        self.control = if let Some(ResumeControl::Limited(reason)) = previous {
+        self.control = if !self.config.session.shortcuts.redirect(self.fullscreen) {
+            KeyboardControl::LocalShortcuts
+        } else if let Some(ResumeControl::Limited(reason)) = previous {
             KeyboardControl::Limited(reason)
         } else {
             match InputCapture::request(window, sender, &self.window_state.prompts) {
@@ -300,7 +306,7 @@ impl RdpView {
         let (previous, capture) = match &mut self.control {
             KeyboardControl::Pending { capture, .. } => (CaptureStatus::Pending, capture),
             KeyboardControl::Active(capture) => (CaptureStatus::Active, capture),
-            KeyboardControl::Limited(_) => {
+            KeyboardControl::LocalShortcuts | KeyboardControl::Limited(_) => {
                 #[cfg(windows)]
                 self.sync_ime(window);
                 return ControlWake::for_view(self).is_some();
@@ -353,6 +359,7 @@ impl RdpView {
     pub(super) fn control_badge(&self) -> &'static str {
         match self.control {
             KeyboardControl::Released => i18n_key::RDP_KEYBOARD_LOCAL,
+            KeyboardControl::LocalShortcuts => i18n_key::RDP_LOCAL_SHORTCUTS,
             KeyboardControl::Active(_) => i18n_key::RDP_KEYBOARD_REMOTE,
             KeyboardControl::Pending { .. } | KeyboardControl::Limited(_) => {
                 i18n_key::RDP_KEYBOARD_LIMITED
@@ -374,6 +381,10 @@ impl RdpView {
                 i18n_key::RDP_CONTROLLING_REMOTE_DESKTOP_CTRL_ALT_RELEASES,
                 ui::colors().accent,
             ),
+            KeyboardControl::LocalShortcuts => (
+                i18n_key::RDP_SYSTEM_SHORTCUTS_STAY_LOCAL_CTRL_ALT_RELEASES,
+                ui::colors().accent,
+            ),
             KeyboardControl::Limited(_) => (
                 i18n_key::RDP_SYSTEM_SHORTCUTS_STAY_LOCAL_CTRL_ALT_RELEASES,
                 ui::colors().warning,
@@ -383,6 +394,7 @@ impl RdpView {
 
     pub(super) fn control_details(&self) -> String {
         match &self.control {
+            KeyboardControl::LocalShortcuts=>tr(i18n_key::RDP_SYSTEM_SHORTCUTS_STAY_LOCAL_CTRL_ALT_RELEASES).to_owned(),
             KeyboardControl::Limited(reason) => format!(
                 "{}\n{reason}",
                 tr(i18n_key::RDP_EXCLUSIVE_KEYBOARD_CONTROL_IS_UNAVAILABLE_ORDINARY_INPUT_GOES_TO_THE)
@@ -396,6 +408,25 @@ impl RdpView {
 mod tests {
     use super::*;
     use crate::app::input_capture::release_gesture::ReleaseGesture;
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn local_shortcuts_keep_ordinary_remote_input_without_an_exclusive_lease(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.config.session.shortcuts = rustterm::config::RdpShortcuts::Fullscreen;
+                view.request_control(window, cx);
+                assert!(view.remote_input_enabled());
+                assert!(!view.has_native_capture());
+                assert_eq!(view.control_badge(), i18n_key::RDP_LOCAL_SHORTCUTS);
+                view.release_control(cx);
+                assert!(!view.remote_input_enabled());
+            })
+        });
+    }
 
     #[cfg(not(windows))]
     #[gpui::test]

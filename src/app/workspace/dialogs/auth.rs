@@ -21,14 +21,14 @@ impl Workspace {
         &self,
         profile: &Profile,
         secret: &Entity<TextInput>,
-        sentinel: Option<&Entity<TextInput>>,
+        secondary: Option<&Entity<TextInput>>,
         remember: bool,
         tunnel: Option<&TunnelAuth>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let destination = self.credential_field(Owner::Destination, profile, secret, remember, cx);
         let telnet = matches!(profile.connection, Connection::Telnet(_));
-        let has_target_details = destination.is_some() || sentinel.is_some() || telnet;
+        let has_target_details = destination.is_some() || secondary.is_some() || telnet;
         div()
             .flex()
             .flex_col()
@@ -38,7 +38,11 @@ impl Workspace {
             .when(telnet, |body| {
                 body.child(field_hint(key::CONNECTIONS_TELNET_IS_UNENCRYPTED_ENTER_LOGIN_CREDENTIALS_IN_THE_TERMINAL_WHEN))
             })
-            .when_some(sentinel, |body, input| {
+            .when_some(secondary, |body, input| {
+                if let Some(account)=profile.connection.rdp_gateway_account() {
+                    let text=rustterm::trf!(key::RDP_GATEWAY_PASSWORD_FOR,user=&account.username);
+                    return body.child(field_label(text,input.clone()));
+                }
                 body.child(field_label(
                     tr(key::WORKSPACE_SENTINEL_PASSWORD_THIS_CONNECTION_ONLY),
                     input.clone(),
@@ -206,7 +210,7 @@ fn field_hint(key: &'static str) -> Div {
         .child(tr(key))
 }
 
-fn field_label(label: &'static str, input: Entity<TextInput>) -> Div {
+fn field_label(label: impl IntoElement, input: Entity<TextInput>) -> Div {
     let target = input.clone();
     div()
         .debug_selector(|| "connection-auth-field".into())

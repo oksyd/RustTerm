@@ -11,13 +11,13 @@ use super::SecurityProtocol;
 
 pub(super) const REQUESTED_PROTOCOLS: u32 = 0x0000_000a;
 
-pub(super) fn requested_channels(config: &ClientConfig) -> Vec<&'static str> {
+pub(super) fn requested_channels(config: &ClientConfig) -> Vec<&str> {
     let mut channels = Vec::with_capacity(4);
     if config.clipboard {
         channels.push("cliprdr");
     }
     if config.dynamic_resolution
-        || config.audio_output
+        || config.audio_output.local()
         || !config.dynamic_channels.is_empty()
         || config.audio_input
         || config.touch_max_contacts != 0
@@ -27,20 +27,23 @@ pub(super) fn requested_channels(config: &ClientConfig) -> Vec<&'static str> {
     {
         channels.push("drdynvc");
     }
-    if config.audio_output
-        || config.live_drives
-        || !config.shared_drives.is_empty()
-        || !config.peripherals.is_empty()
-    {
-        channels.push("rdpdr");
-    }
-    // MS-RDPEFS requires a companion rdpsnd channel even for a silent client.
-    if config.audio_output || !config.peripherals.is_empty() {
-        channels.push("rdpsnd");
+    let needs_devices = config.live_drives || !config.shared_drives.is_empty();
+    #[cfg(feature = "enterprise")]
+    let needs_devices = needs_devices || !config.peripherals.is_empty();
+    if config.audio_output.local() || needs_devices {
+        // MS-RDPEFS 2.1, product behavior <1>: Windows requires the pair
+        // even when INFO_NOAUDIOPLAYBACK disables sound.
+        channels.extend(["rdpdr", "rdpsnd"]);
     }
     if config.remote_app.is_some() {
         channels.push("rail");
     }
+    channels.extend(
+        config
+            .static_channels
+            .iter()
+            .map(crate::StaticChannelName::as_str),
+    );
     channels
 }
 
@@ -153,7 +156,7 @@ fn client_core(
     core[10..12].copy_from_slice(&config.height.to_le_bytes());
     core[12..14].copy_from_slice(&0xca01u16.to_le_bytes());
     core[14..16].copy_from_slice(&0xaa03u16.to_le_bytes());
-    // Keyboard layout zero asks for the user's server-side layout.
+    core[16..20].copy_from_slice(&config.desktop.keyboard.layout.to_le_bytes());
     core[20..24].copy_from_slice(&1u32.to_le_bytes());
     for (unit, dest) in config
         .client_name
@@ -163,10 +166,12 @@ fn client_core(
     {
         dest.copy_from_slice(&unit.to_le_bytes());
     }
-    core[56..60].copy_from_slice(&4u32.to_le_bytes());
-    core[64..68].copy_from_slice(&12u32.to_le_bytes());
+    core[56..68].copy_from_slice(&config.desktop.keyboard.hardware());
     let (legacy_depth, high_depth, color_flags) = match config.color_depth {
+        ColorDepth::Bpp8 => (0xca01, 8, 0),
+        ColorDepth::Bpp15 => (0xca02, 15, 0),
         ColorDepth::Bpp16 => (0xca03u16, 16u16, 0u16),
+        ColorDepth::Bpp24 => (0xca04, 24, 0),
         // highColorDepth has no 32-bit value; WANT_32BPP_SESSION selects it.
         ColorDepth::Bpp32 => (0xca04, 24, 0x0002),
     };
@@ -386,10 +391,9 @@ fn server_blocks(
                     return Err(Error::Invalid("GCC server core"));
                 }
                 core_seen = true;
-                let requested = if protocol == SecurityProtocol::RdsTls {
-                    4
-                } else {
-                    REQUESTED_PROTOCOLS
+                let requested = match protocol {
+                    SecurityProtocol::Hybrid | SecurityProtocol::HybridEx => REQUESTED_PROTOCOLS,
+                    _ => protocol as u32,
                 };
                 if block.remaining_len() >= 4 && block.u32_le()? != requested {
                     return Err(Error::Invalid("GCC security negotiation mismatch"));
@@ -526,6 +530,32 @@ mod tests {
     }
 
     #[test]
+    fn silent_drives_request_both_device_channels_on_the_wire() {
+        for (live_drives, shared) in [(true, false), (false, true), (true, true)] {
+            let config = ClientConfig {
+                live_drives,
+                shared_drives: shared.then(|| "Local".to_owned()).into_iter().collect(),
+                clipboard: false,
+                dynamic_resolution: false,
+                audio_output: crate::AudioOutput::Off,
+                ..Default::default()
+            };
+            let network = blocks(&config, true)
+                .into_iter()
+                .find(|b| b.0 == 0xc003)
+                .unwrap()
+                .1;
+            let mut data = Reader::new(&network);
+            assert_eq!(data.u32_le().unwrap(), 2);
+            for name in [b"rdpdr\0\0\0", b"rdpsnd\0\0"] {
+                assert_eq!(data.take(8).unwrap(), name);
+                data.skip(4).unwrap();
+            }
+            data.finish().unwrap();
+        }
+    }
+
+    #[test]
     fn touch_digitizer_requests_drdynvc_even_on_a_fixed_bitmap_desktop() {
         let mut config = ClientConfig {
             clipboard: false,
@@ -533,9 +563,12 @@ mod tests {
             ..ClientConfig::default()
         };
         assert!(requested_channels(&config).is_empty());
-        config.peripherals.push(crate::Peripheral::SmartCard);
-        assert_eq!(requested_channels(&config), ["rdpdr", "rdpsnd"]);
-        config.peripherals.clear();
+        #[cfg(feature = "enterprise")]
+        {
+            config.peripherals.push(crate::Peripheral::SmartCard);
+            assert_eq!(requested_channels(&config), ["rdpdr", "rdpsnd"]);
+            config.peripherals.clear();
+        }
         config.touch_max_contacts = 5;
         assert_eq!(requested_channels(&config), ["drdynvc"]);
         config.graphics_pipeline = true;
@@ -545,7 +578,10 @@ mod tests {
     #[test]
     fn requested_color_depth_uses_the_correct_legacy_and_32_bit_fields() {
         for (color_depth, legacy, high, want_32) in [
+            (ColorDepth::Bpp8, 0xca01, 8, 0),
+            (ColorDepth::Bpp15, 0xca02, 15, 0),
             (ColorDepth::Bpp16, 0xca03u16, 16u16, 0u16),
+            (ColorDepth::Bpp24, 0xca04, 24, 0),
             (ColorDepth::Bpp32, 0xca04, 24, 2),
         ] {
             let config = ClientConfig {

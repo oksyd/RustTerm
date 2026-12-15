@@ -105,6 +105,7 @@ jobs:
     timeout-minutes: 90
     env:
       BUILD_TARGET: ${{ matrix.target }}
+      CHECK_RDP_ENTERPRISE: ${{ inputs.save-cache }}
       RUSTFLAGS: ${{ matrix.platform == 'windows-x86_64' && '-C target-feature=+crt-static' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -159,6 +160,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo clippy --locked --lib --bins -p rustterm -p rustrdp
+          if [[ "$CHECK_RDP_ENTERPRISE" == true ]]; then
+            cargo check --locked --tests --features rdp-enterprise
+          fi
           cargo clippy --manifest-path crates/cstp/Cargo.toml --target-dir target --locked --all-targets -- -D warnings
           cargo clippy --manifest-path crates/rustrdp/Cargo.toml --target-dir target --lib --all-features
       - name: Test and package Ubuntu
@@ -198,6 +202,10 @@ jobs:
           $env:PATH = "${env:ProgramFiles}\NASM;$env:PATH"
           cargo clippy --locked --lib --bins -p rustterm -p rustrdp -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Rust safety checks failed' }
+          if ($env:CHECK_RDP_ENTERPRISE -eq 'true') {
+            cargo check --locked --tests --features rdp-enterprise
+            if ($LASTEXITCODE -ne 0) { throw 'Enterprise RDP check failed' }
+          }
           cargo clippy --manifest-path crates/cstp/Cargo.toml --target-dir target --locked --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'CSTP safety checks failed' }
           cargo test --locked -p rustrdp

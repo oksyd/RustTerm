@@ -7,6 +7,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(super) struct LiveDisplays {
     pub(super) ready: bool,
+    pub(super) refresh_ready: bool,
     single_window: bool,
     watch: Option<Task<()>>,
     pending: Option<Pending>,
@@ -144,6 +145,14 @@ impl RdpView {
     }
 
     pub(super) fn request_virtual_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(size) = self.config.desktop_size() else {
+            self.notice = Some(i18n_key::RDP_DESKTOP_LAYOUT_LIMITS);
+            cx.notify();
+            return;
+        };
+        if self.notice == Some(i18n_key::RDP_DESKTOP_LAYOUT_LIMITS) {
+            self.notice = None;
+        }
         let (count, w, h) = (
             self.config.monitor_count,
             self.config.width,
@@ -151,7 +160,7 @@ impl RdpView {
         );
         let scale = resolved_desktop_scale(self.config.desktop_scale, self.device_scale);
         let desktop = RdpDesktopLayout {
-            size: (w.saturating_mul(count.into()), h),
+            size,
             desktop_scale: scale,
         };
         self.submit_layout(
@@ -267,4 +276,33 @@ impl RdpView {
         cx.notify();
         self.request_resize(cx);
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn virtual_layout_switch_uses_the_same_frame_budget_as_connection_startup(
+    app: &mut gpui::TestAppContext,
+) {
+    let (desktop, cx, _session) = super::test_support::connected_desktop(app);
+    cx.update(|window, cx| {
+        desktop.update(cx, |view, cx| {
+            view.handle_event(RdpEvent::DisplayControlReady(true), window, cx);
+            let before = view.desktop_size;
+            view.config.monitor_count = 16;
+            view.config.width = 1920;
+            view.config.height = 1200;
+            view.request_virtual_layout(cx);
+            assert!(!view.displays.switching());
+            assert_eq!(view.desktop_size, before);
+            assert_eq!(view.notice, Some(i18n_key::RDP_DESKTOP_LAYOUT_LIMITS));
+
+            view.config.height = 1080;
+            view.request_virtual_layout(cx);
+            let pending = view.displays.pending.as_ref().unwrap();
+            assert_eq!(pending.expected.len(), 16);
+            assert_eq!(pending.desktop.size, (30720, 1080));
+            assert_eq!(view.desktop_size, before);
+            assert_ne!(view.notice, Some(i18n_key::RDP_DESKTOP_LAYOUT_LIMITS));
+        });
+    });
 }

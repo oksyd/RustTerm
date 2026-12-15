@@ -310,6 +310,22 @@ fn legacy_update_can_finish_only_the_last_manifest_on_a_matching_bundle() {
 }
 
 #[test]
+fn prepared_update_survives_until_the_last_installation_handle_is_dropped() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = root.path().join("installed");
+    let package = root.path().join("new");
+    write_payload(&prefix, CURRENT_VERSION);
+    write_payload(&package, "99.0.0");
+    let installation = Installation::at_portable_executable(&prefix.join(BINARY), None).unwrap();
+    let other_window = installation.clone();
+    installation.prepare_portable(&package, "99.0.0").unwrap();
+    drop(installation);
+    assert!(lock(&prefix).is_err());
+    drop(other_window);
+    lock(&prefix).unwrap();
+}
+
+#[test]
 fn abandoning_preparation_removes_staging_and_releases_the_lock() {
     let (_root, prepared) = prepared();
     let path = prepared.directory.path().to_path_buf();

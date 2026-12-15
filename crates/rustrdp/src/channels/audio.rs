@@ -442,10 +442,13 @@ mod tests {
     }
 
     #[test]
-    fn peripheral_channel_pairs_rdpsnd_without_enabling_playback() {
+    fn device_redirection_pairs_rdpsnd_without_enabling_playback() {
         use crate::{Channel, ClientConfig, channels::Channels};
         let config = ClientConfig {
-            audio_output: false,
+            audio_output: crate::AudioOutput::Off,
+            #[cfg(not(feature = "enterprise"))]
+            shared_drives: vec!["SHARE".into()],
+            #[cfg(feature = "enterprise")]
             peripherals: vec![crate::Peripheral::SmartCard],
             ..Default::default()
         };
@@ -475,7 +478,7 @@ mod tests {
         use crate::multitransport::TransportProtocol::Lossy;
         use crate::{Channel, ClientConfig, channels::Channels};
         let config = ClientConfig {
-            audio_output: true,
+            audio_output: crate::AudioOutput::Client,
             ..Default::default()
         };
         let mut channels = Channels::new(

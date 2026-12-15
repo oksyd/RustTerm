@@ -7,7 +7,7 @@ use std::time::Duration;
 impl RdpView {
     pub(super) fn connect_after_layout(
         &mut self,
-        secret: Secret,
+        secret: RdpSecrets,
         ssh: Option<rustterm::session::SshOptions>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -68,7 +68,7 @@ impl RdpView {
 
     pub(super) fn connect(
         &mut self,
-        secret: Secret,
+        secret: RdpSecrets,
         ssh: Option<rustterm::session::SshOptions>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -83,6 +83,7 @@ impl RdpView {
         self.cursor.update(None);
         self.pointer_task = None;
         self.close_application_windows(cx);
+        self.applications.shell.clear(window);
         self.applications = remote_app::Applications::default();
         self.cancel_file_clipboard_read();
         self.file_transfer = None;
@@ -112,13 +113,14 @@ impl RdpView {
             ssh,
             rustterm::rdp::RdpLocalDevices {
                 audio_muted: self.effective_audio_mute(),
-                #[cfg(windows)]
+                keyboard: keyboard::layout(cx),
+                #[cfg(any(windows, target_os = "linux"))]
                 pen_input: self.touch.has_pen(),
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 pen_input: false,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 touch_max_contacts: self.touch.capacity(),
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 touch_max_contacts: 0,
             },
             self.reconnect_ticket.clone(),
@@ -265,11 +267,48 @@ impl RdpView {
                 self.reconnect_ticket = ticket;
                 return;
             }
+            #[cfg(feature = "rdp-enterprise")]
+            RdpEvent::SecurityKey { rp, action, answer } => {
+                if !answer.is_closed()
+                    && self.input_enabled()
+                    && self.surface_visible()
+                    && window.is_window_active()
+                {
+                    self.release_control(cx);
+                    ui::prompt::security_key(&rp, action, answer, window, cx);
+                }
+                return;
+            }
+            #[cfg(all(feature = "rdp-enterprise", windows))]
+            RdpEvent::LocationAccess(access) => {
+                use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
+                if access.is_closed()
+                    || self.window_state.is_locked()
+                    || !window.is_window_active()
+                    || !self.surface_visible()
+                {
+                    let _ = access.send(false);
+                    return;
+                }
+                // RequestAccessAsync must be started on the foreground UI thread.
+                let request = Geolocator::RequestAccessAsync();
+                cx.spawn(async move |_, _| {
+                    let allowed = match request {
+                        Ok(request) => request
+                            .await
+                            .is_ok_and(|status| status == GeolocationAccessStatus::Allowed),
+                        Err(_) => false,
+                    };
+                    let _ = access.send(allowed);
+                })
+                .detach();
+                return;
+            }
             RdpEvent::TouchReady {
                 channel: _channel,
                 pen: _pen,
             } => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 self.touch.set_channel(_channel, _pen, self.sender.as_ref());
                 cx.notify();
                 return;
@@ -298,6 +337,7 @@ impl RdpView {
                 self.quality = None;
                 self.performance = performance::Performance::default();
                 self.close_application_windows(cx);
+                self.applications.shell.clear(window);
                 self.applications = remote_app::Applications::default();
                 self.resize_task = None;
                 self.last_resize = LastResize::Settled;
@@ -308,6 +348,11 @@ impl RdpView {
                 self.clipboard = clipboard::ClipboardState::default();
                 self.file_transfer = None;
                 self.release_control(cx);
+                self.logon = None;
+                #[cfg(feature = "rdp-enterprise")]
+                {
+                    self.sharing = None;
+                }
                 self.state = State::Connecting;
                 if self.config.remote_app.is_none()
                     && self.surface_visible()
@@ -318,10 +363,22 @@ impl RdpView {
                 }
             }
             RdpEvent::Connected => {
+                #[cfg(feature = "rdp-enterprise")]
+                {
+                    self.sharing = self.config.session.multiparty.then(Default::default);
+                }
                 self.reconnect_ticket = None;
                 self.reconnect_policy = ReconnectPolicy::Manual;
                 self.state = State::Connected;
                 self.error = None;
+                if std::mem::take(&mut self.start_fullscreen)
+                    && self.surface_visible()
+                    && self.focus.is_focused(window)
+                    && window.is_window_active()
+                    && !window.is_fullscreen()
+                {
+                    self.toggle_desktop_fullscreen(window, cx);
+                }
                 self.refresh_keyboard_locks(window, cx);
                 self.request_resize(cx);
             }
@@ -340,6 +397,14 @@ impl RdpView {
                 cx.notify();
                 return;
             }
+            #[cfg(feature = "rdp-enterprise")]
+            RdpEvent::Sharing(status) => {
+                self.sharing = Some(status);
+                if !status.interactive || status.paused {
+                    self.release_control(cx);
+                }
+            }
+            RdpEvent::RefreshReady(ready) => self.displays.refresh_ready = ready,
             RdpEvent::DisplayControlReady(ready) => {
                 self.displays.ready = ready;
                 self.sync_monitor_watch(cx);
@@ -363,6 +428,7 @@ impl RdpView {
                 self.reactivate_keyboard(window, cx);
                 return;
             }
+            RdpEvent::Logon(message) => self.logon = message.map(logon_message),
             RdpEvent::KeyboardIndicators(locks) => {
                 if self.keyboard.remote != Some(locks) && self.config.remote_app.is_none() {
                     self.keyboard.remote = Some(locks);
@@ -394,6 +460,11 @@ impl RdpView {
                 self.file_export_snapshot = None;
                 self.release_control(cx);
                 self.state = State::Disconnected;
+                self.logon = None;
+                #[cfg(feature = "rdp-enterprise")]
+                {
+                    self.sharing = None;
+                }
                 self.notice = None;
                 self.clipboard = clipboard::ClipboardState::default();
                 self.file_transfer = None;
@@ -416,6 +487,11 @@ impl RdpView {
                 self.record_error(&error);
                 self.release_control(cx);
                 self.state = State::Failed;
+                self.logon = None;
+                #[cfg(feature = "rdp-enterprise")]
+                {
+                    self.sharing = None;
+                }
                 self.error = Some(Message::from_error(error));
                 self.notice = None;
                 self.clipboard = clipboard::ClipboardState::default();
@@ -517,10 +593,14 @@ impl RdpView {
                         if reply.is_closed() {
                             return;
                         }
-                        let current = this.update(cx, |this, _| {
-                            (!this.closed && this.state == State::WaitingCertificate,
-                             this.surface_visible())
-                        }).ok();
+                        let current = this
+                            .update(cx, |this, _| {
+                                (
+                                    !this.closed && this.state == State::WaitingCertificate,
+                                    this.surface_visible(),
+                                )
+                            })
+                            .ok();
                         match current {
                             Some((true, true)) => {
                                 if let Some(permit) = prompts.acquire() {
@@ -532,38 +612,44 @@ impl RdpView {
                         }
                         Timer::after(Duration::from_millis(100)).await;
                     };
-                    let detail = match previous_fingerprint {
-                        Some(previous) => rustterm::trf!(
-                            i18n_key::RDP_THE_RDP_SERVER_CERTIFICATE_HAS_CHANGED_SERVER_HOST_PORT_SAVED,
-                            host = host, port = port, previous = previous, fingerprint = fingerprint
-                        ),
-                        None => rustterm::trf!(
-                            i18n_key::RDP_SERVER_HOST_PORT_CERTIFICATE_SHA_256_FINGERPRINT_VERIFY_THIS_FINGERPRINT,
-                            host = host, port = port, fingerprint = fingerprint
-                        ),
-                    };
-                    let response = prompt_window.get().update(cx, |_, window, cx| window.prompt(
-                        PromptLevel::Warning,
-                        tr(i18n_key::RDP_VERIFY_RDP_SERVER_CERTIFICATE),
-                        Some(&detail),
-                        &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::RDP_TRUST_ONCE), tr(i18n_key::TERMINAL_TRUST_AND_SAVE)],
-                        cx,
-                    ));
+                    let (title, detail) = ui::prompt::rdp_trust(
+                        &host,
+                        port,
+                        &fingerprint,
+                        previous_fingerprint.as_deref(),
+                    );
+                    let response = prompt_window.get().update(cx, |_, window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            tr(title),
+                            Some(&detail.render()),
+                            &[
+                                tr(i18n_key::COMMON_CANCEL),
+                                tr(i18n_key::RDP_TRUST_ONCE),
+                                tr(i18n_key::TERMINAL_TRUST_AND_SAVE),
+                            ],
+                            cx,
+                        )
+                    });
                     let answer = match response {
                         Ok(response) => response.await.ok(),
                         Err(_) => None,
                     };
                     let valid = permit.is_valid();
-                    let current = this.update(cx, |this, cx| {
-                        let current = valid && !this.window_state.is_locked()
-                            && !this.closed && this.state == State::WaitingCertificate;
-                        if current {
-                            this.state = State::Connecting;
-                            cx.emit(PaneEvent::Activity);
-                            cx.notify();
-                        }
-                        current
-                    }).unwrap_or(false);
+                    let current = this
+                        .update(cx, |this, cx| {
+                            let current = valid
+                                && !this.window_state.is_locked()
+                                && !this.closed
+                                && this.state == State::WaitingCertificate;
+                            if current {
+                                this.state = State::Connecting;
+                                cx.emit(PaneEvent::Activity);
+                                cx.notify();
+                            }
+                            current
+                        })
+                        .unwrap_or(false);
                     let decision = match (current, answer) {
                         (true, Some(1)) => CertificateDecision::Once,
                         (true, Some(2)) => CertificateDecision::Save,
@@ -573,7 +659,8 @@ impl RdpView {
                     // A native prompt cannot be dismissed programmatically.
                     // Its permit remains exclusive even when its pane closes.
                     drop(permit);
-                }).detach();
+                })
+                .detach();
             }
             RdpEvent::Clipboard {
                 revision,
@@ -725,6 +812,25 @@ impl RdpView {
     }
 }
 
+fn logon_message(message: rustrdp::LogonNotification) -> Message {
+    use rustrdp::LogonNotification::*;
+    let session = |key, id: u32| Message::with_arg(key, "id", id.to_string());
+    let status = |key, code: u32| Message::with_arg(key, "status", format!("0x{code:08X}"));
+    match message {
+        Busy(id) => session(i18n_key::RDP_LOGON_BUSY, id),
+        DisconnectRefused(id) => session(i18n_key::RDP_LOGON_REFUSED, id),
+        NoPermission(id) => session(i18n_key::RDP_LOGON_PERMISSION, id),
+        Contention(id) => session(i18n_key::RDP_LOGON_CONTENTION, id),
+        Reconnect(id) => session(i18n_key::RDP_LOGON_RECONNECT, id),
+        Terminating(id) => session(i18n_key::RDP_LOGON_TERMINATING, id),
+        AccessDenied => Message::new(i18n_key::RDP_LOGON_DENIED),
+        InvalidCredentials(s) => status(i18n_key::RDP_LOGON_CREDENTIALS, s),
+        ChangePassword(s) => status(i18n_key::RDP_LOGON_CHANGE, s),
+        Failure(s) => status(i18n_key::RDP_LOGON_FAILED, s),
+        Warning(s) => status(i18n_key::RDP_LOGON_WARNING, s),
+    }
+}
+
 fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -> RdpConfig {
     let mut config = saved.clone();
     config.desktop_scale = Some(resolved_desktop_scale(saved.desktop_scale, device_scale));
@@ -740,6 +846,54 @@ fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    #[cfg(feature = "rdp-enterprise")]
+    fn multiparty_viewers_do_not_send_input_while_waiting_or_paused(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.input_enabled());
+                let mut status = rustrdp::multiparty::Status {
+                    joined: true,
+                    view: true,
+                    participants: 2,
+                    ..Default::default()
+                };
+                view.handle_event(RdpEvent::Sharing(status), window, cx);
+                assert!(!view.input_enabled());
+                status.interactive = true;
+                view.handle_event(RdpEvent::Sharing(status), window, cx);
+                assert!(view.input_enabled());
+                status.paused = true;
+                view.handle_event(RdpEvent::Sharing(status), window, cx);
+                assert!(!view.input_enabled());
+            })
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn winlogon_dialog_can_clear_without_clearing_other_errors(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.handle_event(
+                    RdpEvent::Logon(Some(rustrdp::LogonNotification::Busy(42))),
+                    window,
+                    cx,
+                );
+                assert!(view.logon.as_ref().unwrap().render().contains("42"));
+                view.error = Some(Message::new(i18n_key::RDP_LOCAL_MONITORS_UNAVAILABLE));
+                view.handle_event(RdpEvent::Logon(None), window, cx);
+                assert!(view.logon.is_none() && view.error.is_some());
+                assert!(view.state == State::Connected);
+            });
+        });
+    }
 
     #[cfg(not(windows))]
     #[gpui::test]

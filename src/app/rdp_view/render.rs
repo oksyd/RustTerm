@@ -369,7 +369,15 @@ impl Render for RdpView {
             self.toolbar_focus.reset_return();
             self.menu_anchors.fill(None);
             self.windowed_fullscreen_button = None;
+            let shortcuts = self.config.session.shortcuts;
+            let reroute = self.captures_keyboard()
+                && shortcuts.redirect(self.fullscreen) != shortcuts.redirect(immersive);
             self.fullscreen = immersive;
+            if reroute {
+                // Release held input before transferring ownership of system keys.
+                self.drop_control();
+                self.request_control(window, cx);
+            }
             self.cancel_toolbar_drag();
             self.toolbar_hovered = false;
             self.show_fullscreen_bar(cx);
@@ -727,10 +735,17 @@ impl RdpView {
             .as_ref()
             .filter(|_| self.state == State::Connected)
             .map(Message::render)
-            .or_else(|| match &self.clipboard.feedback {
-                Some(Feedback::Rejected(_)) => self.clipboard.feedback_text(),
-                _ => None,
-            });
+            .or_else(|| self.logon.as_ref().map(Message::render));
+        #[cfg(feature = "rdp-enterprise")]
+        let copy_error = copy_error.or_else(|| {
+            self.sharing
+                .filter(|s| !s.interactive)
+                .map(|s| sharing_text(s).to_owned())
+        });
+        let copy_error = copy_error.or_else(|| match &self.clipboard.feedback {
+            Some(Feedback::Rejected(_)) => self.clipboard.feedback_text(),
+            _ => None,
+        });
         let feedback = copy_error
             .as_ref()
             .map(|text| (text.clone(), ui::colors().danger, true))
@@ -849,6 +864,7 @@ impl RdpView {
                             this.error = None;
                         }
                         this.notice = None;
+                        this.logon = None;
                         this.clipboard.feedback = None;
                         cx.emit(PaneEvent::Activity);
                         cx.notify();
@@ -880,7 +896,7 @@ impl RdpView {
     }
 
     fn paint_desktop(&mut self, viewport: Bounds<Pixels>, window: &mut Window, cx: &Context<Self>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.sync_touch_surface(viewport, window);
         if self.images.is_empty() || !self.surface_visible() {
             self.invalidate_frame_acknowledgements();
@@ -1627,7 +1643,7 @@ mod tests {
             let launch = RdpLaunch {
                 reconnect: None,
                 config: RdpConfig::default(),
-                secret: Secret::new(String::new()),
+                secret: rustterm::config::Secret::new(String::new()).into(),
                 ssh: None,
                 view: None,
             };

@@ -1,5 +1,5 @@
-//! MS-RDPEGDI 2.2.2.2.1.2.2–3. Only the negotiated large tile cache persists.
-use super::{CACHES, Image};
+//! MS-RDPEGDI 2.2.2.2.1.2.2–3 and 2.2.2.2.1.2.8. Only the negotiated large tile cache persists.
+use super::{CACHES, Image, bitmap};
 use crate::{
     BitmapOrigin, CachedBitmap, ConnectionInfo, Error, Limits, Result, graphics::Graphics,
     wire::Reader,
@@ -78,89 +78,158 @@ impl Graphics {
     }
 }
 
-pub(super) struct Header {
+pub(super) struct Entry<'a> {
     pub cache: u8,
     pub index: u16,
     pub w: u16,
     pub h: u16,
-    pub depth: u16,
-    pub size: usize,
     pub key: Option<(u64, u16)>,
+    data: Data<'a>,
 }
 
-impl Header {
-    pub fn read(body: &mut Reader<'_>, kind: u8, flags: u16, desktop_depth: u16) -> Result<Self> {
-        match kind {
+enum Data<'a> {
+    Classic {
+        bytes: &'a [u8],
+        depth: u16,
+        encoding: u16,
+    },
+    Extended(bitmap::Extended<'a>),
+}
+
+impl<'a> Entry<'a> {
+    pub fn read(mut body: Reader<'a>, kind: u8, flags: u16, desktop_depth: u16) -> Result<Self> {
+        let mut entry = match kind {
             0 | 2 => {
                 let cache = body.u8()?;
                 body.skip(1)?;
                 let w = u16::from(body.u8()?);
                 let h = u16::from(body.u8()?);
                 let depth = match (body.u8()?, desktop_depth) {
-                    (16, 15) => 15,
-                    (bits @ (16 | 24 | 32), _) => u16::from(bits),
+                    // xrdp may report the RGB555 depth in place of its storage width.
+                    (15 | 16, 15) => 15,
+                    (bits @ (8 | 16 | 24 | 32), _) => u16::from(bits),
                     _ => return Err(Error::Unsupported("cached bitmap depth")),
                 };
                 let size = usize::from(body.u16_le()?);
                 let index = body.u16_le()?;
-                Ok(Self {
+                let encoding = if kind == 2 { 1 | (flags & 0x400) } else { 0 };
+                let data = Data::Classic {
+                    bytes: body.take(size)?,
+                    depth,
+                    encoding,
+                };
+                Self {
                     cache,
+                    index,
                     w,
                     h,
-                    depth,
-                    size,
-                    index,
                     key: None,
-                })
-            }
-            4 | 5 => {
-                let cache = (flags & 7) as u8;
-                let depth = match (flags >> 3) & 15 {
-                    4 if desktop_depth == 15 => 15,
-                    4 => 16,
-                    5 => 24,
-                    6 => 32,
-                    _ => return Err(Error::Unsupported("revision 2 bitmap depth")),
-                };
-                let key = if flags & 0x100 != 0 {
-                    let lo = u64::from(body.u32_le()?);
-                    let hi = u64::from(body.u32_le()?);
-                    (cache == PERSISTENT_ID && flags & 0x800 == 0)
-                        .then_some((lo | (hi << 32), desktop_depth))
-                } else {
-                    None
-                };
-                let w = compact16(body)?;
-                let h = if flags & 0x80 != 0 {
-                    w
-                } else {
-                    compact16(body)?
-                };
-                let size = compact32(body)?;
-                let mut index = compact16(body)?;
-                if flags & 0x800 != 0 {
-                    if index != 0x7fff {
-                        return Err(Error::Invalid("cache waiting list index"));
-                    }
-                    index = CACHES
-                        .get(usize::from(cache))
-                        .ok_or(Error::Invalid("bitmap cache ID"))?
-                        .0
-                        - 1;
+                    data,
                 }
-                Ok(Self {
-                    cache,
-                    w,
-                    h,
-                    depth,
-                    size,
-                    index,
-                    key,
-                })
             }
-            _ => Err(Error::Unsupported("secondary drawing order")),
+            4 | 5 | 8 => Self::modern(&mut body, kind, flags, desktop_depth)?,
+            _ => return Err(Error::Unsupported("secondary drawing order")),
+        };
+        body.finish()?;
+        if matches!(kind, 4 | 5 | 8) && flags & 0x800 != 0 {
+            if entry.index != 0x7fff {
+                return Err(Error::Invalid("cache waiting list index"));
+            }
+            entry.index = last_slot(entry.cache)?;
+            entry.key = None;
+        }
+        Ok(entry)
+    }
+
+    fn modern(body: &mut Reader<'a>, kind: u8, flags: u16, desktop_depth: u16) -> Result<Self> {
+        let cache = (flags & 7) as u8;
+        let depth = match (flags >> 3) & 15 {
+            3 => 8,
+            4 => 16,
+            5 => 24,
+            6 => 32,
+            _ => return Err(Error::Unsupported("bitmap cache depth")),
+        };
+        let index = if kind == 8 { body.u16_le()? } else { 0 };
+        let key = if kind == 8 || flags & 0x100 != 0 {
+            let lo = u64::from(body.u32_le()?);
+            let hi = u64::from(body.u32_le()?);
+            (cache == PERSISTENT_ID).then_some((lo | hi << 32, desktop_depth))
+        } else {
+            None
+        };
+        if kind == 8 {
+            let mut bitmap = bitmap::Extended::read(body)?;
+            if bitmap.depth != depth {
+                return Err(Error::Invalid("revision 3 bitmap depth"));
+            }
+            if depth == 16 && desktop_depth == 15 {
+                bitmap.depth = 15;
+            }
+            return Ok(Self {
+                cache,
+                index,
+                w: bitmap.width,
+                h: bitmap.height,
+                key,
+                data: Data::Extended(bitmap),
+            });
+        }
+        let depth = if depth == 16 && desktop_depth == 15 {
+            15
+        } else {
+            depth
+        };
+        let w = compact16(body)?;
+        let h = if flags & 0x80 != 0 {
+            w
+        } else {
+            compact16(body)?
+        };
+        let size = compact32(body)?;
+        let index = compact16(body)?;
+        let encoding = if kind == 5 { 1 | (flags & 0x400) } else { 0 };
+        let data = Data::Classic {
+            bytes: body.take(size)?,
+            depth,
+            encoding,
+        };
+        Ok(Self {
+            cache,
+            index,
+            w,
+            h,
+            key,
+            data,
+        })
+    }
+
+    pub fn decode(self, nscodec: bool) -> Result<bitmap::Bitmap<'a>> {
+        let width = usize::from(self.w);
+        let height = usize::from(self.h);
+        match self.data {
+            Data::Classic {
+                bytes,
+                depth,
+                encoding,
+            } => bitmap::cache_entry(bytes, width, height, depth, encoding),
+            Data::Extended(bitmap) => Ok(bitmap::Bitmap {
+                left: 0,
+                top: 0,
+                width,
+                visible_width: width,
+                visible_height: height,
+                pixels: bitmap.pixels(nscodec)?,
+            }),
         }
     }
+}
+
+pub(super) fn last_slot(cache: u8) -> Result<u16> {
+    CACHES
+        .get(usize::from(cache))
+        .map(|(slots, _)| slots - 1)
+        .ok_or(Error::Invalid("bitmap cache ID"))
 }
 
 pub(super) fn compact16(body: &mut Reader<'_>) -> Result<u16> {

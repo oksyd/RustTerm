@@ -147,7 +147,7 @@ fn ready() -> Client<Mock> {
             .iter()
             .any(|m| m == &packet(&[0x40000001, 0, 0x100]))
     );
-    assert!(!c.device.active);
+    assert!(!c.slots.get_mut(&0).unwrap().device.active);
     c.open(12).unwrap();
     let messages = c.receive(12, &hello()).unwrap();
     assert!(
@@ -155,7 +155,7 @@ fn ready() -> Client<Mock> {
             .iter()
             .any(|m| m.starts_with(&packet(&[0x40000001, 0, 0x101, 1, 4])))
     );
-    assert!(c.device.active);
+    assert!(c.slots.get_mut(&0).unwrap().device.active);
     c
 }
 
@@ -165,7 +165,7 @@ fn exchange_and_claim_lifetime_follow_ms_rdpeusb_4_1_1() {
     assert!(c.open(13).is_err());
     assert!(c.receive(12, &hello()).unwrap().is_empty());
     c.close(12);
-    assert!(!c.device.active);
+    assert!(!c.slots.get_mut(&0).unwrap().device.active);
     assert!(c.receive(12, &hello()).is_err());
     c.close(11);
     c.open(22).unwrap();
@@ -206,7 +206,7 @@ fn ms_rdpeusb_4_1_4_bulk_transfer_and_4_1_5_completion_use_negotiated_pipes() {
     );
     c.receive(12, &packet(&[0x40000004, 0, 0x101, 0])).unwrap();
     assert!(c.receive(12, &write).unwrap().is_empty());
-    assert_eq!(c.device.writes, b"xyz");
+    assert_eq!(c.slots.get_mut(&0).unwrap().device.writes, b"xyz");
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn isochronous_requests_cannot_use_a_bulk_pipe() {
     let req = isoch(false, 9, output, &[0, 8], 16);
     let reply = c.receive(12, &req).unwrap().remove(0);
     assert_eq!(&reply[24..28], &0x80000300u32.to_le_bytes());
-    assert!(c.device.writes.is_empty());
+    assert!(c.slots.get_mut(&0).unwrap().device.writes.is_empty());
 }
 
 fn alternate(setting: u8) -> Vec<u8> {
@@ -305,13 +305,13 @@ fn isochronous_in_preserves_offsets_and_only_packs_successful_data() {
     ]);
     expected.extend([0, 1, 2, 12, 13, 14, 15, 16, 17]);
     assert_eq!(c.receive(12, &req).unwrap(), [expected]);
-    c.device.fail_iso = true;
+    c.slots.get_mut(&0).unwrap().device.fail_iso = true;
     let reply = c.receive(12, &req).unwrap().remove(0);
     assert_eq!(&reply[24..40], &packet(&[0xc0000b00, 73, 3, 3]));
     assert_eq!(&reply[8..12], &0x102u32.to_le_bytes());
     assert_eq!(reply.len(), 84);
-    c.device.fail_iso = false;
-    c.device.overrun = true;
+    c.slots.get_mut(&0).unwrap().device.fail_iso = false;
+    c.slots.get_mut(&0).unwrap().device.overrun = true;
     assert!(c.receive(12, &req).is_err());
 }
 #[test]
@@ -325,18 +325,18 @@ fn isochronous_out_honors_no_ack_and_alternate_lifetime() {
     let silent = isoch(false, 0x80000013, output, &[0, 4], 10);
     assert!(c.receive(12, &silent).unwrap().is_empty());
     assert_eq!(
-        c.device.writes,
+        c.slots.get_mut(&0).unwrap().device.writes,
         (0u8..10).cycle().take(20).collect::<Vec<_>>()
     );
-    c.device.deny_alternate = true;
+    c.slots.get_mut(&0).unwrap().device.deny_alternate = true;
     let denied = c.receive(12, &alternate(0)).unwrap().remove(0);
     assert_ne!(&denied[24..28], &[0; 4]);
-    assert_eq!(c.device.alternate, 1);
-    c.device.deny_alternate = false;
+    assert_eq!(c.slots.get_mut(&0).unwrap().device.alternate, 1);
+    c.slots.get_mut(&0).unwrap().device.deny_alternate = false;
     c.receive(12, &alternate(0)).unwrap();
-    assert_eq!(c.device.alternate, 0);
+    assert_eq!(c.slots.get_mut(&0).unwrap().device.alternate, 0);
     c.receive(12, &req).unwrap();
-    assert_eq!(c.device.writes.len(), 20);
+    assert_eq!(c.slots.get_mut(&0).unwrap().device.writes.len(), 20);
 }
 #[test]
 fn malformed_isochronous_transfers_never_touch_the_device() {
@@ -358,32 +358,98 @@ fn malformed_isochronous_transfers_never_touch_the_device() {
     let mut scheduled = req;
     scheduled[28] = 0;
     c.receive(12, &scheduled).unwrap();
-    assert!(c.device.writes.is_empty());
+    assert!(c.slots.get_mut(&0).unwrap().device.writes.is_empty());
 }
 
 #[test]
 fn device_advertises_no_ack_only_if_it_can_convey_isochronous_data() {
     let mut desc = Mock::default().attach().unwrap();
-    assert!(desc.announce().unwrap().ends_with(&10u32.to_le_bytes()));
+    assert!(
+        desc.announce(DEVICE)
+            .unwrap()
+            .ends_with(&10u32.to_le_bytes())
+    );
     for ep in &mut desc.interfaces[1].endpoints {
         ep.packet = 0;
     }
-    assert!(desc.announce().unwrap().ends_with(&[0; 4]));
+    assert!(desc.announce(DEVICE).unwrap().ends_with(&[0; 4]));
     desc.interfaces.truncate(1);
-    assert!(desc.announce().unwrap().ends_with(&[0; 4]));
+    assert!(desc.announce(DEVICE).unwrap().ends_with(&[0; 4]));
 }
 
 #[test]
 fn alternate_setting_requires_one_default_and_unique_endpoints() {
     let mut desc = Mock::default().attach().unwrap();
     desc.interfaces[1].number = 1;
-    assert!(desc.announce().is_none());
+    assert!(desc.announce(DEVICE).is_none());
     desc.interfaces[1].number = 0;
     desc.interfaces[1].alternate = 0;
-    assert!(desc.announce().is_none());
+    assert!(desc.announce(DEVICE).is_none());
     desc.interfaces[1].alternate = 1;
     desc.interfaces[1].endpoints[0].address = 2;
-    assert!(desc.announce().is_none());
+    assert!(desc.announce(DEVICE).is_none());
     desc.interfaces[1].endpoints[0].address = 0;
-    assert!(desc.announce().is_none());
+    assert!(desc.announce(DEVICE).is_none());
+}
+
+#[test]
+fn every_usb_device_gets_a_distinct_dvc_interface_and_release_lifetime() {
+    let mut client = Client::multiple(vec![Mock::default(), Mock::default()]).unwrap();
+    client.open(1).unwrap();
+    let replies = client.receive(1, &hello()).unwrap();
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|p| **p == packet(&[SINK, 0, 0x100]))
+            .count(),
+        2
+    );
+    client.open(2).unwrap();
+    client.open(3).unwrap();
+    assert!(client.open(4).is_err());
+    let second = client.receive(3, &hello()).unwrap();
+    let first = client.receive(2, &hello()).unwrap();
+    assert!(first[2].starts_with(&packet(&[SINK, 0, 0x101, 1, 4])));
+    assert!(second[2].starts_with(&packet(&[SINK, 0, 0x101, 1, 5])));
+    let text = |interface| packet(&[PROXY | interface, 17, 0x104, 0, 0]);
+    assert!(client.receive(3, &text(4)).unwrap().is_empty());
+    assert!(client.receive(2, &text(5)).unwrap().is_empty());
+    assert!(client.receive(3, &text(5)).unwrap()[0].starts_with(&packet(&[STUB | 5, 17])));
+    client.close(2);
+    assert!(client.receive(2, &text(4)).is_err());
+    assert!(!client.receive(3, &text(5)).unwrap().is_empty());
+    client.close(1);
+    assert!(client.receive(3, &text(5)).is_err());
+    assert!(Client::multiple(Vec::<Mock>::new()).is_err());
+}
+
+#[test]
+fn combined_devices_can_register_independent_dvc_instances() {
+    let client = crate::ClientConfig {
+        dynamic_channels: vec![CHANNEL_NAME.into(); 48],
+        ..Default::default()
+    };
+    assert!(client.validate().is_ok());
+}
+
+#[test]
+fn hotplug_requires_a_new_channel_and_never_reuses_an_old_handle() {
+    let mut client = ready();
+    assert_eq!(client.remove(0), Some(12));
+    assert!(client.receive(12, &hello()).is_err());
+    assert_eq!(
+        client.insert(0, Mock::default()).unwrap(),
+        Some((11, packet(&[SINK, 0, 0x100])))
+    );
+    client.open(13).unwrap();
+    assert!(client.receive(13, &hello()).is_ok());
+    assert_eq!(client.remove(0), Some(13));
+    assert_eq!(client.remove(0), None);
+    client.insert(7, Mock::default()).unwrap();
+    assert_eq!(client.remove(7), None);
+    assert!(client.open(14).is_err());
+    client.insert(3, Mock::default()).unwrap();
+    client.open(15).unwrap();
+    let replies = client.receive(15, &hello()).unwrap();
+    assert!(replies[2].starts_with(&packet(&[SINK, 0, 0x101, 1, 7])));
 }
