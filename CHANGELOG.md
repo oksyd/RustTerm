@@ -1,3 +1,8 @@
+## [0.1.41] - 2026-12-15
+
+### 🚀 Features
+
+- Expand RDP capabilities
 ## [0.1.40] - 2026-12-14
 
 ### 🚀 Features
@@ -9,6 +14,10 @@
 ### 🐛 Bug Fixes
 
 - *(rdp)* Handle inactive channels and mixed transports during soft-sync
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.40
 ## [0.1.39] - 2026-12-13
 
 ### 🚀 Features
