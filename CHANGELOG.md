@@ -1,8 +1,17 @@
+## [0.1.42] - 2026-12-16
+
+### 🚀 Features
+
+- Manage sessions across windows and restore multi-window layouts
 ## [0.1.41] - 2026-12-15
 
 ### 🚀 Features
 
 - Expand RDP capabilities
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.41
 ## [0.1.40] - 2026-12-14
 
 ### 🚀 Features
