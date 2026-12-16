@@ -1376,6 +1376,8 @@ mod tests {
     fn reconnect_keeps_the_query_and_the_archived_match_and_scroll_position(
         app: &mut gpui::TestAppContext,
     ) {
+        use rustterm::terminal::SearchHighlight;
+
         let dir = tempfile::tempdir().unwrap();
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let output = format!("Ready\r\nReady\r\n{}", "line\r\n".repeat(80));
@@ -1405,17 +1407,32 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
                 cx.run_until_parked();
-                let snapshot = pane.update_in(cx, |view, window, cx| {
+                let (snapshot, grid_ready) = pane.update_in(cx, |view, window, cx| {
                     view.poll(window, cx);
-                    view.snapshot.clone().unwrap()
+                    let snapshot = view.snapshot.clone().unwrap();
+                    let grid_ready = !view.resize.is_pending()
+                        && view.resize.requested_size() == (snapshot.columns, snapshot.rows);
+                    (snapshot, grid_ready)
                 });
-                if snapshot.is_read_only == archive
+                if grid_ready
+                    && snapshot.is_read_only == archive
                     && snapshot.search.complete
                     && snapshot.search.matches == 2
                     && snapshot.search.current == current
                 {
+                    assert_eq!(snapshot.search.query, "Ready");
                     assert!(snapshot.search.case_sensitive);
-                    break snapshot.display_offset;
+                    if let Some(row) = current {
+                        // Both matches are at the top. The offset from the bottom
+                        // changes with the grid height, even when the top row stays put.
+                        assert!(snapshot.history_size > 0);
+                        assert_eq!(snapshot.display_offset, snapshot.history_size);
+                        assert_eq!(
+                            snapshot.lines[row].cells[0].search_highlight,
+                            Some(SearchHighlight::Current)
+                        );
+                    }
+                    break snapshot.rows;
                 }
                 assert!(Instant::now() < deadline, "{:?}", snapshot.search);
                 std::thread::sleep(Duration::from_millis(5));
@@ -1423,8 +1440,7 @@ mod tests {
         };
         wait(cx, None, false);
         cx.simulate_keystrokes("enter enter");
-        let offset = wait(cx, Some(1), false);
-        assert!(offset > 0);
+        wait(cx, Some(1), false);
         pane.update_in(cx, |view, window, cx| {
             view.reconnect(second, cx);
             view.poll(window, cx);
@@ -1434,9 +1450,9 @@ mod tests {
         });
         wait(cx, None, false);
         pane.update_in(cx, |view, window, cx| view.choose_run(0, window, cx));
-        assert_eq!(wait(cx, Some(1), true), offset);
+        let rows = wait(cx, Some(1), true);
         cx.simulate_resize(gpui::size(px(352.), px(600.)));
-        cx.run_until_parked();
+        assert!(wait(cx, Some(1), true) < rows);
         let input = cx.debug_bounds("terminal-search-input").unwrap();
         assert!(
             input.size.width >= px(120.),
@@ -1447,7 +1463,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         wait(cx, Some(0), false);
         cx.simulate_keystrokes("shift-enter");
-        assert_eq!(wait(cx, Some(1), true), offset);
+        wait(cx, Some(1), true);
         pane.update_in(cx, |view, _, cx| {
             assert!(!view.send_input(Command::Input(b"old".to_vec()), false, cx));
             view.set_sftp_follow(true);
