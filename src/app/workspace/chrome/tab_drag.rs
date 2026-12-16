@@ -604,7 +604,7 @@ mod tests {
     fn first_tab(cx: &mut gpui::VisualTestContext) -> (usize, Point<Pixels>) {
         cx.update(|window, cx| {
             let strip = &cx.global::<Targets>().strips[&window.window_handle().window_id()];
-            let slot = &strip.slots[0];
+            let slot = strip.slots.first().expect("drag requires a visible tab");
             (
                 slot.first,
                 point(px(slot.left.midpoint(slot.right)), strip.bounds.center().y),
@@ -714,15 +714,20 @@ mod tests {
     #[gpui::test]
     fn tool_overlay_does_not_accept_drops_on_the_hidden_session(app: &mut gpui::TestAppContext) {
         let (_dir, ws, cx) = test_support::workspace(app, Default::default());
-        cx.simulate_resize(size(px(520.), px(630.)));
+        let minimum = crate::app::workspace_window_options(Bounds::default())
+            .window_min_size
+            .expect("minimum workspace size");
+        cx.simulate_resize(minimum);
         ws.update_in(cx, |ws, window, cx| {
             window.activate_window();
             ws.open_session_tool(crate::app::pane::SessionTool::Commands, window, cx);
         });
         cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, _| ws.dock.overlay));
         let (_, origin) = first_tab(cx);
         let overlay = cx.debug_bounds("session-utility").unwrap().center();
         drag(cx, origin, overlay);
+        assert!(cx.debug_bounds("tab-detach-preview").is_none());
         cx.simulate_mouse_up(overlay, MouseButton::Left, Default::default());
         cx.run_until_parked();
         ws.read_with(cx, |ws, _| {
