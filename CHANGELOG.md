@@ -1,8 +1,17 @@
+## [0.1.43] - 2026-12-16
+
+### 🚀 Features
+
+- Preserve session state across tabs, windows, and reconnects
 ## [0.1.42] - 2026-12-16
 
 ### 🚀 Features
 
 - Manage sessions across windows and restore multi-window layouts
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.42
 ## [0.1.41] - 2026-12-15
 
 ### 🚀 Features
