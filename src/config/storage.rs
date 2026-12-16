@@ -73,6 +73,16 @@ impl Drop for ConfigLock {
 }
 
 pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
+    read_optional_bytes(path)?
+        .map(|bytes| {
+            String::from_utf8(bytes).map_err(|_| {
+                super::invalid(i18n_key::CONNECTIONS_THE_CONFIGURATION_FILE_IS_NOT_VALID_UTF_8)
+            })
+        })
+        .transpose()
+}
+
+pub(super) fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file()
@@ -110,10 +120,7 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
             i18n_key::CONNECTIONS_THE_CONFIGURATION_FILE_IS_TOO_LARGE,
         ));
     }
-    let source = String::from_utf8(bytes).map_err(|_| {
-        super::invalid(i18n_key::CONNECTIONS_THE_CONFIGURATION_FILE_IS_NOT_VALID_UTF_8)
-    })?;
-    Ok(Some(source))
+    Ok(Some(bytes))
 }
 
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {

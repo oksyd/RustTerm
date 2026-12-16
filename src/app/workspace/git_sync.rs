@@ -141,7 +141,7 @@ impl Workspace {
             && self.pending_credential_writes.is_empty()
     }
 
-    pub(super) fn schedule_git_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn schedule_git_sync(&mut self, cx: &mut Context<Self>) {
         if self.git_sync.debounce.is_some()
             || self.git_sync.session.is_none()
             || !self.git_sync.conflicts.is_empty()
@@ -153,16 +153,16 @@ impl Workspace {
         // Coalesce local saves. While idle, also pick up another device's edits
         // and saved host fingerprints, which live outside AppConfig.
         let timer = cx.background_executor().timer(self.git_sync.next_delay());
-        self.git_sync.debounce = Some(cx.spawn_in(window, async move |this, cx| {
+        self.git_sync.debounce = Some(cx.spawn(async move |this, cx| {
             timer.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.git_sync.debounce = None;
                 if this.git_sync.session.is_none() || !this.git_sync.conflicts.is_empty() {
                     return;
                 }
                 this.git_sync.pending = true;
                 if this.main_ui.dialog.modal.is_none() && this.can_start_git_sync() {
-                    this.prepare_git_sync(None, false, window, cx);
+                    this.prepare_git_sync(None, false, cx);
                 }
             });
         }));
@@ -172,7 +172,6 @@ impl Workspace {
         &mut self,
         form: Entity<SettingsForm>,
         action: SyncAction,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.can_start_git_sync() {
@@ -186,7 +185,7 @@ impl Workspace {
             return;
         }
         match action {
-            SyncAction::Recovery => self.reveal_sync_recovery(&form, window, cx),
+            SyncAction::Recovery => self.reveal_sync_recovery(&form, cx),
             SyncAction::Disconnect => {
                 if let Err(err) = Preferences::disconnect(&self.paths) {
                     self.git_sync.feedback = Some(Message::from_error(err));
@@ -198,18 +197,13 @@ impl Workspace {
                 self.update_sync_form(cx);
             }
             SyncAction::Run(None) if form.read(cx).sync.needs_password() => {
-                self.connect_git_sync(&form, window, cx);
+                self.connect_git_sync(&form, cx);
             }
-            SyncAction::Run(side) => self.prepare_git_sync(side, true, window, cx),
+            SyncAction::Run(side) => self.prepare_git_sync(side, true, cx),
         }
     }
 
-    fn connect_git_sync(
-        &mut self,
-        form: &Entity<SettingsForm>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn connect_git_sync(&mut self, form: &Entity<SettingsForm>, cx: &mut Context<Self>) {
         if !self.can_change_lock_settings(cx) {
             return;
         }
@@ -225,9 +219,9 @@ impl Workspace {
             Session::connect(&paths, prefs, password.expose(), origin.expose())
         });
         self.update_sync_form(cx);
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::update_primary(&this, cx, |this, window, cx| {
                 this.git_sync.busy = false;
                 if this.git_sync.generation != generation || this.lock_screen.locked {
                     this.update_sync_form(cx);
@@ -245,7 +239,7 @@ impl Workspace {
                         this.git_sync.pending = true;
                         this.clear_sync_conflicts();
                         if this.can_start_git_sync() {
-                            this.prepare_git_sync(None, true, window, cx);
+                            this.prepare_git_sync(None, true, cx);
                         }
                     }
                     Err(err) => match err.downcast::<PasswordError>() {
@@ -296,12 +290,7 @@ impl Workspace {
         }
     }
 
-    fn reveal_sync_recovery(
-        &mut self,
-        form: &Entity<SettingsForm>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn reveal_sync_recovery(&mut self, form: &Entity<SettingsForm>, cx: &mut Context<Self>) {
         let Some(session) = self.git_sync.session.clone() else {
             return;
         };
@@ -322,9 +311,9 @@ impl Workspace {
             .background_executor()
             .spawn(async move { rustterm::app_lock::verify(password.expose(), &hash) });
         self.update_sync_form(cx);
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let verified = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::update_primary(&this, cx, |this, window, cx| {
                 this.git_sync.busy = false;
                 this.update_sync_form(cx);
                 if generation == this.git_sync.generation && !this.lock_screen.locked {
@@ -357,13 +346,7 @@ impl Workspace {
         })
         .detach();
     }
-    fn prepare_git_sync(
-        &mut self,
-        side: Option<Side>,
-        manual: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn prepare_git_sync(&mut self, side: Option<Side>, manual: bool, cx: &mut Context<Self>) {
         let Some(session) = self.git_sync.session.clone() else {
             return;
         };
@@ -380,9 +363,9 @@ impl Workspace {
             (original, result)
         });
         self.update_sync_form(cx);
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let (original, result) = read.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.git_sync.busy = false;
                 if generation != this.git_sync.generation || this.lock_screen.locked {
                     this.update_sync_form(cx);
@@ -403,7 +386,7 @@ impl Workspace {
                     this.git_sync.feedback = Some(key::SYNC_RETRY.into());
                 } else {
                     match result {
-                        Ok(Preparation::Ready(plan)) => this.apply_git_sync(*plan, window, cx),
+                        Ok(Preparation::Ready(plan)) => this.apply_git_sync(*plan, cx),
                         Ok(Preparation::Conflict(conflicts)) => {
                             this.git_sync.conflicts = conflicts;
                             this.git_sync.feedback = Some(key::SYNC_REVIEW_CONFLICTS.into());
@@ -421,12 +404,7 @@ impl Workspace {
         .detach();
     }
 
-    fn apply_git_sync(
-        &mut self,
-        plan: rustterm::config_sync::Plan,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_git_sync(&mut self, plan: rustterm::config_sync::Plan, cx: &mut Context<Self>) {
         let Some(session) = self.git_sync.session.clone() else {
             return;
         };
@@ -447,9 +425,9 @@ impl Workspace {
             };
             (original, applied, warning)
         });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let (original, applied, warning) = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::update_primary(&this, cx, |this, window, cx| {
                 this.git_sync.busy = false;
                 this.saving = false;
                 this.modal_saving = false;

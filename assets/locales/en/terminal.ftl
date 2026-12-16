@@ -436,7 +436,9 @@ terminal-return-to-command = Return to command
 
 terminal-search-command = Current command
 
-terminal-search-session = Entire session
+terminal-search-query-too-long = Query too long
+terminal-search-retained = Include history
+terminal-search-retained-help = Search all retained connections in this tab. Enter and Shift+Enter move between results.
 
 terminal-search-command-expired = Command no longer retained
 terminal-search-match-unavailable = Previous match changed or is no longer retained

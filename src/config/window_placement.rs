@@ -41,7 +41,7 @@ impl WindowPlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppPaths, SavedWindow};
+    use crate::config::{AppPaths, SavedWindow, WorkspaceState};
 
     #[test]
     fn opening_on_the_same_display_restores_position_size_and_maximized_state_at_its_dpi() {
@@ -54,14 +54,13 @@ mod tests {
             maximized: true,
         };
         let paths = AppPaths::discover(Some(state.path().join("config"))).unwrap();
-        let mut config = AppConfig::default();
-        config.settings.restore_workspace = false;
-        config.workspace.windows.push(SavedWindow {
+        let mut config = WorkspaceState::default();
+        config.snapshot.windows.push(SavedWindow {
             placement: Some(saved),
             ..Default::default()
         });
-        paths.save_config(&config).unwrap();
-        let workspace = paths.load_config().unwrap().workspace;
+        paths.save_workspace(&config).unwrap();
+        let workspace = paths.load_workspace().0.snapshot;
         assert!(workspace.is_empty());
         let saved = workspace.main_placement().unwrap();
         assert!(saved.maximized);
@@ -75,7 +74,12 @@ mod tests {
 
     #[test]
     fn absent_or_damaged_placement_leaves_standard_window_startup_available() {
-        assert!(AppConfig::default().workspace.main_placement().is_none());
+        assert!(
+            WorkspaceState::default()
+                .snapshot
+                .main_placement()
+                .is_none()
+        );
         let mut saved = WindowPlacement {
             display: "monitor".into(),
             dpi: 0,

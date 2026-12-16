@@ -26,6 +26,8 @@ mod resource_monitor;
 mod resource_view;
 mod startup_error;
 mod terminal_view;
+#[cfg(all(test, target_os = "linux"))]
+mod test_ssh;
 mod text_input;
 mod transfer;
 mod tunnel_panel;
@@ -70,6 +72,10 @@ impl UpdateAction {
 type ExitUpdate = Rc<RefCell<Option<(UpdateAction, Installation)>>>;
 
 pub struct Startup {
+    workspace: (
+        rustterm::config::WorkspaceState,
+        rustterm::config::WorkspaceStatus,
+    ),
     profile: Profile,
     panes: usize,
     restore: bool,
@@ -288,14 +294,16 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
         profile
     };
     let exit_update = ExitUpdate::default();
+    let workspace = paths.load_workspace();
+    let saved_window = workspace.0.snapshot.main_placement().cloned();
     let startup = Startup {
+        workspace,
         profile: initial,
         panes: options.panes,
         rdp_file: options.rdp_file,
         restore,
         exit_update: exit_update.clone(),
     };
-    let saved_window = config.workspace.main_placement().cloned();
     let logs = paths.logs();
     diagnostics::record(&logs, "application-start", 0);
     diagnostics::record(

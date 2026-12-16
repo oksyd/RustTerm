@@ -148,57 +148,17 @@ impl TerminalView {
         )
     }
 
-    pub(super) fn render_search_scope(&self, cx: &mut Context<Self>) -> AnyElement {
-        use rustterm::terminal::SearchScope;
-        let current = matches!(self.search_scope, SearchScope::Command(_));
-        let candidate = self.snapshot.as_ref().and_then(|s| {
-            if s.has_selection {
-                keyboard_block(s)
-            } else {
-                s.sticky_command
-                    .as_ref()
-                    .map(|heading| heading.id)
-                    .or_else(|| keyboard_block(s))
-                    .or_else(|| s.command_blocks.first().map(|b| b.marker.id))
-            }
-        });
-        let next_scope = if current {
-            Some(SearchScope::Session)
-        } else {
-            candidate.map(SearchScope::Command)
-        };
-        let enabled = next_scope.is_some();
-        ui::text_button(
-            ("search-scope", self.index),
-            if current {
-                i18n_key::TERMINAL_SEARCH_COMMAND
-            } else {
-                i18n_key::TERMINAL_SEARCH_SESSION
-            },
-            ui::ButtonStyle::Neutral,
-        )
-        .when(enabled, |d| d.tab_index(0))
-        .tooltip(|_, cx| {
-            cx.new(|_| ui::Tooltip(rustterm::i18n::tr(i18n_key::TERMINAL_SEARCH_SCOPE_HELP).into()))
-                .into()
-        })
-        .h(px(24.))
-        .opacity(if enabled { 1. } else { 0.45 })
-        .when_some(next_scope, |d, scope| {
-            d.on_click(cx.listener(move |this, _, _, cx| {
-                this.search_scope = scope;
-                this.send(
-                    Command::SearchScoped {
-                        query: this.search_input.read(cx).value().to_owned(),
-                        case_sensitive: this.search_case,
-                        scope: this.search_scope,
-                    },
-                    cx,
-                );
-                cx.notify();
-            }))
-        })
-        .into_any_element()
+    pub(super) fn search_command(&self) -> Option<u64> {
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot.has_selection {
+            return keyboard_block(snapshot);
+        }
+        snapshot
+            .sticky_command
+            .as_ref()
+            .map(|h| h.id)
+            .or_else(|| keyboard_block(snapshot))
+            .or_else(|| snapshot.command_blocks.first().map(|b| b.marker.id))
     }
 
     fn fold_gutter_left(&self) -> Pixels {

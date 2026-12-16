@@ -1,9 +1,10 @@
 use super::*;
 use crate::app::ui;
-use gpui::{AnyElement, KeyDownEvent, MouseButton, Render, WeakEntity, div, rgb};
+use gpui::{AnyElement, KeyDownEvent, MouseButton, Render, div, rgb};
 
 pub(in crate::app::workspace) struct DetachedWindow {
-    owner: WeakEntity<Workspace>,
+    // Every native window keeps the application alive until its own close.
+    owner: Entity<Workspace>,
     // GPUI performs an initial draw inside open_window, before the workspace receives the handle.
     pub(super) ready: bool,
     _changes: Subscription,
@@ -23,11 +24,11 @@ impl DetachedWindow {
         let weak = owner.downgrade();
         let id = window.window_handle().window_id();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |ws, cx| ws.request_detached_close(id, window, cx))
+            weak.update(cx, |ws, cx| ws.request_window_close(window, cx))
                 .unwrap_or(true)
         });
         Self {
-            owner: owner.downgrade(),
+            owner: owner.clone(),
             ready: false,
             title: String::new(),
             #[cfg(windows)]
@@ -35,8 +36,8 @@ impl DetachedWindow {
             _changes: cx.observe(&owner, |_, _, cx| cx.notify()),
             _bounds: cx.observe_window_bounds(window, move |this, window, cx| {
                 if this.ready {
-                    let _ = this.owner.update(cx, |ws, cx| {
-                        if ws.detached.contains_key(&id) {
+                    this.owner.update(cx, |ws, cx| {
+                        if ws.workspace_handle(id).is_some() {
                             ws.record_window_bounds(window, cx);
                         }
                     });
@@ -52,7 +53,7 @@ impl DetachedWindow {
         cx: &mut Context<Self>,
     ) {
         #[cfg(target_os = "linux")]
-        Workspace::observe_monitor_failure(self.owner.clone(), _state, _window, cx);
+        Workspace::observe_monitor_failure(self.owner.downgrade(), _state, _window, cx);
         #[cfg(windows)]
         {
             let mut displays = _state.visibility.subscribe_displays();
@@ -79,9 +80,8 @@ impl DetachedWindow {
 
 impl Render for DetachedWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.ready
-            && let Some(owner) = self.owner.upgrade()
-        {
+        if self.ready {
+            let owner = &self.owner;
             #[cfg(any(target_os = "linux", windows))]
             {
                 let ws = owner.read(cx);
@@ -92,6 +92,9 @@ impl Render for DetachedWindow {
                 if let Some(host) = ws.detached.get(&window.window_handle().window_id()) {
                     host.state.visibility.set_fullscreen_layout(layout.as_ref());
                 }
+            }
+            if owner.read(cx).main_window == window.window_handle() {
+                return owner.clone().into_any_element();
             }
             return owner.update(cx, |ws, cx| ws.render_detached(window, &mut self.title, cx));
         }
@@ -137,7 +140,7 @@ impl Workspace {
 
     #[cfg(target_os = "linux")]
     pub(in crate::app::workspace) fn observe_monitor_failure(
-        owner: WeakEntity<Self>,
+        owner: gpui::WeakEntity<Self>,
         state: &WindowState,
         window: &Window,
         cx: &App,
@@ -216,7 +219,7 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if self.closing || self.authentication.read(cx).is_active() {
+        if self.closing || self.authentication_key(event, window, cx) {
             return;
         }
         if !self.navigate_session(event, window, cx) {
@@ -291,7 +294,10 @@ impl Workspace {
             .font_family(".SystemUIFont")
             .text_size(px(13.))
             .children(toolbar)
-            .capture_any_mouse_down(cx.listener(|ws, _, _, _| ws.note_activity()))
+            .capture_any_mouse_down(cx.listener(|ws, _, window, cx| {
+                ws.note_activity();
+                ws.remember_pane_input(window, cx);
+            }))
             .capture_key_down(
                 cx.listener(|ws, event, window, cx| ws.detached_shortcuts(event, window, cx)),
             )
@@ -312,7 +318,8 @@ impl Workspace {
             .children(self.render_menu(window, cx))
             .children(self.render_modal(window, cx))
             .when(
-                self.ui_for(window).palette.is_open() && !self.authentication.read(cx).is_active(),
+                self.ui_for(window).palette.is_open()
+                    && self.active_authentication(window, cx).is_none(),
                 |root| root.child(self.render_palette(window, cx)),
             );
         frame.wrap(root, window)

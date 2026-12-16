@@ -16,7 +16,7 @@ A native desktop workspace for terminals, remote desktops, and databases, built 
 ## Features
 
 - **Terminal sessions** — local shells and SSH, searchable scrollback, output and selection-match highlighting, optional line numbers and timestamps.
-- **Organized workspaces** — automatic SSH tab groups and split panes. Drag a tab out of the tab bar to open it in its own window, or drop it onto another window’s tab bar to merge. The session stays connected.
+- **Organized workspaces** — automatic SSH tab groups and split panes. Drag tabs between windows without disconnecting. Closing a window ends only its sessions. Choose **Quit** to close all windows.
 - **Docker over SSH** — Compose project grouping, container details, bounded streaming logs, on-demand statistics, lifecycle controls, and container terminals.
 - **Development ports** — visual SSH forwarding, automatic Linux service discovery, Compose published ports, and optional LAN links with QR codes. Forwarding is shared across tabs of the same connection profile.
 - **Resource monitoring** — open the Resources panel to see CPU, memory, and network usage for the active Linux SSH host or container. Enable status bar monitoring to keep sampling while the panel is closed.
@@ -91,9 +91,11 @@ Windows packages are preview builds. Full desktop runtime validation is pending.
 | Diagnostic logs | `~/.local/state/rustterm/logs/` | `%LOCALAPPDATA%\RustTerm\state\logs\` |
 | Disposable cache | `~/.cache/rustterm/` | `%LOCALAPPDATA%\RustTerm\cache\` |
 
-Ubuntu respects `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME`. Windows resolves LocalAppData through the system's Known Folder API. Passwords stay in the system credential store. Existing inline session state and diagnostic logs migrate on startup; connections and saved password references remain intact.
+Ubuntu respects `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME`. Windows resolves LocalAppData through the system's Known Folder API. Passwords stay in the system credential store. RustTerm stores window layouts and recent connections separately from preferences. If a layout is damaged, RustTerm preserves the original data and opens a fresh workspace.
 
-Use `rustterm --config-dir <directory>` for an isolated profile: its configuration, `state/`, and `cache/` live under that directory. Credentials still use the system vault. Back up the configuration directory to preserve settings and connections; include the state directory to preserve session restoration. User-selected databases, SSH keys, and downloaded files stay at their chosen locations.
+With workspace restoration enabled, tabs and splits appear before sign-in. The selected session starts first. If a tab needs credentials, choose **Connect** in that tab to continue.
+
+Use `rustterm --config-dir <directory>` for an isolated profile. Its configuration, `state/`, and `cache/` live under that directory. Credentials still use the system vault. Back up the configuration directory to preserve settings and connections. Include the state directory to restore sessions. User-selected databases, SSH keys, and downloaded files stay at their chosen locations.
 
 Use a separate `--config-dir` for development builds: newer settings may not be readable by older releases. Startup errors show a desktop dialog; Ubuntu packages include Zenity for this purpose.
 

@@ -967,7 +967,8 @@ mod theme;
 pub use theme::{AnsiPalette, Theme};
 mod reading;
 pub use reading::{
-    SearchMatch, SearchScope, SearchStatus, SelectionKind, SelectionPoint, SelectionSide,
+    MAX_QUERY_BYTES as MAX_SEARCH_QUERY_BYTES, SearchMatch, SearchScope, SearchStatus,
+    SelectionKind, SelectionPoint, SelectionSide,
 };
 mod highlight;
 mod input;

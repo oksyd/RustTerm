@@ -15,7 +15,7 @@ use std::sync::Arc;
 thread_local! { static MARK_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 pub const MAX_SEARCH_RESULTS: usize = 10_000;
-const MAX_QUERY_BYTES: usize = 4096;
+pub const MAX_QUERY_BYTES: usize = 4096;
 const MAX_MATCHER_BYTES: usize = 1024 * 1024;
 const MAX_LOGICAL_BYTES: usize = 64 * 1024;
 // Independent caps cover result payloads, scan metadata and the UTF-8 byte map.
@@ -1495,14 +1495,11 @@ impl Terminal {
         }
         (text, map)
     }
-    pub fn search_next(&mut self, backwards: bool) -> bool {
-        let Some(mut state) = self.search.take() else {
-            return false;
-        };
+    fn navigation_state(&mut self) -> Option<SearchState> {
         if self.is_alternate() {
-            self.search = Some(state);
-            return false;
+            return None;
         }
+        let mut state = self.search.take()?;
         let current = state
             .status
             .current
@@ -1512,6 +1509,27 @@ impl Terminal {
             self.order_results(&mut state, current);
         }
         state.status.matches = state.results.len();
+        Some(state)
+    }
+
+    pub(crate) fn select_search_match(&mut self, query_id: u64, index: usize) -> bool {
+        if self
+            .search
+            .as_ref()
+            .is_none_or(|state| state.status.query_id != query_id)
+        {
+            return false;
+        }
+        let Some(state) = self.navigation_state() else {
+            return false;
+        };
+        self.reveal_search_match(state, index)
+    }
+
+    pub fn search_next(&mut self, backwards: bool) -> bool {
+        let Some(mut state) = self.navigation_state() else {
+            return false;
+        };
         if state.results.is_empty() {
             state.status.current = None;
             state.pending_navigation = (!state.status.complete).then_some(backwards);
@@ -1560,13 +1578,21 @@ impl Terminal {
                 }
             }
         };
+        self.reveal_search_match(state, index)
+    }
+
+    fn reveal_search_match(&mut self, mut state: SearchState, index: usize) -> bool {
+        let point = state
+            .results
+            .get(index)
+            .and_then(|item| self.point_for(item.rows.first()?.id, item.start_column));
+        let Some(point) = point else {
+            self.search = Some(state);
+            return false;
+        };
         state.pending_navigation = None;
         state.status.current = Some(index);
         state.status.current_unavailable = false;
-        let item = &state.results[index];
-        let point = self
-            .point_for(item.rows[0].id, item.start_column)
-            .expect("validated search anchor");
         self.reveal_search_point(point);
         self.viewport_evicted = false;
         self.version = self.version.wrapping_add(1);

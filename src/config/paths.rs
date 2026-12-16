@@ -12,6 +12,21 @@ pub struct AppPaths {
     pub cache: PathBuf,
 }
 
+/// Device-local state never participates in a profile or credential commit.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceState {
+    pub snapshot: WorkspaceSnapshot,
+    pub recent: RecentConnections,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceStatus {
+    #[default]
+    Ready,
+    Recovered,
+    Unavailable,
+}
+
 impl AppPaths {
     pub fn discover(custom_config: Option<PathBuf>) -> Result<Self> {
         if let Some(directory) = custom_config {
@@ -41,43 +56,55 @@ impl AppPaths {
 
     /// Call while holding the configuration directory's ConfigLock.
     pub fn load_config(&self) -> Result<AppConfig> {
-        let config_path = self.config.join("config.toml");
-        let mut config =
-            AppConfig::load(&config_path).map_err(|error| error.in_file(&config_path))?;
-        let workspace_path = self.state.join("workspace.toml");
-        if let Some(source) = storage::read_optional(&workspace_path)
-            .map_err(|error| error.in_file(&workspace_path))?
-        {
-            // Unrecognized session state is disposable. Keep malformed files
-            // and storage errors visible, and never rewrite files during load.
-            config.workspace = match toml::from_str(&source).map_err(ConfigError::from) {
-                Ok(snapshot) => snapshot,
-                Err(ConfigError::UnsupportedData { .. }) => WorkspaceSnapshot::default(),
-                Err(error) => return Err(error.in_file(&workspace_path)),
-            };
-            config
-                .workspace
-                .validate()
-                .map_err(|error| error.in_file(&workspace_path))?;
-        }
-        config.recent_connections = RecentConnections::load(&self.state);
-        Ok(config)
+        let path = self.config.join("config.toml");
+        AppConfig::load(&path).map_err(|error| error.in_file(&path))
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
-        config.validate()?;
-        // Serialize both before touching either file. The config is the credential
-        // commit point; a state write must never report that credentials committed.
-        let preferences = toml::to_string_pretty(config)?;
-        let workspace = toml::to_string_pretty(&config.workspace)?;
-        storage::write_atomic(&self.state.join("workspace.toml"), workspace.as_bytes()).map_err(
-            |error| match error {
-                ConfigError::CommitUncertain(error) => ConfigError::Io(error),
-                error => error,
-            },
-        )?;
-        storage::write_atomic(&self.config.join("config.toml"), preferences.as_bytes())?;
-        config.recent_connections.save(&self.state);
+        config.save(self.config.join("config.toml"))
+    }
+
+    /// The lock also protects recovery. Never replace an unreadable layout or
+    /// discard the original bytes if a private backup could not be written.
+    pub fn load_workspace(&self) -> (WorkspaceState, WorkspaceStatus) {
+        let mut state = WorkspaceState {
+            recent: RecentConnections::load(&self.state),
+            ..Default::default()
+        };
+        let path = self.state.join("workspace.toml");
+        let bytes = match storage::read_optional_bytes(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return (state, WorkspaceStatus::Ready),
+            Err(_) => return (state, WorkspaceStatus::Unavailable),
+        };
+        if let Ok(source) = std::str::from_utf8(&bytes)
+            && let Ok(snapshot) = toml::from_str::<WorkspaceSnapshot>(source)
+            && snapshot.validate().is_ok()
+        {
+            state.snapshot = snapshot;
+            return (state, WorkspaceStatus::Ready);
+        }
+        let id = super::Uuid::new_v5(&super::Uuid::NAMESPACE_OID, &bytes);
+        let backup = self.state.join(format!("workspace-{id}.invalid.toml"));
+        let preserved = match storage::read_optional_bytes(&backup) {
+            Ok(Some(saved)) => saved == bytes,
+            Ok(None) => storage::write_atomic(&backup, &bytes).is_ok(),
+            Err(_) => false,
+        };
+        let status = if preserved {
+            WorkspaceStatus::Recovered
+        } else {
+            WorkspaceStatus::Unavailable
+        };
+        (state, status)
+    }
+
+    pub fn save_workspace(&self, state: &WorkspaceState) -> Result<()> {
+        let path = self.state.join("workspace.toml");
+        state.snapshot.validate()?;
+        let contents = toml::to_string_pretty(&state.snapshot)?;
+        storage::write_atomic(&path, contents.as_bytes()).map_err(|e| e.in_file(&path))?;
+        state.recent.save(&self.state);
         Ok(())
     }
 

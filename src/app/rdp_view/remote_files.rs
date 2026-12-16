@@ -1,3 +1,4 @@
+use super::clipboard::{NativeCopy, NativeTarget};
 use super::file_clipboard::export::{Export, ExportError};
 use super::*;
 use rustterm::i18n::messages as i18n_key;
@@ -130,20 +131,6 @@ impl RdpView {
         })
     }
 
-    pub(in crate::app) fn show_transfer_actions(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.menu_trigger() != Some(menu::Page::Actions)
-            && self
-                .transfer_activity()
-                .is_some_and(|activity| activity.failed == 0)
-        {
-            self.toggle_menu(menu::Page::Actions, window, cx);
-        }
-    }
-
     pub(super) fn refresh_clipboard_ownership(&self, cx: &App) {
         if cx.has_global::<FileClipboard>()
             && let Some(export) = &cx.global::<FileClipboard>().current
@@ -175,7 +162,7 @@ impl RdpView {
     pub(super) fn publish_remote_content(
         &mut self,
         revision: u64,
-        content: Arc<rustrdp::ClipboardContent>,
+        NativeCopy { target, content }: NativeCopy,
         cx: &mut Context<Self>,
     ) {
         if self.window_state.is_locked()
@@ -196,12 +183,15 @@ impl RdpView {
                 clipboard::ContentKind::Text
             },
         ));
-        let auxiliary =
-            self.clipboard.auxiliary_text_guarded() || self.auxiliary_keyboard_focused();
-        if auxiliary {
-            self.clipboard.guard_auxiliary_text();
-        } else {
-            self.clipboard.cancel_export();
+        match target {
+            NativeTarget::Host => self.clipboard.cancel_export(),
+            NativeTarget::Auxiliary => self.clipboard.guard_auxiliary_text(),
+            NativeTarget::WaylandText => {
+                // A menu copy can reuse cached text without a new remote offer.
+                if !self.clipboard.has_export() {
+                    self.clipboard.capture_cached_text(self.read_clipboard(cx));
+                }
+            }
         }
         self.content_publication = None;
         if !cx.has_global::<FileClipboard>() {
@@ -210,8 +200,31 @@ impl RdpView {
         let cancel = tokio_util::sync::CancellationToken::new();
         let worker_cancel = cancel.clone();
         let text = content.text.clone();
+        let event_window = self.event_window.clone();
         let task = cx.spawn(async move |this, cx| {
             let snapshot = snapshot.await;
+            // Only an unavailable observer may fall back to GPUI. Never retry a
+            // lost ownership claim over a newer selection.
+            if target == NativeTarget::WaylandText
+                && matches!(
+                    snapshot,
+                    Err(ExportError::Unavailable | ExportError::Failed)
+                )
+            {
+                let _ = event_window.get().update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if this.clipboard.revision() != revision {
+                            return;
+                        }
+                        this.content_publication = None;
+                        if this.sync_remote_clipboard(window, cx) {
+                            cx.emit(PaneEvent::Activity);
+                            cx.notify();
+                        }
+                    })
+                });
+                return;
+            }
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -247,7 +260,7 @@ impl RdpView {
                 {
                     return;
                 }
-                if auxiliary {
+                if target != NativeTarget::Host {
                     this.clipboard.cancel_export();
                 }
                 match result {
@@ -258,7 +271,9 @@ impl RdpView {
                             .record("rdp-clipboard-content-received", this.index);
                     }
                     Err(ExportError::Changed) => {}
-                    Err(ExportError::Unavailable | ExportError::Failed) if auxiliary => {
+                    Err(ExportError::Unavailable | ExportError::Failed)
+                        if target == NativeTarget::Auxiliary =>
+                    {
                         this.clipboard.feedback = Some(clipboard::Feedback::Message(
                             i18n_key::RDP_AUXILIARY_CLIPBOARD_UNAVAILABLE,
                         ));
@@ -318,8 +333,6 @@ impl RdpView {
             task: None,
             ownership: None,
         });
-        self.error = None;
-        self.notice = None;
         self.file_transfer = None;
         self.clipboard.feedback = None;
         #[cfg(not(windows))]

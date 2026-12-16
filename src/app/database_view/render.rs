@@ -195,7 +195,7 @@ impl DatabaseView {
             }
             DatabaseConfig::Sqlite(config) => config.path.display().to_string(),
         };
-        ui::panel_header()
+        crate::app::pane::header(self.index, self.pane_close_visible)
             .min_w_0()
             .child(
                 ui::icon(Icon::for_sql_engine(self.engine())).text_color(rgb(self.engine_color())),

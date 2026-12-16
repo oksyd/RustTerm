@@ -356,14 +356,9 @@ impl TerminalView {
                 self.focus.focus(window);
                 cx.notify();
             }
-            "f3" => self.send(
-                Command::NextMatch {
-                    backwards: modifiers.shift,
-                },
-                cx,
-            ),
+            "f3" => self.next_match(modifiers.shift, cx),
             "enter" | "return" if input_focused && modifiers.shift => {
-                self.send(Command::NextMatch { backwards: true }, cx);
+                self.next_match(true, cx);
             }
             _ => return,
         }

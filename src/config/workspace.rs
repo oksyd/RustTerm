@@ -14,9 +14,25 @@ pub struct WorkspaceSnapshot {
     pub collapsed_ssh_tab_groups: Vec<Uuid>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowPanels {
+    pub sidebar_visible: bool,
+    pub sidebar_width: f32,
+    pub files_width: f32,
+}
+
+impl WindowPanels {
+    pub(super) fn valid(self) -> bool {
+        (180.0..=400.0).contains(&self.sidebar_width) && (360.0..=800.0).contains(&self.files_width)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedWindow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panels: Option<WindowPanels>,
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +82,10 @@ impl SavedLayout {
 #[serde(default, deny_unknown_fields)]
 pub struct PanePosition {
     pub profile: Uuid,
+    /// Bind the saved pane to the version of the connection and its SSH route
+    /// that produced it, without copying either configuration into state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_session: Option<SshSessionPosition>,
     pub local: Option<LocalConfig>,
@@ -126,7 +146,8 @@ impl WorkspaceSnapshot {
                 !groups.insert(profile) || !self.panes.iter().any(|pane| pane.profile == *profile)
             })
             || self.windows.iter().enumerate().any(|(index, window)| {
-                (index != 0 && window.tabs.is_empty())
+                window.panels.is_some_and(|panels| !panels.valid())
+                    || (index != 0 && window.tabs.is_empty())
                     || window.active >= window.tabs.len().max(1)
                     || window.tabs.iter().any(|tab| {
                         tab.title.len() > 1024

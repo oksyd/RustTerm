@@ -16,6 +16,7 @@ const ACTIVITY_MIN: f32 = 52.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoticeSource {
     Workspace,
+    Layout,
     Save,
     Sync,
     RdpFile,
@@ -38,7 +39,7 @@ impl Notices {
         let notice = Notice { source, message };
         if matches!(
             source,
-            NoticeSource::Save | NoticeSource::Sync | NoticeSource::RdpFile
+            NoticeSource::Save | NoticeSource::Layout | NoticeSource::Sync | NoticeSource::RdpFile
         ) {
             self.resolve(source);
         } else {
@@ -82,7 +83,7 @@ impl Workspace {
             NoticeSource::RdpFile => Some(".rdp".to_owned()),
             NoticeSource::Save => Some(tr(i18n_key::WORKSPACE_GLOBAL_SETTINGS).into()),
             NoticeSource::Sync => Some("Git".to_owned()),
-            NoticeSource::Workspace => None,
+            NoticeSource::Workspace | NoticeSource::Layout => None,
         };
         let text = notice.message.render();
         match label {

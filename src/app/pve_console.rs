@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub struct PveConsoleView {
     index: usize,
+    pub(in crate::app) split: bool,
     vm: Vm,
     client: Arc<PveClient>,
     state: WindowState,
@@ -87,6 +88,7 @@ impl PveConsoleView {
         }
         let mut view = Self {
             index,
+            split: false,
             client,
             vm,
             state,
@@ -360,6 +362,9 @@ impl Render for PveConsoleView {
         });
         let name = self.vm.label_with_id();
         let bar = div()
+            .when(self.split, |d| {
+                d.child(super::workspace::pane_grip(self.index))
+            })
             .w_full()
             .flex()
             .items_center()

@@ -269,7 +269,7 @@ impl Workspace {
             || self.lock_screen.locked
             || self.closing
             || self.window_state.prompts.is_busy()
-            || self.authentication.read(cx).is_active()
+            || self.active_authentication(window, cx).is_some()
             || input.is_composing()
         {
             return false;

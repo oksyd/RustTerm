@@ -18,7 +18,7 @@ use rustterm::{
 use std::{sync::Arc, time::Duration};
 
 pub struct PveLaunch {
-    pub interactive: bool,
+    pub authentication: Option<crate::app::auth_prompt::ChallengeSender>,
     pub config: PveConfig,
     pub secret: Secret,
     pub ssh: Option<SshOptions>,
@@ -199,8 +199,7 @@ impl PveView {
             view.trust = Some(task);
             (options, sender)
         });
-        let authentication = view.window_state.authentication.clone();
-        let certificates = launch.interactive.then(|| {
+        let certificates = launch.authentication.is_some().then(|| {
             ui::prompt::pve_certificate_prompt(
                 ui::prompt::CertificateUse::Connection,
                 |view: &Self, _| {
@@ -218,7 +217,7 @@ impl PveView {
             )
         });
         let connect = cx.background_executor().spawn(async move {
-            if launch.interactive {
+            if let Some(authentication) = launch.authentication {
                 PveClient::connect_with_prompts(
                     launch.config,
                     launch.secret,
@@ -254,6 +253,10 @@ impl PveView {
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
+    pub(in crate::app) fn is_connecting(&self) -> bool {
+        self.loading.is_some() && self.client.is_none() && self.trust.is_none()
+    }
+
     pub fn is_running(&self) -> bool {
         self.client.is_some() || self.loading.is_some()
     }
@@ -803,7 +806,7 @@ fn inventory_test_view(
             7,
             "Lab".into(),
             PveLaunch {
-                interactive: false,
+                authentication: None,
                 config: PveConfig::default(),
                 secret: Secret::new(String::new()),
                 ssh: None,

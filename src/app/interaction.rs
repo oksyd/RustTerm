@@ -48,7 +48,7 @@ impl PromptGate {
         self.0.load(Ordering::Acquire) & !PROMPT_BUSY
     }
 
-    fn set_locked(&self, locked: bool) {
+    pub(super) fn set_locked(&self, locked: bool) {
         if locked {
             let _ = self
                 .0
@@ -95,7 +95,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn detached_windows_share_the_lock_activity_and_authentication(app: &mut gpui::TestAppContext) {
+    fn detached_windows_share_lock_and_activity_but_not_visibility(app: &mut gpui::TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let paths = rustterm::config::AppPaths::discover(Some(directory.path().into())).unwrap();
         let owner = app
@@ -118,8 +118,6 @@ mod tests {
         assert!(detached.content_visible());
         detached.note_input();
         assert_eq!(owner.last_input.get(), detached.last_input.get());
-        assert!(owner.take_authentication_receiver().is_some());
-        assert!(detached.take_authentication_receiver().is_none());
     }
 
     #[test]
@@ -178,12 +176,6 @@ pub struct WindowState {
     pub visibility: crate::app::window_visibility::WindowVisibility,
     diagnostics_dir: Arc<std::path::Path>,
     pub rdp_directories: rustterm::rdp::RdpDirectories,
-    pub authentication: tokio::sync::mpsc::Sender<rustterm::session::AuthenticationChallenge>,
-    authentication_receiver: Arc<
-        std::sync::Mutex<
-            Option<tokio::sync::mpsc::Receiver<rustterm::session::AuthenticationChallenge>>,
-        >,
-    >,
 }
 impl WindowState {
     pub fn for_window(&self, window: &mut gpui::Window) -> Self {
@@ -195,7 +187,6 @@ impl WindowState {
     }
 
     pub fn new(window: &gpui::Window, paths: &rustterm::config::AppPaths) -> Self {
-        let (authentication, receiver) = tokio::sync::mpsc::channel(8);
         Self {
             handle: window.window_handle(),
             prompts: PromptGate::default(),
@@ -205,8 +196,6 @@ impl WindowState {
             visibility: crate::app::window_visibility::WindowVisibility::new(window),
             diagnostics_dir: paths.logs().into(),
             rdp_directories: paths.into(),
-            authentication,
-            authentication_receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
         }
     }
 
@@ -216,15 +205,6 @@ impl WindowState {
 
     pub fn idle_time(&self) -> std::time::Duration {
         self.last_input.get().elapsed()
-    }
-
-    pub fn take_authentication_receiver(
-        &self,
-    ) -> Option<tokio::sync::mpsc::Receiver<rustterm::session::AuthenticationChallenge>> {
-        self.authentication_receiver
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
     }
 
     pub fn record(&self, event: &'static str, pane: usize) {

@@ -85,7 +85,9 @@ impl RdpView {
             self.fail_pointer_lock(cx);
             return;
         };
-        self.notice = None;
+        if self.notice == Some(i18n_key::RDP_RELATIVE_MOUSE_FAILED) {
+            self.notice = None;
+        }
         self.cursor.suspend_native();
         self.relative.capture = Some(lock);
         self.relative.task = Some(cx.spawn_in(window, async move |this, cx| {

@@ -30,6 +30,7 @@ mod connection;
 mod control;
 mod cursor;
 mod displays;
+mod feedback;
 mod file_clipboard;
 mod fullscreen;
 mod input;
@@ -251,6 +252,7 @@ pub struct RdpView {
     unread: bool,
     closed: bool,
     error: Option<Message>,
+    feedback: feedback::Presentation,
     notice: Option<&'static str>,
     logon: Option<Message>,
     #[cfg(feature = "rdp-enterprise")]
@@ -396,6 +398,7 @@ impl RdpView {
             unread: false,
             closed: false,
             error: None,
+            feedback: Default::default(),
             notice: None,
             logon: None,
             #[cfg(feature = "rdp-enterprise")]
@@ -665,6 +668,10 @@ impl RdpView {
             .prompts_for_password(&self.config, target)
     }
 
+    pub(in crate::app) fn is_connecting(&self) -> bool {
+        matches!(self.state, State::Connecting)
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(
             self.state,
@@ -679,16 +686,19 @@ impl RdpView {
         self.unread
     }
 
-    pub fn status_text(&self) -> String {
-        tr(match self.state {
+    fn status_key(&self) -> &'static str {
+        match self.state {
             State::Connecting => i18n_key::COMMON_CONNECTING_PROGRESS,
             State::WaitingCertificate => i18n_key::RDP_VERIFY_SERVER_CERTIFICATE,
             State::WaitingHostKey => i18n_key::TERMINAL_WAITING_FOR_HOST_CONFIRMATION,
             State::Connected => i18n_key::COMMON_CONNECTED,
             State::Disconnected => i18n_key::COMMON_DISCONNECTED,
-            State::Failed => i18n_key::REDIS_CONNECTION_FAILED,
-        })
-        .into()
+            State::Failed => i18n_key::COMMON_CONNECTION_FAILED,
+        }
+    }
+
+    pub fn status_text(&self) -> String {
+        tr(self.status_key()).into()
     }
 
     pub fn status_color(&self) -> u32 {

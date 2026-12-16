@@ -12,7 +12,6 @@ redis-additional-redis-nodes = 其他 Redis 节点
 
 redis-additional-seed-nodes-host-port-separated-by-commas = 其他种子节点：host:port，以逗号分隔。
 
-redis-all-connections-and-transfers-will-close-unsaved-data-edits-will = 所有连接和传输将关闭，未保存的数据编辑将丢弃，设置将保存。已提交的操作无法撤销。
 
 redis-authentication-is-skipped-only-when-both-username-and-password-are = 仅当用户名和密码都为空时跳过认证。填写 ACL 用户名后，即使密码为空也会认证该用户。可在连接设置中启用 TLS。
 

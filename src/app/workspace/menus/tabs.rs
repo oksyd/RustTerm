@@ -17,13 +17,18 @@ pub(in crate::app::workspace) struct TabMenu {
     target: Target,
     // Keep the list stable while open; availability is checked again on activation.
     new_session: bool,
+    alias_pane: Option<usize>,
     pinned: bool,
 }
 
-const fn tab_items(pinned: bool) -> [MenuItem; 5] {
+const fn tab_items(pinned: bool, alias: bool) -> [MenuItem; 6] {
     use MenuAction::*;
+    const NEW: MenuItem = MenuItem::new(i18n_key::WORKSPACE_NEW_TAB_SESSION, "", NewTabSession);
+    const ALIAS: MenuItem = MenuItem::new(i18n_key::WORKSPACE_SESSION_ALIAS, "", SessionAlias);
+    // Keep the optional actions first so each menu can borrow a static slice.
     [
-        MenuItem::new(i18n_key::WORKSPACE_NEW_TAB_SESSION, "", NewTabSession),
+        if alias { NEW } else { ALIAS },
+        if alias { ALIAS } else { NEW },
         MenuItem::new(
             if pinned {
                 i18n_key::WORKSPACE_UNPIN_TAB
@@ -46,18 +51,28 @@ const fn tab_items(pinned: bool) -> [MenuItem; 5] {
 impl TabMenu {
     pub(super) fn items(self) -> &'static [MenuItem] {
         use MenuAction::*;
-        const TAB: &[MenuItem] = &tab_items(false);
-        const PINNED: &[MenuItem] = &tab_items(true);
+        const TAB: &[MenuItem] = &tab_items(false, false);
+        const PINNED: &[MenuItem] = &tab_items(true, false);
+        const SSH: &[MenuItem] = &tab_items(false, true);
+        const PINNED_SSH: &[MenuItem] = &tab_items(true, true);
         const GROUP: &[MenuItem] = &[
             MenuItem::new(i18n_key::WORKSPACE_NEW_TAB_SESSION, "", NewTabSession),
             MenuItem::new(i18n_key::WORKSPACE_CLOSE_TAB_GROUP, "", CloseTabGroup),
         ];
         let items = match self.target {
+            Target::Tab(_) if self.alias_pane.is_some() => {
+                if self.pinned {
+                    PINNED_SSH
+                } else {
+                    SSH
+                }
+            }
             Target::Tab(_) if self.pinned => PINNED,
             Target::Tab(_) => TAB,
             Target::Group(_) => GROUP,
         };
-        &items[usize::from(!self.new_session)..]
+        let skip_alias = matches!(self.target, Target::Tab(_)) && self.alias_pane.is_none();
+        &items[usize::from(!self.new_session) + usize::from(skip_alias)..]
     }
 }
 
@@ -66,6 +81,7 @@ impl MenuAction {
         matches!(
             self,
             Self::NewTabSession
+                | Self::SessionAlias
                 | Self::SetTabPinned(_)
                 | Self::CloseTab
                 | Self::CloseOtherTabs
@@ -116,6 +132,7 @@ impl Workspace {
         let context = TabMenu {
             target,
             new_session: self.tab_session_profile(target, tabs, cx).is_some(),
+            alias_pane: self.alias_target(target, tabs),
             pinned: matches!(target, Target::Tab(id) if tabs.iter().any(|tab| tab.id == id && tab.pinned)),
         };
         self.dismiss_menu(window, cx);
@@ -129,6 +146,16 @@ impl Workspace {
         menu.scroll.scroll_to_item(0);
         menu.focus.focus(window);
         cx.notify();
+    }
+
+    fn alias_target(&self, target: Target, tabs: &[Tab]) -> Option<usize> {
+        let Target::Tab(id) = target else {
+            return None;
+        };
+        let pane = tabs.iter().find(|tab| tab.id == id)?.focused;
+        (matches!(self.panes.get(&pane), Some(Pane::Terminal(_)))
+            && self.session_names.contains(pane))
+        .then_some(pane)
     }
 
     fn tab_session_profile(&self, target: Target, tabs: &[Tab], cx: &App) -> Option<Profile> {
@@ -167,6 +194,8 @@ impl Workspace {
         let tabs = self.window_tabs(window.window_handle().window_id()).0;
         if action == MenuAction::NewTabSession {
             self.tab_session_profile(menu.target, tabs, cx).is_some()
+        } else if action == MenuAction::SessionAlias {
+            menu.alias_pane.is_some() && menu.alias_pane == self.alias_target(menu.target, tabs)
         } else if let MenuAction::SetTabPinned(pinned) = action {
             target_tabs(menu.target, tabs, &self.pane_profiles)
                 .iter()
@@ -189,6 +218,12 @@ impl Workspace {
         if action == MenuAction::NewTabSession {
             if let Some(profile) = self.tab_session_profile(menu.target, tabs, cx) {
                 self.connect_profile(profile, None, window, cx);
+            }
+        } else if action == MenuAction::SessionAlias {
+            if let Some(pane) = menu.alias_pane
+                && self.alias_target(menu.target, tabs) == Some(pane)
+            {
+                self.edit_session_alias(pane, window, cx);
             }
         } else if let (Target::Tab(id), MenuAction::SetTabPinned(pinned)) = (menu.target, action) {
             self.set_tab_pinned(id, pinned, cx);

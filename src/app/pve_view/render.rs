@@ -37,7 +37,7 @@ impl PveView {
     }
 
     fn connection_header(&self, cx: &mut Context<Self>) -> Div {
-        ui::panel_header()
+        crate::app::pane::header(self.index, self.show_close)
             .child(ui::connection_address(
                 "pve-address",
                 Icon::Pve,

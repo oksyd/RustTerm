@@ -5,7 +5,7 @@ use gpui::{AnyElement, IntoElement, MouseButton, Render, div, prelude::*, px, rg
 impl Render for ElasticsearchView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = self.viewport_size.0 < 760.;
-        let header = ui::panel_header()
+        let header = crate::app::pane::header(self.index, self.pane_close_visible)
             .min_w_0()
             .child(ui::connection_address(
                 "es-address",

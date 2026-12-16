@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::transfer::{Activity, Source as TransferSource};
 use gpui::{
     AnyElement, AvailableSpace, CursorStyle, KeyDownEvent, MouseButton, canvas, div, point, px,
     rgb, size,
@@ -19,6 +20,7 @@ pub(super) struct SessionShares {
 
 pub(super) struct OpenMenu {
     trigger: Page,
+    transfer: Option<TransferSource>,
     pub(super) resume: Option<control::ResumeControl>,
     from_toolbar: bool,
     pressed_key: Option<String>,
@@ -360,6 +362,35 @@ impl RdpView {
             .child(self.display_details())
     }
 
+    pub(in crate::app) fn show_transfer_actions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(activity) = self.transfer_activity() else {
+            return;
+        };
+        if self.menu_trigger() == Some(Page::Actions) {
+            self.open_menu_page(Page::Actions, cx);
+            self.menu_focus.focus(window);
+        } else {
+            self.toggle_menu(Page::Actions, window, cx);
+        }
+        if let Some(menu) = &mut self.menu
+            && menu.trigger == Page::Actions
+        {
+            menu.transfer = Some(activity.source);
+            self.menu_scroll.scroll_to_item(0);
+            cx.notify();
+        }
+    }
+
+    fn menu_transfer(&self) -> Option<Activity> {
+        let source = self.menu.as_ref()?.transfer?;
+        self.transfer_activity()
+            .filter(|activity| activity.source == source)
+    }
+
     pub(super) fn toggle_menu(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if !self.surface_visible()
             || !window.is_window_active()
@@ -387,6 +418,7 @@ impl RdpView {
                 self.release_control(cx);
                 self.menu = Some(OpenMenu {
                     trigger: page,
+                    transfer: None,
                     resume,
                     from_toolbar,
                     pressed_key: None,
@@ -440,7 +472,9 @@ impl RdpView {
         } else {
             page.actions(self.fullscreen)
                 .iter()
-                .position(|action| self.menu_action_enabled(*action))
+                .position(|action| {
+                    *action != Action::CancelFiles && self.menu_action_enabled(*action)
+                })
                 .unwrap_or_default()
         };
         self.select_menu_item(page, index);
@@ -462,10 +496,9 @@ impl RdpView {
             .menu_rows()
             .position(|(index, _)| index == self.menu_index)
         {
-            // Windowed display has a separate summary above the choices.
-            self.menu_scroll.scroll_to_item(
-                row + usize::from(self.menu_page == Page::Display && !self.fullscreen),
-            );
+            let summary = (self.menu_page == Page::Display && !self.fullscreen)
+                || (self.menu_page == Page::Actions && self.menu_transfer().is_some());
+            self.menu_scroll.scroll_to_item(row + usize::from(summary));
         }
     }
 
@@ -557,6 +590,13 @@ impl RdpView {
             }
             Action::CancelFiles => {
                 self.state == State::Connected
+                    && (self
+                        .menu
+                        .as_ref()
+                        .is_none_or(|menu| menu.transfer.is_none())
+                        || self
+                            .menu_transfer()
+                            .is_some_and(|activity| activity.failed == 0))
                     && (self.clipboard.has_file_offer()
                         || self
                             .incoming_files
@@ -842,6 +882,32 @@ impl RdpView {
         } else {
             if self.menu_page == Page::Display && !self.fullscreen {
                 popup = popup.child(self.display_summary());
+            } else if self.menu_page == Page::Actions
+                && let Some(activity) = self.menu_transfer()
+            {
+                let color = if activity.failed > 0 {
+                    ui::colors().danger
+                } else {
+                    ui::colors().accent
+                };
+                popup = popup.child(
+                    div()
+                        .id("rdp-active-transfer")
+                        .debug_selector(|| "rdp-active-transfer".into())
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .border_b_1()
+                        .border_color(rgb(ui::colors().border))
+                        .text_size(px(11.))
+                        .text_color(rgb(color))
+                        .tooltip(ui::hint(activity.detail.clone()))
+                        .child(ui::icon(activity.source.icon()))
+                        .child(div().flex_1().min_w_0().truncate().child(activity.detail)),
+                );
             }
             for (index, action) in self.menu_rows() {
                 let (label, icon) = match action {

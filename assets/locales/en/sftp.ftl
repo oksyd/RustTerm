@@ -41,6 +41,7 @@ sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = Double-click to open · 
 sftp-existing-files = Existing files:
 
 sftp-failed-transfer-count = { $count } failed
+sftp-transfer-failed = Failed
 
 sftp-failed-error = Failed: { $error }
 

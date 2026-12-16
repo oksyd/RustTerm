@@ -82,6 +82,14 @@ impl Workspace {
         let modal = self.modal_in(window)?;
         let connection_title;
         let (title, body, save_label) = match modal {
+            Modal::SessionAlias{pane,input}=>{
+                let original=self.pane_profiles.get(pane).map(|p|self.session_names.original(*pane,&p.name)).unwrap_or_default();
+                (tr(i18n_key::WORKSPACE_SESSION_ALIAS),
+                div().flex().flex_col().gap_2().child(div().min_w_0().truncate().child(original))
+                    .child(input.clone())
+                    .child(div().text_xs().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::WORKSPACE_ALIAS_HINT))).into_any_element(),
+                    Some(tr(i18n_key::COMMON_OK)))
+            }
             Modal::Help => (
                 tr(i18n_key::WORKSPACE_ABOUT_RUSTTERM),
                 div()
@@ -385,7 +393,9 @@ impl Workspace {
             .when(auth, |card| {
                 card.debug_selector(|| "connection-auth-dialog".into())
             })
-            .w(px(if auth {
+            .w(px(if matches!(modal, Modal::SessionAlias { .. }) {
+                400.
+            } else if auth {
                 ui::metrics::AUTH_DIALOG_WIDTH
             } else if preferences {
                 PREFERENCES_WIDTH

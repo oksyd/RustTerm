@@ -393,7 +393,7 @@ impl Render for RdpView {
         self.sync_live_metrics(bar_visible && self.show_toolbar_metrics(window), cx);
         #[cfg(target_os = "linux")]
         let fullscreen = fullscreen || self.monitor_windows.is_some();
-        let header = ui::panel_header()
+        let header = crate::app::pane::header(self.index, self.pane_close_visible)
             .min_w_0()
             .when(self.menu.is_some(), |header| {
                 header.on_any_mouse_down(cx.listener(|this, _, window, cx| {
@@ -634,6 +634,7 @@ impl Render for RdpView {
             .when(!self.fullscreen, |d| d.child(header))
             .child(body)
             .children(self.tunnel_warning(window))
+            .children(self.fullscreen_feedback(window, cx))
             .children(self.render_menu_backdrop(cx))
             .children(self.render_fullscreen_bar(bar_visible, window, cx))
             .children(self.render_menu(cx))
@@ -660,7 +661,7 @@ impl RdpView {
                 )
     }
 
-    fn has_live_desktop(&self) -> bool {
+    pub(super) fn has_live_desktop(&self) -> bool {
         self.state == State::Connected && !self.images.is_empty() && !self.stale_desktop
     }
 
@@ -727,68 +728,11 @@ impl RdpView {
         )
     }
 
-    pub fn render_status(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        use super::clipboard::Feedback;
-
-        let copy_error = self
-            .error
-            .as_ref()
-            .filter(|_| self.state == State::Connected)
-            .map(Message::render)
-            .or_else(|| self.logon.as_ref().map(Message::render));
-        #[cfg(feature = "rdp-enterprise")]
-        let copy_error = copy_error.or_else(|| {
-            self.sharing
-                .filter(|s| !s.interactive)
-                .map(|s| sharing_text(s).to_owned())
-        });
-        let copy_error = copy_error.or_else(|| match &self.clipboard.feedback {
-            Some(Feedback::Rejected(_) | Feedback::FileFailed { .. }) => {
-                self.clipboard.feedback_text()
-            }
-            _ => None,
-        });
-        let feedback = copy_error
-            .as_ref()
-            .map(|text| (text.clone(), ui::colors().danger, true))
-            .or_else(|| {
-                self.notice
-                    .map(|notice| (tr(notice).to_owned(), ui::colors().muted, true))
-            })
-            .or_else(|| {
-                self.incoming_files
-                    .as_ref()
-                    .filter(|transfer| transfer.ready())
-                    .map(|transfer| (transfer.text(), ui::colors().muted, false))
-            })
-            .or_else(|| {
-                self.clipboard.feedback.as_ref().and_then(|feedback| {
-                    let color = match feedback {
-                        Feedback::ReadingFiles | Feedback::Waiting | Feedback::Requesting => {
-                            ui::colors().muted
-                        }
-                        Feedback::RemoteEmpty => ui::colors().warning,
-                        _ => ui::colors().text,
-                    };
-                    self.clipboard
-                        .feedback_text()
-                        .map(|text| (text, color, true))
-                })
-            });
+    pub fn render_status(&mut self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let feedback = self.feedback_row(cx);
         let has_feedback = feedback.is_some();
         let (control_label, control_color) = self.control_status();
-        let (text, color, dismissible) = feedback.unwrap_or_else(|| {
-            if self.state == State::Connected {
-                (String::new(), control_color, false)
-            } else {
-                (self.title.clone(), ui::colors().muted, false)
-            }
-        });
-        let tooltip = if has_feedback {
-            format!("{text}\n{}", self.control_details())
-        } else {
-            self.control_details()
-        };
+        let tooltip = self.control_details();
         let resolution = format!("{} × {}", self.desktop_size.0, self.desktop_size.1);
         let status_details = format!(
             "{}\n{} · {}\n{}",
@@ -835,37 +779,19 @@ impl RdpView {
                         .child(tr(self.control_badge())),
                 )
             })
-            .child(
-                div()
-                    .id(("rdp-feedback", self.index))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(color))
-                    .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
-                    .child(text),
-            )
-            .when_some(copy_error, |context, text| {
-                context.child(ui::copy_error_button(text))
-            })
-            .when(dismissible, |context| {
-                context.child(
-                    ui::icon_button(
-                        ("rdp-dismiss", self.index),
-                        Icon::Close,
-                        i18n_key::TERMINAL_DISMISS_NOTICE,
-                    )
-                    .size(px(22.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.state == State::Connected {
-                            this.error = None;
-                        }
-                        this.notice = None;
-                        this.logon = None;
-                        this.clipboard.feedback = None;
-                        cx.emit(PaneEvent::Activity);
-                        cx.notify();
-                    })),
+            .children(feedback)
+            .when(!has_feedback, |row| {
+                row.child(
+                    div()
+                        .id(("rdp-control-details", self.index))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(ui::colors().muted))
+                        .tooltip(ui::hint(tooltip))
+                        .when(self.state != State::Connected, |label| {
+                            label.child(self.title.clone())
+                        }),
                 )
             })
             .when(

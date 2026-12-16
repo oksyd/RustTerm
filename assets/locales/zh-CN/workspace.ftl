@@ -352,6 +352,8 @@ workspace-profiles-in-this-group-will-become-ungrouped-connections-will-remain =
 workspace-query = 查询
 
 workspace-quit = 退出
+workspace-quit-confirm = 退出 RustTerm？
+workspace-quit-all-windows = 将关闭所有 RustTerm 窗口。
 
 workspace-quit-anyway = 仍然退出
 
@@ -559,3 +561,17 @@ workspace-action-needs-session = 请先打开一个会话。
 workspace-action-not-supported = 当前会话不支持此操作。
 workspace-group-at-root = 当前分组已在顶层。
 workspace-no-closable-tabs = 没有符合条件且未固定的标签页可关闭。
+workspace-layout-recovered = 原布局已损坏并备份，已打开新工作区。
+workspace-layout-unavailable = 无法读取原布局，本次不保存布局更改。
+workspace-layout-save-failed = 无法保存工作区布局。{ $error }
+
+workspace-waiting-to-connect = 等待连接…
+
+workspace-drag-pane = 拖到窗格边缘分屏，拖到标签栏恢复为标签
+workspace-drag-detach = 松开以移到新窗口
+
+workspace-session-alias = 会话别名
+
+workspace-alias-hint = 仅此会话生效，留空恢复原名。
+
+workspace-alias-invalid = 请输入不超过 64 个字符的单行名称。

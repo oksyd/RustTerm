@@ -392,6 +392,8 @@ workspace-profiles-in-this-group-will-become-ungrouped-connections-will-remain =
 workspace-query = Query
 
 workspace-quit = Quit
+workspace-quit-confirm = Quit RustTerm?
+workspace-quit-all-windows = All RustTerm windows will close.
 
 workspace-quit-anyway = Quit anyway
 
@@ -599,3 +601,17 @@ workspace-action-needs-session = Open a session first.
 workspace-action-not-supported = The selected session does not support this action.
 workspace-group-at-root = This group is already at the top level.
 workspace-no-closable-tabs = There are no matching unpinned tabs to close.
+workspace-layout-recovered = The previous layout was invalid. A backup was kept and a new workspace opened.
+workspace-layout-unavailable = The saved layout is unavailable. Layout changes won’t be saved this session.
+workspace-layout-save-failed = Could not save the workspace layout. { $error }
+
+workspace-waiting-to-connect = Waiting to connect…
+
+workspace-drag-pane = Drag to a pane edge to split, or to the tab bar to make a tab
+workspace-drag-detach = Release to move to a new window
+
+workspace-session-alias = Session alias
+
+workspace-alias-hint = Only for this session. Leave blank to restore its original name.
+
+workspace-alias-invalid = Use up to 64 characters on one line.

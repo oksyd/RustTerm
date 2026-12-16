@@ -81,6 +81,7 @@ pub struct TextInput {
     scroll_x: Pixels,
     scroll_y: Pixels,
     selecting: bool,
+    bound_window: Option<gpui::WindowId>,
     blur_subscription: Option<Subscription>,
     focus_subscription: Option<Subscription>,
     activation_subscription: Option<Subscription>,
@@ -124,6 +125,7 @@ impl TextInput {
             scroll_x: px(0.),
             scroll_y: px(0.),
             selecting: false,
+            bound_window: None,
             blur_subscription: None,
             focus_subscription: None,
             activation_subscription: None,
@@ -1042,7 +1044,12 @@ impl Focusable for TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.blur_subscription.is_none() {
+        let host = window.window_handle().window_id();
+        if self.bound_window != Some(host) {
+            if self.bound_window.replace(host).is_some() {
+                self.hide_password();
+                self.cancel_interaction(cx);
+            }
             self.blur_subscription = Some(cx.on_blur(&self.focus, window, |this, _, cx| {
                 this.cancel_interaction(cx);
             }));

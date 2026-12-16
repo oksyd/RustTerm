@@ -341,7 +341,7 @@ impl RedisView {
             detail.push('\n');
             detail.push_str(&rustterm::trf!(i18n_key::REDIS_VIA_SSH_HOST, host = host));
         }
-        ui::panel_header()
+        crate::app::pane::header(self.index, self.pane_close_visible)
             .min_w_0()
             .child(ui::connection_address(
                 "redis-address",

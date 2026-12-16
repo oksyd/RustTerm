@@ -321,6 +321,56 @@ fn cancelling_the_file_picker_keeps_an_incoming_transfer(app: &mut gpui::TestApp
     }
 }
 
+#[gpui::test]
+fn jumping_to_a_file_transfer_shows_live_progress_without_selecting_cancel(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.file_transfer = Some(FileTransferStatus {
+                offer_id: 8,
+                files: 2,
+                available: true,
+                bytes_sent: 2048,
+            });
+            view.show_transfer_actions(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-active-transfer").is_some());
+    cx.update(|window, cx| {
+        let desktop = view.read(cx);
+        assert!(desktop.menu_focus.is_focused(window));
+        assert!(desktop.menu_page == Page::Actions);
+        assert!(
+            desktop
+                .menu_rows()
+                .any(|(_, action)| action == Action::CancelFiles)
+        );
+        assert!(
+            !desktop
+                .menu_rows()
+                .any(|(i, action)| i == desktop.menu_index && action == Action::CancelFiles)
+        );
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |desktop, cx| {
+            let first = desktop.menu_transfer().unwrap().detail;
+            desktop.file_transfer.as_mut().unwrap().bytes_sent = 4096;
+            assert_ne!(desktop.menu_transfer().unwrap().detail, first);
+            desktop.file_transfer.as_mut().unwrap().offer_id = 9;
+            assert!(desktop.menu_transfer().is_none());
+            desktop.run_menu_action(Action::CancelFiles, window, cx);
+            assert!(desktop.file_transfer.as_ref().unwrap().available);
+            assert!(desktop.menu_focus.is_focused(window));
+        });
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.file_transfer.as_ref().unwrap().available));
+}
+
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn selected_files_only_replace_the_clipboard_that_opened_the_picker(

@@ -26,6 +26,10 @@ pub(super) struct TransferStatus {
 
 impl Workspace {
     pub(super) fn background_transfers(&self, cx: &App) -> Vec<TransferStatus> {
+        self.collect_transfers(cx, true)
+    }
+
+    fn collect_transfers(&self, cx: &App, expand_queues: bool) -> Vec<TransferStatus> {
         let mut entries = Vec::new();
         for tab in self.all_tabs() {
             for pane in tab.layout.pane_ids() {
@@ -59,10 +63,14 @@ impl Workspace {
                         metric: activity.metric,
                     });
                 };
-                if let Some(files) = self.files.get(&pane)
-                    && let Some(activity) = files.read(cx).transfer_activity()
-                {
-                    add(files.entity_id(), activity);
+                if let Some(files) = self.files.get(&pane) {
+                    if expand_queues {
+                        for job in files.read(cx).transfer_jobs() {
+                            add(files.entity_id(), job);
+                        }
+                    } else if let Some(activity) = files.read(cx).transfer_activity() {
+                        add(files.entity_id(), activity);
+                    }
                 }
                 match self.panes.get(&pane) {
                     Some(Pane::Terminal(view)) => {
@@ -82,6 +90,24 @@ impl Workspace {
         entries
     }
 
+    fn transfer_exists(&self, target: TransferTarget, cx: &App) -> bool {
+        match target.source {
+            Source::Sftp(id) => self.files.get(&target.pane).is_some_and(|files| {
+                files.entity_id() == target.view && files.read(cx).has_transfer(id)
+            }),
+            _ => match self.panes.get(&target.pane) {
+                Some(Pane::Terminal(view)) if view.entity_id() == target.view => {
+                    view.read(cx).transfer_activity()
+                }
+                Some(Pane::Rdp(view)) if view.entity_id() == target.view => {
+                    view.read(cx).transfer_activity()
+                }
+                _ => None,
+            }
+            .is_some_and(|activity| activity.source == target.source),
+        }
+    }
+
     pub(super) fn show_transfers(
         &mut self,
         target: TransferTarget,
@@ -89,23 +115,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.in_pane_window(target.pane, window, cx, move |ws, window, cx| {
-            if ws.input_composing(window, cx)
-                || !ws
-                    .background_transfers(cx)
-                    .iter()
-                    .any(|e| e.target == target)
-            {
+            if ws.input_composing(window, cx) || !ws.transfer_exists(target, cx) {
                 return;
             }
-            if ws.window_dock(window).overlay && target.source != Source::Sftp {
+            if ws.window_dock(window).overlay && !matches!(target.source, Source::Sftp(_)) {
                 ws.close_utility_panel(window, cx);
             }
             ws.focus_pane(target.pane, window, cx);
             match target.source {
-                Source::Sftp => {
+                Source::Sftp(id) => {
                     ws.open_session_tool(SessionTool::Files, window, cx);
                     if let Some(files) = ws.files.get(&target.pane) {
-                        files.read(cx).reveal_transfers();
+                        files.update(cx, |view, cx| view.reveal_transfer(id, cx));
                     }
                 }
                 Source::RdpReceive(_) | Source::RdpSend(_) => {
@@ -129,7 +150,7 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let entries = self.background_transfers(cx);
+        let entries = self.collect_transfers(cx, false);
         let first = entries.first()?;
         let failed = entries.iter().any(|entry| entry.failed > 0);
         let count: usize = entries.iter().map(|entry| entry.count).sum();
@@ -138,7 +159,7 @@ impl Workspace {
             .map(|entry| entry.label.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let target = (entries.len() == 1).then_some(first.target);
+        let target = (count == 1).then_some(first.target);
         let color = if failed {
             ui::colors().warning
         } else {
@@ -185,7 +206,9 @@ impl Workspace {
                 })
                 .child(div().min_w_0().truncate().child(metric))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(target) = target {
+                    if let Some(target) = target
+                        && this.menu_in(window) != Some(menu)
+                    {
                         this.show_transfers(target, window, cx);
                     } else {
                         this.toggle_menu(menu, window, cx);
@@ -210,20 +233,20 @@ mod tests {
         let (second, _peer2, _) = crate::app::terminal_view::upload_request();
         let (home, one, two) = workspace.update_in(cx, |ws, window, cx| {
             let home = ws.focused;
+            let slot = ws.reserve_pane(None, None);
             ws.add_session(
                 Profile::local("one", LocalConfig::default()),
                 Ok(first),
-                None,
-                None,
+                slot,
                 window,
                 cx,
             );
             let one = ws.focused;
+            let slot = ws.reserve_pane(None, None);
             ws.add_session(
                 Profile::local("two", LocalConfig::default()),
                 Ok(second),
-                None,
-                None,
+                slot,
                 window,
                 cx,
             );
@@ -269,11 +292,11 @@ mod tests {
         let (session, _peer, _request) = crate::app::terminal_view::upload_request();
         let id = ws.update_in(cx, |ws, window, cx| {
             let first = ws.focused;
+            let slot = ws.reserve_pane(None, None);
             ws.add_session(
                 Profile::local("build", LocalConfig::default()),
                 Ok(session),
-                None,
-                None,
+                slot,
                 window,
                 cx,
             );
@@ -291,6 +314,7 @@ mod tests {
         let badge = cx.debug_bounds("background-transfers").unwrap();
         cx.simulate_click(badge.center(), Default::default());
         cx.run_until_parked();
+        assert!(cx.debug_bounds("revealed-zmodem-transfer").is_some());
         cx.read(|cx| {
             let ws = ws.read(cx);
             assert_eq!(ws.focused, id);

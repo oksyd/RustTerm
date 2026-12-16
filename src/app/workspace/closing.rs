@@ -1,6 +1,6 @@
-use super::Workspace;
+use super::{LeaveAction, Workspace};
 use crate::app::pane::Pane;
-use gpui::{App, Context, PromptLevel, Window, WindowId};
+use gpui::{AnyWindowHandle, App, Context, PromptLevel, Window, WindowId};
 use rustterm::config::Connection;
 use rustterm::i18n::{messages as key, tr};
 
@@ -11,7 +11,7 @@ struct ClosingPane {
     warnings: Vec<&'static str>,
 }
 
-struct ClosePrompt {
+pub(super) struct ClosePrompt {
     title: String,
     detail: Option<String>,
     confirm: &'static str,
@@ -57,28 +57,82 @@ impl ClosePrompt {
                 },
             )
         };
-        for pane in panes.iter().filter(|pane| !pane.warnings.is_empty()) {
-            let warnings = pane
-                .warnings
-                .iter()
-                .map(|key| tr(key))
-                .collect::<Vec<_>>()
-                .join("\n");
-            details.push(if panes.len() == 1 {
-                warnings
-            } else {
-                format!("{}\n{}", pane.name, warnings)
-            });
-        }
+        details.extend(Self::warnings(panes));
         Some(Self {
             title,
             detail: (!details.is_empty()).then(|| details.join("\n\n")),
             confirm,
         })
     }
+
+    fn for_exit(panes: &[ClosingPane], multiple_windows: bool) -> Option<Self> {
+        let running = panes.iter().filter(|pane| pane.running).count();
+        let mut details: Vec<_> = Self::warnings(panes).collect();
+        if running == 0 && details.is_empty() {
+            return None;
+        }
+        if multiple_windows {
+            details.insert(0, tr(key::WORKSPACE_QUIT_ALL_WINDOWS).to_owned());
+        }
+        Some(Self {
+            title: if running == 0 {
+                tr(key::WORKSPACE_QUIT_CONFIRM).to_owned()
+            } else {
+                rustterm::trf!(
+                    key::WORKSPACE_END_RUNNING_SESSIONS_AND_QUIT,
+                    running = running
+                )
+            },
+            detail: (!details.is_empty()).then(|| details.join("\n\n")),
+            confirm: key::WORKSPACE_QUIT,
+        })
+    }
+
+    fn warnings(panes: &[ClosingPane]) -> impl Iterator<Item = String> {
+        panes
+            .iter()
+            .filter(|pane| !pane.warnings.is_empty())
+            .map(|pane| {
+                let warnings = pane
+                    .warnings
+                    .iter()
+                    .map(|key| tr(key))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if panes.len() == 1 {
+                    warnings
+                } else {
+                    format!("{}\n{}", pane.name, warnings)
+                }
+            })
+    }
+
+    pub(super) fn ask(
+        self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl Future<Output = bool> + use<> {
+        let response = window.prompt(
+            PromptLevel::Warning,
+            &self.title,
+            self.detail.as_deref(),
+            &[tr(key::COMMON_CANCEL), tr(self.confirm)],
+            cx,
+        );
+        async move { response.await == Ok(1) }
+    }
 }
 
 impl Workspace {
+    pub(super) fn exit_prompt(&self, cx: &App) -> Option<ClosePrompt> {
+        let panes: Vec<_> = self
+            .all_tabs()
+            .flat_map(|tab| tab.layout.pane_ids())
+            .filter_map(|id| self.closing_pane(id, cx))
+            .collect();
+        ClosePrompt::for_exit(&panes, !self.detached.is_empty())
+    }
+
     fn closing_pane(&self, id: usize, cx: &App) -> Option<ClosingPane> {
         let pane = self.panes.get(&id)?;
         let mut warnings = Vec::new();
@@ -133,45 +187,96 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.confirm_pane_loss(ids, window, cx, |this, ids, window, cx| {
-            this.remove_hosted_panes(ids, window, cx);
+            this.remove_hosted_panes(&ids, window, cx);
         });
     }
 
     /// The native close button and the title bar use the same transaction.
     /// Confirm only the sessions that will end in this window.
-    pub(super) fn request_detached_close(
+    pub(super) fn request_window_close(
         &mut self,
-        id: WindowId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(host) = self.detached.get(&id) else {
+        let handle = window.window_handle();
+        let id = handle.window_id();
+        if self.workspace_handle(id).is_none() {
             return true;
-        };
-        if self.lock_screen.locked || self.closing {
+        }
+        if self.detached.is_empty() {
+            return self.request_exit(window, cx);
+        }
+        if self.lock_screen.locked
+            || self.closing
+            || self.confirming_close
+            || self.ui_for(window).dialog.composing(cx)
+            || self.window_state.prompts.is_busy()
+        {
             return false;
         }
-        let ids = host
-            .tabs
-            .iter()
-            .flat_map(|tab| tab.layout.leaves())
-            .collect();
-        self.confirm_pane_loss(ids, window, cx, move |this, expected, window, cx| {
-            let Some(host) = this.detached.get(&id) else {
-                return;
-            };
-            // A modal response cannot grant permission to close a different set
-            // of sessions if tabs changed while the dialog was open.
-            if host
-                .tabs
-                .iter()
-                .flat_map(|tab| tab.layout.leaves())
-                .eq(expected.iter().copied())
-            {
-                this.remove_hosted_panes(expected, window, cx);
+        if handle == self.main_window {
+            if self.modal_saving {
+                return false;
             }
+            if self.modal_dirty(cx) {
+                self.request_leave_modal(LeaveAction::CloseWindow, window, cx);
+                return false;
+            }
+        }
+        let ids = self.window_pane_ids(id).collect();
+        self.confirm_pane_loss(ids, window, cx, move |this, ids, _, cx| {
+            this.schedule_window_close(handle, ids, cx);
         });
         false
+    }
+
+    fn window_pane_ids(&self, id: WindowId) -> impl Iterator<Item = usize> {
+        self.window_tabs(id)
+            .0
+            .iter()
+            .flat_map(|tab| tab.layout.pane_ids())
+    }
+
+    // A native window must be released only after the close callback returns.
+    fn schedule_window_close(
+        &mut self,
+        closing: AnyWindowHandle,
+        expected: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let host = if closing == self.main_window {
+            let Some(next) = self.detached.values().next() else {
+                return;
+            };
+            next.handle.into()
+        } else {
+            closing
+        };
+        let epoch = self.window_state.prompts.lock_epoch();
+        self.confirming_close = true;
+        cx.spawn(async move |owner, cx| {
+            let result = Self::update_host(&owner, host, cx, |this, window, cx| {
+                this.confirming_close = false;
+                let id = closing.window_id();
+                if this.lock_screen.locked
+                    || this.closing
+                    || this.window_state.prompts.lock_epoch() != epoch
+                    || this.workspace_handle(id) != Some(closing)
+                    || !this.window_pane_ids(id).eq(expected.iter().copied())
+                {
+                    return;
+                }
+                if closing != this.main_window {
+                    this.remove_hosted_panes(&expected, window, cx);
+                } else if this.promote_window(window, &expected, cx) {
+                    let _ = closing.update(cx, |_, old, _| old.remove_window());
+                }
+            });
+            if result.is_err() {
+                let _ = owner.update(cx, |this, _| this.confirming_close = false);
+            }
+        })
+        .detach();
     }
 
     fn confirm_pane_loss(
@@ -179,7 +284,7 @@ impl Workspace {
         ids: Vec<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        finish: impl FnOnce(&mut Self, &[usize], &mut Window, &mut Context<Self>) + 'static,
+        finish: impl FnOnce(&mut Self, Vec<usize>, &mut Window, &mut Context<Self>) + 'static,
     ) {
         if self.confirming_close {
             return;
@@ -189,29 +294,23 @@ impl Workspace {
             .filter_map(|id| self.closing_pane(*id, cx))
             .collect();
         let Some(prompt) = ClosePrompt::for_panes(&panes) else {
-            finish(self, &ids, window, cx);
+            finish(self, ids, window, cx);
             return;
         };
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
         self.confirming_close = true;
-        let response = window.prompt(
-            PromptLevel::Warning,
-            &prompt.title,
-            prompt.detail.as_deref(),
-            &[tr(key::COMMON_CANCEL), tr(prompt.confirm)],
-            cx,
-        );
+        let response = prompt.ask(window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let yes = response.await == Ok(1);
+            let yes = response.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     let valid = permit.is_valid();
                     drop(permit);
                     this.confirming_close = false;
                     if yes && valid {
-                        finish(this, &ids, window, cx);
+                        finish(this, ids, window, cx);
                     }
                     cx.notify();
                 })
@@ -224,6 +323,24 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quitting_with_only_unsaved_changes_still_reports_the_specific_loss() {
+        let pane = ClosingPane {
+            name: "inventory".into(),
+            running: false,
+            remote: true,
+            warnings: vec![key::WORKSPACE_CLOSE_UNSAVED_EDITS],
+        };
+        let prompt = ClosePrompt::for_exit(&[pane], false).unwrap();
+        assert_eq!(prompt.title, tr(key::WORKSPACE_QUIT_CONFIRM));
+        assert_eq!(
+            prompt.detail.as_deref(),
+            Some(tr(key::WORKSPACE_CLOSE_UNSAVED_EDITS))
+        );
+        assert_eq!(prompt.confirm, key::WORKSPACE_QUIT);
+        assert!(ClosePrompt::for_exit(&[], true).is_none());
+    }
 
     #[test]
     fn close_prompt_names_the_session_and_only_describes_actual_losses() {

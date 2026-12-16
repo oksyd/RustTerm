@@ -33,6 +33,7 @@ sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = 双击打开 · 输入�
 sftp-existing-files = 遇到已有文件：
 
 sftp-failed-transfer-count = { $count } 项失败
+sftp-transfer-failed = 失败
 
 sftp-failed-error = 失败：{ $error }
 

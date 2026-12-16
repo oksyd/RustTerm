@@ -1,9 +1,6 @@
 use super::{TerminalKind, TerminalView};
 use super::{chrome::pane_button, paint::paint_terminal};
-use crate::app::{
-    pane::PaneEvent,
-    ui::{self, Icon},
-};
+use crate::app::ui::{self, Icon};
 use gpui::{
     Context, CursorStyle, ElementInputHandler, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Window, canvas, div, prelude::*, px, rgb,
@@ -54,92 +51,6 @@ impl TerminalView {
                 .is_some_and(|header| header.read(cx).focus.contains_focused(window, cx))
     }
 
-    pub(super) fn reset_search(&mut self, cx: &mut Context<Self>) {
-        self.close_search(cx);
-        self.search_input.update(cx, |input, cx| input.clear(cx));
-    }
-
-    pub(super) fn close_search(&mut self, cx: &mut Context<Self>) {
-        self.search_seed_task.take();
-        self.search_open = false;
-        self.search_scope = Default::default();
-        self.send(Command::CancelSearch, cx);
-    }
-
-    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_final_alternate {
-            self.toggle_final_alternate(cx);
-        }
-        if !self.search_open {
-            let query = self.search_input.read(cx).value().to_owned();
-            self.send(
-                Command::SearchScoped {
-                    query,
-                    scope: self.search_scope,
-                    case_sensitive: self.search_case,
-                },
-                cx,
-            );
-            self.seed_search(cx);
-        }
-        self.search_open = true;
-        cx.emit(PaneEvent::Focused(self.index));
-        self.search_input
-            .update(cx, |input, cx| input.select_all(cx));
-        self.search_input.read(cx).focus_handle().focus(window);
-        cx.notify();
-    }
-
-    fn seed_search(&mut self, cx: &mut Context<Self>) {
-        self.search_seed_task.take();
-        if !self.flush_motion(cx) {
-            return;
-        }
-        let Some(run) = self.runs.get(self.viewed_run) else {
-            return;
-        };
-        let Ok(receipt) = run.selection_search_query() else {
-            return;
-        };
-        let run_id = run.id();
-        let generation = self.generation;
-        let lock_epoch = self.window_state.prompts.lock_epoch();
-        let previous_query = self.search_input.read(cx).value().to_owned();
-        self.search_seed_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(Some(query)) = receipt.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if !this.search_open
-                    || !this.visible
-                    || this.chrome_blocked(cx)
-                    || this.generation != generation
-                    || this.window_state.prompts.lock_epoch() != lock_epoch
-                    || this.search_input.read(cx).value() != previous_query
-                    || !this
-                        .runs
-                        .get(this.viewed_run)
-                        .is_some_and(|run| run.id() == run_id && !run.is_evicted())
-                {
-                    return;
-                }
-                this.search_input.update(cx, |input, cx| {
-                    input.set_value(&query, cx);
-                    input.select_all(cx);
-                });
-                this.send(
-                    Command::SearchScoped {
-                        query,
-                        scope: this.search_scope,
-                        case_sensitive: this.search_case,
-                    },
-                    cx,
-                );
-                cx.notify();
-            });
-        }));
-    }
-
     fn history_scrollbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let scrollbar_terminal = cx.entity().downgrade();
         let scrollbar_metrics = scrollbar_terminal.clone();
@@ -147,7 +58,7 @@ impl TerminalView {
             self.search_open
                 && !self.show_final_alternate
                 && !snapshot.search_markers.rows.is_empty()
-                && snapshot.search.scope == self.search_scope
+                && snapshot.search.scope == self.search_scope.local()
                 && snapshot.search.case_sensitive == self.search_case
                 && snapshot.search.query == self.search_input.read(cx).value()
         });
@@ -196,46 +107,6 @@ impl TerminalView {
             let marks = &snapshot.search_markers;
             bar.with_vertical_markers(marks.rows.clone(), marks.current)
         })
-    }
-
-    fn search_status_label(&self) -> String {
-        let Some(snapshot) = &self.snapshot else {
-            return tr(i18n_key::TERMINAL_WAITING_FOR_TERMINAL).into();
-        };
-        let status = &snapshot.search;
-        if status.scope_unavailable {
-            return tr(i18n_key::TERMINAL_SEARCH_COMMAND_EXPIRED).into();
-        }
-        if status.paused {
-            return tr(i18n_key::TERMINAL_SEARCH_PAUSED_IN_ALTERNATE_SCREEN).into();
-        }
-        if status.query.is_empty() {
-            return tr(i18n_key::TERMINAL_ENTER_A_QUERY).into();
-        }
-        if status.current_unavailable {
-            return tr(i18n_key::TERMINAL_SEARCH_MATCH_UNAVAILABLE).into();
-        }
-        if !status.complete {
-            return rustterm::trf!(
-                i18n_key::TERMINAL_SEARCH_PROGRESS,
-                scanned = status.scanned_rows,
-                total = status.total_rows,
-                matches = status.matches
-            );
-        }
-        let position = status
-            .current
-            .map(|n| (n + 1).to_string())
-            .unwrap_or_else(|| "—".into());
-        format!(
-            "{position}/{}{}",
-            status.matches,
-            if status.truncated {
-                tr(i18n_key::TERMINAL_STATUS_RESULTS_TRUNCATED)
-            } else {
-                ""
-            }
-        )
     }
 }
 
@@ -315,126 +186,128 @@ impl TerminalView {
             detail.push('\n');
             detail.push_str(directory);
         }
-        ui::panel_header()
-            .relative()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                ui::connection_address(
-                    ("terminal-address", pane_index),
-                    match self.kind {
-                        TerminalKind::Container => Icon::Container,
-                        TerminalKind::Local => Icon::Local,
-                        TerminalKind::Ssh => Icon::Ssh,
-                        TerminalKind::Telnet => Icon::Telnet,
-                    },
-                    match self.kind {
-                        TerminalKind::Local => tr(i18n_key::WORKSPACE_LOCAL),
-                        TerminalKind::Ssh => "SSH",
-                        TerminalKind::Telnet => "Telnet",
-                        TerminalKind::Container => "Docker",
-                    },
-                    address,
-                    detail,
-                )
-                .flex_1()
-                .min_w_0(),
-            )
-            .when(self.production_protected(), |header| {
-                header.child(ui::production_badge())
-            })
-            .when(self.protection_pending(), |header| {
-                header.child(ui::protection_pending_badge())
-            })
-            .children(self.header_notice(cx))
-            .when_some(
-                self.snapshot
-                    .as_deref()
-                    .and_then(history_action)
-                    .filter(|_| !self.show_final_alternate),
-                |header, label| {
-                    header.child(
-                        ui::icon_button_with_reason(
-                            ("bottom", pane_index),
-                            Icon::ChevronDown,
-                            if label == i18n_key::TERMINAL_NEW_OUTPUT {
-                                label
-                            } else {
-                                i18n_key::TERMINAL_SCROLL_TO_BOTTOM_AND_RESUME_FOLLOWING
-                            },
-                            (!self.visible || self.chrome_blocked(cx)).then_some(
-                                i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST,
-                            ),
-                        )
-                        .when(label == i18n_key::TERMINAL_NEW_OUTPUT, |button| {
-                            button.bg(rgb(ui::colors().selected))
-                        })
-                        .when(!self.compact_header, |button| {
-                            button
-                                .w_auto()
-                                .px_2()
-                                .gap_1()
-                                .text_size(px(11.))
-                                .child(tr(label))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.visible && !this.chrome_blocked(cx) {
-                                this.send(Command::ScrollToBottom, cx);
-                            }
-                        })),
-                    )
+        crate::app::pane::header(
+            self.index,
+            !self.header_external && self.kind != TerminalKind::Container,
+        )
+        .relative()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            ui::connection_address(
+                ("terminal-address", pane_index),
+                match self.kind {
+                    TerminalKind::Container => Icon::Container,
+                    TerminalKind::Local => Icon::Local,
+                    TerminalKind::Ssh => Icon::Ssh,
+                    TerminalKind::Telnet => Icon::Telnet,
                 },
+                match self.kind {
+                    TerminalKind::Local => tr(i18n_key::WORKSPACE_LOCAL),
+                    TerminalKind::Ssh => "SSH",
+                    TerminalKind::Telnet => "Telnet",
+                    TerminalKind::Container => "Docker",
+                },
+                address,
+                detail,
             )
-            .child(self.header_actions(cx))
-            .child(
-                canvas(
-                    move |bounds, _, cx| {
-                        header_entity.update(cx, |this, cx| {
-                            if this.header_bounds != Some(bounds) {
-                                this.header_bounds = Some(bounds);
-                                if this.menu_open {
-                                    cx.notify();
-                                }
-                            }
-                            let threshold = 400.
-                                + if this.viewed_run + 1 < this.runs.len() {
-                                    60.
-                                } else {
-                                    0.
-                                };
-                            let compact = f32::from(bounds.size.width) < threshold;
-                            if this.compact_header != compact {
-                                this.compact_header = compact;
+            .flex_1()
+            .min_w_0(),
+        )
+        .when(self.production_protected(), |header| {
+            header.child(ui::production_badge())
+        })
+        .when(self.protection_pending(), |header| {
+            header.child(ui::protection_pending_badge())
+        })
+        .children(self.header_notice(cx))
+        .when_some(
+            self.snapshot
+                .as_deref()
+                .and_then(history_action)
+                .filter(|_| !self.show_final_alternate),
+            |header, label| {
+                header.child(
+                    ui::icon_button_with_reason(
+                        ("bottom", pane_index),
+                        Icon::ChevronDown,
+                        if label == i18n_key::TERMINAL_NEW_OUTPUT {
+                            label
+                        } else {
+                            i18n_key::TERMINAL_SCROLL_TO_BOTTOM_AND_RESUME_FOLLOWING
+                        },
+                        (!self.visible || self.chrome_blocked(cx))
+                            .then_some(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST),
+                    )
+                    .when(label == i18n_key::TERMINAL_NEW_OUTPUT, |button| {
+                        button.bg(rgb(ui::colors().selected))
+                    })
+                    .when(!self.compact_header, |button| {
+                        button
+                            .w_auto()
+                            .px_2()
+                            .gap_1()
+                            .text_size(px(11.))
+                            .child(tr(label))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.visible && !this.chrome_blocked(cx) {
+                            this.send(Command::ScrollToBottom, cx);
+                        }
+                    })),
+                )
+            },
+        )
+        .child(self.header_actions(cx))
+        .child(
+            canvas(
+                move |bounds, _, cx| {
+                    header_entity.update(cx, |this, cx| {
+                        if this.header_bounds != Some(bounds) {
+                            this.header_bounds = Some(bounds);
+                            if this.menu_open {
                                 cx.notify();
                             }
-                        });
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
+                        }
+                        let threshold = 400.
+                            + if this.viewed_run + 1 < this.runs.len() {
+                                60.
+                            } else {
+                                0.
+                            };
+                        let compact = f32::from(bounds.size.width) < threshold;
+                        if this.compact_header != compact {
+                            this.compact_header = compact;
+                            cx.notify();
+                        }
+                    });
+                },
+                |_, _, _, _| {},
             )
-            .when(focused, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(2.))
-                        .bg(rgb(ui::colors().accent)),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if this.visible && !window.default_prevented() && !this.chrome_blocked(cx) {
-                        this.focus.focus(window);
-                    }
-                }),
+            .absolute()
+            .inset_0(),
+        )
+        .when(focused, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.))
+                    .bg(rgb(ui::colors().accent)),
             )
-            .into_any_element()
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                if this.visible && !window.default_prevented() && !this.chrome_blocked(cx) {
+                    this.focus.focus(window);
+                }
+            }),
+        )
+        .into_any_element()
     }
 }
 
@@ -665,6 +538,13 @@ impl Render for TerminalView {
             .children(self.recovery_banner(cx))
             .children(self.render_transfer(cx))
             .when(self.search_open, |d| {
+                // Window resize precedes pane measurement. Respect both constraints
+                // so the search input stays usable during a resize or split.
+                let viewport = window.viewport_size().width;
+                let compact = self
+                    .header_bounds
+                    .map_or(viewport, |b| b.size.width.min(viewport))
+                    < px(520.);
                 d.child(
                     div()
                         .h(px(ui::SEARCH_HEIGHT))
@@ -676,21 +556,33 @@ impl Render for TerminalView {
                         .bg(rgb(ui::colors().raised))
                         .border_b_1()
                         .border_color(rgb(ui::colors().border))
-                        .child(
-                            ui::icon(Icon::Search)
-                                .size(px(14.))
-                                .text_color(rgb(ui::colors().muted)),
-                        )
-                        .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                        .when(!compact, |bar| {
+                            bar.child(
+                                ui::icon(Icon::Search)
+                                    .size(px(14.))
+                                    .text_color(rgb(ui::colors().muted)),
+                            )
+                        })
                         .child(
                             div()
-                                .max_w(px(150.))
+                                .debug_selector(|| "terminal-search-input".into())
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.search_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("search-count", pane_index))
+                                .max_w(px(if compact { 48. } else { 124. }))
                                 .truncate()
                                 .text_color(rgb(ui::colors().muted))
                                 .text_size(px(10.))
-                                .child(self.search_status_label()),
+                                .map(|label| {
+                                    let text = self.search_status_label(cx);
+                                    label.tooltip(ui::hint(text.clone())).child(text)
+                                }),
                         )
-                        .child(self.render_search_scope(cx))
+                        .child(self.render_search_scope(compact, cx))
                         .child(
                             div()
                                 .id(("case", pane_index))
@@ -722,31 +614,19 @@ impl Render for TerminalView {
                                 .child("Aa")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.search_case = !this.search_case;
-                                    let query = this.search_input.read(cx).value().to_owned();
-                                    this.send(
-                                        Command::SearchScoped {
-                                            query,
-                                            scope: this.search_scope,
-                                            case_sensitive: this.search_case,
-                                        },
-                                        cx,
-                                    );
+                                    this.sync_search(cx);
                                     cx.notify();
                                 })),
                         )
                         .child(
                             pane_button("prev", pane_index, Icon::ChevronUp)
                                 .tab_index(0)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.send(Command::NextMatch { backwards: true }, cx)
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.next_match(true, cx))),
                         )
                         .child(
                             pane_button("next", pane_index, Icon::ChevronDown)
                                 .tab_index(0)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.send(Command::NextMatch { backwards: false }, cx)
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.next_match(false, cx))),
                         )
                         .child(
                             pane_button("search-close", pane_index, Icon::Close)

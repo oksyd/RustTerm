@@ -10,7 +10,7 @@ pub struct WorkspaceLayout {
 impl WorkspaceLayout {
     pub fn new(
         width: f32,
-        settings: &rustterm::config::Settings,
+        settings: &rustterm::config::WindowPanels,
         sidebar_overlay: bool,
         content_minimum: f32,
         utility_open: bool,
@@ -88,6 +88,7 @@ pub enum PaneNode {
     },
 }
 impl PaneNode {
+    pub(super) const MAX_PANES: usize = 16;
     /// Adapt a render copy to the current extent. User-chosen ratios are kept in
     /// the original tree and restored as soon as enough space becomes available.
     pub fn fit(&mut self, size: (f32, f32), leaf: &impl Fn(usize) -> (f32, f32)) {
@@ -186,27 +187,50 @@ impl PaneNode {
         axis: Axis,
         ratio: f32,
     ) -> bool {
+        self.split_with(target, Self::Leaf(new_pane), split_id, axis, ratio, false)
+    }
+
+    pub(super) fn split_with(
+        &mut self,
+        target: usize,
+        incoming: Self,
+        split_id: usize,
+        axis: Axis,
+        ratio: f32,
+        before: bool,
+    ) -> bool {
         if !ratio.is_finite() || ratio <= 0. || ratio >= 1. {
             return false;
         }
+        let Some(leaf) = self.leaf_mut(target) else {
+            return false;
+        };
+        let original = Self::Leaf(target);
+        let (first, second) = if before {
+            (incoming, original)
+        } else {
+            (original, incoming)
+        };
+        *leaf = Self::Split {
+            id: split_id,
+            axis,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        true
+    }
+
+    fn leaf_mut(&mut self, target: usize) -> Option<&mut Self> {
         match self {
-            Self::Leaf(id) if *id == target => {
-                *self = Self::Split {
-                    id: split_id,
-                    axis,
-                    ratio,
-                    first: Box::new(Self::Leaf(target)),
-                    second: Box::new(Self::Leaf(new_pane)),
-                };
-                true
-            }
+            Self::Leaf(id) if *id == target => Some(self),
             Self::Split { first, second, .. } => {
-                first.split(target, new_pane, split_id, axis, ratio)
-                    || second.split(target, new_pane, split_id, axis, ratio)
+                first.leaf_mut(target).or_else(|| second.leaf_mut(target))
             }
-            _ => false,
+            _ => None,
         }
     }
+
     pub fn remove(self, target: usize) -> Option<Self> {
         match self {
             Self::Leaf(id) => (id != target).then_some(Self::Leaf(id)),
@@ -299,60 +323,62 @@ mod tests {
     }
     #[test]
     fn library_and_tools_share_one_right_panel() {
-        let settings = rustterm::config::Settings::default();
-        let terminal_only = WorkspaceLayout::new(900., &settings, false, 460., false);
+        let panels = rustterm::config::Settings::default().panel_defaults();
+        let terminal_only = WorkspaceLayout::new(900., &panels, false, 460., false);
         assert!(terminal_only.sidebar_inline);
-        let with_tools = WorkspaceLayout::new(900., &settings, false, 460., true);
+        let with_tools = WorkspaceLayout::new(900., &panels, false, 460., true);
         assert!(!with_tools.sidebar_inline);
         assert!(with_tools.files_docked);
-        let narrow = WorkspaceLayout::new(800., &settings, false, 460., true);
+        let narrow = WorkspaceLayout::new(800., &panels, false, 460., true);
         assert!(!narrow.sidebar_inline && !narrow.files_docked);
-        let wide = WorkspaceLayout::new(1200., &settings, false, 460., true);
+        let wide = WorkspaceLayout::new(1200., &panels, false, 460., true);
         assert!(!wide.sidebar_inline && wide.files_docked);
     }
     #[test]
     fn narrow_windows_use_overlays_without_changing_panel_preferences() {
-        let settings = rustterm::config::Settings::default();
-        let narrow = WorkspaceLayout::new(480., &settings, false, 360., true);
+        let panels = rustterm::config::Settings::default().panel_defaults();
+        let narrow = WorkspaceLayout::new(480., &panels, false, 360., true);
         assert!(!narrow.sidebar_visible);
         assert!(!narrow.files_docked);
-        let expanded = WorkspaceLayout::new(480., &settings, true, 360., false);
+        let expanded = WorkspaceLayout::new(480., &panels, true, 360., false);
         assert!(expanded.sidebar_visible);
         assert!(!expanded.sidebar_inline);
-        let wide = WorkspaceLayout::new(1100., &settings, false, 360., true);
+        let wide = WorkspaceLayout::new(1100., &panels, false, 360., true);
         assert!(!wide.sidebar_inline && wide.files_docked);
-        assert_eq!(wide.sidebar_width, settings.sidebar_width);
+        assert_eq!(wide.sidebar_width, panels.sidebar_width);
         assert!(1100. - wide.files_width - 5. >= 360.);
     }
     #[test]
     fn dock_clamps_to_available_space_and_restores_saved_width() {
-        let settings = rustterm::config::Settings {
+        let panels = rustterm::config::Settings {
             files_width: 800.,
             sidebar_visible: false,
             ..Default::default()
-        };
-        assert!(!WorkspaceLayout::new(724., &settings, false, 360., true).files_docked);
+        }
+        .panel_defaults();
+        assert!(!WorkspaceLayout::new(724., &panels, false, 360., true).files_docked);
         assert_eq!(
-            WorkspaceLayout::new(725., &settings, false, 360., true).files_width,
+            WorkspaceLayout::new(725., &panels, false, 360., true).files_width,
             360.
         );
         assert_eq!(
-            WorkspaceLayout::new(1600., &settings, false, 360., true).files_width,
+            WorkspaceLayout::new(1600., &panels, false, 360., true).files_width,
             800.
         );
     }
     #[test]
     fn sidebar_yields_to_the_actual_workspace_minimum() {
-        let settings = rustterm::config::Settings {
+        let panels = rustterm::config::Settings {
             sidebar_width: 400.,
             ..Default::default()
-        };
-        let layout = WorkspaceLayout::new(760., &settings, false, 460., true);
+        }
+        .panel_defaults();
+        let layout = WorkspaceLayout::new(760., &panels, false, 460., true);
         assert!(!layout.sidebar_inline);
-        let mixed = WorkspaceLayout::new(1100., &settings, false, 805., true);
+        let mixed = WorkspaceLayout::new(1100., &panels, false, 805., true);
         assert!(!mixed.sidebar_inline);
         assert!(!mixed.files_docked);
-        let wide = WorkspaceLayout::new(1600., &settings, false, 805., true);
+        let wide = WorkspaceLayout::new(1600., &panels, false, 805., true);
         assert!(!wide.sidebar_inline && wide.files_docked);
     }
     #[test]

@@ -36,36 +36,32 @@ pub(super) struct LockState {
 }
 
 impl LockState {
-    pub(super) fn new(
-        config: &AppLockConfig,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) -> Self {
+    pub(super) fn new(config: &AppLockConfig, cx: &mut Context<Workspace>) -> Self {
         let password = cx.new(|cx| {
             let mut input = TextInput::new("", true, cx);
             input.set_large(true, cx);
             input.set_password_visibility_toggle(true, cx);
             input
         });
-        let subscription =
-            cx.subscribe_in(
-                &password,
-                window,
-                |this, _, event, window, cx| match event {
-                    InputEvent::Submit => this.unlock_workspace(window, cx),
-                    InputEvent::Changed => {
-                        this.lock_screen.error = None;
-                        this.lock_screen
-                            .password
-                            .update(cx, |input, cx| input.set_invalid(false, cx));
-                        cx.notify();
-                    }
-                    InputEvent::Rejected(message) => {
-                        this.lock_screen.error = Some((*message).into());
-                        cx.notify();
-                    }
-                },
-            );
+        let subscription = Workspace::subscribe_hosted(
+            |ws| Some(ws.main_window),
+            &password,
+            cx,
+            |this, _, event, window, cx| match event {
+                InputEvent::Submit => this.unlock_workspace(window, cx),
+                InputEvent::Changed => {
+                    this.lock_screen.error = None;
+                    this.lock_screen
+                        .password
+                        .update(cx, |input, cx| input.set_invalid(false, cx));
+                    cx.notify();
+                }
+                InputEvent::Rejected(message) => {
+                    this.lock_screen.error = Some((*message).into());
+                    cx.notify();
+                }
+            },
+        );
         Self {
             locked: config.password_hash.is_some(),
             unlock_hash: config.password_hash.clone(),
@@ -127,12 +123,7 @@ impl Workspace {
         self.restore_focus(window, cx);
     }
 
-    pub(super) fn apply_lock_settings(
-        &mut self,
-        settings: AppLockConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn apply_lock_settings(&mut self, settings: AppLockConfig, cx: &mut Context<Self>) {
         self.config.app_lock = settings;
         if self.lock_screen.locked && self.config.app_lock.password_hash.is_some() {
             self.lock_screen.unlock_hash = self.config.app_lock.password_hash.clone();
@@ -141,7 +132,7 @@ impl Workspace {
         self.lock_screen.retry_at = Instant::now();
         self.lock_screen.retry_task = None;
         self.note_activity();
-        self.schedule_idle_lock(window, cx);
+        self.schedule_idle_lock(cx);
     }
 
     pub(super) fn focus_lock_password(&self, window: &mut Window, cx: &App) {
@@ -170,13 +161,15 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        if self.saving || self.flush_pending_workspace(cx) {
+        if self.saving || self.flush_pending_workspace(cx) || self.workspace_saving() {
             self.confirming_close = true;
             self.set_lock_busy(true, cx);
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     Timer::after(Duration::from_millis(100)).await;
-                    let waiting = this.update(cx, |this, _| this.saving).unwrap_or(false);
+                    let waiting = this
+                        .update(cx, |this, _| this.saving || this.workspace_saving())
+                        .unwrap_or(false);
                     if !waiting {
                         break;
                     }
@@ -213,7 +206,7 @@ impl Workspace {
             self.lock_screen.password.read(cx).focus(window);
         } else {
             self.open_initial(startup, window, cx);
-            self.schedule_idle_lock(window, cx);
+            self.schedule_idle_lock(cx);
         }
     }
 
@@ -255,7 +248,7 @@ impl Workspace {
         }
     }
 
-    fn schedule_idle_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn schedule_idle_lock(&mut self, cx: &mut Context<Self>) {
         self.lock_screen.idle_task = None;
         if self.lock_screen.locked
             || self.config.app_lock.password_hash.is_none()
@@ -263,7 +256,7 @@ impl Workspace {
         {
             return;
         }
-        self.lock_screen.idle_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.lock_screen.idle_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let remaining = this
                     .update(cx, |this, _| {
@@ -282,7 +275,7 @@ impl Workspace {
                     .flatten();
                 let Some(remaining) = remaining else { return };
                 if remaining.is_zero() {
-                    let _ = this.update_in(cx, |this, window, cx| this.lock_workspace(window, cx));
+                    let _ = Self::update_primary(&this, cx, Self::lock_workspace);
                     return;
                 }
                 Timer::after(remaining).await;
@@ -304,8 +297,9 @@ impl Workspace {
         self.lock_git_sync();
         self.lock_screen.locked = true;
         self.main_ui.suspend();
-        self.authentication
-            .update(cx, |prompt, cx| prompt.suspend(cx));
+        for auth in std::iter::once(&self.probe_auth).chain(self.session_auth.values()) {
+            auth.prompt.update(cx, |prompt, cx| prompt.suspend(cx));
+        }
         self.lock_screen.unlock_hash = Some(hash);
         self.lock_screen.error = None;
         self.lock_screen
@@ -440,7 +434,7 @@ impl Workspace {
                             this.restore_focus(window, cx);
                         }
                         this.note_activity();
-                        this.schedule_idle_lock(window, cx);
+                        this.schedule_idle_lock(cx);
                     }
                     Ok(false) => {
                         this.rejected_password();
@@ -643,7 +637,7 @@ impl Workspace {
             |_, _, _| (),
             move |_, _, window, _| {
                 let press = weak.clone();
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
@@ -654,7 +648,7 @@ impl Workspace {
                             || this.main_ui.menu.open.is_some()
                             || this.main_ui.palette.is_open()
                             || this.main_ui.dialog.modal.is_some()
-                            || this.authentication.read(cx).is_active()
+                            || this.active_authentication(window, cx).is_some()
                             || this.sidebar_overlay_active()
                             || this.dock.overlay
                             || this.window_state.prompts.is_busy();

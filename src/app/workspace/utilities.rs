@@ -10,7 +10,8 @@ use gpui::{AnyElement, Context, Entity, IntoElement, Window, div, prelude::*, px
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
 
-/// The window owns panel selection and focus. The pane owns running transfers.
+/// Only the mounted tool belongs to the window. A pane keeps its choice even
+/// when there is no room to mount the tool beside the session.
 pub(super) struct SessionDock {
     bound: Option<(usize, SessionTool)>,
     pub focus: gpui::FocusHandle,
@@ -45,6 +46,35 @@ impl SessionDock {
 }
 
 impl Workspace {
+    pub(super) fn sync_tool_selection(&mut self, window: &Window, cx: &mut gpui::App) {
+        let pane = self.window_focus(window);
+        let tool = self.pane_ui.get(&pane).and_then(|ui| ui.tool);
+        let target = tool.map(|tool| (pane, tool));
+        if self.window_dock(window).bound == target {
+            return;
+        }
+        // A restored panel must not cover the session. Only an explicit
+        // request may open an overlay in a narrow window.
+        let mounted = target.filter(|_| self.panel_layout(window, true, cx).files_docked);
+        let dock = self.window_dock_mut(window);
+        dock.bound = mounted;
+        // Cross-window activation can run after the tab selection was applied.
+        if std::mem::take(&mut dock.overlay) {
+            self.sync_visibility(cx);
+        }
+        if matches!(mounted, Some((_, SessionTool::Ports))) {
+            self.sync_port_panel(cx);
+        }
+    }
+
+    pub(super) fn hide_session_tool(&mut self, window: &Window) {
+        let pane = self.window_focus(window);
+        if let Some(ui) = self.pane_ui.get_mut(&pane) {
+            ui.select_tool(None);
+        }
+        self.window_dock_mut(window).close();
+    }
+
     /// Resolve the host at delivery time. A tab can move after a view subscribes.
     pub(super) fn subscribe_hosted<V: gpui::EventEmitter<E> + 'static, E: 'static>(
         resolve: impl Fn(&Self) -> Option<gpui::AnyWindowHandle> + 'static,
@@ -120,7 +150,7 @@ impl Workspace {
                 let Some(pane) = self.panes.get(&id) else {
                     continue;
                 };
-                pane.set_pane_close_visible(tab.layout.is_split(), cx);
+                pane.set_split_chrome(tab.layout.is_split(), cx);
                 if let Pane::Terminal(terminal) = pane {
                     terminal.update(cx, |view, cx| {
                         view.set_active_tool(dock.tool_for(id), cx);
@@ -183,6 +213,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.release_rdp_control(cx);
+        self.remember_pane_input(window, cx);
+        let pane = self.window_focus(window);
+        self.pane_ui
+            .entry(pane)
+            .or_default()
+            .select_tool(Some(tool));
+        self.window_dock_mut(window).bound = Some((pane, tool));
         self.bind_session_tool(tool, window, cx);
         self.focus_active_tool(window, cx);
         cx.notify();
@@ -194,8 +231,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = self.window_focus(window);
-        self.window_dock_mut(window).bound = Some((pane, tool));
         match tool {
             SessionTool::Files => self.bind_files(window, cx),
             SessionTool::Commands => self.bind_commands(window, cx),
@@ -264,11 +299,11 @@ impl Workspace {
         {
             return;
         }
-        self.window_dock_mut(window).close();
+        self.hide_session_tool(window);
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
         self.sync_visibility(cx);
-        self.restore_focus(window, cx);
+        self.activate_pane(window, cx);
         cx.notify();
     }
 

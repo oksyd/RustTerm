@@ -65,11 +65,12 @@ pub(super) async fn run(
             }
             let write_pending =
                 !transfer.active() && (deferred_resize.is_some() || !outbox.is_empty());
-            let search = terminal.search_status();
-            if search.query_id != scheduled_query {
-                scheduled_query = search.query_id;
-                next_search_step = tokio::time::Instant::now();
-            }
+            let searching = update_search(
+                &terminal,
+                &shared,
+                &mut scheduled_query,
+                &mut next_search_step,
+            );
             let drain =
                 drain_deadline.unwrap_or_else(|| tokio::time::Instant::now() + EXIT_DRAIN_TIMEOUT);
             let selection_deadline = transfer.deadline();
@@ -132,7 +133,7 @@ pub(super) async fn run(
                     foreground_streak = foreground_streak.saturating_add(1);
                     publish_snapshot(&mut terminal, &shared);
                 },
-                _ = tokio::time::sleep_until(next_search_step), if !search.query.is_empty() && !search.complete && !search.paused => {
+                _ = tokio::time::sleep_until(next_search_step), if searching => {
                     let progress = terminal.search_step_budgeted(128, Duration::from_millis(1));
                     next_search_step = tokio::time::Instant::now() + if progress.complete { Duration::from_millis(250) } else { POLL_INTERVAL };
                     shared.changed();
@@ -284,16 +285,17 @@ pub(super) async fn run(
         if shared.actor_stop.is_cancelled() {
             break;
         }
-        let search = terminal.search_status();
-        if search.query_id != scheduled_query {
-            scheduled_query = search.query_id;
-            next_search_step = tokio::time::Instant::now();
-        }
+        let searching = update_search(
+            &terminal,
+            &shared,
+            &mut scheduled_query,
+            &mut next_search_step,
+        );
         tokio::select! {
             _ = shared.actor_stop.cancelled() => break,
             _ = shared.budget_notify.notified() => apply_budget(&mut terminal, &shared),
             _ = shared.snapshot_notify.notified() => publish_snapshot(&mut terminal, &shared),
-            _ = tokio::time::sleep_until(next_search_step), if !search.query.is_empty() && !search.complete && !search.paused => {
+            _ = tokio::time::sleep_until(next_search_step), if searching => {
                     let progress = terminal.search_step_budgeted(128, Duration::from_millis(1));
                     next_search_step = tokio::time::Instant::now() + if progress.complete { Duration::from_millis(250) } else { POLL_INTERVAL };
                     shared.changed();
@@ -306,6 +308,29 @@ pub(super) async fn run(
     }
     shared.snapshot_pending.store(false, Ordering::Release);
 }
+fn update_search(
+    terminal: &Terminal,
+    shared: &Shared,
+    scheduled: &mut u64,
+    next_step: &mut tokio::time::Instant,
+) -> bool {
+    let status = terminal.search_status();
+    let active = !status.query.is_empty();
+    let changed = status.query_id != *scheduled;
+    if changed {
+        *scheduled = status.query_id;
+        *next_step = tokio::time::Instant::now();
+    }
+    let searching = active && !status.complete && !status.paused;
+    if active || changed {
+        let mut current = shared.search.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() != Some(&status) && !shared.evicted.load(Ordering::Acquire) {
+            *current = active.then(|| Arc::new(status));
+        }
+    }
+    searching
+}
+
 fn discard_pending_writes(
     transfer: &mut zmodem::Transfer,
     outbox: &mut Outbox,
@@ -535,7 +560,13 @@ fn command_effect(
             case_sensitive,
             scope,
         }) => {
-            terminal.start_scoped_search(query, case_sensitive, scope);
+            let previous = terminal.search_status();
+            if previous.query != query
+                || previous.case_sensitive != case_sensitive
+                || previous.scope != scope
+            {
+                terminal.start_scoped_search(query, case_sensitive, scope);
+            }
             None
         }
         ActorCommand::User(Command::SelectCommandBlock { id }) => {
@@ -609,6 +640,10 @@ fn command_effect(
         }
         ActorCommand::User(Command::NextMatch { backwards }) => {
             terminal.search_next(backwards);
+            None
+        }
+        ActorCommand::User(Command::SelectSearchMatch { query_id, index }) => {
+            terminal.select_search_match(query_id, index);
             None
         }
         ActorCommand::User(Command::SetTheme(theme)) => {
@@ -824,6 +859,54 @@ mod tests {
             assert_eq!(completion.output_cache_disabled, !enabled);
             assert_eq!(session.command_history().len(), id as usize);
         }
+    }
+
+    #[tokio::test]
+    async fn archived_search_reports_progress_without_materializing_hidden_frames() {
+        let (session, mut terminal, commands) = Session::create(80, 24, 100).unwrap();
+        session.set_visible(false);
+        terminal.feed(b"hit\r\nhit");
+        let actor = tokio::spawn(run(terminal, commands, session.shared.clone(), None));
+        let frames = session.snapshot_count();
+        let search = || Command::SearchScoped {
+            query: "hit".into(),
+            case_sensitive: true,
+            scope: crate::terminal::SearchScope::Session,
+        };
+        session.send(search()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = session.search_status()
+                    && status.complete
+                {
+                    assert_eq!(status.matches, 2);
+                    session
+                        .send(Command::SelectSearchMatch {
+                            query_id: status.query_id,
+                            index: 1,
+                        })
+                        .unwrap();
+                    session.send(search()).unwrap();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            while session
+                .search_status()
+                .is_none_or(|status| status.current != Some(1))
+            {
+                tokio::task::yield_now().await;
+            }
+            session.send(Command::CancelSearch).unwrap();
+            while session.search_status().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.snapshot_count(), frames);
+        session.close();
+        actor.await.unwrap();
     }
 
     #[test]

@@ -4,7 +4,13 @@ use std::collections::HashMap;
 /// Live pane instances reserve their numbers, independent of tab order and profile names.
 #[derive(Default)]
 pub(super) struct SessionNames {
-    panes: HashMap<usize, (Uuid, u64)>,
+    panes: HashMap<usize, SessionName>,
+}
+
+struct SessionName {
+    owner: Uuid,
+    number: u64,
+    alias: Option<String>,
 }
 
 impl SessionNames {
@@ -16,7 +22,7 @@ impl SessionNames {
         if self
             .panes
             .get(&id)
-            .is_some_and(|(owner, _)| *owner == profile.id)
+            .is_some_and(|entry| entry.owner == profile.id)
         {
             return; // Reconnecting keeps the instance's number.
         }
@@ -26,7 +32,7 @@ impl SessionNames {
                 && !self
                     .panes
                     .values()
-                    .any(|&(owner, used)| owner == profile.id && used == number)
+                    .any(|entry| entry.owner == profile.id && entry.number == number)
         };
         let number = if let Some(saved) =
             saved.filter(|saved| available(saved.number) && saved.last >= saved.number)
@@ -40,7 +46,14 @@ impl SessionNames {
             }
             next
         };
-        self.panes.insert(id, (profile.id, number));
+        self.panes.insert(
+            id,
+            SessionName {
+                owner: profile.id,
+                number,
+                alias: None,
+            },
+        );
     }
 
     pub fn remove(&mut self, id: usize) {
@@ -48,7 +61,7 @@ impl SessionNames {
     }
 
     pub fn position(&self, id: usize) -> Option<SshSessionPosition> {
-        let &(owner, number) = self.panes.get(&id)?;
+        let &SessionName { owner, number, .. } = self.panes.get(&id)?;
         Some(SshSessionPosition {
             number,
             // Retain the snapshot format used by earlier builds. This value is
@@ -56,7 +69,7 @@ impl SessionNames {
             last: self
                 .panes
                 .values()
-                .filter_map(|&(profile, number)| (profile == owner).then_some(number))
+                .filter_map(|entry| (entry.owner == owner).then_some(entry.number))
                 .max()
                 .unwrap_or(number),
         })
@@ -64,19 +77,71 @@ impl SessionNames {
 
     pub fn suffix(&self, id: usize) -> String {
         match self.panes.get(&id) {
-            Some((_, number)) if *number > 1 => format!(":{number}"),
+            Some(entry) if entry.number > 1 => format!(":{}", entry.number),
             _ => String::new(),
         }
     }
 
+    pub fn contains(&self, id: usize) -> bool {
+        self.panes.contains_key(&id)
+    }
+
+    pub fn alias(&self, id: usize) -> Option<&str> {
+        self.panes.get(&id)?.alias.as_deref()
+    }
+
+    pub fn valid_alias(value: &str) -> bool {
+        value.trim().chars().take(65).count() <= 64
+            && matches!(
+                crate::app::ui::escaped_name(value),
+                std::borrow::Cow::Borrowed(_)
+            )
+    }
+
+    pub fn set_alias(&mut self, id: usize, value: &str) {
+        if !Self::valid_alias(value) {
+            return;
+        }
+        if let Some(entry) = self.panes.get_mut(&id) {
+            let value = value.trim();
+            entry.alias = (!value.is_empty()).then(|| value.to_owned());
+        }
+    }
+
+    pub fn original(&self, id: usize, name: &str) -> String {
+        format!("{name}{}", self.suffix(id))
+    }
+
     pub fn name(&self, id: usize, original: &str) -> String {
-        format!("{original}{}", self.suffix(id))
+        self.alias(id)
+            .map_or_else(|| self.original(id, original), str::to_owned)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aliases_do_not_reserve_extra_numbers_or_leak_into_restored_sessions() {
+        let profile = Profile::ssh("deploy", Default::default());
+        let mut names = SessionNames::default();
+        names.assign(1, &profile, None);
+        names.assign(2, &profile, None);
+        let saved = names.position(2);
+        names.set_alias(2, "  logs  ");
+        names.assign(3, &profile, None);
+        assert_eq!(names.name(3, "deploy"), "deploy:3");
+        assert_eq!(names.name(2, "deploy"), "logs");
+        assert_eq!(names.original(2, "deploy"), "deploy:2");
+        for invalid in ["two\nlines", "abc\u{202e}def", &"a".repeat(65)] {
+            names.set_alias(2, invalid);
+            assert_eq!(names.name(2, "deploy"), "logs");
+        }
+        names.remove(2);
+        names.assign(2, &profile, saved);
+        assert_eq!(names.name(2, "deploy"), "deploy:2");
+    }
 
     #[test]
     fn closing_the_second_ssh_tab_reuses_suffix_two_on_every_reopen() {

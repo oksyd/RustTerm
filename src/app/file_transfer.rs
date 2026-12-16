@@ -7,6 +7,8 @@ mod listing;
 mod navigation;
 mod picker;
 mod preview;
+mod queue;
+use queue::TransferQueue;
 
 use actions::FileMenu;
 use picker::{LocalTarget, TransferJob};
@@ -16,6 +18,7 @@ use crate::app::{
     interaction::PromptGate,
     terminal_view::TerminalView,
     text_input::{InputEvent, TextInput},
+    transfer::{Highlight, Source},
     ui::{self, ButtonStyle, Icon, display_name, escaped_name, icon_button, text_button},
 };
 use gpui::{
@@ -69,6 +72,50 @@ struct TransferRow {
 }
 
 impl TransferRow {
+    fn status(&self) -> (String, u32) {
+        if self.waiting_for_name() {
+            (
+                tr(i18n_key::SFTP_LOCAL_NAME_REQUIRED).to_owned(),
+                ui::colors().warning,
+            )
+        } else if self.cancel_requested && !finished(&self.progress.state) {
+            (
+                tr(i18n_key::TERMINAL_CANCELLING).to_owned(),
+                ui::colors().muted,
+            )
+        } else {
+            match &self.progress.state {
+                SftpTransferState::Queued => {
+                    (tr(i18n_key::TERMINAL_QUEUED).to_owned(), ui::colors().muted)
+                }
+                SftpTransferState::Running => (self.progress_text(), ui::colors().accent),
+                SftpTransferState::Completed(SftpTransferOutcome::Skipped) => {
+                    (tr(i18n_key::SFTP_SKIPPED).to_owned(), ui::colors().muted)
+                }
+                SftpTransferState::Completed(SftpTransferOutcome::Transferred {
+                    files,
+                    skipped,
+                    ..
+                }) => (
+                    if *skipped > 0 || *files > 1 {
+                        transfer_counts(*files, *skipped)
+                    } else {
+                        tr(i18n_key::TERMINAL_COMPLETED).to_owned()
+                    },
+                    ui::colors().success,
+                ),
+                SftpTransferState::Cancelled => (
+                    tr(i18n_key::TERMINAL_CANCELLED).to_owned(),
+                    ui::colors().muted,
+                ),
+                SftpTransferState::Failed(error) => (
+                    rustterm::trf!(i18n_key::SFTP_FAILED_ERROR, error = error),
+                    ui::colors().danger,
+                ),
+            }
+        }
+    }
+
     fn progress_text(&self) -> String {
         match self.progress.total_bytes {
             Some(total) => format!(
@@ -111,6 +158,11 @@ impl TransferRow {
         mut progress: SftpTransferProgress,
         deferred: &mut VecDeque<(usize, SftpConflictPolicy, TransferJob)>,
     ) -> bool {
+        // A stopped SSH transport also cancels the worker's token. Only an
+        // explicit user cancellation should disappear from the failure list.
+        if !self.cancel_requested && matches!(progress.state, SftpTransferState::Cancelled) {
+            progress.state = SftpTransferState::Failed(SftpError::Disconnected.to_string());
+        }
         if let SftpTransferState::Completed(SftpTransferOutcome::Transferred {
             needs_names,
             skipped,
@@ -269,13 +321,10 @@ pub struct FileTransferView {
     listing_task: Option<Task<()>>,
     mutation_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
-    transfers: Vec<TransferRow>,
-    deferred_downloads: VecDeque<(usize, SftpConflictPolicy, TransferJob)>,
-    next_transfer: usize,
-    summary_batch: Option<usize>,
-    refresh_after_upload: bool,
+    queue: TransferQueue,
     scroll: UniformListScrollHandle,
     transfer_scroll: UniformListScrollHandle,
+    revealed_transfer: Option<Highlight>,
     conflict_policy: SftpConflictPolicy,
     preview: Option<preview::TextPreview>,
 }
@@ -286,28 +335,14 @@ impl FileTransferView {
     pub fn new(
         client: SftpClient,
         terminal: Entity<TerminalView>,
-        last_browsed: Option<String>,
         prompts: PromptGate,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let followed_directory = terminal.read(cx).sftp_follow().target().map(str::to_owned);
-        let directory = last_browsed.unwrap_or_else(|| ".".into());
+        let directory = ".".to_owned();
         let path_input = cx.new(|cx| navigation::path_input(&directory, cx));
-        let connection = client.clone();
-        let connection_task = cx.spawn(async move |this, cx| {
-            connection.closed().await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.closed {
-                    this.cancel_path_edit(cx);
-                    this.directory_ready = false;
-                    this.error =
-                        Some(i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED.into());
-                    cx.emit(FileTransferEvent::Updated);
-                    cx.notify();
-                }
-            });
-        });
+        let connection_task = Self::watch_connection(client.clone(), cx);
         let actions_focus = cx.focus_handle();
         let path_controls = cx.focus_handle();
         let mut view = Self {
@@ -352,18 +387,67 @@ impl FileTransferView {
             listing_task: None,
             mutation_task: None,
             progress_task: None,
-            transfers: Vec::new(),
-            deferred_downloads: VecDeque::new(),
-            next_transfer: 0,
-            summary_batch: None,
-            refresh_after_upload: false,
+            queue: TransferQueue::default(),
             scroll: UniformListScrollHandle::default(),
             transfer_scroll: UniformListScrollHandle::default(),
+            revealed_transfer: None,
             conflict_policy: SftpConflictPolicy::Rename,
             preview: None,
         };
         view.open_initial_directory(cx);
         view
+    }
+
+    fn watch_connection(connection: SftpClient, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            connection.closed().await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.closed && !this.client.is_connected() {
+                    this.detach_transport(cx);
+                    this.error =
+                        Some(i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED.into());
+                    cx.emit(FileTransferEvent::Updated);
+                    cx.notify();
+                }
+            });
+        })
+    }
+
+    fn detach_transport(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.listing_task = None;
+        self.mutation_task = None;
+        self.loading = false;
+        self.directory_ready = false;
+        self.mutating = false;
+        self.prompt_pending = false;
+        self.menu = None;
+        self.preview = None;
+        self.editor = None;
+        self.pending_directory = None;
+        self.cancel_path_edit(cx);
+        self.queue.poll(None);
+    }
+
+    /// The workspace only retains this browser across reconnects to the same
+    /// account and route. Keep its listing until it can be refreshed by name.
+    pub fn rebind(&mut self, client: SftpClient, cx: &mut Context<Self>) {
+        if self.closed || self.client.is_connected() || !client.is_connected() {
+            return;
+        }
+        // A fast reconnect can beat the previous connection's close notification.
+        self.detach_transport(cx);
+        self._connection_task = Self::watch_connection(client.clone(), cx);
+        self.client = client;
+        self.followed_directory = self
+            .terminal
+            .read(cx)
+            .sftp_follow()
+            .target()
+            .map(str::to_owned);
+        self.open_initial_directory(cx);
+        cx.emit(FileTransferEvent::Updated);
+        cx.notify();
     }
 
     fn bind_controls(
@@ -385,9 +469,20 @@ impl FileTransferView {
                 }
             },
         );
-        let path_blur = cx.on_focus_out(path_controls, window, |this, _, _, cx| {
-            this.cancel_path_edit(cx);
-            this.refresh_completed_uploads(cx);
+        let path_blur = cx.on_focus_out(path_controls, window, |this, _, window, cx| {
+            // Popups and other sessions only borrow focus. Discard a draft
+            // when the user resumes work in this file panel or its terminal.
+            if window.is_window_active()
+                && (this.focus.contains_focused(window, cx)
+                    || this
+                        .terminal
+                        .read(cx)
+                        .focus_handle()
+                        .contains_focused(window, cx))
+            {
+                this.cancel_path_edit(cx);
+                this.refresh_completed_uploads(cx);
+            }
         });
         let actions_blur = cx.on_focus_out(actions_focus, window, |this, _, _, cx| {
             if this.menu.take().is_some() {
@@ -430,7 +525,7 @@ impl FileTransferView {
         self.client.is_connected()
     }
 
-    pub fn last_browsed_directory(&self) -> Option<&str> {
+    fn last_browsed_directory(&self) -> Option<&str> {
         self.directory.starts_with('/').then_some(&self.directory)
     }
 
@@ -534,84 +629,12 @@ impl FileTransferView {
         cx.notify();
     }
 
-    pub fn has_active_transfers(&self) -> bool {
-        self.active_transfer_count() > 0
-    }
-
-    pub(in crate::app) fn transfer_activity(&self) -> Option<crate::app::transfer::Activity> {
-        use crate::app::transfer::{Activity, Source, progress};
-        let (count, failed) =
-            transfer_activity(self.transfers.iter().map(|row| &row.progress.state));
-        if count == 0 {
-            return None;
-        }
-        let mut detail = String::new();
-        let mut metric = None;
-        if let Some(row) = self.active_transfers().next() {
-            detail = if row.waiting_for_name() {
-                tr(i18n_key::SFTP_LOCAL_NAME_REQUIRED).to_owned()
-            } else if row.cancel_requested {
-                tr(i18n_key::TERMINAL_CANCELLING).to_owned()
-            } else {
-                let direction = match row.direction {
-                    Direction::Upload => "↑",
-                    Direction::Download => "↓",
-                };
-                let name = ui::escaped_name(&row.name);
-                if matches!(row.progress.state, SftpTransferState::Running) {
-                    metric = Some(progress(row.progress.bytes_done, row.progress.total_bytes));
-                    format!("{direction} {name} · {}", row.progress_text())
-                } else {
-                    format!("{direction} {name} · {}", tr(i18n_key::TERMINAL_QUEUED))
-                }
-            };
-        }
-        if failed > 0 {
-            if !detail.is_empty() {
-                detail.push_str(" · ");
-            }
-            detail.push_str(&rustterm::trf!(
-                i18n_key::SFTP_FAILED_TRANSFER_COUNT,
-                count = failed
-            ));
-        }
-        Some(Activity {
-            source: Source::Sftp,
-            count,
-            failed,
-            detail,
-            metric,
-        })
-    }
-
-    pub(in crate::app) fn reveal_transfers(&self) {
-        let index = self
-            .transfers
-            .iter()
-            .position(|row| matches!(row.progress.state, SftpTransferState::Failed(_)))
-            .or_else(|| {
-                self.transfers
-                    .iter()
-                    .position(|row| !finished(&row.progress.state))
-            });
-        if let Some(index) = index {
-            self.transfer_scroll
-                .scroll_to_item(index, gpui::ScrollStrategy::Top);
-        }
-    }
-
     pub fn active_transfer_count(&self) -> usize {
-        self.active_transfers().count()
-    }
-
-    fn active_transfers(&self) -> impl Iterator<Item = &TransferRow> {
-        self.transfers
-            .iter()
-            .filter(|row| !finished(&row.progress.state))
+        self.queue.active_transfers().count()
     }
 
     pub fn append_close_warnings(&self, warnings: &mut Vec<&'static str>) {
-        for row in self.active_transfers() {
+        for row in self.queue.active_transfers() {
             let key = match row.direction {
                 Direction::Upload => i18n_key::WORKSPACE_CLOSE_UPLOADS,
                 Direction::Download => i18n_key::WORKSPACE_CLOSE_DOWNLOADS,
@@ -626,14 +649,6 @@ impl FileTransferView {
         if self.editor.is_some() {
             warnings.push(i18n_key::WORKSPACE_CLOSE_FILENAME);
         }
-    }
-
-    pub fn has_pending_name(&self) -> bool {
-        self.editor.is_some()
-    }
-
-    pub fn is_busy(&self) -> bool {
-        self.mutating || self.has_active_transfers()
     }
 
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -658,6 +673,7 @@ impl FileTransferView {
             return;
         };
         self.prompt_pending = true;
+        let generation = self.generation;
         let answer = window.prompt(
             PromptLevel::Warning,
             tr(i18n_key::WORKSPACE_DISCONNECT_FILE_SESSION),
@@ -668,6 +684,9 @@ impl FileTransferView {
         cx.spawn(async move |this, cx| {
             let confirmed = answer.await == Ok(1);
             let _ = this.update(cx, |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
                 let confirmed = confirmed && permit.is_valid();
                 drop(permit);
                 this.prompt_pending = false;
@@ -943,6 +962,7 @@ impl FileTransferView {
             more = more
         );
         self.prompt_pending = true;
+        let generation = self.generation;
         let answer = window.prompt(
             PromptLevel::Warning,
             &rustterm::trf!(
@@ -959,10 +979,13 @@ impl FileTransferView {
         cx.spawn(async move |this, cx| {
             let confirmed = answer.await == Ok(1);
             let _ = this.update(cx, |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
                 let confirmed = confirmed && permit.is_valid();
                 drop(permit);
                 this.prompt_pending = false;
-                if confirmed && !this.closed {
+                if confirmed && !this.closed && this.client.is_connected() {
                     this.mutate(Mutation::Delete(entries), cx);
                 }
                 this.refresh_completed_uploads(cx);
@@ -1066,7 +1089,7 @@ impl FileTransferView {
         policy: SftpConflictPolicy,
         cx: &mut Context<Self>,
     ) {
-        if self.closed || jobs.is_empty() {
+        if self.closed || !self.client.is_connected() || jobs.is_empty() {
             return;
         }
         let active = self.active_transfer_count();
@@ -1078,29 +1101,15 @@ impl FileTransferView {
             ));
             return;
         }
-        if self.transfers.len() + jobs.len() > MAX_TRANSFER_ROWS {
-            self.transfers.retain(|row| !finished(&row.progress.state));
-        }
         self.error = None;
         self.notice = None;
-        let batch = self.next_transfer;
-        self.summary_batch = Some(batch);
-        for job in jobs {
-            self.push_transfer(job, batch, policy);
-        }
+        self.queue.enqueue(jobs, policy);
         self.drive_queue(cx);
     }
 
-    fn push_transfer(&mut self, job: TransferJob, batch: usize, policy: SftpConflictPolicy) {
-        let id = self.next_transfer;
-        self.next_transfer = self.next_transfer.wrapping_add(1);
-        self.transfers
-            .push(TransferRow::new(id, batch, job, policy));
-    }
-
     fn drive_queue(&mut self, cx: &mut Context<Self>) {
-        self.advance_queue();
-        self.publish_deferred_downloads();
+        self.queue
+            .poll(self.client.is_connected().then_some(&self.client));
         self.progress_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(100)).await;
@@ -1116,78 +1125,17 @@ impl FileTransferView {
         cx.notify();
     }
 
-    fn advance_queue(&mut self) -> bool {
-        let mut slots = ACTIVE_TRANSFERS.saturating_sub(
-            self.transfers
-                .iter()
-                .filter(|row| row.transfer.is_some() && !finished(&row.progress.state))
-                .count(),
-        );
-        let mut changed = false;
-        for row in &mut self.transfers {
-            if slots == 0 {
-                break;
-            }
-            if row.transfer.is_some() || !matches!(row.progress.state, SftpTransferState::Queued) {
-                continue;
-            }
-            let LocalTarget::Ready(local) = &row.local else {
-                continue;
-            };
-            let result = if let Some(previous) = &row.retry {
-                previous.retry(&self.client)
-            } else {
-                match row.direction {
-                    Direction::Upload => {
-                        self.client
-                            .upload_tree(local.clone(), row.remote.clone(), row.policy)
-                    }
-                    Direction::Download => {
-                        self.client
-                            .download_tree(row.remote.clone(), local.clone(), row.policy)
-                    }
-                }
-            };
-            match result {
-                Ok(transfer) => {
-                    row.retry = None;
-                    let progress = transfer.progress();
-                    row.transfer = Some(transfer);
-                    self.refresh_after_upload |=
-                        row.update_progress(progress, &mut self.deferred_downloads);
-                    slots -= 1;
-                }
-                // Another channel may still be releasing its permit. Keep the item queued
-                // instead of turning a short-lived limit into a failed user transfer.
-                Err(SftpError::Busy) => break,
-                Err(error) => row.progress.state = SftpTransferState::Failed(error.to_string()),
-            }
-            changed = true;
-        }
-        changed
-    }
-
     fn poll_transfers(&mut self, cx: &mut Context<Self>) -> bool {
         if self.closed {
             return false;
         }
-        let mut changed = false;
-        for row in &mut self.transfers {
-            if finished(&row.progress.state) {
-                continue;
-            }
-            if let Some(transfer) = &row.transfer {
-                let progress = transfer.progress();
-                if progress != row.progress {
-                    self.refresh_after_upload |=
-                        row.update_progress(progress, &mut self.deferred_downloads);
-                    changed = true;
-                }
-            }
-        }
-        changed |= self.advance_queue();
-        changed |= self.publish_deferred_downloads();
-        let active = self.active_transfers().any(|row| !row.waiting_for_name());
+        let changed = self
+            .queue
+            .poll(self.client.is_connected().then_some(&self.client));
+        let active = self
+            .queue
+            .active_transfers()
+            .any(|row| !row.waiting_for_name());
         if !active {
             self.refresh_completed_uploads(cx);
         }
@@ -1198,38 +1146,13 @@ impl FileTransferView {
         active
     }
 
-    fn publish_deferred_downloads(&mut self) -> bool {
-        if self.deferred_downloads.is_empty() {
-            return false;
-        }
-        let slots = MAX_TRANSFER_ROWS.saturating_sub(self.active_transfer_count());
-        let count = slots.min(self.deferred_downloads.len());
-        if count == 0 {
-            return false;
-        }
-        if self.transfers.len() + count > MAX_TRANSFER_ROWS {
-            self.transfers.retain(|row| {
-                if finished(&row.progress.state) {
-                    if Some(row.batch) == self.summary_batch {
-                        self.summary_batch = None;
-                    }
-                    return false;
-                }
-                true
-            });
-        }
-        for _ in 0..count {
-            if let Some((batch, policy, job)) = self.deferred_downloads.pop_front() {
-                self.push_transfer(job, batch, policy);
-            }
-        }
-        true
-    }
-
     fn refresh_completed_uploads(&mut self, cx: &mut Context<Self>) {
         if self.closed
-            || !self.refresh_after_upload
-            || self.active_transfers().any(|row| !row.waiting_for_name())
+            || !self.queue.refresh_after_upload
+            || self
+                .queue
+                .active_transfers()
+                .any(|row| !row.waiting_for_name())
             || self.mutating
             || self.prompt_pending
             || self.loading
@@ -1239,7 +1162,7 @@ impl FileTransferView {
         {
             return;
         }
-        self.refresh_after_upload = false;
+        self.queue.refresh_after_upload = false;
         let error = self.error.take();
         let notice = self.notice.take();
         self.refresh_directory(cx);
@@ -1248,7 +1171,7 @@ impl FileTransferView {
     }
 
     fn show_transfer_error(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.transfers.iter().find(|row| row.id == id) else {
+        let Some(row) = self.queue.rows.iter().find(|row| row.id == id) else {
             return;
         };
         let SftpTransferState::Failed(error) = &row.progress.state else {
@@ -1279,7 +1202,7 @@ impl FileTransferView {
     }
 
     fn cancel_transfer(&mut self, id: usize, cx: &mut Context<Self>) {
-        if let Some(row) = self.transfers.iter_mut().find(|row| row.id == id) {
+        if let Some(row) = self.queue.rows.iter_mut().find(|row| row.id == id) {
             row.cancel_requested = true;
             if let Some(transfer) = &row.transfer {
                 transfer.cancel();
@@ -1292,7 +1215,6 @@ impl FileTransferView {
     }
 
     fn cancel_all(&mut self) {
-        self.deferred_downloads.clear();
         if self
             .editor
             .as_ref()
@@ -1300,16 +1222,7 @@ impl FileTransferView {
         {
             self.editor = None;
         }
-        for row in &mut self.transfers {
-            if !finished(&row.progress.state) {
-                row.cancel_requested = true;
-                if let Some(transfer) = &row.transfer {
-                    transfer.cancel();
-                } else {
-                    row.progress.state = SftpTransferState::Cancelled;
-                }
-            }
-        }
+        self.queue.cancel_all();
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1543,30 +1456,12 @@ impl FileTransferView {
     }
 
     fn retry_transfer(&mut self, id: usize, resume: bool, cx: &mut Context<Self>) {
-        if self.closed || self.prompts.is_blocked() {
+        if self.closed || self.prompts.is_blocked() || !self.client.is_connected() {
             return;
         }
-        let Some(row) = self.transfers.iter_mut().find(|row| {
-            row.id == id
-                && matches!(
-                    row.progress.state,
-                    SftpTransferState::Failed(_) | SftpTransferState::Cancelled
-                )
-        }) else {
+        if !self.queue.retry(id, resume) {
             return;
-        };
-        row.retry = if resume {
-            row.transfer.take()
-        } else {
-            row.transfer = None;
-            None
-        };
-        row.progress = SftpTransferProgress {
-            bytes_done: 0,
-            total_bytes: None,
-            state: SftpTransferState::Queued,
-        };
-        row.cancel_requested = false;
+        }
         self.drive_queue(cx);
     }
 
@@ -1591,49 +1486,18 @@ impl FileTransferView {
         let id = row.id;
         let name = escaped_name(row.displayed_name()).into_owned();
         let detail = row.path_hint();
-        let (state, color) = if row.waiting_for_name() {
-            (
-                tr(i18n_key::SFTP_LOCAL_NAME_REQUIRED).to_owned(),
-                ui::colors().warning,
-            )
-        } else if row.cancel_requested && !finished(&row.progress.state) {
-            (
-                tr(i18n_key::TERMINAL_CANCELLING).to_owned(),
-                ui::colors().muted,
-            )
-        } else {
-            match &row.progress.state {
-                SftpTransferState::Queued => {
-                    (tr(i18n_key::TERMINAL_QUEUED).to_owned(), ui::colors().muted)
-                }
-                SftpTransferState::Running => (row.progress_text(), ui::colors().accent),
-                SftpTransferState::Completed(SftpTransferOutcome::Skipped) => {
-                    (tr(i18n_key::SFTP_SKIPPED).to_owned(), ui::colors().muted)
-                }
-                SftpTransferState::Completed(SftpTransferOutcome::Transferred {
-                    files,
-                    skipped,
-                    ..
-                }) => (
-                    if *skipped > 0 || *files > 1 {
-                        transfer_counts(*files, *skipped)
-                    } else {
-                        tr(i18n_key::TERMINAL_COMPLETED).to_owned()
-                    },
-                    ui::colors().success,
-                ),
-                SftpTransferState::Cancelled => (
-                    tr(i18n_key::TERMINAL_CANCELLED).to_owned(),
-                    ui::colors().muted,
-                ),
-                SftpTransferState::Failed(error) => (
-                    rustterm::trf!(i18n_key::SFTP_FAILED_ERROR, error = error),
-                    ui::colors().danger,
-                ),
-            }
-        };
+        let (state, color) = row.status();
         div()
             .id(("transfer", id))
+            .when(
+                self.revealed_transfer
+                    .as_ref()
+                    .is_some_and(|mark| mark.source == Source::Sftp(id)),
+                |row| {
+                    row.debug_selector(move || format!("revealed-file-transfer-{id}"))
+                        .bg(rgb(ui::colors().selected))
+                },
+            )
             .w_full()
             .min_w_0()
             .h(px(28.))
@@ -1676,7 +1540,7 @@ impl FileTransferView {
                     cx,
                 ))
             })
-            .when(row.waiting_for_name(), |d| {
+            .when(row.waiting_for_name() && self.client.is_connected(), |d| {
                 d.child(
                     icon_button(
                         ("name-download", id),
@@ -1709,22 +1573,27 @@ impl FileTransferView {
                 },
             )
             .when(
-                matches!(
-                    row.progress.state,
-                    SftpTransferState::Failed(_) | SftpTransferState::Cancelled
-                ),
+                self.client.is_connected()
+                    && matches!(
+                        row.progress.state,
+                        SftpTransferState::Failed(_) | SftpTransferState::Cancelled
+                    ),
                 |d| {
-                    d.child(
-                        icon_button(
-                            ("retry-transfer", id),
-                            Icon::Resume,
-                            i18n_key::SFTP_RESUME_INTERRUPTED_TRANSFER,
+                    d.when(row.transfer.is_some(), |d| {
+                        d.child(
+                            icon_button(
+                                ("retry-transfer", id),
+                                Icon::Resume,
+                                i18n_key::SFTP_RESUME_INTERRUPTED_TRANSFER,
+                            )
+                            .tab_index(0)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.retry_transfer(id, true, cx)
+                                }),
+                            ),
                         )
-                        .tab_index(0)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.retry_transfer(id, true, cx)),
-                        ),
-                    )
+                    })
                     .child(
                         icon_button(
                             ("restart-transfer", id),
@@ -2015,11 +1884,12 @@ impl Render for FileTransferView {
                 cx.stop_propagation();
             }),
         ));
-        if !self.transfers.is_empty() {
+        if !self.queue.rows.is_empty() {
             let batch = self
-                .transfers
+                .queue
+                .rows
                 .iter()
-                .filter(|row| Some(row.batch) == self.summary_batch);
+                .filter(|row| Some(row.batch) == self.queue.summary_batch);
             let batch_counts = completed_batch_counts(batch.clone().map(|row| &row.progress.state));
             let folder = batch_counts.and_then(|_| {
                 batch_download_folder(batch.filter_map(|row| row.download_location.as_ref()))
@@ -2045,7 +1915,7 @@ impl Render for FileTransferView {
                         } else {
                             rustterm::trf!(
                                 i18n_key::SFTP_TRANSFER_ITEM_COUNT,
-                                count = self.transfers.len()
+                                count = self.queue.rows.len()
                             )
                         },
                     ))
@@ -2057,7 +1927,8 @@ impl Render for FileTransferView {
                         ))
                     })
                     .when(
-                        self.transfers
+                        self.queue
+                            .rows
                             .iter()
                             .any(|row| !finished(&row.progress.state) && !row.cancel_requested),
                         |header| {
@@ -2083,18 +1954,18 @@ impl Render for FileTransferView {
                 div()
                     .relative()
                     .min_w_0()
-                    .h(px((self.transfers.len().min(4) * 28) as f32))
+                    .h(px((self.queue.rows.len().min(4) * 28) as f32))
                     .flex_shrink_0()
                     .pr(px(ui::SCROLLBAR_WIDTH))
                     .child(
                         uniform_list(
                             "file-transfers",
-                            self.transfers.len(),
+                            self.queue.rows.len(),
                             cx.processor(
                                 |this, range: std::ops::Range<usize>, _, cx| -> Vec<AnyElement> {
                                     range
                                         .map(|index| {
-                                            this.render_transfer(&this.transfers[index], cx)
+                                            this.render_transfer(&this.queue.rows[index], cx)
                                         })
                                         .collect()
                                 },
@@ -2330,6 +2201,37 @@ mod tests {
         row.update_progress(complete, &mut deferred);
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred[0].2.remote, "/remote/x:y");
+    }
+
+    #[test]
+    fn interrupted_transfers_remain_visible_as_failures_but_explicit_cancellation_is_final() {
+        for user_cancel in [false, true] {
+            let mut row = TransferRow::new(
+                7,
+                2,
+                TransferJob {
+                    name: "build.zip".into(),
+                    remote: "/out/build.zip".into(),
+                    local: LocalTarget::Ready("build.zip".into()),
+                    direction: Direction::Download,
+                },
+                SftpConflictPolicy::Rename,
+            );
+            row.cancel_requested = user_cancel;
+            row.update_progress(
+                SftpTransferProgress {
+                    bytes_done: 128,
+                    total_bytes: Some(1024),
+                    state: SftpTransferState::Cancelled,
+                },
+                &mut VecDeque::new(),
+            );
+            assert_eq!(row.progress.bytes_done, 128);
+            assert_eq!(
+                transfer_activity([&row.progress.state].into_iter()),
+                if user_cancel { (0, 0) } else { (1, 1) }
+            );
+        }
     }
 
     #[test]

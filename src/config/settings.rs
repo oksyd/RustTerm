@@ -220,6 +220,15 @@ impl Settings {
         self.theme.validate()
     }
 
+    /// Initial panel sizes for new windows. Live resizing only updates local window state.
+    pub fn panel_defaults(&self) -> super::WindowPanels {
+        super::WindowPanels {
+            sidebar_visible: self.sidebar_visible,
+            sidebar_width: self.sidebar_width,
+            files_width: self.files_width,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_terminal()?;
         crate::update::validate_proxy(&self.update_proxy).map_err(|_| {
@@ -232,9 +241,7 @@ impl Settings {
                 i18n_key::CONNECTIONS_WINDOW_DIMENSIONS_ARE_OUT_OF_RANGE,
             ));
         }
-        if !(180.0..=400.0).contains(&self.sidebar_width)
-            || !(360.0..=800.0).contains(&self.files_width)
-        {
+        if !self.panel_defaults().valid() {
             return Err(invalid(i18n_key::WORKSPACE_PANEL_WIDTHS_ARE_OUT_OF_RANGE));
         }
         self.shortcuts.validate()

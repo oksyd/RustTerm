@@ -68,6 +68,11 @@ rdp-controlling-remote-desktop-ctrl-alt-releases = Controlling remote desktop ·
 
 rdp-move-connection-bar = Drag to move the connection bar
 rdp-switch-or-move-bar = Click to switch desktops · Drag to move the bar
+rdp-switch-other-window = Other window
+rdp-switch-confirm = Needs approval
+rdp-switch-reconnecting = Reconnecting
+rdp-switch-waiting = Retry pending
+rdp-switch-paused = Retry paused
 
 rdp-copy-from-remote = Copy from remote
 

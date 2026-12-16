@@ -49,10 +49,7 @@ impl Pointer {
         }
     }
 
-    pub(super) fn target(
-        &self,
-        strips: &HashMap<WindowId, Strip>,
-    ) -> Option<(WindowId, Point<Pixels>)> {
+    pub(super) fn target(&self, strips: &HashMap<WindowId, Strip>) -> Option<NativeTarget> {
         // Walk the actual pointer child (including WM decorations), so a
         // different application's overlapping window never accepts a tab.
         let pointer = self
@@ -97,7 +94,7 @@ impl Pointer {
                         .values()
                         .find(|s| s.handle.window_id().as_u64() == id)
                 }?;
-                return Some((
+                return Some(NativeTarget::Workspace(
                     strip.handle.window_id(),
                     point(
                         px(f32::from(where_.win_x) / strip.scale),
@@ -107,6 +104,6 @@ impl Pointer {
             }
             xid = where_.child;
         }
-        None
+        Some(NativeTarget::Outside)
     }
 }

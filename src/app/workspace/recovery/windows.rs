@@ -1,4 +1,4 @@
-//! Window boundaries and per-tab focus are restored after the last login is resolved.
+//! Build each window and its final tab tree before any login starts.
 use super::*;
 use crate::app::workspace::NoticeSource;
 use rustterm::config::SavedWindow;
@@ -18,6 +18,7 @@ impl Workspace {
         for (index, (tabs, active, ui)) in std::iter::once(main).chain(others).enumerate() {
             let mut window = SavedWindow {
                 placement: ui.placement.clone(),
+                panels: Some(ui.panels),
                 ..Default::default()
             };
             for (i, tab) in tabs.iter().enumerate() {
@@ -54,51 +55,39 @@ impl Workspace {
         }
     }
 
-    pub(super) fn finish_restore(
+    pub(super) fn restore_layout(
         &mut self,
-        restore: Restore,
+        snapshot: WorkspaceSnapshot,
+        mapping: &HashMap<usize, usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A user may have closed or moved a temporary tab while another login was pending.
-        let mut mapping = restore.restored;
-        let temporary: HashSet<_> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match tab.layout {
-                PaneNode::Leaf(id) => Some(id),
-                _ => None,
-            })
-            .collect();
-        mapping.retain(|_, id| temporary.contains(id));
-        self.tabs.retain(|tab| !matches!(tab.layout, PaneNode::Leaf(id) if mapping.values().any(|&pane| pane == id)));
-
         let mut main = Vec::new();
         let mut active = 0;
-        for (index, group) in restore.snapshot.windows.into_iter().enumerate() {
-            let (mut tabs, selected) = self.rebuild_tabs(group.tabs, group.active, &mapping);
+        for (index, group) in snapshot.windows.into_iter().enumerate() {
+            let (mut tabs, selected) = self.rebuild_tabs(group.tabs, group.active, mapping);
             if index == 0 {
                 main = tabs;
                 active = selected;
-            } else if let Err(error) =
-                self.restore_tab_window(&mut tabs, selected, group.placement, window, cx)
-            {
+            } else if let Err(error) = self.restore_tab_window(
+                &mut tabs,
+                selected,
+                group.placement,
+                group.panels,
+                window,
+                cx,
+            ) {
                 main.append(&mut tabs);
                 self.notices
                     .report(NoticeSource::Workspace, Message::from_error(error));
             }
         }
-        main.append(&mut self.tabs);
         self.tabs = main;
         self.tab_history
             .sync_open(self.tabs.iter().map(|tab| tab.id));
         self.active = active;
         self.focused = self.tabs.get(active).map_or(0, |tab| tab.focused);
-        self.collapsed_tab_groups = restore
-            .snapshot
-            .collapsed_ssh_tab_groups
-            .into_iter()
-            .collect();
+        self.collapsed_tab_groups = snapshot.collapsed_ssh_tab_groups.into_iter().collect();
         self.set_active(active, window, cx);
         if self.tabs.is_empty() {
             self.sync_visibility(cx);

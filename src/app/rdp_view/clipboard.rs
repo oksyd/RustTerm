@@ -3,9 +3,32 @@ use rustterm::{
     i18n::tr,
     rdp::{RdpClipboardEvent, RdpError, RdpPasteShortcut},
 };
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub(super) type ClipboardRead = Result<Option<String>, &'static str>;
+
+// GPUI normalizes CRLF when reading Wayland text. Offer the same text so
+// reading our own selection back still identifies it as a remote copy.
+fn host_text(text: String) -> String {
+    #[cfg(target_os = "linux")]
+    if text.contains("\r\n") {
+        return text.replace("\r\n", "\n");
+    }
+    text
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeTarget {
+    Host,
+    Auxiliary,
+    WaylandText,
+}
+
+pub(super) struct NativeCopy {
+    pub(super) target: NativeTarget,
+    pub(super) content: Arc<rustrdp::ClipboardContent>,
+}
 
 #[derive(PartialEq, Eq)]
 pub(super) enum TextSource {
@@ -110,7 +133,7 @@ pub(super) struct ClipboardState {
     pub(super) operation: Option<Operation>,
     origin: Origin,
     pub(super) remote: Option<String>,
-    pub(super) remote_content: Option<std::sync::Arc<rustrdp::ClipboardContent>>,
+    pub(super) remote_content: Option<Arc<rustrdp::ClipboardContent>>,
     pub(super) feedback: Option<Feedback>,
     pub(super) pending_paste: Option<PendingTextPaste>,
     remote_offer_seen: bool,
@@ -389,6 +412,11 @@ impl ClipboardState {
         });
     }
 
+    pub(super) fn capture_cached_text(&mut self, local: ClipboardRead) {
+        self.capture_export(local, None);
+        self.data_received();
+    }
+
     pub(super) fn request_export(&mut self, local: ClipboardRead, sequence: Option<u32>) {
         self.export = Some(Export {
             local,
@@ -433,19 +461,31 @@ impl ClipboardState {
         }
     }
 
-    pub(super) fn native_content(
+    pub(super) fn native_copy(
         &self,
-        use_native_text: bool,
-    ) -> Option<std::sync::Arc<rustrdp::ClipboardContent>> {
-        self.remote_content.clone().or_else(|| {
-            if !use_native_text && !self.auxiliary_text_guarded() {
-                return None;
-            }
-            Some(std::sync::Arc::new(rustrdp::ClipboardContent {
+        sequence: Option<u32>,
+        auxiliary: bool,
+        compositor: &str,
+    ) -> Option<NativeCopy> {
+        let target = if auxiliary || self.auxiliary_text_guarded() {
+            NativeTarget::Auxiliary
+        } else if sequence.is_some() || self.remote_content.is_some() {
+            NativeTarget::Host
+        } else if compositor == "Wayland" {
+            // GPUI uses the last keypress serial, which can predate another
+            // app's copy when the remote copy came from a mouse click.
+            NativeTarget::WaylandText
+        } else {
+            return None;
+        };
+        let content = match &self.remote_content {
+            Some(content) => content.clone(),
+            None => Arc::new(rustrdp::ClipboardContent {
                 text: Some(self.remote.clone()?),
                 ..Default::default()
-            }))
-        })
+            }),
+        };
+        Some(NativeCopy { target, content })
     }
 
     pub(super) fn take_export(
@@ -497,14 +537,15 @@ impl ClipboardState {
                 // Cache events describe the worker's clipboard in FIFO order,
                 // even if the user has already begun another local operation.
                 self.remote_content = None;
-                self.remote = Some(text);
+                self.remote = Some(host_text(text));
                 if current {
                     self.data_received();
                 }
             }
-            RdpClipboardEvent::Content(content) => {
+            RdpClipboardEvent::Content(mut content) => {
+                content.text = content.text.map(host_text);
                 self.remote = content.text.clone();
-                self.remote_content = Some(std::sync::Arc::new(content));
+                self.remote_content = Some(Arc::new(content));
                 if current {
                     self.data_received();
                 }
@@ -613,6 +654,52 @@ mod tests {
         assert!(clipboard.feedback_text().unwrap().contains("→"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_button_copy_offers_plain_markdown_without_a_keyboard_shortcut() {
+        let mut clipboard = ClipboardState::default();
+        let markdown = "## 中文 👋\n\n    let x = 1;\n";
+        let previous = Ok(Some("previous host copy".into()));
+        assert_eq!(clipboard.remote_offer(0), Some(false));
+        assert_eq!(clipboard.remote_offer(0), Some(true));
+        clipboard.capture_export(previous.clone(), None);
+        clipboard.receive(0, RdpClipboardEvent::Unavailable);
+        clipboard.receive(0, RdpClipboardEvent::Text(markdown.replace('\n', "\r\n")));
+        assert!(clipboard.export_ready());
+        assert!(clipboard.native_copy(None, false, "X11").is_none());
+        let copy = clipboard
+            .native_copy(None, false, "Wayland")
+            .expect("publish to the desktop clipboard");
+        let formats = super::super::file_clipboard::export::prepare_content(&copy.content).unwrap();
+        assert!(
+            formats
+                .iter()
+                .any(|(mime, bytes)| *mime == "text/plain;charset=utf-8"
+                    && bytes.as_ref() == markdown.as_bytes())
+        );
+        assert!(clipboard.prefers_remote(&previous));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_text_matches_wayland_readback_without_rewriting_html() {
+        let mut clipboard = ClipboardState::default();
+        let html = "<pre>one\r\ntwo</pre>";
+        clipboard.receive(
+            0,
+            RdpClipboardEvent::Content(rustrdp::ClipboardContent {
+                text: Some("one\r\ntwo\nthree".into()),
+                html: Some(html.into()),
+                ..Default::default()
+            }),
+        );
+        let copy = clipboard.native_copy(None, false, "Wayland").unwrap();
+        assert_eq!(copy.content.html.as_deref(), Some(html));
+        clipboard.remote_content(CancellationToken::new(), copy.content.text.clone());
+        assert!(clipboard.prefers_remote(&Ok(Some("one\ntwo\nthree".into()))));
+        assert!(!clipboard.prefers_remote(&Ok(Some("new host copy".into()))));
+    }
+
     #[test]
     fn auxiliary_copy_uses_its_native_snapshot_and_rechecks_ownership_on_paste() {
         let mut clipboard = ClipboardState::default();
@@ -622,11 +709,16 @@ mod tests {
         clipboard.remote_offer(0);
         clipboard.receive(0, RdpClipboardEvent::Text("远程文字".into()));
         assert_eq!(
-            clipboard.native_content(false).unwrap().text.as_deref(),
+            clipboard
+                .native_copy(None, false, "X11")
+                .unwrap()
+                .content
+                .text
+                .as_deref(),
             Some("远程文字")
         );
         clipboard.cancel_export();
-        assert!(clipboard.native_content(false).is_none());
+        assert!(clipboard.native_copy(None, false, "X11").is_none());
         assert!(!clipboard.prefers_bridged_remote());
         let owner = CancellationToken::new();
         clipboard.remote_content(owner.clone(), Some("远程文字".into()));
@@ -648,8 +740,8 @@ mod tests {
         clipboard.capture_export(Ok(None), None);
         clipboard.guard_auxiliary_text();
         clipboard.receive(0, RdpClipboardEvent::Text("远程文字".into()));
-        let content = clipboard.native_content(false).unwrap();
-        let formats = prepare_content(&content).unwrap();
+        let copy = clipboard.native_copy(None, false, "X11").unwrap();
+        let formats = prepare_content(&copy.content).unwrap();
         let owner = Export::begin(Snapshot::capture_at(None).unwrap()).unwrap();
         owner
             .publish_content(formats, CancellationToken::new())

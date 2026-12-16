@@ -249,7 +249,10 @@ impl RdpView {
         self.clipboard.begin_control();
         self.physical_modifiers = window.modifiers();
         self.release_gesture.reset();
-        self.notice = None;
+        if matches!(self.notice, Some(i18n_key::RDP_RELEASE_HELD_KEYS_THEN_CLICK_THE_REMOTE_DESKTOP_TO_TAKE
+            | i18n_key::RDP_THE_DESKTOP_RELEASED_KEYBOARD_CONTROL_CLICK_THE_REMOTE_DESKTOP_TO)) {
+            self.notice = None;
+        }
         self.keyboard.acquire(&self.window_state, window);
         // Queue the snapshot before the Windows native hook can forward a key.
         if !self.begin_keyboard_sync(window, cx) {

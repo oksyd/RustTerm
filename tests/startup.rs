@@ -130,7 +130,7 @@ fn incompatible_config_shows_a_plain_native_error_and_is_not_overwritten() {
 }
 
 #[test]
-fn malformed_workspace_identifies_the_state_file_and_preserves_both_files() {
+fn malformed_workspace_does_not_mask_later_startup_checks_or_damage_either_file() {
     let fixture = Fixture::new();
     let original = fs::read(fixture.paths.config.join("config.toml")).unwrap();
     fs::create_dir_all(&fixture.paths.state).unwrap();
@@ -138,10 +138,20 @@ fn malformed_workspace_identifies_the_state_file_and_preserves_both_files() {
     let state = fixture.paths.state.join("workspace.toml");
     fs::write(&state, "not valid = ['do-not-echo-secret'").unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(!fixture.launch().status.success());
-    assert!(fixture.dialog().contains("workspace.toml"));
-    assert!(!fixture.dialog().contains("do-not-echo-secret"));
-    assert!(fixture.log().contains("invalid-config"));
+    let mut command = fixture.command();
+    command
+        .env_remove("DISPLAY")
+        .arg("--config-dir")
+        .arg(&fixture.paths.config);
+    let output = bounded_output(&mut command);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("X11") || stderr.contains("Wayland"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("do-not-echo-secret"));
+    assert!(!fixture.log().contains("invalid-config"));
     assert_eq!(
         fs::read(fixture.paths.config.join("config.toml")).unwrap(),
         original

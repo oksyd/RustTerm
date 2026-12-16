@@ -83,13 +83,18 @@ struct QuickOpenResults {
 }
 
 impl QuickOpenResults {
-    fn items(&mut self, config: &AppConfig, query: &str) -> Rc<[Item]> {
+    fn items(&mut self, config: &AppConfig, recent: &[Uuid], query: &str) -> Rc<[Item]> {
         if let Some((previous, items)) = &self.cached
             && previous == query
         {
             return Rc::clone(items);
         }
-        let items = Rc::from(connection_items(config, query, PaletteScope::Connections));
+        let items = Rc::from(connection_items(
+            config,
+            recent,
+            query,
+            PaletteScope::Connections,
+        ));
         self.cached = Some((query.to_owned(), Rc::clone(&items)));
         items
     }
@@ -111,7 +116,12 @@ fn name_rank(name: &str, query: &str) -> u8 {
     }
 }
 
-fn connection_items(config: &AppConfig, query: &str, scope: PaletteScope) -> Vec<Item> {
+fn connection_items(
+    config: &AppConfig,
+    recent: &[Uuid],
+    query: &str,
+    scope: PaletteScope,
+) -> Vec<Item> {
     let groups: HashMap<_, _> = Group::tree(&config.groups)
         .into_iter()
         .enumerate()
@@ -122,9 +132,7 @@ fn connection_items(config: &AppConfig, query: &str, scope: PaletteScope) -> Vec
     let initial_list = scope == PaletteScope::Connections && query.is_empty();
     let recent: HashMap<_, _> =
         if initial_list && config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed {
-            config
-                .recent_connections
-                .ids()
+            recent
                 .iter()
                 .copied()
                 .enumerate()
@@ -321,7 +329,7 @@ impl Workspace {
         if self.lock_screen.locked
             || self.closing
             || self.modal_in(window).is_some()
-            || self.authentication.read(cx).is_active()
+            || self.active_authentication(window, cx).is_some()
             || self.window_state.prompts.is_busy()
         {
             return;
@@ -404,14 +412,9 @@ impl Workspace {
         if self.lock_screen.locked {
             return;
         }
-        if self.authentication.read(cx).is_active() {
-            if !self.authentication.read(cx).owns_focus(window, cx) {
-                self.authentication.read(cx).focus(window, cx);
-                cx.stop_propagation();
-            }
-            return;
+        if !self.authentication_key(event, window, cx) {
+            self.session_shortcuts(event, window, cx);
         }
-        self.session_shortcuts(event, window, cx);
     }
 
     pub(super) fn navigate_session(
@@ -540,7 +543,7 @@ impl Workspace {
             || self.closing
             || self.modal_in(window).is_some()
             || self.window_state.prompts.is_busy()
-            || self.authentication.read(cx).is_active()
+            || self.active_authentication(window, cx).is_some()
             || self.input_composing(window, cx)
         {
             return;
@@ -588,6 +591,13 @@ impl Workspace {
                     describe(&opened.connection),
                     location
                 );
+                if let Some(original) = self.original_name_if_aliased(pane) {
+                    detail.insert_str(0, &format!("{original} · "));
+                }
+                if let Some(path) = self.session_directory(pane, cx) {
+                    detail.push_str(" · ");
+                    detail.push_str(&path);
+                }
                 if profile.is_none() && self.pane_profiles.previous_target(pane) {
                     detail.push_str(" · ");
                     detail.push_str(tr(i18n_key::WORKSPACE_PREVIOUS_TARGET));
@@ -622,7 +632,7 @@ impl Workspace {
                     .map_or(&mut self.main_ui, |host| &mut host.ui)
                     .palette
                     .quick_open
-                    .items(&self.config, query);
+                    .items(&self.config, self.local.recent.ids(), query);
                 if query.trim().is_empty() {
                     return saved;
                 }
@@ -640,12 +650,21 @@ impl Workspace {
             // Stable ties keep the saved connection first so Enter can open a new SSH tab.
             let query = query.trim().to_lowercase();
             if !query.is_empty() {
-                items.sort_by_cached_key(|item| name_rank(&item.label.to_lowercase(), &query));
+                items.sort_by_cached_key(|item| {
+                    let rank = name_rank(&item.label.to_lowercase(), &query);
+                    if let Action::Switch { pane, .. } = item.action
+                        && let Some(original) = self.original_name_if_aliased(pane)
+                    {
+                        rank.min(name_rank(&original.to_lowercase(), &query))
+                    } else {
+                        rank
+                    }
+                });
             }
             items.truncate(128);
             return items.into();
         }
-        let connections = connection_items(&self.config, query, PaletteScope::Commands);
+        let connections = connection_items(&self.config, &[], query, PaletteScope::Commands);
         let query = query.trim().to_lowercase();
         let mut items = vec![
             (
@@ -1404,6 +1423,34 @@ mod shortcut_tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn quick_open_finds_a_live_ssh_session_by_reported_directory(app: &mut gpui::TestAppContext) {
+        use crate::app::workspace::test_support;
+        let (dir, owner, cx) = test_support::workspace(app, AppConfig::default());
+        let (_server, config, [first, _other]) = crate::app::test_ssh::sessions(dir.path());
+        owner.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(
+                rustterm::config::Profile::ssh("Test", config),
+                Ok(first),
+                slot,
+                window,
+                cx,
+            );
+            ws.session_names.set_alias(slot.id, "编译");
+            let tooltip = ws.tab_tooltip(ws.tabs[ws.active].id, cx).unwrap();
+            for term in ["编译", "Test", "/srv/build"] {
+                assert!(tooltip.contains(term));
+            }
+            let items = ws.session_items(None, "test 编译 /srv/build", cx);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].label.as_ref(), "编译");
+            assert!(items[0].detail.contains("/srv/build"));
+            assert!(matches!(items[0].action,Action::Switch{pane,..} if pane==slot.id));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn quick_open_locates_an_existing_numbered_session_in_another_window(
         app: &mut gpui::TestAppContext,
     ) {
@@ -1468,6 +1515,23 @@ mod shortcut_tests {
                     );
                 }
             }
+            ws.session_names.set_alias(second, "Logs");
+            for query in [":2", "example:2", "logs"] {
+                ws.ui_for(window)
+                    .palette
+                    .query
+                    .update(cx, |input, cx| input.set_value(query, cx));
+                let items = ws.palette_items(window, cx);
+                assert!(
+                    matches!(items[0].action, Action::Switch { pane, .. } if pane == second),
+                    "the alias and original number must outrank a port match for {query}"
+                );
+            }
+            ws.session_names.set_alias(second, "");
+            ws.ui_for(window)
+                .palette
+                .query
+                .update(cx, |input, cx| input.set_value("example:2", cx));
             let matches = ws.session_items(None, "ssh deploy example:2", cx);
             assert_eq!(matches.len(), 1);
             assert!(matches[0].detail.contains("deploy@[2001:db8::8]"));
@@ -1617,20 +1681,20 @@ mod shortcut_tests {
             ..Default::default()
         };
         let mut results = QuickOpenResults::default();
-        let visible = results.items(&config, "");
+        let visible = results.items(&config, &[], "");
         assert_eq!(visible.len(), 2);
-        assert!(Rc::ptr_eq(&visible, &results.items(&config, "")));
+        assert!(Rc::ptr_eq(&visible, &results.items(&config, &[], "")));
 
-        let filtered = results.items(&config, "beta");
+        let filtered = results.items(&config, &[], "beta");
         assert_eq!(filtered.len(), 1);
         assert!(
             matches!(filtered[0].action, Action::Connect { index: 1, id } if id == config.profiles[1].id)
         );
-        assert!(results.items(&config, "missing").is_empty());
+        assert!(results.items(&config, &[], "missing").is_empty());
 
         config.profiles[0].name = "missing".into();
         results.invalidate();
-        let updated = results.items(&config, "missing");
+        let updated = results.items(&config, &[], "missing");
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].label, "missing");
     }
@@ -1648,10 +1712,11 @@ mod shortcut_tests {
             profiles: vec![grouped.clone(), exact.clone(), other.clone()],
             ..Default::default()
         };
-        config.recent_connections.remember(grouped.id);
-        config.recent_connections.remember(other.id);
+        let mut recent = rustterm::config::RecentConnections::default();
+        recent.remember(grouped.id);
+        recent.remember(other.id);
         let order = |config: &AppConfig, query| {
-            connection_items(config, query, PaletteScope::Connections)
+            connection_items(config, recent.ids(), query, PaletteScope::Connections)
                 .into_iter()
                 .map(|item| item.label)
                 .collect::<Vec<_>>()
@@ -1684,14 +1749,16 @@ mod shortcut_tests {
             groups: vec![org, group],
             ..Default::default()
         };
-        let matches = connection_items(&config, "API", PaletteScope::Connections);
+        let matches = connection_items(&config, &[], "API", PaletteScope::Connections);
         assert_eq!(matches.len(), 2);
         assert!(matches!(matches[0].action, Action::Connect { id, .. } if id == api.id));
-        let matches = connection_items(&config, "生产 ssh WEB", PaletteScope::Connections);
+        let matches = connection_items(&config, &[], "生产 ssh WEB", PaletteScope::Connections);
         assert_eq!(matches.len(), 1);
         assert!(matches[0].detail.contains("Example / 生产"));
         assert!(matches[0].detail.contains("deploy@web.example.test"));
-        assert!(connection_items(&config, "missing host", PaletteScope::Connections).is_empty());
+        assert!(
+            connection_items(&config, &[], "missing host", PaletteScope::Connections).is_empty()
+        );
     }
 
     #[test]

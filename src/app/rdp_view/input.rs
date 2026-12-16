@@ -1134,7 +1134,6 @@ impl RdpView {
             }
             self.clipboard.publish();
             self.file_transfer = None;
-            self.error = None;
             cx.emit(PaneEvent::Activity);
         } else {
             self.clipboard.pending_paste = None;
@@ -1166,7 +1165,6 @@ impl RdpView {
             self.clipboard.publish_files(local);
             self.clipboard
                 .remember_native_copy(file_clipboard::sequence());
-            self.error = None;
             self.file_transfer = None;
             cx.emit(PaneEvent::Activity);
             cx.notify();
@@ -1244,8 +1242,7 @@ impl RdpView {
         }
         self.cancel_remote_file_receive(cx);
         self.cancel_file_clipboard_read();
-        let feedback_cleared = self.notice.is_some() || self.clipboard.feedback.is_some();
-        self.notice = None;
+        let feedback_cleared = self.clipboard.feedback.is_some();
         let previous = self.clipboard.revision();
         let revision = self.clipboard.begin();
         cx.notify();
@@ -1376,6 +1373,7 @@ impl RdpView {
                 || self.desktop_clipboard_focused(window)
                 || (is_x11() && self.focus.is_focused(window)))
             || !self.clipboard.export_ready()
+            || self.content_publication.is_some()
             || self.clipboard.auxiliary_text_guarded()
             || self.auxiliary_keyboard_focused()
             || self.clipboard.remote_content.is_some()
@@ -1475,12 +1473,13 @@ impl RdpView {
         ) {
             return;
         }
-        if let Some(content) = self
-            .clipboard
-            .native_content(sequence.is_some() || self.auxiliary_keyboard_focused())
-        {
+        if let Some(copy) = self.clipboard.native_copy(
+            sequence,
+            self.auxiliary_keyboard_focused(),
+            cx.compositor_name(),
+        ) {
             self.file_export_snapshot = Some(self.capture_clipboard_snapshot(sequence, cx));
-            self.publish_remote_content(revision, content, cx);
+            self.publish_remote_content(revision, copy, cx);
         } else if let Some(text) = self.clipboard.remote.clone() {
             self.write_remote_text(text, cx);
             self.clipboard.feedback = Some(Feedback::Message(

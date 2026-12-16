@@ -32,36 +32,44 @@ impl Workspace {
     }
 
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &App) {
+        if !self.focus_foreground(window, cx) {
+            self.session_focus(window, cx).focus(window);
+        }
+    }
+
+    pub(super) fn session_focus<'a>(
+        &'a self,
+        window: &Window,
+        cx: &'a App,
+    ) -> &'a gpui::FocusHandle {
+        self.panes
+            .get(&self.window_focus(window))
+            .map_or(&self.ui_for(window).root, |pane| pane.focus_handle(cx))
+    }
+
+    pub(super) fn focus_foreground(&self, window: &mut Window, cx: &App) -> bool {
         if self.lock_screen.locked {
             self.focus_lock_password(window, cx);
-            return;
-        }
-        if window.window_handle() == self.main_window && self.authentication.read(cx).is_active() {
-            self.authentication.read(cx).focus(window, cx);
-            return;
-        }
-        if let Some(modal) = self.modal_in(window) {
-            match modal {
-                Modal::Settings(form) => form.read(cx).focus(window, cx),
-                _ => {
-                    if let Some(input) = self.ui_for(window).dialog.initial_input(cx) {
-                        input.read(cx).focus(window);
-                    } else {
-                        self.ui_for(window).dialog.focus.focus(window);
-                    }
-                }
+        } else if let Some(prompt) = self.active_authentication(window, cx) {
+            prompt.read(cx).focus(window, cx);
+        } else if let Some(modal) = self.modal_in(window) {
+            if let Modal::Settings(form) = modal {
+                form.read(cx).focus(window, cx);
+            } else if let Some(input) = self.ui_for(window).dialog.initial_input(cx) {
+                input.read(cx).focus(window);
+            } else {
+                self.ui_for(window).dialog.focus.focus(window);
             }
-            return;
-        }
-        if self.ui_for(window).palette.is_open() {
+        } else if self.ui_for(window).palette.is_open() {
             self.focus_palette(window, cx);
         } else if window.window_handle() == self.main_window && self.sidebar_overlay_active() {
             self.focus_library(window, cx);
         } else if self.window_dock(window).overlay {
             self.focus_active_tool(window, cx);
-        } else if let Some(pane) = self.panes.get(&self.window_focus(window)) {
-            pane.focus_handle(cx).focus(window);
+        } else {
+            return false;
         }
+        true
     }
     pub(super) fn cycle_workspace_focus(&self, backwards: bool, window: &mut Window, cx: &App) {
         if backwards {
@@ -150,7 +158,7 @@ impl Workspace {
                 .0
         })
     }
-    pub(super) fn sync_visibility(&self, cx: &mut Context<Self>) {
+    pub(super) fn sync_visibility(&self, cx: &mut App) {
         let mut visible = if self.dock.overlay {
             Vec::new()
         } else {
@@ -252,32 +260,18 @@ impl Workspace {
         };
         self.tabs[self.active].focused = self.focused;
         self.acknowledge_command(self.focused);
-        let layout = WorkspaceLayout::new(
-            f32::from(
-                WindowFrame::new(window)
-                    .content_size(window.viewport_size())
-                    .width,
-            ),
-            &self.config.settings,
-            self.sidebar_overlay_requested,
-            self.preferred_content_width(window, cx),
-            self.utility_is_open(),
-        );
-        if !layout.files_docked && self.dock.tool_for(self.focused).is_none() {
-            // A narrow tool covers the terminal. Reveal the session the user switched to.
-            self.dock.close();
-        }
-        self.dock.overlay = self.utility_is_open() && !layout.files_docked;
-        self.follow_dock_tool(window, cx);
+        self.activate_pane(window, cx);
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
         self.sync_visibility(cx);
-        self.restore_focus(window, cx);
         cx.notify();
     }
     pub(super) fn input_composing(&self, window: &Window, cx: &App) -> bool {
-        self.active_ports(window)
-            .is_some_and(|ports| ports.read(cx).input_composing(cx))
+        self.active_authentication(window, cx)
+            .is_some_and(|prompt| prompt.read(cx).is_composing(cx))
+            || self
+                .active_ports(window)
+                .is_some_and(|ports| ports.read(cx).input_composing(cx))
             || self
                 .active_docker(window)
                 .is_some_and(|view| view.read(cx).input_composing(cx))
@@ -302,22 +296,12 @@ impl Workspace {
             return;
         }
         let had_tool = self.utility_is_open();
-        self.dock.close();
+        self.hide_session_tool(window);
         self.release_rdp_control(cx);
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
         self.sync_visibility(cx);
-        let layout = WorkspaceLayout::new(
-            f32::from(
-                WindowFrame::new(window)
-                    .content_size(window.viewport_size())
-                    .width,
-            ),
-            &self.config.settings,
-            self.sidebar_overlay_requested,
-            self.preferred_content_width(window, cx),
-            self.utility_is_open(),
-        );
+        let layout = self.panel_layout(window, self.utility_is_open(), cx);
         if !layout.sidebar_fits {
             self.sidebar_overlay_requested = had_tool || !self.sidebar_overlay_requested;
             if self.sidebar_overlay_requested {
@@ -326,14 +310,13 @@ impl Workspace {
                 self.restore_focus(window, cx);
             }
         } else {
-            self.config.settings.sidebar_visible =
-                had_tool || !self.config.settings.sidebar_visible;
-            if self.config.settings.sidebar_visible {
+            self.main_ui.panels.sidebar_visible = had_tool || !self.main_ui.panels.sidebar_visible;
+            if self.main_ui.panels.sidebar_visible {
                 self.focus_library(window, cx);
             } else {
                 self.restore_focus(window, cx);
             }
-            self.save(cx);
+            self.mark_workspace_dirty(cx);
         }
         cx.notify();
     }
@@ -391,11 +374,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(
-            self.ui_for_mut(window).dragging.take(),
-            Some(DragTarget::Panel { .. })
-        ) {
-            self.save(cx);
+        if self.ui_for_mut(window).dragging.take().is_some() {
+            self.mark_workspace_dirty(cx);
         }
         if let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window)) {
             terminal.update(cx, |view, cx| {
@@ -427,8 +407,8 @@ impl Workspace {
                 available,
             );
             match panel {
-                DockPanel::Connections => self.config.settings.sidebar_width = width,
-                DockPanel::Tools => self.config.settings.files_width = width,
+                DockPanel::Connections => self.ui_for_mut(window).panels.sidebar_width = width,
+                DockPanel::Tools => self.ui_for_mut(window).panels.files_width = width,
             }
             cx.notify();
             return;
@@ -548,6 +528,7 @@ impl Workspace {
                         .hover(|d| d.bg(rgb(ui::colors().hover)))
                         .child(ui::icon(glyph))
                         .child(self.session_label(id, &profile.name))
+                        .map(|d| super::chrome::tab_drag::draggable_pane(d, id))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus_pane(id, window, cx);
                         }))
@@ -567,6 +548,7 @@ impl Workspace {
         &self,
         node: &PaneNode,
         size: (f32, f32),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
@@ -576,7 +558,16 @@ impl Workspace {
                 .min_w_0()
                 .min_h_0()
                 .child(self.panes[id].element(size, cx))
+                .when(
+                    self.window_selection(window)
+                        .0
+                        .is_some_and(|tab| tab.layout.is_split()),
+                    |leaf| leaf.child(super::chrome::tab_drag::pane_site(*id, self, window, cx)),
+                )
                 .children(self.render_reconnect_progress(*id, cx))
+                .when(*id == self.window_focus(window), |pane| {
+                    pane.children(self.session_authentication(window, cx).cloned())
+                })
                 .into_any_element(),
             PaneNode::Split {
                 id,
@@ -598,8 +589,8 @@ impl Workspace {
                         (size.0, (size.1 * (1. - ratio) - 5.).max(0.)),
                     ),
                 };
-                let first = self.render_node(first, first_size, cx);
-                let second = self.render_node(second, second_size, cx);
+                let first = self.render_node(first, first_size, window, cx);
+                let second = self.render_node(second, second_size, window, cx);
                 div()
                     .size_full()
                     .min_w_0()

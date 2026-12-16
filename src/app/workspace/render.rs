@@ -27,6 +27,22 @@ impl SessionLayout {
 }
 
 impl Workspace {
+    pub(super) fn panel_layout(
+        &self,
+        window: &Window,
+        tools: bool,
+        cx: &gpui::App,
+    ) -> WorkspaceLayout {
+        let content = WindowFrame::new(window).content_size(window.viewport_size());
+        WorkspaceLayout::new(
+            content.width.into(),
+            &self.ui_for(window).panels,
+            window.window_handle() == self.main_window && self.sidebar_overlay_requested,
+            self.preferred_content_width(window, cx),
+            tools,
+        )
+    }
+
     pub(super) fn session_layout(
         &self,
         window: &Window,
@@ -37,13 +53,7 @@ impl Workspace {
         let content = WindowFrame::new(window).content_size(window.viewport_size());
         let width = f32::from(content.width);
         let tools = !immersive && self.window_dock(window).tool().is_some();
-        let mut panels = WorkspaceLayout::new(
-            width,
-            &self.config.settings,
-            main && self.sidebar_overlay_requested,
-            self.preferred_content_width(window, cx),
-            tools,
-        );
+        let mut panels = self.panel_layout(window, tools, cx);
         if !main || immersive {
             panels.sidebar_visible = false;
             panels.sidebar_inline = false;
@@ -133,7 +143,7 @@ impl Workspace {
         });
         let content =
             node.as_ref()
-                .map(|node| self.render_node(node, layout.area, cx))
+                .map(|node| self.render_node(node, layout.area, window, cx))
                 .unwrap_or_else(|| {
                     ui::empty_state(ui::Icon::Terminal, tr(
                 i18n_key::WORKSPACE_SELECT_A_CONNECTION_PROFILE_OR_CREATE_A_LOCAL_TERMINAL,
@@ -150,6 +160,7 @@ impl Workspace {
             .child(
                 canvas(
                     move |bounds, window, cx| {
+                        super::chrome::tab_drag::begin_area(window, cx);
                         let _ = weak.update(cx, |this, _| {
                             this.ui_for_mut(window).area =
                                 (f32::from(bounds.size.width), f32::from(bounds.size.height));
@@ -160,7 +171,8 @@ impl Workspace {
                 .absolute()
                 .size_full(),
             )
-            .child(content);
+            .child(content)
+            .children(super::chrome::tab_drag::detach_preview(window, cx));
         let surface = div().relative().flex().flex_1().min_w_0().min_h_0().child(
             div()
                 .flex_1()
@@ -170,8 +182,17 @@ impl Workspace {
                 .when(layout.compact, |d| {
                     d.child(self.render_pane_switcher(window, cx))
                 })
+                .relative()
                 .children(header)
-                .child(terminal),
+                .child(terminal)
+                .when_some(
+                    layout
+                        .single
+                        .filter(|_| tabs.get(active).is_some_and(|tab| !tab.layout.is_split())),
+                    |surface, id| {
+                        surface.child(super::chrome::tab_drag::pane_site(id, self, window, cx))
+                    },
+                ),
         );
         self.compose_dock(surface, layout.dock, layout.tool_width, window, cx)
     }
@@ -193,8 +214,10 @@ impl gpui::Render for Workspace {
         {
             let layout = self.fullscreen_monitor_layout(window, cx);
             #[cfg(windows)]
-            self.window_placement
-                .sync_fullscreen(layout.as_ref(), window, cx);
+            if self.main_window.downcast::<Self>().is_some() {
+                self.window_placement
+                    .sync_fullscreen(layout.as_ref(), window, cx);
+            }
             #[cfg(target_os = "linux")]
             self.window_state
                 .visibility
@@ -204,7 +227,7 @@ impl gpui::Render for Workspace {
             self.command_notices.clear();
             return frame.wrap(self.render_locked(window, cx), window);
         }
-        self.schedule_git_sync(window, cx);
+        self.schedule_git_sync(cx);
         self.schedule_workspace_persistence(cx);
         self.bind_modal(window, cx);
         let immersive = self.sync_desktop_mode(window, cx);
@@ -244,9 +267,11 @@ impl gpui::Render for Workspace {
             .capture_key_down(
                 cx.listener(|this, event, window, cx| this.workspace_shortcuts(event, window, cx)),
             )
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
                 if this.lock_screen.locked {
                     cx.stop_propagation();
+                } else {
+                    this.remember_pane_input(window, cx);
                 }
             }))
             .relative()
@@ -368,11 +393,12 @@ impl gpui::Render for Workspace {
                     ),
             );
         }
-        if self.ui_for(window).palette.is_open() && !self.authentication.read(cx).is_active() {
+        if self.ui_for(window).palette.is_open() && self.active_authentication(window, cx).is_none()
+        {
             root = root.child(self.render_palette(window, cx));
         }
-        if self.authentication.read(cx).is_active() {
-            root = root.child(self.authentication.clone());
+        if let Some(prompt) = self.probe_authentication(cx) {
+            root = root.child(prompt.clone());
         }
         frame.wrap(root, window)
     }
@@ -417,7 +443,8 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if self.ui_for(window).palette.is_open() || self.authentication.read(cx).is_active() {
+        if self.ui_for(window).palette.is_open() || self.active_authentication(window, cx).is_some()
+        {
             return;
         }
         if self.menu_key(event, window, cx) || (main && self.sidebar_key(event, window, cx)) {
@@ -460,12 +487,8 @@ impl Workspace {
     }
 
     pub(super) fn sync_session_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.menu_in(window), Some(Menu::Transfers(_)))
-            && self.background_transfers(cx).len() < 2
-        {
-            self.dismiss_menu(window, cx);
-        }
-        self.follow_dock_tool(window, cx);
+        self.present_pane(window, cx);
+        self.sync_dock_tool(window, cx);
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
         // Transfer focus from an explicitly opened placeholder once the SSH channel is ready.
@@ -475,7 +498,7 @@ impl Workspace {
             && !self.ui_for(window).palette.is_open()
             && !self.window_state.prompts.is_blocked()
             && !self.window_state.prompts.is_busy()
-            && !self.authentication.read(cx).is_active()
+            && self.active_authentication(window, cx).is_none()
         {
             self.focus_active_tool(window, cx);
         }
@@ -496,7 +519,7 @@ impl Workspace {
             if (utility_overlay
                 && self.modal_in(window).is_none()
                 && !self.ui_for(window).palette.is_open()
-                && !self.authentication.read(cx).is_active()
+                && self.active_authentication(window, cx).is_none()
                 && !self.window_state.prompts.is_busy())
                 || (was_overlay && !panel_open)
             {

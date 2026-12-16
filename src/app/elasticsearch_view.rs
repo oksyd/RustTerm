@@ -202,6 +202,10 @@ impl ElasticsearchView {
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
+    pub(in crate::app) fn is_connecting(&self) -> bool {
+        self.connecting && !self.waiting_host_key
+    }
+
     pub fn is_running(&self) -> bool {
         !self.closed && (self.connecting || self.client.is_some())
     }

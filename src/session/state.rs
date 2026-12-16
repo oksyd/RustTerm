@@ -179,6 +179,7 @@ pub(super) struct Shared {
     pub(super) remote_failure: Mutex<Option<(FailureKind, String)>>,
     lifecycle: Mutex<Lifecycle>,
     pub(super) snapshot: watch::Sender<Arc<Snapshot>>,
+    pub(super) search: Mutex<Option<Arc<crate::terminal::SearchStatus>>>,
     pub(super) command_completion: watch::Sender<Option<ShellCommand>>,
     pub(super) command_history: Mutex<Arc<[ShellCommand]>>,
     pub(super) shell_state: Mutex<ShellState>,
@@ -217,6 +218,7 @@ impl Shared {
             remote_failure: Mutex::new(None),
             lifecycle: Mutex::new(Lifecycle::default()),
             snapshot: watch::Sender::new(Arc::new(terminal.snapshot())),
+            search: Mutex::new(None),
             command_completion: watch::Sender::new(None),
             command_history: Mutex::new(terminal.command_history()),
             shell_state: Mutex::new(ShellState {

@@ -187,11 +187,13 @@ fn password_rewrap_survives_failed_config_save_and_publishes_after_offline_rotat
     source.rewrap(&paths, new).unwrap();
     let mut changed = config.clone();
     changed.app_lock.password_hash = Some(app_lock::create(new).unwrap());
-    let state_file = paths.state.join("workspace.toml");
+    let state_file = paths.config.join("config.toml");
+    let original = std::fs::read(&state_file).unwrap();
     std::fs::remove_file(&state_file).unwrap();
     std::fs::create_dir(&state_file).unwrap();
     assert!(!paths.save_config(&changed).unwrap_err().was_committed());
     std::fs::remove_dir(&state_file).unwrap();
+    crate::config::storage::write_atomic(&state_file, &original).unwrap();
     drop(source);
 
     assert!(Session::unlock(&paths, new).is_err());

@@ -24,6 +24,7 @@ impl super::window_ui::DialogState {
             Some(Modal::Profile(form)) => form.read(cx).inputs(cx),
             Some(Modal::Settings(form)) => form.read(cx).inputs(cx),
             Some(Modal::Group { fields, .. }) => fields.inputs(),
+            Some(Modal::SessionAlias { input, .. }) => vec![input.clone()],
             Some(Modal::Auth {
                 profile,
                 secret,
@@ -83,7 +84,7 @@ impl Workspace {
         if self.lock_screen.locked
             || self.closing
             || self.modal_saving
-            || self.authentication.read(cx).is_active()
+            || self.active_authentication(window, cx).is_some()
             || self.window_state.prompts.is_busy()
         {
             return;
@@ -120,7 +121,7 @@ impl Workspace {
             window,
             |this, form, action: &SettingsAction, window, cx| {
                 if let SettingsAction::Sync(action) = action {
-                    this.git_sync_action(form.clone(), *action, window, cx);
+                    this.git_sync_action(form.clone(), *action, cx);
                     return;
                 }
                 if !matches!(
@@ -157,21 +158,12 @@ impl Workspace {
                 self.credential_cleanup.insert(reference);
             }
         }
-        let current_size = (
-            self.config.settings.window_width,
-            self.config.settings.window_height,
-        );
-        let workspace = self.workspace_for_profiles(&candidate.profiles, cx);
-        let recent_connections = std::mem::take(&mut self.config.recent_connections);
         self.config = candidate;
         self.pane_profiles.refresh(&self.config.profiles);
         self.regroup_tabs();
         self.refresh_pve_links(cx);
         self.invalidate_connection_results();
-        self.config.workspace = workspace;
-        self.config.recent_connections = recent_connections;
-        self.config.settings.window_width = current_size.0;
-        self.config.settings.window_height = current_size.1;
+        self.persist_workspace(cx);
         if durable {
             self.persisted_credentials = self
                 .config
@@ -329,6 +321,10 @@ impl Workspace {
                 window,
                 |this, input, event, window, cx| {
                     if matches!(event, InputEvent::Changed) {
+                        if matches!(this.modal_in(window),Some(Modal::SessionAlias{..})) {
+                            let invalid=!super::session_names::SessionNames::valid_alias(input.read(cx).value());
+                            this.ui_for_mut(window).dialog.error=invalid.then(||i18n_key::WORKSPACE_ALIAS_INVALID.into());
+                        }
                         if matches!(&this.ui_for(window).dialog.modal, Some(Modal::Profile(form)) if form.read(cx).test_affected_by_edit(Some(input))) {
                             this.cancel_profile_test(cx);
                         }
@@ -352,7 +348,7 @@ impl Workspace {
                         && form.read(cx).git_sync_selected()
                     {
                         let action = form.read(cx).sync.submit_action();
-                        this.git_sync_action(form.clone(), action, window, cx);
+                        this.git_sync_action(form.clone(), action, cx);
                     } else if matches!(this.ui_for(window).dialog.modal, Some(Modal::Auth { .. })) {
                         if !this.modal_submit_enabled(window, cx) {
                             return;
@@ -381,6 +377,9 @@ impl Workspace {
             Some(Modal::Settings(form)) => self.save_failed || form.read(cx).is_dirty(cx),
             Some(Modal::Auth { auto_connect, .. }) => {
                 !auto_connect && !self.ui_for(window).dialog.auth_credentials_loading()
+            }
+            Some(Modal::SessionAlias { input, .. }) => {
+                super::session_names::SessionNames::valid_alias(input.read(cx).value())
             }
             Some(Modal::Profile(_) | Modal::Group { .. }) => true,
             _ => false,
@@ -562,8 +561,14 @@ impl Workspace {
         }
         self.dismiss_window_modal(window, cx);
         self.restore_popup_focus(window, cx);
-        if matches!(action, LeaveAction::Exit) {
-            self.request_exit(window, cx);
+        match action {
+            LeaveAction::Exit => {
+                self.request_exit(window, cx);
+            }
+            LeaveAction::CloseWindow => {
+                self.request_window_close(window, cx);
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -573,19 +578,9 @@ impl Workspace {
             Some(Modal::Profile(form)) => {
                 let profile = form.read(cx).profile(&self.config.profiles, cx)?;
                 apply_profile(&mut config, profile);
-                // The profile and recovery state share a disk transaction. A crash
-                // before the next deferred snapshot must not redirect an old tab.
-                config.workspace = self.workspace_for_profiles(&config.profiles, cx);
             }
             Some(Modal::Settings(form)) => {
-                let mut settings = form.read(cx).settings(cx)?;
-                // Resizing a window while editing must not restore stale dimensions.
-                settings.window_width = config.settings.window_width;
-                settings.window_height = config.settings.window_height;
-                settings.sidebar_visible = config.settings.sidebar_visible;
-                settings.sidebar_width = config.settings.sidebar_width;
-                settings.files_width = config.settings.files_width;
-                config.settings = settings;
+                config.settings = form.read(cx).settings(cx)?;
             }
             Some(Modal::Group {
                 editing,
@@ -613,7 +608,51 @@ impl Workspace {
         config.validate()?;
         Ok(config)
     }
+    pub(super) fn edit_session_alias(
+        &mut self,
+        pane: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let alias = self.session_names.alias(pane).unwrap_or_default();
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(i18n_key::WORKSPACE_SESSION_ALIAS, false, cx);
+            input.set_value(alias, cx);
+            input.select_all(cx);
+            input
+        });
+        self.remember_popup_focus(window, cx);
+        self.ui_for_mut(window).dialog.modal = Some(Modal::SessionAlias { pane, input });
+        cx.notify();
+    }
+
     pub(super) fn save_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Modal::SessionAlias { pane, input }) = self.modal_in(window) {
+            if self.closing
+                || self.window_state.is_locked()
+                || self.ui_for(window).dialog.composing(cx)
+                || self.window_state.prompts.is_busy()
+                || !self.modal_submit_enabled(window, cx)
+            {
+                return;
+            }
+            let pane = *pane;
+            if self.pane_window(pane) == Some(window.window_handle())
+                && self.session_names.contains(pane)
+            {
+                let value = input.read(cx).value().to_owned();
+                self.session_names.set_alias(pane, &value);
+                self.refresh_session_name(pane, cx);
+                if let Some(tab) = self.window_selection(window).0
+                    && tab.layout.contains(pane)
+                {
+                    window
+                        .set_window_title(&format!("{} — RustTerm", self.workspace_tab_title(tab)));
+                }
+            }
+            self.finish_leaving_modal(LeaveAction::CloseModal, window, cx);
+            return;
+        }
         if !self.save_failed
             && matches!(&self.main_ui.dialog.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx))
         {
@@ -774,7 +813,7 @@ impl Workspace {
                         .as_ref()
                         .map_or_else(|error| error.was_committed(), |_| true);
                     if changing_lock && committed {
-                        this.apply_lock_settings(candidate.app_lock.clone(), window, cx);
+                        this.apply_lock_settings(candidate.app_lock.clone(), cx);
                         if let Some(Modal::Settings(form)) = &this.main_ui.dialog.modal {
                             form.update(cx, |form, cx| {
                                 form.accept_lock_config(&candidate.app_lock, cx)
@@ -935,6 +974,8 @@ impl Workspace {
                     this.credential_cleanup
                         .extend(removed.iter().flat_map(Profile::credential_references));
                 }
+                this.local.recent.forget(id);
+                this.mark_workspace_dirty(cx);
                 this.save(cx);
                 cx.notify();
             });
@@ -983,9 +1024,7 @@ mod tests {
     use rustterm::config::{RedisConfig, SqlConfig, SshConfig};
 
     #[gpui::test]
-    fn editing_a_target_excludes_its_old_session_from_the_same_disk_commit(
-        app: &mut gpui::TestAppContext,
-    ) {
+    fn editing_a_target_cannot_redirect_a_previously_saved_session(app: &mut gpui::TestAppContext) {
         let mut profile = Profile::ssh(
             "lab",
             SshConfig {
@@ -1004,10 +1043,14 @@ mod tests {
             ws.pane_profiles
                 .bind(pane, profile.clone(), &ws.config.profiles);
             ws.persist_workspace(cx);
-            assert_eq!(ws.config.workspace.panes.len(), 1);
+            assert_eq!(ws.local.snapshot.panes.len(), 1);
             profile.name = "new name".into();
             ws.edit_profile(Some(profile.clone()), ProfileKind::Ssh, window, cx);
-            assert_eq!(ws.edited_config(cx).unwrap().workspace.panes.len(), 1);
+            let renamed = ws.edited_config(cx).unwrap();
+            assert_eq!(
+                ws.workspace_for_profiles(&renamed.profiles, cx).panes.len(),
+                1
+            );
             ws.dismiss_modal(cx);
             let Connection::Ssh(ssh) = &mut profile.connection else {
                 panic!("expected SSH")
@@ -1015,8 +1058,20 @@ mod tests {
             ssh.host = "two.example.org".into();
             ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
             let candidate = ws.edited_config(cx).unwrap();
-            assert!(candidate.workspace.panes.is_empty());
-            assert_eq!(ws.config.workspace.panes.len(), 1);
+            assert!(
+                ws.workspace_for_profiles(&candidate.profiles, cx)
+                    .panes
+                    .is_empty()
+            );
+            let previous = &ws.local.snapshot.panes[0];
+            assert!(
+                super::super::recovery::profile_at_position(previous, &renamed.profiles).is_some()
+            );
+            assert!(
+                super::super::recovery::profile_at_position(previous, &candidate.profiles)
+                    .is_none()
+            );
+            assert_eq!(ws.local.snapshot.panes.len(), 1);
             assert!(ws.panes.contains_key(&pane));
         });
     }

@@ -206,7 +206,8 @@ impl FileTransferView {
             return;
         }
         let Some(row) = self
-            .transfers
+            .queue
+            .rows
             .iter()
             .find(|row| row.id == id && row.waiting_for_name())
         else {
@@ -231,7 +232,8 @@ impl FileTransferView {
             return;
         }
         if let Some(row) = self
-            .transfers
+            .queue
+            .rows
             .iter_mut()
             .find(|row| row.id == id && row.waiting_for_name())
         {
@@ -239,7 +241,7 @@ impl FileTransferView {
             if self.editor.as_ref().is_some_and(|editor| matches!(editor.action, NameAction::Download {id: editing, ..} if editing == id)) {
                 self.editor = None;
             }
-            self.publish_deferred_downloads();
+            self.queue.publish_deferred_downloads();
             self.refresh_completed_uploads(cx);
             cx.emit(FileTransferEvent::Updated);
             cx.notify();
@@ -254,7 +256,8 @@ impl FileTransferView {
         cx: &mut Context<Self>,
     ) {
         let Some(row) = self
-            .transfers
+            .queue
+            .rows
             .iter()
             .find(|row| row.id == id && row.waiting_for_name())
         else {
@@ -279,9 +282,13 @@ impl FileTransferView {
             return;
         };
         self.prompt_pending = true;
+        let generation = self.generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = save_policy(path.clone(), &permit, cx).await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if generation != this.generation {
+                    return;
+                }
                 let valid = permit.is_valid();
                 drop(permit);
                 this.prompt_pending = false;
@@ -310,7 +317,8 @@ impl FileTransferView {
         cx: &mut Context<Self>,
     ) {
         let Some(row) = self
-            .transfers
+            .queue
+            .rows
             .iter_mut()
             .find(|row| row.id == id && row.waiting_for_name())
         else {
@@ -339,6 +347,7 @@ impl FileTransferView {
             return;
         };
         self.prompt_pending = true;
+        let generation = self.generation;
         let connection = self.terminal.read(cx).display_name().to_owned();
         let response = local_picker::pick(request.purpose(), &connection, window, cx);
         let policy = self.conflict_policy;
@@ -351,6 +360,9 @@ impl FileTransferView {
                 _ => Ok(Some(policy)),
             };
             let _ = this.update(cx, |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
                 let valid = permit.is_valid();
                 drop(permit);
                 this.prompt_pending = false;

@@ -269,7 +269,16 @@ impl RdpView {
         self.pan = (0., 0.);
         self.restore_pan = None;
         self.last_resize = LastResize::Settled;
-        self.notice = None;
+        if matches!(
+            self.notice,
+            Some(
+                i18n_key::RDP_DISPLAY_LAYOUT_DECLINED
+                    | i18n_key::RDP_DESKTOP_LAYOUT_LIMITS
+                    | i18n_key::RDP_LOCAL_MONITORS_UNAVAILABLE
+            )
+        ) {
+            self.notice = None;
+        }
         self.sync_monitor_watch(cx);
         // Refresh the fullscreen host without persisting a temporary display change.
         cx.emit(PaneEvent::Activity);

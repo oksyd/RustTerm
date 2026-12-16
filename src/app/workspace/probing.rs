@@ -52,7 +52,7 @@ impl Workspace {
             || self.window_state.is_locked()
             || self.window_state.prompts.is_busy()
             || self.main_ui.dialog.composing(cx)
-            || self.authentication.read(cx).is_active()
+            || self.active_authentication(window, cx).is_some()
         {
             return;
         }
@@ -108,7 +108,7 @@ impl Workspace {
                 host_keys,
                 rdp_certificates: certificates,
                 pve_certificates,
-                authentication: Some(self.window_state.authentication.clone()),
+                authentication: Some(self.probe_auth.prompt.read(cx).sender()),
             },
             cx,
         );

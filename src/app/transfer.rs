@@ -1,10 +1,12 @@
 //! Read-only transfer summaries. The protocol views own their jobs and controls.
 use crate::app::{file_transfer::format_bytes, ui::Icon};
+use gpui::{Context, Task};
 use rustterm::config::Uuid;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
-    Sftp,
+    Sftp(usize),
     Zmodem { run: Uuid, id: u64 },
     RdpReceive(u64),
     RdpSend(u64),
@@ -13,7 +15,7 @@ pub(super) enum Source {
 impl Source {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sftp => "SFTP",
+            Self::Sftp(_) => "SFTP",
             Self::Zmodem { .. } => "ZMODEM",
             Self::RdpReceive(_) | Self::RdpSend(_) => "RDP",
         }
@@ -21,7 +23,7 @@ impl Source {
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::Sftp => Icon::Folder,
+            Self::Sftp(_) => Icon::Folder,
             Self::Zmodem { .. } => Icon::Terminal,
             Self::RdpReceive(_) => Icon::Download,
             Self::RdpSend(_) => Icon::Upload,
@@ -35,6 +37,31 @@ pub(super) struct Activity {
     pub failed: usize,
     pub detail: String,
     pub metric: Option<String>,
+}
+
+/// Owned by the destination view. A second jump replaces the old timer.
+pub(super) struct Highlight {
+    pub source: Source,
+    _expiry: Task<()>,
+}
+
+impl Highlight {
+    pub fn new<V: 'static>(source: Source, cx: &mut Context<V>, clear: fn(&mut V)) -> Self {
+        let expiry = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1400))
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                clear(view);
+                cx.notify();
+            });
+        });
+        cx.notify();
+        Self {
+            source,
+            _expiry: expiry,
+        }
+    }
 }
 
 pub(super) fn progress(bytes: u64, total: Option<u64>) -> String {

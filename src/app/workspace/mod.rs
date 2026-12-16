@@ -1,6 +1,8 @@
 mod activity;
 mod auth_fields;
+mod authentication;
 mod chrome;
+pub(super) use chrome::tab_drag::pane_grip;
 mod closing;
 mod command_notice;
 mod connection_kind;
@@ -30,7 +32,7 @@ mod tab_history;
 mod tab_windows;
 mod targets;
 #[cfg(test)]
-mod test_support;
+pub(super) mod test_support;
 mod transfers;
 mod utilities;
 mod window_ui;
@@ -85,6 +87,10 @@ enum CredentialState {
 }
 
 enum Modal {
+    SessionAlias {
+        pane: usize,
+        input: Entity<TextInput>,
+    },
     Profile(Entity<ProfileForm>),
     Settings(Entity<SettingsForm>),
     Group {
@@ -127,12 +133,14 @@ enum DragTarget {
 #[derive(Clone, Copy)]
 enum LeaveAction {
     CloseModal,
+    CloseWindow,
     ContinueSync,
     Exit,
 }
 
 pub struct Workspace {
     config: AppConfig,
+    local: rustterm::config::WorkspaceState,
     path: PathBuf,
     paths: rustterm::config::AppPaths,
     _lock: ConfigLock,
@@ -147,6 +155,7 @@ pub struct Workspace {
     tab_group_colors: tab_groups::TabGroupColors,
     save_confirmation: Option<gpui::Task<()>>,
     panes: HashMap<usize, Pane>,
+    pane_ui: HashMap<usize, window_ui::PaneUi>,
     pane_profiles: targets::PaneProfiles,
     session_names: session_names::SessionNames,
     subscriptions: HashMap<usize, Subscription>,
@@ -197,8 +206,8 @@ pub struct Workspace {
     modal_saving: bool,
     lock_screen: locking::LockState,
     git_sync: git_sync::GitSync,
-    authentication: Entity<crate::app::auth_prompt::AuthPrompt>,
-    _authentication_subscription: Subscription,
+    probe_auth: authentication::Authentication,
+    session_auth: HashMap<usize, authentication::Authentication>,
     recovery: recovery::Recovery,
     updates: Entity<crate::app::updates::Updates>,
     updates_subscription: Subscription,
@@ -210,7 +219,7 @@ impl Workspace {
         config: AppConfig,
         paths: rustterm::config::AppPaths,
         lock: ConfigLock,
-        startup: Startup,
+        mut startup: Startup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -219,16 +228,6 @@ impl Workspace {
         Session::set_global_history_budget(config.settings.global_history_bytes);
         let bounds = cx.observe_window_bounds(window, |this, window, cx| {
             this.record_window_bounds(window, cx);
-            let tiled = matches!(
-                window.window_decorations(),
-                gpui::Decorations::Client { tiling } if tiling.is_tiled()
-            );
-            if !window.is_fullscreen() && !window.is_maximized() && !tiled {
-                // Persist the full surface size, matching WindowOptions at startup.
-                let size = window.viewport_size();
-                this.config.settings.window_width = f32::from(size.width).clamp(480., 16384.);
-                this.config.settings.window_height = f32::from(size.height).clamp(300., 16384.);
-            }
             cx.notify();
         });
         let persisted_credentials = config
@@ -242,8 +241,11 @@ impl Workspace {
             input.set_borderless(true, cx);
             input
         });
-        let filter_subscription =
-            cx.subscribe_in(&session_filter, window, |this, _, event, window, cx| {
+        let filter_subscription = Self::subscribe_hosted(
+            |ws| Some(ws.main_window),
+            &session_filter,
+            cx,
+            |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Submit)
                     && !this.lock_screen.locked
                     && this.main_ui.dialog.modal.is_none()
@@ -255,7 +257,8 @@ impl Workspace {
                     }
                 }
                 cx.notify();
-            });
+            },
+        );
         let window_state = WindowState::new(window, &paths);
         #[cfg(windows)]
         {
@@ -278,21 +281,20 @@ impl Workspace {
         }
         #[cfg(target_os = "linux")]
         Self::observe_monitor_failure(cx.weak_entity(), &window_state, window, cx);
-        let authentication =
-            cx.new(|cx| crate::app::auth_prompt::AuthPrompt::new(window_state.clone(), window, cx));
-        let authentication_subscription =
-            cx.subscribe_in(&authentication, window, |this, prompt, _, window, cx| {
-                if prompt.read(cx).is_active() {
-                    this.main_ui.menu.open = None;
-                } else {
-                    this.restore_focus(window, cx);
-                }
-                cx.notify();
-            });
-        let lock_screen = locking::LockState::new(&config.app_lock, window, cx);
+        let probe_auth =
+            authentication::Authentication::new(None, window_state.prompts.clone(), cx);
+        let lock_screen = locking::LockState::new(&config.app_lock, cx);
         let updates = cx.new(|cx| crate::app::updates::Updates::new(&config.settings, cx));
         let updates_subscription = cx.observe(&updates, |_, _, cx| cx.notify());
+        let (local, state_status) = std::mem::take(&mut startup.workspace);
+        let panels = local
+            .snapshot
+            .windows
+            .first()
+            .and_then(|window| window.panels)
+            .unwrap_or_else(|| config.settings.panel_defaults());
         let mut this = Self {
+            local,
             updates,
             updates_subscription,
             modal_action_subscription: None,
@@ -314,6 +316,7 @@ impl Workspace {
             tab_group_colors: tab_groups::TabGroupColors::default(),
             save_confirmation: None,
             panes: HashMap::new(),
+            pane_ui: HashMap::new(),
             pane_profiles: targets::PaneProfiles::default(),
             session_names: session_names::SessionNames::default(),
             subscriptions: HashMap::new(),
@@ -341,7 +344,7 @@ impl Workspace {
             persisted_credentials,
             session_filter,
             _filter_subscription: filter_subscription,
-            main_ui: window_ui::WindowUi::new(window.window_handle(), cx),
+            main_ui: window_ui::WindowUi::new(window.window_handle(), panels, cx),
             dock: utilities::SessionDock::new(cx),
             settings_position: Default::default(),
             files: HashMap::new(),
@@ -364,17 +367,18 @@ impl Workspace {
             modal_saving: false,
             lock_screen,
             git_sync: git_sync::GitSync::default(),
-            authentication,
-            _authentication_subscription: authentication_subscription,
+            probe_auth,
+            session_auth: HashMap::new(),
             recovery: recovery::Recovery::default(),
         };
         this.main_ui.placement =
-            super::window_placement::capture(window, this.config.workspace.main_placement(), cx);
+            super::window_placement::capture(window, this.local.snapshot.main_placement(), cx);
+        this.initialize_workspace_storage(state_status);
         this.initialize_lock(startup, window, cx);
         this.start_port_sync(cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| this.request_exit(window, cx))
+            weak.update(cx, |this, cx| this.request_window_close(window, cx))
                 .unwrap_or(true)
         });
         this
@@ -402,28 +406,14 @@ impl Workspace {
         if self.confirming_close {
             return false;
         }
-        let running = self.panes.values().filter(|p| p.is_running(cx)).count();
         let Some(permit) = self.window_state.prompts.acquire() else {
             return false;
         };
         self.confirming_close = true;
-        let files_busy = self
-            .files
-            .values()
-            .any(|files| files.read(cx).is_busy() || files.read(cx).has_pending_name());
-        let unsaved = self.panes.values().any(|pane| pane.has_unsaved_changes(cx));
-        let response = (running > 0 || files_busy || unsaved).then(|| {
-            window.prompt(
-                PromptLevel::Warning,
-                &rustterm::trf!(i18n_key::WORKSPACE_END_RUNNING_SESSIONS_AND_QUIT, running = running),
-                Some(tr(i18n_key::REDIS_ALL_CONNECTIONS_AND_TRANSFERS_WILL_CLOSE_UNSAVED_DATA_EDITS_WILL)),
-                &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::WORKSPACE_QUIT)],
-                cx,
-            )
-        });
+        let response = self.exit_prompt(cx).map(|prompt| prompt.ask(window, cx));
         cx.spawn_in(window, async move |this, cx| {
             if let Some(response) = response
-                && response.await != Ok(1)
+                && !response.await
             {
                 let _ = this.update(cx, |this, _| {
                     this.confirming_close = false;
@@ -437,8 +427,11 @@ impl Workspace {
                         cx.notify();
                         return false;
                     }
-                    this.capture_port_settings();
+                    if this.capture_port_settings() || this.save_failed {
+                        this.save(cx);
+                    }
                     this.persist_workspace(cx);
+                    this.flush_pending_workspace(cx);
                     this.closing = true;
                     this.ports.registry.stop_all();
                     this.files.clear();
@@ -455,7 +448,6 @@ impl Workspace {
                         pane.close(cx);
                     }
                     diagnostics::metrics(&this.paths.logs(), this.panes.len(), runs, snapshots);
-                    this.save(cx);
                     cx.notify();
                     true
                 })
@@ -468,6 +460,7 @@ impl Workspace {
                 if this
                     .update(cx, |this, cx| {
                         !this.saving
+                            && !this.workspace_saving()
                             && this.pending_credentials == 0
                             && this.panes.values().all(|p| !p.is_running(cx))
                     })
@@ -482,7 +475,10 @@ impl Workspace {
                     if forced {
                         this.window_state.record("forced-application-exit", 0);
                     }
-                    this.saving || this.save_failed || this.pending_credentials > 0
+                    this.saving
+                        || this.workspace_saving()
+                        || this.save_failed
+                        || this.pending_credentials > 0
                 })
                 .unwrap_or(false);
             if incomplete {
@@ -574,11 +570,15 @@ impl Workspace {
         drop(self.activation.take());
         // The workspace owns all sessions. After the confirmed exit, release
         // every native window so the app's final-window hook can terminate.
-        for (_, host) in std::mem::take(&mut self.detached) {
-            let handle = host.handle;
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            });
+        let others = std::mem::take(&mut self.detached)
+            .into_values()
+            .map(|host| host.handle.into());
+        for handle in std::iter::once(self.main_window).chain(others) {
+            if handle != window.window_handle() {
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            }
         }
         window.remove_window();
         true

@@ -99,6 +99,7 @@ icons! {
     View => "view",
     Desktop => "desktop",
     Search => "search",
+    History => "history",
     Plus => "plus",
     Close => "close",
     ChevronDown => "chevron-down",

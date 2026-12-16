@@ -166,7 +166,9 @@ impl RdpView {
         match self.open_monitor_windows(window, cx) {
             Ok(presentation) => {
                 let main = presentation.main.is_some();
-                self.notice = None;
+                if self.notice == Some(i18n_key::RDP_LOCAL_MONITORS_UNAVAILABLE) {
+                    self.notice = None;
+                }
                 self.invalidate_frame_acknowledgements();
                 self.monitor_windows = Some(presentation);
                 if window.is_fullscreen() != main {

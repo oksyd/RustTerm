@@ -401,7 +401,9 @@ terminal-return-to-command = 回到命令行
 
 terminal-search-command = 当前命令
 
-terminal-search-session = 整个会话
+terminal-search-query-too-long = 搜索词过长
+terminal-search-retained = 含历史
+terminal-search-retained-help = 搜索本标签保留的所有连接记录。按 Enter 或 Shift+Enter 切换结果。
 
 terminal-search-command-expired = 该命令已不在历史记录中
 terminal-search-match-unavailable = 原匹配内容已变更或移出历史

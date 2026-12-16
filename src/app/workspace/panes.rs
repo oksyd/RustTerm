@@ -18,11 +18,34 @@ use rustterm::session::{LocalOptions, Session};
 
 use super::layout::split_ratio;
 
+/// Reserve the identity before starting a connection so that every challenge,
+/// including an SSH tunnel challenge, belongs to its final session.
+#[derive(Clone, Copy)]
+pub(super) struct PaneSlot {
+    pub(super) id: usize,
+    placement: Placement,
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    New(Option<(usize, Axis)>),
+    Existing,
+}
+
+impl PaneSlot {
+    pub(super) fn target(self) -> Option<usize> {
+        match self.placement {
+            Placement::Existing => Some(self.id),
+            Placement::New(split) => split.map(|(target, _)| target),
+        }
+    }
+}
+
 enum ReconnectFocus {
     Pane,
     Detached(gpui::AnyWindowHandle),
     Tool,
-    Elsewhere,
+    Preserve,
 }
 
 impl Workspace {
@@ -74,6 +97,7 @@ impl Workspace {
     // A pane's lifetime is independent of its window. Subscribe once per instance.
     pub(super) fn install_pane(&mut self, id: usize, pane: Pane, cx: &mut Context<Self>) {
         let subscription = match &pane {
+            Pane::Pending(view) => Self::pane_subscription(id, view, cx),
             Pane::Terminal(view) => Self::pane_subscription(id, view, cx),
             Pane::Pve(view) => Self::pane_subscription(id, view, cx),
             Pane::PveConsole(view) => Self::pane_subscription(id, view, cx),
@@ -84,6 +108,10 @@ impl Workspace {
         };
         self.subscriptions.insert(id, subscription);
         if let Some(previous) = self.panes.insert(id, pane) {
+            self.pane_ui.remove(&id);
+            if let Pane::Pending(pending) = &previous {
+                self.apply_restored_position(id, &pending.read(cx).position.clone(), cx);
+            }
             self.files.remove(&id);
             self.files_subscriptions.remove(&id);
             self.command_views.remove(&id);
@@ -97,23 +125,32 @@ impl Workspace {
         let Some(Pane::Rdp(current)) = self.panes.get(&focused) else {
             return;
         };
+        let host = window.window_handle().window_id();
+        let now = std::time::Instant::now();
         let desktops = || {
-            self.all_tabs()
-                .flat_map(|tab| tab.layout.pane_ids())
-                .filter_map(|id| match self.panes.get(&id) {
-                    Some(Pane::Rdp(view)) if view.read(cx).has_desktop() => Some(view),
-                    _ => None,
+            self.hosted_tabs()
+                .flat_map(|(owner, tab)| tab.layout.pane_ids().map(move |id| (owner, id)))
+                .filter_map(|(owner, id)| {
+                    let Pane::Rdp(view) = self.panes.get(&id)? else {
+                        return None;
+                    };
+                    let desktop = view.read(cx);
+                    desktop.has_desktop().then(|| {
+                        let status =
+                            desktop.desktop_status(owner != host, self.recovery.progress(id, now));
+                        (view, status)
+                    })
                 })
         };
         if current
             .read(cx)
-            .desktop_instances()
-            .eq(desktops().map(Entity::entity_id))
+            .desktop_rows()
+            .eq(desktops().map(|(view, status)| (view.entity_id(), status)))
         {
             return;
         }
         let sessions = desktops()
-            .map(|view| view.read(cx).desktop_session(view.entity_id()))
+            .map(|(view, status)| view.read(cx).desktop_session(view.entity_id(), status))
             .collect();
         current.update(cx, |view, cx| {
             view.set_desktop_sessions(sessions, window, cx)
@@ -132,7 +169,7 @@ impl Workspace {
             || !window.is_window_active()
             || self.modal_in(window).is_some()
             || self.ui_for(window).palette.is_open()
-            || self.authentication.read(cx).is_active()
+            || self.active_authentication(window, cx).is_some()
             || self.window_state.prompts.is_busy()
             || self.window_state.prompts.lock_epoch() != lock_epoch
         {
@@ -170,12 +207,26 @@ impl Workspace {
         self.focus_pane(destination, window, cx);
     }
 
+    pub(super) fn session_directory(&self, id: usize, cx: &App) -> Option<String> {
+        let Pane::Terminal(view) = self.panes.get(&id)? else {
+            return None;
+        };
+        let path = view.read(cx).live_ssh_directory()?;
+        Some(crate::app::ui::escaped_name(&path).into_owned())
+    }
+
+    pub(super) fn original_name_if_aliased(&self, id: usize) -> Option<String> {
+        self.session_names.alias(id)?;
+        let profile = self.pane_profiles.get(&id)?;
+        Some(self.session_names.original(id, &profile.name))
+    }
+
     pub(super) fn pane_display_name(&self, id: usize) -> Option<String> {
         let profile = self.pane_profiles.get(&id)?;
         Some(self.session_names.name(id, &profile.name))
     }
 
-    fn refresh_session_name(&self, id: usize, cx: &mut Context<Self>) {
+    pub(super) fn refresh_session_name(&self, id: usize, cx: &mut Context<Self>) {
         if let Some(Pane::Terminal(view)) = self.panes.get(&id)
             && let Some(profile) = self.pane_profiles.get(&id)
         {
@@ -199,6 +250,16 @@ impl Workspace {
     pub(super) fn profile_for_pane(&self, id: usize, cx: &App) -> Option<Profile> {
         let original = self.pane_profiles.get(&id)?;
         let mut profile = profile_for_launch(original, &self.config.profiles);
+        if let Some(Pane::Pending(pending)) = self.panes.get(&id) {
+            if self
+                .pane_profiles
+                .change(id, &self.config.profiles)
+                .is_some()
+            {
+                return None;
+            }
+            super::recovery::apply_position(&mut profile, &pending.read(cx).position);
+        }
         if let Some(Pane::Database(view)) = self.panes.get(&id)
             && let Some((engine, previous)) = original.connection.sql()
         {
@@ -237,23 +298,20 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let last_browsed = previous
-            .and_then(|files| files.read(cx).last_browsed_directory())
-            .map(str::to_owned);
-        let refocus = previous.is_some_and(|files| files.read(cx).owns_focus(window, cx));
+        if let Some(files) = previous {
+            files.update(cx, |files, cx| files.rebind(client, cx));
+            cx.notify();
+            return;
+        }
         let files = cx.new(|cx| {
             FileTransferView::new(
                 client,
                 pane.clone(),
-                last_browsed,
                 self.window_state.prompts.clone(),
                 window,
                 cx,
             )
         });
-        if refocus {
-            files.read(cx).focus(window, cx);
-        }
         let subscription = Self::subscribe_hosted(
             move |ws| ws.pane_window(pane_id),
             &files,
@@ -297,6 +355,31 @@ impl Workspace {
         window: &Window,
         cx: &App,
     ) -> ProfileOpen {
+        if !matches!(profile.connection, Connection::Ssh(_)) {
+            let hosts = std::iter::once((self.main_window, &self.main_ui)).chain(
+                self.detached
+                    .values()
+                    .map(|host| (host.handle.into(), &host.ui)),
+            );
+            for (handle, ui) in hosts {
+                if let Some(
+                    modal @ super::Modal::Auth {
+                        profile: pending,
+                        saved_target,
+                        ..
+                    },
+                ) = &ui.dialog.modal
+                    && pending.id == profile.id
+                    && saved_target
+                        .as_deref()
+                        .unwrap_or(&pending.connection)
+                        .same_session_target(&profile.connection)
+                    && self.stale_login(modal, cx).is_none()
+                {
+                    return ProfileOpen::Authenticate(handle.window_id());
+                }
+            }
+        }
         let host = window.window_handle().window_id();
         let (tabs, active) = self.window_tabs(host);
         let local = tabs.get(active).into_iter().chain(
@@ -314,10 +397,18 @@ impl Workspace {
                 .chain(panes)
                 .filter_map(|id| {
                     let opened = self.pane_profiles.get(&id)?;
-                    if opened.id != profile.id || !self.pane_profiles.route_matches(id, &self.config.profiles) {
+                    if opened.id != profile.id
+                        || !self.pane_profiles.route_matches(id, &self.config.profiles)
+                    {
                         return None;
                     }
-                    let running = matches!(self.panes.get(&id)?, Pane::Rdp(view) if view.read(cx).is_running());
+                    let pane = self.panes.get(&id)?;
+                    if matches!(pane, Pane::Pending(_))
+                        && !opened.connection.same_session_target(&profile.connection)
+                    {
+                        return None;
+                    }
+                    let running = pane.is_running(cx) || pane.is_connecting(cx);
                     Some((id, opened, running))
                 }),
         )
@@ -341,6 +432,17 @@ impl Workspace {
             self.sidebar_overlay_requested = false;
         }
         match self.profile_open_action(&profile, window, cx) {
+            ProfileOpen::Authenticate(id) => {
+                let Some(handle) = self.workspace_handle(id) else {
+                    return;
+                };
+                self.in_workspace_window(handle, window, cx, move |ws, window, cx| {
+                    if ws.profile_open_action(&profile, window, cx) == ProfileOpen::Authenticate(id)
+                    {
+                        ws.restore_focus(window, cx);
+                    }
+                });
+            }
             ProfileOpen::Focus(id) => {
                 self.remember_opened_connection(profile.id, cx);
                 self.focus_pane(id, window, cx);
@@ -350,7 +452,15 @@ impl Workspace {
                     if ws.profile_open_action(&profile, window, cx) == ProfileOpen::Reconnect(id) {
                         ws.focus_pane(id, window, cx);
                         ws.reset_reconnect(id);
-                        ws.open_profile(profile, Some(id), window, cx);
+                        let target = match ws.panes.get(&id) {
+                            Some(Pane::Pending(_) | Pane::Database(_)) => {
+                                ws.profile_for_pane(id, cx)
+                            }
+                            _ => Some(profile),
+                        };
+                        if let Some(target) = target {
+                            ws.open_profile(target, Some(id), window, cx);
+                        }
                     }
                 });
             }
@@ -412,7 +522,7 @@ impl Workspace {
             let (tabs, active) = self.window_tabs(window.window_handle().window_id());
             if tabs
                 .get(active)
-                .is_some_and(|tab| tab.layout.pane_ids().count() >= 16)
+                .is_some_and(|tab| tab.layout.pane_ids().count() >= PaneNode::MAX_PANES)
             {
                 self.notices.report(
                     NoticeSource::Session(target),
@@ -427,12 +537,42 @@ impl Workspace {
         }
         self.open_profile_at(profile, None, axis.map(|axis| (target, axis)), window, cx);
     }
+    pub(super) fn reserve_pane(
+        &mut self,
+        reconnect: Option<usize>,
+        split: Option<(usize, Axis)>,
+    ) -> PaneSlot {
+        match reconnect {
+            Some(id) => PaneSlot {
+                id,
+                placement: Placement::Existing,
+            },
+            None => PaneSlot {
+                id: self.id(),
+                placement: Placement::New(split),
+            },
+        }
+    }
+
+    fn mount_pane(
+        &mut self,
+        slot: PaneSlot,
+        profile: Profile,
+        refocus: ReconnectFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match slot.placement {
+            Placement::Existing => self.finish_reconnect(slot.id, profile, refocus, window, cx),
+            Placement::New(split) => self.place_pane(slot.id, profile, split, window, cx),
+        }
+    }
+
     pub(super) fn add_session(
         &mut self,
         profile: Profile,
         session: anyhow::Result<Session>,
-        reconnect: Option<usize>,
-        split: Option<(usize, Axis)>,
+        slot: PaneSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -453,10 +593,10 @@ impl Workspace {
                 format!("{} · {}:{}", profile.name, telnet.host, telnet.port)
             }
         };
-        let session = if let Some(id) = reconnect {
-            if !self.panes.contains_key(&id) {
-                return;
-            }
+        let id = slot.id;
+        let session = if matches!(slot.placement, Placement::Existing)
+            && !matches!(self.panes.get(&id), Some(Pane::Pending(_)))
+        {
             let session = match session {
                 Ok(session) => session,
                 Err(error) => {
@@ -467,20 +607,31 @@ impl Workspace {
                 }
             };
             if let Some(Pane::Terminal(pane)) = self.panes.get(&id) {
-                let refocus = self.reconnect_focus(id, window, cx);
                 let same_target = self.pane_profiles.get(&id).is_some_and(|previous| {
                     same_ssh_target(&previous.connection, &profile.connection)
                 });
+                // The same terminal and its search field and browser stay mounted.
+                // Re-focusing their parent would redirect the next keystroke to the shell.
+                let refocus = if same_target {
+                    ReconnectFocus::Preserve
+                } else {
+                    self.reconnect_focus(id, window, cx)
+                };
                 let directory = same_target
                     .then(|| pane.read(cx).reconnect_directory())
                     .flatten();
                 // Keep the disconnected browser until the new SSH transport can provide SFTP.
                 // A different route or login must start with a fresh browser.
                 if !same_target {
+                    self.pane_ui.remove(&id);
+                    self.session_names.set_alias(id, "");
                     self.files.remove(&id);
                     self.files_subscriptions.remove(&id);
                 }
                 pane.update(cx, |pane, cx| {
+                    if !same_target {
+                        pane.reset_search(cx);
+                    }
                     pane.reconnect(session, cx);
                     pane.offer_restore_directory(directory, cx);
                     pane.set_title(title, cx);
@@ -493,7 +644,6 @@ impl Workspace {
         } else {
             session
         };
-        let id = reconnect.unwrap_or_else(|| self.id());
         let refocus = self.reconnect_focus(id, window, cx);
         let entity = cx.new(|cx| {
             let mut pane = TerminalView::new(
@@ -509,26 +659,25 @@ impl Workspace {
             pane
         });
         self.install_pane(id, Pane::Terminal(entity), cx);
-        if reconnect.is_some() {
-            self.finish_reconnect(id, profile, refocus, window, cx);
-        } else {
-            self.place_pane(id, profile, split, window, cx);
-        }
+        self.mount_pane(slot, profile, refocus, window, cx);
     }
     pub(super) fn add_redis(
         &mut self,
         profile: Profile,
         launch: RedisLaunch,
-        reconnect: Option<usize>,
-        split: Option<(usize, Axis)>,
+        slot: PaneSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if reconnect.is_some_and(|id| !self.panes.contains_key(&id)) {
+        let id = slot.id;
+        let refocus = self.reconnect_focus(id, window, cx);
+        if let Some(Pane::Redis(view)) = self.panes.get(&id) {
+            view.update(cx, |view, cx| {
+                view.reconnect(profile.name.clone(), launch, cx)
+            });
+            self.finish_reconnect(id, profile, refocus, window, cx);
             return;
         }
-        let id = reconnect.unwrap_or_else(|| self.id());
-        let refocus = self.reconnect_focus(id, window, cx);
         let view = cx.new(|cx| {
             RedisView::new(
                 id,
@@ -540,25 +689,17 @@ impl Workspace {
             )
         });
         self.install_pane(id, Pane::Redis(view), cx);
-        if reconnect.is_some() {
-            self.finish_reconnect(id, profile, refocus, window, cx);
-        } else {
-            self.place_pane(id, profile, split, window, cx);
-        }
+        self.mount_pane(slot, profile, refocus, window, cx);
     }
     pub(super) fn add_elasticsearch(
         &mut self,
         profile: Profile,
         launch: ElasticsearchLaunch,
-        reconnect: Option<usize>,
-        split: Option<(usize, Axis)>,
+        slot: PaneSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if reconnect.is_some_and(|id| !self.panes.contains_key(&id)) {
-            return;
-        }
-        let id = reconnect.unwrap_or_else(|| self.id());
+        let id = slot.id;
         let refocus = self.reconnect_focus(id, window, cx);
         let draft = self.panes.get(&id).and_then(|pane| match pane {
             Pane::Elasticsearch(view) => Some(view.read(cx).draft(cx)),
@@ -578,25 +719,17 @@ impl Workspace {
             view.update(cx, |view, cx| view.restore_draft(draft, cx));
         }
         self.install_pane(id, Pane::Elasticsearch(view), cx);
-        if reconnect.is_some() {
-            self.finish_reconnect(id, profile, refocus, window, cx);
-        } else {
-            self.place_pane(id, profile, split, window, cx);
-        }
+        self.mount_pane(slot, profile, refocus, window, cx);
     }
     pub(super) fn add_database(
         &mut self,
         profile: Profile,
         launch: DatabaseLaunch,
-        reconnect: Option<usize>,
-        split: Option<(usize, Axis)>,
+        slot: PaneSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if reconnect.is_some_and(|id| !self.panes.contains_key(&id)) {
-            return;
-        }
-        let id = reconnect.unwrap_or_else(|| self.id());
+        let id = slot.id;
         let refocus = self.reconnect_focus(id, window, cx);
         let draft = self.panes.get(&id).and_then(|pane| match pane {
             Pane::Database(view) if view.read(cx).engine() == launch.config.engine() => {
@@ -618,25 +751,17 @@ impl Workspace {
             .find(|saved| saved.id == profile.id)
             .cloned()
             .unwrap_or(profile);
-        if reconnect.is_some() {
-            self.finish_reconnect(id, profile, refocus, window, cx);
-        } else {
-            self.place_pane(id, profile, split, window, cx);
-        }
+        self.mount_pane(slot, profile, refocus, window, cx);
     }
     pub(super) fn add_rdp(
         &mut self,
         profile: Profile,
         mut launch: RdpLaunch,
-        reconnect: Option<usize>,
-        split: Option<(usize, Axis)>,
+        slot: PaneSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if reconnect.is_some_and(|id| !self.panes.contains_key(&id)) {
-            return;
-        }
-        let id = reconnect.unwrap_or_else(|| self.id());
+        let id = slot.id;
         let refocus = self.reconnect_focus(id, window, cx);
         let (preview, audio_muted) = match self.panes.get(&id) {
             Some(Pane::Rdp(previous)) => previous.update(cx, |view, _| {
@@ -663,11 +788,7 @@ impl Workspace {
             view.update(cx, |view, cx| view.restore_desktop_preview(preview, cx));
         }
         self.install_pane(id, Pane::Rdp(view), cx);
-        if reconnect.is_some() {
-            self.finish_reconnect(id, profile, refocus, window, cx);
-        } else {
-            self.place_pane(id, profile, split, window, cx);
-        }
+        self.mount_pane(slot, profile, refocus, window, cx);
     }
 
     fn reconnect_focus(&self, id: usize, window: &mut Window, cx: &mut App) -> ReconnectFocus {
@@ -685,11 +806,11 @@ impl Workspace {
             return if focused {
                 ReconnectFocus::Detached(handle)
             } else {
-                ReconnectFocus::Elsewhere
+                ReconnectFocus::Preserve
             };
         }
         if self.focused != id {
-            ReconnectFocus::Elsewhere
+            ReconnectFocus::Preserve
         } else if self.dock.focus.contains_focused(window, cx) {
             ReconnectFocus::Tool
         } else if self
@@ -699,7 +820,7 @@ impl Workspace {
         {
             ReconnectFocus::Pane
         } else {
-            ReconnectFocus::Elsewhere
+            ReconnectFocus::Preserve
         }
     }
 
@@ -732,8 +853,13 @@ impl Workspace {
             .iter_mut()
             .chain(self.detached.values_mut().flat_map(|host| &mut host.tabs))
         {
-            if matches!(tab.layout, PaneNode::Leaf(pane_id) if pane_id == id) {
-                tab.title = profile.name.clone();
+            if matches!(tab.layout, PaneNode::Leaf(pane_id) if pane_id == id)
+                && self
+                    .pane_profiles
+                    .get(&id)
+                    .is_some_and(|previous| tab.title == previous.name)
+            {
+                tab.title.clone_from(&profile.name);
             }
         }
         self.session_names.assign(id, &profile, None);
@@ -751,7 +877,7 @@ impl Workspace {
             if self.focused == id
                 && self.modal_in(window).is_none()
                 && !self.ui_for(window).palette.is_open()
-                && !self.authentication.read(cx).is_active()
+                && self.active_authentication(window, cx).is_none()
                 && !self.window_state.prompts.is_busy()
                 && !self.input_composing(window, cx)
             {
@@ -781,6 +907,7 @@ impl Workspace {
             pane.close(cx);
         }
         self.subscriptions.remove(&id);
+        self.session_auth.remove(&id);
         cx.notify();
     }
 
@@ -817,7 +944,7 @@ impl Workspace {
             .iter()
             .position(|tab| tab.layout.contains(target))
             .ok_or(CLOSED)?;
-        if tabs[tab].layout.pane_ids().count() >= 16 {
+        if tabs[tab].layout.pane_ids().count() >= PaneNode::MAX_PANES {
             return Err(i18n_key::WORKSPACE_A_TAB_CAN_CONTAIN_UP_TO_16_PANES_OPEN_A);
         }
         let area = if let Some(host) = secondary {
@@ -899,10 +1026,7 @@ impl Workspace {
         };
         self.notices.resolve(NoticeSource::Profile(profile.id));
         self.remember_opened_connection(profile.id, cx);
-        let position = self.restored_position(profile.id, window);
-        let restoring = position.is_some();
-        let saved_number = position.and_then(|position| position.ssh_session);
-        self.session_names.assign(id, &profile, saved_number);
+        self.session_names.assign(id, &profile, None);
         let title = profile.name.clone();
         self.pane_profiles.bind(id, profile, &self.config.profiles);
         self.refresh_session_name(id, cx);
@@ -924,9 +1048,6 @@ impl Workspace {
             self.open_hosted_tab(id, title, window, cx);
         }
         self.window_state.record("session-created", id);
-        if restoring {
-            self.capture_restored_pane(id, cx);
-        }
     }
     pub(super) fn local_session(&self, config: &LocalConfig) -> anyhow::Result<Session> {
         Session::spawn_local(
@@ -983,6 +1104,9 @@ impl Workspace {
                     if window.window_handle() == self.main_window {
                         self.focused = *id;
                     }
+                    if let Some(prompt) = self.active_authentication(window, cx) {
+                        prompt.read(cx).focus(window, cx);
+                    }
                 }
             }
             PaneEvent::NewTab => {
@@ -1019,6 +1143,7 @@ impl Workspace {
             PaneEvent::Reconnect(id) => {
                 // Ignore a queued terminal retry if another attempt already started.
                 if matches!(self.panes.get(id), Some(Pane::Terminal(view)) if view.read(cx).is_running())
+                    || matches!(self.panes.get(id), Some(Pane::Pending(view)) if view.read(cx).scheduled())
                 {
                     return;
                 }
@@ -1086,9 +1211,9 @@ impl Workspace {
                         .pane_profiles
                         .change(*index, &self.config.profiles)
                         .is_none()
+                    && self.config.rdp_views.insert(profile.id, *view) != Some(*view)
                 {
-                    self.config.rdp_views.insert(profile.id, *view);
-                    self.mark_workspace_dirty(cx);
+                    self.save(cx);
                 }
             }
             PaneEvent::RdpCertificateTrusted { index, fingerprint }
@@ -1130,6 +1255,8 @@ impl Workspace {
             }
             self.subscriptions.remove(id);
             self.pane_profiles.remove(id);
+            self.pane_ui.remove(id);
+            self.session_auth.remove(id);
             self.session_names.remove(*id);
             self.diagnostic_states.remove(id);
             self.window_state.record("session-closed", *id);
@@ -1175,6 +1302,7 @@ impl Workspace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ProfileOpen {
     New,
+    Authenticate(gpui::WindowId),
     AnotherSsh(usize),
     Focus(usize),
     Reconnect(usize),
@@ -1188,45 +1316,43 @@ impl ProfileOpen {
         let matching = panes
             .into_iter()
             .filter(|(_, opened, _)| opened.id == profile.id);
-        if matches!(profile.connection, Connection::Rdp(_)) {
-            let mut same_target = None;
-            let mut old_target = None;
-            for (id, opened, running) in matching {
-                if !matches!(opened.connection, Connection::Rdp(_)) {
-                    continue;
-                }
-                if opened.connection.same_session_target(&profile.connection) {
-                    if running {
-                        return Self::Focus(id);
-                    }
-                    same_target.get_or_insert(id);
-                } else if !running {
-                    old_target.get_or_insert(id);
-                }
-            }
-            return same_target
-                .or(old_target)
-                .map_or(Self::New, Self::Reconnect);
-        }
-        let mut matching = matching
-            .filter(|(_, opened, _)| opened.connection.same_session_target(&profile.connection))
-            .map(|(id, _, _)| id);
-        let Some(first) = matching.next() else {
-            return Self::New;
-        };
         if matches!(profile.connection, Connection::Ssh(_)) {
-            // The focus-first iterator also visits these panes in tab order.
-            let distinct: std::collections::HashSet<_> =
-                std::iter::once(first).chain(matching).collect();
-            Self::AnotherSsh(distinct.len())
-        } else {
-            Self::Focus(first)
+            let distinct: std::collections::HashSet<_> = matching
+                .filter(|(_, opened, _)| opened.connection.same_session_target(&profile.connection))
+                .map(|(id, _, _)| id)
+                .collect();
+            return if distinct.is_empty() {
+                Self::New
+            } else {
+                Self::AnotherSsh(distinct.len())
+            };
         }
+        let mut disconnected = None;
+        let mut previous_desktop = None;
+        for (id, opened, running) in matching {
+            if opened.connection.same_session_target(&profile.connection) {
+                if running {
+                    return Self::Focus(id);
+                }
+                disconnected.get_or_insert(id);
+            } else if !running
+                && matches!(
+                    (&profile.connection, &opened.connection),
+                    (Connection::Rdp(_), Connection::Rdp(_))
+                )
+            {
+                previous_desktop.get_or_insert(id);
+            }
+        }
+        disconnected
+            .or(previous_desktop)
+            .map_or(Self::New, Self::Reconnect)
     }
 
     pub(super) fn hint(self, connection: &Connection) -> Option<String> {
         match self {
             Self::New => None,
+            Self::Authenticate(_) => Some(tr(i18n_key::COMMON_AUTHENTICATION).to_owned()),
             Self::Reconnect(_) => Some(tr(i18n_key::COMMON_RECONNECT).to_owned()),
             Self::AnotherSsh(count) => Some(rustterm::trf!(
                 i18n_key::WORKSPACE_QUICK_OPEN_ANOTHER_SSH,
@@ -1300,6 +1426,7 @@ mod tests {
                 paths,
                 lock,
                 Startup {
+                    workspace: Default::default(),
                     profile: initial,
                     panes: 1,
                     restore: false,
@@ -1320,6 +1447,7 @@ mod tests {
                         username: username.into(),
                         ..Default::default()
                     };
+                    let slot = this.reserve_pane(replace, None);
                     this.add_rdp(
                         Profile::rdp("Desktop", config.clone()),
                         RdpLaunch {
@@ -1329,8 +1457,7 @@ mod tests {
                             view: None,
                             secret: Secret::new(String::new()).into(),
                         },
-                        replace,
-                        None,
+                        slot,
                         window,
                         cx,
                     );
@@ -1372,7 +1499,11 @@ mod tests {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
         assert!(cx.debug_bounds("rdp-session-list").is_some());
-        cx.simulate_keystrokes("up enter");
+        cx.simulate_keystrokes("up");
+        first.update(cx, |view, cx| view.disconnect_or_reconnect(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-session-common-disconnected").is_some());
+        cx.simulate_keystrokes("enter");
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
@@ -1426,6 +1557,7 @@ mod tests {
         });
         let title = cx.debug_bounds("rdp-session-title").unwrap().center();
         cx.simulate_click(title, modifiers);
+        assert!(cx.debug_bounds("rdp-session-other-window").is_some());
         let list = cx.debug_bounds("rdp-session-list").unwrap();
         cx.simulate_click(
             gpui::point(list.center().x, list.bottom() - gpui::px(20.)),
@@ -1506,6 +1638,7 @@ mod tests {
                 paths,
                 lock,
                 Startup {
+                    workspace: Default::default(),
                     profile: Profile::local("Local", LocalConfig::default()),
                     panes: 1,
                     restore: false,
@@ -1559,6 +1692,7 @@ mod tests {
                 paths,
                 lock,
                 Startup {
+                    workspace: Default::default(),
                     profile: Profile::local("Local", LocalConfig::default()),
                     panes: 1,
                     restore: false,
@@ -1578,6 +1712,7 @@ mod tests {
         };
         let profile = Profile::rdp("Desktop", config.clone());
         let id = ws.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(None, None);
             ws.add_rdp(
                 profile.clone(),
                 RdpLaunch {
@@ -1587,8 +1722,7 @@ mod tests {
                     ssh: None,
                     view: None,
                 },
-                None,
-                None,
+                slot,
                 window,
                 cx,
             );
@@ -1616,8 +1750,7 @@ mod tests {
             ws.reconnect_with_credentials(
                 profile,
                 id,
-                Secret::new(String::new()),
-                None,
+                super::super::connections::Login::empty(),
                 window,
                 cx,
             );
@@ -1761,6 +1894,103 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ssh_recovery_preserves_the_search_input_focus(app: &mut gpui::TestAppContext) {
+        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
+        let profile = Profile::ssh("Build", config);
+        let pane = ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(profile.clone(), Ok(first), slot, window, cx);
+            ws.panes[&slot.id].open_search(window, cx);
+            slot.id
+        });
+        cx.run_until_parked();
+        cx.simulate_input("Ready");
+        cx.run_until_parked();
+        let input = cx.update(|window, cx| window.focused(cx).unwrap());
+        ws.update_in(cx, |ws, window, cx| {
+            assert!(!ws.panes[&pane].focus_handle(cx).is_focused(window));
+            let slot = ws.reserve_pane(Some(pane), None);
+            ws.add_session(profile, Ok(second), slot, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| input.is_focused(window)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ssh_file_path_draft_and_its_caret_survive_a_tab_switch(app: &mut gpui::TestAppContext) {
+        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, _files) = super::super::test_support::open_files(&ws, dir.path(), cx);
+        let list = cx.update(|window, cx| window.focused(cx).unwrap());
+        cx.simulate_keystrokes("ctrl-l");
+        cx.run_until_parked();
+        let path = cx.update(|window, cx| window.focused(cx).unwrap());
+        assert_ne!(list, path);
+        cx.simulate_input("/srv/log");
+        cx.simulate_keystrokes("left ctrl-shift-space");
+        cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, _| ws.main_ui.palette.is_open()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| path.is_focused(window)));
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.run_until_parked();
+        assert!(ws.read_with(cx, |ws, _| !ws.utility_is_open()));
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| path.is_focused(window)));
+        cx.simulate_input("n");
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        cx.run_until_parked();
+        let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("/srv/long"));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| list.is_focused(window)));
+        cx.simulate_keystrokes("ctrl-l");
+        cx.simulate_input("draft");
+        let listing = cx.debug_bounds("session-utility").unwrap().center();
+        cx.simulate_click(listing, Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, _| list.is_focused(window)),
+            "clicking the file list must leave path editing"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn reconnecting_the_same_ssh_pane_rebinds_its_file_browser_in_place(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
+        let profile = Profile::ssh("Build", config);
+        ws.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(profile.clone(), Ok(first), slot, window, cx);
+            ws.open_session_tool(SessionTool::Files, window, cx);
+            let files = ws.files[&slot.id].clone();
+            let Pane::Terminal(pane) = &ws.panes[&slot.id] else {
+                panic!("terminal")
+            };
+            pane.update(cx, |pane, cx| pane.disconnect(cx));
+            assert!(!files.read(cx).is_connected());
+            let slot = ws.reserve_pane(Some(slot.id), None);
+            ws.add_session(profile, Ok(second), slot, window, cx);
+            assert_eq!(ws.files[&slot.id].entity_id(), files.entity_id());
+        });
+        cx.run_until_parked();
+        ws.update_in(cx, |ws, window, cx| {
+            assert!(ws.active_files(window).unwrap().read(cx).is_connected());
+        });
+    }
+
     #[test]
     fn opening_an_ssh_profile_always_creates_another_session() {
         let profile = Profile::ssh("SSH", Default::default());
@@ -1781,10 +2011,25 @@ mod tests {
             Profile::postgres("PostgreSQL", SqlConfig::postgres()),
             Profile::sqlite("SQLite", Default::default()),
             Profile::telnet("Telnet", Default::default()),
+            Profile::clickhouse("ClickHouse", SqlConfig::clickhouse()),
+            Profile::pve("PVE", Default::default()),
+            Profile::elasticsearch("ES", Default::default()),
             Profile::local("Local", Default::default()),
         ] {
             let mut other = profile.clone();
             other.id = rustterm::config::Uuid::new_v4();
+            assert_eq!(
+                ProfileOpen::resolve(&profile, [(3, &profile, false)]),
+                ProfileOpen::Reconnect(3),
+                "{}",
+                profile.name
+            );
+            assert_eq!(
+                ProfileOpen::resolve(&profile, [(3, &profile, false), (4, &profile, true)]),
+                ProfileOpen::Focus(4),
+                "{}",
+                profile.name
+            );
             assert_eq!(
                 ProfileOpen::resolve(&profile, []),
                 ProfileOpen::New,

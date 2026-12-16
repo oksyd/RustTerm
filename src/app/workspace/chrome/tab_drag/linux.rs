@@ -82,12 +82,9 @@ impl Platform {
         }
     }
 
-    pub(super) fn target(
-        &mut self,
-        strips: &HashMap<WindowId, Strip>,
-    ) -> Option<Option<(WindowId, Point<Pixels>)>> {
+    pub(super) fn target(&mut self, strips: &HashMap<WindowId, Strip>) -> Option<NativeTarget> {
         match self {
-            Self::X11(Some(pointer)) => Some(pointer.target(strips)),
+            Self::X11(Some(pointer)) => pointer.target(strips),
             _ => None,
         }
     }
@@ -142,20 +139,14 @@ pub(super) fn needs_focus_resolution(_window: &Window, cx: &App) -> bool {
     })
 }
 
-pub(super) fn finish_after_release(
-    active: Active,
-    _position: Point<Pixels>,
-    fallback: Option<Marker>,
-    near: bool,
-    cx: &mut App,
-) {
+pub(super) fn finish_after_release(active: Active, fallback: Option<Marker>, cx: &mut App) {
     let targets = cx.default_global::<Targets>();
     let Platform::Wayland(Some(pointer)) = &mut targets.platform else {
-        finish(active, fallback, near, cx);
+        finish(active, fallback, cx);
         return;
     };
     let Some(fence) = pointer.after_release() else {
-        finish(active, fallback, near, cx);
+        finish(active, fallback, cx);
         return;
     };
     // Wayland's implicit grab sends release to the origin. The compositor
@@ -191,12 +182,12 @@ pub(super) fn finish_after_release(
                                     .values()
                                     .find(|s| s.native == surface && s.live.strong_count() != 0)
                                     .map(|s| s.handle.window_id());
-                                let marker = target.and_then(|id| targets.hit(id, local));
-                                let near = near && target == Some(active.source.window_id());
-                                finish(active, marker, near, cx);
+                                let marker =
+                                    target.and_then(|id| targets.hit(active.drag, id, local));
+                                finish(active, marker, cx);
                             }
-                            Some(None) => finish(active, None, false, cx),
-                            None => finish(active, fallback, near, cx),
+                            Some(None) => finish(active, Some(Marker::Detach), cx),
+                            None => finish(active, fallback, cx),
                         }
                     }
                     true

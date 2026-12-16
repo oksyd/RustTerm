@@ -18,15 +18,11 @@ impl Workspace {
         &mut self,
         profile: Profile,
         launch: PveLaunch,
-        reconnect: Option<usize>,
-        split: Option<(usize, Axis)>,
+        slot: super::PaneSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if reconnect.is_some_and(|id| !self.panes.contains_key(&id)) {
-            return;
-        }
-        let id = reconnect.unwrap_or_else(|| self.id());
+        let id = slot.id;
         let refocus = self.reconnect_focus(id, window, cx);
         let view = cx.new(|cx| {
             PveView::new(
@@ -39,11 +35,7 @@ impl Workspace {
             )
         });
         self.install_pane(id, Pane::Pve(view), cx);
-        if reconnect.is_some() {
-            self.finish_reconnect(id, profile, refocus, window, cx);
-        } else {
-            self.place_pane(id, profile, split, window, cx);
-        }
+        self.mount_pane(slot, profile, refocus, window, cx);
         self.refresh_pve_links(cx);
     }
     pub(super) fn open_pve_console(

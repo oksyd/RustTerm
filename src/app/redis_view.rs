@@ -417,6 +417,10 @@ impl RedisView {
         &self.focus
     }
 
+    pub(in crate::app) fn is_connecting(&self) -> bool {
+        matches!(self.state, ConnectionState::Connecting)
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(
             self.state,
@@ -605,8 +609,32 @@ impl RedisView {
         self.disconnect(cx);
     }
 
+    /// Replace the transport without losing the editor, filter, selected DB
+    /// or command input. Only an explicit submit may execute a draft.
+    pub(in crate::app) fn reconnect(
+        &mut self,
+        title: String,
+        launch: RedisLaunch,
+        cx: &mut Context<Self>,
+    ) {
+        self.disconnect(cx);
+        self.title = title;
+        self.ssh_route = launch
+            .ssh
+            .as_ref()
+            .map(|ssh| format!("{}:{}", ssh.host, ssh.port));
+        self.config = launch.config;
+        self.config.database = self.database;
+        self.manual_disconnect = false;
+        self.retryable_failure = true;
+        self.state = ConnectionState::Connecting;
+        self.error = None;
+        self.connect(launch.secret, launch.sentinel_secret, launch.ssh, cx);
+        cx.notify();
+    }
+
     pub fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
-        if self.editor.is_some() {
+        if self.is_running() && self.editor.is_some() {
             self.error =
                 Some(i18n_key::REDIS_SAVE_OR_CANCEL_THE_CURRENT_EDIT_BEFORE_NAVIGATING.into());
             cx.notify();

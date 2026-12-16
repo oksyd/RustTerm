@@ -261,9 +261,7 @@ impl SftpClient {
         policy: SftpConflictPolicy,
     ) -> Result<SftpTransfer, SftpError> {
         validate_target(&remote)?;
-        let plan = Arc::new(workflows::TransferPlan::new(
-            local, remote, true, policy, &self.0,
-        ));
+        let plan = Arc::new(workflows::TransferPlan::new(local, remote, true, policy));
         self.start_transfer(PathBuf::new(), String::new(), false, Some(plan))
     }
     pub fn download_tree(
@@ -274,9 +272,7 @@ impl SftpClient {
     ) -> Result<SftpTransfer, SftpError> {
         validate_path(&remote)?;
         validate_local_target(&local)?;
-        let plan = Arc::new(workflows::TransferPlan::new(
-            local, remote, false, policy, &self.0,
-        ));
+        let plan = Arc::new(workflows::TransferPlan::new(local, remote, false, policy));
         self.start_transfer(PathBuf::new(), String::new(), false, Some(plan))
     }
     pub(super) fn new(stop: CancellationToken) -> (Self, mpsc::Receiver<OpenRequest>) {
@@ -435,7 +431,7 @@ impl SftpClient {
                 let result = async {
                     let mut connection = Connection::open(&inner, &state.cancel).await?;
                     let result = if let Some(plan) = &plan {
-                        plan.run(&connection.raw, &inner.stop, &state).await
+                        plan.run(&connection.raw, &inner, &state).await
                     } else if upload {
                         upload_file(&connection.raw, &inner.stop, &state, local, &remote)
                             .await
@@ -1949,17 +1945,11 @@ mod tests {
         std::fs::create_dir(&original).unwrap();
         std::fs::write(original.join("normal.txt"), b"original").unwrap();
         let download = |local, remote| {
-            workflows::TransferPlan::new(
-                local,
-                remote,
-                false,
-                SftpConflictPolicy::Rename,
-                &client.0,
-            )
+            workflows::TransferPlan::new(local, remote, false, SftpConflictPolicy::Rename)
         };
         raw.init().await.unwrap();
         let outcome = download(original.clone(), "/logs".into())
-            .run(&raw, &client.0.stop, &running_transfer())
+            .run(&raw, &client.0, &running_transfer())
             .await
             .unwrap();
         assert_eq!(outcome.counts(), (1, 0));
@@ -1984,12 +1974,52 @@ mod tests {
                 local_transfer_path(parent, name).unwrap(),
                 entry.path.clone(),
             )
-            .run(&raw, &client.0.stop, &running_transfer())
+            .run(&raw, &client.0, &running_transfer())
             .await
             .unwrap();
             assert_eq!(outcome.counts(), (1, 0));
             assert_eq!(std::fs::read(actual.join(relative)).unwrap(), bytes);
         }
+        raw.close_session().unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abandoned_resumed_upload_cleans_up_on_the_transport_that_last_ran_it() {
+        let remote = Arc::new(MemoryRemote::default());
+        let (stream, server_stream) = tokio::io::duplex(8192);
+        let server = tokio::spawn(russh_sftp::server::run(
+            server_stream,
+            TestSftp {
+                remote: remote.clone(),
+                listed: false,
+            },
+        ));
+        let raw = RawSftpSession::new(stream);
+        raw.init().await.unwrap();
+        let (first, _old) = SftpClient::new(CancellationToken::new());
+        let (second, mut requests) = SftpClient::new(CancellationToken::new());
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("data");
+        std::fs::write(&source, vec![42; CHUNK * 2]).unwrap();
+        let plan =
+            workflows::TransferPlan::new(source, "/data".into(), true, SftpConflictPolicy::Rename);
+        for client in [&first, &second] {
+            *remote.fail_write_offset.lock().unwrap() = Some(CHUNK as u64);
+            assert!(
+                plan.run(&raw, &client.0, &running_transfer())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(plan.cleanup_paths().len(), 1);
+            first.0.stop.cancel();
+        }
+        drop(plan);
+        let cleanup = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .expect("the latest SFTP transport should receive a cleanup request")
+            .unwrap();
+        let _ = cleanup.reply.send(Err(SftpError::Disconnected));
         raw.close_session().unwrap();
         server.await.unwrap();
     }
@@ -2020,10 +2050,9 @@ mod tests {
                 "/target".into(),
                 true,
                 SftpConflictPolicy::Rename,
-                &client.0,
             );
             assert!(
-                plan.run(&raw, &client.0.stop, &running_transfer())
+                plan.run(&raw, &client.0, &running_transfer())
                     .await
                     .is_err()
             );
@@ -2034,7 +2063,7 @@ mod tests {
                     .unwrap()
                     .contains_key("/target/nested/data.bin")
             );
-            plan.run(&raw, &client.0.stop, &running_transfer())
+            plan.run(&raw, &client.0, &running_transfer())
                 .await
                 .unwrap();
             assert_eq!(
@@ -2047,12 +2076,11 @@ mod tests {
                 "/target".into(),
                 false,
                 SftpConflictPolicy::Rename,
-                &client.0,
             );
             *remote.fail_read_offset.lock().unwrap() = Some(CHUNK as u64);
             assert!(
                 download
-                    .run(&raw, &client.0.stop, &running_transfer())
+                    .run(&raw, &client.0, &running_transfer())
                     .await
                     .is_err()
             );
@@ -2067,7 +2095,7 @@ mod tests {
                 .push(1);
             assert!(
                 download
-                    .run(&raw, &client.0.stop, &running_transfer())
+                    .run(&raw, &client.0, &running_transfer())
                     .await
                     .is_err()
             );
@@ -2079,7 +2107,7 @@ mod tests {
                 .unwrap()
                 .pop();
             download
-                .run(&raw, &client.0.stop, &running_transfer())
+                .run(&raw, &client.0, &running_transfer())
                 .await
                 .unwrap();
             assert_eq!(
@@ -2091,10 +2119,9 @@ mod tests {
                 "/target".into(),
                 false,
                 SftpConflictPolicy::Rename,
-                &client.0,
             );
             rename
-                .run(&raw, &client.0.stop, &running_transfer())
+                .run(&raw, &client.0, &running_transfer())
                 .await
                 .unwrap();
             assert_eq!(
@@ -2107,19 +2134,18 @@ mod tests {
                 "/target".into(),
                 true,
                 SftpConflictPolicy::Skip,
-                &client.0,
             );
             *remote.fail_write_offset.lock().unwrap() = Some(0);
             assert!(
                 partial
-                    .run(&raw, &client.0.stop, &running_transfer())
+                    .run(&raw, &client.0, &running_transfer())
                     .await
                     .is_err()
             );
             for _ in 0..2 {
                 assert_eq!(
                     partial
-                        .run(&raw, &client.0.stop, &running_transfer())
+                        .run(&raw, &client.0, &running_transfer())
                         .await
                         .unwrap(),
                     SftpTransferOutcome::Transferred {
@@ -2136,11 +2162,10 @@ mod tests {
                     "/target/nested/more.TAR.GZ".into(),
                     upload,
                     SftpConflictPolicy::Rename,
-                    &client.0,
                 );
                 let state = running_transfer();
                 assert_eq!(
-                    copy.run(&raw, &client.0.stop, &state).await.unwrap(),
+                    copy.run(&raw, &client.0, &state).await.unwrap(),
                     SftpTransferOutcome::Transferred {
                         name: "more (1).TAR.GZ".into(),
                         files: 1,
@@ -2169,14 +2194,10 @@ mod tests {
                 "/target".into(),
                 false,
                 SftpConflictPolicy::Skip,
-                &client.0,
             );
             let state = running_transfer();
             assert_eq!(
-                mixed_download
-                    .run(&raw, &client.0.stop, &state)
-                    .await
-                    .unwrap(),
+                mixed_download.run(&raw, &client.0, &state).await.unwrap(),
                 SftpTransferOutcome::Transferred {
                     name: "download".into(),
                     files: 1,

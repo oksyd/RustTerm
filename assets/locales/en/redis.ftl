@@ -12,7 +12,6 @@ redis-additional-redis-nodes = Additional Redis nodes
 
 redis-additional-seed-nodes-host-port-separated-by-commas = Additional seed nodes: host:port, separated by commas.
 
-redis-all-connections-and-transfers-will-close-unsaved-data-edits-will = All connections and transfers will close, unsaved data edits will be discarded, and settings will be saved. Submitted operations cannot be undone.
 
 redis-authentication-is-skipped-only-when-both-username-and-password-are = Authentication is skipped only when both username and password are blank. A named ACL user is authenticated even with an empty password. TLS can be enabled in connection settings.
 

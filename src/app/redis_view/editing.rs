@@ -659,3 +659,71 @@ fn score(text: &str) -> Result<Vec<u8>, &'static str> {
     }
     Ok(text.as_bytes().to_vec())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn reconnect_keeps_the_editor_filter_database_and_unsubmitted_command(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().join("config"))).unwrap();
+        // No server is needed to exercise replacing a failed connection.
+        let launch = || RedisLaunch {
+            config: RedisConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                ..Default::default()
+            },
+            secret: None,
+            sentinel_secret: None,
+            ssh: None,
+        };
+        let (view, cx) = app.add_window_view(|window, cx| {
+            RedisView::new(
+                1,
+                "Cache".into(),
+                launch(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.restore_position(
+                &rustterm::config::PanePosition {
+                    database: Some(7),
+                    key_pattern: Some("demo:*".into()),
+                    ..Default::default()
+                },
+                cx,
+            );
+            view.command_input
+                .update(cx, |input, cx| input.set_value("GET demo:key", cx));
+            view.edit(
+                EditAction::Create(DataKind::String),
+                "demo:key",
+                "draft",
+                "",
+                window,
+                cx,
+            );
+            view.disconnect(cx);
+            view.reconnect("Cache".into(), launch(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.database, 7);
+            assert_eq!(view.database_input.read(cx).value(), "7");
+            assert_eq!(view.filter_input.read(cx).value(), "demo:*");
+            assert_eq!(view.command_input.read(cx).value(), "GET demo:key");
+            assert!(view.command_history.is_empty());
+            let editor = view.editor.as_ref().expect("retain unsaved changes");
+            assert_eq!(editor.name.read(cx).value(), "demo:key");
+            assert_eq!(editor.value.read(cx).value(), "draft");
+            assert!(!editor.value.read(cx).is_read_only());
+        });
+    }
+}

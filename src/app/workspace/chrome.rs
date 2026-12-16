@@ -26,7 +26,7 @@ fn pane_icon(pane: Option<&Pane>, cx: &App) -> Icon {
         Some(Pane::Database(view)) => Icon::for_sql_engine(view.read(cx).engine()),
         Some(Pane::Rdp(_)) => Icon::Desktop,
         Some(Pane::Terminal(view)) if view.read(cx).is_container() => Icon::Container,
-        Some(Pane::Terminal(_)) | None => Icon::Terminal,
+        Some(Pane::Pending(_) | Pane::Terminal(_)) | None => Icon::Terminal,
     }
 }
 
@@ -442,10 +442,7 @@ impl Workspace {
             .map(|button| native_window_control(button, WindowControlArea::Close))
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                let id = window.window_handle().window_id();
-                if id == this.main_window.window_id() {
-                    this.request_exit(window, cx);
-                } else if this.request_detached_close(id, window, cx) {
+                if this.request_window_close(window, cx) {
                     window.remove_window();
                 }
             })),
@@ -487,7 +484,10 @@ impl Workspace {
             .pane_profiles
             .get(&id)
             .map_or(fallback, |profile| &profile.name);
-        let suffix = self.session_names.suffix(id);
+        let (name, suffix) = match self.session_names.alias(id) {
+            Some(alias) => (alias, String::new()),
+            None => (name, self.session_names.suffix(id)),
+        };
         div()
             .min_w_0()
             .flex()
@@ -542,6 +542,42 @@ impl Workspace {
         label.into_any_element()
     }
 
+    /// Shell paths may change without a tab repaint. Query them only on hover.
+    pub(super) fn tab_tooltip(&self, id: usize, cx: &gpui::App) -> Option<String> {
+        let tab = self.all_tabs().find(|tab| tab.id == id)?;
+        let mut lines = Vec::new();
+        for pane in tab.layout.pane_ids() {
+            let mut line = self
+                .pane_display_name(pane)
+                .unwrap_or_else(|| tab.title.clone());
+            if let Some(profile) = self.pane_profiles.get(&pane) {
+                if let Some(original) = self.original_name_if_aliased(pane) {
+                    line.push_str(" · ");
+                    line.push_str(&original);
+                }
+                if self.pane_profiles.previous_target(pane) {
+                    line.push_str(" · ");
+                    line.push_str(&super::connection_kind::describe(&profile.connection));
+                }
+            }
+            if let Some(path) = self.session_directory(pane, cx) {
+                line.push_str(" · ");
+                line.push_str(&path);
+            }
+            lines.push(line);
+        }
+        let name = lines.join("\n");
+        Some(if lines.len() == 1 {
+            rustterm::trf!(i18n_key::WORKSPACE_WORKSPACE_NAME, name = name)
+        } else {
+            rustterm::trf!(
+                i18n_key::WORKSPACE_NAMED_PANE_COUNT,
+                name = name,
+                count = lines.len()
+            )
+        })
+    }
+
     pub(super) fn render_workspace_tab(
         &self,
         tab: &Tab,
@@ -563,34 +599,8 @@ impl Workspace {
                 .unwrap_or_else(|| pane_icon(leaves.first().and_then(|id| self.panes.get(id)), cx))
         };
         let title = self.workspace_tab_title(tab);
-        let full_title = leaves
-            .iter()
-            .map(|id| {
-                let name = self
-                    .pane_display_name(*id)
-                    .unwrap_or_else(|| tab.title.clone());
-                if self.pane_profiles.previous_target(*id)
-                    && let Some(opened) = self.pane_profiles.get(id)
-                {
-                    format!(
-                        "{name} · {}",
-                        super::connection_kind::describe(&opened.connection)
-                    )
-                } else {
-                    name
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" / ");
-        let tooltip = if leaves.len() == 1 {
-            rustterm::trf!(i18n_key::WORKSPACE_WORKSPACE_NAME, name = full_title)
-        } else {
-            rustterm::trf!(
-                i18n_key::WORKSPACE_NAMED_PANE_COUNT,
-                name = full_title,
-                count = leaves.len()
-            )
-        };
+        let owner = cx.weak_entity();
+        let fallback = title.clone();
         let element = div()
             .id(("tab", id))
             .group("workspace-tab")
@@ -628,7 +638,13 @@ impl Workspace {
                 ui::colors().muted
             }))
             .hover(|s| s.bg(rgb(ui::colors().hover)))
-            .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
+            .tooltip(move |_, cx| {
+                let text = owner
+                    .upgrade()
+                    .and_then(|owner| owner.read(cx).tab_tooltip(id, cx))
+                    .unwrap_or_else(|| fallback.clone());
+                cx.new(|_| ui::Tooltip(text)).into()
+            })
             .child(icon(glyph).when(
                 active && matches!(glyph, Icon::Terminal | Icon::Ssh | Icon::SplitHorizontal),
                 |icon| icon.text_color(rgb(ui::colors().accent)),
@@ -889,6 +905,7 @@ impl Workspace {
         let main = host == self.main_window.window_id();
         let menu = Menu::Tabs(host);
         let (tabs, selected) = self.window_tabs(host);
+        let selected_tab = tabs.get(selected).map(|tab| tab.id);
         let groups = if main {
             self.tab_groups()
         } else {
@@ -1014,7 +1031,7 @@ impl Workspace {
                     }),
             )
         });
-        tab_drag::strip(strip).into_any_element()
+        tab_drag::strip(strip, selected_tab, cx.weak_entity()).into_any_element()
     }
 }
 

@@ -3,7 +3,26 @@ use crate::app::Startup;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use rustterm::config::{AppConfig, AppPaths, ConfigLock, LocalConfig, Profile};
 
-pub(super) fn workspace(
+#[cfg(target_os = "linux")]
+pub(in crate::app) fn open_files(
+    owner: &Entity<Workspace>,
+    dir: &std::path::Path,
+    cx: &mut VisualTestContext,
+) -> (tokio::runtime::Runtime, Entity<super::FileTransferView>) {
+    let (server, config, [session]) = crate::app::test_ssh::with_output(dir, "Ready");
+    cx.simulate_resize(gpui::size(gpui::px(1480.), gpui::px(780.)));
+    let files = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(Profile::ssh("Files", config), Ok(session), slot, window, cx);
+        ws.open_session_tool(super::SessionTool::Files, window, cx);
+        ws.active_files(window).unwrap().clone()
+    });
+    cx.run_until_parked();
+    (server, files)
+}
+
+pub(in crate::app) fn workspace(
     app: &mut TestAppContext,
     config: AppConfig,
 ) -> (tempfile::TempDir, Entity<Workspace>, &mut VisualTestContext) {
@@ -16,6 +35,7 @@ pub(super) fn workspace(
             paths,
             lock,
             Startup {
+                workspace: Default::default(),
                 profile: Profile::local(
                     "Local",
                     LocalConfig {

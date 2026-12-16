@@ -1,5 +1,6 @@
 //! Connection launch and per-service credentials. Database SSH forwarding uses a
 //! snapshot of the selected SSH profile; it never reuses a terminal's PTY.
+use super::panes::PaneSlot;
 use super::persistence::profile_reference;
 use super::targets::TargetChange;
 use super::{CredentialState, Modal, NoticeSource, Reconnect, TunnelAuth, Workspace};
@@ -22,6 +23,38 @@ use rustterm::i18n::{Message, tr};
 use rustterm::session::{Session, SshOptions};
 use std::collections::HashMap;
 use std::time::Duration;
+
+#[derive(Clone, Copy)]
+enum LaunchMode {
+    Interactive(Option<Reconnect>),
+    AutomaticRetry,
+}
+
+pub(super) struct Login {
+    pub(super) secret: Secret,
+    pub(super) secondary: Option<Secret>,
+    pub(super) tunnel: Option<(Profile, Secret)>,
+}
+
+impl Login {
+    pub(super) fn ready_for(&self, profile: &Profile) -> bool {
+        let ready =
+            |target, secret: &Secret| !needs_password(target) || !secret.expose().is_empty();
+        ready(profile, &self.secret)
+            && self
+                .tunnel
+                .as_ref()
+                .is_none_or(|(route, value)| ready(route, value))
+    }
+
+    pub(super) fn empty() -> Self {
+        Self {
+            secret: Secret::new(String::new()),
+            secondary: None,
+            tunnel: None,
+        }
+    }
+}
 
 use rustterm::config::credentials::CredentialError;
 
@@ -181,8 +214,7 @@ impl Workspace {
         &mut self,
         profile: Profile,
         id: usize,
-        secret: Secret,
-        tunnel: Option<(Profile, Secret)>,
+        login: Login,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -195,75 +227,134 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let ssh = tunnel
-            .map(|(profile, secret)| {
-                let Connection::Ssh(config) = profile.connection else {
-                    return Err(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE);
-                };
-                Ok(SshOptions::from_config(
-                    &config,
-                    &secret,
-                    self.path.join("known_hosts.toml"),
-                ))
-            })
-            .transpose();
-        let ssh = match ssh {
-            Ok(ssh) => ssh,
-            Err(error) => {
-                self.recovery.pause_reconnect(id, error.into());
+        let slot = self.reserve_pane(Some(id), None);
+        self.launch_connection(profile, slot, login, LaunchMode::AutomaticRetry, window, cx);
+    }
+
+    pub(super) fn launch_restored(
+        &mut self,
+        profile: Profile,
+        id: usize,
+        login: Login,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slot = self.reserve_pane(Some(id), None);
+        self.launch_connection(
+            profile,
+            slot,
+            login,
+            LaunchMode::Interactive(None),
+            window,
+            cx,
+        );
+    }
+
+    fn launch_connection(
+        &mut self,
+        profile: Profile,
+        slot: PaneSlot,
+        login: Login,
+        mode: LaunchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Reject a late response before creating a challenge channel, PTY or transport.
+        if let Some(target) = slot.target()
+            && !self.panes.contains_key(&target)
+        {
+            if target != slot.id {
+                self.notices.report(
+                    NoticeSource::Workspace,
+                    i18n_key::WORKSPACE_THE_TARGET_PANE_WAS_CLOSED_CHOOSE_A_DESTINATION_AND_CONNECT
+                        .into(),
+                );
+                cx.notify();
+            }
+            return;
+        }
+        let Login {
+            secret: value,
+            secondary,
+            tunnel,
+        } = login;
+        self.end_authentication(slot.id, window, cx);
+        let authentication = (matches!(mode, LaunchMode::Interactive(_))
+            && (tunnel.is_some()
+                || matches!(profile.connection, Connection::Ssh(_) | Connection::Pve(_))))
+        .then(|| self.start_authentication(slot.id, cx));
+        let ssh = if let Some((route, secret)) = tunnel {
+            let Connection::Ssh(config) = &route.connection else {
+                self.session_auth.remove(&slot.id);
+                self.notices.report(
+                    NoticeSource::Profile(profile.id),
+                    i18n_key::CONNECTIONS_INVALID_SSH_ROUTE.into(),
+                );
                 cx.notify();
                 return;
-            }
+            };
+            let mut options =
+                SshOptions::from_config(config, &secret, self.path.join("known_hosts.toml"));
+            options.authentication = authentication.clone();
+            Some(options)
+        } else {
+            None
         };
         match &profile.connection {
             Connection::Ssh(config) => {
-                // Automatic recovery never opens an interactive authentication prompt.
-                let mut options =
-                    SshOptions::from_config(config, &secret, self.path.join("known_hosts.toml"));
-                options.forwarding_registry = Some((self.ports.registry.clone(), profile.id));
+                let options = self.ssh_options(config, &value, profile.id, mode, authentication);
                 let session =
                     Session::spawn_ssh(options, 80, 24, self.config.settings.history_lines);
-                self.add_session(profile, session, Some(id), None, window, cx);
+                self.add_session(profile, session, slot, window, cx);
             }
             Connection::Elasticsearch(config) => {
                 let launch = ElasticsearchLaunch {
                     config: config.clone(),
-                    secret,
+                    secret: value,
                     ssh,
                 };
-                self.add_elasticsearch(profile, launch, Some(id), None, window, cx);
+                self.add_elasticsearch(profile, launch, slot, window, cx);
             }
             Connection::Pve(config) => {
                 let launch = PveLaunch {
-                    interactive: false,
+                    authentication,
                     config: config.clone(),
-                    secret,
+                    secret: value,
                     ssh,
                 };
-                self.add_pve(profile, launch, Some(id), None, window, cx);
+                self.add_pve(profile, launch, slot, window, cx);
             }
             Connection::Redis(config) => {
                 let launch = RedisLaunch {
                     config: config.clone(),
-                    secret: (!secret.expose().is_empty()).then_some(secret),
-                    sentinel_secret: None,
+                    secret: (!value.expose().is_empty()).then_some(value),
+                    sentinel_secret: secondary.filter(|secret| !secret.expose().is_empty()),
                     ssh,
                 };
-                self.add_redis(profile, launch, Some(id), None, window, cx);
+                self.add_redis(profile, launch, slot, window, cx);
             }
             Connection::Rdp(config) => {
-                let reconnect = self.panes.get(&id).and_then(|pane| match pane {
-                    crate::app::pane::Pane::Rdp(view) => view.read(cx).reconnect_ticket(config),
-                    _ => None,
-                });
                 let launch = RdpLaunch {
-                    reconnect,
+                    reconnect: match mode {
+                        LaunchMode::AutomaticRetry => {
+                            self.panes.get(&slot.id).and_then(|pane| match pane {
+                                crate::app::pane::Pane::Rdp(view) => {
+                                    view.read(cx).reconnect_ticket(config)
+                                }
+                                _ => None,
+                            })
+                        }
+                        LaunchMode::Interactive(_) => None,
+                    },
                     view: self.config.rdp_views.get(&profile.id).copied(),
                     ssh,
                     config: (**config).clone(),
-                    secret: secret.into(),
+                    secret: rustterm::rdp::RdpSecrets {
+                        desktop: value,
+                        gateway: secondary,
+                    },
                 };
-                self.add_rdp(profile, launch, Some(id), None, window, cx);
+                self.add_rdp(profile, launch, slot, window, cx);
             }
             Connection::Mysql(_)
             | Connection::Postgres(_)
@@ -271,13 +362,29 @@ impl Workspace {
             | Connection::Sqlite(_) => {
                 let launch = DatabaseLaunch {
                     config: profile.connection.database().unwrap(),
-                    secret,
+                    secret: value,
                     ssh,
                 };
-                self.add_database(profile, launch, Some(id), None, window, cx);
+                self.add_database(profile, launch, slot, window, cx);
             }
-            Connection::Telnet(_) => self.open_profile(profile, Some(id), window, cx),
-            Connection::Local(_) => (),
+            Connection::Telnet(config) => {
+                let session = Session::spawn_telnet_with_ssh(
+                    rustterm::session::TelnetOptions {
+                        host: config.host.clone(),
+                        port: config.port,
+                        timeout_secs: config.timeout_secs,
+                    },
+                    ssh,
+                    80,
+                    24,
+                    self.config.settings.history_lines,
+                );
+                self.add_session(profile, session, slot, window, cx);
+            }
+            Connection::Local(local) => {
+                let session = self.local_session(local);
+                self.add_session(profile, session, slot, window, cx);
+            }
         }
     }
 
@@ -374,7 +481,11 @@ impl Workspace {
             return;
         }
         let reconnect = retry.map(Reconnect::pane);
-        self.interrupt_restore_for_open(reconnect.or(split.map(|(id, _)| id)), window, cx);
+        if let Some(id) = reconnect
+            && matches!(self.panes.get(&id), Some(crate::app::pane::Pane::Pending(view)) if view.read(cx).scheduled())
+        {
+            return;
+        }
         if self.panes.len() >= 64 && reconnect.is_none() {
             self.notices.report(
                 NoticeSource::Workspace,
@@ -383,50 +494,16 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Connection::Local(local) = &profile.connection {
-            let session = self.local_session(local);
-            self.add_session(profile, session, reconnect, split, window, cx);
-            return;
-        }
-        if matches!(profile.connection, Connection::Sqlite(_)) {
-            let launch = DatabaseLaunch {
-                config: profile.connection.database().unwrap(),
-                secret: Secret::new(String::new()),
-                ssh: None,
-            };
-            self.add_database(profile, launch, reconnect, split, window, cx);
-            return;
-        }
-        if let Connection::Telnet(config) = &profile.connection
-            && config.ssh_profile.is_none()
-        {
-            let session = Session::spawn_telnet(
-                rustterm::session::TelnetOptions {
-                    host: config.host.clone(),
-                    port: config.port,
-                    timeout_secs: config.timeout_secs,
-                },
-                80,
-                24,
-                self.config.settings.history_lines,
+        if no_login_form(&profile.connection) {
+            let slot = self.reserve_pane(reconnect, split);
+            self.launch_connection(
+                profile,
+                slot,
+                Login::empty(),
+                LaunchMode::Interactive(retry),
+                window,
+                cx,
             );
-            self.add_session(profile, session, reconnect, split, window, cx);
-            return;
-        }
-        if let Connection::Ssh(config) = &profile.connection
-            && matches!(
-                config.auth,
-                AuthMethod::Agent { .. } | AuthMethod::KeyboardInteractive
-            )
-        {
-            let options = self.interactive_ssh_options(
-                config,
-                &Secret::new(String::new()),
-                profile.id,
-                retry,
-            );
-            let session = Session::spawn_ssh(options, 80, 24, self.config.settings.history_lines);
-            self.add_session(profile, session, reconnect, split, window, cx);
             return;
         }
         let tunnel = match profile.connection.ssh_profile() {
@@ -627,6 +704,38 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Reusing a form and submitting it must agree on its destination.
+    pub(super) fn stale_login(&self, modal: &Modal, cx: &App) -> Option<&'static str> {
+        let Modal::Auth {
+            profile,
+            saved_target,
+            tunnel,
+            reconnect,
+            split,
+            ..
+        } = modal
+        else {
+            return None;
+        };
+        let saved = |id| self.config.profiles.iter().find(|item| item.id == id);
+        if let Some(target) = saved_target
+            && let Some(change) = TargetChange::check(target, saved(profile.id))
+        {
+            return Some(change.message());
+        }
+        if let Some(tunnel) = tunnel
+            && TargetChange::check(&tunnel.profile.connection, saved(tunnel.profile.id)).is_some()
+        {
+            return Some(TargetChange::Edited.message());
+        }
+        if reconnect.is_some_and(|retry| !self.reconnect_is_current(retry, profile, cx)) {
+            return Some(i18n_key::TERMINAL_RETRY_SESSION_CHANGED);
+        }
+        split
+            .is_some_and(|(id, _)| !self.panes.contains_key(&id))
+            .then_some(i18n_key::WORKSPACE_THE_TARGET_PANE_WAS_CLOSED_OR_IS_TOO_SMALL_THE)
+    }
+
     pub(super) fn authenticate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing
             || self.modal_saving
@@ -636,50 +745,23 @@ impl Workspace {
         {
             return;
         }
+        if let Some(modal @ Modal::Auth { profile, .. }) = self.modal_in(window)
+            && let Some(reason) = self.stale_login(modal, cx)
+        {
+            self.notices
+                .report(NoticeSource::Profile(profile.id), reason.into());
+            self.cancel_reconnect_for_modal(window, cx);
+            self.dismiss_window_modal(window, cx);
+            self.restore_popup_focus(window, cx);
+            cx.notify();
+            return;
+        }
         if let Some(input) = self.ui_for(window).dialog.missing_auth_input(cx) {
             input.update(cx, |input, cx| {
                 input.set_validation_error(i18n_key::WORKSPACE_AUTH_REQUIRED.into(), cx);
                 input.focus(window);
             });
             return;
-        }
-        if let Some(Modal::Auth {
-            profile,
-            saved_target,
-            tunnel,
-            reconnect,
-            split,
-            ..
-        }) = &self.ui_for(window).dialog.modal
-        {
-            let saved = |id| self.config.profiles.iter().find(|item| item.id == id);
-            let change = saved_target
-                .as_deref()
-                .and_then(|target| TargetChange::check(target, saved(profile.id)))
-                .or_else(|| {
-                    let ssh = &tunnel.as_ref()?.profile;
-                    TargetChange::check(&ssh.connection, saved(ssh.id))
-                        .map(|_| TargetChange::Edited)
-                });
-            let stale = if let Some(change) = change {
-                Some(change.message())
-            } else if reconnect.is_some_and(|retry| !self.reconnect_is_current(retry, profile, cx))
-            {
-                Some(i18n_key::TERMINAL_RETRY_SESSION_CHANGED)
-            } else {
-                split
-                    .is_some_and(|(id, _)| !self.panes.contains_key(&id))
-                    .then_some(i18n_key::WORKSPACE_THE_TARGET_PANE_WAS_CLOSED_OR_IS_TOO_SMALL_THE)
-            };
-            if let Some(reason) = stale {
-                self.notices
-                    .report(NoticeSource::Profile(profile.id), reason.into());
-                self.cancel_reconnect_for_modal(window, cx);
-                self.dismiss_window_modal(window, cx);
-                self.restore_popup_focus(window, cx);
-                cx.notify();
-                return;
-            }
         }
         let Some(Modal::Auth {
             profile,
@@ -696,125 +778,37 @@ impl Workspace {
         };
         let profile = *profile;
         let reconnect = retry.map(Reconnect::pane);
-        let value = Secret::new(secret.read(cx).value().to_owned());
-        secret.update(cx, |field, cx| field.clear(cx));
+        let value = take_secret(secret, cx);
         if remember && self.can_save_connection_credential(&profile) && !value.expose().is_empty() {
             self.remember_credential(&profile, Secret::new(value.expose().to_owned()), cx);
         }
-        let ssh = tunnel
-            .map(|tunnel| {
-                let secret = Secret::new(tunnel.secret.read(cx).value().to_owned());
-                tunnel.secret.update(cx, |field, cx| field.clear(cx));
-                if tunnel.remember && !secret.expose().is_empty() {
-                    self.remember_credential(
-                        &tunnel.profile,
-                        Secret::new(secret.expose().to_owned()),
-                        cx,
-                    );
-                }
-                let Connection::Ssh(config) = &tunnel.profile.connection else {
-                    return Err(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE);
-                };
-                let mut options =
-                    SshOptions::from_config(config, &secret, self.path.join("known_hosts.toml"));
-                options.authentication = Some(self.window_state.authentication.clone());
-                Ok(options)
-            })
-            .transpose();
-        let ssh = match ssh {
-            Ok(ssh) => ssh,
-            Err(error) => {
-                self.notices
-                    .report(NoticeSource::Profile(profile.id), error.into());
-                cx.notify();
-                return;
+        let slot = self.reserve_pane(reconnect, split);
+        let tunnel = tunnel.map(|tunnel| {
+            let secret = take_secret(tunnel.secret, cx);
+            if tunnel.remember && !secret.expose().is_empty() {
+                self.remember_credential(
+                    &tunnel.profile,
+                    Secret::new(secret.expose().to_owned()),
+                    cx,
+                );
             }
+            (tunnel.profile, secret)
+        });
+        let login = Login {
+            secret: value,
+            secondary: secondary_secret.map(|input| take_secret(input, cx)),
+            tunnel,
         };
         self.dismiss_window_modal(window, cx);
         self.ui_for_mut(window).forget_focus();
-        match &profile.connection {
-            Connection::Ssh(config) => {
-                let options = self.interactive_ssh_options(config, &value, profile.id, retry);
-                let session =
-                    Session::spawn_ssh(options, 80, 24, self.config.settings.history_lines);
-                self.add_session(profile, session, reconnect, split, window, cx);
-            }
-            Connection::Elasticsearch(config) => {
-                let launch = ElasticsearchLaunch {
-                    config: config.clone(),
-                    secret: value,
-                    ssh,
-                };
-                self.add_elasticsearch(profile, launch, reconnect, split, window, cx);
-            }
-            Connection::Pve(config) => {
-                let launch = PveLaunch {
-                    interactive: true,
-                    config: config.clone(),
-                    secret: value,
-                    ssh,
-                };
-                self.add_pve(profile, launch, reconnect, split, window, cx);
-            }
-            Connection::Redis(config) => {
-                let launch = RedisLaunch {
-                    config: config.clone(),
-                    secret: (!value.expose().is_empty()).then_some(value),
-                    sentinel_secret: secondary_secret.and_then(|input| {
-                        let secret = Secret::new(input.read(cx).value().to_owned());
-                        input.update(cx, |input, cx| input.clear(cx));
-                        (!secret.expose().is_empty()).then_some(secret)
-                    }),
-                    ssh,
-                };
-                self.add_redis(profile, launch, reconnect, split, window, cx);
-            }
-            Connection::Rdp(config) => {
-                let launch = RdpLaunch {
-                    reconnect: None,
-                    view: self.config.rdp_views.get(&profile.id).copied(),
-                    ssh,
-                    config: (**config).clone(),
-                    secret: rustterm::rdp::RdpSecrets {
-                        desktop: value,
-                        gateway: secondary_secret.map(|field| {
-                            let password = Secret::new(field.read(cx).value().to_owned());
-                            field.update(cx, |input, cx| input.clear(cx));
-                            password
-                        }),
-                    },
-                };
-                self.add_rdp(profile, launch, reconnect, split, window, cx);
-            }
-            Connection::Mysql(_)
-            | Connection::Postgres(_)
-            | Connection::ClickHouse(_)
-            | Connection::Sqlite(_) => {
-                let launch = DatabaseLaunch {
-                    config: profile.connection.database().unwrap(),
-                    secret: value,
-                    ssh,
-                };
-                self.add_database(profile, launch, reconnect, split, window, cx);
-            }
-            Connection::Telnet(config) => {
-                let session = Session::spawn_telnet_with_ssh(
-                    rustterm::session::TelnetOptions {
-                        host: config.host.clone(),
-                        port: config.port,
-                        timeout_secs: config.timeout_secs,
-                    },
-                    ssh,
-                    80,
-                    24,
-                    self.config.settings.history_lines,
-                );
-                self.add_session(profile, session, reconnect, split, window, cx);
-            }
-            Connection::Local(_) => {
-                self.open_profile(profile, reconnect, window, cx);
-            }
-        }
+        self.launch_connection(
+            profile,
+            slot,
+            login,
+            LaunchMode::Interactive(retry),
+            window,
+            cx,
+        );
         self.restore_focus(window, cx);
     }
 
@@ -893,19 +887,23 @@ impl Workspace {
         }
     }
 
-    fn interactive_ssh_options(
+    fn ssh_options(
         &self,
         config: &SshConfig,
         secret: &Secret,
         profile: Uuid,
-        retry: Option<Reconnect>,
+        mode: LaunchMode,
+        authentication: Option<crate::app::auth_prompt::ChallengeSender>,
     ) -> SshOptions {
         let mut options =
             SshOptions::from_config(config, secret, self.path.join("known_hosts.toml"));
-        if matches!(retry, Some(Reconnect::PlainShell { .. })) {
+        if matches!(
+            mode,
+            LaunchMode::Interactive(Some(Reconnect::PlainShell { .. }))
+        ) {
             options.shell_integration = false;
         }
-        options.authentication = Some(self.window_state.authentication.clone());
+        options.authentication = authentication;
         options.forwarding_registry = Some((self.ports.registry.clone(), profile));
         options
     }
@@ -1054,7 +1052,30 @@ pub(super) fn needs_password(profile: &Profile) -> bool {
         || matches!(&profile.connection, Connection::Elasticsearch(config) if config.auth != rustterm::config::ElasticsearchAuth::None)
 }
 
-fn can_connect_with_saved_credentials(profile: &Profile, tunnel: Option<&Profile>) -> bool {
+fn take_secret(input: Entity<TextInput>, cx: &mut App) -> Secret {
+    input.update(cx, |field, cx| {
+        let secret = Secret::new(field.value().to_owned());
+        field.clear(cx);
+        secret
+    })
+}
+
+pub(super) fn no_login_form(connection: &Connection) -> bool {
+    match connection {
+        Connection::Local(_) | Connection::Sqlite(_) => true,
+        Connection::Telnet(config) => config.ssh_profile.is_none(),
+        Connection::Ssh(config) => matches!(
+            config.auth,
+            AuthMethod::Agent { .. } | AuthMethod::KeyboardInteractive
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn can_connect_with_saved_credentials(
+    profile: &Profile,
+    tunnel: Option<&Profile>,
+) -> bool {
     (profile_reference(profile).is_some() || matches!(&profile.connection,Connection::Rdp(config) if !config.requires_password()) || matches!(profile.connection, Connection::Telnet(_)) || matches!(&profile.connection, Connection::Elasticsearch(config) if config.auth == rustterm::config::ElasticsearchAuth::None))
         // Sentinel has a separate, session-only password that the user may need
         // to supply even when the Redis data-node password is saved.
@@ -1688,6 +1709,46 @@ mod tests {
             &database,
             Some(&tunnel)
         ));
+    }
+
+    #[gpui::test]
+    fn a_late_login_cannot_open_a_transport_for_a_closed_pane(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            let closed = ws.focused;
+            ws.remove_hosted_panes(&[closed], window, cx);
+            assert!(!ws.panes.contains_key(&closed));
+            let profile = Profile::ssh(
+                "Closed",
+                SshConfig {
+                    auth: AuthMethod::KeyboardInteractive,
+                    ..Default::default()
+                },
+            );
+            ws.launch_restored(profile, closed, Login::empty(), window, cx);
+            assert!(!ws.session_auth.contains_key(&closed));
+            assert!(!ws.panes.contains_key(&closed));
+        });
+    }
+
+    #[test]
+    fn restoring_and_retrying_both_require_the_tunnels_saved_password() {
+        let database = Profile::postgres("database", SqlConfig::postgres());
+        let tunnel = Profile::ssh(
+            "gateway",
+            SshConfig {
+                auth: AuthMethod::Password {
+                    credential: Some(CredentialRef::new()),
+                },
+                ..Default::default()
+            },
+        );
+        let login = |password: &str| Login {
+            tunnel: Some((tunnel.clone(), Secret::new(password.into()))),
+            ..Login::empty()
+        };
+        assert!(!login("").ready_for(&database));
+        assert!(login("example").ready_for(&database));
     }
 
     #[test]

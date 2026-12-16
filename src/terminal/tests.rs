@@ -1111,6 +1111,28 @@ fn search_starts_in_the_viewport_and_distinguishes_the_current_match() {
 }
 
 #[test]
+fn navigating_into_another_run_starts_at_the_boundary_and_rejects_stale_queries() {
+    let mut terminal = Terminal::new(12, 3, 100);
+    for _ in 0..8 {
+        terminal.feed(b"hit\r\n");
+    }
+    terminal.scroll_to(3);
+    let id = terminal.start_search("hit".into(), true);
+    assert_eq!(finish_search(&mut terminal).matches, 8);
+    assert!(terminal.select_search_match(id, 7));
+    assert_eq!(terminal.snapshot().search.current, Some(7));
+    assert!(terminal.select_search_match(id, 0));
+    assert_eq!(terminal.snapshot().search.current, Some(0));
+    let offset = terminal.snapshot().display_offset;
+    assert!(!terminal.select_search_match(id, 8));
+    terminal.start_search("hi".into(), true);
+    assert_eq!(finish_search(&mut terminal).matches, 8);
+    assert!(!terminal.select_search_match(id, 7));
+    assert_eq!(terminal.snapshot().search.current, None);
+    assert_eq!(terminal.snapshot().display_offset, offset);
+}
+
+#[test]
 fn search_navigation_wraps_when_no_match_is_visible() {
     let mut terminal = Terminal::new(12, 3, 100);
     terminal.feed(b"needle old\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\nneedle new");

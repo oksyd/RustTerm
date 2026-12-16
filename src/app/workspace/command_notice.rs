@@ -32,7 +32,10 @@ impl Workspace {
         }
         panes
             .iter()
-            .any(|id| self.panes.get(id).is_some_and(|pane| pane.has_unread(cx)))
+            .any(|id| {
+                self.awaiting_verification(*id, cx)
+                    || self.panes.get(id).is_some_and(|pane| pane.has_unread(cx))
+            })
             .then(|| ui::colors().accent)
     }
 

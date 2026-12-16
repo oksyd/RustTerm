@@ -94,6 +94,7 @@ fn pin_menu_matches_the_target_and_groups_never_offer_individual_pin_actions() {
         let menu = TabMenu {
             target: Target::Tab(10),
             new_session: false,
+            alias_pane: None,
             pinned,
         };
         assert_eq!(menu.items()[0].action, MenuAction::SetTabPinned(!pinned));
@@ -202,6 +203,7 @@ fn unsupported_sessions_omit_new_session_and_tab_close_has_no_pane_shortcut() {
         let menu = TabMenu {
             target,
             new_session: false,
+            alias_pane: None,
             pinned: false,
         };
         assert!(
@@ -218,4 +220,77 @@ fn unsupported_sessions_omit_new_session_and_tab_close_has_no_pane_shortcut() {
         assert_eq!(menu.items()[0].action, MenuAction::NewTabSession);
         assert!(menu.items().len() <= 5);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_session_alias_survives_reconnect_and_can_be_cleared_without_editing_the_profile(
+    app: &mut gpui::TestAppContext,
+) {
+    use crate::app::workspace::test_support;
+    let (dir, owner, cx) = test_support::workspace(app, Default::default());
+    let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
+    let profile = Profile::ssh("Build", config);
+    let open = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+        ws.open_tab_menu(ws.tabs[ws.active].id, Point::default(), window, cx);
+        let menu = ws.menu_in(window).unwrap();
+        let action = menu
+            .items()
+            .iter()
+            .find(|item| item.label == "workspace-session-alias")
+            .expect("SSH session alias")
+            .action;
+        ws.menu_action(action, window, cx);
+    };
+    let pane = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.profiles.push(profile.clone());
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(profile.clone(), Ok(first), slot, window, cx);
+        open(ws, window, cx);
+        slot.id
+    });
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        let input = ws
+            .ui_for(window)
+            .dialog
+            .initial_input(cx)
+            .expect("alias editor");
+        assert!(
+            input.read(cx).focus_handle().is_focused(window),
+            "input focus"
+        );
+    });
+    cx.simulate_input("日志");
+    owner.update_in(cx, |ws, window, cx| {
+        let input = ws.ui_for(window).dialog.initial_input(cx).unwrap();
+        assert_eq!(input.read(cx).value(), "日志");
+        assert!(ws.modal_submit_enabled(window, cx));
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert_eq!(ws.pane_display_name(pane).as_deref(), Some("日志"));
+        let slot = ws.reserve_pane(Some(pane), None);
+        ws.add_session(profile.clone(), Ok(second), slot, window, cx);
+        assert_eq!(ws.workspace_tab_title(&ws.tabs[ws.active]), "日志");
+        assert_eq!(ws.config.profiles.last().unwrap().name, "Build");
+        assert_eq!(ws.pane_profiles.get(&pane).unwrap().name, "Build");
+        open(ws, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Discard");
+    cx.simulate_keystrokes("escape");
+    owner.update_in(cx, |ws, window, cx| {
+        assert_eq!(ws.pane_display_name(pane).as_deref(), Some("日志"));
+        open(ws, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a backspace enter");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, _, _| {
+        assert_eq!(ws.pane_display_name(pane).as_deref(), Some("Build"))
+    });
 }

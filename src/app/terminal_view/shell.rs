@@ -171,11 +171,8 @@ impl TerminalView {
 
     fn sftp_directory(&self) -> Result<Option<&str>, &'static str> {
         let disconnected = i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED;
-        let session = self.runs.get(self.viewed_run).ok_or(disconnected)?;
-        if self.kind != super::TerminalKind::Ssh
-            || self.viewed_run + 1 != self.runs.len()
-            || session.sftp().is_none()
-        {
+        let session = self.runs.last().ok_or(disconnected)?;
+        if self.kind != super::TerminalKind::Ssh || session.sftp().is_none() {
             return Err(disconnected);
         }
         if !session.protection().allows_enhancements() {
@@ -198,6 +195,20 @@ impl TerminalView {
 
     pub fn set_sftp_follow(&mut self, enable: bool) {
         self.sftp_follow_override = Some(enable);
+    }
+
+    /// Label only the live SSH connection, never the run being read in history.
+    pub(in crate::app) fn live_ssh_directory(&self) -> Option<String> {
+        if self.kind != super::TerminalKind::Ssh {
+            return None;
+        }
+        let session = self.runs.last()?;
+        if !session.protection().allows_enhancements()
+            || session.state() != rustterm::session::SessionState::Connected
+        {
+            return None;
+        }
+        session.current_directory().filter(|s| !s.is_empty())
     }
 
     pub fn current_directory(&self) -> Option<String> {

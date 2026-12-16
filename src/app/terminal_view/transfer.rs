@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 pub(super) struct TransferFeedback {
     // The active connection can still be transferring while an older run is on screen.
     background: Option<(Uuid, ZmodemStatus)>,
+    highlight: Option<transfer::Highlight>,
     visible_success: Option<((Uuid, u64), Instant)>,
     last_download: Option<(Uuid, u64, DownloadLocation)>,
 }
@@ -92,14 +93,20 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.history_run() != Some(run)
-            && let Some(live) = self.runs.last()
-            && live.id() == run
-            && live.zmodem_status().is_some_and(|status| status.id == id)
-        {
-            self.choose_run(self.runs.len().saturating_sub(1), window, cx);
-            self.poll_transfer(window, cx);
+        if !self.runs.last().is_some_and(|live| {
+            live.id() == run && live.zmodem_status().is_some_and(|status| status.id == id)
+        }) {
+            return;
         }
+        if self.history_run() != Some(run) {
+            self.choose_run(self.runs.len().saturating_sub(1), window, cx);
+        }
+        self.poll_transfer(window, cx);
+        self.transfer_feedback.highlight = Some(transfer::Highlight::new(
+            Source::Zmodem { run, id },
+            cx,
+            |view| view.transfer_feedback.highlight = None,
+        ));
     }
 
     pub fn active_transfer_warning(&self) -> Option<&'static str> {
@@ -312,6 +319,11 @@ impl TerminalView {
             (String::new(), None)
         };
         let label = transfer_label(status);
+        let revealed = self
+            .transfer_feedback
+            .highlight
+            .as_ref()
+            .is_some_and(|mark| mark.source == Source::Zmodem { run: run_id, id });
         Some(
             div()
                 .debug_selector(|| "zmodem-bar".into())
@@ -322,7 +334,11 @@ impl TerminalView {
                 .items_center()
                 .gap(px(5.))
                 .px(px(8.))
-                .bg(rgb(palette.raised))
+                .bg(rgb(if revealed {
+                    palette.selected
+                } else {
+                    palette.raised
+                }))
                 .border_b_1()
                 .border_color(rgb(palette.border))
                 .text_size(px(ui::metrics::CAPTION))
@@ -334,6 +350,9 @@ impl TerminalView {
                         .truncate()
                         .text_color(rgb(palette.text))
                         .id(("zmodem-label", self.index))
+                        .when(revealed, |label| {
+                            label.debug_selector(|| "revealed-zmodem-transfer".into())
+                        })
                         .tooltip(ui::hint(label.clone()))
                         .child(label),
                 )

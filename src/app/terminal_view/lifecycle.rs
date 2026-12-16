@@ -122,17 +122,9 @@ impl TerminalView {
             match event {
                 InputEvent::Changed if this.search_open => {
                     this.search_seed_task.take();
-                    let query = this.search_input.read(cx).value().to_owned();
-                    this.send(
-                        Command::SearchScoped {
-                            query,
-                            scope: this.search_scope,
-                            case_sensitive: this.search_case,
-                        },
-                        cx,
-                    );
+                    this.sync_search(cx);
                 }
-                InputEvent::Submit => this.send(Command::NextMatch { backwards: false }, cx),
+                InputEvent::Submit => this.next_match(false, cx),
                 InputEvent::Rejected(message) => this.error = Some((*message).into()),
                 InputEvent::Changed => {}
             }
@@ -389,7 +381,14 @@ impl TerminalView {
     }
 
     pub fn sftp_client(&self) -> Option<rustterm::session::SftpClient> {
-        self.runs.get(self.viewed_run).and_then(Session::sftp)
+        // The file browser belongs to the live session, even while reading an earlier run.
+        self.runs.last().and_then(Session::sftp)
+    }
+
+    pub(in crate::app) fn is_connecting(&self) -> bool {
+        self.runs
+            .last()
+            .is_some_and(|run| matches!(run.state(), SessionState::Connecting))
     }
 
     pub fn is_running(&self) -> bool {
@@ -642,6 +641,9 @@ impl TerminalView {
             // Removing another archive only changes this session's index. Its
             // search, input capture and in-flight resize still belong to it.
             self.viewed_run = index;
+            if self.search_scope.includes_history() {
+                self.resume_search(cx);
+            }
         } else {
             // The evicted session is already stopped. Discard its capture before
             // clearing local input, so no release can reach a retained session.
@@ -652,7 +654,7 @@ impl TerminalView {
             self.generation += 1;
             self.trust_prompt = None;
             self.show_final_alternate = false;
-            self.reset_search(cx);
+            self.resume_search(cx);
             self.snapshot = self.runs.get(self.viewed_run).map(Session::snapshot);
             self.requested_revision = 0;
             self.observed_view_revision = 0;
@@ -787,7 +789,7 @@ impl TerminalView {
     pub fn reconnect(&mut self, session: Session, cx: &mut Context<Self>) {
         self.poll_wake.notify_one();
         self.manually_disconnected = false;
-        self.reset_search(cx);
+        let following_live = self.awaiting_reconnect || self.viewed_run + 1 >= self.runs.len();
         self.release_input();
         self.show_final_alternate = false;
         if let Some(old) = self.runs.last() {
@@ -798,7 +800,7 @@ impl TerminalView {
         }
         self.paste_preview = None;
         self.generation += 1;
-        if self.runs.len() >= 8 {
+        if self.runs.len() >= super::MAX_RETAINED_RUNS {
             self.runs.remove(0).close();
             self.viewed_run = self.viewed_run.saturating_sub(1);
         }
@@ -810,10 +812,7 @@ impl TerminalView {
         apply_view_settings(&session, &self.settings);
         self.runs.push(session);
         self.observe_output(cx);
-        self.awaiting_reconnect = self.runs.len() > 1;
-        if !self.awaiting_reconnect {
-            self.viewed_run = 0;
-        }
+        self.awaiting_reconnect = following_live && self.runs.len() > 1;
         self.runs[self.viewed_run].set_visible(self.visible && !self.window_state.is_locked());
         self.snapshot = Some(self.runs[self.viewed_run].snapshot());
         self.requested_revision = 0;
@@ -821,7 +820,7 @@ impl TerminalView {
         self.resize = ResizeScheduler::new((0, 0));
         self.resize_receipt = None;
         self.error = None;
-        self.search_open = false;
+        self.resume_search(cx);
         self.trust_prompt = None;
         self.apply_history_budget();
         self.watch_snapshot(cx);
@@ -833,7 +832,6 @@ impl TerminalView {
     pub(super) fn choose_run(&mut self, run: usize, window: &Window, cx: &mut Context<Self>) {
         self.awaiting_reconnect = false;
         self.poll_wake.notify_one();
-        self.reset_search(cx);
         self.release_input();
         self.report_focus(false);
         self.show_final_alternate = false;
@@ -841,7 +839,7 @@ impl TerminalView {
         self.generation += 1;
         self.trust_prompt = None;
         self.viewed_run = run.min(self.runs.len().saturating_sub(1));
-        self.search_open = false;
+        self.switch_search_run(cx);
         for (i, session) in self.runs.iter().enumerate() {
             session.set_visible(
                 self.visible
@@ -1029,6 +1027,9 @@ impl TerminalView {
                 cx.notify();
             }
         }
+        if surface_visible && !self.chrome_blocked(cx) {
+            self.poll_history_search(window, cx);
+        }
         self.poll_transfer(window, cx);
         self.observe_output(cx);
         let Some(session) = self.runs.get(self.viewed_run) else {
@@ -1042,7 +1043,10 @@ impl TerminalView {
         let state = state_label(session_state.clone());
         let state_changed = state != self.state;
         let insert_ready = self.can_insert_history_command(session.id());
-        let directory = session.current_directory().map(|path| (session.id(), path));
+        let directory = self
+            .runs
+            .last()
+            .and_then(|live| live.current_directory().map(|path| (live.id(), path)));
         // Keep the run identity: reconnecting to the same path must still
         // synchronize the replacement SFTP channel, without requesting a grid.
         // Locked workspaces reject pane events, so defer observing until unlock.
@@ -1050,14 +1054,12 @@ impl TerminalView {
             !self.window_state.is_locked() && directory != self.observed_directory;
         if directory_changed {
             self.observed_directory = directory;
-            if self.viewed_run + 1 == self.runs.len() {
-                if let Some((_, path)) = &self.observed_directory
-                    && self.previous_directory.as_ref() == Some(path)
-                {
-                    self.previous_directory = None;
-                }
-                cx.emit(PaneEvent::DirectoryChanged(self.index));
+            if let Some((_, path)) = &self.observed_directory
+                && self.previous_directory.as_ref() == Some(path)
+            {
+                self.previous_directory = None;
             }
+            cx.emit(PaneEvent::DirectoryChanged(self.index));
         }
         let mut changed =
             state_changed || insert_ready != self.observed_insert_ready || directory_changed;
@@ -1332,6 +1334,138 @@ pub(super) fn state_label(state: SessionState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn failed_retry_keeps_following_live_unless_the_user_chose_history(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let (_server, _, [first, interrupted, second, third]) =
+            crate::app::test_ssh::with_output::<4>(dir.path(), "Ready\r\n");
+        let (pane, cx) = app.add_window_view(|window, cx| {
+            TerminalView::new(
+                2,
+                "Build".into(),
+                Ok(first),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        pane.update_in(cx, |view, window, cx| {
+            interrupted.disconnect();
+            view.reconnect(interrupted, cx);
+            view.poll(window, cx);
+            assert_eq!(view.viewed_run, 0);
+            view.reconnect(second, cx);
+            view.poll(window, cx);
+            assert_eq!(view.viewed_run, 2);
+            view.choose_run(0, window, cx);
+            view.reconnect(third, cx);
+            view.poll(window, cx);
+            assert_eq!(view.viewed_run, 0);
+            view.close(cx);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn reconnect_keeps_the_query_and_the_archived_match_and_scroll_position(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let output = format!("Ready\r\nReady\r\n{}", "line\r\n".repeat(80));
+        let (_server, config, [first, second]) =
+            crate::app::test_ssh::with_output::<2>(dir.path(), &output);
+        let (pane, cx) = app.add_window_view(|window, cx| {
+            let mut view = TerminalView::new(
+                2,
+                "Build".into(),
+                Ok(first),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            );
+            view.set_profile(&rustterm::config::Profile::ssh("Build", config), cx);
+            view
+        });
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.open_search(window, cx);
+            view.search_case = true;
+            view.search_input
+                .update(cx, |input, cx| input.insert_text("Ready", cx));
+        });
+        let wait = |cx: &mut gpui::VisualTestContext, current: Option<usize>, archive: bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                cx.run_until_parked();
+                let snapshot = pane.update_in(cx, |view, window, cx| {
+                    view.poll(window, cx);
+                    view.snapshot.clone().unwrap()
+                });
+                if snapshot.is_read_only == archive
+                    && snapshot.search.complete
+                    && snapshot.search.matches == 2
+                    && snapshot.search.current == current
+                {
+                    assert!(snapshot.search.case_sensitive);
+                    break snapshot.display_offset;
+                }
+                assert!(Instant::now() < deadline, "{:?}", snapshot.search);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(cx, None, false);
+        cx.simulate_keystrokes("enter enter");
+        let offset = wait(cx, Some(1), false);
+        assert!(offset > 0);
+        pane.update_in(cx, |view, window, cx| {
+            view.reconnect(second, cx);
+            view.poll(window, cx);
+            assert!(view.search_open);
+            assert_eq!(view.search_input.read(cx).value(), "Ready");
+            assert_eq!(view.viewed_run, 1);
+        });
+        wait(cx, None, false);
+        pane.update_in(cx, |view, window, cx| view.choose_run(0, window, cx));
+        assert_eq!(wait(cx, Some(1), true), offset);
+        cx.simulate_resize(gpui::size(px(352.), px(600.)));
+        cx.run_until_parked();
+        let input = cx.debug_bounds("terminal-search-input").unwrap();
+        assert!(
+            input.size.width >= px(120.),
+            "narrow search input {input:?}"
+        );
+        let history = cx.debug_bounds("search-retained-runs").unwrap();
+        cx.simulate_click(history.center(), Default::default());
+        cx.simulate_keystrokes("enter");
+        wait(cx, Some(0), false);
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(wait(cx, Some(1), true), offset);
+        pane.update_in(cx, |view, _, cx| {
+            assert!(!view.send_input(Command::Input(b"old".to_vec()), false, cx));
+            view.set_sftp_follow(true);
+            assert_eq!(view.sftp_follow().target(), Some("/srv/build"));
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        pane.update_in(cx, |view, _, cx| {
+            view.search_input
+                .update(cx, |input, cx| input.insert_text(&"字".repeat(1500), cx));
+        });
+        pane.update_in(cx, |view, _, cx| {
+            assert_eq!(
+                view.search_status_label(cx),
+                tr(i18n_key::TERMINAL_SEARCH_QUERY_TOO_LONG)
+            );
+            view.close(cx);
+        });
+    }
 
     #[gpui::test]
     fn moving_a_terminal_preserves_its_run_and_rebinds_focus(app: &mut gpui::TestAppContext) {

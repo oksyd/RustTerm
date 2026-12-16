@@ -27,21 +27,15 @@ pub(super) fn tools_width() -> f32 {
 }
 
 impl Workspace {
-    pub(super) fn follow_dock_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.window_focus(window);
-        let dock = self.window_dock(window);
-        let Some(tool) = dock.tool() else {
-            return;
-        };
+    pub(super) fn sync_dock_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_state.is_locked() {
             return;
         }
-        if dock.overlay && dock.tool_for(focused).is_none() {
-            self.window_dock_mut(window).close();
-            self.sync_visibility(cx);
-            self.restore_focus(window, cx);
+        self.sync_tool_selection(window, cx);
+        let focused = self.window_focus(window);
+        let Some(tool) = self.window_dock(window).tool() else {
             return;
-        }
+        };
         let needs_files = tool == SessionTool::Files
             && self
                 .files
@@ -49,7 +43,6 @@ impl Workspace {
                 .is_none_or(|files| !files.read(cx).is_connected())
             && matches!(self.panes.get(&focused), Some(Pane::Terminal(view)) if view.read(cx).sftp_client().is_some());
         if needs_files
-            || dock.tool_for(focused) != Some(tool)
             || (tool == SessionTool::Commands
                 && !self.command_views.contains_key(&focused)
                 && matches!(self.panes.get(&focused), Some(Pane::Terminal(_))))

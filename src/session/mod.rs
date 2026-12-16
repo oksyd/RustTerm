@@ -247,6 +247,10 @@ pub enum Command {
     NextMatch {
         backwards: bool,
     },
+    SelectSearchMatch {
+        query_id: u64,
+        index: usize,
+    },
     SetHighlight(bool),
     SetSelectionHighlight(bool),
     SetWordDelimiters(String),
@@ -604,6 +608,15 @@ impl Session {
         self.shared.snapshot_notify.notify_one();
         true
     }
+    /// The actor's latest search counts. No grid snapshot is needed for hidden runs.
+    pub fn search_status(&self) -> Option<Arc<crate::terminal::SearchStatus>> {
+        self.shared
+            .search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.shared.snapshot.borrow().clone()
     }

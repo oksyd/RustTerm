@@ -34,7 +34,7 @@ pub use groups::GroupNode;
 pub use known_hosts::{HostKey, HostKeyStatus, KnownHosts};
 pub use local::{LocalConfig, LocalProfile};
 pub use managed_keys::{KeyExport, ManagedKeys};
-pub use paths::{AppPaths, cache_dir, config_dir};
+pub use paths::{AppPaths, WorkspaceState, WorkspaceStatus, cache_dir, config_dir};
 pub use profiles::{Connection, Group, Profile};
 pub use pve::{PveAuth, PveConfig, PveVmConnection};
 pub use rdp::{
@@ -57,7 +57,7 @@ pub use uuid::Uuid;
 pub use window_placement::WindowPlacement;
 pub use workspace::{
     PanePosition, QuickCommand, RdpViewMode, RdpViewState, SavedLayout, SavedTab, SavedWindow,
-    SshSessionPosition, WorkspaceSnapshot,
+    SshSessionPosition, WindowPanels, WorkspaceSnapshot,
 };
 
 use serde::{Deserialize, Serialize};
@@ -185,10 +185,6 @@ pub struct AppConfig {
     #[serde(default = "Settings::persisted_defaults")]
     pub settings: Settings,
     pub app_lock: AppLockConfig,
-    #[serde(skip)]
-    pub workspace: WorkspaceSnapshot,
-    #[serde(skip)]
-    pub recent_connections: RecentConnections,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub rdp_views: std::collections::BTreeMap<Uuid, RdpViewState>,
     pub quick_commands: Vec<QuickCommand>,
@@ -205,8 +201,6 @@ impl Default for AppConfig {
             groups: Vec::new(),
             settings: Settings::default(),
             app_lock: AppLockConfig::default(),
-            workspace: WorkspaceSnapshot::default(),
-            recent_connections: RecentConnections::default(),
             rdp_views: Default::default(),
             quick_commands: Vec::new(),
         }
@@ -285,7 +279,6 @@ impl AppConfig {
                 config.remove_vm_connection(id);
             }
         }
-        self.recent_connections.forget(id);
         self.rdp_views.remove(&id);
         Ok(Some(removed))
     }
@@ -370,7 +363,6 @@ impl AppConfig {
                 Connection::Redis(config) => config.validate()?,
             }
         }
-        self.workspace.validate()?;
         if self.quick_commands.len() > 256 {
             return Err(invalid(i18n_key::WORKSPACE_TOO_MANY_SAVED_COMMANDS));
         }

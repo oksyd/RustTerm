@@ -90,6 +90,7 @@ pub(super) enum MenuAction {
     OpenProfileBelow,
     DeleteProfile,
     NewTabSession,
+    SessionAlias,
     SetTabPinned(bool),
     CloseTab,
     CloseOtherTabs,
@@ -550,16 +551,36 @@ impl Workspace {
                 self.ui_for_mut(window).menu.button_bounds[..APPLICATION_MENUS.len()].fill(None);
             }
             self.ui_for_mut(window).menu.open = Some(menu);
-            self.ui_for_mut(window).menu.index = self
-                .menu_items(menu, cx)
+            let items = self.menu_items(menu, cx);
+            let index = items
                 .iter()
                 .position(|item| self.action_enabled(item.action, window, cx))
                 .unwrap_or(0);
+            if let Some(item) = items.get(index) {
+                self.ui_for_mut(window).menu.select(index, item.action);
+            }
             self.ui_for(window).menu.scroll.scroll_to_item(0);
             self.ui_for(window).menu.focus.focus(window);
         }
         cx.notify();
     }
+    fn align_transfer_menu(&mut self, items: &[MenuItem], window: &mut Window, cx: &App) -> bool {
+        let state = &mut self.ui_for_mut(window).menu;
+        if let Some(target) = state.transfer
+            && let Some(index) = items
+                .iter()
+                .position(|item| item.action == MenuAction::ShowTransfers(target))
+        {
+            if state.index != index {
+                state.index = index;
+                state.scroll.scroll_to_item(index);
+            }
+            return true;
+        }
+        self.dismiss_menu(window, cx);
+        false
+    }
+
     pub(super) fn menu_key(
         &mut self,
         event: &KeyDownEvent,
@@ -577,6 +598,12 @@ impl Workspace {
             return false;
         }
         let items = self.menu_items(menu, cx);
+        if matches!(menu, Menu::Transfers(_)) && !self.align_transfer_menu(&items, window, cx) {
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+            return true;
+        }
         self.ui_for_mut(window).menu.index = self
             .ui_for(window)
             .menu
@@ -597,7 +624,9 @@ impl Workspace {
                 if let Some(index) =
                     ui::popup::next_index(event, self.ui_for(window).menu.index, &enabled)
                 {
-                    self.ui_for_mut(window).menu.index = index;
+                    self.ui_for_mut(window)
+                        .menu
+                        .select(index, items[index].action);
                 }
             }
             "right"
@@ -804,18 +833,7 @@ impl Workspace {
             .and_then(|menu| menu.profile(&self.config.profiles))
             .cloned();
         use MenuAction::*;
-        if matches!(
-            action,
-            Copy | Paste
-                | Search
-                | Disconnect
-                | SplitHorizontal
-                | SplitVertical
-                | NextPane
-                | NextTab
-                | Close
-                | Zoom
-        ) {
+        if matches!(action, Copy | Paste | Search | Disconnect | Close | Zoom) {
             self.restore_focus(window, cx);
         }
         let focused = self.window_focus(window);
@@ -829,8 +847,8 @@ impl Workspace {
             }
             ShowTransfers(id) => self.show_transfers(id, window, cx),
             ActivateTab(id) => self.select_hosted_tab(id, window, cx),
-            NewTabSession | SetTabPinned(_) | CloseTab | CloseOtherTabs | CloseTabsToRight
-            | CloseTabGroup => {
+            NewTabSession | SessionAlias | SetTabPinned(_) | CloseTab | CloseOtherTabs
+            | CloseTabsToRight | CloseTabGroup => {
                 return;
             }
             NewConnection => self.toggle_menu(Menu::NewConnection, window, cx),
@@ -913,6 +931,15 @@ impl Workspace {
                 }
             }
             Copy | Paste | Disconnect => match self.panes.get(&focused) {
+                Some(Pane::Pending(view)) => {
+                    if matches!(action, Disconnect) && !view.read(cx).scheduled() {
+                        self.pane_event(
+                            &crate::app::pane::PaneEvent::Reconnect(focused),
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 Some(Pane::Terminal(pane)) => pane.update(cx, |p, cx| match action {
                     Copy => p.copy_selection(cx),
                     Paste => p.paste(window, cx),

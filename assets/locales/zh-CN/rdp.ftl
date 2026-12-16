@@ -68,6 +68,11 @@ rdp-controlling-remote-desktop-ctrl-alt-releases = 正在控制远程桌面 · C
 
 rdp-move-connection-bar = 左右拖动连接栏
 rdp-switch-or-move-bar = 单击切换远程桌面，拖动可移动连接栏
+rdp-switch-other-window = 其他窗口
+rdp-switch-confirm = 等待确认
+rdp-switch-reconnecting = 正在重连
+rdp-switch-waiting = 等待重连
+rdp-switch-paused = 重连暂停
 
 rdp-copy-from-remote = 复制远程内容
 

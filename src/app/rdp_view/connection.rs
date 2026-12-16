@@ -345,6 +345,7 @@ impl RdpView {
                 self.content_publication = None;
                 self.incoming_files = None;
                 self.file_export_snapshot = None;
+                self.feedback = Default::default();
                 self.clipboard = clipboard::ClipboardState::default();
                 self.file_transfer = None;
                 self.release_control(cx);
@@ -466,6 +467,7 @@ impl RdpView {
                     self.sharing = None;
                 }
                 self.notice = None;
+                self.feedback = Default::default();
                 self.clipboard = clipboard::ClipboardState::default();
                 self.file_transfer = None;
             }
@@ -494,6 +496,7 @@ impl RdpView {
                 }
                 self.error = Some(Message::from_error(error));
                 self.notice = None;
+                self.feedback = Default::default();
                 self.clipboard = clipboard::ClipboardState::default();
                 self.file_transfer = None;
             }
@@ -501,8 +504,6 @@ impl RdpView {
                 self.window_state.record("rdp-request-rejected", self.index);
                 self.record_error(&error);
                 self.error = Some(Message::from_error(error));
-                self.notice = None;
-                self.clipboard.feedback = None;
             }
             RdpEvent::CertificateAccepted { fingerprint, save } => {
                 self.state = State::Connecting;
@@ -793,11 +794,12 @@ impl RdpView {
                     }
                 }
                 if current && received && self.clipboard.export_ready() {
-                    if let Some(content) = self.clipboard.native_content(
-                        self.clipboard.export_sequence().is_some()
-                            || self.auxiliary_keyboard_focused(),
+                    if let Some(copy) = self.clipboard.native_copy(
+                        self.clipboard.export_sequence(),
+                        self.auxiliary_keyboard_focused(),
+                        cx.compositor_name(),
                     ) {
-                        self.publish_remote_content(revision, content, cx);
+                        self.publish_remote_content(revision, copy, cx);
                     } else {
                         self.file_export_snapshot = None;
                         self.sync_remote_clipboard(window, cx);
@@ -1137,6 +1139,39 @@ mod tests {
                 assert!(view.clipboard.feedback.is_none());
             });
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn plain_text_without_a_bridge_keeps_the_copy_time_guard(app: &mut gpui::TestAppContext) {
+        use super::super::file_clipboard::export::ExportError;
+        for (error, newer, expected) in [
+            (ExportError::Unavailable, false, "remote"),
+            (ExportError::Failed, false, "remote"),
+            (ExportError::Unavailable, true, "new host copy"),
+            (ExportError::Changed, false, "old host copy"),
+        ] {
+            let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("old host copy".into()));
+                view.update(cx, |view, cx| {
+                    let revision = view.clipboard.revision();
+                    view.clipboard.capture_export(view.read_clipboard(cx), None);
+                    view.clipboard
+                        .receive(revision, RdpClipboardEvent::Text("remote".into()));
+                    view.file_export_snapshot = Some(gpui::Task::ready(Err(error)));
+                    let copy = view.clipboard.native_copy(None, false, "Wayland").unwrap();
+                    view.publish_remote_content(revision, copy, cx);
+                });
+                if newer {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string("new host copy".into()));
+                }
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert_eq!(view.read(cx).read_clipboard(cx), Ok(Some(expected.into())))
+            });
+        }
     }
 
     #[cfg(target_os = "linux")]

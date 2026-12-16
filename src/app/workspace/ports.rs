@@ -15,7 +15,8 @@ pub(super) struct Ports {
 }
 
 impl Workspace {
-    pub(super) fn capture_port_settings(&mut self) {
+    pub(super) fn capture_port_settings(&mut self) -> bool {
+        let mut changed = false;
         for (id, controller) in self.ports.registry.connections() {
             let Some(profile) = self.config.profiles.iter_mut().find(|p| p.id == id) else {
                 continue;
@@ -37,10 +38,12 @@ impl Workspace {
                 .is_none_or(|previous| *previous == saved)
             {
                 let runtime = controller.settings();
+                changed |= runtime != saved;
                 config.forwards = runtime.rules;
                 config.auto_forward = runtime.automatic;
             }
         }
+        changed
     }
 
     pub(super) fn start_port_sync(&mut self, cx: &mut Context<Self>) {
@@ -163,7 +166,7 @@ impl Workspace {
         self.open_session_tool(SessionTool::Ports, window, cx);
     }
 
-    pub(super) fn sync_port_panel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_port_panel(&mut self, cx: &mut gpui::App) {
         if !std::iter::once(&self.dock)
             .chain(self.detached.values().map(|host| &host.dock))
             .any(|dock| dock.tool() == Some(SessionTool::Ports))

@@ -11,9 +11,7 @@ pub(super) fn handle(window: &Window) -> usize {
     crate::app::window_controls::native_handle(window).unwrap_or_default() as usize
 }
 
-pub(super) fn target(
-    strips: &HashMap<WindowId, Strip>,
-) -> Option<Option<(WindowId, Point<Pixels>)>> {
+pub(super) fn target(strips: &HashMap<WindowId, Strip>) -> Option<NativeTarget> {
     if strips.values().all(|strip| strip.native == 0) {
         return None;
     }
@@ -22,24 +20,24 @@ pub(super) fn target(
     // GPUI holds capture on the source HWND. No window ownership is taken.
     unsafe {
         if GetCursorPos(&mut cursor) == 0 {
-            return Some(None);
+            return None;
         }
         let hwnd = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
         let Some(strip) = strips
             .values()
             .find(|s| !hwnd.is_null() && s.native == hwnd as usize)
         else {
-            return Some(None);
+            return Some(NativeTarget::Outside);
         };
         if ScreenToClient(hwnd, &mut cursor) == 0 {
-            return Some(None);
+            return None;
         }
-        Some(Some((
+        Some(NativeTarget::Workspace(
             strip.handle.window_id(),
             point(
                 px(cursor.x as f32 / strip.scale),
                 px(cursor.y as f32 / strip.scale),
             ),
-        )))
+        ))
     }
 }

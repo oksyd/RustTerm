@@ -1099,8 +1099,11 @@ fn workspace_preserves_and_validates_ssh_session_numbers() {
 #[test]
 fn workspace_and_commands_round_trip_separately_and_reject_invalid_layout_references() {
     let profile = Profile::local("Local", LocalConfig::default());
-    let mut config = AppConfig {
-        workspace: saved_workspace(profile.id, 1),
+    let mut state = WorkspaceState {
+        snapshot: saved_workspace(profile.id, 1),
+        ..Default::default()
+    };
+    let config = AppConfig {
         quick_commands: vec![QuickCommand {
             id: Uuid::new_v4(),
             name: "Inspect".into(),
@@ -1109,23 +1112,25 @@ fn workspace_and_commands_round_trip_separately_and_reject_invalid_layout_refere
         profiles: vec![profile],
         ..Default::default()
     };
-    config.workspace.panes[0].directory = Some("/project with spaces".into());
+    state.snapshot.panes[0].directory = Some("/project with spaces".into());
     config.validate().unwrap();
     let root = tempfile::tempdir().unwrap();
     let paths = AppPaths::discover(Some(root.path().join("config"))).unwrap();
     paths.save_config(&config).unwrap();
     let decoded = paths.load_config().unwrap();
-    assert_eq!(decoded.workspace, config.workspace);
+    paths.save_workspace(&state).unwrap();
+    assert_eq!(paths.load_workspace().0.snapshot, state.snapshot);
     assert_eq!(decoded.quick_commands, config.quick_commands);
-    config.workspace.windows[0].tabs[0].layout = SavedLayout::Split {
+    state.snapshot.windows[0].tabs[0].layout = SavedLayout::Split {
         vertical: false,
         ratio: 0.5,
         first: Box::new(SavedLayout::Pane { index: 0 }),
         second: Box::new(SavedLayout::Pane { index: 0 }),
     };
-    assert!(config.validate().is_err());
-    config.workspace.windows[0].tabs[0].layout = SavedLayout::Pane { index: 1 };
-    assert!(config.validate().is_err());
+    assert!(paths.save_workspace(&state).is_err());
+    state.snapshot.windows[0].tabs[0].layout = SavedLayout::Pane { index: 1 };
+    assert!(paths.save_workspace(&state).is_err());
+    paths.save_config(&config).unwrap();
 }
 
 #[test]

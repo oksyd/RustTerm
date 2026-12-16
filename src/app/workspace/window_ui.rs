@@ -1,11 +1,12 @@
-//! Transient interaction state belongs to the window that received the input.
-use super::{Axis, DragTarget, Menu, Modal, Workspace, menus, palette::Palette};
+//! A pane travels with its session. Window chrome and popups stay with their host.
+use super::{Axis, DragTarget, Menu, Modal, Pane, SessionTool, Workspace, menus, palette::Palette};
 use gpui::{App, Bounds, FocusHandle, Pixels, Subscription, WeakFocusHandle, Window};
 use rustterm::i18n::Message;
 
 pub(super) struct MenuState {
     pub open: Option<Menu>,
     pub index: usize,
+    pub transfer: Option<super::transfers::TransferTarget>,
     pub focus: FocusHandle,
     pub scroll: gpui::ScrollHandle,
     pub submenu_scroll: gpui::ScrollHandle,
@@ -18,12 +19,21 @@ impl MenuState {
         Self {
             open: None,
             index: 0,
+            transfer: None,
             focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             submenu_scroll: gpui::ScrollHandle::new(),
             button_bounds: [None; menus::MENU_BUTTON_COUNT],
             anchor: gpui::Point::default(),
         }
+    }
+
+    pub(super) fn select(&mut self, index: usize, action: menus::MenuAction) {
+        self.index = index;
+        self.transfer = match action {
+            menus::MenuAction::ShowTransfers(target) => Some(target),
+            _ => None,
+        };
     }
 }
 
@@ -60,8 +70,40 @@ impl DialogState {
     }
 }
 
+#[derive(Default)]
+pub(super) struct PaneUi {
+    input: Option<WeakFocusHandle>,
+    pub tool: Option<SessionTool>,
+    tool_input: Option<WeakFocusHandle>,
+}
+
+impl PaneUi {
+    pub fn select_tool(&mut self, tool: Option<SessionTool>) {
+        self.tool = tool;
+        self.tool_input = None;
+    }
+}
+
+struct FocusRestore {
+    root: WeakFocusHandle,
+    input: WeakFocusHandle,
+}
+
+impl FocusRestore {
+    fn validate(self, window: &mut Window) {
+        if let Some(input) = self.input.upgrade()
+            && input.is_focused(window)
+            && let Some(root) = self.root.upgrade()
+            && !root.contains(&input, window)
+        {
+            root.focus(window);
+        }
+    }
+}
+
 pub(super) struct WindowUi {
     pub placement: Option<rustterm::config::WindowPlacement>,
+    pub panels: rustterm::config::WindowPanels,
     pub dialog: DialogState,
     pub menu: MenuState,
     pub palette: Palette,
@@ -72,6 +114,8 @@ pub(super) struct WindowUi {
     pub dragging: Option<DragTarget>,
     pub split_bounds: std::collections::HashMap<usize, (Axis, Bounds<Pixels>)>,
     return_focus: Option<(usize, WeakFocusHandle)>,
+    presented_pane: Option<usize>,
+    pending_focus: Option<FocusRestore>,
 }
 
 impl WindowUi {
@@ -83,11 +127,17 @@ impl WindowUi {
         self.menu.open = None;
         self.dragging = None;
         self.forget_focus();
+        self.pending_focus = None;
         self.palette.hide();
     }
 
-    pub(super) fn new(host: gpui::AnyWindowHandle, cx: &mut gpui::Context<Workspace>) -> Self {
+    pub(super) fn new(
+        host: gpui::AnyWindowHandle,
+        panels: rustterm::config::WindowPanels,
+        cx: &mut gpui::Context<Workspace>,
+    ) -> Self {
         Self {
+            panels,
             placement: None,
             menu: MenuState::new(cx),
             dialog: DialogState::new(cx),
@@ -99,6 +149,8 @@ impl WindowUi {
             dragging: None,
             split_bounds: Default::default(),
             return_focus: None,
+            presented_pane: None,
+            pending_focus: None,
         }
     }
 
@@ -108,6 +160,70 @@ impl WindowUi {
 }
 
 impl Workspace {
+    // GPUI containment describes the last rendered frame, even after the tab
+    // order has changed. Never attribute its focus to the incoming session.
+    pub(super) fn remember_pane_input(&mut self, window: &Window, cx: &App) {
+        let Some(id) = self.ui_for(window).presented_pane else {
+            return;
+        };
+        let Some(input) = window.focused(cx) else {
+            return;
+        };
+        let dock = self.window_dock(window);
+        if dock.tool_for(id).is_some() && dock.focus.contains(&input, window) {
+            self.pane_ui.entry(id).or_default().tool_input = Some(input.downgrade());
+        } else if let Some(pane) = self.panes.get(&id)
+            && !matches!(pane, Pane::Rdp(_) | Pane::PveConsole(_))
+            && pane.focus_handle(cx).contains(&input, window)
+        {
+            let saved = self.pane_ui.entry(id).or_default();
+            saved.tool_input = None;
+            saved.input = (pane.focus_handle(cx) != &input).then(|| input.downgrade());
+        }
+    }
+
+    pub(super) fn activate_pane(&mut self, window: &mut Window, cx: &mut App) {
+        self.remember_pane_input(window, cx);
+        self.sync_tool_selection(window, cx);
+        if self.focus_foreground(window, cx) {
+            return;
+        }
+        let id = self.window_focus(window);
+        let tool = self
+            .pane_ui
+            .get_mut(&id)
+            .and_then(|ui| ui.tool_input.take());
+        let (root, input) = if self.window_dock(window).tool_for(id).is_some()
+            && let Some(tool) = tool
+        {
+            (&self.window_dock(window).focus, Some(tool))
+        } else {
+            let input = self.pane_ui.get_mut(&id).and_then(|ui| ui.input.take());
+            (self.session_focus(window, cx), input)
+        };
+        if let Some(input) = input.and_then(|input| input.upgrade()) {
+            input.focus(window);
+            let pending = FocusRestore {
+                root: root.downgrade(),
+                input: input.downgrade(),
+            };
+            self.ui_for_mut(window).pending_focus = Some(pending);
+        } else {
+            root.focus(window);
+        }
+    }
+
+    pub(super) fn present_pane(&mut self, window: &mut Window, cx: &mut App) {
+        let pane = self.window_focus(window);
+        let state = self.ui_for_mut(window);
+        state.presented_pane = Some(pane);
+        if let Some(restore) = state.pending_focus.take() {
+            // Defer from render so containment sees the incoming dispatch tree.
+            // A newer click or popup always wins over a saved focus request.
+            window.defer(cx, move |window, _| restore.validate(window));
+        }
+    }
+
     pub(super) fn record_window_bounds(&mut self, window: &Window, cx: &mut gpui::Context<Self>) {
         let ui = self.ui_for_mut(window);
         if let Some(placement) =
@@ -155,7 +271,7 @@ impl Workspace {
         if let Some((pane, focus)) = previous
             && !self.lock_screen.locked
             && self.modal_in(window).is_none()
-            && !self.authentication.read(cx).is_active()
+            && self.active_authentication(window, cx).is_none()
             && self.window_focus(window) == pane
             && let Some(focus) = focus.upgrade()
             && self.ui_for(window).root.contains(&focus, window)

@@ -1,5 +1,5 @@
 use super::{
-    interaction::WindowState,
+    interaction::PromptGate,
     text_input::{InputEvent, TextInput},
     ui,
     window_frame::WindowFrame,
@@ -34,11 +34,14 @@ struct Pending {
     challenge: AuthenticationChallenge,
     inputs: Vec<Entity<TextInput>>,
     scroll: ScrollHandle,
-    _subscriptions: Vec<Subscription>,
+    bindings: Option<(gpui::WindowId, Vec<Subscription>)>,
     finished: oneshot::Sender<()>,
 }
+pub type ChallengeSender = tokio::sync::mpsc::Sender<AuthenticationChallenge>;
+
 pub struct AuthPrompt {
-    state: WindowState,
+    gate: PromptGate,
+    sender: ChallengeSender,
     pending: Option<Pending>,
     error: Option<&'static str>,
     focus: FocusHandle,
@@ -48,11 +51,9 @@ pub struct AuthPrompt {
 }
 impl EventEmitter<AuthenticationChanged> for AuthPrompt {}
 impl AuthPrompt {
-    pub fn new(state: WindowState, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut receiver = state
-            .take_authentication_receiver()
-            .expect("one authentication view per window");
-        let task = cx.spawn_in(window, async move |this, cx| {
+    pub fn new(gate: PromptGate, cx: &mut Context<Self>) -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AuthenticationChallenge>(8);
+        let task = cx.spawn(async move |this, cx| {
             while let Some(challenge) = receiver.recv().await {
                 if challenge.reply.is_closed() || challenge.cancelled.is_cancelled() {
                     continue;
@@ -60,7 +61,7 @@ impl AuthPrompt {
                 let cancelled = challenge.cancelled.clone();
                 let (finished, response) = oneshot::channel();
                 if this
-                    .update_in(cx, |this, window, cx| {
+                    .update(cx, |this, cx| {
                         let scroll = ScrollHandle::new();
                         let inputs: Vec<_> = challenge
                             .prompts
@@ -73,49 +74,14 @@ impl AuthPrompt {
                                 })
                             })
                             .collect();
-                        let subscriptions = inputs
-                            .iter()
-                            .enumerate()
-                            .map(|(index, input)| {
-                                cx.subscribe_in(input, window, move |this, _, event, window, cx| {
-                                    if this.state.is_locked() {
-                                        return;
-                                    }
-                                    match event {
-                                        InputEvent::Submit => {
-                                            if let Some(next) = this
-                                                .pending
-                                                .as_ref()
-                                                .and_then(|pending| pending.inputs.get(index + 1))
-                                            {
-                                                next.read(cx).focus(window);
-                                            } else {
-                                                this.answer(window, cx);
-                                            }
-                                        }
-                                        InputEvent::Rejected(error) => {
-                                            this.error = Some(*error);
-                                            cx.notify();
-                                        }
-                                        InputEvent::Changed => {
-                                            this.error = None;
-                                            cx.notify();
-                                        }
-                                    }
-                                })
-                            })
-                            .collect();
                         this.error = None;
                         this.pending = Some(Pending {
                             challenge,
                             inputs,
                             scroll,
-                            _subscriptions: subscriptions,
+                            bindings: None,
                             finished,
                         });
-                        if !this.state.is_locked() {
-                            this.focus(window, cx);
-                        }
                         cx.emit(AuthenticationChanged);
                         cx.notify();
                     })
@@ -126,9 +92,10 @@ impl AuthPrompt {
                 tokio::select! { _=cancelled.cancelled()=>{}, _=response=>{} }
                 if this
                     .update(cx, |this, cx| {
-                        this.pending = None;
-                        cx.emit(AuthenticationChanged);
-                        cx.notify();
+                        if this.pending.take().is_some() {
+                            cx.emit(AuthenticationChanged);
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -137,7 +104,8 @@ impl AuthPrompt {
             }
         });
         Self {
-            state,
+            gate,
+            sender,
             pending: None,
             error: None,
             focus: cx.focus_handle(),
@@ -146,14 +114,76 @@ impl AuthPrompt {
             _task: task,
         }
     }
+    pub fn sender(&self) -> ChallengeSender {
+        self.sender.clone()
+    }
+
+    fn bind_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        let host = window.window_handle().window_id();
+        if pending
+            .bindings
+            .as_ref()
+            .is_some_and(|(bound, _)| *bound == host)
+        {
+            return;
+        }
+        let subscriptions = pending
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| {
+                cx.subscribe_in(input, window, move |this, _, event, window, cx| {
+                    if this.gate.is_blocked() {
+                        return;
+                    }
+                    match event {
+                        InputEvent::Submit => {
+                            if let Some(next) = this
+                                .pending
+                                .as_ref()
+                                .and_then(|pending| pending.inputs.get(index + 1))
+                            {
+                                next.read(cx).focus(window);
+                            } else {
+                                this.answer(window, cx);
+                            }
+                        }
+                        InputEvent::Rejected(error) => {
+                            this.error = Some(*error);
+                            cx.notify();
+                        }
+                        InputEvent::Changed => {
+                            this.error = None;
+                            cx.notify();
+                        }
+                    }
+                })
+            })
+            .collect();
+        pending.bindings = Some((host, subscriptions));
+        self.focus(window, cx);
+    }
+
     pub fn is_active(&self) -> bool {
         self.pending.is_some()
     }
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending
+                .inputs
+                .iter()
+                .any(|input| input.read(cx).is_composing())
+        })
+    }
+
     pub fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
     }
     pub fn focus(&self, window: &mut Window, cx: &App) {
-        if self.state.is_locked() {
+        if self.gate.is_blocked() {
             return;
         }
         if let Some(input) = self.pending.as_ref().and_then(|p| p.inputs.first()) {
@@ -171,12 +201,7 @@ impl AuthPrompt {
         }
     }
     fn answer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.is_locked()
-            || self
-                .pending
-                .as_ref()
-                .is_none_or(|p| p.inputs.iter().any(|i| i.read(cx).is_composing()))
-        {
+        if self.gate.is_blocked() || self.pending.is_none() || self.is_composing(cx) {
             return;
         }
         if self.pending.as_ref().is_some_and(|p| {
@@ -206,7 +231,7 @@ impl AuthPrompt {
         cx.notify();
     }
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.state.is_locked() {
+        if !self.gate.is_blocked() {
             self.suspend(cx);
             self.pending = None;
             cx.emit(AuthenticationChanged);
@@ -216,14 +241,12 @@ impl AuthPrompt {
 }
 impl Render for AuthPrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.bind_inputs(window, cx);
         let Some(pending) = &self.pending else {
             return div().into_any_element();
         };
-        if self.state.is_locked() {
+        if self.gate.is_blocked() {
             return div().into_any_element();
-        }
-        if !self.owns_focus(window, cx) {
-            self.focus(window, cx);
         }
         let challenge = &pending.challenge;
         let mut body = div()
@@ -330,11 +353,7 @@ impl Render for AuthPrompt {
             .map(|backdrop| WindowFrame::new(window).rounded(backdrop))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let composing = this
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.inputs.iter().any(|i| i.read(cx).is_composing()));
-                if composing {
+                if this.is_composing(cx) {
                     return;
                 }
                 match event.keystroke.key.as_str() {
@@ -373,7 +392,7 @@ impl Render for AuthPrompt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustterm::{config::AppPaths, session::AuthenticationPrompt};
+    use rustterm::session::AuthenticationPrompt;
 
     fn challenge(
         instructions: String,
@@ -410,10 +429,8 @@ mod tests {
     fn window(
         app: &mut gpui::TestAppContext,
     ) -> (Entity<AuthPrompt>, &mut gpui::VisualTestContext) {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
-        let (shell, cx) = app.add_window_view(|window, cx| {
-            TestWindow(cx.new(|cx| AuthPrompt::new(WindowState::new(window, &paths), window, cx)))
+        let (shell, cx) = app.add_window_view(|_, cx| {
+            TestWindow(cx.new(|cx| AuthPrompt::new(PromptGate::default(), cx)))
         });
         cx.update(|window, _| window.activate_window());
         (shell.read_with(cx, |shell, _| shell.0.clone()), cx)
@@ -438,16 +455,14 @@ mod tests {
             "operator@pve · server.example"
         );
         let cancelled = factor.cancelled.clone();
-        view.read_with(cx, |view, _| {
-            view.state.authentication.try_send(factor).unwrap()
-        });
+        view.read_with(cx, |view, _| view.sender().try_send(factor).unwrap());
         cx.run_until_parked();
         cx.simulate_input("12");
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 let input = view.pending.as_ref().unwrap().inputs[0].clone();
                 assert_eq!(input.read(cx).value(), "12");
-                view.state.set_locked(true);
+                view.gate.set_locked(true);
                 view.suspend(cx);
                 assert!(input.read(cx).value().is_empty());
                 view.answer(window, cx);
@@ -470,9 +485,7 @@ mod tests {
     fn informational_round_continues_with_enter_and_no_answers(app: &mut gpui::TestAppContext) {
         let (view, cx) = window(app);
         let (challenge, mut reply) = challenge("Read the notice before continuing.".into(), vec![]);
-        view.read_with(cx, |view, _| {
-            view.state.authentication.try_send(challenge).unwrap()
-        });
+        view.read_with(cx, |view, _| view.sender().try_send(challenge).unwrap());
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(
@@ -511,9 +524,7 @@ mod tests {
                 },
             ],
         );
-        view.read_with(cx, |view, _| {
-            view.state.authentication.try_send(challenge).unwrap()
-        });
+        view.read_with(cx, |view, _| view.sender().try_send(challenge).unwrap());
         cx.run_until_parked();
         let button = cx.debug_bounds("auth-continue").expect("visible action");
         assert!(

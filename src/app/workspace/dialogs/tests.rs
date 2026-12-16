@@ -312,6 +312,7 @@ fn connection_footer_distinguishes_renaming_from_changes_to_a_live_desktop(
     cx.simulate_resize(size(px(1024.), px(700.)));
     workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
+        let slot = ws.reserve_pane(None, None);
         ws.add_rdp(
             profile.clone(),
             crate::app::rdp_view::RdpLaunch {
@@ -321,8 +322,7 @@ fn connection_footer_distinguishes_renaming_from_changes_to_a_live_desktop(
                 view: None,
                 secret: rustterm::config::Secret::new(String::new()).into(),
             },
-            None,
-            None,
+            slot,
             window,
             cx,
         );

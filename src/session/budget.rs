@@ -47,6 +47,11 @@ fn evict(session: &Shared) {
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Arc::from([]);
     session.command_completion.send_replace(None);
+    session
+        .search
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     *session
         .shell_state
         .lock()

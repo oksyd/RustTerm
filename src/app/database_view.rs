@@ -282,6 +282,10 @@ impl DatabaseView {
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
+    pub(in crate::app) fn is_connecting(&self) -> bool {
+        matches!(self.state, State::Connecting)
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(
             self.state,

@@ -523,8 +523,6 @@ pub fn rebase_local_edits(
         &applied.settings,
     )?;
     applied.app_lock = current.app_lock.clone();
-    applied.workspace = current.workspace.clone();
-    applied.recent_connections = current.recent_connections.clone();
     applied.rdp_views = current.rdp_views.clone();
     applied.validate()?;
     Ok(applied)

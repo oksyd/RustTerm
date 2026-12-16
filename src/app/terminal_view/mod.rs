@@ -14,6 +14,7 @@ mod links;
 mod paint;
 mod paste_preview;
 mod render;
+mod search;
 mod shell;
 mod snapshot;
 mod transfer;
@@ -37,6 +38,7 @@ use rustterm::terminal::Snapshot;
 use std::{ops::Range, sync::Arc};
 
 const PADDING: f32 = 8.;
+const MAX_RETAINED_RUNS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TerminalKind {
@@ -70,7 +72,7 @@ pub struct TerminalView {
     search_seed_task: Option<Task<()>>,
     search_open: bool,
     search_case: bool,
-    search_scope: rustterm::terminal::SearchScope,
+    search_scope: search::Scope,
     show_final_alternate: bool,
     _search_subscription: Subscription,
     snapshot: Option<Arc<Snapshot>>,

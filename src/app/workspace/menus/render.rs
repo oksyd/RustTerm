@@ -1,4 +1,4 @@
-use super::{Menu, MenuAction};
+use super::{Menu, MenuAction, MenuItem};
 use crate::app::ui::{Icon, icon};
 use crate::app::{pane::Pane, ui, window_frame::WindowFrame, workspace::Workspace};
 use gpui::{
@@ -15,8 +15,8 @@ const MENU_GAP: f32 = ui::popup::GAP;
 
 impl Workspace {
     pub(in crate::app::workspace) fn render_menu(
-        &self,
-        window: &Window,
+        &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.menu_in(window)?;
@@ -25,6 +25,10 @@ impl Workspace {
         } else {
             menu
         };
+        let items = self.menu_items(parent, cx);
+        if matches!(parent, Menu::Transfers(_)) && !self.align_transfer_menu(&items, window, cx) {
+            return None;
+        }
         let content = WindowFrame::new(window).content_bounds(window.viewport_size());
         let limits = Bounds::new(
             content.origin + point(px(MENU_GAP), px(ui::TITLE_HEIGHT + MENU_GAP)),
@@ -33,7 +37,7 @@ impl Workspace {
                 (content.size.height - px(ui::TITLE_HEIGHT + 2. * MENU_GAP)).max(px(1.)),
             ),
         );
-        let requested = self.menu_size(parent, limits.size, cx);
+        let requested = self.menu_size(parent, items.len(), limits.size);
         let parent_bounds = if let Some(index) = menu.button_index() {
             let trigger = self.ui_for(window).menu.button_bounds[index]?;
             ui::popup::at_button(trigger, requested, limits, menu.category().is_none())
@@ -61,9 +65,16 @@ impl Workspace {
                 )
                 .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
         }
-        backdrop =
-            backdrop.child(self.render_menu_popup(parent, parent_bounds, content, window, cx));
+        backdrop = backdrop.child(self.render_menu_popup(
+            parent,
+            &items,
+            parent_bounds,
+            content,
+            window,
+            cx,
+        ));
         if menu == Menu::NewConnection {
+            let items = self.menu_items(menu, cx);
             let index = Menu::File
                 .items()
                 .iter()
@@ -75,16 +86,22 @@ impl Workspace {
             let child_bounds = place_submenu(
                 parent_bounds,
                 row_y,
-                self.menu_size(menu, limits.size, cx),
+                self.menu_size(menu, items.len(), limits.size),
                 limits,
             );
-            backdrop =
-                backdrop.child(self.render_menu_popup(menu, child_bounds, content, window, cx));
+            backdrop = backdrop.child(self.render_menu_popup(
+                menu,
+                &items,
+                child_bounds,
+                content,
+                window,
+                cx,
+            ));
         }
         Some(backdrop.into_any_element())
     }
 
-    fn menu_size(&self, menu: Menu, available: Size<Pixels>, cx: &gpui::App) -> Size<Pixels> {
+    fn menu_size(&self, menu: Menu, count: usize, available: Size<Pixels>) -> Size<Pixels> {
         let width = match menu {
             Menu::Tab(_) => 240.,
             Menu::ConnectionType => 196.,
@@ -100,8 +117,7 @@ impl Workspace {
         };
         size(
             px(width).min(available.width),
-            px(self.menu_items(menu, cx).len() as f32 * ROW_HEIGHT + 2. * MENU_PADDING + header)
-                .min(available.height),
+            px(count as f32 * ROW_HEIGHT + 2. * MENU_PADDING + header).min(available.height),
         )
     }
 
@@ -131,6 +147,7 @@ impl Workspace {
     fn render_menu_popup(
         &self,
         menu: Menu,
+        entries: &[MenuItem],
         bounds: Bounds<Pixels>,
         content: Bounds<Pixels>,
         window: &Window,
@@ -197,7 +214,7 @@ impl Workspace {
             .overflow_y_scroll()
             .map(ui::preserve_scroll_axes)
             .track_scroll(scroll);
-        for (index, item) in self.menu_items(menu, cx).iter().enumerate() {
+        for (index, item) in entries.iter().enumerate() {
             let action = item.action;
             let submenu = matches!(action, MenuAction::NewConnection);
             let enabled = self.action_enabled(action, window, cx);
@@ -313,7 +330,7 @@ impl Workspace {
                                     if submenu {
                                         this.menu_action(action, window, cx);
                                     } else if this.ui_for(window).menu.index != index {
-                                        this.ui_for_mut(window).menu.index = index;
+                                        this.ui_for_mut(window).menu.select(index, action);
                                         cx.notify();
                                     }
                                 }

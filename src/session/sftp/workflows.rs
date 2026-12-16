@@ -33,12 +33,12 @@ pub enum SftpConflictPolicy {
 }
 
 pub(super) struct TransferPlan {
-    client: std::sync::Weak<ClientInner>,
     local: PathBuf,
     remote: String,
     upload: bool,
     policy: SftpConflictPolicy,
-    running: tokio::sync::Mutex<()>,
+    // Only one run may own the checkpoints. Keep its transport weakly for cleanup.
+    running: tokio::sync::Mutex<std::sync::Weak<ClientInner>>,
     manifest: Mutex<Option<Arc<Manifest>>>,
     checkpoints: Mutex<BTreeMap<usize, Checkpoint>>,
     completed: Mutex<BTreeMap<usize, u64>>,
@@ -117,15 +117,13 @@ impl TransferPlan {
         remote: String,
         upload: bool,
         policy: SftpConflictPolicy,
-        client: &Arc<ClientInner>,
     ) -> Self {
         Self {
-            client: Arc::downgrade(client),
             local,
             remote,
             upload,
             policy,
-            running: tokio::sync::Mutex::new(()),
+            running: Default::default(),
             manifest: Mutex::new(None),
             checkpoints: Mutex::new(BTreeMap::new()),
             completed: Mutex::new(BTreeMap::new()),
@@ -135,10 +133,11 @@ impl TransferPlan {
     pub(super) async fn run(
         &self,
         raw: &RawSftpSession,
-        stop: &CancellationToken,
+        client: &Arc<ClientInner>,
         state: &TransferState,
     ) -> Result<SftpTransferOutcome, SftpError> {
-        let _running = self.running.try_lock().map_err(|_| SftpError::Busy)?;
+        let mut running = self.running.try_lock().map_err(|_| SftpError::Busy)?;
+        *running = Arc::downgrade(client);
         let existing = self
             .manifest
             .lock()
@@ -227,7 +226,7 @@ impl TransferPlan {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
             let (result, checkpoint) = if self.upload {
-                self.upload_file(raw, stop, state, job, checkpoint, base)
+                self.upload_file(raw, &client.stop, state, job, checkpoint, base)
                     .await
             } else {
                 self.download_file(raw, state, job, checkpoint, base).await
@@ -740,7 +739,8 @@ impl Drop for TransferPlan {
     fn drop(&mut self) {
         let paths = self.cleanup_paths();
         let Some(client) = self
-            .client
+            .running
+            .get_mut()
             .upgrade()
             .filter(|client| !client.stop.is_cancelled())
         else {

@@ -9,7 +9,9 @@ mod preview;
 mod windows;
 
 use super::Workspace;
+use crate::app::layout::Axis;
 use crate::app::ui;
+use crate::app::workspace::tab_windows::moves::{Destination, Dragged, Edge};
 use drop_site::{Slot, insertion};
 use gpui::prelude::*;
 use gpui::{
@@ -17,6 +19,7 @@ use gpui::{
     Pixels, Point, Stateful, Subscription, WeakEntity, Window, WindowId, canvas, div, fill, point,
     px, rgb, size,
 };
+use rustterm::i18n::{messages as key, tr};
 use std::{
     collections::HashMap,
     rc::{Rc, Weak},
@@ -42,8 +45,11 @@ impl gpui::Render for Label {
 }
 
 struct Strip {
+    owner: WeakEntity<Workspace>,
     handle: AnyWindowHandle,
     bounds: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    selected: Option<usize>,
     slots: Vec<Slot>,
     /// The current frame's input handler owns this token. A hidden tab bar must
     /// never accept a drop at an old position (fullscreen, lock, closed window).
@@ -52,17 +58,33 @@ struct Strip {
     scale: f32,
 }
 
+// An unavailable native lookup falls back to GPUI's event coordinates.
+// Only a known external target can bypass the workspace drop zones.
+#[cfg(any(windows, target_os = "linux"))]
+enum NativeTarget {
+    Workspace(WindowId, Point<Pixels>),
+    Outside,
+}
+
 #[derive(Clone, Copy, PartialEq)]
-struct Marker {
-    window: WindowId,
-    before: Option<usize>,
-    x: Pixels,
+enum Marker {
+    Detach,
+    Strip {
+        window: WindowId,
+        before: Option<usize>,
+        x: Pixels,
+    },
+    Pane {
+        window: WindowId,
+        pane: usize,
+        edge: Edge,
+    },
 }
 
 struct Active {
     serial: u64,
     source: AnyWindowHandle,
-    tab: usize,
+    drag: Dragged,
     owner: WeakEntity<Workspace>,
     marker: Option<Marker>,
     native_preview_visible: bool,
@@ -75,6 +97,7 @@ struct Active {
 struct Targets {
     building: HashMap<WindowId, Vec<Slot>>,
     strips: HashMap<WindowId, Strip>,
+    panes: HashMap<WindowId, Vec<(usize, Bounds<Pixels>)>>,
     active: Option<Active>,
     serial: u64,
     #[cfg(target_os = "linux")]
@@ -83,6 +106,159 @@ struct Targets {
     platform: linux::Platform,
 }
 impl Global for Targets {}
+
+pub(in crate::app) fn pane_grip(pane: usize) -> Stateful<Div> {
+    let dots = (0..2).map(|_| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .children((0..3).map(|_| {
+                div()
+                    .size(px(2.))
+                    .rounded_full()
+                    .bg(rgb(ui::colors().muted))
+            }))
+    });
+    let grip = div()
+        .id(("pane-drag", pane))
+        .debug_selector(|| "pane-drag-handle".into())
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .w(px(17.))
+        .h(px(26.))
+        .rounded(px(4.))
+        .hover(|style| style.bg(rgb(ui::colors().hover)))
+        .cursor(gpui::CursorStyle::OpenHand)
+        .tooltip(ui::hint(tr(key::WORKSPACE_DRAG_PANE).to_owned()))
+        .children(dots)
+        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default());
+    draggable_pane(grip, pane)
+}
+
+pub(in crate::app::workspace) fn draggable_pane(
+    element: Stateful<Div>,
+    pane: usize,
+) -> Stateful<Div> {
+    element.on_drag(Label(String::new()), move |_, _, window, cx| {
+        let Some((owner, tab, title)) = cx.try_global::<Targets>().and_then(|targets| {
+            let strip = targets.strips.get(&window.window_handle().window_id())?;
+            let workspace = strip.owner.upgrade()?;
+            let ws = workspace.read(cx);
+            let (tab, _) = ws.window_selection(window);
+            let tab = tab.filter(|tab| tab.layout.is_split() && tab.layout.contains(pane))?;
+            Some((
+                strip.owner.clone(),
+                tab.id,
+                ws.pane_display_name(pane)
+                    .unwrap_or_else(|| tab.title.clone()),
+            ))
+        }) else {
+            return cx.new(|_| Label(String::new()));
+        };
+        begin(
+            Dragged::Pane { tab, pane },
+            owner,
+            &Label(title),
+            window,
+            cx,
+        )
+    })
+}
+
+pub(in crate::app::workspace) fn begin_area(window: &Window, cx: &mut App) {
+    let targets = cx.default_global::<Targets>();
+    targets.panes.retain(|id, _| {
+        targets
+            .strips
+            .get(id)
+            .is_some_and(|s| s.live.strong_count() > 0)
+    });
+    targets
+        .panes
+        .entry(window.window_handle().window_id())
+        .or_default()
+        .clear();
+}
+
+pub(in crate::app::workspace) fn detach_preview(window: &Window, cx: &App) -> Option<Div> {
+    let active = cx.try_global::<Targets>()?.active.as_ref()?;
+    (active.source == window.window_handle() && active.marker == Some(Marker::Detach)).then(|| {
+        div()
+            .absolute()
+            .top(px(10.))
+            .w_full()
+            .flex()
+            .justify_center()
+            .debug_selector(|| "tab-detach-preview".into())
+            .child(ui::tooltip_surface(tr(key::WORKSPACE_DRAG_DETACH), window))
+    })
+}
+
+pub(in crate::app::workspace) fn pane_site(
+    id: usize,
+    ws: &Workspace,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let host = window.window_handle().window_id();
+    let covered = ws.window_dock(window).overlay
+        || (window.window_handle() == ws.main_window && ws.sidebar_overlay_active());
+    let preview = cx.try_global::<Targets>().and_then(|targets| {
+        let active = targets.active.as_ref()?;
+        let Marker::Pane { window, pane, edge } = active.marker? else {
+            return None;
+        };
+        if window != host || pane != id {
+            return None;
+        }
+        ws.preview_split(active.drag, host, id, edge, cx)
+            .map(|ratio| (edge, ratio))
+    });
+    canvas(
+        move |bounds, _, cx| {
+            if covered {
+                return;
+            }
+            cx.default_global::<Targets>()
+                .panes
+                .entry(host)
+                .or_default()
+                .push((id, bounds));
+        },
+        move |mut bounds, _, window, _| {
+            let Some((edge, ratio)) = preview else {
+                return;
+            };
+            let (origin, extent) = match edge.axis() {
+                Axis::Horizontal => (&mut bounds.origin.x, &mut bounds.size.width),
+                Axis::Vertical => (&mut bounds.origin.y, &mut bounds.size.height),
+            };
+            let first = *extent * ratio;
+            if edge.before() {
+                *extent = first;
+            } else {
+                let divider = px(crate::app::layout::WorkspaceLayout::DIVIDER_WIDTH);
+                *origin += first + divider;
+                *extent = (*extent - first - divider).max(px(0.));
+            }
+            let accent = ui::colors().accent;
+            window.paint_quad(gpui::quad(
+                bounds.inset(px(3.)),
+                px(5.),
+                gpui::rgba((accent << 8) | 0x36),
+                px(2.),
+                rgb(accent),
+                gpui::BorderStyle::default(),
+            ));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
 
 pub(in crate::app::workspace) fn drop_slot(element: Stateful<Div>, id: usize) -> Stateful<Div> {
     element.child(
@@ -113,65 +289,78 @@ pub(in crate::app::workspace) fn tab(
     owner: WeakEntity<Workspace>,
 ) -> Stateful<Div> {
     drop_slot(element, id).on_drag(Label(title), move |label, _, window, cx| {
-        let escape = cx.intercept_keystrokes(|event, window, cx| {
-            if event.keystroke.key == "escape"
-                && cx.default_global::<Targets>().active.take().is_some()
-            {
-                #[cfg(target_os = "linux")]
-                cx.default_global::<Targets>().platform.end();
-                cx.stop_active_drag(window);
-                cx.stop_propagation();
-                cx.refresh_windows();
-            }
-        });
-        #[cfg(target_os = "linux")]
-        if cx.default_global::<Targets>().quit.is_none() {
-            let callback = cx.on_app_quit(|cx| {
-                cx.default_global::<Targets>().platform = linux::Platform::default();
-                std::future::ready(())
-            });
-            cx.default_global::<Targets>().quit = Some(callback);
-        }
-        let targets = cx.default_global::<Targets>();
-        targets.serial = targets.serial.wrapping_add(1);
-        let serial = targets.serial;
-        targets.active = Some(Active {
-            serial,
-            source: window.window_handle(),
-            tab: id,
-            owner: owner.clone(),
-            marker: None,
-            native_preview_visible: false,
-            #[cfg(windows)]
-            preview: None,
-            _escape: escape,
-        });
-        #[cfg(target_os = "linux")]
-        targets.platform.begin(window);
-        #[cfg(any(windows, target_os = "linux"))]
-        preview::start(&label.0, serial, window, cx);
-        cx.refresh_windows();
-        cx.new(|cx| {
-            cx.on_release(move |_, cx| {
-                let targets = cx.default_global::<Targets>();
-                if targets
-                    .active
-                    .as_ref()
-                    .is_some_and(|drag| drag.serial == serial)
-                {
-                    targets.active = None;
-                    #[cfg(target_os = "linux")]
-                    targets.platform.end();
-                    cx.refresh_windows();
-                }
-            })
-            .detach();
-            label.clone()
-        })
+        begin(Dragged::Tab(id), owner.clone(), label, window, cx)
     })
 }
 
-pub(in crate::app::workspace) fn strip(element: Stateful<Div>) -> Stateful<Div> {
+fn begin(
+    drag: Dragged,
+    owner: WeakEntity<Workspace>,
+    label: &Label,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Entity<Label> {
+    let escape = cx.intercept_keystrokes(|event, window, cx| {
+        if event.keystroke.key == "escape" && cx.default_global::<Targets>().active.take().is_some()
+        {
+            #[cfg(target_os = "linux")]
+            cx.default_global::<Targets>().platform.end();
+            cx.stop_active_drag(window);
+            cx.stop_propagation();
+            cx.refresh_windows();
+        }
+    });
+    #[cfg(target_os = "linux")]
+    if cx.default_global::<Targets>().quit.is_none() {
+        let callback = cx.on_app_quit(|cx| {
+            cx.default_global::<Targets>().platform = linux::Platform::default();
+            std::future::ready(())
+        });
+        cx.default_global::<Targets>().quit = Some(callback);
+    }
+    let targets = cx.default_global::<Targets>();
+    targets.serial = targets.serial.wrapping_add(1);
+    let serial = targets.serial;
+    targets.active = Some(Active {
+        serial,
+        source: window.window_handle(),
+        drag,
+        owner,
+        marker: None,
+        native_preview_visible: false,
+        #[cfg(windows)]
+        preview: None,
+        _escape: escape,
+    });
+    #[cfg(target_os = "linux")]
+    targets.platform.begin(window);
+    #[cfg(any(windows, target_os = "linux"))]
+    preview::start(&label.0, serial, window, cx);
+    cx.refresh_windows();
+    cx.new(|cx| {
+        cx.on_release(move |_, cx| {
+            let targets = cx.default_global::<Targets>();
+            if targets
+                .active
+                .as_ref()
+                .is_some_and(|drag| drag.serial == serial)
+            {
+                targets.active = None;
+                #[cfg(target_os = "linux")]
+                targets.platform.end();
+                cx.refresh_windows();
+            }
+        })
+        .detach();
+        label.clone()
+    })
+}
+
+pub(in crate::app::workspace) fn strip(
+    element: Stateful<Div>,
+    selected: Option<usize>,
+    owner: WeakEntity<Workspace>,
+) -> Stateful<Div> {
     element
         .on_drag_move::<Label>(|event, window, cx| {
             if event.event.pressed_button == Some(MouseButton::Left) {
@@ -180,7 +369,7 @@ pub(in crate::app::workspace) fn strip(element: Stateful<Div>) -> Stateful<Div> 
         })
         .child(
             canvas(
-                |bounds, window, cx| {
+                move |bounds, window, cx| {
                     #[cfg(target_os = "linux")]
                     let compositor = cx.compositor_name();
                     let targets = cx.default_global::<Targets>();
@@ -200,8 +389,11 @@ pub(in crate::app::workspace) fn strip(element: Stateful<Div>) -> Stateful<Div> 
                     targets.strips.insert(
                         id,
                         Strip {
+                            owner,
                             handle,
                             bounds,
+                            viewport: Bounds::new(Point::default(), window.viewport_size()),
+                            selected,
                             slots,
                             live: Rc::downgrade(&live),
                             native,
@@ -222,14 +414,15 @@ pub(in crate::app::workspace) fn strip(element: Stateful<Div>) -> Stateful<Div> 
                         window.set_window_cursor_style(gpui::CursorStyle::ClosedHand);
                         cx.defer(|cx| cx.default_global::<Targets>().platform.after_paint());
                     }
-                    if let Some(marker) = cx
+                    if let Some(Marker::Strip {
+                        window: host, x, ..
+                    }) = cx
                         .try_global::<Targets>()
                         .and_then(|t| t.active.as_ref()?.marker)
-                        && marker.window == id
+                        && host == id
                     {
-                        let x = marker
-                            .x
-                            .clamp(bounds.left(), (bounds.right() - px(2.)).max(bounds.left()));
+                        let x =
+                            x.clamp(bounds.left(), (bounds.right() - px(2.)).max(bounds.left()));
                         let line = Bounds::new(
                             point(x, bounds.top() + px(3.)),
                             size(px(2.), (bounds.size.height - px(6.)).max(px(1.))),
@@ -263,13 +456,37 @@ pub(in crate::app::workspace) fn strip(element: Stateful<Div>) -> Stateful<Div> 
 }
 
 impl Targets {
-    fn hit(&self, window: WindowId, position: Point<Pixels>) -> Option<Marker> {
+    fn hit(&self, drag: Dragged, window: WindowId, position: Point<Pixels>) -> Option<Marker> {
         let strip = self.strips.get(&window)?;
-        if strip.live.strong_count() == 0 || !strip.bounds.contains(&position) {
+        if strip.live.strong_count() == 0 {
             return None;
         }
+        if !strip.bounds.contains(&position) {
+            if !strip.viewport.contains(&position) {
+                return (!strip.bounds.dilate(px(12.)).contains(&position))
+                    .then_some(Marker::Detach);
+            }
+            let &(pane, bounds) = self
+                .panes
+                .get(&window)?
+                .iter()
+                .find(|(_, bounds)| bounds.contains(&position))?;
+            // Dragging down over the active tab's own contents must still work
+            // in a maximized window. Other neutral areas have no drop action.
+            if matches!(drag, Dragged::Tab(id) if Some(id) == strip.selected) {
+                return (position.y > strip.bounds.bottom() + px(12.)).then_some(Marker::Detach);
+            }
+            if matches!(drag, Dragged::Pane { pane: from, .. } if from == pane) {
+                return None;
+            }
+            return Some(Marker::Pane {
+                window,
+                pane,
+                edge: drop_site::edge(bounds, position)?,
+            });
+        }
         let (before, edge) = insertion(&strip.slots, position.x.into());
-        Some(Marker {
+        Some(Marker::Strip {
             window,
             before,
             x: if strip.slots.is_empty() {
@@ -279,30 +496,27 @@ impl Targets {
             },
         })
     }
-}
 
-fn hit_target(position: Point<Pixels>, window: &Window, cx: &mut App) -> Option<Marker> {
-    let targets = cx.default_global::<Targets>();
-    #[cfg(target_os = "linux")]
-    if let Some(over) = targets.platform.target(&targets.strips) {
-        return over.and_then(|(id, local)| targets.hit(id, local));
+    fn hit_target(&mut self, position: Point<Pixels>, window: &Window) -> Option<Marker> {
+        let drag = self.active.as_ref()?.drag;
+        #[cfg(target_os = "linux")]
+        let native = self.platform.target(&self.strips);
+        #[cfg(windows)]
+        let native = windows::target(&self.strips);
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(over) = native {
+            return match over {
+                NativeTarget::Workspace(id, local) => self.hit(drag, id, local),
+                NativeTarget::Outside => Some(Marker::Detach),
+            };
+        }
+        self.hit(drag, window.window_handle().window_id(), position)
     }
-    #[cfg(windows)]
-    if let Some(over) = windows::target(&targets.strips) {
-        return over.and_then(|(id, local)| targets.hit(id, local));
-    }
-    targets.hit(window.window_handle().window_id(), position)
 }
 
 fn update_marker(position: Point<Pixels>, window: &Window, cx: &mut App) {
-    if cx
-        .try_global::<Targets>()
-        .is_none_or(|targets| targets.active.is_none())
-    {
-        return;
-    }
-    let marker = hit_target(position, window, cx);
     let targets = cx.default_global::<Targets>();
+    let marker = targets.hit_target(position, window);
     let Some(active) = targets.active.as_mut() else {
         return;
     };
@@ -325,14 +539,8 @@ fn update_marker(position: Point<Pixels>, window: &Window, cx: &mut App) {
 }
 
 fn release(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    if cx
-        .try_global::<Targets>()
-        .is_none_or(|targets| targets.active.is_none())
-    {
-        return;
-    }
-    let marker = hit_target(position, window, cx);
     let targets = cx.default_global::<Targets>();
+    let marker = targets.hit_target(position, window);
     let Some(active) = targets.active.take() else {
         return;
     };
@@ -344,30 +552,32 @@ fn release(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
         active.preview = None;
         active
     };
-    let source = active.source.window_id();
-    let strip = targets.strips.get(&source);
-    let near = strip.is_some_and(|s| s.bounds.dilate(px(12.)).contains(&position));
-    let event_in_source = source == window.window_handle().window_id();
     cx.stop_active_drag(window);
     window.prevent_default();
     cx.stop_propagation();
     cx.refresh_windows();
 
     #[cfg(target_os = "linux")]
-    if event_in_source && linux::needs_focus_resolution(window, cx) {
-        linux::finish_after_release(active, position, marker, near, cx);
+    if active.source == window.window_handle() && linux::needs_focus_resolution(window, cx) {
+        linux::finish_after_release(active, marker, cx);
         return;
     }
-    finish(active, marker, near && event_in_source, cx);
+    finish(active, marker, cx);
 }
 
-fn finish(active: Active, marker: Option<Marker>, near: bool, cx: &mut App) {
+fn finish(active: Active, marker: Option<Marker>, cx: &mut App) {
     #[cfg(target_os = "linux")]
     cx.default_global::<Targets>().platform.end();
-    if marker.is_none() && near {
-        return;
-    }
-    let id = active.tab;
+    let (host, placement) = match marker {
+        Some(Marker::Strip { window, before, .. }) => (Some(window), Destination::Strip(before)),
+        Some(Marker::Pane { window, pane, edge }) => {
+            (Some(window), Destination::Edge { pane, edge })
+        }
+        Some(Marker::Detach) => (None, Destination::Strip(None)),
+        None => return,
+    };
+    let drag = active.drag;
+    let id = drag.tab();
     let owner = active.owner;
     cx.defer(move |cx| {
         let _ = active.source.update(cx, |_, window, cx| {
@@ -375,13 +585,11 @@ fn finish(active: Active, marker: Option<Marker>, near: bool, cx: &mut App) {
                 if ws.host_of_tab(id) != Some(active.source) {
                     return;
                 }
-                ws.move_dragged_tab(
-                    id,
-                    marker.map(|m| m.window),
-                    marker.and_then(|m| m.before),
-                    window,
-                    cx,
-                )
+                if let (Dragged::Tab(tab), Destination::Strip(before)) = (drag, placement) {
+                    ws.move_dragged_tab(tab, host, before, window, cx);
+                } else {
+                    ws.move_content(drag, host, placement, window, cx);
+                }
             });
         });
     });
@@ -390,53 +598,180 @@ fn finish(active: Active, marker: Option<Marker>, near: bool, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::workspace::Startup;
-    use rustterm::config::{AppConfig, AppPaths, ConfigLock, LocalConfig, Profile};
+    use crate::app::workspace::test_support;
+    use rustterm::config::{AppConfig, LocalConfig, Profile};
+
+    fn first_tab(cx: &mut gpui::VisualTestContext) -> (usize, Point<Pixels>) {
+        cx.update(|window, cx| {
+            let strip = &cx.global::<Targets>().strips[&window.window_handle().window_id()];
+            let slot = &strip.slots[0];
+            (
+                slot.first,
+                point(px(slot.left.midpoint(slot.right)), strip.bounds.center().y),
+            )
+        })
+    }
+
+    fn start(cx: &mut gpui::VisualTestContext, from: Point<Pixels>) {
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(
+            from + point(px(6.), px(1.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert!(cx.update(|_, cx| cx.global::<Targets>().active.is_some()));
+    }
+
+    fn drag(cx: &mut gpui::VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
+        start(cx, from);
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dragging_a_live_tab_to_an_edge_and_back_preserves_both_sessions(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::pane::Pane;
+        let (_dir, ws, cx) = test_support::workspace(app, AppConfig::default());
+        cx.simulate_resize(size(px(1500.), px(900.)));
+        let (first, second, entity) = ws.update_in(cx, |ws, window, cx| {
+            let first = ws.focused;
+            let Pane::Terminal(view) = &ws.panes[&first] else {
+                panic!("terminal")
+            };
+            let entity = view.entity_id();
+            let config = LocalConfig {
+                #[cfg(unix)]
+                shell: "/bin/true".into(),
+                ..Default::default()
+            };
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(
+                Profile::local("Second", config.clone()),
+                ws.local_session(&config),
+                slot,
+                window,
+                cx,
+            );
+            (first, ws.focused, entity)
+        });
+        cx.run_until_parked();
+        let (_, from) = first_tab(cx);
+        let edge = cx.update(|window, _| point(px(18.), window.viewport_size().height / 2.));
+        drag(cx, from, edge);
+        cx.simulate_keystrokes("escape");
+        cx.simulate_mouse_up(edge, MouseButton::Left, Default::default());
+        cx.update(|_, cx| assert_eq!(ws.read(cx).tabs.len(), 2));
+        drag(cx, from, edge);
+        cx.update(|_, cx| {
+            let workspace = ws.read(cx);
+            assert_eq!(workspace.tabs.len(), 2);
+            let active = cx.global::<Targets>().active.as_ref().unwrap();
+            let Some(Marker::Pane {
+                window,
+                pane,
+                edge: Edge::Left,
+            }) = active.marker
+            else {
+                panic!("left edge preview")
+            };
+            assert_eq!(pane, second);
+            assert!(
+                workspace
+                    .preview_split(active.drag, window, pane, Edge::Left, cx)
+                    .is_some()
+            );
+        });
+        cx.simulate_mouse_up(edge, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.tabs.len(), 1);
+            assert!(
+                ws.detached.is_empty(),
+                "the edge should split inside the current window"
+            );
+            assert_eq!(ws.tabs[0].layout.leaves(), [first, second]);
+            assert_eq!(ws.focused, first);
+        });
+        let grip = cx
+            .debug_bounds("pane-drag-handle")
+            .expect("split grip")
+            .center();
+        drag(cx, grip, from);
+        cx.simulate_mouse_up(from, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.tabs.len(), 2);
+            assert!(ws.tabs.iter().all(|tab| !tab.layout.is_split()));
+            assert_eq!(ws.panes.len(), 2);
+            assert!(matches!(&ws.panes[&first],Pane::Terminal(view) if view.entity_id()==entity));
+        });
+    }
+
+    #[gpui::test]
+    fn tool_overlay_does_not_accept_drops_on_the_hidden_session(app: &mut gpui::TestAppContext) {
+        let (_dir, ws, cx) = test_support::workspace(app, Default::default());
+        cx.simulate_resize(size(px(520.), px(630.)));
+        ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_session_tool(crate::app::pane::SessionTool::Commands, window, cx);
+        });
+        cx.run_until_parked();
+        let (_, origin) = first_tab(cx);
+        let overlay = cx.debug_bounds("session-utility").unwrap().center();
+        drag(cx, origin, overlay);
+        cx.simulate_mouse_up(overlay, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| {
+            assert!(ws.detached.is_empty());
+            assert!(ws.dock.overlay);
+        });
+    }
+
+    #[gpui::test]
+    fn dropping_over_window_chrome_cancels_but_crossing_the_window_detaches(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ws, cx) = test_support::workspace(app, Default::default());
+        cx.simulate_resize(size(px(1360.), px(800.)));
+        cx.run_until_parked();
+        let (tab, origin) = first_tab(cx);
+        let outside =
+            cx.update(|window, _| point(window.viewport_size().width + px(90.), px(250.)));
+        let footer = cx.debug_bounds("panel-buttons").unwrap().center();
+        drag(cx, origin, footer);
+        cx.simulate_mouse_up(footer, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| {
+            assert!(
+                ws.detached.is_empty(),
+                "the footer is not a new-window target"
+            );
+            assert_eq!(ws.tabs[0].id, tab);
+        });
+        drag(cx, origin, outside);
+        cx.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| {
+            assert!(ws.tabs.is_empty());
+            assert_eq!(ws.detached.values().next().unwrap().tabs[0].id, tab);
+        });
+    }
 
     #[gpui::test]
     fn dragging_out_then_back_transfers_the_same_tab_and_escape_keeps_its_host(
         app: &mut gpui::TestAppContext,
     ) {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = AppPaths::discover(Some(directory.path().join("config"))).unwrap();
-        let lock = ConfigLock::acquire(&paths.config).unwrap();
-        let (ws, main) = app.add_window_view(|window, cx| {
-            Workspace::new(
-                AppConfig::default(),
-                paths,
-                lock,
-                Startup {
-                    profile: Profile::local("Local", LocalConfig::default()),
-                    panes: 1,
-                    restore: false,
-                    rdp_file: None,
-                    exit_update: Default::default(),
-                },
-                window,
-                cx,
-            )
-        });
-        let locate = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|w, cx| {
-                let strip = &cx.global::<Targets>().strips[&w.window_handle().window_id()];
-                let slot = strip.slots.first().unwrap();
-                point(px(slot.left.midpoint(slot.right)), strip.bounds.center().y)
-            })
-        };
-        let initial = main.update(|_, cx| ws.read(cx).tabs[0].id);
-        let origin = locate(main);
+        let (_dir, ws, main) = test_support::workspace(app, AppConfig::default());
+        let (initial, origin) = first_tab(main);
         let outside = origin + point(px(0.), px(90.));
-        let start = |cx: &mut gpui::VisualTestContext, p: Point<Pixels>| {
-            cx.simulate_mouse_down(p, MouseButton::Left, Default::default());
-            cx.simulate_mouse_move(
-                p + point(px(6.), px(1.)),
-                MouseButton::Left,
-                Default::default(),
-            );
-            assert!(cx.update(|_, cx| cx.global::<Targets>().active.is_some()));
-        };
         start(main, origin);
         main.simulate_mouse_move(outside, MouseButton::Left, Default::default());
+        main.run_until_parked();
+        assert!(main.debug_bounds("tab-detach-preview").is_some());
         main.simulate_keystrokes("escape");
         main.simulate_mouse_up(outside, MouseButton::Left, Default::default());
         assert!(main.update(|_, cx| ws.read(cx).detached.is_empty()));
@@ -451,7 +786,7 @@ mod tests {
             detached.handle.into()
         });
         let mut detached = gpui::VisualTestContext::from_window(other, main);
-        let origin = locate(&mut detached);
+        let (_, origin) = first_tab(&mut detached);
         start(&mut detached, origin);
         let destination = main.update(|w, cx| {
             cx.global::<Targets>().strips[&w.window_handle().window_id()]
@@ -464,7 +799,7 @@ mod tests {
             assert_eq!(ws.read(cx).tabs[0].id, initial);
             assert!(ws.read(cx).detached.is_empty());
         });
-        let origin = locate(main);
+        let (_, origin) = first_tab(main);
         start(main, origin);
         ws.update_in(main, |ws, window, cx| {
             ws.config.app_lock.password_hash =

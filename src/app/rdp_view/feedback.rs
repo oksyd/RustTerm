@@ -1,0 +1,410 @@
+//! The workspace footer and the immersive desktop present the same message.
+//! The owning subsystem retains its state until that specific message is resolved.
+use super::clipboard::{ContentKind, Feedback, Operation};
+use super::*;
+use gpui::{AnyElement, CursorStyle, MouseButton, div, px, rgb};
+use std::time::Duration;
+use ui::Icon;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Request,
+    Logon,
+    #[cfg(feature = "rdp-enterprise")]
+    Sharing,
+    Hint(&'static str),
+    Clipboard(u64),
+    ReceivedFiles(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Error,
+    Warning,
+    Hint,
+    Progress,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Item {
+    source: Source,
+    kind: Kind,
+    text: String,
+    retry_copy: bool,
+}
+
+impl Item {
+    fn new(source: Source, kind: Kind, text: String) -> Self {
+        Self {
+            source,
+            kind,
+            text,
+            retry_copy: false,
+        }
+    }
+
+    fn color(&self) -> u32 {
+        match self.kind {
+            Kind::Error => ui::colors().danger,
+            Kind::Warning => ui::colors().warning,
+            Kind::Hint | Kind::Progress => ui::colors().muted,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Presentation {
+    expiry: Option<(Item, Task<()>)>,
+    dismissed_files: Option<u64>,
+    hidden_progress: Option<Item>,
+}
+
+impl RdpView {
+    fn clipboard_item(&self) -> Option<Item> {
+        let feedback = self.clipboard.feedback.as_ref()?;
+        let kind = match feedback {
+            Feedback::Rejected(_) | Feedback::FileFailed { .. } => Kind::Error,
+            Feedback::ReadingFiles | Feedback::Waiting | Feedback::Requesting => Kind::Progress,
+            Feedback::RemoteEmpty => Kind::Warning,
+            Feedback::Message(i18n_key::COMMON_FILE_TRANSFER_CANCELLED) => Kind::Hint,
+            Feedback::Message(_) => Kind::Warning,
+        };
+        let mut item = Item::new(
+            Source::Clipboard(self.clipboard.revision()),
+            kind,
+            self.clipboard.feedback_text()?,
+        );
+        // Only repeat a read. A paste or upload may already have taken effect.
+        item.retry_copy = matches!(
+            feedback,
+            Feedback::RemoteEmpty
+                | Feedback::Rejected(rustterm::rdp::RdpError::ClipboardUnavailable)
+        ) && matches!(
+            self.clipboard.operation,
+            Some(Operation::Receive(ContentKind::Text | ContentKind::Unknown))
+        ) && self.config.clipboard
+            && self.input_enabled();
+        (self.feedback.hidden_progress.as_ref() != Some(&item)).then_some(item)
+    }
+
+    fn active_item(&self) -> Option<Item> {
+        if self.state == State::Connected
+            && let Some(message) = &self.error
+        {
+            return Some(Item::new(Source::Request, Kind::Error, message.render()));
+        }
+        if let Some(message) = &self.logon {
+            return Some(Item::new(Source::Logon, Kind::Error, message.render()));
+        }
+        let clipboard = self.clipboard_item();
+        if clipboard
+            .as_ref()
+            .is_some_and(|item| item.kind == Kind::Error)
+        {
+            return clipboard;
+        }
+        if let Some(key) = self.notice {
+            let kind = match key {
+                i18n_key::RDP_LOCAL_MONITORS_UNAVAILABLE
+                | i18n_key::RDP_DISPLAY_LAYOUT_DECLINED
+                | i18n_key::RDP_DESKTOP_LAYOUT_LIMITS
+                | i18n_key::RDP_RELATIVE_MOUSE_FAILED => Kind::Warning,
+                _ => Kind::Hint,
+            };
+            return Some(Item::new(Source::Hint(key), kind, tr(key).to_owned()));
+        }
+        if clipboard.is_some() {
+            return clipboard;
+        }
+        if let Some(transfer) = self.incoming_files.as_ref().filter(|t| t.ready())
+            && self.feedback.dismissed_files != Some(transfer.offer_id)
+        {
+            return Some(Item::new(
+                Source::ReceivedFiles(transfer.offer_id),
+                Kind::Hint,
+                transfer.text(),
+            ));
+        }
+        #[cfg(feature = "rdp-enterprise")]
+        if let Some(status) = self.sharing.filter(|s| !s.interactive) {
+            return Some(Item::new(
+                Source::Sharing,
+                Kind::Progress,
+                sharing_text(status).to_owned(),
+            ));
+        }
+        None
+    }
+
+    fn dismiss_item(&mut self, expected: &Item, cx: &mut Context<Self>) {
+        if self.active_item().as_ref() != Some(expected) {
+            return;
+        }
+        match expected.source {
+            Source::Request => self.error = None,
+            Source::Logon => self.logon = None,
+            Source::Hint(_) => self.notice = None,
+            Source::Clipboard(_) if expected.kind == Kind::Progress => {
+                self.feedback.hidden_progress = Some(expected.clone());
+            }
+            Source::Clipboard(_) => self.clipboard.feedback = None,
+            Source::ReceivedFiles(id) => self.feedback.dismissed_files = Some(id),
+            #[cfg(feature = "rdp-enterprise")]
+            Source::Sharing => return,
+        }
+        self.feedback.expiry = None;
+        cx.emit(PaneEvent::Activity);
+        cx.notify();
+    }
+
+    fn schedule_hint_expiry(&mut self, item: Option<&Item>, cx: &mut Context<Self>) {
+        let hint = item.filter(|item| item.kind == Kind::Hint);
+        if self.feedback.expiry.as_ref().map(|(item, _)| item) == hint {
+            return;
+        }
+        self.feedback.expiry = hint.cloned().map(|item| {
+            let shown = item.clone();
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let _ = this.update(cx, |this, cx| this.dismiss_item(&shown, cx));
+            });
+            (item, task)
+        });
+    }
+
+    pub(super) fn feedback_row(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let item = self.active_item();
+        self.schedule_hint_expiry(item.as_ref(), cx);
+        let item = item?;
+        let mut row = div()
+            .flex()
+            .min_w_0()
+            .flex_1()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id(("rdp-feedback", self.index))
+                    .debug_selector(|| "rdp-feedback".into())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(item.color()))
+                    .tooltip(ui::hint(item.text.clone()))
+                    .child(item.text.clone()),
+            );
+        if item.kind == Kind::Error {
+            row = row.child(ui::copy_error_button(item.text.clone()));
+        }
+        if item.retry_copy {
+            let expected = item.clone();
+            row = row.child(
+                ui::icon_button(
+                    ("rdp-retry", self.index),
+                    Icon::Refresh,
+                    i18n_key::COMMON_RETRY,
+                )
+                .debug_selector(|| "rdp-retry".into())
+                .size(px(22.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if window.is_window_active()
+                        && this.active_item().as_ref() == Some(&expected)
+                        && !this.window_state.prompts.is_busy()
+                    {
+                        this.focus.focus(window);
+                        this.copy_clipboard(cx);
+                    }
+                })),
+            );
+        }
+        if matches!(item.source, Source::Clipboard(_)) || item.kind != Kind::Progress {
+            row = row.child(
+                ui::icon_button(
+                    ("rdp-dismiss", self.index),
+                    Icon::Close,
+                    i18n_key::TERMINAL_DISMISS_NOTICE,
+                )
+                .debug_selector(|| "rdp-dismiss".into())
+                .size(px(22.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window);
+                    this.dismiss_item(&item, cx);
+                })),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    pub(super) fn fullscreen_feedback(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.fullscreen
+            || self.menu.is_some()
+            || !self.preedit.is_empty()
+            || !self.has_live_desktop()
+            || !self.surface_visible()
+        {
+            return None;
+        }
+        let row = self.feedback_row(cx)?;
+        let width = (window.viewport_size().width - px(24.)).clamp(px(0.), px(440.));
+        let mut panel = div()
+            .absolute()
+            .bottom(px(12.))
+            .left(px(12.))
+            .w(width)
+            .px_2()
+            .h(px(32.))
+            .rounded(px(6.))
+            .bg(rgb(ui::colors().raised))
+            .border_1()
+            .border_color(rgb(ui::colors().border))
+            .text_size(px(12.))
+            .flex()
+            .items_center()
+            .occlude()
+            .cursor(CursorStyle::Arrow)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(row);
+        for &(button, _) in input::DESKTOP_MOUSE_BUTTONS {
+            panel = panel
+                .on_mouse_down(button, move |_, window, cx| {
+                    if button == MouseButton::Left {
+                        window.prevent_default();
+                    }
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
+        }
+        Some(panel)
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::super::*;
+    use std::time::Duration;
+
+    #[gpui::test]
+    fn fullscreen_dismissal_only_removes_the_visible_message(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.fullscreen = true;
+                view.toolbar_visible = false;
+                view.toolbar_pinned = false;
+                view.notice = Some(i18n_key::RDP_CONTROL_CLIPBOARD_HELP);
+                view.clipboard.feedback = Some(clipboard::Feedback::RemoteEmpty);
+                view.handle_event(
+                    RdpEvent::RequestRejected(rustterm::rdp::RdpError::InputBusy),
+                    window,
+                    cx,
+                );
+                assert!(view.notice.is_some() && view.clipboard.feedback.is_some());
+                view.handle_event(
+                    RdpEvent::Logon(Some(rustrdp::LogonNotification::Busy(42))),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        for remaining in [3, 2] {
+            let button = cx
+                .debug_bounds("rdp-dismiss")
+                .expect("fullscreen feedback")
+                .center();
+            cx.simulate_mouse_down(button, gpui::MouseButton::Left, Default::default());
+            cx.update(|_, cx| assert!(view.read(cx).pressed_buttons.is_empty()));
+            cx.simulate_mouse_up(button, gpui::MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let view = view.read(cx);
+                assert!(view.error.is_none());
+                assert_eq!(view.logon.is_some(), remaining == 3);
+                assert!(view.notice.is_some() && view.clipboard.feedback.is_some());
+                assert!(view.focus.is_focused(window));
+                assert!(view.pressed_buttons.is_empty());
+            });
+        }
+        cx.background_executor.advance_clock(Duration::from_secs(7));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.notice.is_none());
+            assert!(view.clipboard.feedback.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn releasing_a_desktop_drag_over_the_notice_finishes_only_the_drag(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.fullscreen = true;
+                view.control = control::KeyboardControl::Limited(Message::new(
+                    i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+                ));
+                view.notice = Some(i18n_key::RDP_CONTROL_CLIPBOARD_HELP);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds("rdp-dismiss").unwrap().center();
+        let desktop = cx.update(|_, cx| view.read(cx).bounds.unwrap().center());
+        cx.simulate_mouse_down(desktop, gpui::MouseButton::Left, Default::default());
+        cx.update(|_, cx| assert!(!view.read(cx).pressed_buttons.is_empty()));
+        cx.simulate_mouse_move(close, Some(gpui::MouseButton::Left), Default::default());
+        cx.simulate_mouse_up(close, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.pressed_buttons.is_empty());
+            assert!(view.physical_buttons.is_empty());
+            assert!(view.notice.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn retry_is_only_offered_for_a_remote_clipboard_read(app: &mut gpui::TestAppContext) {
+        use clipboard::{ContentKind, Feedback, Operation};
+        let (view, cx, _session) = test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.fullscreen = true;
+                view.clipboard.operation = Some(Operation::Send(ContentKind::Text));
+                view.clipboard.feedback = Some(Feedback::Rejected(
+                    rustterm::rdp::RdpError::ClipboardUnavailable,
+                ));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-feedback").is_some());
+        assert!(cx.debug_bounds("rdp-retry").is_none());
+        view.update(&mut cx.cx, |view, cx| {
+            view.clipboard.operation = Some(Operation::Receive(ContentKind::Text));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let retry = cx.debug_bounds("rdp-retry").unwrap();
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        let request = cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.focus.is_focused(window));
+            assert!(view.clipboard.awaiting_copy_offer());
+            view.clipboard.revision()
+        });
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).clipboard.revision(), request));
+    }
+}
