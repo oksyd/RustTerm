@@ -110,7 +110,7 @@ impl FileAction {
         match self {
             Self::Upload => view.choose_upload(window, cx),
             Self::NewFolder => view.begin_name(false, window, cx),
-            Self::Preview => view.preview_selected(window, cx),
+            Self::Preview => view.preview_selected(cx),
             Self::Download => view.download_entries(view.selected_entries(), window, cx),
             Self::CopyPath => copy_remote_paths(&view.entries, &view.selected, cx),
             Self::Rename => view.begin_name(true, window, cx),

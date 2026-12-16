@@ -31,6 +31,22 @@ enum Target {
     Container(DockerClient, String),
 }
 impl Workspace {
+    pub(super) fn rehost_monitors(
+        &self,
+        pane: usize,
+        state: &crate::app::interaction::WindowState,
+        cx: &mut App,
+    ) {
+        if let Some(monitor) = self.resources.monitors.get(&pane) {
+            monitor
+                .model
+                .update(cx, |model, cx| model.rehost(state, cx));
+        }
+        if let Some(view) = self.docker_view(pane) {
+            view.update(cx, |view, cx| view.rehost(state, cx));
+        }
+    }
+
     fn resource_target(&self, pane: usize, cx: &App) -> Option<(Uuid, Target)> {
         let Pane::Terminal(terminal) = self.panes.get(&pane)? else {
             return None;
@@ -51,14 +67,14 @@ impl Workspace {
     fn resource_view(&self, pane: usize) -> Option<&Entity<ResourceView>> {
         self.resources.monitors.get(&pane)?.view.as_ref()
     }
-    pub(super) fn resource_summary(&self) -> Option<Entity<MetricsView>> {
+    pub(super) fn resource_summary(&self, window: &Window) -> Option<Entity<MetricsView>> {
         self.config
             .settings
             .status_bar_monitoring
             .then(|| {
                 self.resources
                     .monitors
-                    .get(&self.focused)
+                    .get(&self.window_focus(window))
                     .map(|m| m.summary.clone())
             })
             .flatten()
@@ -75,37 +91,42 @@ impl Workspace {
             Target::Host(client) => {
                 self.resources
                     .registry
-                    .host(session, client, self.window_state.clone(), cx)
+                    .host(session, client, self.host_state(window).clone(), cx)
             }
             Target::Container(client, id) => {
                 self.resources
                     .registry
-                    .container(client, id, self.window_state.clone(), cx)
+                    .container(client, id, self.host_state(window).clone(), cx)
             }
         };
         let interest = model.read(cx).subscribe();
         let summary = cx.new(|cx| MetricsView::new(model.clone(), cx));
-        let subscription = cx.subscribe_in(&summary, window, move |this, entity, _, window, cx| {
-            if this.focused != pane
-                || this
-                    .resources
-                    .monitors
-                    .get(&pane)
-                    .is_none_or(|m| &m.summary != entity)
-            {
-                return;
-            }
-            if this.lock_screen.locked
-                || this.closing
-                || this.modal.is_some()
-                || this.palette.open
-                || this.window_state.prompts.is_busy()
-                || this.input_composing(window, cx)
-            {
-                return;
-            }
-            this.open_session_tool(SessionTool::Resources, window, cx);
-        });
+        let subscription = Self::subscribe_hosted(
+            move |ws| ws.pane_window(pane),
+            &summary,
+            cx,
+            move |this, entity, _, window, cx| {
+                if this.window_focus(window) != pane
+                    || this
+                        .resources
+                        .monitors
+                        .get(&pane)
+                        .is_none_or(|m| &m.summary != entity)
+                {
+                    return;
+                }
+                if this.lock_screen.locked
+                    || this.closing
+                    || this.modal_in(window).is_some()
+                    || this.ui_for(window).palette.is_open()
+                    || this.window_state.prompts.is_busy()
+                    || this.input_composing(window, cx)
+                {
+                    return;
+                }
+                this.open_session_tool(SessionTool::Resources, window, cx);
+            },
+        );
         self.resources.monitors.insert(
             pane,
             Monitor {
@@ -123,30 +144,41 @@ impl Workspace {
         let Some(monitor) = self.resources.monitors.get(&pane) else {
             return;
         };
-        let view =
-            cx.new(|cx| ResourceView::new(monitor.model.clone(), self.window_state.clone(), cx));
-        let subscription =
-            cx.subscribe_in(&view, window, move |this, entity, event, window, cx| {
+        let view = cx.new(|cx| {
+            ResourceView::new(monitor.model.clone(), self.host_state(window).clone(), cx)
+        });
+        let subscription = Self::subscribe_hosted(
+            move |ws| ws.pane_window(pane),
+            &view,
+            cx,
+            move |this, entity, event, window, cx| {
                 if this.resource_view(pane) != Some(entity) {
                     return;
                 }
-                if matches!(event, ResourceEvent::Close) && pane == this.focused {
+                if matches!(event, ResourceEvent::Close) && pane == this.window_focus(window) {
                     this.close_utility_panel(window, cx);
                 }
-            });
+            },
+        );
         let monitor = self.resources.monitors.get_mut(&pane).unwrap();
         monitor.view = Some(view);
         monitor.view_subscription = Some(subscription);
     }
     pub(super) fn sync_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut panes: Vec<_> = self.resources.monitors.keys().copied().collect();
-        if !panes.contains(&self.focused) {
-            panes.push(self.focused);
+        if !panes.contains(&self.window_focus(window)) {
+            panes.push(self.window_focus(window));
         }
         for pane in panes {
             let target = self.resource_target(pane, cx);
-            let selected = self.tools.get(&pane) == Some(&SessionTool::Resources);
-            let wanted = pane == self.focused
+            if self
+                .pane_window(pane)
+                .is_some_and(|host| host != window.window_handle())
+            {
+                continue;
+            }
+            let selected = self.window_dock(window).tool_for(pane) == Some(SessionTool::Resources);
+            let wanted = pane == self.window_focus(window)
                 && (selected || self.config.settings.status_bar_monitoring)
                 && !self.lock_screen.locked
                 && !self.closing;
@@ -157,7 +189,7 @@ impl Workspace {
             });
             let restore = replace
                 && selected
-                && pane == self.focused
+                && pane == self.window_focus(window)
                 && self
                     .resource_view(pane)
                     .is_some_and(|view| view.read(cx).owns_focus(window, cx));
@@ -178,17 +210,18 @@ impl Workspace {
             }
             if restore
                 && !self.lock_screen.locked
-                && self.modal.is_none()
-                && !self.palette.open
+                && self.modal_in(window).is_none()
+                && !self.ui_for(window).palette.is_open()
                 && !self.window_state.prompts.is_busy()
             {
                 self.focus_active_tool(window, cx);
             }
         }
     }
-    pub(super) fn active_resources(&self) -> Option<Entity<ResourceView>> {
-        (self.tools.get(&self.focused) == Some(&SessionTool::Resources))
-            .then(|| self.resource_view(self.focused).cloned())
-            .flatten()
+    pub(super) fn active_resources(&self, window: &Window) -> Option<Entity<ResourceView>> {
+        (self.window_dock(window).tool_for(self.window_focus(window))
+            == Some(SessionTool::Resources))
+        .then(|| self.resource_view(self.window_focus(window)).cloned())
+        .flatten()
     }
 }

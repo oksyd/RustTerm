@@ -22,26 +22,51 @@ pub(super) fn panel_width(dock: Option<f32>, window: &Window) -> f32 {
     })
 }
 
+pub(super) fn tools_width() -> f32 {
+    3. * BUTTON_WIDTH + 2. * BUTTON_GAP + 17.
+}
+
 impl Workspace {
     pub(super) fn follow_dock_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tool) = self.dock_tool else {
+        let focused = self.window_focus(window);
+        let dock = self.window_dock(window);
+        let Some(tool) = dock.tool() else {
             return;
         };
         if self.window_state.is_locked() {
             return;
         }
+        if dock.overlay && dock.tool_for(focused).is_none() {
+            self.window_dock_mut(window).close();
+            self.sync_visibility(cx);
+            self.restore_focus(window, cx);
+            return;
+        }
         let needs_files = tool == SessionTool::Files
             && self
                 .files
-                .get(&self.focused)
+                .get(&focused)
                 .is_none_or(|files| !files.read(cx).is_connected())
-            && matches!(self.panes.get(&self.focused), Some(Pane::Terminal(view)) if view.read(cx).sftp_client().is_some());
-        if needs_files || self.tools.get(&self.focused) != Some(&tool) {
+            && matches!(self.panes.get(&focused), Some(Pane::Terminal(view)) if view.read(cx).sftp_client().is_some());
+        if needs_files
+            || dock.tool_for(focused) != Some(tool)
+            || (tool == SessionTool::Commands
+                && !self.command_views.contains_key(&focused)
+                && matches!(self.panes.get(&focused), Some(Pane::Terminal(_))))
+        {
             self.bind_session_tool(tool, window, cx);
         }
     }
 
-    pub(super) fn render_panel_buttons(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_panel_buttons(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focused = self.window_focus(window);
+        let dock = self.window_dock(window);
+        let detached = window.window_handle() != self.main_window;
         let mut buttons = div()
             .id("panel-buttons")
             .debug_selector(|| "panel-buttons".into())
@@ -56,11 +81,11 @@ impl Workspace {
             .w(px(width))
             .border_l_1()
             .border_color(rgb(ui::colors().border));
-        let terminal = self.panes.get(&self.focused).and_then(|pane| match pane {
+        let terminal = self.panes.get(&focused).and_then(|pane| match pane {
             Pane::Terminal(view) => Some(view.read(cx)),
             _ => None,
         });
-        let files_available = self.files.contains_key(&self.focused)
+        let files_available = self.files.contains_key(&focused)
             || terminal.is_some_and(|view| view.sftp_client().is_some());
         let docker_available = terminal.is_some_and(|view| view.resource_session().is_some());
         for (id, tool, icon, label, available) in [
@@ -93,7 +118,10 @@ impl Workspace {
                 true,
             ),
         ] {
-            let selected = tool.map_or(self.sidebar_visible, |tool| self.dock_tool == Some(tool));
+            if detached && tool.is_none() {
+                continue;
+            }
+            let selected = tool.map_or(self.sidebar_visible, |tool| dock.tool() == Some(tool));
             // An already open tool can always be closed, including after moving
             // to a session that cannot provide that tool. Its position is stable.
             let enabled = available || selected;
@@ -111,12 +139,9 @@ impl Workspace {
                 tr(label).to_owned()
             };
             if !available {
-                let reason = if self
-                    .pane_profiles
-                    .get(&self.focused)
-                    .is_some_and(|profile| {
-                        matches!(profile.connection, rustterm::config::Connection::Ssh(_))
-                    }) {
+                let reason = if self.pane_profiles.get(&focused).is_some_and(|profile| {
+                    matches!(profile.connection, rustterm::config::Connection::Ssh(_))
+                }) {
                     key::WORKSPACE_WAITING_FOR_SSH_CONNECTION
                 } else {
                     key::WORKSPACE_TOOL_NEEDS_SSH

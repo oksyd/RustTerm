@@ -1,0 +1,300 @@
+use super::{Workspace, menus::Menu};
+use crate::app::{
+    pane::{Pane, SessionTool},
+    transfer::{Activity, Source},
+    ui::{self, Icon},
+};
+use gpui::{AnyElement, App, Context, EntityId, Window, div, prelude::*, px, rgb};
+use rustterm::i18n::messages as i18n_key;
+
+/// The same pane can have both an SFTP queue and a terminal transfer.
+/// A reconnect can also replace a view without replacing its pane id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TransferTarget {
+    pane: usize,
+    view: EntityId,
+    pub source: Source,
+}
+
+pub(super) struct TransferStatus {
+    pub target: TransferTarget,
+    pub label: String,
+    count: usize,
+    failed: usize,
+    metric: Option<String>,
+}
+
+impl Workspace {
+    pub(super) fn background_transfers(&self, cx: &App) -> Vec<TransferStatus> {
+        let mut entries = Vec::new();
+        for tab in self.all_tabs() {
+            for pane in tab.layout.pane_ids() {
+                let mut add = |view, activity: Activity| {
+                    let session = self
+                        .pane_display_name(pane)
+                        .unwrap_or_else(|| tab.title.clone());
+                    let session = if activity.count > 1 {
+                        rustterm::trf!(
+                            i18n_key::SFTP_SESSION_TRANSFER_COUNT,
+                            session = session,
+                            count = activity.count
+                        )
+                    } else {
+                        session
+                    };
+                    let label = format!(
+                        "{} · {session} · {}",
+                        activity.source.label(),
+                        activity.detail
+                    );
+                    entries.push(TransferStatus {
+                        target: TransferTarget {
+                            pane,
+                            view,
+                            source: activity.source,
+                        },
+                        label,
+                        count: activity.count,
+                        failed: activity.failed,
+                        metric: activity.metric,
+                    });
+                };
+                if let Some(files) = self.files.get(&pane)
+                    && let Some(activity) = files.read(cx).transfer_activity()
+                {
+                    add(files.entity_id(), activity);
+                }
+                match self.panes.get(&pane) {
+                    Some(Pane::Terminal(view)) => {
+                        if let Some(activity) = view.read(cx).transfer_activity() {
+                            add(view.entity_id(), activity);
+                        }
+                    }
+                    Some(Pane::Rdp(view)) => {
+                        if let Some(activity) = view.read(cx).transfer_activity() {
+                            add(view.entity_id(), activity);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        entries
+    }
+
+    pub(super) fn show_transfers(
+        &mut self,
+        target: TransferTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_pane_window(target.pane, window, cx, move |ws, window, cx| {
+            if ws.input_composing(window, cx)
+                || !ws
+                    .background_transfers(cx)
+                    .iter()
+                    .any(|e| e.target == target)
+            {
+                return;
+            }
+            if ws.window_dock(window).overlay && target.source != Source::Sftp {
+                ws.close_utility_panel(window, cx);
+            }
+            ws.focus_pane(target.pane, window, cx);
+            match target.source {
+                Source::Sftp => {
+                    ws.open_session_tool(SessionTool::Files, window, cx);
+                    if let Some(files) = ws.files.get(&target.pane) {
+                        files.read(cx).reveal_transfers();
+                    }
+                }
+                Source::RdpReceive(_) | Source::RdpSend(_) => {
+                    if let Some(Pane::Rdp(view)) = ws.panes.get(&target.pane) {
+                        view.update(cx, |view, cx| view.show_transfer_actions(window, cx));
+                    }
+                }
+                Source::Zmodem { run, id } => {
+                    if let Some(Pane::Terminal(view)) = ws.panes.get(&target.pane) {
+                        view.update(cx, |view, cx| view.reveal_transfer(run, id, window, cx));
+                    }
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    pub(super) fn render_transfer_status(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let entries = self.background_transfers(cx);
+        let first = entries.first()?;
+        let failed = entries.iter().any(|entry| entry.failed > 0);
+        let count: usize = entries.iter().map(|entry| entry.count).sum();
+        let tooltip = entries
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let target = (entries.len() == 1).then_some(first.target);
+        let color = if failed {
+            ui::colors().warning
+        } else {
+            ui::colors().muted
+        };
+        let icon = if failed {
+            Icon::Warning
+        } else if let Some(target) = target {
+            target.source.icon()
+        } else {
+            Icon::Folder
+        };
+        let menu = Menu::Transfers(window.window_handle().window_id());
+        let metric = if count == 1 && width >= 80. {
+            first
+                .metric
+                .clone()
+                .unwrap_or_else(|| first.target.source.label().into())
+        } else {
+            count.to_string()
+        };
+        Some(
+            div()
+                .id("background-transfers")
+                .debug_selector(|| "background-transfers".into())
+                .relative()
+                .h_full()
+                .max_w(px(width))
+                .flex_shrink_0()
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_color(rgb(color))
+                .tab_index(0)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(ui::colors().hover)))
+                .focus(|s| s.bg(rgb(ui::colors().selected)))
+                .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
+                .child(self.menu_button_bounds(menu, cx))
+                .child(ui::icon(icon).size(px(12.)).text_color(rgb(color)))
+                .when(width >= 120. && target.is_some(), |button| {
+                    button.child(self.session_label(first.target.pane, ""))
+                })
+                .child(div().min_w_0().truncate().child(metric))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(target) = target {
+                        this.show_transfers(target, window, cx);
+                    } else {
+                        this.toggle_menu(menu, window, cx);
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustterm::config::{LocalConfig, Profile};
+
+    #[gpui::test]
+    fn transfer_menu_survives_a_notice_and_never_activates_a_removed_job(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, workspace, cx) = super::super::test_support::workspace(app, Default::default());
+        let (first, _peer1, _) = crate::app::terminal_view::upload_request();
+        let (second, _peer2, _) = crate::app::terminal_view::upload_request();
+        let (home, one, two) = workspace.update_in(cx, |ws, window, cx| {
+            let home = ws.focused;
+            ws.add_session(
+                Profile::local("one", LocalConfig::default()),
+                Ok(first),
+                None,
+                None,
+                window,
+                cx,
+            );
+            let one = ws.focused;
+            ws.add_session(
+                Profile::local("two", LocalConfig::default()),
+                Ok(second),
+                None,
+                None,
+                window,
+                cx,
+            );
+            let two = ws.focused;
+            ws.focus_pane(home, window, cx);
+            window.activate_window();
+            (home, one, two)
+        });
+        cx.run_until_parked();
+        let badge = cx.debug_bounds("background-transfers").unwrap();
+        cx.simulate_click(badge.center(), Default::default());
+        let selected = workspace.update_in(cx, |ws, window, cx| {
+            assert!(matches!(ws.menu_in(window), Some(Menu::Transfers(_))));
+            ws.notices.report(
+                super::super::NoticeSource::Workspace,
+                rustterm::i18n::Message::from_error("save interrupted"),
+            );
+            cx.notify();
+            let entries = ws.background_transfers(cx);
+            assert_eq!(entries.len(), 2);
+            assert_eq!([entries[0].target.pane, entries[1].target.pane], [one, two]);
+            entries[0].target
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |ws, window, cx| {
+            assert!(matches!(ws.menu_in(window), Some(Menu::Transfers(_))));
+            ws.remove_panes(&[one], window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |ws, window, cx| {
+            assert!(ws.menu_in(window).is_none());
+            ws.show_transfers(selected, window, cx);
+            assert_eq!(ws.focused, home);
+            assert_eq!(ws.background_transfers(cx)[0].target.pane, two);
+        });
+    }
+
+    #[gpui::test]
+    fn background_rz_transfer_links_to_the_terminal_without_opening_sftp(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (session, _peer, _request) = crate::app::terminal_view::upload_request();
+        let id = ws.update_in(cx, |ws, window, cx| {
+            let first = ws.focused;
+            ws.add_session(
+                Profile::local("build", LocalConfig::default()),
+                Ok(session),
+                None,
+                None,
+                window,
+                cx,
+            );
+            let id = ws.focused;
+            ws.focus_pane(first, window, cx);
+            id
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let entries = ws.read(cx).background_transfers(cx);
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].label.contains("build"));
+            assert!(entries[0].label.contains("ZMODEM"));
+        });
+        let badge = cx.debug_bounds("background-transfers").unwrap();
+        cx.simulate_click(badge.center(), Default::default());
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.focused, id);
+            assert!(ws.dock.tool().is_none());
+        });
+    }
+}

@@ -538,6 +538,25 @@ impl ProfileForm {
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
+        self.rdp.imported
+            || self.draft(cx) != self.initial
+            || self.pve_certificate.is_some()
+            || self.credentials_changed(cx)
+    }
+
+    // Renaming and regrouping a profile do not change the running desktop.
+    pub fn has_desktop_edits(&self, cx: &App) -> bool {
+        self.kind == ProfileKind::Rdp
+            && (self
+                .fields
+                .any_changed(cx, |key| key != i18n_key::COMMON_NAME)
+                || self.rdp != self.initial.rdp
+                || self.ssh_profile != self.initial.ssh_profile
+                || self.vpn_enabled != self.initial.vpn_enabled
+                || self.credentials_changed(cx))
+    }
+
+    fn credentials_changed(&self, cx: &App) -> bool {
         #[cfg(feature = "rdp-enterprise")]
         if self.rdg_password_enabled(cx)
             && (self.rdp_view.gateway_password_cleared
@@ -545,10 +564,7 @@ impl ProfileForm {
         {
             return true;
         }
-        self.rdp.imported
-            || self.draft(cx) != self.initial
-            || self.pve_certificate.is_some()
-            || self.credential_dirty(cx)
+        self.credential_dirty(cx)
             || (self.vpn_enabled
                 && (self.vpn_password_cleared || !self.vpn_password.read(cx).value().is_empty()))
     }

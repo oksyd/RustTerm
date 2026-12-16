@@ -235,23 +235,27 @@ impl SettingsForm {
         if !sync.unlocked || sync.restore {
             page = page
                 .child(
-                    disclosure("sync-restore", key::SYNC_RECOVERY_OPTIONAL, sync.restore).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            if this.sync.remote_secret.read(cx).is_composing() {
-                                return;
-                            }
-                            this.sync.restore = !this.sync.restore;
-                            if this.sync.restore {
-                                this.sync.remote_secret.read(cx).focus(window);
-                            } else {
-                                this.sync
-                                    .remote_secret
-                                    .update(cx, |field, cx| field.clear(cx));
-                                this.sync.password.read(cx).focus(window);
-                            }
-                            cx.notify();
-                        }),
-                    ),
+                    ui::disclosure(
+                        "sync-restore",
+                        tr(key::SYNC_RECOVERY_OPTIONAL),
+                        sync.restore,
+                        None,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.sync.remote_secret.read(cx).is_composing() {
+                            return;
+                        }
+                        this.sync.restore = !this.sync.restore;
+                        if this.sync.restore {
+                            this.sync.remote_secret.read(cx).focus(window);
+                        } else {
+                            this.sync
+                                .remote_secret
+                                .update(cx, |field, cx| field.clear(cx));
+                            this.sync.password.read(cx).focus(window);
+                        }
+                        cx.notify();
+                    })),
                 )
                 .when(sync.restore, |page| {
                     page.child(div().child(sync.remote_secret.clone()))
@@ -297,8 +301,8 @@ impl SettingsForm {
 
     fn recovery_controls(&self, cx: &Context<Self>) -> Div {
         let open = !matches!(self.sync.recovery, Recovery::Closed);
-        let toggle = disclosure("sync-recovery-toggle", key::SYNC_RECOVERY, open).on_click(
-            cx.listener(move |this, _, window, cx| {
+        let toggle = ui::disclosure("sync-recovery-toggle", tr(key::SYNC_RECOVERY), open, None)
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if this.sync.password.read(cx).is_composing() {
                     return;
                 }
@@ -310,8 +314,7 @@ impl SettingsForm {
                     this.sync.password.read(cx).focus(window);
                 }
                 cx.notify();
-            }),
-        );
+            }));
         let page = column().child(toggle);
         let page = match self.sync.recovery {
             Recovery::Closed => return page,
@@ -348,26 +351,4 @@ impl SettingsForm {
         };
         page.child(hint(key::SYNC_PASSWORD_HISTORY))
     }
-}
-
-fn disclosure(id: &'static str, label: &'static str, open: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .tab_index(0)
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .gap_2()
-        .min_h(px(38.))
-        .border_b_1()
-        .border_color(rgb(ui::colors().border))
-        .hover(|style| style.bg(rgb(ui::colors().hover)))
-        .focus(|style| style.border_color(rgb(ui::colors().accent)))
-        .child(div().flex_1().child(tr(label)))
-        .child(ui::icon(if open {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        }))
 }

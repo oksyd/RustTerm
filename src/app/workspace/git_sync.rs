@@ -1,5 +1,6 @@
 use super::{Modal, Workspace};
 use crate::app::forms::{SettingsForm, SettingsSection, SyncAction};
+use crate::app::workspace::NoticeSource;
 use gpui::{Context, Entity, Task, Window};
 use rustterm::{
     config::{
@@ -63,7 +64,7 @@ impl Workspace {
     }
 
     fn update_sync_form(&self, cx: &mut Context<Self>) {
-        if let Some(Modal::Settings(form)) = &self.modal {
+        if let Some(Modal::Settings(form)) = &self.main_ui.dialog.modal {
             form.update(cx, |form, cx| {
                 form.sync.busy = self.git_sync.busy;
                 form.sync.unlocked = self.git_sync.session.is_some();
@@ -77,9 +78,7 @@ impl Workspace {
 
     fn clear_sync_conflicts(&mut self) {
         self.git_sync.conflicts.clear();
-        if self.error == Some(key::SYNC_REVIEW_CONFLICTS.into()) {
-            self.error = None;
-        }
+        self.notices.resolve(NoticeSource::Sync);
     }
 
     pub(super) fn lock_git_sync(&mut self) {
@@ -146,7 +145,7 @@ impl Workspace {
         if self.git_sync.debounce.is_some()
             || self.git_sync.session.is_none()
             || !self.git_sync.conflicts.is_empty()
-            || self.modal.is_some()
+            || self.main_ui.dialog.modal.is_some()
             || !self.can_start_git_sync()
         {
             return;
@@ -162,7 +161,7 @@ impl Workspace {
                     return;
                 }
                 this.git_sync.pending = true;
-                if this.modal.is_none() && this.can_start_git_sync() {
+                if this.main_ui.dialog.modal.is_none() && this.can_start_git_sync() {
                     this.prepare_git_sync(None, false, window, cx);
                 }
             });
@@ -215,7 +214,7 @@ impl Workspace {
             return;
         }
         let modal_generation = self.modal_generation;
-        self.modal_error = None;
+        self.main_ui.dialog.error = None;
         let (prefs, password, origin) = form.update(cx, |form, cx| form.sync.request(cx));
         self.git_sync.busy = true;
         self.git_sync.feedback = None;
@@ -236,7 +235,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(session) => {
-                        if let Some(Modal::Settings(form)) = &this.modal {
+                        if let Some(Modal::Settings(form)) = &this.main_ui.dialog.modal {
                             form.update(cx, |form, cx| {
                                 form.sync
                                     .set_binding(Some(session.preferences().clone()), cx);
@@ -282,7 +281,7 @@ impl Workspace {
             ),
             PasswordError::Backup => {
                 if modal_generation == self.modal_generation
-                    && let Some(Modal::Settings(form)) = &self.modal
+                    && let Some(Modal::Settings(form)) = &self.main_ui.dialog.modal
                 {
                     form.update(cx, |form, cx| {
                         form.reveal_field(
@@ -315,7 +314,7 @@ impl Workspace {
         let password = form.update(cx, |form, cx| form.sync.take_recovery_password(cx));
         let Some(password) = password else { return };
         let modal_generation = self.modal_generation;
-        self.modal_error = None;
+        self.main_ui.dialog.error = None;
         self.git_sync.busy = true;
         self.git_sync.feedback = None;
         let generation = self.git_sync.generation;
@@ -332,7 +331,7 @@ impl Workspace {
                     match verified {
                         Ok(true) => {
                             if modal_generation == this.modal_generation
-                                && let Some(Modal::Settings(form)) = &this.modal
+                                && let Some(Modal::Settings(form)) = &this.main_ui.dialog.modal
                             {
                                 form.update(cx, |form, _| {
                                     form.sync.recovery_verified(Secret::new(
@@ -349,7 +348,7 @@ impl Workspace {
                         ),
                         Err(err) => {
                             if modal_generation == this.modal_generation {
-                                this.modal_error = Some(Message::from_error(err));
+                                this.main_ui.dialog.error = Some(Message::from_error(err));
                             }
                         }
                     }
@@ -389,7 +388,7 @@ impl Workspace {
                     this.update_sync_form(cx);
                     return;
                 }
-                let modal_ready = match &this.modal {
+                let modal_ready = match &this.main_ui.dialog.modal {
                     None => true,
                     Some(Modal::Settings(form)) if manual => {
                         form.read(cx).git_sync_selected() && !form.read(cx).is_dirty(cx)
@@ -408,8 +407,9 @@ impl Workspace {
                         Ok(Preparation::Conflict(conflicts)) => {
                             this.git_sync.conflicts = conflicts;
                             this.git_sync.feedback = Some(key::SYNC_REVIEW_CONFLICTS.into());
-                            if this.modal.is_none() && this.error.is_none() {
-                                this.error = this.git_sync.feedback.clone();
+                            if this.main_ui.dialog.modal.is_none() {
+                                this.notices
+                                    .report(NoticeSource::Sync, key::SYNC_REVIEW_CONFLICTS.into());
                             }
                         }
                         Err(err) => this.git_sync.feedback = Some(Message::from_error(err)),
@@ -486,7 +486,7 @@ impl Workspace {
                             this.git_sync.pending = edited && !this.lock_screen.locked;
                             if changed
                                 && !this.lock_screen.locked
-                                && let Some(Modal::Settings(form)) = &this.modal
+                                && let Some(Modal::Settings(form)) = &this.main_ui.dialog.modal
                             {
                                 form.update(cx, |form, cx| {
                                     *form = SettingsForm::new(
@@ -603,12 +603,17 @@ mod tests {
             super::super::test_support::workspace(app, AppConfig::default());
         workspace.update_in(cx, |ws, _, _| {
             ws.git_sync.conflicts.push("Desktop".into());
-            ws.error = Some(key::SYNC_REVIEW_CONFLICTS.into());
+            ws.notices
+                .report(NoticeSource::Sync, key::SYNC_REVIEW_CONFLICTS.into());
             ws.lock_git_sync();
-            assert!(ws.error.is_none());
-            ws.error = Some(key::UPDATES_BUSY_EXIT.into());
+            assert!(ws.notices.latest().is_none());
+            ws.notices
+                .report(NoticeSource::Workspace, key::UPDATES_BUSY_EXIT.into());
             ws.lock_git_sync();
-            assert_eq!(ws.error, Some(key::UPDATES_BUSY_EXIT.into()));
+            assert_eq!(
+                ws.notices.latest().cloned(),
+                Some(key::UPDATES_BUSY_EXIT.into())
+            );
         });
     }
 

@@ -87,14 +87,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.palette.open
-            || self.palette.editing.is_some()
+        if !self.ui_for(window).palette.is_open()
+            || self.ui_for(window).palette.editing.is_some()
             || self.lock_screen.locked
-            || self.palette.is_composing(cx)
+            || self.ui_for(window).palette.is_composing(cx)
         {
             return;
         }
-        let Some(Pane::Terminal(view)) = self.panes.get(&self.focused) else {
+        let Some(Pane::Terminal(view)) = self.panes.get(&self.window_focus(window)) else {
             return;
         };
         let view = view.clone();
@@ -109,12 +109,12 @@ impl Workspace {
         let current = HistoryRecord::new(
             row.run,
             command,
-            !self.utility_overlay && terminal.can_insert_history_command(row.run),
+            !self.window_dock(window).overlay && terminal.can_insert_history_command(row.run),
         );
         match action {
             HistoryAction::Insert if current.can_insert => {
                 self.close_palette(window, cx);
-                self.focus_pane(self.focused, window, cx);
+                self.focus_pane(self.window_focus(window), window, cx);
                 view.update(cx, |terminal, cx| {
                     terminal.insert_history_command(row.run, row.id, cx)
                 });

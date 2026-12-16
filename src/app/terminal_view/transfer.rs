@@ -1,11 +1,12 @@
 #[cfg(test)]
-mod interaction_tests;
+pub(super) mod interaction_tests;
 
 use super::TerminalView;
 use crate::app::{
     download_location as locations,
     file_transfer::format_bytes,
     local_picker::{self, Purpose},
+    transfer::{self, Activity, Source},
     ui::{self, Icon, escaped_name},
 };
 use gpui::{AnyElement, Context, Window, div, prelude::*, px, rgb};
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct TransferFeedback {
+    // The active connection can still be transferring while an older run is on screen.
+    background: Option<(Uuid, ZmodemStatus)>,
     visible_success: Option<((Uuid, u64), Instant)>,
     last_download: Option<(Uuid, u64, DownloadLocation)>,
 }
@@ -41,6 +44,64 @@ impl TransferFeedback {
 }
 
 impl TerminalView {
+    pub(in crate::app) fn transfer_activity(&self) -> Option<Activity> {
+        let live = self.runs.last()?.id();
+        let (run, status) = self
+            .transfer_feedback
+            .background
+            .as_ref()
+            .or(self.zmodem.as_ref())
+            .filter(|(run, _)| *run == live)?;
+        let failed = matches!(
+            status.phase,
+            ZmodemPhase::Failed | ZmodemPhase::CompletedWithSkips
+        );
+        if !status.is_active() && !failed {
+            return None;
+        }
+        let mut detail = transfer_label(status);
+        let metric = (status.phase == ZmodemPhase::Running).then(|| {
+            let progress = &status.progress;
+            detail.push_str(" · ");
+            detail.push_str(&transfer_metric(progress, false).0);
+            if let Some(rate) = progress.bytes_per_second.filter(|rate| *rate > 0) {
+                detail.push_str(" · ");
+                detail.push_str(&rustterm::trf!(
+                    i18n_key::TERMINAL_ZMODEM_SPEED,
+                    rate = format_bytes(rate)
+                ));
+            }
+            transfer::progress(progress.bytes_transferred, progress.total_bytes)
+        });
+        Some(Activity {
+            source: Source::Zmodem {
+                run: *run,
+                id: status.id,
+            },
+            count: 1,
+            failed: usize::from(failed),
+            detail,
+            metric,
+        })
+    }
+
+    pub(in crate::app) fn reveal_transfer(
+        &mut self,
+        run: Uuid,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.history_run() != Some(run)
+            && let Some(live) = self.runs.last()
+            && live.id() == run
+            && live.zmodem_status().is_some_and(|status| status.id == id)
+        {
+            self.choose_run(self.runs.len().saturating_sub(1), window, cx);
+            self.poll_transfer(window, cx);
+        }
+    }
+
     pub fn active_transfer_warning(&self) -> Option<&'static str> {
         let status = self.runs.last()?.zmodem_status()?;
         status
@@ -65,13 +126,20 @@ impl TerminalView {
             status = run.zmodem_status();
         }
         let transfer = run.zip(status).map(|(run, status)| (run.id(), status));
-        if self.zmodem != transfer {
+        let background = self
+            .runs
+            .last()
+            .filter(|last| run.is_none_or(|shown| last.id() != shown.id()))
+            .and_then(|live| live.zmodem_status().map(|status| (live.id(), status)));
+        if self.zmodem != transfer || self.transfer_feedback.background != background {
+            self.transfer_feedback.background = background;
             if let Some((run, status)) = &transfer
                 && let Some(location) = download_location(status)
             {
                 self.transfer_feedback.last_download = Some((*run, status.id, location));
             }
             self.zmodem = transfer;
+            cx.emit(crate::app::pane::PaneEvent::TransferChanged);
             cx.notify();
         }
         if self.surface_visible
@@ -191,6 +259,7 @@ impl TerminalView {
         if let Some(run) = self.transfer_run(session_id) {
             run.dismiss_zmodem(id);
             self.zmodem = run.zmodem_status().map(|status| (session_id, status));
+            cx.emit(crate::app::pane::PaneEvent::TransferChanged);
             cx.notify();
         }
     }
@@ -583,7 +652,7 @@ fn transfer_metric(progress: &ZmodemProgress, compact: bool) -> (String, Option<
         );
         return (label, None);
     };
-    let percent = (u128::from(bytes.min(total)) * 100 / u128::from(total)) as u8;
+    let percent = transfer::percent(bytes, total);
     let label = if compact {
         format!("{percent}%")
     } else {

@@ -82,11 +82,7 @@ impl CommandHistoryView {
         let insertion_available =
             run.is_some_and(|run| terminal.read(cx).can_insert_history_command(run));
         let menu_focus = cx.focus_handle();
-        let _menu_blur = cx.on_blur(&menu_focus, window, |this: &mut Self, _, cx| {
-            if this.menu.take().is_some() {
-                cx.notify();
-            }
-        });
+        let _menu_blur = Self::menu_blur(&menu_focus, window, cx);
         Self {
             terminal,
             run,
@@ -96,7 +92,7 @@ impl CommandHistoryView {
             integration_enabled,
             integration_available,
             insertion_available,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             bounds: None,
             menu: None,
@@ -105,6 +101,20 @@ impl CommandHistoryView {
             _menu_blur,
             _observe,
         }
+    }
+
+    fn menu_blur(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.on_blur(focus, window, |this: &mut Self, _, cx| {
+            if this.menu.take().is_some() {
+                cx.notify();
+            }
+        })
+    }
+
+    pub fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.bounds = None;
+        self._menu_blur = Self::menu_blur(&self.menu_focus, window, cx);
     }
 
     pub fn focus(&self, window: &mut Window, _: &App) {
@@ -404,7 +414,6 @@ impl Render for CommandHistoryView {
             .text_color(rgb(ui::colors().text))
             .text_size(px(12.))
             .track_focus(&self.focus)
-            .tab_index(0)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Left,

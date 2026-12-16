@@ -2,7 +2,7 @@ use super::Workspace;
 use crate::app::{
     text_input::TextInput,
     ui,
-    workspace::{CredentialState, Modal, TunnelAuth, auth_fields},
+    workspace::{CredentialState, Modal, auth_fields},
 };
 use gpui::{AnyElement, Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use rustterm::{
@@ -19,14 +19,25 @@ enum Owner {
 impl Workspace {
     pub(super) fn credential_fields(
         &self,
-        profile: &Profile,
-        secret: &Entity<TextInput>,
-        secondary: Option<&Entity<TextInput>>,
-        remember: bool,
-        tunnel: Option<&TunnelAuth>,
+        modal: &Modal,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let destination = self.credential_field(Owner::Destination, profile, secret, remember, cx);
+        let Modal::Auth {
+            profile,
+            secret,
+            secondary_secret,
+            remember,
+            tunnel,
+            ..
+        } = modal
+        else {
+            return div().into_any_element();
+        };
+        let secondary = secondary_secret.as_ref();
+        let tunnel = tunnel.as_deref();
+        let destination =
+            self.credential_field(Owner::Destination, profile, secret, *remember, window, cx);
         let telnet = matches!(profile.connection, Connection::Telnet(_));
         let has_target_details = destination.is_some() || secondary.is_some() || telnet;
         div()
@@ -92,6 +103,7 @@ impl Workspace {
                             &tunnel.profile,
                             &tunnel.secret,
                             tunnel.remember,
+                            window,
                             cx,
                         )),
                 )
@@ -105,6 +117,7 @@ impl Workspace {
         profile: &Profile,
         input: &Entity<TextInput>,
         remember: bool,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let field = auth_fields::credential(&profile.connection)?;
@@ -116,7 +129,7 @@ impl Workspace {
                 "tunnel",
             ),
         };
-        match self.credential_state(input) {
+        match self.ui_for(window).dialog.credential_state(input) {
             CredentialState::Loading => {
                 return Some(
                     div()
@@ -178,10 +191,10 @@ impl Workspace {
                 .when(can_save, |group| {
                     group.child(
                         remember_checkbox(remember_id, field.remember_label, remember).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 if let Some(Modal::Auth {
                                     remember, tunnel, ..
-                                }) = &mut this.modal
+                                }) = &mut this.ui_for_mut(window).dialog.modal
                                 {
                                     match owner {
                                         Owner::Destination => *remember = !*remember,

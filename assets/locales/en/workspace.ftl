@@ -27,6 +27,9 @@ workspace-apply-and-save = Apply and save
 workspace-arguments-json-array = Arguments (JSON array)
 
 workspace-automatic-reconnect-paused-for-name-reconnect-manually-to-authenticate = Automatic reconnect paused for { $name }. Reconnect manually to authenticate.
+workspace-target-changed = The destination or tunnel changed. Reopen the connection from the connection list.
+workspace-target-removed = This connection was deleted. Add it again to reconnect.
+workspace-previous-target = Previous target
 
 workspace-background-color-rgb = Background color (RGB)
 
@@ -75,6 +78,10 @@ workspace-command-name = Command name
 
 workspace-command-palette = Command palette…
 
+workspace-main-window = Main window
+workspace-detached-window = Detached window
+workspace-open-sessions = Open sessions
+workspace-choose-open-session = Switch to an open session
 workspace-quick-open-connection = Quick open connection…
 workspace-quick-open-another-ssh = Enter opens a new SSH session · { $count } already open
 workspace-quick-open-switch-desktop = Enter switches to the open remote desktop
@@ -334,14 +341,14 @@ workspace-open-connection-count =
 
 workspace-open-pane-count-focus-help =
     { $count ->
-        [one] { $count } open pane · Double-click or press Enter to focus
-       *[other] { $count } open panes · Double-click or press Enter to focus
+        [one] { $count } open session · Double-click or press Enter to focus
+       *[other] { $count } open sessions · Double-click or press Enter to focus
     }
 
 workspace-open-pane-count-help =
     { $count ->
-        [one] { $count } open pane · Double-click or press Enter to open another session
-       *[other] { $count } open panes · Double-click or press Enter to open another session
+        [one] { $count } open session · Double-click or press Enter to open another session
+       *[other] { $count } open sessions · Double-click or press Enter to open another session
     }
 
 workspace-open-to-the-right = Open to the right
@@ -585,9 +592,6 @@ workspace-auth-required = This field is required.
 
 workspace-auth-session-only = Used for this connection only.
 
-workspace-tool-main-window = Open this tool in the main window?
-workspace-tool-main-window-detail = The tool panel is in the main window. Opening it will move this tab there and keep your session connected.
-workspace-tool-move-open = Move tab and open tool
 workspace-zoom-needs-split = Split this tab into panes to zoom one of them.
 workspace-close-overlay-first = Close the panel covering the session first.
 workspace-select-terminal = Select a terminal session first.

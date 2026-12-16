@@ -18,6 +18,8 @@ mod shell;
 mod snapshot;
 mod transfer;
 pub use render::TerminalHeader;
+#[cfg(test)]
+pub(crate) use transfer::interaction_tests::upload_request;
 
 use crate::app::{
     interaction::WindowState,

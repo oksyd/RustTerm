@@ -93,7 +93,8 @@ impl Workspace {
             let bytes = match config.export_rdp() {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    self.error = Some(Message::from_error(error));
+                    self.notices
+                        .report(NoticeSource::RdpFile, Message::from_error(error));
                     cx.notify();
                     return;
                 }
@@ -154,9 +155,12 @@ impl Workspace {
                     return;
                 }
                 match result {
-                    Ok(Some(profile)) => this.review_rdp_file(profile, window, cx),
-                    Ok(None) => this.error = None,
-                    Err(message) => this.error = Some(message),
+                    Ok(Some(profile)) => {
+                        this.notices.resolve(NoticeSource::RdpFile);
+                        this.review_rdp_file(profile, window, cx);
+                    }
+                    Ok(None) => this.notices.resolve(NoticeSource::RdpFile),
+                    Err(message) => this.notices.report(NoticeSource::RdpFile, message),
                 }
                 cx.notify();
             });
@@ -172,7 +176,7 @@ impl Workspace {
     ) {
         profile.group = self.selected_library_group();
         self.edit_profile(Some(profile), ProfileKind::Rdp, window, cx);
-        if let Some(Modal::Profile(form)) = &self.modal {
+        if let Some(Modal::Profile(form)) = &self.main_ui.dialog.modal {
             form.update(cx, |form, _| form.mark_imported_rdp());
         }
     }
@@ -212,10 +216,10 @@ mod tests {
         workspace.update_in(cx, |this, window, cx| {
             let before = this.config.profiles.len();
             this.review_rdp_file(profile, window, cx);
-            assert!(this.modal.is_none());
+            assert!(this.main_ui.dialog.modal.is_none());
             assert!(
-                this.error
-                    .as_ref()
+                this.notices
+                    .latest()
                     .is_some_and(|m| m.render().contains("rdp-enterprise"))
             );
             assert_eq!(this.config.profiles.len(), before);
@@ -237,7 +241,7 @@ mod tests {
         workspace.update_in(cx, |this, window, cx| {
             let before = this.config.profiles.len();
             this.review_rdp_file(profile, window, cx);
-            let Some(Modal::Profile(form)) = &this.modal else {
+            let Some(Modal::Profile(form)) = &this.main_ui.dialog.modal else {
                 panic!()
             };
             let form = form.read(cx);

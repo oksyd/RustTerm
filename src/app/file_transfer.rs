@@ -69,6 +69,17 @@ struct TransferRow {
 }
 
 impl TransferRow {
+    fn progress_text(&self) -> String {
+        match self.progress.total_bytes {
+            Some(total) => format!(
+                "{} / {}",
+                format_bytes(self.progress.bytes_done),
+                format_bytes(total)
+            ),
+            None => format_bytes(self.progress.bytes_done),
+        }
+    }
+
     fn new(id: usize, batch: usize, job: TransferJob, policy: SftpConflictPolicy) -> Self {
         Self {
             id,
@@ -228,12 +239,11 @@ pub struct FileTransferView {
     prompts: PromptGate,
     focus: FocusHandle,
     path_input: Entity<TextInput>,
-    _path_subscription: Subscription,
+    _window_subscriptions: [Subscription; 3],
     _connection_task: Task<()>,
     directory: String,
     pending_directory: Option<String>,
     path_controls: FocusHandle,
-    _path_blur: Subscription,
     history: navigation::DirectoryHistory,
     search: listing::FileSearch,
     sort: listing::FileSort,
@@ -253,7 +263,6 @@ pub struct FileTransferView {
     menu_button: Option<gpui::Bounds<gpui::Pixels>>,
     menu_panel: Option<gpui::Bounds<gpui::Pixels>>,
     actions_focus: FocusHandle,
-    _actions_blur: Subscription,
     editor: Option<NameEditor>,
     error: Option<rustterm::i18n::Message>,
     notice: Option<rustterm::i18n::Message>,
@@ -285,23 +294,6 @@ impl FileTransferView {
         let followed_directory = terminal.read(cx).sftp_follow().target().map(str::to_owned);
         let directory = last_browsed.unwrap_or_else(|| ".".into());
         let path_input = cx.new(|cx| navigation::path_input(&directory, cx));
-        let path_subscription = cx.subscribe_in(
-            &path_input,
-            window,
-            |this, _, event, window, cx| match event {
-                InputEvent::Submit => this.submit_path(window, cx),
-                InputEvent::Changed => {}
-                InputEvent::Rejected(message) => {
-                    this.error = Some((*message).into());
-                    cx.notify();
-                }
-            },
-        );
-        let path_controls = cx.focus_handle();
-        let path_blur = cx.on_focus_out(&path_controls, window, |this, _, _, cx| {
-            this.cancel_path_edit(cx);
-            this.refresh_completed_uploads(cx);
-        });
         let connection = client.clone();
         let connection_task = cx.spawn(async move |this, cx| {
             connection.closed().await;
@@ -317,23 +309,24 @@ impl FileTransferView {
             });
         });
         let actions_focus = cx.focus_handle();
-        let actions_blur = cx.on_focus_out(&actions_focus, window, |this, _, _, cx| {
-            if this.menu.take().is_some() {
-                cx.notify();
-            }
-        });
+        let path_controls = cx.focus_handle();
         let mut view = Self {
+            _window_subscriptions: Self::bind_controls(
+                &path_input,
+                &path_controls,
+                &actions_focus,
+                window,
+                cx,
+            ),
             client,
             terminal,
             prompts,
             focus: cx.focus_handle(),
             path_input,
-            _path_subscription: path_subscription,
             _connection_task: connection_task,
             directory,
             pending_directory: None,
             path_controls,
-            _path_blur: path_blur,
             history: Default::default(),
             search: listing::FileSearch::new(window, cx),
             sort: Default::default(),
@@ -353,7 +346,6 @@ impl FileTransferView {
             menu_button: None,
             menu_panel: None,
             actions_focus,
-            _actions_blur: actions_blur,
             editor: None,
             error: None,
             notice: None,
@@ -372,6 +364,66 @@ impl FileTransferView {
         };
         view.open_initial_directory(cx);
         view
+    }
+
+    fn bind_controls(
+        path_input: &Entity<TextInput>,
+        path_controls: &FocusHandle,
+        actions_focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 3] {
+        let path_subscription = cx.subscribe_in(
+            path_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Submit => this.submit_path(window, cx),
+                InputEvent::Changed => {}
+                InputEvent::Rejected(message) => {
+                    this.error = Some((*message).into());
+                    cx.notify();
+                }
+            },
+        );
+        let path_blur = cx.on_focus_out(path_controls, window, |this, _, _, cx| {
+            this.cancel_path_edit(cx);
+            this.refresh_completed_uploads(cx);
+        });
+        let actions_blur = cx.on_focus_out(actions_focus, window, |this, _, _, cx| {
+            if this.menu.take().is_some() {
+                cx.notify();
+            }
+        });
+        [path_subscription, path_blur, actions_blur]
+    }
+
+    fn bind_name(
+        input: &Entity<TextInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Submit) {
+                this.submit_name(window, cx);
+            }
+        })
+    }
+
+    pub fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.menu_button = None;
+        self.menu_panel = None;
+        self._window_subscriptions = Self::bind_controls(
+            &self.path_input,
+            &self.path_controls,
+            &self.actions_focus,
+            window,
+            cx,
+        );
+        self.search = listing::FileSearch::new(window, cx);
+        if let Some(editor) = &mut self.editor {
+            editor._subscription = Self::bind_name(&editor.input, window, cx);
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -486,8 +538,66 @@ impl FileTransferView {
         self.active_transfer_count() > 0
     }
 
-    pub fn transfer_activity(&self) -> (usize, usize) {
-        transfer_activity(self.transfers.iter().map(|row| &row.progress.state))
+    pub(in crate::app) fn transfer_activity(&self) -> Option<crate::app::transfer::Activity> {
+        use crate::app::transfer::{Activity, Source, progress};
+        let (count, failed) =
+            transfer_activity(self.transfers.iter().map(|row| &row.progress.state));
+        if count == 0 {
+            return None;
+        }
+        let mut detail = String::new();
+        let mut metric = None;
+        if let Some(row) = self.active_transfers().next() {
+            detail = if row.waiting_for_name() {
+                tr(i18n_key::SFTP_LOCAL_NAME_REQUIRED).to_owned()
+            } else if row.cancel_requested {
+                tr(i18n_key::TERMINAL_CANCELLING).to_owned()
+            } else {
+                let direction = match row.direction {
+                    Direction::Upload => "↑",
+                    Direction::Download => "↓",
+                };
+                let name = ui::escaped_name(&row.name);
+                if matches!(row.progress.state, SftpTransferState::Running) {
+                    metric = Some(progress(row.progress.bytes_done, row.progress.total_bytes));
+                    format!("{direction} {name} · {}", row.progress_text())
+                } else {
+                    format!("{direction} {name} · {}", tr(i18n_key::TERMINAL_QUEUED))
+                }
+            };
+        }
+        if failed > 0 {
+            if !detail.is_empty() {
+                detail.push_str(" · ");
+            }
+            detail.push_str(&rustterm::trf!(
+                i18n_key::SFTP_FAILED_TRANSFER_COUNT,
+                count = failed
+            ));
+        }
+        Some(Activity {
+            source: Source::Sftp,
+            count,
+            failed,
+            detail,
+            metric,
+        })
+    }
+
+    pub(in crate::app) fn reveal_transfers(&self) {
+        let index = self
+            .transfers
+            .iter()
+            .position(|row| matches!(row.progress.state, SftpTransferState::Failed(_)))
+            .or_else(|| {
+                self.transfers
+                    .iter()
+                    .position(|row| !finished(&row.progress.state))
+            });
+        if let Some(index) = index {
+            self.transfer_scroll
+                .scroll_to_item(index, gpui::ScrollStrategy::Top);
+        }
     }
 
     pub fn active_transfer_count(&self) -> usize {
@@ -627,6 +737,35 @@ impl FileTransferView {
         cx.notify();
     }
 
+    fn await_listing<T: 'static>(
+        &mut self,
+        task: Task<T>,
+        cx: &mut Context<Self>,
+        ready: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let generation = self.generation;
+        let view = cx.weak_entity();
+        self.loading = true;
+        self.error = None;
+        self.notice = None;
+        self.listing_task = Some(TerminalView::complete_in_current_window(
+            &self.terminal,
+            task,
+            cx,
+            move |result, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this.closed || generation != this.generation {
+                        return;
+                    }
+                    this.loading = false;
+                    ready(this, result, window, cx);
+                    cx.notify();
+                });
+            },
+        ));
+        cx.notify();
+    }
+
     fn open_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.closed || self.loading || self.mutating || self.prompt_pending {
             return;
@@ -637,10 +776,6 @@ impl FileTransferView {
         self.focus(window, cx);
         if entry.is_symlink {
             self.generation = self.generation.wrapping_add(1);
-            let generation = self.generation;
-            self.loading = true;
-            self.error = None;
-            self.notice = None;
             self.editor = None;
             let client = self.client.clone();
             let task = cx.background_executor().spawn(async move {
@@ -649,29 +784,20 @@ impl FileTransferView {
                     .await
                     .map(|is_dir| (entry, is_dir))
             });
-            self.listing_task = Some(cx.spawn_in(window, async move |this, cx| {
-                let result = task.await;
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if this.closed || generation != this.generation {
-                        return;
+            self.await_listing(task, cx, |this, result, window, cx| {
+                match result {
+                    Ok((entry, true)) => this.enter_directory(entry.path, cx),
+                    Ok((entry, false)) => this.download_entries(vec![entry], window, cx),
+                    Err(error) => {
+                        this.error = Some(rustterm::i18n::Message::with_arg(
+                            i18n_key::TERMINAL_COULD_NOT_OPEN_ITEM_ERROR,
+                            "error",
+                            rustterm::i18n::Message::from_error(error),
+                        ));
                     }
-                    this.loading = false;
-                    match result {
-                        Ok((entry, true)) => this.enter_directory(entry.path, cx),
-                        Ok((entry, false)) => this.download_entries(vec![entry], window, cx),
-                        Err(error) => {
-                            this.error = Some(rustterm::i18n::Message::with_arg(
-                                i18n_key::TERMINAL_COULD_NOT_OPEN_ITEM_ERROR,
-                                "error",
-                                rustterm::i18n::Message::from_error(error),
-                            ));
-                        }
-                    }
-                    this.refresh_completed_uploads(cx);
-                    cx.notify();
-                });
-            }));
-            cx.notify();
+                }
+                this.refresh_completed_uploads(cx);
+            });
         } else if entry.is_dir {
             self.enter_directory(entry.path, cx);
         } else {
@@ -714,11 +840,7 @@ impl FileTransferView {
 
     fn edit_name(&mut self, action: NameAction, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| action.input(cx));
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::Submit) {
-                this.submit_name(window, cx);
-            }
-        });
+        let subscription = Self::bind_name(&input, window, cx);
         input.read(cx).focus(window);
         self.editor = Some(NameEditor {
             action,
@@ -1484,17 +1606,7 @@ impl FileTransferView {
                 SftpTransferState::Queued => {
                     (tr(i18n_key::TERMINAL_QUEUED).to_owned(), ui::colors().muted)
                 }
-                SftpTransferState::Running => (
-                    match row.progress.total_bytes {
-                        Some(total) => format!(
-                            "{} / {}",
-                            format_bytes(row.progress.bytes_done),
-                            format_bytes(total)
-                        ),
-                        None => format_bytes(row.progress.bytes_done),
-                    },
-                    ui::colors().accent,
-                ),
+                SftpTransferState::Running => (row.progress_text(), ui::colors().accent),
                 SftpTransferState::Completed(SftpTransferOutcome::Skipped) => {
                     (tr(i18n_key::SFTP_SKIPPED).to_owned(), ui::colors().muted)
                 }

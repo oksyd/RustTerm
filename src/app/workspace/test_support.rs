@@ -19,6 +19,7 @@ pub(super) fn workspace(
                 profile: Profile::local(
                     "Local",
                     LocalConfig {
+                        #[cfg(unix)]
                         shell: "/bin/true".into(),
                         ..Default::default()
                     },

@@ -23,7 +23,6 @@ pub mod ssh;
 pub(crate) mod storage;
 pub mod sync;
 mod telnet;
-#[cfg(any(windows, test))]
 mod window_placement;
 mod workspace;
 
@@ -55,10 +54,9 @@ pub use storage::ConfigLock;
 pub(crate) use storage::ensure_directory;
 pub use telnet::TelnetConfig;
 pub use uuid::Uuid;
-#[cfg(any(windows, test))]
 pub use window_placement::WindowPlacement;
 pub use workspace::{
-    PanePosition, QuickCommand, RdpViewMode, RdpViewState, SavedLayout, SavedTab, SavedWorkspace,
+    PanePosition, QuickCommand, RdpViewMode, RdpViewState, SavedLayout, SavedTab, SavedWindow,
     SshSessionPosition, WorkspaceSnapshot,
 };
 
@@ -187,7 +185,7 @@ pub struct AppConfig {
     #[serde(default = "Settings::persisted_defaults")]
     pub settings: Settings,
     pub app_lock: AppLockConfig,
-    #[serde(skip_serializing_if = "WorkspaceSnapshot::is_empty")]
+    #[serde(skip)]
     pub workspace: WorkspaceSnapshot,
     #[serde(skip)]
     pub recent_connections: RecentConnections,

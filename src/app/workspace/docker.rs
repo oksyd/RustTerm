@@ -1,4 +1,5 @@
 use super::Workspace;
+use crate::app::workspace::NoticeSource;
 use crate::app::{
     docker_view::{DockerEvent, DockerView},
     pane::{Pane, SessionTool},
@@ -31,7 +32,7 @@ impl Workspace {
         Some((session.id(), session.docker()))
     }
 
-    fn docker_view(&self, pane: usize) -> Option<&Entity<DockerView>> {
+    pub(super) fn docker_view(&self, pane: usize) -> Option<&Entity<DockerView>> {
         self.docker
             .monitors
             .get(&pane)?
@@ -52,12 +53,15 @@ impl Workspace {
                 session,
                 client,
                 self.resources.registry.clone(),
-                self.window_state.clone(),
+                self.host_state(window).clone(),
                 cx,
             )
         });
-        let subscription =
-            cx.subscribe_in(&view, window, move |this, entity, event, window, cx| {
+        let subscription = Self::subscribe_hosted(
+            move |ws| ws.pane_window(pane),
+            &view,
+            cx,
+            move |this, entity, event, window, cx| {
                 if this.docker_view(pane) != Some(entity) {
                     return;
                 }
@@ -78,10 +82,11 @@ impl Workspace {
                         cx,
                     );
                 }
-                if matches!(event, DockerEvent::Close) && pane == this.focused {
+                if matches!(event, DockerEvent::Close) && pane == this.window_focus(window) {
                     this.close_utility_panel(window, cx);
                 }
-            });
+            },
+        );
         self.docker.monitors.insert(
             pane,
             Some(Monitor {
@@ -108,9 +113,15 @@ impl Workspace {
                 continue;
             }
             let target = self.docker_target(pane, cx);
-            let selected = self.tools.get(&pane) == Some(&SessionTool::Docker);
+            if self
+                .pane_window(pane)
+                .is_some_and(|host| host != window.window_handle())
+            {
+                continue;
+            }
+            let selected = self.window_dock(window).tool_for(pane) == Some(SessionTool::Docker);
             let replacing_focused = target.as_ref().is_some_and(|(session, _)| {
-                pane == self.focused
+                pane == self.window_focus(window)
                     && selected
                     && self.docker_view(pane).is_some_and(|view| {
                         view.read(cx).session_id() != *session
@@ -133,7 +144,7 @@ impl Workspace {
                 }
             }
             if let Some(view) = self.docker_view(pane) {
-                let active = pane == self.focused
+                let active = pane == self.window_focus(window)
                     && selected
                     && target.is_some()
                     && !self.lock_screen.locked
@@ -142,8 +153,8 @@ impl Workspace {
             }
             if replacing_focused
                 && !self.lock_screen.locked
-                && self.modal.is_none()
-                && !self.palette.open
+                && self.modal_in(window).is_none()
+                && !self.ui_for(window).palette.is_open()
                 && !self.window_state.prompts.is_busy()
             {
                 self.focus_active_tool(window, cx);
@@ -152,14 +163,15 @@ impl Workspace {
     }
 
     pub(super) fn bind_docker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.docker.monitors.entry(self.focused).or_insert(None);
+        let pane = self.window_focus(window);
+        self.docker.monitors.entry(pane).or_insert(None);
         self.sync_docker(window, cx);
         cx.notify();
     }
 
-    pub(super) fn active_docker(&self) -> Option<Entity<DockerView>> {
-        (self.tools.get(&self.focused) == Some(&SessionTool::Docker))
-            .then(|| self.docker_view(self.focused).cloned())
+    pub(super) fn active_docker(&self, window: &Window) -> Option<Entity<DockerView>> {
+        (self.window_dock(window).tool_for(self.window_focus(window)) == Some(SessionTool::Docker))
+            .then(|| self.docker_view(self.window_focus(window)).cloned())
             .flatten()
     }
 }
@@ -184,7 +196,7 @@ impl Workspace {
     ) {
         if self.lock_screen.locked
             || self.closing
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.window_state.prompts.is_busy()
         {
             return;
@@ -215,31 +227,16 @@ impl Workspace {
                 title.clone(),
                 session,
                 &self.config.settings,
-                self.window_state.clone(),
+                self.host_state(window).clone(),
                 window,
                 cx,
             );
             view.set_container(title.clone(), cx);
             view
         });
-        let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-            this.pane_event(event, window, cx)
-        });
-        self.panes.insert(id, Pane::Terminal(view));
-        self.subscriptions.insert(id, subscription);
+        self.install_pane(id, Pane::Terminal(view), cx);
         self.docker.consoles.insert(id, launch);
-        let tab_id = self.id();
-        self.tabs.push(super::Tab {
-            id: tab_id,
-            title,
-            pinned: false,
-            layout: crate::app::layout::PaneNode::Leaf(id),
-            focused: id,
-        });
-        self.zoomed = None;
-        self.focused = id;
-        self.set_active(self.tabs.len() - 1, window, cx);
-        cx.notify();
+        self.open_hosted_tab(id, title, window, cx);
         // No saved connection profile: recovery must never reopen a container console as a host shell.
     }
     pub(super) fn reconnect_container(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
@@ -259,7 +256,10 @@ impl Workspace {
                     view.update(cx, |view, cx| view.reconnect(session, cx));
                 }
             }
-            Err(error) => self.error = Some(rustterm::i18n::Message::from_error(error)),
+            Err(error) => self.notices.report(
+                NoticeSource::Session(id),
+                rustterm::i18n::Message::from_error(error),
+            ),
         }
         cx.notify();
         true

@@ -372,6 +372,22 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// A tab can move or merge while file metadata or a preview is in flight.
+    pub(in crate::app) fn complete_in_current_window<T: 'static>(
+        terminal: &gpui::Entity<Self>,
+        task: gpui::Task<T>,
+        cx: &gpui::App,
+        ready: impl FnOnce(T, &mut Window, &mut gpui::App) + 'static,
+    ) -> gpui::Task<()> {
+        let terminal = terminal.downgrade();
+        cx.spawn(async move |cx| {
+            let result = task.await;
+            if let Ok(host) = terminal.read_with(cx, |terminal, _| terminal.window_state.handle) {
+                let _ = host.update(cx, |_, window, cx| ready(result, window, cx));
+            }
+        })
+    }
+
     pub fn sftp_client(&self) -> Option<rustterm::session::SftpClient> {
         self.runs.get(self.viewed_run).and_then(Session::sftp)
     }

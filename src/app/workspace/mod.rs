@@ -24,12 +24,16 @@ mod resources;
 mod session_names;
 mod sidebar;
 mod status;
+use status::NoticeSource;
 mod tab_groups;
 mod tab_history;
 mod tab_windows;
-#[cfg(all(test, target_os = "linux"))]
+mod targets;
+#[cfg(test)]
 mod test_support;
+mod transfers;
 mod utilities;
+mod window_ui;
 
 use crate::app::command_view::CommandHistoryView;
 use crate::app::file_transfer::FileTransferView;
@@ -40,13 +44,13 @@ use crate::app::pane::{Pane, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::{ExitUpdate, Startup, UpdateAction, diagnostics};
 use gpui::prelude::*;
-use gpui::{Bounds, Context, Entity, FocusHandle, Pixels, PromptLevel, Subscription, Window};
+use gpui::{Context, Entity, FocusHandle, Pixels, PromptLevel, Subscription, Window};
 use menus::Menu;
 use rustterm::config::{AppConfig, ConfigLock, CredentialRef, KnownHosts, Profile, Uuid};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, set_language, tr};
 use rustterm::session::Session;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -90,6 +94,7 @@ enum Modal {
     },
     Auth {
         profile: Box<Profile>,
+        saved_target: Option<Box<rustterm::config::Connection>>,
         reconnect: Option<Reconnect>,
         split: Option<(usize, Axis)>,
         secret: Entity<TextInput>,
@@ -135,26 +140,22 @@ pub struct Workspace {
     activation: Option<crate::app::instance_activation::Registration>,
     tabs: Vec<Tab>,
     main_window: gpui::AnyWindowHandle,
-    detached: HashMap<gpui::WindowId, tab_windows::DetachedTabs>,
+    detached: BTreeMap<gpui::WindowId, tab_windows::DetachedTabs>,
     tab_history: tab_history::TabHistory,
     opening_initial_tabs: bool,
     collapsed_tab_groups: HashSet<Uuid>,
     tab_group_colors: tab_groups::TabGroupColors,
     save_confirmation: Option<gpui::Task<()>>,
     panes: HashMap<usize, Pane>,
-    pane_profiles: HashMap<usize, Profile>,
+    pane_profiles: targets::PaneProfiles,
     session_names: session_names::SessionNames,
     subscriptions: HashMap<usize, Subscription>,
     active: usize,
     focused: usize,
     next_id: usize,
-    modal: Option<Modal>,
-    modal_error: Option<Message>,
-    error: Option<Message>,
+    notices: status::Notices,
     command_notices: Vec<crate::app::pane::CommandCompletion>,
     confirming_close: bool,
-    split_bounds: HashMap<usize, (Axis, Bounds<Pixels>)>,
-    dragging: Option<DragTarget>,
     collapsed: HashSet<Uuid>,
     saving: bool,
     save_failed: bool,
@@ -165,12 +166,7 @@ pub struct Workspace {
     #[cfg(windows)]
     window_placement: super::window_placement::Tracker,
     window_state: WindowState,
-    modal_focus: FocusHandle,
-    modal_subscriptions: Vec<Subscription>,
     modal_generation: usize,
-    bound_modal: Vec<gpui::EntityId>,
-    modal_bound: bool,
-    terminal_size: (f32, f32),
     closing: bool,
     pending_credentials: usize,
     pending_credential_writes: HashMap<Uuid, CredentialRef>,
@@ -178,24 +174,11 @@ pub struct Workspace {
     persisted_credentials: HashSet<CredentialRef>,
     session_filter: Entity<TextInput>,
     _filter_subscription: Subscription,
-    menu: Option<Menu>,
-    menu_index: usize,
-    menu_focus: FocusHandle,
-    menu_scroll: gpui::ScrollHandle,
-    submenu_scroll: gpui::ScrollHandle,
-    menu_button_bounds: [Option<Bounds<Pixels>>; menus::MENU_BUTTON_COUNT],
-    workspace_focus: FocusHandle,
-    pane_switcher_focus: FocusHandle,
-    utility_focus: FocusHandle,
-    popup_return_focus: Option<gpui::WeakFocusHandle>,
-    modal_cancel_focus: FocusHandle,
-    modal_scroll: gpui::ScrollHandle,
+    main_ui: window_ui::WindowUi,
+    dock: utilities::SessionDock,
     settings_position: dialogs::SettingsPosition,
-    modal_save_focus: FocusHandle,
     files: HashMap<usize, Entity<FileTransferView>>,
     files_subscriptions: HashMap<usize, Subscription>,
-    tools: HashMap<usize, SessionTool>,
-    dock_tool: Option<SessionTool>,
     connection_type: Option<connection_kind::ConnectionKind>,
     command_views: HashMap<usize, Entity<CommandHistoryView>>,
     command_subscriptions: HashMap<usize, Subscription>,
@@ -208,11 +191,8 @@ pub struct Workspace {
     sidebar_scroll: gpui::ScrollHandle,
     sidebar_visible: bool,
     sidebar_overlay_requested: bool,
-    utility_overlay: bool,
     zoomed: Option<usize>,
     immersive_rdp: Option<usize>,
-    compact_panes: bool,
-    menu_anchor: gpui::Point<Pixels>,
     modal_observer: Option<Subscription>,
     modal_saving: bool,
     lock_screen: locking::LockState,
@@ -220,7 +200,6 @@ pub struct Workspace {
     authentication: Entity<crate::app::auth_prompt::AuthPrompt>,
     _authentication_subscription: Subscription,
     recovery: recovery::Recovery,
-    palette: palette::Palette,
     updates: Entity<crate::app::updates::Updates>,
     updates_subscription: Subscription,
     modal_action_subscription: Option<Subscription>,
@@ -239,8 +218,7 @@ impl Workspace {
         set_language(config.settings.language);
         Session::set_global_history_budget(config.settings.global_history_bytes);
         let bounds = cx.observe_window_bounds(window, |this, window, cx| {
-            #[cfg(windows)]
-            this.window_placement.observe(window);
+            this.record_window_bounds(window, cx);
             let tiled = matches!(
                 window.window_decorations(),
                 gpui::Decorations::Client { tiling } if tiling.is_tiled()
@@ -268,7 +246,7 @@ impl Workspace {
             cx.subscribe_in(&session_filter, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Submit)
                     && !this.lock_screen.locked
-                    && this.modal.is_none()
+                    && this.main_ui.dialog.modal.is_none()
                     && !this.session_filter.read(cx).is_composing()
                 {
                     let profile = this.selected_filtered_profile(cx);
@@ -305,7 +283,7 @@ impl Workspace {
         let authentication_subscription =
             cx.subscribe_in(&authentication, window, |this, prompt, _, window, cx| {
                 if prompt.read(cx).is_active() {
-                    this.menu = None;
+                    this.main_ui.menu.open = None;
                 } else {
                     this.restore_focus(window, cx);
                 }
@@ -329,26 +307,22 @@ impl Workspace {
             _lock: lock,
             tabs: Vec::new(),
             main_window: window.window_handle(),
-            detached: HashMap::new(),
+            detached: BTreeMap::new(),
             tab_history: Default::default(),
             opening_initial_tabs: false,
             collapsed_tab_groups: HashSet::new(),
             tab_group_colors: tab_groups::TabGroupColors::default(),
             save_confirmation: None,
             panes: HashMap::new(),
-            pane_profiles: HashMap::new(),
+            pane_profiles: targets::PaneProfiles::default(),
             session_names: session_names::SessionNames::default(),
             subscriptions: HashMap::new(),
             active: 0,
             focused: 0,
             next_id: 1,
-            modal: None,
-            modal_error: None,
-            error: None,
+            notices: Default::default(),
             command_notices: Vec::new(),
             confirming_close: false,
-            split_bounds: HashMap::new(),
-            dragging: None,
             collapsed: HashSet::new(),
             saving: false,
             save_failed: false,
@@ -359,12 +333,7 @@ impl Workspace {
             #[cfg(windows)]
             window_placement: super::window_placement::Tracker::default(),
             window_state,
-            modal_focus: cx.focus_handle(),
-            modal_subscriptions: Vec::new(),
             modal_generation: 0,
-            bound_modal: Vec::new(),
-            modal_bound: false,
-            terminal_size: (0., 0.),
             closing: false,
             pending_credentials: 0,
             pending_credential_writes: HashMap::new(),
@@ -372,24 +341,11 @@ impl Workspace {
             persisted_credentials,
             session_filter,
             _filter_subscription: filter_subscription,
-            menu: None,
-            menu_index: 0,
-            menu_focus: cx.focus_handle(),
-            menu_scroll: gpui::ScrollHandle::new(),
-            submenu_scroll: gpui::ScrollHandle::new(),
-            menu_button_bounds: [None; menus::MENU_BUTTON_COUNT],
-            workspace_focus: cx.focus_handle(),
-            pane_switcher_focus: cx.focus_handle(),
-            utility_focus: cx.focus_handle(),
-            popup_return_focus: None,
-            modal_cancel_focus: cx.focus_handle(),
-            modal_scroll: gpui::ScrollHandle::new(),
+            main_ui: window_ui::WindowUi::new(window.window_handle(), cx),
+            dock: utilities::SessionDock::new(cx),
             settings_position: Default::default(),
-            modal_save_focus: cx.focus_handle(),
             files: HashMap::new(),
             files_subscriptions: HashMap::new(),
-            tools: HashMap::new(),
-            dock_tool: None,
             connection_type: None,
             command_views: HashMap::new(),
             command_subscriptions: HashMap::new(),
@@ -402,11 +358,8 @@ impl Workspace {
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_visible: false,
             sidebar_overlay_requested: false,
-            utility_overlay: false,
             zoomed: None,
             immersive_rdp: None,
-            compact_panes: false,
-            menu_anchor: gpui::Point::default(),
             modal_observer: None,
             modal_saving: false,
             lock_screen,
@@ -414,10 +367,9 @@ impl Workspace {
             authentication,
             _authentication_subscription: authentication_subscription,
             recovery: recovery::Recovery::default(),
-            palette: palette::Palette::new(window, cx),
         };
-        #[cfg(windows)]
-        this.window_placement.observe(window);
+        this.main_ui.placement =
+            super::window_placement::capture(window, this.config.workspace.main_placement(), cx);
         this.initialize_lock(startup, window, cx);
         this.start_port_sync(cx);
         let weak = cx.weak_entity();
@@ -439,14 +391,14 @@ impl Workspace {
         if self.lock_screen.locked {
             return self.close_locked(window, cx);
         }
-        if self.modal_saving || self.modal_composing(cx) {
+        if self.modal_saving || self.main_ui.dialog.composing(cx) {
             return false;
         }
         if self.modal_dirty(cx) {
             self.request_leave_modal(LeaveAction::Exit, window, cx);
             return false;
         }
-        self.menu = None;
+        self.main_ui.menu.open = None;
         if self.confirming_close {
             return false;
         }
@@ -590,7 +542,8 @@ impl Workspace {
         if self.lock_screen.locked {
             self.lock_screen.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
         } else {
-            self.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
+            self.notices
+                .report(NoticeSource::Workspace, i18n_key::UPDATES_BUSY_EXIT.into());
         }
         self.updates_subscription =
             cx.observe_in(&self.updates, window, move |this, _, window, cx| {
@@ -619,14 +572,9 @@ impl Workspace {
         }
         #[cfg(windows)]
         drop(self.activation.take());
-        #[cfg(windows)]
-        {
-            self.window_placement.observe(window);
-            self.window_placement.save(&self.paths.state);
-        }
         // The workspace owns all sessions. After the confirmed exit, release
         // every native window so the app's final-window hook can terminate.
-        for (_, host) in self.detached.drain() {
+        for (_, host) in std::mem::take(&mut self.detached) {
             let handle = host.handle;
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());

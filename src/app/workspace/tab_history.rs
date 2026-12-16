@@ -85,21 +85,26 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.config.settings.tab_switch_order {
-            TabSwitchOrder::TabBar => {
-                if let Some(next) = adjacent(self.active, self.tabs.len(), reverse) {
-                    self.set_active(next, window, cx);
-                }
-            }
-            TabSwitchOrder::RecentlyUsed => {
-                if let Some(current) = self.tabs.get(self.active)
-                    && let Some(id) = self.tab_history.step(current.id, reverse)
-                    && let Some(next) = self.tabs.iter().position(|tab| tab.id == id)
-                {
-                    self.show_tab(next, window, cx);
-                }
-            }
+        let order = self.config.settings.tab_switch_order;
+        let host = window.window_handle().window_id();
+        let (history, tabs, active) = self
+            .detached
+            .get_mut(&host)
+            .map(|host| (&mut host.history, &host.tabs, host.active))
+            .unwrap_or((&mut self.tab_history, &self.tabs, self.active));
+        let next = match order {
+            TabSwitchOrder::TabBar => adjacent(active, tabs.len(), reverse),
+            TabSwitchOrder::RecentlyUsed => tabs
+                .get(active)
+                .and_then(|tab| history.step(tab.id, reverse))
+                .and_then(|id| tabs.iter().position(|tab| tab.id == id)),
+        };
+        let Some(index) = next else { return };
+        let id = tabs[index].id;
+        if order == TabSwitchOrder::TabBar {
+            history.visit(id);
         }
+        self.show_hosted_tab(index, window, cx);
     }
 }
 

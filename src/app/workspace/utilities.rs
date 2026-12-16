@@ -1,52 +1,136 @@
-use super::{Workspace, menus::Menu};
+use super::Workspace;
 use crate::app::{
     command_view::{CommandHistoryEvent, CommandHistoryView},
     file_transfer::FileTransferView,
-    pane::{Pane, PaneEvent, SessionTool},
+    pane::{Pane, SessionTool},
+    tunnel_panel::TunnelPanel,
     ui::{self, Icon},
 };
 use gpui::{AnyElement, Context, Entity, IntoElement, Window, div, prelude::*, px, rgb};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
 
-pub(super) struct TransferStatus {
-    pub pane: usize,
-    pub label: String,
-    count: usize,
-    failed: usize,
+/// The window owns panel selection and focus. The pane owns running transfers.
+pub(super) struct SessionDock {
+    bound: Option<(usize, SessionTool)>,
+    pub focus: gpui::FocusHandle,
+    pub overlay: bool,
+    pub ports: Option<Entity<TunnelPanel>>,
+}
+
+impl SessionDock {
+    pub fn new(cx: &gpui::App) -> Self {
+        Self {
+            bound: None,
+            focus: cx.focus_handle(),
+            overlay: false,
+            ports: None,
+        }
+    }
+
+    pub fn tool(&self) -> Option<SessionTool> {
+        self.bound.map(|(_, tool)| tool)
+    }
+
+    pub fn tool_for(&self, pane: usize) -> Option<SessionTool> {
+        self.bound
+            .filter(|(id, _)| *id == pane)
+            .map(|(_, tool)| tool)
+    }
+
+    pub fn close(&mut self) {
+        self.bound = None;
+        self.overlay = false;
+    }
 }
 
 impl Workspace {
-    pub(super) fn utility_is_open(&self) -> bool {
-        self.dock_tool.is_some()
+    /// Resolve the host at delivery time. A tab can move after a view subscribes.
+    pub(super) fn subscribe_hosted<V: gpui::EventEmitter<E> + 'static, E: 'static>(
+        resolve: impl Fn(&Self) -> Option<gpui::AnyWindowHandle> + 'static,
+        view: &Entity<V>,
+        cx: &mut Context<Self>,
+        mut action: impl FnMut(&mut Self, &Entity<V>, &E, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Subscription {
+        let owner = cx.weak_entity();
+        gpui::App::subscribe(cx, view, move |view, event, cx| {
+            let Some(owner) = owner.upgrade() else { return };
+            let Some(host) = resolve(owner.read(cx)) else {
+                return;
+            };
+            let _ = host.update(cx, |_, window, cx| {
+                owner.update(cx, |ws, cx| action(ws, &view, event, window, cx));
+            });
+        })
     }
 
-    pub(super) fn active_commands(&self) -> Option<&Entity<CommandHistoryView>> {
-        (self.tools.get(&self.focused) == Some(&SessionTool::Commands))
-            .then(|| self.command_views.get(&self.focused))
+    pub(super) fn window_dock(&self, window: &Window) -> &SessionDock {
+        self.detached
+            .get(&window.window_handle().window_id())
+            .map_or(&self.dock, |host| &host.dock)
+    }
+
+    pub(super) fn window_dock_mut(&mut self, window: &Window) -> &mut SessionDock {
+        self.detached
+            .get_mut(&window.window_handle().window_id())
+            .map_or(&mut self.dock, |host| &mut host.dock)
+    }
+
+    pub(super) fn host_state(&self, window: &Window) -> &crate::app::interaction::WindowState {
+        self.detached
+            .get(&window.window_handle().window_id())
+            .map_or(&self.window_state, |host| &host.state)
+    }
+
+    pub(super) fn active_tool(&self, pane: usize) -> Option<SessionTool> {
+        if self.focused == pane
+            && let Some(tool) = self.dock.tool_for(pane)
+        {
+            return Some(tool);
+        }
+        self.detached.values().find_map(|host| {
+            host.tabs
+                .get(host.active)
+                .filter(|tab| tab.focused == pane)
+                .and_then(|_| host.dock.tool_for(pane))
+        })
+    }
+
+    pub(super) fn utility_is_open(&self) -> bool {
+        self.dock.tool().is_some()
+    }
+
+    pub(super) fn active_commands(&self, window: &Window) -> Option<&Entity<CommandHistoryView>> {
+        let pane = self.window_focus(window);
+        (self.window_dock(window).tool_for(pane) == Some(SessionTool::Commands))
+            .then(|| self.command_views.get(&pane))
             .flatten()
     }
 
-    pub(super) fn sync_tools(&self, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            let leaves = tab.layout.leaves();
-            let split = leaves.len() > 1;
-            for id in leaves {
-                if let Some(pane) = self.panes.get(&id) {
-                    pane.set_pane_close_visible(split, cx);
+    pub(super) fn sync_pane_chrome(
+        &self,
+        window: &Window,
+        external_header: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let (tabs, _) = self.window_tabs(window.window_handle().window_id());
+        let dock = self.window_dock(window);
+        for tab in tabs {
+            for id in tab.layout.pane_ids() {
+                let Some(pane) = self.panes.get(&id) else {
+                    continue;
+                };
+                pane.set_pane_close_visible(tab.layout.is_split(), cx);
+                if let Pane::Terminal(terminal) = pane {
+                    terminal.update(cx, |view, cx| {
+                        view.set_active_tool(dock.tool_for(id), cx);
+                        view.set_header_external(external_header == Some(id), cx);
+                    });
+                    if let Some(files) = self.files.get(&id) {
+                        self.sync_file_directory(id, files, cx);
+                    }
                 }
             }
-        }
-        for (id, pane) in &self.panes {
-            if let Pane::Terminal(terminal) = pane {
-                let tool = (*id == self.focused)
-                    .then(|| self.tools.get(id).copied())
-                    .flatten();
-                terminal.update(cx, |terminal, cx| terminal.set_active_tool(tool, cx));
-            }
-        }
-        for (id, files) in &self.files {
-            self.sync_file_directory(*id, files, cx);
         }
     }
 
@@ -58,9 +142,7 @@ impl Workspace {
     ) {
         let directory = match self.panes.get(&id) {
             Some(Pane::Terminal(terminal))
-                if id == self.focused
-                    && self.dock_tool == Some(SessionTool::Files)
-                    && !self.lock_screen.locked =>
+                if self.active_tool(id) == Some(SessionTool::Files) && !self.lock_screen.locked =>
             {
                 terminal.read(cx).sftp_follow().target()
             }
@@ -80,14 +162,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.lock_screen.locked
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.window_state.prompts.is_busy()
             || self.input_composing(window, cx)
         {
             return;
         }
-        self.menu = None;
-        if self.dock_tool == Some(tool) {
+        self.ui_for_mut(window).menu.open = None;
+        if self.window_dock(window).tool() == Some(tool) {
             self.close_utility_panel(window, cx);
             return;
         }
@@ -112,9 +194,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dock_tool = Some(tool);
-        self.tools.clear();
-        self.tools.insert(self.focused, tool);
+        let pane = self.window_focus(window);
+        self.window_dock_mut(window).bound = Some((pane, tool));
         match tool {
             SessionTool::Files => self.bind_files(window, cx),
             SessionTool::Commands => self.bind_commands(window, cx),
@@ -125,43 +206,50 @@ impl Workspace {
     }
 
     fn bind_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.focused;
+        let pane = self.window_focus(window);
         let Some(Pane::Terminal(terminal)) = self.panes.get(&pane) else {
             return;
         };
         if let std::collections::hash_map::Entry::Vacant(entry) = self.command_views.entry(pane) {
             let terminal = terminal.clone();
             let view = cx.new(|cx| CommandHistoryView::new(terminal, window, cx));
-            let subscription = cx.subscribe_in(&view, window, move |this, _, event, window, cx| {
-                if this.focused != pane
-                    || this.lock_screen.locked
-                    || this.modal.is_some()
-                    || this.window_state.prompts.is_busy()
-                {
-                    return;
-                }
-                match event {
-                    CommandHistoryEvent::Close => this.close_utility_panel(window, cx),
-                    CommandHistoryEvent::Reveal { run, command }
-                    | CommandHistoryEvent::Insert { run, command } => {
-                        if this.utility_overlay {
-                            this.close_utility_panel(window, cx);
-                        }
-                        this.focus_pane(pane, window, cx);
-                        if let Some(Pane::Terminal(terminal)) = this.panes.get(&pane) {
-                            terminal.update(cx, |terminal, cx| match event {
-                                CommandHistoryEvent::Reveal { .. } => {
-                                    terminal.reveal_completed_command(*run, *command, window, cx);
-                                }
-                                CommandHistoryEvent::Insert { .. } => {
-                                    terminal.insert_history_command(*run, *command, cx);
-                                }
-                                CommandHistoryEvent::Close => {}
-                            });
+            let subscription = Self::subscribe_hosted(
+                move |ws| ws.pane_window(pane),
+                &view,
+                cx,
+                move |this, _, event, window, cx| {
+                    if this.window_focus(window) != pane
+                        || this.active_tool(pane) != Some(SessionTool::Commands)
+                        || this.lock_screen.locked
+                        || this.modal_in(window).is_some()
+                        || this.window_state.prompts.is_busy()
+                    {
+                        return;
+                    }
+                    match event {
+                        CommandHistoryEvent::Close => this.close_utility_panel(window, cx),
+                        CommandHistoryEvent::Reveal { run, command }
+                        | CommandHistoryEvent::Insert { run, command } => {
+                            if this.window_dock(window).overlay {
+                                this.close_utility_panel(window, cx);
+                            }
+                            this.focus_pane(pane, window, cx);
+                            if let Some(Pane::Terminal(terminal)) = this.panes.get(&pane) {
+                                terminal.update(cx, |terminal, cx| match event {
+                                    CommandHistoryEvent::Reveal { .. } => {
+                                        terminal
+                                            .reveal_completed_command(*run, *command, window, cx);
+                                    }
+                                    CommandHistoryEvent::Insert { .. } => {
+                                        terminal.insert_history_command(*run, *command, cx);
+                                    }
+                                    CommandHistoryEvent::Close => {}
+                                });
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
             entry.insert(view);
             self.command_subscriptions.insert(pane, subscription);
         }
@@ -170,15 +258,13 @@ impl Workspace {
 
     pub(super) fn close_utility_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lock_screen.locked
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.window_state.prompts.is_busy()
             || self.input_composing(window, cx)
         {
             return;
         }
-        self.dock_tool = None;
-        self.tools.clear();
-        self.utility_overlay = false;
+        self.window_dock_mut(window).close();
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
         self.sync_visibility(cx);
@@ -189,18 +275,20 @@ impl Workspace {
     pub(super) fn render_utility_panel(
         &self,
         width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let tool = self.dock_tool?;
+        let focused = self.window_focus(window);
+        let dock = self.window_dock(window);
+        let tool = dock.tool()?;
         let name = if tool == SessionTool::Ports {
             None
         } else {
-            self.pane_display_name(self.focused).or_else(|| {
-                match self.panes.get(&self.focused)? {
+            self.pane_display_name(focused)
+                .or_else(|| match self.panes.get(&focused)? {
                     Pane::Terminal(view) => Some(view.read(cx).display_name().to_owned()),
                     _ => None,
-                }
-            })
+                })
         }
         .unwrap_or_default();
         let (icon, label) = match tool {
@@ -221,7 +309,7 @@ impl Workspace {
             format!("{label}\n{name}")
         };
         let tool_label = div().min_w_0().truncate().child(label);
-        let session_label = self.session_label(self.focused, &name).flex_1();
+        let session_label = self.session_label(focused, &name).flex_1();
         let (title, scope) = if tool_first {
             (
                 tool_label
@@ -233,24 +321,28 @@ impl Workspace {
             (session_label, tool_label)
         };
         let content = match tool {
-            SessionTool::Files => self.active_files().map(|files| {
+            SessionTool::Files => self.active_files(window).map(|files| {
                 files.update(cx, |files, cx| files.set_width(width, cx));
                 files.clone().into_any_element()
             }),
             SessionTool::Commands => self
-                .active_commands()
+                .active_commands(window)
                 .cloned()
                 .map(IntoElement::into_any_element),
-            SessionTool::Resources => self.active_resources().map(IntoElement::into_any_element),
-            SessionTool::Docker => self.active_docker().map(IntoElement::into_any_element),
-            SessionTool::Ports => self.active_ports().map(IntoElement::into_any_element),
+            SessionTool::Resources => self
+                .active_resources(window)
+                .map(IntoElement::into_any_element),
+            SessionTool::Docker => self
+                .active_docker(window)
+                .map(IntoElement::into_any_element),
+            SessionTool::Ports => self.active_ports(window).map(IntoElement::into_any_element),
         }
         .unwrap_or_else(|| {
             let message = tr(if tool == SessionTool::Ports {
                 i18n_key::WORKSPACE_NO_PORTS
             } else if self
                 .pane_profiles
-                .get(&self.focused)
+                .get(&focused)
                 .is_some_and(|p| matches!(p.connection, rustterm::config::Connection::Ssh(_)))
             {
                 i18n_key::WORKSPACE_WAITING_FOR_SSH_CONNECTION
@@ -272,7 +364,8 @@ impl Workspace {
         Some(
             div()
                 .id("session-utility")
-                .track_focus(&self.utility_focus)
+                .debug_selector(|| "session-utility".into())
+                .track_focus(&dock.focus)
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" && !this.input_composing(window, cx) {
                         this.close_utility_panel(window, cx);
@@ -321,123 +414,6 @@ impl Workspace {
                         ),
                 )
                 .child(div().flex_1().min_h_0().child(content))
-                .into_any_element(),
-        )
-    }
-
-    pub(super) fn background_transfers(&self, cx: &gpui::App) -> Vec<TransferStatus> {
-        let mut entries: Vec<_> = self
-            .files
-            .iter()
-            .filter_map(|(&pane, files)| {
-                if pane == self.focused && self.tools.get(&pane) == Some(&SessionTool::Files) {
-                    return None;
-                }
-                let (count, failed) = files.read(cx).transfer_activity();
-                if count == 0 {
-                    return None;
-                }
-                let session = self.pane_display_name(pane)?;
-                let mut label = rustterm::trf!(
-                    i18n_key::SFTP_SESSION_TRANSFER_COUNT,
-                    session = session,
-                    count = count
-                );
-                if failed > 0 {
-                    label.push_str(" · ");
-                    label.push_str(&rustterm::trf!(
-                        i18n_key::SFTP_FAILED_TRANSFER_COUNT,
-                        count = failed
-                    ));
-                }
-                Some(TransferStatus {
-                    pane,
-                    label,
-                    count,
-                    failed,
-                })
-            })
-            .collect();
-        entries.sort_by_key(|entry| entry.pane);
-        entries
-    }
-
-    pub(super) fn show_transfers(
-        &mut self,
-        pane: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.lock_screen.locked
-            || self.modal.is_some()
-            || self.window_state.prompts.is_busy()
-            || !self.files.contains_key(&pane)
-        {
-            return;
-        }
-        self.focus_pane(pane, window, cx);
-        if self.focused == pane {
-            self.open_session_tool(SessionTool::Files, window, cx);
-        } else if let Some(Pane::Terminal(view)) = self.panes.get(&pane) {
-            // Detached tools use the same confirmation as their terminal menu.
-            view.update(cx, |_, cx| cx.emit(PaneEvent::Tool(SessionTool::Files)));
-        }
-    }
-
-    pub(super) fn render_transfer_status(
-        &self,
-        width: f32,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let entries = self.background_transfers(cx);
-        let first = entries.first()?;
-        let failed = entries.iter().any(|entry| entry.failed > 0);
-        let count: usize = entries.iter().map(|entry| entry.count).sum();
-        let tooltip = entries
-            .iter()
-            .map(|entry| entry.label.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let target = (entries.len() == 1).then_some(first.pane);
-        let color = if failed {
-            ui::colors().warning
-        } else {
-            ui::colors().muted
-        };
-        Some(
-            div()
-                .id("background-transfers")
-                .relative()
-                .h_full()
-                .max_w(px(width))
-                .flex_shrink_0()
-                .px(px(6.))
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_color(rgb(color))
-                .tab_index(0)
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(ui::colors().hover)))
-                .focus(|s| s.bg(rgb(ui::colors().selected)))
-                .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
-                .child(self.menu_button_bounds(Menu::Transfers, cx))
-                .child(
-                    ui::icon(if failed { Icon::Warning } else { Icon::Folder })
-                        .size(px(12.))
-                        .text_color(rgb(color)),
-                )
-                .when(width >= 112. && target.is_some(), |button| {
-                    button.child(self.session_label(first.pane, ""))
-                })
-                .child(div().flex_shrink_0().child(count.to_string()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(id) = target {
-                        this.show_transfers(id, window, cx);
-                    } else {
-                        this.toggle_menu(Menu::Transfers, window, cx);
-                    }
-                }))
                 .into_any_element(),
         )
     }

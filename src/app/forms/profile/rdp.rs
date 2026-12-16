@@ -44,20 +44,9 @@ const DEVICE_FIELDS: &[&str] = &[
     i18n_key::RDP_SERIAL_PORT,
     i18n_key::RDP_PARALLEL_PORT,
 ];
-pub(super) const ADVANCED: &[&str] = &[
+const NETWORK: &[&str] = &[
     i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
     i18n_key::RDP_NETWORK_KEEPALIVE_SECONDS,
-    #[cfg(feature = "rdp-enterprise")]
-    i18n_key::RDP_GATEWAY,
-    #[cfg(feature = "rdp-enterprise")]
-    i18n_key::RDP_BROKER_TARGETS,
-    #[cfg(feature = "rdp-enterprise")]
-    i18n_key::RDP_COLLECTION,
-    #[cfg(feature = "rdp-enterprise")]
-    i18n_key::RDP_PRECONNECTION_ID,
-    #[cfg(feature = "rdp-enterprise")]
-    i18n_key::RDP_PRECONNECTION_BLOB,
-    i18n_key::RDP_LICENSE_CODE_PAGE,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

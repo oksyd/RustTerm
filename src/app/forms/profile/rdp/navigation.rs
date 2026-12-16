@@ -13,6 +13,14 @@ pub(in crate::app::forms::profile) enum RdpPage {
 }
 
 impl RdpPage {
+    const ALL: [Self; 5] = [
+        Self::Connection,
+        Self::Display,
+        Self::Resources,
+        Self::Session,
+        Self::Advanced,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Self::Connection => i18n_key::RDP_CONNECTION,
@@ -23,6 +31,58 @@ impl RdpPage {
         }
     }
 }
+
+/// Keep field visibility, keyboard navigation and error recovery in sync.
+pub(super) struct ExtraFields {
+    id: &'static str,
+    page: RdpPage,
+    label: &'static str,
+    fields: &'static [&'static str],
+    hints: &'static [&'static str],
+}
+
+const LAUNCH: ExtraFields = ExtraFields {
+    id: "rdp-launch-options",
+    page: RdpPage::Connection,
+    label: i18n_key::CONNECTIONS_LAUNCH_OPTIONS,
+    fields: &[REMOTE_APP[1], REMOTE_APP[2]],
+    hints: &[],
+};
+pub(super) const STARTUP: ExtraFields = ExtraFields {
+    id: "rdp-startup-options",
+    page: RdpPage::Session,
+    label: i18n_key::RDP_STARTUP_OPTIONS,
+    fields: PROGRAM,
+    hints: &[],
+};
+#[cfg(feature = "rdp-enterprise")]
+pub(super) const ROUTING: ExtraFields = ExtraFields {
+    id: "rdp-routing-options",
+    page: RdpPage::Advanced,
+    label: i18n_key::RDP_ROUTING_OPTIONS,
+    fields: &[
+        i18n_key::RDP_BROKER_TARGETS,
+        i18n_key::RDP_COLLECTION,
+        i18n_key::RDP_PRECONNECTION_ID,
+        i18n_key::RDP_PRECONNECTION_BLOB,
+    ],
+    hints: &[i18n_key::RDP_GATEWAY_HELP, i18n_key::RDP_PRECONNECTION_HELP],
+};
+pub(super) const LICENSING: ExtraFields = ExtraFields {
+    id: "rdp-licensing-options",
+    page: RdpPage::Advanced,
+    label: i18n_key::RDP_LICENSE_OPTIONS,
+    fields: &[i18n_key::RDP_LICENSE_CODE_PAGE],
+    hints: &[i18n_key::RDP_LICENSE_CODE_PAGE_HELP],
+};
+
+const SECTIONS: &[ExtraFields] = &[
+    LAUNCH,
+    STARTUP,
+    #[cfg(feature = "rdp-enterprise")]
+    ROUTING,
+    LICENSING,
+];
 
 pub(in crate::app::forms::profile) struct RdpFormView {
     pub page: RdpPage,
@@ -38,12 +98,16 @@ pub(in crate::app::forms::profile) struct RdpFormView {
     pub(super) card_scan: Option<gpui::Task<()>>,
     pub(super) devices: std::collections::BTreeMap<&'static str, resources::DeviceList>,
     pub custom_quality: bool,
-    pub launch_options: bool,
-    scroll: ScrollHandle,
-    pub(super) tab_focus: [FocusHandle; 5],
+    expanded: std::collections::BTreeSet<&'static str>,
+    scroll: [ScrollHandle; RdpPage::ALL.len()],
+    pub(super) tab_focus: [FocusHandle; RdpPage::ALL.len()],
 }
 
 impl RdpFormView {
+    fn page_scroll(&self) -> ScrollHandle {
+        self.scroll[self.page as usize].clone()
+    }
+
     pub fn new(state: &RdpFormState, cx: &mut Context<ProfileForm>) -> Self {
         Self {
             page: RdpPage::Connection,
@@ -60,8 +124,8 @@ impl RdpFormView {
             custom_dimensions: !display::RESOLUTIONS
                 .contains(&(state.settings.width, state.settings.height)),
             custom_quality: state.settings.quality() == RdpQuality::Custom,
-            launch_options: false,
-            scroll: ScrollHandle::new(),
+            expanded: Default::default(),
+            scroll: std::array::from_fn(|_| ScrollHandle::new()),
             tab_focus: std::array::from_fn(|_| cx.focus_handle()),
         }
     }
@@ -70,7 +134,7 @@ impl RdpFormView {
 impl ProfileForm {
     pub fn scroll_handle(&self) -> Option<ScrollHandle> {
         Some(if self.kind == super::super::ProfileKind::Rdp {
-            self.rdp_view.scroll.clone()
+            self.rdp_view.page_scroll()
         } else {
             self.page_scroll[usize::from(self.advanced)].clone()
         })
@@ -89,9 +153,7 @@ impl ProfileForm {
                 }
                 if self.rdp.settings.remote_app.is_some() {
                     inputs.push(self.fields.field(REMOTE_APP[0]).clone());
-                    if self.rdp_view.launch_options {
-                        inputs.extend(self.fields.selected_inputs(&REMOTE_APP[1..]));
-                    }
+                    self.append_expanded_inputs(&mut inputs);
                 }
                 inputs.push(self.fields.field(i18n_key::COMMON_NAME).clone());
                 inputs
@@ -107,24 +169,26 @@ impl ProfileForm {
             }
             RdpPage::Resources => self.fields.selected_inputs(DEVICE_FIELDS),
             RdpPage::Session if self.rdp.settings.remote_app.is_none() => {
-                self.fields.selected_inputs(PROGRAM)
+                let mut inputs = Vec::new();
+                self.append_expanded_inputs(&mut inputs);
+                inputs
             }
             RdpPage::Advanced => {
-                let inputs = self.advanced_field_inputs(ADVANCED);
+                let mut inputs = self.advanced_field_inputs(NETWORK);
                 #[cfg(feature = "rdp-enterprise")]
-                let inputs = if self.rdg_enabled(cx) {
-                    let mut inputs = inputs;
-                    inputs.push(self.fields.field(i18n_key::RDP_GATEWAY_USER).clone());
-                    if self.rdp.settings.security.gateway_only_kdc() {
-                        inputs.push(self.fields.field(i18n_key::RDP_KDC).clone());
+                {
+                    inputs.push(self.fields.field(i18n_key::RDP_GATEWAY).clone());
+                    if self.rdg_enabled(cx) {
+                        if self.rdp.settings.security.gateway_only_kdc() {
+                            inputs.push(self.fields.field(i18n_key::RDP_KDC).clone());
+                        }
+                        inputs.push(self.fields.field(i18n_key::RDP_GATEWAY_USER).clone());
+                        if self.rdg_password_enabled(cx) {
+                            inputs.push(self.rdp_view.gateway_password.clone());
+                        }
                     }
-                    if self.rdg_password_enabled(cx) {
-                        inputs.push(self.rdp_view.gateway_password.clone());
-                    }
-                    inputs
-                } else {
-                    inputs
-                };
+                }
+                self.append_expanded_inputs(&mut inputs);
                 inputs
             }
             _ => Vec::new(),
@@ -146,7 +210,6 @@ impl ProfileForm {
             self.refresh_selected_devices(cx);
         }
         self.rdp_view.page = page;
-        self.rdp_view.scroll.set_offset(gpui::Point::default());
         self.group_open = false;
         self.tunnel_open = false;
         self.rdp_view.tab_focus[page as usize].focus(window);
@@ -158,13 +221,7 @@ impl ProfileForm {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pages = [
-            RdpPage::Connection,
-            RdpPage::Display,
-            RdpPage::Resources,
-            RdpPage::Session,
-            RdpPage::Advanced,
-        ];
+        let pages = RdpPage::ALL;
         let navigation =
             ui::preferences_navigation(compact).children(pages.into_iter().map(|page| {
                 let glyph = match page {
@@ -209,26 +266,19 @@ impl ProfileForm {
                     cx.listener(move |this, _, window, cx| this.select_rdp_page(page, window, cx)),
                 )
             }));
-        let body = column()
-            .gap(px(16.))
-            .child(match self.rdp_view.page {
-                RdpPage::Connection => self.rdp_connection(cx),
-                RdpPage::Display => self.rdp_display(cx),
-                RdpPage::Resources => self.rdp_resources(cx),
-                RdpPage::Session => self.rdp_session(cx),
-                RdpPage::Advanced => self.rdp_advanced(cx),
-            })
-            .when(self.original.is_some(), |body| {
-                body.child(hint(
-                    i18n_key::RDP_SAVED_CHANGES_APPLY_TO_THE_NEXT_CONNECTION_THE_CURRENT_SESSION,
-                ))
-            });
+        let body = match self.rdp_view.page {
+            RdpPage::Connection => self.rdp_connection(cx),
+            RdpPage::Display => self.rdp_display(cx),
+            RdpPage::Resources => self.rdp_resources(cx),
+            RdpPage::Session => self.rdp_session(cx),
+            RdpPage::Advanced => self.rdp_advanced(cx),
+        };
         ui::preferences_layout(
             navigation,
             ("rdp-profile-page", self.rdp_view.page as usize),
             tr(self.rdp_view.page.label()),
             body,
-            self.rdp_view.scroll.clone(),
+            self.rdp_view.page_scroll(),
             compact,
         )
         .into_any_element()
@@ -272,56 +322,56 @@ impl ProfileForm {
             .when(self.rdp.settings.remote_app.is_some(), |body| {
                 body.child(self.fields.selected_rows(&REMOTE_APP[..1]))
                     .child(hint(i18n_key::RDP_REMOTE_APP_HINT))
-                    .child(self.remote_app_options(cx))
+                    .child(self.rdp_disclosure(&LAUNCH, cx))
             })
             .child(self.profile_details(cx))
             .into_any_element()
     }
 
-    fn remote_app_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        let configured = REMOTE_APP[1..]
+    fn append_expanded_inputs(&self, inputs: &mut Vec<Entity<TextInput>>) {
+        for section in SECTIONS {
+            if section.page == self.rdp_view.page && self.rdp_view.expanded.contains(section.id) {
+                inputs.extend(self.fields.selected_inputs(section.fields));
+            }
+        }
+    }
+
+    pub(super) fn rdp_disclosure(
+        &self,
+        section: &'static ExtraFields,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.rdp_view.expanded.contains(section.id);
+        let configured = section
+            .fields
             .iter()
-            .any(|key| !self.fields.get(key, cx).is_empty());
+            .any(|field| !self.fields.field(field).read(cx).value().is_empty());
+        let summary = (configured && !expanded).then(|| tr(i18n_key::CONNECTIONS_CONFIGURED));
+        let toggle = ui::disclosure(section.id, tr(section.label), expanded, summary).on_click(
+            cx.listener(move |this, _, _, cx| {
+                if this.native_pending || this.prompts.is_blocked() {
+                    return;
+                }
+                if !this.rdp_view.expanded.remove(section.id) {
+                    this.rdp_view.expanded.insert(section.id);
+                }
+                cx.notify();
+            }),
+        );
         column()
-            .child(
-                ui::text_button(
-                    "rdp-launch-options",
-                    i18n_key::CONNECTIONS_LAUNCH_OPTIONS,
-                    ButtonStyle::Neutral,
-                )
-                .tab_index(0)
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(ui::icon(if self.rdp_view.launch_options {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                }))
-                .when(configured, |button| {
-                    button.child(
-                        div()
-                            .text_color(rgb(ui::colors().accent))
-                            .child(tr(i18n_key::CONNECTIONS_CONFIGURED)),
-                    )
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.native_pending || this.prompts.is_blocked() {
-                        return;
-                    }
-                    this.fields.field(REMOTE_APP[0]).read(cx).focus(window);
-                    this.rdp_view.launch_options = !this.rdp_view.launch_options;
-                    cx.notify();
-                })),
-            )
-            .when(self.rdp_view.launch_options, |body| {
-                body.child(self.fields.selected_rows(&REMOTE_APP[1..]))
+            .child(toggle)
+            .when(expanded, |body| {
+                body.child(self.fields.selected_rows(section.fields))
+                    .children(section.hints.iter().map(|key| hint(key)))
             })
             .into_any_element()
     }
 
     pub(in crate::app::forms::profile) fn reveal_rdp_field(&mut self, field: &str) {
-        if DIMENSIONS.contains(&field) {
+        if let Some(section) = SECTIONS.iter().find(|s| s.fields.contains(&field)) {
+            self.rdp_view.page = section.page;
+            self.rdp_view.expanded.insert(section.id);
+        } else if DIMENSIONS.contains(&field) {
             self.rdp_view.page = RdpPage::Display;
             self.rdp_view.custom_dimensions = true;
         } else if DEVICE_FIELDS.contains(&field)
@@ -331,22 +381,139 @@ impl ProfileForm {
             )
         {
             self.rdp_view.page = RdpPage::Resources;
-        } else if PROGRAM.contains(&field) || field == i18n_key::RDP_PUBLIC_MODE {
+        } else if field == i18n_key::RDP_PUBLIC_MODE {
             self.rdp_view.page = RdpPage::Session;
         } else if field == i18n_key::RDP_KDC && !self.rdp.settings.security.kerberos()
-            || ADVANCED.contains(&field)
+            || NETWORK.contains(&field)
             || Self::is_vpn_field(field)
             || matches!(
                 field,
-                i18n_key::RDP_GATEWAY_USER | i18n_key::RDP_GATEWAY_PASSWORD
+                i18n_key::RDP_GATEWAY | i18n_key::RDP_GATEWAY_USER | i18n_key::RDP_GATEWAY_PASSWORD
             )
         {
             self.rdp_view.page = RdpPage::Advanced;
         } else {
             self.rdp_view.page = RdpPage::Connection;
-            if REMOTE_APP[1..].contains(&field) {
-                self.rdp_view.launch_options = true;
-            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "rdp-enterprise")]
+    #[gpui::test]
+    fn gateway_inputs_follow_the_displayed_order(app: &mut gpui::TestAppContext) {
+        let (form, cx) = app.add_window_view(|_, cx| {
+            ProfileForm::new(
+                None,
+                crate::app::forms::ProfileKind::Rdp,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        form.update_in(cx, |form, window, cx| {
+            form.fields
+                .field(i18n_key::RDP_GATEWAY)
+                .update(cx, |field, cx| field.set_value("gateway.example", cx));
+            form.rdp.settings.security.gateway_mode = RdpGatewayMode::Kerberos;
+            form.select_rdp_page(RdpPage::Advanced, window, cx);
+            let inputs = form.inputs(cx);
+            let index = |key| {
+                inputs
+                    .iter()
+                    .position(|f| f == form.fields.field(key))
+                    .unwrap()
+            };
+            assert!(index(i18n_key::RDP_NETWORK_KEEPALIVE_SECONDS) < index(i18n_key::RDP_GATEWAY));
+            assert!(index(i18n_key::RDP_GATEWAY) < index(i18n_key::RDP_KDC));
+            assert!(index(i18n_key::RDP_KDC) < index(i18n_key::RDP_GATEWAY_USER));
+        });
+    }
+
+    #[gpui::test]
+    fn optional_desktop_fields_stay_out_of_tab_order_until_needed(app: &mut gpui::TestAppContext) {
+        let original = Profile::rdp(
+            "Desktop",
+            RdpConfig {
+                host: "desktop.example".into(),
+                username: "user".into(),
+                ..Default::default()
+            },
+        );
+        let (form, cx) = app.add_window_view(|_, cx| {
+            ProfileForm::new(
+                Some(original.clone()),
+                crate::app::forms::ProfileKind::Rdp,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        form.update_in(cx, |form, window, cx| {
+            form.select_rdp_page(RdpPage::Session, window, cx);
+            assert!(!form.inputs(cx).contains(form.fields.field(PROGRAM[0])));
+            form.select_rdp_page(RdpPage::Advanced, window, cx);
+            let license = form.fields.field(i18n_key::RDP_LICENSE_CODE_PAGE).clone();
+            assert!(!form.inputs(cx).contains(&license));
+            assert!(
+                form.inputs(cx)
+                    .contains(form.fields.field(i18n_key::RDP_NETWORK_KEEPALIVE_SECONDS))
+            );
+            #[cfg(feature = "rdp-enterprise")]
+            assert!(
+                !form
+                    .inputs(cx)
+                    .contains(form.fields.field(i18n_key::RDP_PRECONNECTION_ID))
+            );
+            assert!(!form.is_dirty(cx));
+            license.update(cx, |f, cx| f.set_value("abc", cx));
+            form.select_rdp_page(RdpPage::Connection, window, cx);
+            let error = form
+                .profile(std::slice::from_ref(&original), cx)
+                .unwrap_err();
+            assert!(form.reveal_validation_error(&error, window, cx));
+            assert!(form.inputs(cx).contains(&license));
+            assert!(license.read(cx).focus_handle().is_focused(window));
+            license.update(cx, |f, cx| f.set_value("1252", cx));
+            form.select_rdp_page(RdpPage::Session, window, cx);
+            let profile = form.profile(&[original], cx).unwrap();
+            let Connection::Rdp(config) = profile.connection else {
+                panic!("expected desktop")
+            };
+            assert_eq!(config.license_code_page, Some(1252));
+        });
+    }
+
+    #[gpui::test]
+    fn returning_to_a_desktop_section_restores_its_own_scroll(app: &mut gpui::TestAppContext) {
+        let (form, cx) = app.add_window_view(|_, cx| {
+            ProfileForm::new(
+                None,
+                crate::app::forms::ProfileKind::Rdp,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        form.update_in(cx, |form, window, cx| {
+            let offset = |y| gpui::point(px(0.), px(y));
+            form.scroll_handle().unwrap().set_offset(offset(-86.));
+            form.select_rdp_page(RdpPage::Session, window, cx);
+            assert_eq!(form.scroll_handle().unwrap().offset(), offset(0.));
+            form.scroll_handle().unwrap().set_offset(offset(-42.));
+            form.select_rdp_page(RdpPage::Connection, window, cx);
+            assert_eq!(form.scroll_handle().unwrap().offset(), offset(-86.));
+            form.select_rdp_page(RdpPage::Session, window, cx);
+            assert_eq!(form.scroll_handle().unwrap().offset(), offset(-42.));
+        });
     }
 }

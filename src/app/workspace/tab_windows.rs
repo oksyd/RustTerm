@@ -5,7 +5,6 @@ use gpui::{AnyWindowHandle, App, WindowHandle, WindowId, point, px, size};
 
 mod view;
 use view::DetachedWindow;
-pub(super) use view::content_size;
 #[cfg(test)]
 mod tests;
 
@@ -14,8 +13,11 @@ pub(super) struct DetachedTabs {
     pub(super) active: usize,
     pub(super) handle: WindowHandle<DetachedWindow>,
     pub(super) zoomed: Option<usize>,
-    history: tab_history::TabHistory,
+    pub(super) immersive: bool,
+    pub(super) history: tab_history::TabHistory,
     pub(super) state: WindowState,
+    pub(super) dock: utilities::SessionDock,
+    pub(super) ui: window_ui::WindowUi,
 }
 
 fn take_tab(tabs: &mut Vec<Tab>, active: &mut usize, id: usize) -> Option<Tab> {
@@ -57,6 +59,55 @@ pub(super) fn with_window<R>(
 }
 
 impl Workspace {
+    /// The library, picker and recovery use the same order, including split panes.
+    pub(super) fn hosted_tabs(&self) -> impl Iterator<Item = (WindowId, &Tab)> {
+        self.tabs
+            .iter()
+            .map(|tab| (self.main_window.window_id(), tab))
+            .chain(
+                self.detached
+                    .iter()
+                    .flat_map(|(&id, host)| host.tabs.iter().map(move |tab| (id, tab))),
+            )
+    }
+
+    pub(super) fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.hosted_tabs().map(|(_, tab)| tab)
+    }
+
+    pub(super) fn open_sessions(&self) -> impl Iterator<Item = (WindowId, usize, &Profile, &Pane)> {
+        self.hosted_tabs().flat_map(move |(window, tab)| {
+            tab.layout.pane_ids().filter_map(move |id| {
+                Some((
+                    window,
+                    id,
+                    self.pane_profiles.get(&id)?,
+                    self.panes.get(&id)?,
+                ))
+            })
+        })
+    }
+
+    pub(super) fn window_focus(&self, window: &Window) -> usize {
+        if window.window_handle() == self.main_window {
+            self.focused
+        } else {
+            self.detached_active_pane(window.window_handle().window_id())
+                .unwrap_or_default()
+        }
+    }
+
+    pub(super) fn window_selection(&self, window: &Window) -> (Option<&Tab>, Option<usize>) {
+        if window.window_handle() == self.main_window {
+            return (self.tabs.get(self.active), self.zoomed);
+        }
+        self.detached
+            .get(&window.window_handle().window_id())
+            .map_or((None, None), |host| {
+                (host.tabs.get(host.active), host.zoomed)
+            })
+    }
+
     pub(super) fn host_of_tab(&self, id: usize) -> Option<AnyWindowHandle> {
         if self.tabs.iter().any(|tab| tab.id == id) {
             return Some(self.main_window);
@@ -70,11 +121,7 @@ impl Workspace {
     pub(super) fn tab_host_for_pane(&self, pane: usize) -> Option<WindowId> {
         self.detached
             .iter()
-            .find(|(_, host)| {
-                host.tabs
-                    .iter()
-                    .any(|tab| tab.layout.leaves().contains(&pane))
-            })
+            .find(|(_, host)| host.tabs.iter().any(|tab| tab.layout.contains(pane)))
             .map(|(id, _)| *id)
     }
 
@@ -83,6 +130,59 @@ impl Workspace {
             return self.detached.get(&host).map(|host| host.handle.into());
         }
         self.panes.contains_key(&id).then_some(self.main_window)
+    }
+
+    pub(super) fn in_pane_window(
+        &mut self,
+        pane: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(target) = self.pane_window(pane) else {
+            return;
+        };
+        self.in_workspace_window(target, window, cx, move |ws, window, cx| {
+            if ws.pane_window(pane) == Some(target)
+                && !ws.ui_for(window).blocks_session_change()
+                && !ws.authentication.read(cx).is_active()
+                && !ws.window_state.prompts.is_busy()
+            {
+                action(ws, window, cx);
+            }
+        });
+    }
+
+    pub(super) fn in_workspace_window(
+        &mut self,
+        target: AnyWindowHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.lock_screen.locked || self.closing {
+            return;
+        }
+        if target == window.window_handle() {
+            action(self, window, cx);
+            return;
+        }
+        let owner = cx.weak_entity();
+        let epoch = self.window_state.prompts.lock_epoch();
+        cx.defer(move |cx| {
+            let _ = target.update(cx, |_, window, cx| {
+                let _ = owner.update(cx, |ws, cx| {
+                    if ws.lock_screen.locked
+                        || ws.closing
+                        || ws.window_state.prompts.lock_epoch() != epoch
+                    {
+                        return;
+                    }
+                    window.activate_window();
+                    action(ws, window, cx);
+                });
+            });
+        });
     }
 
     pub(super) fn detached_active_pane(&self, window: WindowId) -> Option<usize> {
@@ -107,41 +207,60 @@ impl Workspace {
         if self.lock_screen.locked {
             return;
         }
+        let host = window.window_handle().window_id();
+        let Some(index) = self.window_tabs(host).0.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        if let Some(host) = self.detached.get_mut(&host) {
+            host.history.visit(id);
+        } else {
+            self.tab_history.visit(id);
+        }
+        self.show_hosted_tab(index, window, cx);
+    }
+
+    pub(super) fn show_hosted_tab(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(host) = self.detached.get_mut(&window.window_handle().window_id()) {
-            if let Some(index) = host.tabs.iter().position(|tab| tab.id == id) {
-                if host.active != index {
-                    host.zoomed = None;
-                }
-                host.active = index;
-                host.history.visit(id);
-                let focused = host.tabs[index].focused;
-                if let Some(pane) = self.panes.get(&focused) {
-                    pane.focus_handle(cx).focus(window);
-                }
-                self.acknowledge_command(focused);
-                self.sync_visibility(cx);
-                cx.notify();
+            let Some(tab) = host.tabs.get(index) else {
+                return;
+            };
+            if host.active != index {
+                host.zoomed = None;
             }
-        } else if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.set_active(index, window, cx);
+            host.active = index;
+            let focused = tab.focused;
+            if let Some(pane) = self.panes.get(&focused) {
+                pane.focus_handle(cx).focus(window);
+            }
+            self.acknowledge_command(focused);
+            self.sync_visibility(cx);
+            cx.notify();
+        } else {
+            self.show_tab(index, window, cx);
         }
     }
 
-    pub(super) fn focus_detached_pane(&mut self, pane: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn focus_detached_pane(
+        &mut self,
+        pane: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(id) = self.tab_host_for_pane(pane) else {
             return false;
         };
-        if self.lock_screen.locked {
+        if self.lock_screen.locked || self.ui_for_id(id).blocks_session_change() {
             return true;
         }
         let Some(host) = self.detached.get_mut(&id) else {
             return false;
         };
-        let Some(index) = host
-            .tabs
-            .iter()
-            .position(|tab| tab.layout.leaves().contains(&pane))
-        else {
+        let Some(index) = host.tabs.iter().position(|tab| tab.layout.contains(pane)) else {
             return false;
         };
         let changed = host.active != index || host.tabs[index].focused != pane;
@@ -154,25 +273,13 @@ impl Workspace {
         host.active = index;
         host.tabs[index].focused = pane;
         host.history.visit(host.tabs[index].id);
-        let handle = host.handle;
-        let owner = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, window, cx| {
-                if let Some(owner) = owner.upgrade() {
-                    let ws = owner.read(cx);
-                    if !ws.lock_screen.locked && ws.detached_active_pane(id) == Some(pane) {
-                        if !window.is_window_active() {
-                            window.activate_window();
-                        }
-                        if let Some(view) = ws.panes.get(&pane) {
-                            let focus = view.focus_handle(cx);
-                            if !focus.contains_focused(window, cx) {
-                                focus.focus(window);
-                            }
-                        }
-                    }
-                }
-            });
+        self.in_pane_window(pane, window, cx, move |ws, window, cx| {
+            if ws.detached_active_pane(id) == Some(pane)
+                && let Some(view) = ws.panes.get(&pane)
+                && !view.focus_handle(cx).contains_focused(window, cx)
+            {
+                view.focus_handle(cx).focus(window);
+            }
         });
         let acknowledged = self.acknowledge_command(pane);
         if changed {
@@ -194,13 +301,29 @@ impl Workspace {
         }
     }
 
-    fn window_tabs_mut(&mut self, id: WindowId) -> Option<(&mut Vec<Tab>, &mut usize)> {
+    pub(super) fn window_tabs_mut(&mut self, id: WindowId) -> Option<(&mut Vec<Tab>, &mut usize)> {
         if id == self.main_window.window_id() {
             return Some((&mut self.tabs, &mut self.active));
         }
         self.detached
             .get_mut(&id)
             .map(|host| (&mut host.tabs, &mut host.active))
+    }
+
+    fn transfer_panes(
+        &mut self,
+        ids: impl Iterator<Item = usize>,
+        from: &mut Window,
+        to: &mut Window,
+        state: &WindowState,
+        cx: &mut App,
+    ) {
+        for id in ids {
+            if let Some(pane) = self.panes.get(&id) {
+                pane.leave_window(from, cx);
+            }
+            self.rehost_pane(id, state, to, cx);
+        }
     }
 
     fn rehost_tab(
@@ -218,16 +341,10 @@ impl Workspace {
             .ok_or_else(|| anyhow::anyhow!("Tab closed during the drag"))?
             .layout
             .leaves();
-        let owner = cx.weak_entity();
         // Hold both windows before releasing resources. Failure to acquire either
         // leaves the original presentation, focus and order intact.
         let mut transfer = |from: &mut Window, to: &mut Window, cx: &mut App| {
-            for &id in &leaves {
-                if let Some(pane) = self.panes.get(&id) {
-                    pane.leave_window(from, cx);
-                }
-                self.rehost_pane(id, state, to, &owner, cx);
-            }
+            self.transfer_panes(leaves.iter().copied(), from, to, state, cx);
         };
         if current.window_handle() == destination {
             source.update(cx, |_, from, cx| transfer(from, current, cx))
@@ -266,6 +383,20 @@ impl Workspace {
         }
         let mut options = crate::app::workspace_window_options(bounds);
         options.display_id = display.as_ref().map(|display| display.id());
+        let host = self.create_tab_window(options, None, cx)?;
+        let id = host.handle.window_id();
+        self.detached.insert(id, host);
+        Ok(id)
+    }
+
+    fn create_tab_window(
+        &self,
+        options: gpui::WindowOptions,
+        previous: Option<&rustterm::config::WindowPlacement>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<DetachedTabs> {
+        #[cfg(target_os = "linux")]
+        let mut options = options;
         #[cfg(target_os = "linux")]
         if cx.compositor_name() == "X11" {
             // Its final instance includes the WindowId, assigned during open_window.
@@ -277,24 +408,61 @@ impl Workspace {
         let handle = cx.open_window(options, |window, cx| {
             cx.new(|cx| DetachedWindow::new(owner, window, cx))
         })?;
-        let id = handle.window_id();
-        let state = handle.update(cx, |root, window, cx| {
+        let (state, placement) = handle.update(cx, |root, window, cx| {
             let state = state.for_window(window);
             root.attach(&state, window, cx);
-            state
-        })?;
-        self.detached.insert(
-            id,
-            DetachedTabs {
-                tabs: Vec::new(),
-                active: 0,
-                handle,
+            (
                 state,
-                history: Default::default(),
-                zoomed: None,
-            },
-        );
-        Ok(id)
+                crate::app::window_placement::capture(window, previous, cx),
+            )
+        })?;
+        let mut ui = window_ui::WindowUi::new(handle.into(), cx);
+        ui.placement = placement;
+        Ok(DetachedTabs {
+            tabs: Vec::new(),
+            active: 0,
+            handle,
+            state,
+            history: Default::default(),
+            dock: utilities::SessionDock::new(cx),
+            ui,
+            zoomed: None,
+            immersive: false,
+        })
+    }
+
+    pub(super) fn restore_tab_window(
+        &mut self,
+        tabs: &mut Vec<Tab>,
+        active: usize,
+        placement: Option<rustterm::config::WindowPlacement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(selected) = tabs.get(active) else {
+            return Ok(());
+        };
+        let mut options =
+            crate::app::window_placement::options(window.bounds(), placement.as_ref(), cx);
+        options.focus = false;
+        let mut host = self.create_tab_window(options, placement.as_ref(), cx)?;
+        host.handle.update(cx, |_, destination, cx| {
+            #[cfg(windows)]
+            if let Some(placement) = placement {
+                crate::app::window_placement::restore(placement, destination, cx);
+            }
+            let panes = tabs.iter().flat_map(|tab| tab.layout.pane_ids());
+            self.transfer_panes(panes, window, destination, &host.state, cx);
+            if let Some(pane) = self.panes.get(&selected.focused) {
+                pane.focus_handle(cx).focus(destination);
+            }
+        })?;
+        host.history.sync_open(tabs.iter().map(|tab| tab.id));
+        host.history.visit(selected.id);
+        host.active = active;
+        host.tabs = std::mem::take(tabs);
+        self.detached.insert(host.handle.window_id(), host);
+        Ok(())
     }
 
     pub(super) fn move_dragged_tab(
@@ -308,7 +476,6 @@ impl Workspace {
         if self.closing
             || self.confirming_close
             || self.lock_screen.locked
-            || self.modal.is_some()
             || self.window_state.prompts.is_busy()
         {
             return;
@@ -316,12 +483,17 @@ impl Workspace {
         let Some(source) = self.host_of_tab(id) else {
             return;
         };
+        let busy = |id| self.ui_for_id(id).blocks_session_change();
+        if busy(source.window_id()) || target.is_some_and(busy) {
+            return;
+        }
         let destination = match target {
             Some(id) => id,
             None => match self.open_tab_window(window, cx) {
                 Ok(id) => id,
                 Err(error) => {
-                    self.error = Some(Message::from_error(error));
+                    self.notices
+                        .report(NoticeSource::Workspace, Message::from_error(error));
                     cx.notify();
                     return;
                 }
@@ -344,7 +516,8 @@ impl Workspace {
                 self.rehost_tab(id, source, target_handle, &target_state, window, cx)
         {
             self.remove_empty_host(destination, window, cx);
-            self.error = Some(Message::from_error(error));
+            self.notices
+                .report(NoticeSource::Workspace, Message::from_error(error));
             cx.notify();
             return;
         }
@@ -396,7 +569,7 @@ impl Workspace {
             self.tab_history
                 .sync_open(self.tabs.iter().map(|tab| tab.id));
             if self.tabs.is_empty() {
-                self.utility_overlay = false;
+                self.dock.close();
             }
             let title = self
                 .tabs
@@ -426,7 +599,7 @@ impl Workspace {
                 }
             });
         }
-        self.menu = None;
+        self.ui_for_mut(window).menu.open = None;
         self.sync_visibility(cx);
         self.mark_workspace_dirty(cx);
         cx.notify();
@@ -439,6 +612,13 @@ impl Workspace {
             .is_some_and(|host| host.tabs.is_empty())
             && let Some(host) = self.detached.remove(&id)
         {
+            if let Some(Modal::Auth {
+                reconnect: Some(retry),
+                ..
+            }) = host.ui.dialog.modal
+            {
+                self.reset_reconnect(retry.pane());
+            }
             let _ = with_window(host.handle.into(), window, cx, |w, _| w.remove_window());
         }
     }
@@ -456,19 +636,6 @@ impl Workspace {
         {
             self.confirm_close(ids, window, cx);
         }
-    }
-
-    pub(super) fn close_detached_pane(
-        &mut self,
-        id: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.tab_host_for_pane(id).is_none() {
-            return false;
-        }
-        self.confirm_hosted_close(vec![id], window, cx);
-        true
     }
 
     pub(super) fn remove_hosted_panes(

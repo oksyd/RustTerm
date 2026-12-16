@@ -73,6 +73,7 @@ pub enum PaneEvent {
         lock_epoch: u64,
     },
     Activity,
+    TransferChanged,
     CommandFinished(CommandCompletion),
     DirectoryChanged(usize),
     RevealRemotePath {
@@ -204,6 +205,21 @@ impl Pane {
             Self::Elasticsearch(view) => view.read(cx).focus_handle(),
             Self::Database(view) => view.read(cx).focus_handle(),
             Self::Rdp(view) => view.read(cx).focus_handle(),
+        }
+    }
+
+    pub fn can_search(&self) -> bool {
+        !matches!(self, Self::Rdp(_) | Self::PveConsole(_))
+    }
+
+    pub fn open_search(&self, window: &mut gpui::Window, cx: &mut App) {
+        match self {
+            Self::Terminal(pane) => pane.update(cx, |p, cx| p.open_search(window, cx)),
+            Self::Pve(pane) => pane.update(cx, |p, cx| p.focus_filter(window, cx)),
+            Self::Elasticsearch(pane) => pane.update(cx, |p, cx| p.focus_filter(window, cx)),
+            Self::Redis(pane) => pane.update(cx, |p, cx| p.open_search(window, cx)),
+            Self::Database(pane) => pane.update(cx, |p, cx| p.open_search(window, cx)),
+            Self::Rdp(_) | Self::PveConsole(_) => {}
         }
     }
 

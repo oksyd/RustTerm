@@ -1,10 +1,10 @@
 use super::{Menu, MenuAction, MenuItem};
 use crate::app::pane::Pane;
+use crate::app::workspace::targets::PaneProfiles;
 use crate::app::workspace::{Tab, Workspace, tab_groups::group_tabs};
 use gpui::{App, Context, Pixels, Point, Window};
 use rustterm::config::{Connection, Profile, Uuid};
 use rustterm::i18n::messages as i18n_key;
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
@@ -103,32 +103,36 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tabs = self.window_tabs(window.window_handle().window_id()).0;
         if self.closing
             || self.lock_screen.locked
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
+            || self.ui_for(window).palette.is_open()
             || self.window_state.prompts.is_busy()
-            || target_tabs(target, &self.tabs, &self.pane_profiles).is_empty()
+            || target_tabs(target, tabs, &self.pane_profiles).is_empty()
         {
             return;
         }
+        let context = TabMenu {
+            target,
+            new_session: self.tab_session_profile(target, tabs, cx).is_some(),
+            pinned: matches!(target, Target::Tab(id) if tabs.iter().any(|tab| tab.id == id && tab.pinned)),
+        };
         self.dismiss_menu(window, cx);
         self.remember_popup_focus(window, cx);
         self.release_rdp_control(cx);
-        self.menu = Some(Menu::Tab(TabMenu {
-            target,
-            new_session: self.tab_session_profile(target, cx).is_some(),
-            pinned: matches!(target, Target::Tab(id) if self.tabs.iter().any(|tab| tab.id == id && tab.pinned)),
-        }));
         // Opening a background tab's menu does not switch tabs or acknowledge output.
-        self.menu_anchor = position;
-        self.menu_index = 0;
-        self.menu_scroll.scroll_to_item(0);
-        self.menu_focus.focus(window);
+        let menu = &mut self.ui_for_mut(window).menu;
+        menu.open = Some(Menu::Tab(context));
+        menu.anchor = position;
+        menu.index = 0;
+        menu.scroll.scroll_to_item(0);
+        menu.focus.focus(window);
         cx.notify();
     }
 
-    fn tab_session_profile(&self, target: Target, cx: &App) -> Option<Profile> {
-        let tabs = target_tabs(target, &self.tabs, &self.pane_profiles);
+    fn tab_session_profile(&self, target: Target, tabs: &[Tab], cx: &App) -> Option<Profile> {
+        let tabs = target_tabs(target, tabs, &self.pane_profiles);
         let candidates = tabs
             .iter()
             .flat_map(|tab| tab.layout.leaves())
@@ -141,7 +145,7 @@ impl Workspace {
             let Some(Pane::Terminal(view)) = self.panes.get(&id) else {
                 return None;
             };
-            if view.read(cx).is_container() {
+            if self.pane_profiles.previous_target(id) || view.read(cx).is_container() {
                 return None;
             }
             let profile = self.profile_for_pane(id, cx)?;
@@ -153,21 +157,22 @@ impl Workspace {
         })
     }
 
-    pub(super) fn tab_action_enabled(&self, action: MenuAction, cx: &App) -> bool {
-        let Some(Menu::Tab(menu)) = self.menu else {
+    pub(super) fn tab_action_enabled(&self, action: MenuAction, window: &Window, cx: &App) -> bool {
+        let Some(Menu::Tab(menu)) = self.menu_in(window) else {
             return false;
         };
         if !menu.items().iter().any(|item| item.action == action) {
             return false;
         }
+        let tabs = self.window_tabs(window.window_handle().window_id()).0;
         if action == MenuAction::NewTabSession {
-            self.tab_session_profile(menu.target, cx).is_some()
+            self.tab_session_profile(menu.target, tabs, cx).is_some()
         } else if let MenuAction::SetTabPinned(pinned) = action {
-            target_tabs(menu.target, &self.tabs, &self.pane_profiles)
+            target_tabs(menu.target, tabs, &self.pane_profiles)
                 .iter()
                 .any(|tab| tab.pinned != pinned)
         } else {
-            !close_targets(menu.target, action, &self.tabs, &self.pane_profiles).is_empty()
+            !close_targets(menu.target, action, tabs, &self.pane_profiles).is_empty()
         }
     }
 
@@ -177,12 +182,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Menu::Tab(menu)) = self.menu.take() else {
+        let Some(Menu::Tab(menu)) = self.dismiss_menu(window, cx) else {
             return;
         };
-        self.restore_popup_focus(window, cx);
+        let tabs = self.window_tabs(window.window_handle().window_id()).0;
         if action == MenuAction::NewTabSession {
-            if let Some(profile) = self.tab_session_profile(menu.target, cx) {
+            if let Some(profile) = self.tab_session_profile(menu.target, tabs, cx) {
                 self.connect_profile(profile, None, window, cx);
             }
         } else if let (Target::Tab(id), MenuAction::SetTabPinned(pinned)) = (menu.target, action) {
@@ -190,20 +195,16 @@ impl Workspace {
         } else {
             // Resolve by stable ID, then freeze pane IDs before the asynchronous
             // confirmation. New tabs opened while confirming must not be closed.
-            let ids = close_targets(menu.target, action, &self.tabs, &self.pane_profiles);
+            let ids = close_targets(menu.target, action, tabs, &self.pane_profiles);
             if !ids.is_empty() {
-                self.confirm_close(ids, window, cx);
+                self.confirm_hosted_close(ids, window, cx);
             }
         }
         cx.notify();
     }
 }
 
-fn target_tabs<'a>(
-    target: Target,
-    tabs: &'a [Tab],
-    profiles: &HashMap<usize, Profile>,
-) -> Vec<&'a Tab> {
+fn target_tabs<'a>(target: Target, tabs: &'a [Tab], profiles: &PaneProfiles) -> Vec<&'a Tab> {
     match target {
         Target::Tab(id) => tabs.iter().filter(|tab| tab.id == id).collect(),
         Target::Group(id) => {
@@ -224,7 +225,7 @@ fn close_targets(
     target: Target,
     action: MenuAction,
     tabs: &[Tab],
-    profiles: &HashMap<usize, Profile>,
+    profiles: &PaneProfiles,
 ) -> Vec<usize> {
     use MenuAction::*;
     if let Target::Group(_) = target {

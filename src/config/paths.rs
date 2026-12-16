@@ -39,41 +39,36 @@ impl AppPaths {
         self.state.join("logs")
     }
 
-    /// Call while holding ConfigLock. Keep that lock in the configuration directory
-    /// so older versions and instances using the same configuration still exclude us.
+    /// Call while holding the configuration directory's ConfigLock.
     pub fn load_config(&self) -> Result<AppConfig> {
         let config_path = self.config.join("config.toml");
         let mut config =
             AppConfig::load(&config_path).map_err(|error| error.in_file(&config_path))?;
-        let legacy_workspace = !config.workspace.is_empty();
         let workspace_path = self.state.join("workspace.toml");
         if let Some(source) = storage::read_optional(&workspace_path)
             .map_err(|error| error.in_file(&workspace_path))?
         {
-            let workspace: WorkspaceSnapshot = toml::from_str(&source)
-                .map_err(|error| ConfigError::from(error).in_file(&workspace_path))?;
-            workspace
+            // Unrecognized session state is disposable. Keep malformed files
+            // and storage errors visible, and never rewrite files during load.
+            config.workspace = match toml::from_str(&source).map_err(ConfigError::from) {
+                Ok(snapshot) => snapshot,
+                Err(ConfigError::UnsupportedData { .. }) => WorkspaceSnapshot::default(),
+                Err(error) => return Err(error.in_file(&workspace_path)),
+            };
+            config
+                .workspace
                 .validate()
                 .map_err(|error| error.in_file(&workspace_path))?;
-            // An explicitly empty snapshot also wins over old inline session state.
-            config.workspace = workspace;
         }
         config.recent_connections = RecentConnections::load(&self.state);
-        if legacy_workspace {
-            // Save the snapshot before removing it from config.toml. A failed or
-            // interrupted migration leaves at least one complete copy to retry.
-            self.save_config(&config)?;
-        }
         Ok(config)
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
         config.validate()?;
-        let mut preferences = config.clone();
-        preferences.workspace = WorkspaceSnapshot::default();
         // Serialize both before touching either file. The config is the credential
         // commit point; a state write must never report that credentials committed.
-        let preferences = toml::to_string_pretty(&preferences)?;
+        let preferences = toml::to_string_pretty(config)?;
         let workspace = toml::to_string_pretty(&config.workspace)?;
         storage::write_atomic(&self.state.join("workspace.toml"), workspace.as_bytes()).map_err(
             |error| match error {

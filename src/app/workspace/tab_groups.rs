@@ -1,7 +1,8 @@
 use super::{Tab, Workspace};
 use crate::app::ui;
+use crate::app::workspace::targets::PaneProfiles;
 use gpui::Context;
-use rustterm::config::{Connection, Profile, Uuid};
+use rustterm::config::{Connection, Uuid};
 use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
@@ -78,13 +79,13 @@ impl TabGroupColors {
 }
 
 /// A mixed workspace belongs to neither connection's group.
-fn tab_profile(tab: &Tab, profiles: &HashMap<usize, Profile>) -> Option<Uuid> {
+fn tab_profile(tab: &Tab, profiles: &PaneProfiles) -> Option<Uuid> {
     let leaves = tab.layout.leaves();
-    let first = profiles.get(leaves.first()?)?;
+    let first = profiles.current(leaves.first()?)?;
     leaves
         .iter()
         .all(|id| {
-            profiles.get(id).is_some_and(|profile| {
+            profiles.current(id).is_some_and(|profile| {
                 profile.id == first.id && matches!(profile.connection, Connection::Ssh(_))
             })
         })
@@ -92,7 +93,7 @@ fn tab_profile(tab: &Tab, profiles: &HashMap<usize, Profile>) -> Option<Uuid> {
 }
 
 /// Pinned tabs form an independent prefix; the rest keep automatic SSH groups.
-pub(super) fn group_tabs(tabs: &[Tab], profiles: &HashMap<usize, Profile>) -> Vec<TabGroup> {
+pub(super) fn group_tabs(tabs: &[Tab], profiles: &PaneProfiles) -> Vec<TabGroup> {
     let mut groups: Vec<TabGroup> = tabs
         .iter()
         .filter(|tab| tab.pinned)
@@ -134,13 +135,7 @@ fn apply_order(tabs: &mut [Tab], groups: &[TabGroup]) {
     tabs.sort_by_key(|tab| positions[&tab.id]);
 }
 
-fn move_tab(
-    tabs: &mut [Tab],
-    profiles: &HashMap<usize, Profile>,
-    from: usize,
-    to: usize,
-    whole_group: bool,
-) {
+fn move_tab(tabs: &mut [Tab], profiles: &PaneProfiles, from: usize, to: usize, whole_group: bool) {
     let Some(source_tab) = tabs.iter().find(|tab| tab.id == from) else {
         return;
     };
@@ -176,15 +171,29 @@ fn move_tab(
 
 impl Workspace {
     pub(super) fn set_tab_pinned(&mut self, id: usize, pinned: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+        let Some(host) = self.host_of_tab(id) else {
+            return;
+        };
+        let Some((tabs, active)) = self.window_tabs_mut(host.window_id()) else {
+            return;
+        };
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
         if tab.pinned == pinned {
             return;
         }
         tab.pinned = pinned;
-        self.regroup_tabs();
-        self.expand_active_tab_group();
+        let selected = tabs.get(*active).map(|tab| tab.id);
+        tabs.sort_by_key(|tab| !tab.pinned);
+        *active = tabs
+            .iter()
+            .position(|tab| Some(tab.id) == selected)
+            .unwrap_or_default();
+        if host == self.main_window {
+            self.regroup_tabs();
+            self.expand_active_tab_group();
+        }
         self.persist_workspace(cx);
         cx.notify();
     }

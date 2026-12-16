@@ -1,7 +1,8 @@
 //! Connection launch and per-service credentials. Database SSH forwarding uses a
 //! snapshot of the selected SSH profile; it never reuses a terminal's PTY.
 use super::persistence::profile_reference;
-use super::{CredentialState, Modal, Reconnect, TunnelAuth, Workspace};
+use super::targets::TargetChange;
+use super::{CredentialState, Modal, NoticeSource, Reconnect, TunnelAuth, Workspace};
 use crate::app::database_view::DatabaseLaunch;
 use crate::app::elasticsearch_view::ElasticsearchLaunch;
 use crate::app::layout::Axis;
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use rustterm::config::credentials::CredentialError;
 
-impl Workspace {
+impl super::window_ui::DialogState {
     pub(super) fn credential_state(&self, field: &Entity<TextInput>) -> CredentialState {
         match &self.modal {
             Some(Modal::Auth { credentials, .. }) => credentials
@@ -40,6 +41,54 @@ impl Workspace {
             if credentials.values().any(|state| *state == CredentialState::Loading))
     }
 
+    fn use_stored_secret(
+        &mut self,
+        field: &Entity<TextInput>,
+        value: Secret,
+        cx: &mut Context<Workspace>,
+    ) {
+        if !value.expose().is_empty()
+            && let Some(Modal::Auth { credentials, .. }) = &mut self.modal
+        {
+            field.update(cx, |input, cx| input.set_value(value.expose(), cx));
+            if !field.read(cx).value().is_empty() {
+                credentials.insert(field.entity_id(), CredentialState::Saved);
+            }
+        }
+    }
+
+    pub(super) fn missing_auth_input(&self, cx: &App) -> Option<&Entity<TextInput>> {
+        let Some(Modal::Auth {
+            profile,
+            secret,
+            secondary_secret,
+            tunnel,
+            ..
+        }) = &self.modal
+        else {
+            return None;
+        };
+        std::iter::once((profile.as_ref(), secret))
+            .chain(
+                tunnel
+                    .iter()
+                    .map(|tunnel| (&tunnel.profile, &tunnel.secret)),
+            )
+            .find_map(|(profile, input)| {
+                (needs_password(profile)
+                    && self.credential_state(input) == CredentialState::Manual
+                    && input.read(cx).value().is_empty())
+                .then_some(input)
+            })
+            .or_else(|| {
+                secondary_secret.as_ref().filter(|field| {
+                    profile.connection.rdp_gateway_account().is_some()
+                        && field.read(cx).value().is_empty()
+                })
+            })
+    }
+}
+impl Workspace {
     pub(super) fn remember_server_certificate(
         &mut self,
         index: usize,
@@ -86,14 +135,10 @@ impl Workspace {
             .detach();
             return;
         }
-        let pve_route_matches = match self.panes.get(&index) {
-            Some(crate::app::pane::Pane::Pve(view)) => {
-                route_matches(view.read(cx).gateway.as_ref(), &self.config.profiles)
-            }
-            _ => true,
-        };
         let original = self.pane_profiles.get(&index);
-        let accepted = pve_route_matches
+        let accepted = self
+            .pane_profiles
+            .route_matches(index, &self.config.profiles)
             && original.is_some_and(|original| {
                 self.config
                     .profiles
@@ -110,7 +155,8 @@ impl Workspace {
             } else {
                 i18n_key::RDP_THE_RDP_CONNECTION_CHANGED_WHILE_CONFIRMING_ITS_CERTIFICATE_TRUST_WAS
             };
-            self.error = Some(message.into());
+            self.notices
+                .report(NoticeSource::Session(index), message.into());
         }
         cx.notify();
     }
@@ -243,13 +289,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.closing || self.window_state.is_locked() || self.modal.is_some() {
+        if self.closing
+            || self.window_state.is_locked()
+            || self.ui_for(window).dialog.modal.is_some()
+        {
             return;
         }
         if let Connection::Rdp(config) = &profile.connection
             && let Err(error) = rustterm::rdp::check_support(config)
         {
-            self.error = Some(Message::from_error(error));
+            self.notices.report(
+                NoticeSource::Profile(profile.id),
+                Message::from_error(error),
+            );
             cx.notify();
             return;
         }
@@ -307,19 +359,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.closing || self.window_state.is_locked() || self.modal.is_some() {
+        if self.closing
+            || self.window_state.is_locked()
+            || self.ui_for(window).dialog.modal.is_some()
+        {
             return;
         }
         if retry.is_some_and(|retry| !self.reconnect_is_current(retry, &profile, cx)) {
-            self.error = Some(i18n_key::TERMINAL_RETRY_SESSION_CHANGED.into());
+            self.notices.report(
+                NoticeSource::Profile(profile.id),
+                i18n_key::TERMINAL_RETRY_SESSION_CHANGED.into(),
+            );
             cx.notify();
             return;
         }
         let reconnect = retry.map(Reconnect::pane);
-        self.interrupt_restore_for_open();
+        self.interrupt_restore_for_open(reconnect.or(split.map(|(id, _)| id)), window, cx);
         if self.panes.len() >= 64 && reconnect.is_none() {
-            self.error =
-                Some(i18n_key::WORKSPACE_THE_LIMIT_OF_64_RUNNING_PANES_HAS_BEEN_REACHED.into());
+            self.notices.report(
+                NoticeSource::Workspace,
+                i18n_key::WORKSPACE_THE_LIMIT_OF_64_RUNNING_PANES_HAS_BEEN_REACHED.into(),
+            );
             cx.notify();
             return;
         }
@@ -380,7 +440,10 @@ impl Workspace {
                     })
                     .cloned()
                 else {
-                    self.error = Some(i18n_key::CONNECTIONS_SSH_ROUTE_UNAVAILABLE.into());
+                    self.notices.report(
+                        NoticeSource::Profile(profile.id),
+                        i18n_key::CONNECTIONS_SSH_ROUTE_UNAVAILABLE.into(),
+                    );
                     cx.notify();
                     return;
                 };
@@ -414,8 +477,17 @@ impl Workspace {
                 &profile,
                 tunnel.as_ref().map(|tunnel| &tunnel.profile),
             );
-        self.modal = Some(Modal::Auth {
+        // A second window may edit the saved destination while this form is open.
+        // The launch profile can legitimately override the selected database.
+        let saved_target = self
+            .config
+            .profiles
+            .iter()
+            .find(|saved| saved.id == profile.id)
+            .map(|saved| Box::new(saved.connection.clone()));
+        self.ui_for_mut(window).dialog.modal = Some(Modal::Auth {
             profile: Box::new(profile),
+            saved_target,
             reconnect: retry,
             split,
             secret: field,
@@ -447,15 +519,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let busy = self.pending_credentials >= 4;
         let Some(Modal::Auth {
             auto_connect,
             credentials,
             ..
-        }) = &mut self.modal
+        }) = &mut self.ui_for_mut(window).dialog.modal
         else {
             return;
         };
-        if self.pending_credentials >= 4 {
+        if busy {
             *auto_connect = false;
             field.update(cx, |input, cx| {
                 input.set_validation_error(
@@ -466,62 +539,66 @@ impl Workspace {
             });
             return;
         }
-        self.pending_credentials += 1;
         let field_id = field.entity_id();
         credentials.insert(field_id, CredentialState::Loading);
+        self.pending_credentials += 1;
         let task = cx.background_executor().spawn(read);
-        cx.spawn_in(window, async move |this, cx| {
+        let host = window.window_handle();
+        cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            // The read belongs to the workspace, even if the requesting window was closed.
+            let _ = this.update(cx, |this, cx| {
                 this.pending_credentials = this.pending_credentials.saturating_sub(1);
                 this.cleanup_credentials(cx);
-                if this.credential_state(&field) != CredentialState::Loading {
-                    return;
+                if this.pending_credentials == 0 {
+                    cx.notify();
                 }
-                if let Some(Modal::Auth { credentials, .. }) = &mut this.modal {
-                    credentials.remove(&field_id);
-                }
-                if field.read(cx).value().is_empty() && !field.read(cx).is_composing() {
-                    let was_focused = field.read(cx).focus_handle().is_focused(window);
-                    match result {
-                        Ok(value) => this.use_stored_secret(&field, value, cx),
-                        Err(error) => field.update(cx, |input, cx| {
-                            input.set_validation_error(Message::from_error(error), cx)
-                        }),
+            });
+            let _ = host.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.ui_for(window).dialog.credential_state(&field)
+                        != CredentialState::Loading
+                    {
+                        return;
                     }
-                    // A missing or unreadable entry needs manual input. An entry that
-                    // loaded successfully no longer needs an input field or focus.
-                    let needs_input =
-                        if let Some(Modal::Auth { auto_connect, .. }) = &mut this.modal {
+                    if let Some(Modal::Auth { credentials, .. }) =
+                        &mut this.ui_for_mut(window).dialog.modal
+                    {
+                        credentials.remove(&field_id);
+                    }
+                    if field.read(cx).value().is_empty() && !field.read(cx).is_composing() {
+                        let was_focused = field.read(cx).focus_handle().is_focused(window);
+                        match result {
+                            Ok(value) => this
+                                .ui_for_mut(window)
+                                .dialog
+                                .use_stored_secret(&field, value, cx),
+                            Err(error) => field.update(cx, |input, cx| {
+                                input.set_validation_error(Message::from_error(error), cx)
+                            }),
+                        }
+                        // A missing or unreadable entry needs manual input. An entry that
+                        // loaded successfully no longer needs an input field or focus.
+                        let needs_input = if let Some(Modal::Auth { auto_connect, .. }) =
+                            &mut this.ui_for_mut(window).dialog.modal
+                        {
                             field.read(cx).value().is_empty() && std::mem::take(auto_connect)
                         } else {
                             false
                         };
-                    if needs_input || was_focused || this.modal_focus.is_focused(window) {
-                        this.restore_focus(window, cx);
+                        if needs_input
+                            || was_focused
+                            || this.ui_for(window).dialog.focus.is_focused(window)
+                        {
+                            this.restore_focus(window, cx);
+                        }
+                        this.try_saved_authentication(window, cx);
                     }
-                    this.try_saved_authentication(window, cx);
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
-    }
-
-    fn use_stored_secret(
-        &mut self,
-        field: &Entity<TextInput>,
-        value: Secret,
-        cx: &mut Context<Self>,
-    ) {
-        if !value.expose().is_empty()
-            && let Some(Modal::Auth { credentials, .. }) = &mut self.modal
-        {
-            field.update(cx, |input, cx| input.set_value(value.expose(), cx));
-            if !field.read(cx).value().is_empty() {
-                credentials.insert(field.entity_id(), CredentialState::Saved);
-            }
-        }
     }
 
     pub(super) fn edit_saved_secret(
@@ -530,14 +607,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_state.is_locked() || self.credential_state(field) != CredentialState::Saved {
+        if self.window_state.is_locked()
+            || self.ui_for(window).dialog.credential_state(field) != CredentialState::Saved
+        {
             return;
         }
         if let Some(Modal::Auth {
             credentials,
             auto_connect,
             ..
-        }) = &mut self.modal
+        }) = &mut self.ui_for_mut(window).dialog.modal
         {
             credentials.remove(&field.entity_id());
             *auto_connect = false;
@@ -548,46 +627,16 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn missing_auth_input(&self, cx: &App) -> Option<&Entity<TextInput>> {
-        let Some(Modal::Auth {
-            profile,
-            secret,
-            secondary_secret,
-            tunnel,
-            ..
-        }) = &self.modal
-        else {
-            return None;
-        };
-        std::iter::once((profile.as_ref(), secret))
-            .chain(
-                tunnel
-                    .iter()
-                    .map(|tunnel| (&tunnel.profile, &tunnel.secret)),
-            )
-            .find_map(|(profile, input)| {
-                (needs_password(profile)
-                    && self.credential_state(input) == CredentialState::Manual
-                    && input.read(cx).value().is_empty())
-                .then_some(input)
-            })
-            .or_else(|| {
-                secondary_secret.as_ref().filter(|field| {
-                    profile.connection.rdp_gateway_account().is_some()
-                        && field.read(cx).value().is_empty()
-                })
-            })
-    }
-
     pub(super) fn authenticate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing
+            || self.modal_saving
             || self.window_state.is_locked()
-            || self.modal_composing(cx)
-            || self.auth_credentials_loading()
+            || self.ui_for(window).dialog.composing(cx)
+            || self.ui_for(window).dialog.auth_credentials_loading()
         {
             return;
         }
-        if let Some(input) = self.missing_auth_input(cx) {
+        if let Some(input) = self.ui_for(window).dialog.missing_auth_input(cx) {
             input.update(cx, |input, cx| {
                 input.set_validation_error(i18n_key::WORKSPACE_AUTH_REQUIRED.into(), cx);
                 input.focus(window);
@@ -596,13 +645,25 @@ impl Workspace {
         }
         if let Some(Modal::Auth {
             profile,
+            saved_target,
+            tunnel,
             reconnect,
             split,
             ..
-        }) = &self.modal
+        }) = &self.ui_for(window).dialog.modal
         {
-            let stale = if reconnect
-                .is_some_and(|retry| !self.reconnect_is_current(retry, profile, cx))
+            let saved = |id| self.config.profiles.iter().find(|item| item.id == id);
+            let change = saved_target
+                .as_deref()
+                .and_then(|target| TargetChange::check(target, saved(profile.id)))
+                .or_else(|| {
+                    let ssh = &tunnel.as_ref()?.profile;
+                    TargetChange::check(&ssh.connection, saved(ssh.id))
+                        .map(|_| TargetChange::Edited)
+                });
+            let stale = if let Some(change) = change {
+                Some(change.message())
+            } else if reconnect.is_some_and(|retry| !self.reconnect_is_current(retry, profile, cx))
             {
                 Some(i18n_key::TERMINAL_RETRY_SESSION_CHANGED)
             } else {
@@ -611,8 +672,10 @@ impl Workspace {
                     .then_some(i18n_key::WORKSPACE_THE_TARGET_PANE_WAS_CLOSED_OR_IS_TOO_SMALL_THE)
             };
             if let Some(reason) = stale {
-                self.error = Some(reason.into());
-                self.dismiss_modal(cx);
+                self.notices
+                    .report(NoticeSource::Profile(profile.id), reason.into());
+                self.cancel_reconnect_for_modal(window, cx);
+                self.dismiss_window_modal(window, cx);
                 self.restore_popup_focus(window, cx);
                 cx.notify();
                 return;
@@ -627,7 +690,7 @@ impl Workspace {
             remember,
             tunnel,
             ..
-        }) = self.modal.take()
+        }) = self.ui_for_mut(window).dialog.modal.take()
         else {
             return;
         };
@@ -661,13 +724,14 @@ impl Workspace {
         let ssh = match ssh {
             Ok(ssh) => ssh,
             Err(error) => {
-                self.error = Some(error.into());
+                self.notices
+                    .report(NoticeSource::Profile(profile.id), error.into());
                 cx.notify();
                 return;
             }
         };
-        self.dismiss_modal(cx);
-        self.popup_return_focus = None;
+        self.dismiss_window_modal(window, cx);
+        self.ui_for_mut(window).forget_focus();
         match &profile.connection {
             Connection::Ssh(config) => {
                 let options = self.interactive_ssh_options(config, &value, profile.id, retry);
@@ -799,7 +863,7 @@ impl Workspace {
                             }
                             Ok(false) => false,
                             Err(error) => {
-                                this.error = Some(rustterm::msg!(
+                                this.notices.report(NoticeSource::Workspace, rustterm::msg!(
                                     i18n_key::WORKSPACE_ERROR_THIS_CONNECTION_WILL_USE_TEMPORARY_CREDENTIALS_THE_SAVED_CREDENTIAL,
                                     error = Message::from_error(error)
                                 ));
@@ -821,7 +885,8 @@ impl Workspace {
             })
             .detach();
         } else {
-            self.error = Some(
+            self.notices.report(
+                NoticeSource::Workspace,
                 i18n_key::WORKSPACE_THE_CREDENTIAL_SERVICE_IS_BUSY_CREDENTIALS_WILL_BE_USED_FOR
                     .into(),
             );
@@ -1026,12 +1091,11 @@ pub(super) fn credential_optional(profile: &Profile) -> bool {
         )
 }
 
-pub(super) fn route_matches(route: Option<&(Uuid, Connection)>, profiles: &[Profile]) -> bool {
+fn route_matches(route: Option<&(Uuid, Connection)>, profiles: &[Profile]) -> bool {
     let Some((id, Connection::Ssh(original))) = route else {
         return route.is_none();
     };
-    profiles.iter().any(|profile| profile.id == *id
-        && matches!(&profile.connection, Connection::Ssh(current) if original.same_auth_identity(current)))
+    super::targets::gateway_matches(profiles, *id, original)
 }
 
 impl Workspace {
@@ -1041,8 +1105,8 @@ impl Workspace {
         }
         self.remember_popup_focus(window, cx);
         self.dismiss_modal(cx);
-        self.modal = Some(Modal::Loading);
-        self.modal_focus.focus(window);
+        self.main_ui.dialog.modal = Some(Modal::Loading);
+        self.main_ui.dialog.focus.focus(window);
         let generation = self.modal_generation;
         let path = self.path.join("known_hosts.toml");
         let task = cx
@@ -1053,14 +1117,15 @@ impl Workspace {
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     if this.modal_generation != generation
-                        || !matches!(this.modal, Some(Modal::Loading))
+                        || !matches!(this.main_ui.dialog.modal, Some(Modal::Loading))
                     {
                         return;
                     }
                     match result {
-                        Ok(hosts) => this.modal = Some(Modal::Trust(hosts)),
+                        Ok(hosts) => this.main_ui.dialog.modal = Some(Modal::Trust(hosts)),
                         Err(error) => {
-                            this.error = Some(Message::from_error(error));
+                            this.notices
+                                .report(NoticeSource::Workspace, Message::from_error(error));
                             this.dismiss_modal(cx);
                             this.restore_popup_focus(window, cx);
                         }
@@ -1108,20 +1173,21 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.modal_generation != generation
-                    || !matches!(this.modal, Some(Modal::Trust(_)))
+                    || !matches!(this.main_ui.dialog.modal, Some(Modal::Trust(_)))
                 {
                     if let Err(error) = result {
-                        this.error = Some(Message::from_error(error));
+                        this.notices
+                            .report(NoticeSource::Workspace, Message::from_error(error));
                         cx.notify();
                     }
                     return;
                 }
                 match result {
                     Ok(hosts) => {
-                        this.modal_error = None;
-                        this.modal = Some(Modal::Trust(hosts));
+                        this.main_ui.dialog.error = None;
+                        this.main_ui.dialog.modal = Some(Modal::Trust(hosts));
                     }
-                    Err(error) => this.modal_error = Some(Message::from_error(error)),
+                    Err(error) => this.main_ui.dialog.error = Some(Message::from_error(error)),
                 }
                 cx.notify();
             });
@@ -1169,13 +1235,65 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn edited_target_cancels_a_login_already_open_in_another_window(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, owner, cx, target) = gateway_auth_prompt(app);
+        let other = owner.update_in(cx, |ws, window, cx| {
+            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
+            ws.detached.values().next().unwrap().handle.into()
+        });
+        let mut other = gpui::VisualTestContext::from_window(other, cx);
+        owner.update_in(&mut other, |ws, window, cx| {
+            ws.open_profile_confirmed(target.clone(), None, None, window, cx);
+            let Some(Modal::Auth {
+                secret,
+                tunnel: Some(tunnel),
+                ..
+            }) = ws.modal_in(window)
+            else {
+                panic!("expected gateway login")
+            };
+            for field in [secret, &tunnel.secret] {
+                field.update(cx, |input, cx| input.set_value("test", cx));
+            }
+            ws.modal_saving = true;
+            assert!(!ws.modal_submit_enabled(window, cx));
+            ws.authenticate(window, cx);
+            assert!(ws.modal_in(window).is_some());
+            assert_eq!(ws.panes.len(), 1);
+        });
+        owner.update_in(cx, |ws, _, cx| {
+            ws.modal_saving = false;
+            let mut config = ws.config.clone();
+            let saved = config
+                .profiles
+                .iter_mut()
+                .find(|saved| saved.id == target.id)
+                .unwrap();
+            let Connection::Mysql(db) = &mut saved.connection else {
+                panic!("expected MySQL")
+            };
+            db.database = "different".into();
+            ws.adopt_committed_config(config, true, cx);
+        });
+        owner.update_in(&mut other, |ws, window, cx| {
+            ws.authenticate(window, cx);
+            assert_eq!(ws.panes.len(), 1);
+            assert!(ws.modal_in(window).is_none());
+            assert!(ws.notices.latest().is_some());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn busy_credential_service_only_marks_the_affected_password_field(
         app: &mut gpui::TestAppContext,
     ) {
         let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
         workspace.update_in(cx, |ws, window, cx| {
             ws.open_profile_confirmed(target, None, None, window, cx);
-            let Some(Modal::Auth { secret, .. }) = &ws.modal else {
+            let Some(Modal::Auth { secret, .. }) = &ws.main_ui.dialog.modal else {
                 panic!("expected login")
             };
             let field = secret.clone();
@@ -1187,7 +1305,7 @@ mod tests {
                 cx,
             );
             assert!(
-                ws.error.is_none(),
+                ws.notices.latest().is_none(),
                 "credential load warning leaked into the workspace"
             );
             assert!(field.read(cx).validation_message().is_some());
@@ -1209,36 +1327,42 @@ mod tests {
                     secret,
                     tunnel: Some(tunnel),
                     ..
-                }) = &this.modal
+                }) = &this.main_ui.dialog.modal
                 else {
                     panic!("expected an authentication dialog")
                 };
                 let destination = secret.clone();
                 let gateway = tunnel.secret.clone();
-                this.use_stored_secret(
+                this.main_ui.dialog.use_stored_secret(
                     &destination,
                     Secret::new("x".repeat(crate::app::text_input::MAX_INPUT_BYTES + 1)),
                     cx,
                 );
-                assert_eq!(this.credential_state(&destination), CredentialState::Manual);
+                assert_eq!(
+                    this.main_ui.dialog.credential_state(&destination),
+                    CredentialState::Manual
+                );
                 assert!(destination.read(cx).value().is_empty());
                 // A missing gateway password is validated beside that input.
                 this.authenticate(window, cx);
                 assert!(
-                    this.error.is_none(),
+                    this.notices.latest().is_none(),
                     "field-specific validation belongs in the input"
                 );
                 // The database accepts an empty password. The SSH password is required.
                 assert!(gateway.read(cx).focus_handle().is_focused(window));
-                this.use_stored_secret(
+                this.main_ui.dialog.use_stored_secret(
                     &destination,
                     Secret::new("stored test password".into()),
                     cx,
                 );
                 this.restore_focus(window, cx);
                 assert!(gateway.read(cx).focus_handle().is_focused(window));
-                assert_eq!(this.modal_inputs(cx), vec![gateway.clone()]);
-                assert_eq!(this.credential_state(&destination), CredentialState::Saved);
+                assert_eq!(this.main_ui.dialog.inputs(cx), vec![gateway.clone()]);
+                assert_eq!(
+                    this.main_ui.dialog.credential_state(&destination),
+                    CredentialState::Saved
+                );
                 cx.notify();
             })
         });
@@ -1255,15 +1379,18 @@ mod tests {
                 secret,
                 tunnel: Some(tunnel),
                 ..
-            }) = &view.modal
+            }) = &view.main_ui.dialog.modal
             else {
                 panic!("editing a stored credential should keep the dialog open")
             };
             assert!(secret.read(cx).focus_handle().is_focused(window));
             assert!(secret.read(cx).value().is_empty());
-            assert_eq!(view.credential_state(secret), CredentialState::Manual);
             assert_eq!(
-                view.modal_inputs(cx),
+                view.main_ui.dialog.credential_state(secret),
+                CredentialState::Manual
+            );
+            assert_eq!(
+                view.main_ui.dialog.inputs(cx),
                 vec![secret.clone(), tunnel.secret.clone()]
             );
         });
@@ -1276,14 +1403,63 @@ mod tests {
                 secret,
                 tunnel: Some(tunnel),
                 ..
-            }) = &view.modal
+            }) = &view.main_ui.dialog.modal
             else {
                 panic!("gateway password still required")
             };
             assert_eq!(secret.read(cx).value(), "new");
             assert!(tunnel.secret.read(cx).focus_handle().is_focused(window));
-            assert_eq!(view.credential_state(secret), CredentialState::Manual);
-            assert!(view.error.is_none());
+            assert_eq!(
+                view.main_ui.dialog.credential_state(secret),
+                CredentialState::Manual
+            );
+            assert!(view.notices.latest().is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn closing_a_window_while_the_prompt_loads_releases_the_pending_slot(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
+        let (finish, read) = tokio::sync::oneshot::channel();
+        let (pane, handle) = workspace.update_in(cx, |ws, window, cx| {
+            let pane = ws.focused;
+            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
+            (pane, ws.pane_window(pane).unwrap())
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        workspace.update_in(&mut other, |ws, window, cx| {
+            ws.open_profile_confirmed(target, None, None, window, cx);
+            let Some(Modal::Auth { secret, .. }) = &ws.ui_for(window).dialog.modal else {
+                panic!("expected dialog")
+            };
+            ws.load_credential(
+                secret.clone(),
+                async move { read.await.unwrap() },
+                window,
+                cx,
+            );
+            assert_eq!(ws.pending_credentials, 1);
+        });
+        workspace.update_in(&mut other, |ws, window, cx| {
+            ws.remove_hosted_panes(&[pane], window, cx)
+        });
+        cx.run_until_parked();
+        use futures_util::{FutureExt, StreamExt};
+        let mut updates = cx.cx.notifications(&workspace);
+        assert!(finish.send(Ok(Secret::new("unused".into()))).is_ok());
+        cx.run_until_parked();
+        assert_eq!(
+            updates.next().now_or_never(),
+            Some(Some(())),
+            "the main status bar must leave the pending state"
+        );
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.main_ui.dialog.modal.is_none());
+            assert_eq!(ws.pending_credentials, 0);
+            assert!(ws.panes.is_empty());
         });
     }
 
@@ -1301,7 +1477,7 @@ mod tests {
                 secret,
                 tunnel: Some(tunnel),
                 ..
-            }) = &this.modal
+            }) = &this.main_ui.dialog.modal
             else {
                 panic!("expected database and gateway credentials")
             };
@@ -1324,7 +1500,7 @@ mod tests {
         cx.update(|window, cx| assert!(gateway.read(cx).focus_handle().is_focused(window)));
         cx.simulate_keystrokes("shift-tab");
         cx.update(|window, cx| {
-            assert!(workspace.read(cx).modal_cancel_focus.is_focused(window));
+            assert!(workspace.read(cx).main_ui.dialog.cancel.is_focused(window));
         });
         cx.simulate_keystrokes("tab");
         cx.update(|window, cx| assert!(gateway.read(cx).focus_handle().is_focused(window)));
@@ -1333,29 +1509,32 @@ mod tests {
         cx.simulate_keystrokes("enter");
         let submit = cx.debug_bounds("connection-auth-submit").unwrap();
         cx.simulate_click(submit.center(), gpui::Modifiers::default());
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
             let view = workspace.read(cx);
-            assert!(!view.modal_submit_enabled(cx));
+            assert!(!view.modal_submit_enabled(window, cx));
             assert!(
-                view.error.is_none(),
+                view.notices.latest().is_none(),
                 "a pending read should gate submit quietly"
             );
-            assert_eq!(view.modal_inputs(cx), vec![gateway.clone()]);
+            assert_eq!(view.main_ui.dialog.inputs(cx), vec![gateway.clone()]);
             assert_eq!(gateway.read(cx).value(), "typed gateway password");
         });
         assert!(finish.send(Err(CredentialError::Missing)).is_ok());
         cx.run_until_parked();
         assert!(cx.debug_bounds("remember-secret").is_some());
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
             let view = workspace.read(cx);
-            assert!(view.modal_submit_enabled(cx));
-            assert_eq!(view.credential_state(&destination), CredentialState::Manual);
+            assert!(view.modal_submit_enabled(window, cx));
             assert_eq!(
-                view.modal_inputs(cx),
+                view.main_ui.dialog.credential_state(&destination),
+                CredentialState::Manual
+            );
+            assert_eq!(
+                view.main_ui.dialog.inputs(cx),
                 vec![destination.clone(), gateway.clone()]
             );
             assert!(destination.read(cx).validation_message().is_some());
-            assert!(view.error.is_none());
+            assert!(view.notices.latest().is_none());
             assert_eq!(gateway.read(cx).value(), "typed gateway password");
         });
     }
@@ -1745,6 +1924,52 @@ mod tests {
             .unwrap()
         );
         assert_eq!(profiles[0].connection, redis.connection);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn certificate_from_an_open_session_cannot_follow_a_replaced_ssh_gateway(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::{AppConfig, PveConfig, RdpConfig};
+        let route = Profile::ssh(
+            "gateway",
+            SshConfig {
+                host: "previous.example.org".into(),
+                ..Default::default()
+            },
+        );
+        let (_directory, owner, cx) =
+            super::super::test_support::workspace(app, AppConfig::default());
+        owner.update_in(cx, |ws, _, cx| {
+            for profile in [
+                Profile::rdp(
+                    "desktop",
+                    RdpConfig {
+                        ssh_profile: Some(route.id),
+                        ..Default::default()
+                    },
+                ),
+                Profile::pve(
+                    "platform",
+                    PveConfig {
+                        ssh_profile: Some(route.id),
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                ws.config.profiles = vec![profile.clone(), route.clone()];
+                ws.pane_profiles
+                    .bind(ws.focused, profile.clone(), &ws.config.profiles);
+                let Connection::Ssh(ssh) = &mut ws.config.profiles[1].connection else {
+                    panic!("expected SSH")
+                };
+                ssh.host = "current.example.org".into();
+                ws.remember_server_certificate(ws.focused, &"ab".repeat(32), cx);
+                assert_eq!(ws.config.profiles[0].connection, profile.connection);
+                assert!(ws.notices.latest().is_some());
+            }
+        });
     }
 
     #[test]

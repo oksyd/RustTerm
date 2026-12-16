@@ -220,7 +220,7 @@ impl ProfileForm {
                 })),
             )
             .when(self.rdp.settings.remote_app.is_none(), |body| {
-                body.child(self.fields.selected_rows(PROGRAM))
+                body.child(self.rdp_disclosure(&navigation::STARTUP, cx))
             })
             .into_any_element()
     }

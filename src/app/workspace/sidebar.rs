@@ -1,11 +1,12 @@
 use super::menus::Menu;
 use super::{
     Workspace,
-    connection_kind::{ConnectionKind, target},
+    connection_kind::{ConnectionKind, describe, target},
 };
 use crate::app::forms::ProfileKind;
 use crate::app::ui;
 use crate::app::ui::{Icon, icon, icon_button};
+use crate::app::workspace::targets::PaneProfiles;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, FontWeight, KeyDownEvent, MouseButton, Window, div, px, rgb};
 use rustterm::config::{AppConfig, Connection, Group, Profile, Uuid};
@@ -104,12 +105,12 @@ struct LibrarySection<'a> {
 
 fn open_panes_by_profile<'a, T>(
     pane_order: impl Iterator<Item = usize>,
-    profiles: &HashMap<usize, Profile>,
+    profiles: &PaneProfiles,
     panes: &'a HashMap<usize, T>,
 ) -> HashMap<Uuid, Vec<&'a T>> {
     let mut open = HashMap::<_, Vec<_>>::new();
     for id in pane_order {
-        if let (Some(profile), Some(pane)) = (profiles.get(&id), panes.get(&id)) {
+        if let (Some(profile), Some(pane)) = (profiles.current(&id), panes.get(&id)) {
             open.entry(profile.id).or_default().push(pane);
         }
     }
@@ -263,8 +264,8 @@ impl Workspace {
         let typing = input.focus_handle().is_focused(window);
         if !self.sidebar_visible
             || (!self.sidebar_focus.is_focused(window) && !typing && !navigating_filter)
-            || self.modal.is_some()
-            || self.menu.is_some()
+            || self.main_ui.dialog.modal.is_some()
+            || self.main_ui.menu.open.is_some()
             || self.lock_screen.locked
             || self.closing
             || self.window_state.prompts.is_busy()
@@ -444,7 +445,7 @@ impl Workspace {
     ) {
         if self.closing
             || self.lock_screen.locked
-            || self.modal.is_some()
+            || self.main_ui.dialog.modal.is_some()
             || self.window_state.prompts.is_busy()
         {
             return;
@@ -641,7 +642,7 @@ impl Workspace {
         let mut matched = 0;
         let open_by_profile = std::cell::LazyCell::new(|| {
             open_panes_by_profile(
-                self.tabs.iter().flat_map(|tab| tab.layout.leaves()),
+                self.all_tabs().flat_map(|tab| tab.layout.pane_ids()),
                 &self.pane_profiles,
                 &self.panes,
             )
@@ -812,7 +813,7 @@ impl Workspace {
                             cx.stop_propagation();
                             if this.closing
                                 || this.lock_screen.locked
-                                || this.modal.is_some()
+                                || this.main_ui.dialog.modal.is_some()
                                 || this.window_state.prompts.is_busy()
                             {
                                 return;
@@ -874,29 +875,7 @@ impl Workspace {
                     .or_else(|| open.first())
                     .map(|pane| pane.status_color(cx))
                     .unwrap_or(ui::colors().faint);
-                let detail = match &profile.connection {
-                    Connection::Local(local) => local.shell.clone(),
-                    Connection::Ssh(ssh) => {
-                        format!("SSH  {}@{}:{}", ssh.username, ssh.host, ssh.port)
-                    }
-                    Connection::Pve(config) => format!("Proxmox VE {}", config.endpoint),
-                    Connection::Elasticsearch(config) => {
-                        format!("Elasticsearch {}", config.endpoint)
-                    }
-                    Connection::Redis(redis) => format!("Redis  {}:{}", redis.host, redis.port),
-                    Connection::ClickHouse(sql) => {
-                        format!("ClickHouse  {}:{} / {}", sql.host, sql.port, sql.database)
-                    }
-                    Connection::Mysql(sql) => {
-                        format!("MySQL  {}:{} / {}", sql.host, sql.port, sql.database)
-                    }
-                    Connection::Postgres(sql) => {
-                        format!("PostgreSQL  {}:{} / {}", sql.host, sql.port, sql.database)
-                    }
-                    Connection::Sqlite(sql) => format!("SQLite  {}", sql.path.display()),
-                    Connection::Telnet(telnet) => telnet_target(telnet),
-                    Connection::Rdp(rdp) => rdp_target(rdp),
-                };
+                let detail = describe(&profile.connection);
                 let hint = if open_count == 0 {
                     tr(i18n_key::WORKSPACE_DOUBLE_CLICK_OR_PRESS_ENTER_TO_OPEN_CONNECTION)
                         .to_owned()
@@ -963,21 +942,53 @@ impl Workspace {
                                                 )),
                                         )
                                         .when(protected, |row| row.child(ui::production_badge()))
-                                        .when(open_count > 1, |d| {
-                                            d.child(
+                                        .when(open_count > 0, |row| {
+                                            row.child(
                                                 div()
-                                                    .text_size(px(10.))
-                                                    .text_color(rgb(ui::colors().muted))
-                                                    .child(open_count.to_string()),
-                                            )
-                                        })
-                                        .when(open_count > 0, |d| {
-                                            d.child(
-                                                div()
-                                                    .size(px(6.))
+                                                    .id(("open-sessions", index))
+                                                    .debug_selector(move || {
+                                                        format!("open-sessions-{index}")
+                                                    })
+                                                    .h(px(22.))
+                                                    .min_w(px(22.))
+                                                    .px_1()
                                                     .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(rgb(status)),
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_1()
+                                                    .rounded(px(4.))
+                                                    .hover(|style| {
+                                                        style.bg(rgb(ui::colors().hover))
+                                                    })
+                                                    .tooltip(ui::hint(tr(
+                                                        i18n_key::WORKSPACE_CHOOSE_OPEN_SESSION,
+                                                    )))
+                                                    .when(open_count > 1, |badge| {
+                                                        badge.child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(rgb(ui::colors().muted))
+                                                                .child(open_count.to_string()),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.))
+                                                            .rounded_full()
+                                                            .bg(rgb(status)),
+                                                    )
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.choose_open_session(
+                                                                id, window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                         }),
                                 )
@@ -1058,23 +1069,6 @@ impl Workspace {
     }
 }
 
-pub(super) fn rdp_target(settings: &rustterm::config::RdpConfig) -> String {
-    let identity = settings.domain.as_ref().map_or_else(
-        || settings.username.clone(),
-        |domain| format!("{domain}\\{}", settings.username),
-    );
-    format!("RDP  {identity}@{}:{}", settings.host, settings.port)
-}
-
-pub(super) fn telnet_target(settings: &rustterm::config::TelnetConfig) -> String {
-    let host = if settings.host.contains(':') && !settings.host.starts_with('[') {
-        format!("[{}]", settings.host)
-    } else {
-        settings.host.clone()
-    };
-    format!("Telnet  {host}:{}", settings.port)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,7 +1078,7 @@ mod tests {
     fn open_panes_follow_tab_order_and_only_include_live_profile_bindings() {
         let ssh = Profile::local("first", LocalConfig::default());
         let other = Profile::local("second", LocalConfig::default());
-        let profiles = HashMap::from([
+        let profiles = PaneProfiles::from_entries([
             (1, ssh.clone()),
             (2, other.clone()),
             (3, ssh.clone()),

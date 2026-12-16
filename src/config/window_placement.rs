@@ -1,6 +1,4 @@
-use super::storage;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 /// Normal outer window rectangle relative to the monitor work area, in pixels
 /// at the saved DPI. Maximized windows retain this rectangle for Restore Down.
@@ -14,24 +12,12 @@ pub struct WindowPlacement {
 }
 
 impl WindowPlacement {
-    pub fn load(state: &Path) -> Option<Self> {
-        let source = storage::read_optional(&state.join("window.toml")).ok()??;
-        let placement: Self = toml::from_str(&source).ok()?;
-        (placement.dpi > 0
-            && !placement.display.is_empty()
-            && placement.size.iter().all(|n| *n > 0))
-        .then_some(placement)
-    }
-
-    pub fn save(&self, state: &Path) -> super::Result<()> {
-        storage::write_atomic(
-            &state.join("window.toml"),
-            toml::to_string(self)?.as_bytes(),
-        )
+    fn is_valid(&self) -> bool {
+        self.dpi > 0 && !self.display.is_empty() && self.size.iter().all(|n| *n > 0)
     }
 
     pub fn fit(&self, same_display: bool, dpi: u32, work_size: [i32; 2]) -> Option<[i32; 4]> {
-        if self.dpi == 0 || dpi == 0 || work_size.into_iter().any(|n| n <= 0) {
+        if !self.is_valid() || dpi == 0 || work_size.into_iter().any(|n| n <= 0) {
             return None;
         }
         let scale =
@@ -55,6 +41,7 @@ impl WindowPlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{AppConfig, AppPaths, SavedWindow};
 
     #[test]
     fn opening_on_the_same_display_restores_position_size_and_maximized_state_at_its_dpi() {
@@ -66,9 +53,17 @@ mod tests {
             size: [1500, 900],
             maximized: true,
         };
-        let directory = state.path().join("state");
-        saved.save(&directory).unwrap();
-        let saved = WindowPlacement::load(&directory).unwrap();
+        let paths = AppPaths::discover(Some(state.path().join("config"))).unwrap();
+        let mut config = AppConfig::default();
+        config.settings.restore_workspace = false;
+        config.workspace.windows.push(SavedWindow {
+            placement: Some(saved),
+            ..Default::default()
+        });
+        paths.save_config(&config).unwrap();
+        let workspace = paths.load_config().unwrap().workspace;
+        assert!(workspace.is_empty());
+        let saved = workspace.main_placement().unwrap();
         assert!(saved.maximized);
         assert_eq!(saved.fit(true, 96, [1920, 1040]), Some([60, 30, 1000, 600]));
         assert_eq!(saved.fit(true, 144, [1200, 970]), Some([0, 45, 1200, 900]));
@@ -80,10 +75,17 @@ mod tests {
 
     #[test]
     fn absent_or_damaged_placement_leaves_standard_window_startup_available() {
-        let state = tempfile::tempdir().unwrap();
-        let directory = state.path().join("state");
-        assert!(WindowPlacement::load(&directory).is_none());
-        storage::write_atomic(&directory.join("window.toml"), b"dpi = 0").unwrap();
-        assert!(WindowPlacement::load(&directory).is_none());
+        assert!(AppConfig::default().workspace.main_placement().is_none());
+        let mut saved = WindowPlacement {
+            display: "monitor".into(),
+            dpi: 0,
+            offset: [0, 0],
+            size: [800, 600],
+            maximized: false,
+        };
+        assert_eq!(saved.fit(true, 96, [1920, 1080]), None);
+        saved.dpi = 96;
+        saved.display.clear();
+        assert_eq!(saved.fit(true, 96, [1920, 1080]), None);
     }
 }

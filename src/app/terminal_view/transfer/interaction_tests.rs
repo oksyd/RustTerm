@@ -29,7 +29,7 @@ fn wait_for_transfer(session: &Session, ready: impl Fn(&ZmodemStatus) -> bool) -
         })
 }
 
-fn upload_request() -> (Session, std::net::TcpStream, ZmodemStatus) {
+fn connected_pair() -> (Session, std::net::TcpStream) {
     let server = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let session = Session::spawn_telnet(
         TelnetOptions {
@@ -42,11 +42,62 @@ fn upload_request() -> (Session, std::net::TcpStream, ZmodemStatus) {
         100,
     )
     .unwrap();
-    let (mut peer, _) = server.accept().unwrap();
+    let (peer, _) = server.accept().unwrap();
+    (session, peer)
+}
+
+pub(crate) fn upload_request() -> (Session, std::net::TcpStream, ZmodemStatus) {
+    let (session, mut peer) = connected_pair();
     // A receiving peer requests an upload and waits for the file offer.
     peer.write_all(b"**\x18B0100000063f694\r\x8a\x11").unwrap();
     let request = wait_for_transfer(&session, |s| s.phase == ZmodemPhase::Waiting);
     (session, peer, request)
+}
+
+#[gpui::test]
+fn browsing_an_archive_keeps_the_live_upload_discoverable_without_opening_the_picker(
+    app: &mut gpui::TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
+    let (archived, _old) = connected_pair();
+    let previous = archived.id();
+    let (session, _peer, status) = upload_request();
+    let run = session.id();
+    let (view, cx) = app.add_window_view(|window, cx| {
+        TerminalView::new(
+            0,
+            "test".into(),
+            Ok(archived),
+            &Settings::default(),
+            WindowState::new(window, &paths),
+            window,
+            cx,
+        )
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.reconnect(session, cx);
+        view.choose_run(0, window, cx);
+        view.poll_transfer(window, cx);
+        assert_eq!(view.history_run(), Some(previous));
+        assert!(view.zmodem.is_none());
+        let activity = view
+            .transfer_activity()
+            .expect("the current connection is waiting for an upload");
+        assert_eq!(activity.source, Source::Zmodem { run, id: status.id });
+        assert!(!view.window_state.prompts.is_busy());
+        view.reveal_transfer(run, status.id + 1, window, cx);
+        assert_eq!(view.history_run(), Some(previous));
+        view.reveal_transfer(run, status.id, window, cx);
+        assert_eq!(view.history_run(), Some(run));
+        assert_eq!(view.zmodem.as_ref().unwrap().1.id, status.id);
+        let (idle, _peer) = connected_pair();
+        view.reconnect(idle, cx);
+        assert!(
+            view.transfer_activity().is_none(),
+            "a reconnect must retire the old picker target immediately"
+        );
+    });
 }
 
 #[gpui::test]

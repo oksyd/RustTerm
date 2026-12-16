@@ -6,13 +6,13 @@ use crate::app::window_frame::WindowFrame;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Window, canvas, div, px, relative, rgb,
+    MouseMoveEvent, MouseUpEvent, Window, canvas, div, px, relative, rgb,
 };
 
 impl Workspace {
-    pub(super) fn rdp_captures_keyboard(&self, cx: &App) -> bool {
+    pub(super) fn rdp_captures_keyboard(&self, window: &Window, cx: &App) -> bool {
         matches!(
-            self.panes.get(&self.focused),
+            self.panes.get(&self.window_focus(window)),
             Some(Pane::Rdp(view)) if view.read(cx).captures_keyboard()
         )
     }
@@ -27,30 +27,6 @@ impl Workspace {
         }
     }
 
-    pub(super) fn remember_popup_focus(&mut self, window: &Window, cx: &App) {
-        if self.popup_return_focus.is_none() {
-            self.popup_return_focus = window.focused(cx).map(|focus| focus.downgrade());
-        }
-    }
-    pub(super) fn restore_popup_focus(&mut self, window: &mut Window, cx: &App) {
-        let previous = self
-            .popup_return_focus
-            .take()
-            .and_then(|focus| focus.upgrade());
-        if self.lock_screen.locked {
-            self.focus_lock_password(window, cx);
-            return;
-        }
-        if !self.utility_overlay
-            && let Some(previous) = previous
-            && self.workspace_focus.contains(&previous, window)
-            && (self.sidebar_visible || !self.sidebar_focus.contains(&previous, window))
-        {
-            previous.focus(window);
-        } else {
-            self.restore_focus(window, cx);
-        }
-    }
     pub(super) fn sidebar_overlay_active(&self) -> bool {
         self.sidebar_overlay_requested && !self.utility_is_open()
     }
@@ -60,61 +36,80 @@ impl Workspace {
             self.focus_lock_password(window, cx);
             return;
         }
-        if self.authentication.read(cx).is_active() {
+        if window.window_handle() == self.main_window && self.authentication.read(cx).is_active() {
             self.authentication.read(cx).focus(window, cx);
             return;
         }
-        if let Some(modal) = &self.modal {
+        if let Some(modal) = self.modal_in(window) {
             match modal {
                 Modal::Settings(form) => form.read(cx).focus(window, cx),
                 _ => {
-                    if let Some(input) = self.initial_modal_input(cx) {
+                    if let Some(input) = self.ui_for(window).dialog.initial_input(cx) {
                         input.read(cx).focus(window);
                     } else {
-                        self.modal_focus.focus(window);
+                        self.ui_for(window).dialog.focus.focus(window);
                     }
                 }
             }
             return;
         }
-        if self.palette.open {
+        if self.ui_for(window).palette.is_open() {
             self.focus_palette(window, cx);
-            return;
-        }
-        if self.sidebar_overlay_active() {
+        } else if window.window_handle() == self.main_window && self.sidebar_overlay_active() {
             self.focus_library(window, cx);
-            return;
-        }
-        if self.utility_overlay {
+        } else if self.window_dock(window).overlay {
             self.focus_active_tool(window, cx);
-            return;
-        }
-        if let Some(p) = self.panes.get(&self.focused) {
-            p.focus_handle(cx).focus(window);
+        } else if let Some(pane) = self.panes.get(&self.window_focus(window)) {
+            pane.focus_handle(cx).focus(window);
         }
     }
+    pub(super) fn cycle_workspace_focus(&self, backwards: bool, window: &mut Window, cx: &App) {
+        if backwards {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        if window.window_handle() == self.main_window && self.sidebar_overlay_active() {
+            if !self.sidebar_focus.contains_focused(window, cx) {
+                self.focus_library(window, cx);
+            }
+            return;
+        }
+        let dock = self.window_dock(window);
+        if !dock.overlay || dock.focus.contains_focused(window, cx) {
+            return;
+        }
+        let header_focused = match self.panes.get(&self.window_focus(window)) {
+            Some(Pane::Terminal(terminal)) => terminal.read(cx).header_owns_focus(window, cx),
+            _ => false,
+        };
+        if !header_focused {
+            self.restore_focus(window, cx);
+        }
+    }
+
     pub(super) fn focus_active_tool(&self, window: &mut Window, cx: &App) {
-        if let Some(ports) = self.active_ports() {
+        if let Some(ports) = self.active_ports(window) {
             ports.read(cx).focus(window, cx);
             return;
         }
-        if let Some(commands) = self.active_commands() {
+        if let Some(commands) = self.active_commands(window) {
             commands.read(cx).focus(window, cx);
             return;
         }
-        if let Some(docker) = self.active_docker() {
+        if let Some(docker) = self.active_docker(window) {
             docker.read(cx).focus_handle().focus(window);
             return;
         }
-        if let Some(resources) = self.active_resources() {
+        if let Some(resources) = self.active_resources(window) {
             resources.read(cx).focus_handle().focus(window);
             return;
         }
-        if let Some(files) = self.active_files() {
+        if let Some(files) = self.active_files(window) {
             files.read(cx).focus(window, cx);
             return;
         }
-        self.utility_focus.focus(window);
+        self.window_dock(window).focus.focus(window);
     }
     pub(super) fn visible_ids(&self) -> Vec<usize> {
         if let Some(id) = self.immersive_rdp {
@@ -123,7 +118,7 @@ impl Workspace {
         if let Some(id) = self.zoomed {
             return vec![id];
         }
-        if self.compact_panes {
+        if self.main_ui.compact {
             return vec![self.focused];
         }
         self.tabs
@@ -131,23 +126,11 @@ impl Workspace {
             .map(|t| t.layout.leaves())
             .unwrap_or_default()
     }
-    pub(super) fn content_minimum(&self, cx: &App) -> (f32, f32) {
-        if let Some(id) = self.zoomed {
-            return self.panes[&id].minimum_size(cx);
-        }
-        self.tabs
-            .get(self.active)
-            .map(|tab| {
-                tab.layout
-                    .minimum_size(&|id| self.panes[&id].minimum_size(cx))
-            })
-            .unwrap_or((360., 200.))
-    }
-    pub(super) fn fitted_layout(&self, tab: &Tab, cx: &App) -> PaneNode {
+    pub(super) fn fitted_layout(&self, tab: &Tab, area: (f32, f32), cx: &App) -> PaneNode {
         let mut node = tab.layout.clone();
         let preferred = node.minimum_size(&|id| self.panes[&id].preferred_size(cx));
-        let full_views = self.terminal_size.0 >= preferred.0 && self.terminal_size.1 >= preferred.1;
-        node.fit(self.terminal_size, &|id| {
+        let full_views = area.0 >= preferred.0 && area.1 >= preferred.1;
+        node.fit(area, &|id| {
             if full_views {
                 self.panes[&id].preferred_size(cx)
             } else {
@@ -156,30 +139,35 @@ impl Workspace {
         });
         node
     }
-    pub(super) fn preferred_content_minimum(&self, cx: &App) -> (f32, f32) {
-        if let Some(id) = self.zoomed {
-            return self.panes[&id].preferred_size(cx);
+    pub(super) fn preferred_content_width(&self, window: &Window, cx: &App) -> f32 {
+        let (tab, zoomed) = self.window_selection(window);
+        if let Some(pane) = zoomed.and_then(|id| self.panes.get(&id)) {
+            return pane.preferred_size(cx).0;
         }
-        self.tabs
-            .get(self.active)
-            .map(|tab| {
-                tab.layout
-                    .minimum_size(&|id| self.panes[&id].preferred_size(cx))
-            })
-            .unwrap_or((360., 200.))
+        tab.map_or(360., |tab| {
+            tab.layout
+                .minimum_size(&|id| self.panes[&id].preferred_size(cx))
+                .0
+        })
     }
     pub(super) fn sync_visibility(&self, cx: &mut Context<Self>) {
-        let mut visible = if self.utility_overlay {
+        let mut visible = if self.dock.overlay {
             Vec::new()
         } else {
             self.visible_ids()
         };
         for host in self.detached.values() {
+            if host.dock.overlay {
+                continue;
+            }
             if let Some(tab) = host.tabs.get(host.active) {
-                if let Some(id) = host.zoomed {
+                if let Some(id) = (host.immersive || host.ui.compact)
+                    .then_some(tab.focused)
+                    .or(host.zoomed)
+                {
                     visible.push(id)
                 } else {
-                    visible.extend(tab.layout.leaves());
+                    visible.extend(tab.layout.pane_ids());
                 }
             }
         }
@@ -188,14 +176,16 @@ impl Workspace {
         }
     }
     pub(super) fn focus_pane(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus_detached_pane(id, cx) {
+        if self.focus_detached_pane(id, window, cx) {
             return;
         }
-        let Some(tab) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.layout.leaves().contains(&id))
-        else {
+        if window.window_handle() != self.main_window {
+            self.in_pane_window(id, window, cx, move |ws, window, cx| {
+                ws.focus_pane(id, window, cx)
+            });
+            return;
+        }
+        let Some(tab) = self.tabs.iter().position(|tab| tab.layout.contains(id)) else {
             return;
         };
         if self.focused != id {
@@ -225,7 +215,7 @@ impl Workspace {
             || self
                 .tabs
                 .get(index)
-                .is_some_and(|tab| !tab.layout.leaves().contains(&self.focused));
+                .is_some_and(|tab| !tab.layout.contains(self.focused));
         self.regroup_tabs();
         let index = requested
             .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
@@ -240,7 +230,7 @@ impl Workspace {
         }
         if self.tabs.is_empty() {
             self.zoomed = None;
-            self.utility_overlay = false;
+            self.dock.overlay = false;
             window.set_window_title("RustTerm");
             cx.notify();
             return;
@@ -270,15 +260,14 @@ impl Workspace {
             ),
             &self.config.settings,
             self.sidebar_overlay_requested,
-            self.preferred_content_minimum(cx).0,
+            self.preferred_content_width(window, cx),
             self.utility_is_open(),
         );
-        if !layout.files_docked && self.tools.get(&self.focused) != self.dock_tool.as_ref() {
+        if !layout.files_docked && self.dock.tool_for(self.focused).is_none() {
             // A narrow tool covers the terminal. Reveal the session the user switched to.
-            self.dock_tool = None;
-            self.tools.clear();
+            self.dock.close();
         }
-        self.utility_overlay = self.utility_is_open() && !layout.files_docked;
+        self.dock.overlay = self.utility_is_open() && !layout.files_docked;
         self.follow_dock_tool(window, cx);
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
@@ -287,33 +276,33 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn input_composing(&self, window: &Window, cx: &App) -> bool {
-        self.active_ports()
+        self.active_ports(window)
             .is_some_and(|ports| ports.read(cx).input_composing(cx))
             || self
-                .active_docker()
+                .active_docker(window)
                 .is_some_and(|view| view.read(cx).input_composing(cx))
-            || self.modal_composing(cx)
-            || self.session_filter.read(cx).is_composing()
-            || self.library_search.query.read(cx).is_composing()
+            || (self.modal_in(window).is_some() && self.ui_for(window).dialog.composing(cx))
+            || (window.window_handle() == self.main_window
+                && (self.session_filter.read(cx).is_composing()
+                    || self.library_search.query.read(cx).is_composing()))
             || self
                 .panes
-                .get(&self.focused)
+                .get(&self.window_focus(window))
                 .is_some_and(|pane| pane.input_composing(cx))
-            || self.active_files().is_some_and(|files| {
+            || self.active_files(window).is_some_and(|files| {
                 files.read(cx).owns_focus(window, cx) && files.read(cx).input_composing(cx)
             })
     }
     pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lock_screen.locked
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.input_composing(window, cx)
             || self.window_state.prompts.is_busy()
         {
             return;
         }
-        let had_tool = self.dock_tool.take().is_some();
-        self.tools.clear();
-        self.utility_overlay = false;
+        let had_tool = self.utility_is_open();
+        self.dock.close();
         self.release_rdp_control(cx);
         self.sync_resources(window, cx);
         self.sync_docker(window, cx);
@@ -326,7 +315,7 @@ impl Workspace {
             ),
             &self.config.settings,
             self.sidebar_overlay_requested,
-            self.preferred_content_minimum(cx).0,
+            self.preferred_content_width(window, cx),
             self.utility_is_open(),
         );
         if !layout.sidebar_fits {
@@ -350,17 +339,21 @@ impl Workspace {
     }
     pub(super) fn toggle_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lock_screen.locked
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.input_composing(window, cx)
             || self.window_state.prompts.is_busy()
         {
             return;
         }
-        let Some(tab) = self.tabs.get(self.active) else {
-            return;
-        };
-        if self.zoomed.take().is_none() && tab.layout.leaves().len() > 1 {
-            self.zoomed = Some(self.focused);
+        let (zoomed, tab) =
+            if let Some(host) = self.detached.get_mut(&window.window_handle().window_id()) {
+                (&mut host.zoomed, host.tabs.get(host.active))
+            } else {
+                (&mut self.zoomed, self.tabs.get(self.active))
+            };
+        let Some(tab) = tab else { return };
+        if zoomed.take().is_none() && tab.layout.is_split() {
+            *zoomed = Some(tab.focused);
         }
         self.sync_visibility(cx);
         self.restore_focus(window, cx);
@@ -370,12 +363,19 @@ impl Workspace {
         let Some(pane) = self.panes.get(&target) else {
             return false;
         };
-        if self.zoomed.is_none() && !self.compact_panes {
+        let (active, ui, zoomed) = match self
+            .tab_host_for_pane(target)
+            .and_then(|id| self.detached.get(&id))
+        {
+            Some(host) => (host.tabs.get(host.active), &host.ui, host.zoomed),
+            None => (self.tabs.get(self.active), &self.main_ui, self.zoomed),
+        };
+        if zoomed.is_none() && !ui.compact {
             return pane.can_split(axis, cx);
         }
-        let Some(size) = self.tabs.get(self.active).and_then(|tab| {
-            self.fitted_layout(tab, cx)
-                .pane_size(target, self.terminal_size)
+        let Some(size) = active.and_then(|tab| {
+            self.fitted_layout(tab, ui.area, cx)
+                .pane_size(target, ui.area)
         }) else {
             return false;
         };
@@ -385,6 +385,25 @@ impl Workspace {
             Axis::Vertical => size.1 >= 2. * minimum.1 + 5. && size.0 >= minimum.0,
         }
     }
+    pub(super) fn finish_drag(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.ui_for_mut(window).dragging.take(),
+            Some(DragTarget::Panel { .. })
+        ) {
+            self.save(cx);
+        }
+        if let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window)) {
+            terminal.update(cx, |view, cx| {
+                view.drag_selection(event.position, true, window, cx)
+            });
+        }
+    }
+
     pub(super) fn drag_resize(
         &mut self,
         event: &MouseMoveEvent,
@@ -395,12 +414,12 @@ impl Workspace {
             panel,
             start_x,
             start_width,
-        }) = self.dragging
+        }) = self.ui_for(window).dragging
         {
             let viewport = WindowFrame::new(window).content_size(window.viewport_size());
             let available = WorkspaceLayout::dock_space(
                 f32::from(viewport.width),
-                self.preferred_content_minimum(cx).0,
+                self.preferred_content_width(window, cx),
             );
             let width = panel.resized_width(
                 start_width,
@@ -414,8 +433,8 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some(DragTarget::Split(id)) = self.dragging
-            && let Some((axis, bounds)) = self.split_bounds.get(&id)
+        if let Some(DragTarget::Split(id)) = self.ui_for(window).dragging
+            && let Some(&(axis, bounds)) = self.ui_for(window).split_bounds.get(&id)
         {
             let ratio = match axis {
                 Axis::Horizontal => {
@@ -469,8 +488,8 @@ impl Workspace {
             .hover(|style| style.bg(rgb(ui::colors().accent)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.dragging = Some(DragTarget::Panel {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.ui_for_mut(window).dragging = Some(DragTarget::Panel {
                         panel,
                         start_x: event.position.x,
                         start_width: width,
@@ -480,10 +499,15 @@ impl Workspace {
             )
             .into_any_element()
     }
-    pub(super) fn render_pane_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_pane_switcher(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut strip = div()
             .id("compact-pane-switcher")
-            .track_focus(&self.pane_switcher_focus)
+            .debug_selector(|| "compact-pane-switcher".into())
+            .track_focus(&self.ui_for(window).switcher)
             .h(px(ui::TITLE_HEIGHT))
             .flex_shrink_0()
             .flex()
@@ -493,13 +517,17 @@ impl Workspace {
             .bg(rgb(ui::colors().surface))
             .border_b_1()
             .border_color(rgb(ui::colors().border));
-        if let Some(tab) = self.tabs.get(self.active) {
-            for id in tab.layout.leaves() {
-                let profile = &self.pane_profiles[&id];
+        let (tabs, active) = self.window_tabs(window.window_handle().window_id());
+        if let Some(tab) = tabs.get(active) {
+            for (position, id) in tab.layout.pane_ids().enumerate() {
+                let Some(profile) = self.pane_profiles.get(&id) else {
+                    continue;
+                };
                 let glyph = ui::Icon::for_connection(&profile.connection);
                 strip = strip.child(
                     div()
                         .id(("compact-pane", id))
+                        .debug_selector(move || format!("compact-pane-{position}"))
                         .tooltip(ui::hint(self.pane_display_name(id).unwrap_or_default()))
                         .tab_index(0)
                         .h_full()
@@ -512,7 +540,7 @@ impl Workspace {
                         .cursor_pointer()
                         .text_size(px(12.))
                         .text_color(rgb(ui::colors().muted))
-                        .when(id == self.focused, |d| {
+                        .when(id == tab.focused, |d| {
                             d.bg(rgb(ui::colors().selected))
                                 .text_color(rgb(ui::colors().accent))
                         })
@@ -581,9 +609,11 @@ impl Workspace {
                     .when(axis == Axis::Vertical, |d| d.flex_col())
                     .child(
                         canvas(
-                            move |bounds, _, cx| {
+                            move |bounds, window, cx| {
                                 let _ = weak.update(cx, |this, _| {
-                                    this.split_bounds.insert(id, (axis, bounds));
+                                    this.ui_for_mut(window)
+                                        .split_bounds
+                                        .insert(id, (axis, bounds));
                                 });
                             },
                             |_, _, _, _| {},
@@ -614,8 +644,8 @@ impl Workspace {
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.dragging = Some(DragTarget::Split(id));
+                                cx.listener(move |this, _, window, cx| {
+                                    this.ui_for_mut(window).dragging = Some(DragTarget::Split(id));
                                     cx.stop_propagation();
                                 }),
                             ),

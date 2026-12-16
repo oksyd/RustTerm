@@ -1014,114 +1014,93 @@ fn redis_without_a_tunnel_field_defaults_to_direct_connection() {
     existing.validate().unwrap();
 }
 
-#[test]
-fn pinned_tabs_round_trip_and_older_workspaces_remain_unpinned() {
-    let legacy = "title = 'server'\n[layout]\nkind = 'pane'\nindex = 0\n";
-    let mut tab: SavedTab = toml::from_str(legacy).unwrap();
-    assert!(!tab.pinned);
-    assert!(!toml::to_string(&tab).unwrap().contains("pinned"));
-    tab.pinned = true;
-    let encoded = toml::to_string(&tab).unwrap();
-    assert!(encoded.contains("pinned = true"));
-    assert_eq!(toml::from_str::<SavedTab>(&encoded).unwrap(), tab);
+fn saved_tab(index: usize) -> SavedTab {
+    SavedTab {
+        title: format!("tab {index}"),
+        pinned: false,
+        focused: index,
+        layout: SavedLayout::Pane { index },
+    }
 }
 
-#[test]
-fn ssh_tab_group_collapse_state_round_trips_and_older_workspaces_default_expanded() {
-    let old: SavedWorkspace = toml::from_str("active = 0\nfocused = 0").unwrap();
-    assert!(old.collapsed_ssh_tab_groups.is_empty());
-    let profile = Uuid::new_v4();
-    let mut snapshot = WorkspaceSnapshot {
-        layout: SavedWorkspace {
-            tabs: vec![
-                SavedTab {
-                    pinned: false,
-                    title: "server".into(),
-                    layout: SavedLayout::Pane { index: 0 },
-                },
-                SavedTab {
-                    pinned: false,
-                    title: "server:2".into(),
-                    layout: SavedLayout::Pane { index: 1 },
-                },
-            ],
-            collapsed_ssh_tab_groups: vec![profile],
+fn saved_workspace(profile: Uuid, tabs: usize) -> WorkspaceSnapshot {
+    WorkspaceSnapshot {
+        windows: vec![SavedWindow {
+            tabs: (0..tabs).map(saved_tab).collect(),
             ..Default::default()
-        },
+        }],
         panes: vec![
             PanePosition {
                 profile,
                 ..Default::default()
             };
-            2
+            tabs
         ],
-    };
-    snapshot.validate().unwrap();
-    let restored: WorkspaceSnapshot = toml::from_str(&toml::to_string(&snapshot).unwrap()).unwrap();
-    assert_eq!(restored, snapshot);
-    snapshot.layout.collapsed_ssh_tab_groups.push(profile);
-    assert!(snapshot.validate().is_err());
-    snapshot.layout.collapsed_ssh_tab_groups = vec![Uuid::new_v4()];
-    assert!(snapshot.validate().is_err());
-}
-
-#[test]
-fn workspace_preserves_ssh_session_numbers_and_accepts_older_positions() {
-    let profile = Profile::ssh("server", SshConfig::default());
-    let old: PanePosition = toml::from_str(&format!("profile = '{}'", profile.id)).unwrap();
-    assert_eq!(old.ssh_session, None);
-    let mut config = AppConfig {
-        profiles: vec![profile.clone()],
-        workspace: WorkspaceSnapshot {
-            layout: SavedWorkspace {
-                tabs: vec![SavedTab {
-                    pinned: false,
-                    title: profile.name.clone(),
-                    layout: SavedLayout::Pane { index: 0 },
-                }],
-                ..Default::default()
-            },
-            panes: vec![PanePosition {
-                profile: profile.id,
-                ssh_session: Some(SshSessionPosition { number: 3, last: 5 }),
-                ..Default::default()
-            }],
-        },
         ..Default::default()
-    };
-    // Only the workspace is relevant here; the fixture has no remote SSH target.
-    config.workspace.validate().unwrap();
-    let decoded: AppConfig = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
-    assert_eq!(decoded.workspace, config.workspace);
-    assert_eq!(decoded.profiles[0].name, "server");
-    for session in [
-        SshSessionPosition { number: 0, last: 5 },
-        SshSessionPosition { number: 3, last: 2 },
-    ] {
-        config.workspace.panes[0].ssh_session = Some(session);
-        assert!(config.workspace.validate().is_err());
     }
 }
 
 #[test]
-fn workspace_and_commands_round_trip_and_reject_invalid_layout_references() {
+fn pinned_tabs_and_collapsed_groups_round_trip_in_their_window() {
+    let profile = Uuid::new_v4();
+    let mut snapshot = saved_workspace(profile, 2);
+    snapshot.windows[0].tabs[0].pinned = true;
+    snapshot.windows[0].active = 1;
+    snapshot.collapsed_ssh_tab_groups.push(profile);
+    snapshot.validate().unwrap();
+    let restored: WorkspaceSnapshot = toml::from_str(&toml::to_string(&snapshot).unwrap()).unwrap();
+    assert_eq!(restored, snapshot);
+    snapshot.collapsed_ssh_tab_groups.push(profile);
+    assert!(snapshot.validate().is_err());
+    snapshot.collapsed_ssh_tab_groups = vec![Uuid::new_v4()];
+    assert!(snapshot.validate().is_err());
+}
+
+#[test]
+fn saved_windows_select_only_their_own_tabs_and_panes() {
+    let mut snapshot = saved_workspace(Uuid::new_v4(), 2);
+    let other = snapshot.windows[0].tabs.split_off(1);
+    snapshot.windows.push(SavedWindow {
+        tabs: other,
+        ..Default::default()
+    });
+    snapshot.validate().unwrap();
+    snapshot.windows[1].tabs[0].focused = 0;
+    assert!(snapshot.validate().is_err());
+    snapshot.windows[1].tabs[0].focused = 1;
+    snapshot.windows[1].active = 1;
+    assert!(snapshot.validate().is_err());
+    snapshot.windows[1].active = 0;
+    snapshot.windows.push(SavedWindow::default());
+    assert!(snapshot.validate().is_err());
+    snapshot.windows.rotate_right(1);
+    snapshot.validate().unwrap();
+    snapshot.windows[0].active = 1;
+    assert!(snapshot.validate().is_err());
+}
+
+#[test]
+fn workspace_preserves_and_validates_ssh_session_numbers() {
+    let mut snapshot = saved_workspace(Uuid::new_v4(), 1);
+    snapshot.panes[0].ssh_session = Some(SshSessionPosition { number: 3, last: 5 });
+    snapshot.validate().unwrap();
+    let decoded: WorkspaceSnapshot =
+        toml::from_str(&toml::to_string_pretty(&snapshot).unwrap()).unwrap();
+    assert_eq!(decoded, snapshot);
+    for session in [
+        SshSessionPosition { number: 0, last: 5 },
+        SshSessionPosition { number: 3, last: 2 },
+    ] {
+        snapshot.panes[0].ssh_session = Some(session);
+        assert!(snapshot.validate().is_err());
+    }
+}
+
+#[test]
+fn workspace_and_commands_round_trip_separately_and_reject_invalid_layout_references() {
     let profile = Profile::local("Local", LocalConfig::default());
     let mut config = AppConfig {
-        workspace: WorkspaceSnapshot {
-            layout: SavedWorkspace {
-                tabs: vec![SavedTab {
-                    pinned: false,
-                    title: "Work".into(),
-                    layout: SavedLayout::Pane { index: 0 },
-                }],
-                ..Default::default()
-            },
-            panes: vec![PanePosition {
-                profile: profile.id,
-                directory: Some("/tmp/project with spaces".into()),
-                ..Default::default()
-            }],
-        },
+        workspace: saved_workspace(profile.id, 1),
         quick_commands: vec![QuickCommand {
             id: Uuid::new_v4(),
             name: "Inspect".into(),
@@ -1130,18 +1109,22 @@ fn workspace_and_commands_round_trip_and_reject_invalid_layout_references() {
         profiles: vec![profile],
         ..Default::default()
     };
+    config.workspace.panes[0].directory = Some("/project with spaces".into());
     config.validate().unwrap();
-    let decoded: AppConfig = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let paths = AppPaths::discover(Some(root.path().join("config"))).unwrap();
+    paths.save_config(&config).unwrap();
+    let decoded = paths.load_config().unwrap();
     assert_eq!(decoded.workspace, config.workspace);
     assert_eq!(decoded.quick_commands, config.quick_commands);
-    config.workspace.layout.tabs[0].layout = SavedLayout::Split {
+    config.workspace.windows[0].tabs[0].layout = SavedLayout::Split {
         vertical: false,
         ratio: 0.5,
         first: Box::new(SavedLayout::Pane { index: 0 }),
         second: Box::new(SavedLayout::Pane { index: 0 }),
     };
     assert!(config.validate().is_err());
-    config.workspace.layout.tabs[0].layout = SavedLayout::Pane { index: 1 };
+    config.workspace.windows[0].tabs[0].layout = SavedLayout::Pane { index: 1 };
     assert!(config.validate().is_err());
 }
 

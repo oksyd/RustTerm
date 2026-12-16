@@ -62,6 +62,10 @@ pub(super) enum Feedback {
     RemoteEmpty,
     Message(&'static str),
     Rejected(RdpError),
+    FileFailed {
+        offer_id: u64,
+        message: rustterm::i18n::Message,
+    },
 }
 
 impl Feedback {
@@ -73,6 +77,7 @@ impl Feedback {
             Self::RemoteEmpty => i18n_key::RDP_CLIPBOARD_UNAVAILABLE_DETAIL,
             Self::Message(message) => message,
             Self::Rejected(error) => return error.to_string(),
+            Self::FileFailed { message, .. } => return message.render(),
         };
         tr(message).to_owned()
     }

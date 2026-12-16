@@ -217,6 +217,13 @@ impl ResourceMonitor {
         monitor.start_sampling(cx);
         monitor
     }
+    pub fn rehost(&mut self, state: &WindowState, cx: &mut Context<Self>) {
+        if self.window_state.handle != state.handle {
+            self.window_state = state.clone();
+            self.start_sampling(cx);
+        }
+    }
+
     pub fn subscribe(&self) -> MonitorInterest {
         self.interests.subscribe()
     }

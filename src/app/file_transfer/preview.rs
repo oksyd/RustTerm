@@ -24,7 +24,7 @@ fn preview_input(text: &str, cx: &mut Context<TextInput>) -> TextInput {
 }
 
 impl FileTransferView {
-    pub(super) fn preview_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn preview_selected(&mut self, cx: &mut Context<Self>) {
         if self.unavailable_reason(true).is_some() {
             return;
         }
@@ -35,49 +35,34 @@ impl FileTransferView {
         }
         let path = entry.path.clone();
         let client = self.client.clone();
-        self.loading = true;
-        self.error = None;
-        self.notice = None;
-        let generation = self.generation;
         let task = cx.background_executor().spawn(async move {
             let text = client.read_text(&path).await?;
             Ok::<_, SftpError>((path, preview_excerpt(&text)))
         });
-        self.listing_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.closed || this.generation != generation {
-                    return;
+        self.await_listing(task, cx, |this, result, window, cx| match result {
+            Ok((path, (body, truncated))) => {
+                let input = cx.new(|cx| preview_input(&body, cx));
+                if !this.prompts.is_busy()
+                    && !this.prompts.is_blocked()
+                    && this.owns_focus(window, cx)
+                {
+                    input.read(cx).focus(window);
                 }
-                this.loading = false;
-                match result {
-                    Ok((path, (body, truncated))) => {
-                        let input = cx.new(|cx| preview_input(&body, cx));
-                        if !this.prompts.is_busy()
-                            && !this.prompts.is_blocked()
-                            && this.owns_focus(window, cx)
-                        {
-                            input.read(cx).focus(window);
-                        }
-                        this.preview = Some(TextPreview {
-                            path,
-                            input,
-                            truncated,
-                        });
-                    }
-                    Err(error) => {
-                        this.error = Some(rustterm::i18n::Message::with_arg(
-                            i18n_key::SFTP_COULD_NOT_PREVIEW_FILE_ERROR,
-                            "error",
-                            rustterm::i18n::Message::from_error(error),
-                        ));
-                        this.refresh_completed_uploads(cx);
-                    }
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
+                this.preview = Some(TextPreview {
+                    path,
+                    input,
+                    truncated,
+                });
+            }
+            Err(error) => {
+                this.error = Some(rustterm::i18n::Message::with_arg(
+                    i18n_key::SFTP_COULD_NOT_PREVIEW_FILE_ERROR,
+                    "error",
+                    rustterm::i18n::Message::from_error(error),
+                ));
+                this.refresh_completed_uploads(cx);
+            }
+        });
     }
 
     pub(super) fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {

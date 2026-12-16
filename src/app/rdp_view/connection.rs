@@ -725,7 +725,10 @@ impl RdpView {
                     .is_some_and(|transfer| transfer.offer_id == offer_id)
                 {
                     self.incoming_files = None;
-                    self.error = Some(Message::from_error(error));
+                    self.clipboard.feedback = Some(clipboard::Feedback::FileFailed {
+                        offer_id,
+                        message: Message::from_error(error),
+                    });
                 }
             }
             RdpEvent::RemoteFilesCancelled { offer_id } => {
@@ -1104,7 +1107,22 @@ mod tests {
                     window,
                     cx,
                 );
+                assert!(view.transfer_activity().is_some());
+                view.handle_event(
+                    RdpEvent::RemoteFilesProgress {
+                        offer_id: 7,
+                        bytes_received: 3 << 30,
+                        total_bytes: (7 << 30) + 123,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    view.transfer_activity().unwrap().metric.as_deref(),
+                    Some("42%")
+                );
                 view.incoming_files.as_mut().unwrap().mark_ready(true);
+                assert!(view.transfer_activity().is_none());
                 view.clipboard
                     .remote_files(tokio_util::sync::CancellationToken::new());
                 view.start_clipboard_action(Some(RdpPasteShortcut::CtrlV), window, cx);

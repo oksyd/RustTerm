@@ -27,6 +27,9 @@ workspace-apply-and-save = 应用并保存
 workspace-arguments-json-array = 参数（JSON 数组）
 
 workspace-automatic-reconnect-paused-for-name-reconnect-manually-to-authenticate = 已暂停自动重连 { $name }。请手动重新连接并完成认证。
+workspace-target-changed = 连接目标或隧道已更改。请从连接列表重新打开。
+workspace-target-removed = 此连接已删除。请重新添加后再连接。
+workspace-previous-target = 原目标
 
 workspace-background-color-rgb = 背景色 RGB
 
@@ -67,6 +70,10 @@ workspace-command-name = 命令名称
 
 workspace-command-palette = 命令面板…
 
+workspace-main-window = 主窗口
+workspace-detached-window = 独立窗口
+workspace-open-sessions = 已打开的会话
+workspace-choose-open-session = 切换到已打开的会话
 workspace-quick-open-connection = 快速打开连接…
 workspace-quick-open-another-ssh = 回车新建 SSH 会话 · 已打开 { $count } 个
 workspace-quick-open-switch-desktop = 回车切到已打开的远程桌面
@@ -308,9 +315,9 @@ workspace-open-connection = 打开连接
 
 workspace-open-connection-count = 已打开 { $count } 个连接
 
-workspace-open-pane-count-focus-help = 已打开 { $count } 个分屏 · 双击或按 Enter 定位
+workspace-open-pane-count-focus-help = 已打开 { $count } 个会话 · 双击或按 Enter 定位
 
-workspace-open-pane-count-help = 已打开 { $count } 个分屏 · 双击或按 Enter 新建会话
+workspace-open-pane-count-help = 已打开 { $count } 个会话 · 双击或按 Enter 新建会话
 
 workspace-open-to-the-right = 在右侧打开
 
@@ -545,9 +552,6 @@ workspace-auth-required = 此项必填。
 
 workspace-auth-session-only = 仅用于本次连接。
 
-workspace-tool-main-window = 在主窗口打开此工具？
-workspace-tool-main-window-detail = 此工具位于主窗口。打开工具会将当前标签移回主窗口，连接会保持。
-workspace-tool-move-open = 移回主窗口并打开
 workspace-zoom-needs-split = 先拆分当前标签页，才能单独放大其中一个窗格。
 workspace-close-overlay-first = 请先收起覆盖会话的面板。
 workspace-select-terminal = 请先选择终端会话。

@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{ConfigLock, PanePosition, SavedLayout, SavedTab, SavedWorkspace};
+use crate::config::{ConfigLock, PanePosition, SavedLayout, SavedTab, SavedWindow};
 use std::fs;
 
 fn fixture(root: &Path) -> AppPaths {
@@ -13,18 +13,20 @@ fn fixture(root: &Path) -> AppPaths {
 fn with_workspace() -> AppConfig {
     let mut config = AppConfig::default();
     config.workspace = WorkspaceSnapshot {
-        layout: SavedWorkspace {
+        windows: vec![SavedWindow {
             tabs: vec![SavedTab {
                 pinned: false,
                 title: "Local".into(),
+                focused: 0,
                 layout: SavedLayout::Pane { index: 0 },
             }],
             ..Default::default()
-        },
+        }],
         panes: vec![PanePosition {
             profile: config.profiles[0].id,
             ..Default::default()
         }],
+        ..Default::default()
     };
     config
 }
@@ -76,6 +78,79 @@ fn custom_profiles_have_independent_state_cache_and_locks() {
 }
 
 #[test]
+fn workspace_rejects_sessions_that_belong_to_no_tab() {
+    let mut snapshot = with_workspace().workspace;
+    snapshot.panes.push(snapshot.panes[0].clone());
+    assert!(snapshot.validate().is_err());
+}
+
+#[test]
+fn workspace_file_is_the_only_source_of_windows_tabs_and_focus() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = fixture(root.path());
+    let config = with_workspace();
+    paths.save_config(&config).unwrap();
+    let source = fs::read_to_string(paths.state.join("workspace.toml")).unwrap();
+    let data: toml::Value = toml::from_str(&source).unwrap();
+    let windows = data
+        .get("windows")
+        .and_then(toml::Value::as_array)
+        .expect("workspace windows");
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0]["active"].as_integer(), Some(0));
+    assert_eq!(windows[0]["tabs"][0]["focused"].as_integer(), Some(0));
+    assert_eq!(windows[0]["tabs"][0]["title"].as_str(), Some("Local"));
+    assert_eq!(fs::read_dir(&paths.state).unwrap().count(), 1);
+    assert_eq!(paths.load_config().unwrap().workspace, config.workspace);
+}
+
+#[test]
+fn an_unsupported_workspace_is_ignored_without_rewriting_profiles_or_launching_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = fixture(root.path());
+    let config = with_workspace();
+    paths.save_config(&config).unwrap();
+    let path = paths.state.join("workspace.toml");
+    let source = format!(
+        "[[panes]]\nprofile = '{}'\n[layout]\nactive = 0\nfocused = 0\n[[layout.tabs]]\ntitle = 'unsupported'\nlayout = {{ kind = 'pane', index = 0 }}\n",
+        config.profiles[0].id
+    );
+    storage::write_atomic(&path, source.as_bytes()).unwrap();
+    let restored = paths.load_config().unwrap();
+    assert!(restored.workspace.is_empty());
+    assert_eq!(restored.profiles[0].id, config.profiles[0].id);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+}
+
+#[test]
+fn serializing_preferences_never_includes_local_session_state() {
+    let config = with_workspace();
+    let preferences: toml::Value = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+    assert!(preferences.get("workspace").is_none());
+}
+
+#[test]
+fn workspace_file_retains_the_empty_main_window_and_detached_window_bounds() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = fixture(root.path());
+    let mut config = with_workspace();
+    config.workspace.windows[0].placement = Some(crate::config::WindowPlacement {
+        display: "monitor".into(),
+        dpi: 96,
+        offset: [45, 55],
+        size: [1024, 768],
+        maximized: false,
+    });
+    config.workspace.windows.insert(0, SavedWindow::default());
+    paths.save_config(&config).unwrap();
+    let file = paths.state.join("workspace.toml");
+    let saved: WorkspaceSnapshot = toml::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(saved, config.workspace);
+    assert_eq!(fs::read_dir(&paths.state).unwrap().count(), 1);
+    assert_eq!(paths.load_config().unwrap().workspace, saved);
+}
+
+#[test]
 fn picker_history_round_trips_without_changing_the_workspace_format() {
     let root = tempfile::tempdir().unwrap();
     let paths = fixture(root.path());
@@ -90,71 +165,33 @@ fn picker_history_round_trips_without_changing_the_workspace_format() {
     assert_eq!(fs::read(&workspace).unwrap(), layout);
     storage::write_atomic(&paths.state.join("recent-connections.json"), b"broken").unwrap();
     let restored = paths.load_config().unwrap();
-    assert_eq!(restored.workspace.layout, config.workspace.layout);
+    assert_eq!(restored.workspace, config.workspace);
     assert!(restored.recent_connections.ids().is_empty());
 }
 
 #[test]
-fn migrates_inline_workspace_without_changing_profiles_or_trust_records() {
-    let root = tempfile::tempdir().unwrap();
-    let paths = fixture(root.path());
-    let _lock = ConfigLock::acquire(&paths.config).unwrap();
-    let config = with_workspace();
-    let path = paths.config.join("config.toml");
-    config.save(&path).unwrap();
-    let trust = paths.config.join("known_hosts.toml");
-    storage::write_atomic(&trust, b"fixture trust data").unwrap();
-    for _ in 0..2 {
-        let restored = paths.load_config().unwrap();
-        assert_eq!(restored.workspace, config.workspace);
-        assert_eq!(restored.profiles[0].id, config.profiles[0].id);
-        assert_eq!(fs::read(&trust).unwrap(), b"fixture trust data");
-    }
-    assert!(paths.state.join("workspace.toml").is_file());
-    assert!(AppConfig::load(&path).unwrap().workspace.is_empty());
-    assert!(!fs::read_to_string(&path).unwrap().contains("[workspace"));
-}
-
-#[test]
-fn existing_empty_snapshot_wins_over_legacy_open_tabs() {
-    let root = tempfile::tempdir().unwrap();
-    let paths = fixture(root.path());
-    paths.save_config(&AppConfig::default()).unwrap();
-    with_workspace()
-        .save(paths.config.join("config.toml"))
-        .unwrap();
-    assert!(paths.load_config().unwrap().workspace.is_empty());
-    assert!(
-        AppConfig::load(paths.config.join("config.toml"))
-            .unwrap()
-            .workspace
-            .is_empty()
-    );
-}
-
-#[test]
-fn failed_state_migration_leaves_original_config_and_can_be_retried() {
+fn missing_workspace_starts_empty_without_writing_profiles_or_trust_records() {
     let root = tempfile::tempdir().unwrap();
     let paths = fixture(root.path());
     let config = with_workspace();
     let path = paths.config.join("config.toml");
     config.save(&path).unwrap();
     let original = fs::read(&path).unwrap();
-    fs::write(&paths.state, b"not a directory").unwrap();
-    let error = paths.load_config().unwrap_err();
-    assert!(!error.was_committed());
-    assert_eq!(fs::read(&path).unwrap(), original);
-    fs::remove_file(&paths.state).unwrap();
-    assert_eq!(paths.load_config().unwrap().workspace, config.workspace);
+    let trust = paths.config.join("known_hosts.toml");
+    storage::write_atomic(&trust, b"fixture trust data").unwrap();
+    let restored = paths.load_config().unwrap();
+    assert!(restored.workspace.is_empty());
+    assert_eq!(restored.profiles[0].id, config.profiles[0].id);
+    assert_eq!(fs::read(&trust).unwrap(), b"fixture trust data");
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(!paths.state.join("workspace.toml").exists());
 }
 
 #[test]
-fn invalid_state_is_not_replaced_by_legacy_state() {
+fn invalid_state_is_not_replaced_during_startup() {
     let root = tempfile::tempdir().unwrap();
     let paths = fixture(root.path());
-    with_workspace()
-        .save(paths.config.join("config.toml"))
-        .unwrap();
+    paths.save_config(&with_workspace()).unwrap();
     let config_before = fs::read(paths.config.join("config.toml")).unwrap();
     let state = paths.state.join("workspace.toml");
     storage::write_atomic(&state, b"invalid = [").unwrap();

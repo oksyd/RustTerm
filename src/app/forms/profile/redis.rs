@@ -113,14 +113,7 @@ fn preserve_redis_credential_reference(
         connection: Connection::Redis(previous),
         ..
     }) = profile_id.and_then(|id| profiles.iter().find(|profile| profile.id == id))
-        && previous.host == current.host
-        && previous.port == current.port
-        && previous.username == current.username
-        && previous.tls == current.tls
-        && previous.ssh_profile == current.ssh_profile
-        && previous.topology == current.topology
-        && previous.nodes == current.nodes
-        && previous.sentinel_service == current.sentinel_service
+        && previous.same_auth_identity(current)
     {
         // Logical database and timeouts do not change the login identity. TLS and
         // SSH routing do: never send an old credential through a changed route.

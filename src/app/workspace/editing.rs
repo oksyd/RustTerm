@@ -2,7 +2,7 @@
 use super::locking;
 #[cfg(test)]
 use super::persistence::profile_reference;
-use super::{CredentialState, LeaveAction, Modal, Workspace};
+use super::{CredentialState, LeaveAction, Modal, NoticeSource, Workspace};
 use crate::app::forms::{ProfileForm, ProfileKind, SettingsAction, SettingsForm, SettingsSection};
 use crate::app::text_input::{InputEvent, TextInput};
 use gpui::prelude::*;
@@ -15,156 +15,8 @@ use std::time::Duration;
 
 mod credential_commit;
 
-impl Workspace {
-    pub(super) fn open_settings(
-        &mut self,
-        section: SettingsSection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.lock_screen.locked
-            || self.closing
-            || self.modal_saving
-            || self.authentication.read(cx).is_active()
-            || self.window_state.prompts.is_busy()
-        {
-            return;
-        }
-        if let Some(Modal::Settings(form)) = &self.modal {
-            if matches!(
-                section,
-                SettingsSection::Security | SettingsSection::Sync | SettingsSection::Updates
-            ) {
-                form.update(cx, |form, cx| form.select_section(section, window, cx));
-            } else {
-                form.read(cx).focus(window, cx);
-            }
-            return;
-        }
-        if self.modal.is_some() {
-            return;
-        }
-        self.remember_popup_focus(window, cx);
-        self.menu = None;
-        self.palette.hide();
-        let form = cx.new(|cx| {
-            SettingsForm::new(
-                &self.config.settings,
-                &self.config.app_lock,
-                self.updates.clone(),
-                cx,
-            )
-        });
-        self.bind_sync_settings(&form, cx);
-        form.update(cx, |form, cx| form.select_section(section, window, cx));
-        self.modal_action_subscription = Some(cx.subscribe_in(
-            &form,
-            window,
-            |this, form, action: &SettingsAction, window, cx| {
-                if let SettingsAction::Sync(action) = action {
-                    this.git_sync_action(form.clone(), *action, window, cx);
-                    return;
-                }
-                if !matches!(
-                    this.updates.read(cx).status,
-                    crate::app::updates::Status::Installed | crate::app::updates::Status::Ready
-                ) {
-                    return;
-                }
-                if this.modal_dirty(cx) {
-                    this.modal_error = Some(i18n_key::UPDATES_SAVE_BEFORE_RESTART.into());
-                    cx.notify();
-                    return;
-                }
-                this.confirm_exit(true, window, cx);
-            },
-        ));
-        self.modal = Some(Modal::Settings(form));
-        cx.notify();
-    }
-
-    pub(super) fn adopt_committed_config(
-        &mut self,
-        candidate: AppConfig,
-        durable: bool,
-        cx: &mut Context<Self>,
-    ) {
-        for reference in self
-            .config
-            .profiles
-            .iter()
-            .flat_map(Profile::credential_references)
-        {
-            if !candidate.uses_credential(reference) {
-                self.credential_cleanup.insert(reference);
-            }
-        }
-        let current_size = (
-            self.config.settings.window_width,
-            self.config.settings.window_height,
-        );
-        let workspace = self.config.workspace.clone();
-        let recent_connections = std::mem::take(&mut self.config.recent_connections);
-        self.config = candidate;
-        self.refresh_pve_links(cx);
-        self.palette.invalidate_connections();
-        self.config.workspace = workspace;
-        self.config.recent_connections = recent_connections;
-        self.config.settings.window_width = current_size.0;
-        self.config.settings.window_height = current_size.1;
-        if durable {
-            self.persisted_credentials = self
-                .config
-                .profiles
-                .iter()
-                .flat_map(Profile::credential_references)
-                .collect();
-        } else {
-            // The rename happened. Keep that state and protect both sets of
-            // references until a later save confirms directory durability.
-            self.persisted_credentials.extend(
-                self.config
-                    .profiles
-                    .iter()
-                    .flat_map(Profile::credential_references),
-            );
-        }
-        self.updates.update(cx, |updates, cx| {
-            updates.configure(&self.config.settings, cx)
-        });
-        set_language(self.config.settings.language);
-        crate::app::ui::set_theme(self.config.settings.app_theme, cx);
-        crate::app::ui::set_file_icon_theme(self.config.settings.sftp_icon_theme, cx);
-        Session::set_global_history_budget(self.config.settings.global_history_bytes);
-        for (id, pane) in &self.panes {
-            let saved = self.pane_profiles.get(id).and_then(|original| {
-                self.config
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.id == original.id)
-            });
-            match (pane, saved.map(|profile| &profile.connection)) {
-                (crate::app::pane::Pane::Terminal(view), Some(Connection::Ssh(config))) => {
-                    view.update(cx, |view, cx| {
-                        view.set_configured_production(config.production_protection, cx)
-                    });
-                }
-                (crate::app::pane::Pane::Rdp(view), Some(Connection::Rdp(config))) => {
-                    view.update(cx, |view, cx| {
-                        view.set_background_audio_mute(config.mute_audio_in_background, cx)
-                    });
-                }
-                _ => {}
-            }
-            pane.apply_settings(&self.config.settings, cx);
-        }
-        for files in self.files.values() {
-            files.update(cx, |files, cx| files.apply_settings(cx));
-        }
-        self.session_filter.update(cx, |_, cx| cx.notify());
-    }
-
-    pub(super) fn modal_inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
+impl super::window_ui::DialogState {
+    pub(super) fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
         match &self.modal {
             Some(Modal::Auth {
                 auto_connect: true, ..
@@ -198,8 +50,8 @@ impl Workspace {
             _ => Vec::new(),
         }
     }
-    pub(super) fn initial_modal_input(&self, cx: &App) -> Option<Entity<TextInput>> {
-        let inputs = self.modal_inputs(cx);
+    pub(super) fn initial_input(&self, cx: &App) -> Option<Entity<TextInput>> {
+        let inputs = self.inputs(cx);
         if matches!(
             &self.modal,
             Some(Modal::Auth {
@@ -215,8 +67,165 @@ impl Workspace {
         }
     }
 
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.inputs(cx)
+            .iter()
+            .any(|input| input.read(cx).is_composing())
+    }
+}
+impl Workspace {
+    pub(super) fn open_settings(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lock_screen.locked
+            || self.closing
+            || self.modal_saving
+            || self.authentication.read(cx).is_active()
+            || self.window_state.prompts.is_busy()
+        {
+            return;
+        }
+        if let Some(Modal::Settings(form)) = &self.main_ui.dialog.modal {
+            if matches!(
+                section,
+                SettingsSection::Security | SettingsSection::Sync | SettingsSection::Updates
+            ) {
+                form.update(cx, |form, cx| form.select_section(section, window, cx));
+            } else {
+                form.read(cx).focus(window, cx);
+            }
+            return;
+        }
+        if self.main_ui.dialog.modal.is_some() {
+            return;
+        }
+        self.remember_popup_focus(window, cx);
+        self.main_ui.menu.open = None;
+        self.ui_for_mut(window).palette.hide();
+        let form = cx.new(|cx| {
+            SettingsForm::new(
+                &self.config.settings,
+                &self.config.app_lock,
+                self.updates.clone(),
+                cx,
+            )
+        });
+        self.bind_sync_settings(&form, cx);
+        form.update(cx, |form, cx| form.select_section(section, window, cx));
+        self.modal_action_subscription = Some(cx.subscribe_in(
+            &form,
+            window,
+            |this, form, action: &SettingsAction, window, cx| {
+                if let SettingsAction::Sync(action) = action {
+                    this.git_sync_action(form.clone(), *action, window, cx);
+                    return;
+                }
+                if !matches!(
+                    this.updates.read(cx).status,
+                    crate::app::updates::Status::Installed | crate::app::updates::Status::Ready
+                ) {
+                    return;
+                }
+                if this.modal_dirty(cx) {
+                    this.main_ui.dialog.error = Some(i18n_key::UPDATES_SAVE_BEFORE_RESTART.into());
+                    cx.notify();
+                    return;
+                }
+                this.confirm_exit(true, window, cx);
+            },
+        ));
+        self.main_ui.dialog.modal = Some(Modal::Settings(form));
+        cx.notify();
+    }
+
+    pub(super) fn adopt_committed_config(
+        &mut self,
+        candidate: AppConfig,
+        durable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for reference in self
+            .config
+            .profiles
+            .iter()
+            .flat_map(Profile::credential_references)
+        {
+            if !candidate.uses_credential(reference) {
+                self.credential_cleanup.insert(reference);
+            }
+        }
+        let current_size = (
+            self.config.settings.window_width,
+            self.config.settings.window_height,
+        );
+        let workspace = self.workspace_for_profiles(&candidate.profiles, cx);
+        let recent_connections = std::mem::take(&mut self.config.recent_connections);
+        self.config = candidate;
+        self.pane_profiles.refresh(&self.config.profiles);
+        self.regroup_tabs();
+        self.refresh_pve_links(cx);
+        self.invalidate_connection_results();
+        self.config.workspace = workspace;
+        self.config.recent_connections = recent_connections;
+        self.config.settings.window_width = current_size.0;
+        self.config.settings.window_height = current_size.1;
+        if durable {
+            self.persisted_credentials = self
+                .config
+                .profiles
+                .iter()
+                .flat_map(Profile::credential_references)
+                .collect();
+        } else {
+            // The rename happened. Keep that state and protect both sets of
+            // references until a later save confirms directory durability.
+            self.persisted_credentials.extend(
+                self.config
+                    .profiles
+                    .iter()
+                    .flat_map(Profile::credential_references),
+            );
+        }
+        self.updates.update(cx, |updates, cx| {
+            updates.configure(&self.config.settings, cx)
+        });
+        set_language(self.config.settings.language);
+        crate::app::ui::set_theme(self.config.settings.app_theme, cx);
+        crate::app::ui::set_file_icon_theme(self.config.settings.sftp_icon_theme, cx);
+        Session::set_global_history_budget(self.config.settings.global_history_bytes);
+        for (id, pane) in &self.panes {
+            let saved = self.pane_profiles.current(id).and_then(|original| {
+                self.config
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == original.id)
+            });
+            match (pane, saved.map(|profile| &profile.connection)) {
+                (crate::app::pane::Pane::Terminal(view), Some(Connection::Ssh(config))) => {
+                    view.update(cx, |view, cx| {
+                        view.set_configured_production(config.production_protection, cx)
+                    });
+                }
+                (crate::app::pane::Pane::Rdp(view), Some(Connection::Rdp(config))) => {
+                    view.update(cx, |view, cx| {
+                        view.set_background_audio_mute(config.mute_audio_in_background, cx)
+                    });
+                }
+                _ => {}
+            }
+            pane.apply_settings(&self.config.settings, cx);
+        }
+        for files in self.files.values() {
+            files.update(cx, |files, cx| files.apply_settings(cx));
+        }
+        self.session_filter.update(cx, |_, cx| cx.notify());
+    }
+
     pub(super) fn modal_dirty(&self, cx: &App) -> bool {
-        match &self.modal {
+        match &self.main_ui.dialog.modal {
             Some(Modal::Profile(form)) => form.read(cx).is_dirty(cx),
             Some(Modal::Settings(form)) => {
                 form.read(cx).is_dirty(cx) || form.read(cx).has_sync_edits(cx)
@@ -230,26 +239,57 @@ impl Workspace {
         // Theme selection is a visual preview. A successful save updates the
         // config first; every other dismissal restores the committed choice.
         crate::app::ui::set_theme(self.config.settings.app_theme, cx);
-        self.modal = None;
-        self.modal_error = None;
+        self.main_ui.dialog.reset();
         self.modal_observer = None;
         self.modal_action_subscription = None;
-        self.modal_bound = false;
-        self.modal_scroll = gpui::ScrollHandle::new();
         self.settings_position = Default::default();
         self.modal_generation += 1;
-        self.modal_subscriptions.clear();
-        self.bound_modal.clear();
     }
+
+    pub(super) fn dismiss_window_modal(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if window.window_handle() == self.main_window {
+            self.dismiss_modal(cx);
+        } else {
+            self.ui_for_mut(window).dialog.reset();
+        }
+    }
+
+    pub(super) fn modal_in(&self, window: &Window) -> Option<&Modal> {
+        self.ui_for(window).dialog.modal.as_ref()
+    }
+
+    pub(super) fn modal_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.modal_in(window).is_none() || self.ui_for(window).dialog.composing(cx) {
+            return false;
+        }
+        match event.keystroke.key.as_str() {
+            "tab" => self.cycle_modal_focus(event.keystroke.modifiers.shift, window, cx),
+            "escape" => self.request_leave_modal(LeaveAction::CloseModal, window, cx),
+            _ => return false,
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
     pub(super) fn bind_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let inputs = self.modal_inputs(cx);
-        let newly_opened = self.modal.is_some() && !self.modal_bound;
-        self.modal_bound = self.modal.is_some();
+        if self.modal_in(window).is_none() {
+            return;
+        }
+        let dialog = &self.ui_for(window).dialog;
+        let inputs = dialog.inputs(cx);
+        let newly_opened = dialog.inputs_bound.is_none();
         if newly_opened && inputs.is_empty() && !self.window_state.prompts.is_busy() {
             self.restore_focus(window, cx);
         }
-        if self.modal_observer.is_none() {
-            self.modal_observer = match &self.modal {
+        if window.window_handle() == self.main_window && self.modal_observer.is_none() {
+            self.modal_observer = match &self.ui_for(window).dialog.modal {
                 Some(Modal::Profile(form)) => {
                     let mut stamp = form.read(cx).change_stamp(cx);
                     Some(cx.observe(form, move |this, form, cx| {
@@ -268,32 +308,33 @@ impl Workspace {
             };
         }
         let ids: Vec<_> = inputs.iter().map(Entity::entity_id).collect();
-        if ids == self.bound_modal {
+        let dialog = &mut self.ui_for_mut(window).dialog;
+        if dialog.inputs_bound.as_ref() == Some(&ids) {
             return;
         }
-        self.bound_modal = ids;
-        self.modal_subscriptions.clear();
-        let scroll = match &self.modal {
+        dialog.inputs_bound = Some(ids);
+        dialog.subscriptions.clear();
+        let scroll = match &dialog.modal {
             Some(Modal::Settings(form)) => form.read(cx).scroll_handle(),
             Some(Modal::Profile(form)) => form
                 .read(cx)
                 .scroll_handle()
-                .unwrap_or_else(|| self.modal_scroll.clone()),
-            _ => self.modal_scroll.clone(),
+                .unwrap_or_else(|| dialog.scroll.clone()),
+            _ => dialog.scroll.clone(),
         };
         for input in &inputs {
             input.update(cx, |input, _| input.set_scroll_container(scroll.clone()));
-            self.modal_subscriptions.push(cx.subscribe_in(
+            let subscription = cx.subscribe_in(
                 input,
                 window,
                 |this, input, event, window, cx| {
                     if matches!(event, InputEvent::Changed) {
-                        if matches!(&this.modal, Some(Modal::Profile(form)) if form.read(cx).test_affected_by_edit(Some(input))) {
+                        if matches!(&this.ui_for(window).dialog.modal, Some(Modal::Profile(form)) if form.read(cx).test_affected_by_edit(Some(input))) {
                             this.cancel_profile_test(cx);
                         }
                         // Manual edits revoke autofill, including typing and
                         // then clearing a credential while the vault is loading.
-                        if let Some(Modal::Auth { credentials, .. }) = &mut this.modal {
+                        if let Some(Modal::Auth { credentials, .. }) = &mut this.ui_for_mut(window).dialog.modal {
                             credentials.remove(&input.entity_id());
                         }
                         cx.notify();
@@ -301,22 +342,22 @@ impl Workspace {
                     }
                     if !matches!(event, InputEvent::Submit)
                         || this.window_state.is_locked()
-                        || this.modal_composing(cx)
+                        || this.ui_for(window).dialog.composing(cx)
                         || this.closing
                         || this.modal_saving
                     {
                         return;
                     }
-                    if let Some(Modal::Settings(form)) = &this.modal
+                    if let Some(Modal::Settings(form)) = &this.ui_for(window).dialog.modal
                         && form.read(cx).git_sync_selected()
                     {
                         let action = form.read(cx).sync.submit_action();
                         this.git_sync_action(form.clone(), action, window, cx);
-                    } else if matches!(this.modal, Some(Modal::Auth { .. })) {
-                        if !this.modal_submit_enabled(cx) {
+                    } else if matches!(this.ui_for(window).dialog.modal, Some(Modal::Auth { .. })) {
+                        if !this.modal_submit_enabled(window, cx) {
                             return;
                         }
-                        if let Some(missing) = this.missing_auth_input(cx) && missing != input {
+                        if let Some(missing) = this.ui_for(window).dialog.missing_auth_input(cx) && missing != input {
                             missing.read(cx).focus(window);
                         } else {
                             this.authenticate(window, cx);
@@ -325,19 +366,21 @@ impl Workspace {
                         this.save_modal(window, cx);
                     }
                 },
-            ));
+            );
+            dialog.subscriptions.push(subscription);
         }
         if newly_opened && !inputs.is_empty() {
             self.restore_focus(window, cx);
         }
     }
-    pub(super) fn modal_submit_enabled(&self, cx: &App) -> bool {
-        match &self.modal {
-            Some(Modal::Settings(form)) => {
-                !self.modal_saving && (self.save_failed || form.read(cx).is_dirty(cx))
-            }
+    pub(super) fn modal_submit_enabled(&self, window: &Window, cx: &App) -> bool {
+        if self.modal_saving {
+            return false;
+        }
+        match &self.ui_for(window).dialog.modal {
+            Some(Modal::Settings(form)) => self.save_failed || form.read(cx).is_dirty(cx),
             Some(Modal::Auth { auto_connect, .. }) => {
-                !auto_connect && !self.auth_credentials_loading()
+                !auto_connect && !self.ui_for(window).dialog.auth_credentials_loading()
             }
             Some(Modal::Profile(_) | Modal::Group { .. }) => true,
             _ => false,
@@ -349,23 +392,23 @@ impl Workspace {
         } else {
             window.focus_next();
         }
-        if !self.modal_focus.contains_focused(window, cx) {
+        if !self
+            .ui_for(window)
+            .dialog
+            .focus
+            .contains_focused(window, cx)
+        {
             if backwards {
-                if self.modal_submit_enabled(cx) {
-                    self.modal_save_focus.focus(window);
+                if self.modal_submit_enabled(window, cx) {
+                    self.ui_for(window).dialog.save.focus(window);
                 } else {
-                    self.modal_cancel_focus.focus(window);
+                    self.ui_for(window).dialog.cancel.focus(window);
                 }
             } else {
-                self.modal_focus.focus(window);
+                self.ui_for(window).dialog.focus.focus(window);
                 window.focus_next();
             }
         }
-    }
-    pub(super) fn modal_composing(&self, cx: &App) -> bool {
-        self.modal_inputs(cx)
-            .iter()
-            .any(|input| input.read(cx).is_composing())
     }
     pub(super) fn edit_profile(
         &mut self,
@@ -380,7 +423,10 @@ impl Workspace {
         if let Some(Connection::Rdp(config)) = profile.as_ref().map(|p| &p.connection)
             && let Err(error) = rustterm::rdp::check_support(config)
         {
-            self.error = Some(rustterm::i18n::Message::from_error(error));
+            self.notices.report(
+                NoticeSource::Workspace,
+                rustterm::i18n::Message::from_error(error),
+            );
             cx.notify();
             return;
         }
@@ -407,7 +453,7 @@ impl Workspace {
             },
         ));
         form.read(cx).focus(window, cx);
-        self.modal = Some(Modal::Profile(form));
+        self.main_ui.dialog.modal = Some(Modal::Profile(form));
         cx.notify();
     }
     pub(super) fn request_leave_modal(
@@ -417,17 +463,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.window_state.is_locked()
-            || self.modal_saving
-            || self.modal_composing(cx)
+            || (self.modal_saving && window.window_handle() == self.main_window)
+            || self.ui_for(window).dialog.composing(cx)
             || self.window_state.prompts.is_busy()
         {
             return;
         }
-        if !self.modal_dirty(cx) {
+        if window.window_handle() != self.main_window || !self.modal_dirty(cx) {
             if matches!(action, LeaveAction::CloseModal)
-                && matches!(self.modal, Some(Modal::Auth { .. }))
+                && matches!(self.ui_for(window).dialog.modal, Some(Modal::Auth { .. }))
             {
-                self.cancel_reconnect_for_modal(cx);
+                self.cancel_reconnect_for_modal(window, cx);
             }
             self.finish_leaving_modal(action, window, cx);
             return;
@@ -436,10 +482,9 @@ impl Workspace {
             return;
         };
         let generation = self.modal_generation;
-        let sync_pending =
-            matches!(&self.modal, Some(Modal::Settings(form)) if form.read(cx).has_sync_edits(cx));
+        let sync_pending = matches!(&self.ui_for(window).dialog.modal, Some(Modal::Settings(form)) if form.read(cx).has_sync_edits(cx));
         let only_sync = sync_pending
-            && matches!(&self.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx));
+            && matches!(&self.ui_for(window).dialog.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx));
         let mut choices = vec![
             tr(i18n_key::WORKSPACE_KEEP_EDITING),
             tr(i18n_key::WORKSPACE_DISCARD_CHANGES),
@@ -487,7 +532,7 @@ impl Workspace {
                             cx,
                         ),
                         _ => {
-                            if let Some(input) = this.modal_inputs(cx).first() {
+                            if let Some(input) = this.ui_for(window).dialog.inputs(cx).first() {
                                 input.read(cx).focus(window);
                             }
                         }
@@ -506,15 +551,16 @@ impl Workspace {
     ) {
         if matches!(action, LeaveAction::ContinueSync)
             && !self.lock_screen.locked
-            && let Some(Modal::Settings(form)) = &self.modal
+            && let Some(Modal::Settings(form)) = &self.ui_for(window).dialog.modal
         {
-            self.modal_error = None;
+            let form = form.clone();
+            self.ui_for_mut(window).dialog.error = None;
             form.update(cx, |form, cx| {
                 form.resume_sync(&self.config.settings, window, cx)
             });
             return;
         }
-        self.dismiss_modal(cx);
+        self.dismiss_window_modal(window, cx);
         self.restore_popup_focus(window, cx);
         if matches!(action, LeaveAction::Exit) {
             self.request_exit(window, cx);
@@ -523,10 +569,13 @@ impl Workspace {
     }
     fn edited_config(&self, cx: &App) -> anyhow::Result<AppConfig> {
         let mut config = self.config.clone();
-        match &self.modal {
+        match &self.main_ui.dialog.modal {
             Some(Modal::Profile(form)) => {
                 let profile = form.read(cx).profile(&self.config.profiles, cx)?;
                 apply_profile(&mut config, profile);
+                // The profile and recovery state share a disk transaction. A crash
+                // before the next deferred snapshot must not redirect an old tab.
+                config.workspace = self.workspace_for_profiles(&config.profiles, cx);
             }
             Some(Modal::Settings(form)) => {
                 let mut settings = form.read(cx).settings(cx)?;
@@ -566,11 +615,11 @@ impl Workspace {
     }
     pub(super) fn save_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.save_failed
-            && matches!(&self.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx))
+            && matches!(&self.main_ui.dialog.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx))
         {
             return;
         }
-        let action = match &self.modal {
+        let action = match &self.main_ui.dialog.modal {
             Some(Modal::Settings(form)) if form.read(cx).continue_sync_after_save(cx) => {
                 LeaveAction::ContinueSync
             }
@@ -587,30 +636,33 @@ impl Workspace {
         if self.closing
             || self.window_state.is_locked()
             || self.modal_saving
-            || self.modal_composing(cx)
+            || self.main_ui.dialog.composing(cx)
             || self.window_state.prompts.is_busy()
         {
             return;
         }
-        let changes = self.edited_config(cx).and_then(|_| match &self.modal {
-            Some(Modal::Settings(form)) => Ok((form.read(cx).lock_change(cx)?, None)),
-            Some(Modal::Profile(form)) => {
-                let form = form.read(cx);
-                Ok((
-                    None,
-                    Some(credential_commit::ProfileCredentials {
-                        id: form.id(),
-                        destination: form.credential_change(cx)?,
-                        route_password: form.route_password_override(&self.config.profiles, cx)?,
-                    }),
-                ))
-            }
-            _ => Ok((None, None)),
-        });
+        let changes = self
+            .edited_config(cx)
+            .and_then(|_| match &self.main_ui.dialog.modal {
+                Some(Modal::Settings(form)) => Ok((form.read(cx).lock_change(cx)?, None)),
+                Some(Modal::Profile(form)) => {
+                    let form = form.read(cx);
+                    Ok((
+                        None,
+                        Some(credential_commit::ProfileCredentials {
+                            id: form.id(),
+                            destination: form.credential_change(cx)?,
+                            route_password: form
+                                .route_password_override(&self.config.profiles, cx)?,
+                        }),
+                    ))
+                }
+                _ => Ok((None, None)),
+            });
         let (lock_change, credential_change) = match changes {
             Ok(change) => change,
             Err(error) => {
-                let shown = match &self.modal {
+                let shown = match &self.main_ui.dialog.modal {
                     Some(Modal::Profile(form)) => form.update(cx, |form, cx| {
                         form.reveal_validation_error(&error, window, cx)
                     }),
@@ -619,7 +671,7 @@ impl Workspace {
                     }),
                     _ => false,
                 };
-                self.modal_error = (!shown).then(|| Message::from_error(error));
+                self.main_ui.dialog.error = (!shown).then(|| Message::from_error(error));
                 cx.notify();
                 return;
             }
@@ -627,7 +679,7 @@ impl Workspace {
         let changing_lock = lock_change.is_some();
         let sync_session = self.git_sync.session.clone();
         if changing_lock && self.git_sync.busy {
-            self.modal_error = Some(i18n_key::SYNC_WAIT_FOR_OPERATION.into());
+            self.main_ui.dialog.error = Some(i18n_key::SYNC_WAIT_FOR_OPERATION.into());
             cx.notify();
             return;
         }
@@ -638,12 +690,12 @@ impl Workspace {
         self.modal_saving = true;
         let generation = self.modal_generation;
         // The captured secrets survive an idle lock. Keep the draft intact for write retries.
-        self.modal_focus.focus(window);
+        self.main_ui.dialog.focus.focus(window);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             // Only saves and current credential writes can change the commit snapshot.
             // Vault reads, cleanup, and superseded writes need not delay this form.
-            // The modal blocks new edits and authentication while this save is pending.
+            // Other windows can keep browsing while the shared configuration is committed.
             while this
                 .update(cx, |this, _| {
                     this.saving || !this.pending_credential_writes.is_empty()
@@ -662,7 +714,7 @@ impl Workspace {
                 Ok(Err(error)) => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.modal_saving = false;
-                        this.modal_error = Some(Message::from_error(error));
+                        this.main_ui.dialog.error = Some(Message::from_error(error));
                         this.restore_focus(window, cx);
                         cx.notify();
                     });
@@ -723,7 +775,7 @@ impl Workspace {
                         .map_or_else(|error| error.was_committed(), |_| true);
                     if changing_lock && committed {
                         this.apply_lock_settings(candidate.app_lock.clone(), window, cx);
-                        if let Some(Modal::Settings(form)) = &this.modal {
+                        if let Some(Modal::Settings(form)) = &this.main_ui.dialog.modal {
                             form.update(cx, |form, cx| {
                                 form.accept_lock_config(&candidate.app_lock, cx)
                             });
@@ -759,22 +811,22 @@ impl Workspace {
                                         error = Message::from_error(error)
                                     );
                                     this.last_save_error = Some(message.clone());
-                                    this.error = Some(message.clone());
+                                    this.notices.report(NoticeSource::Save, message.clone());
                                     message
                                 } else {
                                     Message::from_error(error)
                                 };
-                            this.modal_error = Some(message);
+                            this.main_ui.dialog.error = Some(message);
                             this.cleanup_credentials(cx);
                             if this.window_state.is_locked() {
                                 this.focus_lock_password(window, cx);
-                            } else if let Some(input) = this.modal_inputs(cx).first() {
+                            } else if let Some(input) = this.main_ui.dialog.inputs(cx).first() {
                                 input.read(cx).focus(window);
                             }
                         }
                     }
                     if let Some(error) = sync_error {
-                        this.error = Some(error);
+                        this.notices.report(NoticeSource::Sync, error);
                     }
                     // No automatic writes can supersede an uncertain form commit.
                     this.save_again = false;
@@ -825,7 +877,10 @@ fn apply_profile(config: &mut AppConfig, profile: Profile) {
 impl Workspace {
     pub(super) fn delete_profile(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self.config.uses_ssh_profile(id) {
-            self.error = Some(i18n_key::CONNECTIONS_SSH_ROUTE_IN_USE.into());
+            self.notices.report(
+                NoticeSource::Workspace,
+                i18n_key::CONNECTIONS_SSH_ROUTE_IN_USE.into(),
+            );
             cx.notify();
             return;
         }
@@ -860,7 +915,10 @@ impl Workspace {
                 let removed = match this.config.remove_profile(id) {
                     Ok(removed) => removed,
                     Err(error) => {
-                        this.error = Some(rustterm::i18n::Message::from_error(error));
+                        this.notices.report(
+                            NoticeSource::Workspace,
+                            rustterm::i18n::Message::from_error(error),
+                        );
                         cx.notify();
                         return;
                     }
@@ -868,8 +926,11 @@ impl Workspace {
                 if this.selected_library_profile() == Some(id) {
                     this.library_selection = None;
                 }
+                this.pane_profiles.refresh(&this.config.profiles);
+                this.regroup_tabs();
                 this.refresh_pve_links(cx);
                 this.pending_credential_writes.remove(&id);
+                this.notices.resolve(NoticeSource::Profile(id));
                 if answer == 2 {
                     this.credential_cleanup
                         .extend(removed.iter().flat_map(Profile::credential_references));
@@ -920,6 +981,45 @@ mod tests {
     use super::*;
     use rustterm::config::CredentialRef;
     use rustterm::config::{RedisConfig, SqlConfig, SshConfig};
+
+    #[gpui::test]
+    fn editing_a_target_excludes_its_old_session_from_the_same_disk_commit(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let mut profile = Profile::ssh(
+            "lab",
+            SshConfig {
+                host: "one.example.org".into(),
+                username: "user".into(),
+                ..Default::default()
+            },
+        );
+        let config = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| {
+            let pane = ws.focused;
+            ws.pane_profiles
+                .bind(pane, profile.clone(), &ws.config.profiles);
+            ws.persist_workspace(cx);
+            assert_eq!(ws.config.workspace.panes.len(), 1);
+            profile.name = "new name".into();
+            ws.edit_profile(Some(profile.clone()), ProfileKind::Ssh, window, cx);
+            assert_eq!(ws.edited_config(cx).unwrap().workspace.panes.len(), 1);
+            ws.dismiss_modal(cx);
+            let Connection::Ssh(ssh) = &mut profile.connection else {
+                panic!("expected SSH")
+            };
+            ssh.host = "two.example.org".into();
+            ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+            let candidate = ws.edited_config(cx).unwrap();
+            assert!(candidate.workspace.panes.is_empty());
+            assert_eq!(ws.config.workspace.panes.len(), 1);
+            assert!(ws.panes.contains_key(&pane));
+        });
+    }
 
     #[test]
     fn changing_gateway_identity_invalidates_only_dependent_credentials_and_trust() {

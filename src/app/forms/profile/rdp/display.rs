@@ -273,11 +273,10 @@ impl ProfileForm {
         let settings = &self.rdp.settings;
         let body = column()
             .child(self.tunnel_picker(cx))
-            .child(self.fields.selected_rows(ADVANCED))
-            .child(hint(i18n_key::RDP_LICENSE_CODE_PAGE_HELP));
+            .child(self.fields.selected_rows(NETWORK))
+            .child(hint(i18n_key::RDP_NETWORK_KEEPALIVE_HELP));
         #[cfg(feature = "rdp-enterprise")]
         let body = body
-            .child(hint(i18n_key::RDP_PRECONNECTION_HELP))
             .child(self.rdp_toggle(
                 "rdp-multiparty",
                 i18n_key::RDP_SHARING,
@@ -285,10 +284,11 @@ impl ProfileForm {
                 |s| s.session.multiparty = !s.session.multiparty,
                 cx,
             ))
-            .child(hint(i18n_key::RDP_GATEWAY_HELP))
+            .child(self.fields.selected_rows(&[i18n_key::RDP_GATEWAY]))
             .when(self.rdg_enabled(cx), |body| {
                 body.child(self.rdp_gateway_options(gateway_password, cx))
-            });
+            })
+            .child(self.rdp_disclosure(&navigation::ROUTING, cx));
         body
             .child(self.rdp_toggle(
                 "rdp-graphics-qoe",
@@ -306,7 +306,6 @@ impl ProfileForm {
                     cx,
                 ))
             })
-            .child(hint(i18n_key::RDP_NETWORK_KEEPALIVE_HELP))
             .child(self.rdp_toggle(
                 "rdp-prevent-idle",
                 i18n_key::RDP_PREVENT_IDLE,
@@ -315,6 +314,7 @@ impl ProfileForm {
                 cx,
             ))
             .child(hint(i18n_key::RDP_PREVENT_IDLE_HELP))
+            .child(self.rdp_disclosure(&navigation::LICENSING, cx))
             .child(hint(i18n_key::RDP_SERVER_CERTIFICATES_ARE_VERIFIED_AN_UNTRUSTED_CERTIFICATE_REQUIRES_YOUR))
             .when_some(certificate, |body, certificate| {
                 let (label, clear) = (i18n_key::RDP_TRUSTED_CERTIFICATE_SHA_256, i18n_key::RDP_CLEAR_CERTIFICATE_TRUST);

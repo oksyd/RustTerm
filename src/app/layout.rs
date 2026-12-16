@@ -146,16 +146,38 @@ impl PaneNode {
             }
         }
     }
-    pub fn leaves(&self) -> Vec<usize> {
-        match self {
-            Self::Leaf(id) => vec![*id],
-            Self::Split { first, second, .. } => {
-                let mut ids = first.leaves();
-                ids.extend(second.leaves());
-                ids
+    /// Visit panes in display order. A single-pane tab needs no heap allocation.
+    pub fn pane_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut next = Some(self);
+        let mut pending = Vec::new();
+        std::iter::from_fn(move || {
+            loop {
+                match next.take()? {
+                    Self::Leaf(id) => {
+                        next = pending.pop();
+                        return Some(*id);
+                    }
+                    Self::Split { first, second, .. } => {
+                        pending.push(second.as_ref());
+                        next = Some(first.as_ref());
+                    }
+                }
             }
-        }
+        })
     }
+
+    pub fn leaves(&self) -> Vec<usize> {
+        self.pane_ids().collect()
+    }
+
+    pub fn contains(&self, pane: usize) -> bool {
+        self.pane_ids().any(|id| id == pane)
+    }
+
+    pub fn is_split(&self) -> bool {
+        matches!(self, Self::Split { .. })
+    }
+
     pub fn split(
         &mut self,
         target: usize,

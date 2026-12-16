@@ -118,3 +118,33 @@ pub fn preferences_layout(
                 .child(scrollable(content, Some(scroll))),
         )
 }
+
+pub fn disclosure(
+    id: &'static str,
+    label: &'static str,
+    open: bool,
+    summary: Option<&'static str>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .tab_index(0)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_h(px(38.))
+        .border_b_1()
+        .border_color(rgb(colors().border))
+        .hover(|style| style.bg(rgb(colors().hover)))
+        .focus(|style| style.border_color(rgb(colors().accent)))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .when_some(summary, |row, text| {
+            row.child(div().text_color(rgb(colors().muted)).child(text))
+        })
+        .child(icon(if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        }))
+}

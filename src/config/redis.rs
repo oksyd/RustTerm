@@ -88,6 +88,18 @@ impl Default for RedisConfig {
 }
 
 impl RedisConfig {
+    pub fn same_auth_identity(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.tls == other.tls
+            && self.ssh_profile == other.ssh_profile
+            && self.topology == other.topology
+            && self.nodes == other.nodes
+            && self.sentinel_service == other.sentinel_service
+            && self.sentinel_username == other.sentinel_username
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.nodes.len() > 32 || (self.topology == RedisTopology::Cluster && self.database != 0)
         {

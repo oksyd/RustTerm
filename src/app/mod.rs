@@ -27,6 +27,7 @@ mod resource_view;
 mod startup_error;
 mod terminal_view;
 mod text_input;
+mod transfer;
 mod tunnel_panel;
 mod ui;
 mod updates;
@@ -34,7 +35,6 @@ mod updates;
 mod wayland_bitmap;
 mod window_controls;
 mod window_frame;
-#[cfg(windows)]
 mod window_placement;
 mod window_visibility;
 mod workspace;
@@ -295,8 +295,7 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
         restore,
         exit_update: exit_update.clone(),
     };
-    #[cfg(windows)]
-    let saved_window = rustterm::config::WindowPlacement::load(&paths.state);
+    let saved_window = config.workspace.main_placement().cloned();
     let logs = paths.logs();
     diagnostics::record(&logs, "application-start", 0);
     diagnostics::record(
@@ -330,7 +329,8 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
                 ),
                 cx,
             );
-            let result = cx.open_window(workspace_window_options(bounds), |window, cx| {
+            let options = window_placement::options(bounds, saved_window.as_ref(), cx);
+            let result = cx.open_window(options, |window, cx| {
                 #[cfg(windows)]
                 if let Some(placement) = saved_window {
                     window_placement::restore(placement, window, cx);

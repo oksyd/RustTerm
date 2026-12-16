@@ -130,3 +130,28 @@ pub(super) fn target(connection: &Connection) -> String {
             .to_owned(),
     }
 }
+
+/// Include useful account or database context, keeping endpoint formatting common to every view.
+pub(super) fn describe(connection: &Connection) -> String {
+    let kind = ConnectionKind::of(connection).label();
+    let address = target(connection);
+    match connection {
+        Connection::Ssh(c) if !c.username.is_empty() => {
+            format!("{kind} · {}@{address}", c.username)
+        }
+        Connection::Rdp(c) if !c.username.is_empty() => {
+            let username = match c.domain.as_deref().filter(|domain| !domain.is_empty()) {
+                Some(domain) => format!("{domain}\\{}", c.username),
+                None => c.username.clone(),
+            };
+            format!("{kind} · {username}@{address}")
+        }
+        Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c)
+            if !c.database.is_empty() =>
+        {
+            format!("{kind} · {address} / {}", c.database)
+        }
+        _ if address.is_empty() => kind.to_owned(),
+        _ => format!("{kind} · {address}"),
+    }
+}

@@ -1,6 +1,7 @@
+use crate::app::workspace::NoticeSource;
 mod history;
 use super::Workspace;
-use super::connection_kind::{ConnectionKind, target};
+use super::connection_kind::describe;
 use crate::app::forms::SettingsSection;
 use crate::app::pane::{Pane, PaneEvent, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
@@ -25,6 +26,7 @@ use std::rc::Rc;
 pub(super) enum PaletteScope {
     Commands,
     Connections,
+    Sessions(Uuid),
 }
 
 impl PaletteScope {
@@ -32,6 +34,7 @@ impl PaletteScope {
         match self {
             Self::Commands => i18n_key::WORKSPACE_SEARCH_CONNECTIONS_COMMANDS_AND_ACTIONS,
             Self::Connections => i18n_key::WORKSPACE_FILTER_BY_NAME_HOST_OR_GROUP,
+            Self::Sessions(_) => i18n_key::WORKSPACE_FILTER_SESSIONS,
         }
     }
 }
@@ -45,11 +48,11 @@ pub(super) fn is_reconnect_shortcut(key: &gpui::Keystroke) -> bool {
 }
 
 pub(super) struct Palette {
-    pub open: bool,
+    open: bool,
     scope: PaletteScope,
     query: Entity<TextInput>,
     quick_open: QuickOpenResults,
-    displayed_commands: Option<(String, Rc<[Item]>)>,
+    displayed_items: Option<(String, Rc<[Item]>)>,
     name: Entity<TextInput>,
     command: Entity<TextInput>,
     editing: Option<Option<Uuid>>,
@@ -58,6 +61,7 @@ pub(super) struct Palette {
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
+#[derive(Clone)]
 struct Item {
     label: SharedString,
     detail: SharedString,
@@ -95,6 +99,18 @@ impl QuickOpenResults {
     }
 }
 
+fn name_rank(name: &str, query: &str) -> u8 {
+    if name == query {
+        0
+    } else if name.starts_with(query) {
+        1
+    } else if name.contains(query) {
+        2
+    } else {
+        3
+    }
+}
+
 fn connection_items(config: &AppConfig, query: &str, scope: PaletteScope) -> Vec<Item> {
     let groups: HashMap<_, _> = Group::tree(&config.groups)
         .into_iter()
@@ -119,32 +135,15 @@ fn connection_items(config: &AppConfig, query: &str, scope: PaletteScope) -> Vec
         };
     let mut matches = Vec::new();
     for (index, profile) in config.profiles.iter().enumerate() {
-        let kind = ConnectionKind::of(&profile.connection).label();
-        let address = target(&profile.connection);
-        let mut detail = match &profile.connection {
-            Connection::Ssh(c) if !c.username.is_empty() => {
-                format!("{kind} · {}@{address}", c.username)
-            }
-            Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c)
-                if !c.database.is_empty() =>
-            {
-                format!("{kind} · {address} / {}", c.database)
-            }
-            _ => format!("{kind} · {address}"),
-        };
+        let mut detail = describe(&profile.connection);
         let group = profile.group.and_then(|id| groups.get(&id));
         if let Some((_, path)) = group {
             detail.push_str(" · ");
             detail.push_str(path);
         }
         let name = profile.name.to_lowercase();
-        let rank = if name == query {
-            0
-        } else if name.starts_with(&query) {
-            1
-        } else if name.contains(&query) {
-            2
-        } else {
+        let rank = name_rank(&name, &query);
+        if rank == 3 {
             let fields = detail.to_lowercase();
             if !words
                 .iter()
@@ -152,8 +151,7 @@ fn connection_items(config: &AppConfig, query: &str, scope: PaletteScope) -> Vec
             {
                 continue;
             }
-            3
-        };
+        }
         matches.push((
             (
                 rank,
@@ -186,6 +184,7 @@ fn connection_items(config: &AppConfig, query: &str, scope: PaletteScope) -> Vec
 #[derive(Clone)]
 enum Action {
     Connect { index: usize, id: Uuid },
+    Switch { profile: Uuid, pane: usize },
     QuickOpen,
     PasteSaved { run: Uuid, text: String },
     OpenHistory,
@@ -200,9 +199,36 @@ enum Action {
     AddCommand,
 }
 impl Palette {
+    fn display(&mut self, items: &Rc<[Item]>, cx: &App) {
+        let query = self.query.read(cx).value();
+        if let Some((previous_query, displayed)) = &self.displayed_items
+            && previous_query == query
+            && let Some(previous) = displayed.get(self.selected)
+            && let Some(index) =
+                items
+                    .iter()
+                    .position(|item| match (&previous.action, &item.action) {
+                        (Action::History(a), Action::History(b)) => a.same_execution(*b),
+                        (Action::Switch { pane: a, .. }, Action::Switch { pane: b, .. }) => a == b,
+                        (Action::Connect { id: a, .. }, Action::Connect { id: b, .. }) => a == b,
+                        _ => false,
+                    })
+            && index != self.selected
+        {
+            self.selected = index;
+            self.scroll.scroll_to_item(index);
+        }
+        self.selected = self.selected.min(items.len().saturating_sub(1));
+        self.displayed_items = Some((query.to_owned(), Rc::clone(items)));
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub(super) fn hide(&mut self) {
         self.open = false;
-        self.displayed_commands = None;
+        self.displayed_items = None;
         self.invalidate_connections();
     }
 
@@ -211,7 +237,7 @@ impl Palette {
     }
 
     fn is_composing(&self, cx: &App) -> bool {
-        self.open
+        self.is_open()
             && if self.editing.is_some() {
                 self.name.read(cx).is_composing() || self.command.read(cx).is_composing()
             } else {
@@ -219,7 +245,7 @@ impl Palette {
             }
     }
 
-    pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub fn new(host: gpui::AnyWindowHandle, cx: &mut Context<Workspace>) -> Self {
         let query = cx.new(|cx| {
             TextInput::new(
                 i18n_key::WORKSPACE_SEARCH_CONNECTIONS_COMMANDS_AND_ACTIONS,
@@ -234,36 +260,47 @@ impl Palette {
             input
         });
         let subscriptions = vec![
-            cx.subscribe_in(&query, window, |this, field, event, window, cx| {
-                if !this.palette.open || this.lock_screen.locked {
-                    return;
-                }
-                match event {
-                    InputEvent::Changed => {
-                        this.palette.selected = 0;
-                        this.palette.scroll.scroll_to_item(0);
-                        cx.notify();
+            Workspace::subscribe_hosted(
+                move |_| Some(host),
+                &query,
+                cx,
+                |this, field, event, window, cx| {
+                    if !this.ui_for(window).palette.is_open() || this.lock_screen.locked {
+                        return;
                     }
-                    InputEvent::Submit => this.run_palette_selection(window, cx),
-                    InputEvent::Rejected(message) => {
-                        field.update(cx, |input, cx| {
-                            input.set_validation_error((*message).into(), cx)
-                        });
+                    match event {
+                        InputEvent::Changed => {
+                            let panel = &mut this.ui_for_mut(window).palette;
+                            panel.selected = 0;
+                            panel.scroll.scroll_to_item(0);
+                            cx.notify();
+                        }
+                        InputEvent::Submit => this.run_palette_selection(window, cx),
+                        InputEvent::Rejected(message) => {
+                            field.update(cx, |input, cx| {
+                                input.set_validation_error((*message).into(), cx)
+                            });
+                        }
                     }
-                }
-            }),
-            cx.subscribe_in(&command, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.save_quick_command(window, cx);
-                }
-            }),
+                },
+            ),
+            Workspace::subscribe_hosted(
+                move |_| Some(host),
+                &command,
+                cx,
+                |this, _, event, window, cx| {
+                    if matches!(event, InputEvent::Submit) {
+                        this.save_quick_command(window, cx);
+                    }
+                },
+            ),
         ];
         Self {
             open: false,
             scope: PaletteScope::Commands,
             query,
             quick_open: QuickOpenResults::default(),
-            displayed_commands: None,
+            displayed_items: None,
             name,
             command,
             editing: None,
@@ -283,64 +320,76 @@ impl Workspace {
     ) {
         if self.lock_screen.locked
             || self.closing
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.authentication.read(cx).is_active()
             || self.window_state.prompts.is_busy()
         {
             return;
         }
-        let switching = self.palette.open;
+        let panel = &self.ui_for(window).palette;
+        let switching = panel.is_open();
         if switching {
-            if self.palette.scope == scope {
+            if panel.scope == scope {
                 self.close_palette(window, cx);
                 return;
             }
-            if self.palette.editing.is_some() {
+            if panel.editing.is_some() {
                 return;
             }
         }
-        self.palette.open = true;
-        self.palette.displayed_commands = None;
-        self.palette.invalidate_connections();
-        self.palette.scope = scope;
-        self.palette.editing = None;
-        self.palette.query.update(cx, |input, cx| {
+        self.remember_popup_focus(window, cx);
+        let ui = self.ui_for_mut(window);
+        ui.menu.open = None;
+        let panel = &mut ui.palette;
+        panel.open = true;
+        panel.displayed_items = None;
+        panel.invalidate_connections();
+        panel.scope = scope;
+        panel.editing = None;
+        panel.query.update(cx, |input, cx| {
             input.set_placeholder(scope.placeholder(), cx);
             if !switching {
                 input.clear(cx);
             }
         });
-        self.palette.selected = 0;
-        self.palette.scroll.scroll_to_item(0);
-        self.menu = None;
-        self.palette.query.read(cx).focus(window);
+        panel.selected = 0;
+        panel.scroll.scroll_to_item(0);
+        panel.query.read(cx).focus(window);
         cx.notify();
     }
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette.hide();
-        self.palette.editing = None;
-        self.palette.command.update(cx, |input, cx| input.clear(cx));
-        self.restore_focus(window, cx);
+        let panel = &mut self.ui_for_mut(window).palette;
+        panel.hide();
+        panel.editing = None;
+        panel.command.update(cx, |input, cx| input.clear(cx));
+        self.restore_popup_focus(window, cx);
         cx.notify();
     }
     pub(super) fn focus_palette(&self, window: &mut Window, cx: &App) {
-        if self.palette.editing.is_some() {
-            self.palette.name.read(cx).focus(window);
+        let panel = &self.ui_for(window).palette;
+        if panel.editing.is_some() {
+            panel.name.read(cx).focus(window);
         } else {
-            self.palette.query.read(cx).focus(window);
+            panel.query.read(cx).focus(window);
         }
     }
+    fn open_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.in_workspace_window(self.main_window, window, cx, |ws, window, cx| {
+            ws.open_settings(SettingsSection::General, window, cx)
+        });
+    }
+
     pub(super) fn workspace_shortcuts(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.lock_screen.locked && self.rdp_captures_keyboard(cx) {
+        if !self.lock_screen.locked && self.rdp_captures_keyboard(window, cx) {
             self.note_activity();
             return;
         }
-        if let Some(super::Modal::Settings(form)) = &self.modal
+        if let Some(super::Modal::Settings(form)) = &self.main_ui.dialog.modal
             && !self.lock_screen.locked
             && !self.modal_saving
             && !self.window_state.prompts.is_busy()
@@ -362,6 +411,44 @@ impl Workspace {
             }
             return;
         }
+        self.session_shortcuts(event, window, cx);
+    }
+
+    pub(super) fn navigate_session(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        if !modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || self.modal_in(window).is_some()
+            || self.window_state.prompts.is_busy()
+            || self.input_composing(window, cx)
+            || self.ui_for(window).palette.is_open()
+        {
+            return false;
+        }
+        match event.keystroke.key.as_str() {
+            "tab" => self.switch_tab(modifiers.shift, window, cx),
+            "j" if modifiers.shift => self.pane_event(&PaneEvent::NextPane, window, cx),
+            "enter" if modifiers.shift => self.pane_event(&PaneEvent::Zoom, window, cx),
+            _ => return false,
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        true
+    }
+
+    pub(super) fn session_shortcuts(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ui = self.ui_for(window);
         let modifiers = event.keystroke.modifiers;
         if event.keystroke.key == ","
             && modifiers.control
@@ -369,34 +456,44 @@ impl Workspace {
             && !modifiers.alt
             && !modifiers.platform
         {
-            self.open_settings(SettingsSection::General, window, cx);
+            self.open_general_settings(window, cx);
             window.prevent_default();
             cx.stop_propagation();
         } else if let Some(action) = self.config.settings.shortcuts.action(&event.keystroke)
-            && self.modal.is_none()
+            && self.modal_in(window).is_none()
             && !self.window_state.prompts.is_busy()
             && !self.input_composing(window, cx)
-            && !self.palette.is_composing(cx)
+            && !(ui.palette.is_open() && ui.palette.is_composing(cx))
         {
             use super::menus::MenuAction;
             let command = match action {
                 ShortcutAction::QuickOpen => MenuAction::QuickOpen,
                 ShortcutAction::Palette => MenuAction::Palette,
-                ShortcutAction::Sidebar if !self.palette.open && self.menu.is_none() => {
+                ShortcutAction::Sidebar
+                    if window.window_handle() == self.main_window
+                        && !ui.palette.is_open()
+                        && ui.menu.open.is_none() =>
+                {
                     MenuAction::Sidebar
                 }
-                ShortcutAction::Search if !self.palette.open && self.menu.is_none() => {
-                    let Some(pane) = self.panes.get(&self.focused) else {
+                ShortcutAction::Search if !ui.palette.is_open() && ui.menu.open.is_none() => {
+                    let Some(pane) = self.panes.get(&self.window_focus(window)) else {
                         return;
                     };
                     // The terminal handles search after its paste, menu and IME checks.
-                    if matches!(pane, Pane::Terminal(_) | Pane::Rdp(_))
+                    if matches!(pane, Pane::Terminal(_))
+                        || !pane.can_search()
                         || !pane.focus_handle(cx).contains_focused(window, cx)
-                        || !self.action_enabled(MenuAction::Search, cx)
+                        || self.window_dock(window).overlay
                     {
                         return;
                     }
-                    MenuAction::Search
+                    if !event.is_held {
+                        pane.open_search(window, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
                 }
                 _ => return,
             };
@@ -406,10 +503,10 @@ impl Workspace {
             window.prevent_default();
             cx.stop_propagation();
         } else if is_reconnect_shortcut(&event.keystroke)
-            && !self.palette.open
-            && self.modal.is_none()
-            && !self.utility_overlay
-            && let Some(Pane::Terminal(view)) = self.panes.get(&self.focused)
+            && !ui.palette.is_open()
+            && self.modal_in(window).is_none()
+            && !self.window_dock(window).overlay
+            && let Some(Pane::Terminal(view)) = self.panes.get(&self.window_focus(window))
         {
             // Capture before terminal input so the application shortcut never
             // degrades into Ctrl+R in the remote shell, even while connected.
@@ -422,23 +519,131 @@ impl Workspace {
                 && !self.window_state.prompts.is_blocked()
                 && view.update(cx, |view, cx| view.reconnect_ended(None, window, cx))
             {
-                self.menu = None;
+                self.ui_for_mut(window).menu.open = None;
                 cx.notify();
             }
             window.prevent_default();
             cx.stop_propagation();
-        } else if self.palette.open && !self.palette.focus.contains_focused(window, cx) {
+        } else if ui.palette.is_open() && !ui.palette.focus.contains_focused(window, cx) {
             self.focus_palette(window, cx);
             window.prevent_default();
             cx.stop_propagation();
         }
     }
-    fn palette_items(&mut self, cx: &App) -> Rc<[Item]> {
-        let query = self.palette.query.read(cx).value();
-        if self.palette.scope == PaletteScope::Connections {
-            let items = self.palette.quick_open.items(&self.config, query);
-            self.palette.selected = self.palette.selected.min(items.len().saturating_sub(1));
-            return items;
+    pub(super) fn choose_open_session(
+        &mut self,
+        profile: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lock_screen.locked
+            || self.closing
+            || self.modal_in(window).is_some()
+            || self.window_state.prompts.is_busy()
+            || self.authentication.read(cx).is_active()
+            || self.input_composing(window, cx)
+        {
+            return;
+        }
+        let mut matches = self.picker_sessions(Some(profile));
+        let Some((_, first, _, _)) = matches.next() else {
+            return;
+        };
+        let multiple = matches.next().is_some();
+        drop(matches);
+        self.sidebar_overlay_requested = false;
+        self.clear_library_search(cx);
+        self.release_rdp_control(cx);
+        if multiple {
+            self.toggle_palette(PaletteScope::Sessions(profile), window, cx);
+        } else {
+            self.focus_pane(first, window, cx);
+        }
+    }
+
+    fn picker_sessions(
+        &self,
+        profile: Option<Uuid>,
+    ) -> impl Iterator<Item = (gpui::WindowId, usize, &rustterm::config::Profile, &Pane)> {
+        self.open_sessions()
+            .filter(move |(_, pane, opened, _)| match profile {
+                Some(id) => opened.id == id && !self.pane_profiles.previous_target(*pane),
+                None => matches!(opened.connection, Connection::Ssh(_)),
+            })
+    }
+
+    fn session_items(&self, profile: Option<Uuid>, query: &str, cx: &App) -> Vec<Item> {
+        let query = query.trim().to_lowercase();
+        self.picker_sessions(profile)
+            .filter_map(|(host, pane, opened, view)| {
+                let name = self.session_names.name(pane, &opened.name);
+                let location = tr(if host == self.main_window.window_id() {
+                    i18n_key::WORKSPACE_MAIN_WINDOW
+                } else {
+                    i18n_key::WORKSPACE_DETACHED_WINDOW
+                });
+                let mut detail = format!(
+                    "{} · {} · {}",
+                    view.status_text(cx),
+                    describe(&opened.connection),
+                    location
+                );
+                if profile.is_none() && self.pane_profiles.previous_target(pane) {
+                    detail.push_str(" · ");
+                    detail.push_str(tr(i18n_key::WORKSPACE_PREVIOUS_TARGET));
+                }
+                if !query.is_empty() {
+                    let text = format!("{name} {detail}").to_lowercase();
+                    if !query.split_whitespace().all(|word| text.contains(word)) {
+                        return None;
+                    }
+                }
+                Some(Item {
+                    label: name.into(),
+                    detail: detail.into(),
+                    action: Action::Switch {
+                        profile: opened.id,
+                        pane,
+                    },
+                })
+            })
+            .take(128)
+            .collect()
+    }
+
+    fn palette_items(&mut self, window: &Window, cx: &App) -> Rc<[Item]> {
+        let panel = &self.ui_for(window).palette;
+        let query = panel.query.read(cx).value();
+        let candidates = match panel.scope {
+            PaletteScope::Connections => {
+                let saved = self
+                    .detached
+                    .get_mut(&window.window_handle().window_id())
+                    .map_or(&mut self.main_ui, |host| &mut host.ui)
+                    .palette
+                    .quick_open
+                    .items(&self.config, query);
+                if query.trim().is_empty() {
+                    return saved;
+                }
+                let sessions = self.session_items(None, query, cx);
+                if sessions.is_empty() {
+                    return saved;
+                }
+                Some(saved.iter().cloned().chain(sessions).collect::<Vec<_>>())
+            }
+            PaletteScope::Sessions(id) => Some(self.session_items(Some(id), query, cx)),
+            PaletteScope::Commands => None,
+        };
+        if let Some(mut items) = candidates {
+            // Session names outrank matches in addresses (":2" also occurs in ":22").
+            // Stable ties keep the saved connection first so Enter can open a new SSH tab.
+            let query = query.trim().to_lowercase();
+            if !query.is_empty() {
+                items.sort_by_cached_key(|item| name_rank(&item.label.to_lowercase(), &query));
+            }
+            items.truncate(128);
+            return items.into();
         }
         let connections = connection_items(&self.config, query, PaletteScope::Commands);
         let query = query.trim().to_lowercase();
@@ -464,7 +669,7 @@ impl Workspace {
             (i18n_key::WORKSPACE_COMMAND_HISTORY, "", Action::OpenHistory),
             (i18n_key::SFTP_FILE_MANAGER_DIALOG, "", Action::Files),
             (
-                match self.panes.get(&self.focused) {
+                match self.panes.get(&self.window_focus(window)) {
                     Some(Pane::Terminal(terminal)) => terminal.read(cx).sftp_follow().toggle_hint(),
                     _ => i18n_key::WORKSPACE_FOLLOW_TERMINAL_DIRECTORY_IN_SFTP,
                 },
@@ -490,7 +695,7 @@ impl Workspace {
             action,
         })
         .collect::<Vec<_>>();
-        let terminal_run = match self.panes.get(&self.focused) {
+        let terminal_run = match self.panes.get(&self.window_focus(window)) {
             Some(Pane::Terminal(terminal)) => terminal.read(cx).history_run(),
             _ => None,
         };
@@ -521,13 +726,13 @@ impl Workspace {
         }
         let actions = items
             .into_iter()
-            .filter(|item| self.palette_action_available(&item.action, cx))
+            .filter(|item| self.palette_action_available(&item.action, window, cx))
             .filter(|item| {
                 format!("{} {}", item.label, item.detail)
                     .to_lowercase()
                     .contains(&query)
             });
-        let history = match self.panes.get(&self.focused) {
+        let history = match self.panes.get(&self.window_focus(window)) {
             Some(Pane::Terminal(view))
                 if !query.is_empty()
                     && let Some(run) = terminal_run =>
@@ -538,7 +743,8 @@ impl Workspace {
                         run,
                         &terminal.command_records(),
                         &query,
-                        !self.utility_overlay && terminal.can_insert_history_command(run),
+                        !self.window_dock(window).overlay
+                            && terminal.can_insert_history_command(run),
                     )
                 } else {
                     Vec::new()
@@ -553,25 +759,34 @@ impl Workspace {
             .collect()
     }
 
-    fn palette_action_available(&self, action: &Action, cx: &App) -> bool {
+    fn palette_action_available(&self, action: &Action, window: &Window, cx: &App) -> bool {
         match action {
+            Action::Switch { profile, pane } => {
+                self.panes.contains_key(pane)
+                    && self
+                        .pane_profiles
+                        .get(pane)
+                        .is_some_and(|opened| opened.id == *profile)
+            }
             Action::Files
             | Action::SyncFiles
             | Action::Forwards
             | Action::PasteSaved { .. }
             | Action::OpenHistory => {
-                let Some(Pane::Terminal(terminal)) = self.panes.get(&self.focused) else {
+                let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window))
+                else {
                     return false;
                 };
                 let terminal = terminal.read(cx);
                 match action {
                     Action::Files => {
-                        self.files.contains_key(&self.focused) || terminal.sftp_client().is_some()
+                        self.files.contains_key(&self.window_focus(window))
+                            || terminal.sftp_client().is_some()
                     }
                     Action::SyncFiles => terminal.sftp_follow().next_choice().is_ok(),
                     Action::Forwards => terminal.forwarding().is_some(),
                     Action::PasteSaved { run, .. } => {
-                        !self.utility_overlay
+                        !self.window_dock(window).overlay
                             && terminal.history_actions_allowed(cx)
                             && terminal.can_insert_history_command(*run)
                     }
@@ -583,27 +798,29 @@ impl Workspace {
         }
     }
     fn run_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.palette.open
-            || self.palette.editing.is_some()
+        let panel = &self.ui_for(window).palette;
+        if !panel.is_open()
+            || panel.editing.is_some()
             || self.lock_screen.locked
-            || self.palette.query.read(cx).is_composing()
+            || panel.query.read(cx).is_composing()
         {
             return;
         }
-        let items = self.palette_navigation_items(cx);
-        let Some(item) = items.get(self.palette.selected) else {
+        let items = self.palette_navigation_items(window, cx);
+        let Some(item) = items.get(self.ui_for(window).palette.selected) else {
             return;
         };
         self.run_palette_action(item.action.clone(), window, cx);
     }
 
-    fn palette_navigation_items(&mut self, cx: &App) -> Rc<[Item]> {
-        if let Some((query, displayed)) = &self.palette.displayed_commands
-            && query == self.palette.query.read(cx).value()
+    fn palette_navigation_items(&mut self, window: &Window, cx: &App) -> Rc<[Item]> {
+        let panel = &self.ui_for(window).palette;
+        if let Some((query, displayed)) = &panel.displayed_items
+            && query == panel.query.read(cx).value()
         {
             return Rc::clone(displayed);
         }
-        self.palette_items(cx)
+        self.palette_items(window, cx)
     }
     fn edit_quick_command(
         &mut self,
@@ -622,35 +839,36 @@ impl Workspace {
             .map_or("", |command| command.name.as_str())
             .to_owned();
         let text = existing.map_or(text, |command| command.command.clone());
-        self.palette.editing = Some(id);
-        self.palette
-            .name
-            .update(cx, |input, cx| input.set_value(name, cx));
-        self.palette
+        let panel = &mut self.ui_for_mut(window).palette;
+        panel.editing = Some(id);
+        panel.name.update(cx, |input, cx| input.set_value(name, cx));
+        panel
             .command
             .update(cx, |input, cx| input.set_value(text, cx));
-        self.palette.name.read(cx).focus(window);
+        panel.name.read(cx).focus(window);
         cx.notify();
     }
     fn save_quick_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.palette.open
+        let panel = &self.ui_for(window).palette;
+        if !panel.is_open()
+            || self.modal_saving
             || self.lock_screen.locked
-            || self.palette.command.read(cx).is_composing()
-            || self.palette.name.read(cx).is_composing()
+            || panel.command.read(cx).is_composing()
+            || panel.name.read(cx).is_composing()
         {
             return;
         }
-        let Some(editing) = self.palette.editing else {
+        let Some(editing) = panel.editing else {
             return;
         };
-        let name = self.palette.name.read(cx).value().trim().to_owned();
-        let command = self.palette.command.read(cx).value().to_owned();
+        let name = panel.name.read(cx).value().trim().to_owned();
+        let command = panel.command.read(cx).value().to_owned();
         let invalid_name = name.is_empty() || name.len() > 256;
         if invalid_name || command.is_empty() {
             let field = if invalid_name {
-                &self.palette.name
+                &panel.name
             } else {
-                &self.palette.command
+                &panel.command
             };
             field.update(cx, |input, cx| {
                 input.set_validation_error(
@@ -673,7 +891,7 @@ impl Workspace {
             }
         } else {
             if candidate.quick_commands.len() >= 256 {
-                self.palette.name.update(cx, |input, cx| {
+                panel.name.update(cx, |input, cx| {
                     input.set_validation_error(
                         i18n_key::WORKSPACE_TOO_MANY_SAVED_COMMANDS.into(),
                         cx,
@@ -688,7 +906,7 @@ impl Workspace {
             });
         }
         if let Err(error) = candidate.validate() {
-            self.palette.command.update(cx, |input, cx| {
+            panel.command.update(cx, |input, cx| {
                 input.set_validation_error(Message::from_error(error), cx);
             });
             return;
@@ -698,12 +916,18 @@ impl Workspace {
         self.close_palette(window, cx);
     }
     fn run_palette_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lock_screen.locked || !self.palette_action_available(&action, cx) {
+        if !self.ui_for(window).palette.is_open()
+            || self.lock_screen.locked
+            || !self.palette_action_available(&action, window, cx)
+        {
             return;
         }
         match action {
             Action::QuickOpen => {
-                self.palette.query.update(cx, |input, cx| input.clear(cx));
+                self.ui_for(window)
+                    .palette
+                    .query
+                    .update(cx, |input, cx| input.clear(cx));
                 self.toggle_palette(PaletteScope::Connections, window, cx);
                 return;
             }
@@ -722,6 +946,7 @@ impl Workspace {
             _ => self.close_palette(window, cx),
         }
         match action {
+            Action::Switch { pane, .. } => self.focus_pane(pane, window, cx),
             Action::Connect { id, .. } => {
                 if let Some(profile) = self
                     .config
@@ -734,7 +959,7 @@ impl Workspace {
                 }
             }
             Action::PasteSaved { run, text } => {
-                if let Some(Pane::Terminal(terminal)) = self.panes.get(&self.focused) {
+                if let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window)) {
                     terminal.update(cx, |terminal, cx| {
                         if terminal.can_insert_history_command(run) {
                             terminal.send_text(&text, window, cx);
@@ -747,19 +972,21 @@ impl Workspace {
             Action::Files => self.open_session_tool(SessionTool::Files, window, cx),
             Action::SyncFiles => self.follow_terminal_directory(window, cx),
             Action::Forwards => self.open_tunnels(window, cx),
-            Action::Lock => self.lock_workspace(window, cx),
-            Action::Settings => self.open_settings(SettingsSection::General, window, cx),
+            Action::Lock => {
+                self.in_workspace_window(self.main_window, window, cx, Self::lock_workspace)
+            }
+            Action::Settings => self.open_general_settings(window, cx),
             _ => {}
         }
         cx.notify();
     }
     pub(super) fn open_tunnels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lock_screen.locked || self.modal.is_some() {
+        if self.lock_screen.locked || self.modal_in(window).is_some() {
             return;
         }
         if self
             .pane_profiles
-            .get(&self.focused)
+            .get(&self.window_focus(window))
             .is_some_and(|profile| {
                 matches!(profile.connection, rustterm::config::Connection::Ssh(_))
             })
@@ -775,25 +1002,28 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.lock_screen.locked
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.window_state.prompts.is_busy()
             || self.input_composing(window, cx)
         {
             return;
         }
-        let Some(Pane::Terminal(terminal)) = self.panes.get(&self.focused) else {
+        let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window)) else {
             return;
         };
         let enable = match terminal.read(cx).sftp_follow().next_choice() {
             Ok(enable) => enable,
             Err(reason) => {
-                self.error = Some(reason.into());
+                self.notices.report(
+                    NoticeSource::Session(self.window_focus(window)),
+                    reason.into(),
+                );
                 cx.notify();
                 return;
             }
         };
         terminal.update(cx, |terminal, _| terminal.set_sftp_follow(enable));
-        if enable && self.active_files().is_none() {
+        if enable && self.active_files(window).is_none() {
             self.open_session_tool(SessionTool::Files, window, cx);
         }
         cx.notify();
@@ -803,7 +1033,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.palette.focus.contains_focused(window, cx) {
+        let panel = &self.ui_for(window).palette;
+        if !panel.focus.contains_focused(window, cx) {
             self.focus_palette(window, cx);
         }
         let mut card = div()
@@ -819,11 +1050,12 @@ impl Workspace {
             .border_1()
             .border_color(rgb(ui::colors().border))
             .rounded_lg();
-        if let Some(editing) = self.palette.editing {
+        if let Some(editing) = panel.editing {
+            let busy = self.modal_saving.then_some(i18n_key::WORKSPACE_SAVING);
             card = card
                 .child(tr(i18n_key::WORKSPACE_SAVED_COMMAND))
-                .child(self.palette.name.clone())
-                .child(div().h(px(150.)).child(self.palette.command.clone()))
+                .child(panel.name.clone())
+                .child(div().h(px(150.)).child(panel.command.clone()))
                 .child(
                     div()
                         .flex()
@@ -831,14 +1063,18 @@ impl Workspace {
                         .justify_end()
                         .when_some(editing, |row, id| {
                             row.child(
-                                ui::text_button(
+                                ui::text_button_with_reason(
                                     "delete-saved-command",
                                     i18n_key::COMMON_DELETE,
                                     ui::ButtonStyle::Danger,
+                                    busy,
                                 )
                                 .tab_index(0)
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
+                                        if this.modal_saving {
+                                            return;
+                                        }
                                         this.config
                                             .quick_commands
                                             .retain(|command| command.id != id);
@@ -860,10 +1096,11 @@ impl Workspace {
                             ),
                         )
                         .child(
-                            ui::text_button(
+                            ui::text_button_with_reason(
                                 "save-command",
                                 i18n_key::COMMON_SAVE,
                                 ui::ButtonStyle::Primary,
+                                busy,
                             )
                             .tab_index(0)
                             .on_click(cx.listener(
@@ -872,63 +1109,54 @@ impl Workspace {
                         ),
                 );
         } else {
-            let items = self.palette_items(cx);
-            if self.palette.scope == PaletteScope::Commands {
-                let query = self.palette.query.read(cx).value();
-                if let Some((previous_query, displayed)) = &self.palette.displayed_commands
-                    && previous_query == query
-                    && let Some(previous) = displayed
-                        .get(self.palette.selected)
-                        .and_then(Item::history_record)
-                    && let Some(index) = items.iter().position(|item| {
-                        item.history_record()
-                            .is_some_and(|record| previous.same_execution(record))
-                    })
-                    && index != self.palette.selected
-                {
-                    self.palette.selected = index;
-                    self.palette.scroll.scroll_to_item(index);
-                }
-                self.palette.selected = self.palette.selected.min(items.len().saturating_sub(1));
-                self.palette.displayed_commands = Some((query.to_owned(), Rc::clone(&items)));
-            }
-            let selected_hint = items.get(self.palette.selected).and_then(|item| {
+            let items = self.palette_items(window, cx);
+            self.ui_for_mut(window).palette.display(&items, cx);
+            let panel = &self.ui_for(window).palette;
+            let selected_hint = items.get(panel.selected).and_then(|item| {
                 if let (PaletteScope::Connections, Action::Connect { index, id }) =
-                    (self.palette.scope, &item.action)
+                    (panel.scope, &item.action)
                 {
                     let profile = self
                         .config
                         .profiles
                         .get(*index)
                         .filter(|profile| profile.id == *id)?;
-                    self.profile_open_action(profile, cx)
+                    self.profile_open_action(profile, window, cx)
                         .hint(&profile.connection)
+                } else if matches!(item.action, Action::Switch { .. }) {
+                    Some(tr(i18n_key::WORKSPACE_QUICK_OPEN_SWITCH_SESSION).to_owned())
                 } else {
                     item.history_record()
                         .map(|record| tr(record.hint()).to_owned())
                 }
             });
-            let empty_connections =
-                self.palette.scope == PaletteScope::Connections && items.is_empty();
+            let sessions_only = matches!(panel.scope, PaletteScope::Sessions(_));
+            let empty_connections = panel.scope != PaletteScope::Commands && items.is_empty();
             let query = div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .when(self.palette.scope == PaletteScope::Connections, |row| {
+                .when(panel.scope == PaletteScope::Connections, |row| {
                     row.child(ui::icon(ui::Icon::Connections))
                         .child(tr(i18n_key::WORKSPACE_CONNECTIONS))
                 })
-                .child(div().flex_1().min_w_0().child(self.palette.query.clone()));
+                .when(sessions_only, |row| {
+                    row.child(ui::icon(ui::Icon::Terminal))
+                        .child(tr(i18n_key::WORKSPACE_OPEN_SESSIONS))
+                })
+                .child(div().flex_1().min_w_0().child(panel.query.clone()));
             card = card.child(query).child(
                 div()
                     .id("palette-results")
                     .max_h(px(420.))
                     .overflow_y_scroll()
                     .map(ui::preserve_scroll_axes)
-                    .track_scroll(&self.palette.scroll)
+                    .track_scroll(&panel.scroll)
                     .when(empty_connections, |list| list.child(
                         div().p_3().text_color(rgb(ui::colors().muted)).child(tr(
-                            if self.config.profiles.is_empty() {
+                            if sessions_only {
+                                i18n_key::WORKSPACE_NO_MATCHING_SESSIONS
+                            } else if self.config.profiles.is_empty() {
                                 i18n_key::WORKSPACE_NO_SAVED_CONNECTIONS_YET_CHOOSE_NEW_CONNECTION_TO_ADD_ONE
                             } else {
                                 i18n_key::WORKSPACE_NO_MATCHING_CONNECTION_PROFILES
@@ -937,12 +1165,13 @@ impl Workspace {
                     ))
                     .children(items.iter().enumerate().map(|(index, item)| {
                         let rows = Rc::clone(&items);
-                        let selected = index == self.palette.selected;
+                        let selected = index == panel.selected;
                         let history = item.history_record();
                         let description = div()
                             .flex()
                             .items_center()
                             .gap_3()
+                            .when(matches!(item.action, Action::Switch { .. }), |row| row.child(ui::icon(ui::Icon::Terminal).size(px(13.))))
                             .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
                             .child(
                                 div()
@@ -963,12 +1192,12 @@ impl Workspace {
                             .px_3()
                             .py_2()
                             .cursor_pointer()
-                            .when(index == self.palette.selected, |row| {
+                            .when(selected, |row| {
                                 row.bg(rgb(ui::colors().selected))
                             })
                             .hover(|row| row.bg(rgb(ui::colors().hover)))
                             .child(description)
-                            .when(index == self.palette.selected, |row| {
+                            .when(selected, |row| {
                                 row.children(selected_hint.as_ref().map(|hint| {
                                     div()
                                         .mt_1()
@@ -979,17 +1208,17 @@ impl Workspace {
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(item) = rows.get(index) {
-                                    this.palette.selected = index;
+                                    this.ui_for_mut(window).palette.selected = index;
                                     this.run_palette_action(item.action.clone(), window, cx);
                                     cx.notify();
                                 }
                             }))
                     }))
-                    .map(|content| ui::scrollable(content, Some(self.palette.scroll.clone()))),
+                    .map(|content| ui::scrollable(content, Some(panel.scroll.clone()))),
             );
         }
         div()
-            .track_focus(&self.palette.focus)
+            .track_focus(&self.ui_for(window).palette.focus)
             .absolute()
             .inset_0()
             .occlude()
@@ -1001,7 +1230,7 @@ impl Workspace {
             .map(|backdrop| WindowFrame::new(window).rounded(backdrop))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.palette.is_composing(cx) {
+                if this.ui_for(window).palette.is_composing(cx) {
                     return;
                 }
                 if event.keystroke.key == "escape" {
@@ -1016,24 +1245,30 @@ impl Workspace {
                     } else {
                         window.focus_next();
                     }
-                    if !this.palette.focus.contains_focused(window, cx) {
+                    if !this
+                        .ui_for(window)
+                        .palette
+                        .focus
+                        .contains_focused(window, cx)
+                    {
                         this.focus_palette(window, cx);
                     }
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
                 }
-                if this.palette.editing.is_none()
+                if this.ui_for(window).palette.editing.is_none()
                     && matches!(event.keystroke.key.as_str(), "up" | "down")
                 {
-                    let count = this.palette_navigation_items(cx).len().max(1);
-                    this.palette.selected = if event.keystroke.key == "up" {
-                        (this.palette.selected + count - 1) % count
+                    let count = this.palette_navigation_items(window, cx).len().max(1);
+                    let panel = &mut this.ui_for_mut(window).palette;
+                    panel.selected = if event.keystroke.key == "up" {
+                        (panel.selected + count - 1) % count
                     } else {
-                        (this.palette.selected + 1) % count
+                        (panel.selected + 1) % count
                     };
-                    this.palette.scroll.scroll_to_item(this.palette.selected);
-                    this.palette.query.read(cx).focus(window);
+                    panel.scroll.scroll_to_item(panel.selected);
+                    panel.query.read(cx).focus(window);
                     cx.notify();
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1051,6 +1286,285 @@ mod shortcut_tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn cancelling_quick_open_keeps_typing_in_the_connection_filter(app: &mut gpui::TestAppContext) {
+        let mut config = AppConfig::default();
+        config.settings.sidebar_visible = true;
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        cx.simulate_resize(gpui::size(px(1320.), px(820.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.sidebar_visible);
+            ws.session_filter.read(cx).focus(window);
+        });
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(owner.read(cx).main_ui.palette.is_open()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(!ws.ui_for(window).palette.is_open());
+            assert!(gpui::Focusable::focus_handle(&ws.session_filter, cx).is_focused(window));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn quick_open_queries_and_dismissal_are_local_to_each_window(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, AppConfig::default());
+        let handle = owner.update_in(cx, |ws, window, cx| {
+            let first = ws.focused;
+            ws.open_profile(
+                rustterm::config::Profile::local("second", Default::default()),
+                None,
+                window,
+                cx,
+            );
+            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+            ws.ui_for(window)
+                .palette
+                .query
+                .update(cx, |input, cx| input.set_value("reports", cx));
+            ws.pane_window(first).unwrap()
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        other.update(|window, _| window.activate_window());
+        other.simulate_keystrokes("ctrl-shift-space");
+        other.run_until_parked();
+        other.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(ws.ui_for(window).palette.is_open());
+            assert!(ws.ui_for(window).palette.query.read(cx).value().is_empty());
+        });
+        other.simulate_keystrokes("escape");
+        other.run_until_parked();
+        cx.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(ws.ui_for(window).palette.is_open());
+            assert_eq!(ws.ui_for(window).palette.query.read(cx).value(), "reports");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn edited_target_keeps_old_sessions_searchable_but_out_of_the_saved_connection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::{Connection, LocalConfig, Profile, SshConfig};
+        let mut profile = Profile::ssh(
+            "node",
+            SshConfig {
+                host: "previous.example.org".into(),
+                ..Default::default()
+            },
+        );
+        let config = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| {
+            let old = ws.focused;
+            ws.pane_profiles
+                .bind(old, profile.clone(), &ws.config.profiles);
+            let Connection::Ssh(ssh) = &mut profile.connection else {
+                panic!("expected SSH")
+            };
+            ssh.host = "current.example.org".into();
+            let mut config = ws.config.clone();
+            config.profiles[0] = profile.clone();
+            ws.adopt_committed_config(config, true, cx);
+            ws.open_profile(
+                Profile::local("current", LocalConfig::default()),
+                None,
+                window,
+                cx,
+            );
+            let current = ws.focused;
+            ws.pane_profiles
+                .bind(current, profile.clone(), &ws.config.profiles);
+            ws.focus_pane(old, window, cx);
+            assert_eq!(
+                ws.tab_groups().len(),
+                2,
+                "different destinations must not fold into one group"
+            );
+            let all = ws.session_items(None, "previous.example.org", cx);
+            assert_eq!(all.len(), 1);
+            assert!(matches!(all[0].action, Action::Switch { pane, .. } if pane == old));
+            let saved = ws.session_items(Some(profile.id), "", cx);
+            assert_eq!(saved.len(), 1);
+            assert!(matches!(saved[0].action, Action::Switch { pane, .. } if pane == current));
+            ws.choose_open_session(profile.id, window, cx);
+            assert_eq!(ws.focused, current);
+            assert!(!ws.ui_for(window).palette.is_open());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn quick_open_locates_an_existing_numbered_session_in_another_window(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::{LocalConfig, Profile, SshConfig};
+        let profile = Profile::ssh(
+            "example",
+            SshConfig {
+                host: "2001:db8::8".into(),
+                username: "deploy".into(),
+                ..Default::default()
+            },
+        );
+        let config = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let (host, second) = owner.update_in(cx, |ws, window, cx| {
+            let first = ws.focused;
+            let local = || {
+                Profile::local(
+                    "local",
+                    LocalConfig {
+                        shell: "/bin/true".into(),
+                        ..Default::default()
+                    },
+                )
+            };
+            ws.open_profile(local(), None, window, cx);
+            let second = ws.focused;
+            for id in [first, second] {
+                ws.pane_profiles
+                    .bind(id, profile.clone(), &ws.config.profiles);
+                ws.session_names.assign(id, &profile, None);
+            }
+            ws.move_dragged_tab(ws.tabs[ws.active].id, None, None, window, cx);
+            let host = ws.tab_host_for_pane(second).unwrap();
+            ws.open_profile(local(), None, window, cx);
+            ws.move_dragged_tab(ws.tabs[ws.active].id, Some(host), None, window, cx);
+            assert_ne!(ws.detached_active_pane(host), Some(second));
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+            ws.ui_for(window)
+                .palette
+                .query
+                .update(cx, |input, cx| input.set_value("example:2", cx));
+            (host, second)
+        });
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            for query in ["example", ":2", "example:2"] {
+                ws.ui_for(window)
+                    .palette
+                    .query
+                    .update(cx, |input, cx| input.set_value(query, cx));
+                let items = ws.palette_items(window, cx);
+                if query == "example" {
+                    assert!(matches!(items[0].action, Action::Connect { .. }));
+                } else {
+                    assert!(
+                        matches!(items[0].action, Action::Switch { pane, .. } if pane == second),
+                        "the session suffix {query} should rank above port 22"
+                    );
+                }
+            }
+            let matches = ws.session_items(None, "ssh deploy example:2", cx);
+            assert_eq!(matches.len(), 1);
+            assert!(matches[0].detail.contains("deploy@[2001:db8::8]"));
+            let items = ws.palette_items(window, cx);
+            assert_eq!(
+                items.first().map(|item| item.label.as_ref()),
+                Some("example:2")
+            );
+            ws.run_palette_selection(window, cx);
+            assert_eq!(ws.detached_active_pane(host), Some(second));
+            assert_eq!(ws.panes.len(), 3);
+            assert!(!ws.ui_for(window).palette.is_open());
+        });
+        cx.run_until_parked();
+        let badge = cx
+            .debug_bounds("open-sessions-0")
+            .expect("open session count");
+        cx.simulate_click(badge.center(), Default::default());
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.ui_for(window).palette.is_open());
+            let rows = ws.palette_items(window, cx);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.label.as_ref())
+                    .collect::<Vec<_>>(),
+                ["example", "example:2"]
+            );
+            ws.close_palette(window, cx);
+        });
+
+        let handle = cx.read(|cx| owner.read(cx).detached[&host].handle.into());
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        other.update(|window, cx| {
+            window.activate_window();
+            owner.read(cx).restore_focus(window, cx);
+        });
+        other.simulate_keystrokes("ctrl-shift-space");
+        other.run_until_parked();
+        other.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(
+                ws.ui_for(window)
+                    .palette
+                    .query
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            );
+        });
+        other.simulate_input("example:2");
+        other.simulate_keystrokes("enter");
+        other.run_until_parked();
+        other.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(!ws.ui_for(window).palette.is_open());
+            assert!(ws.panes[&second].focus_handle(cx).is_focused(window));
+            assert_eq!(ws.panes.len(), 3);
+        });
+        other.simulate_keystrokes("ctrl-shift-p enter");
+        other.run_until_parked();
+        other.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(!ws.ui_for(window).palette.is_open());
+            assert_eq!(ws.detached[&host].tabs.len(), 3);
+            assert_eq!(ws.tabs.len(), 1);
+            assert_ne!(ws.window_focus(window), second);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_command_draft_survives_a_concurrent_settings_save(app: &mut gpui::TestAppContext) {
+        let (_directory, workspace, cx) =
+            super::super::test_support::workspace(app, AppConfig::default());
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.toggle_palette(PaletteScope::Commands, window, cx);
+            ws.edit_quick_command(None, "ls".into(), window, cx);
+            ws.ui_for(window)
+                .palette
+                .name
+                .update(cx, |field, cx| field.set_value("List", cx));
+            let count = ws.config.quick_commands.len();
+            ws.modal_saving = true;
+            ws.save_quick_command(window, cx);
+            assert!(ws.ui_for(window).palette.is_open());
+            assert_eq!(ws.config.quick_commands.len(), count);
+            ws.modal_saving = false;
+            ws.save_quick_command(window, cx);
+            assert!(!ws.ui_for(window).palette.is_open());
+            assert_eq!(ws.config.quick_commands.len(), count + 1);
+            assert_eq!(ws.config.quick_commands.last().unwrap().command, "ls");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn quick_command_validation_never_escapes_the_palette(app: &mut gpui::TestAppContext) {
         let (_directory, workspace, cx) =
             super::super::test_support::workspace(app, AppConfig::default());
@@ -1058,16 +1572,38 @@ mod shortcut_tests {
             ws.toggle_palette(PaletteScope::Commands, window, cx);
             ws.edit_quick_command(None, String::new(), window, cx);
             ws.save_quick_command(window, cx);
-            assert!(ws.error.is_none());
-            assert!(ws.palette.name.read(cx).validation_message().is_some());
-            ws.palette
+            assert!(ws.notices.latest().is_none());
+            assert!(
+                ws.ui_for(window)
+                    .palette
+                    .name
+                    .read(cx)
+                    .validation_message()
+                    .is_some()
+            );
+            ws.ui_for(window)
+                .palette
                 .name
                 .update(cx, |field, cx| field.set_value("List", cx));
             ws.save_quick_command(window, cx);
-            assert!(ws.palette.command.read(cx).validation_message().is_some());
+            assert!(
+                ws.ui_for(window)
+                    .palette
+                    .command
+                    .read(cx)
+                    .validation_message()
+                    .is_some()
+            );
             ws.close_palette(window, cx);
-            assert!(ws.error.is_none());
-            assert!(ws.palette.command.read(cx).validation_message().is_none());
+            assert!(ws.notices.latest().is_none());
+            assert!(
+                ws.ui_for(window)
+                    .palette
+                    .command
+                    .read(cx)
+                    .validation_message()
+                    .is_none()
+            );
         });
     }
 

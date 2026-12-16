@@ -870,3 +870,8 @@ rdp-fewer-displays = Remove a virtual monitor
 rdp-more-displays = Add a virtual monitor
 
 rdp-enterprise-required = This connection requires RustTerm built with the rdp-enterprise feature.
+
+rdp-startup-options = Startup program
+rdp-routing-options = Session routing
+rdp-license-options = Licensing
+rdp-applies-on-next-connection = Applies on next connection

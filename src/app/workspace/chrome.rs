@@ -494,6 +494,15 @@ impl Workspace {
             .items_center()
             .overflow_hidden()
             .child(div().min_w_0().truncate().child(name.to_owned()))
+            .when(self.pane_profiles.previous_target(id), |label| {
+                label.child(
+                    div()
+                        .flex_shrink_0()
+                        .ml_1()
+                        .text_color(rgb(ui::colors().muted))
+                        .child(tr(i18n_key::WORKSPACE_PREVIOUS_TARGET)),
+                )
+            })
             .when(!suffix.is_empty(), |label| {
                 label.child(
                     div()
@@ -557,8 +566,19 @@ impl Workspace {
         let full_title = leaves
             .iter()
             .map(|id| {
-                self.pane_display_name(*id)
-                    .unwrap_or_else(|| tab.title.clone())
+                let name = self
+                    .pane_display_name(*id)
+                    .unwrap_or_else(|| tab.title.clone());
+                if self.pane_profiles.previous_target(*id)
+                    && let Some(opened) = self.pane_profiles.get(id)
+                {
+                    format!(
+                        "{name} · {}",
+                        super::connection_kind::describe(&opened.connection)
+                    )
+                } else {
+                    name
+                }
             })
             .collect::<Vec<_>>()
             .join(" / ");
@@ -630,9 +650,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    if this.tabs.iter().any(|tab| tab.id == id) {
-                        this.open_tab_menu(id, event.position, window, cx);
-                    }
+                    this.open_tab_menu(id, event.position, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                 }),
@@ -943,7 +961,7 @@ impl Workspace {
                 strip = strip.child(self.render_workspace_tab(tab, entry.profile, cx));
             }
         }
-        if !show_menu && self.menu == Some(menu) {
+        if !show_menu && self.menu_in(window) == Some(menu) {
             self.dismiss_menu(window, cx);
         }
         let strip = strip
@@ -1176,13 +1194,13 @@ mod strip_tests {
         cx.simulate_click(trigger.center(), Default::default());
         cx.run_until_parked();
         assert!(matches!(
-            owner.read_with(cx, |ws, _| ws.menu),
+            owner.read_with(cx, |ws, _| ws.main_ui.menu.open),
             Some(Menu::Tabs(_))
         ));
         cx.simulate_resize(gpui::size(px(1200.), px(550.)));
         cx.run_until_parked();
-        assert!(owner.read_with(cx, |ws, _| ws.menu.is_none()));
-        cx.update(|window, app| assert!(!owner.read(app).menu_focus.is_focused(window)));
+        assert!(owner.read_with(cx, |ws, _| ws.main_ui.menu.open.is_none()));
+        cx.update(|window, app| assert!(!owner.read(app).main_ui.menu.focus.is_focused(window)));
     }
     #[test]
     fn a_narrow_window_keeps_the_active_ssh_tab_next_to_its_group() {

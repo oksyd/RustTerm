@@ -88,7 +88,7 @@ impl Workspace {
         if self.can_verify_lock(cx) {
             true
         } else {
-            self.modal_error = self.lock_screen.error.take();
+            self.main_ui.dialog.error = self.lock_screen.error.take();
             false
         }
     }
@@ -114,16 +114,16 @@ impl Workspace {
         }
         if incorrect
             && !self.lock_screen.locked
-            && let Some(Modal::Settings(form)) = &self.modal
+            && let Some(Modal::Settings(form)) = &self.main_ui.dialog.modal
             && let Some(message) = &message
             && form.update(cx, |form, cx| {
                 form.reveal_field(field, message.clone(), window, cx)
             })
         {
-            self.modal_error = None;
+            self.main_ui.dialog.error = None;
             return;
         }
-        self.modal_error = message;
+        self.main_ui.dialog.error = message;
         self.restore_focus(window, cx);
     }
 
@@ -303,7 +303,7 @@ impl Workspace {
         self.persist_workspace(cx);
         self.lock_git_sync();
         self.lock_screen.locked = true;
-        self.palette.hide();
+        self.main_ui.suspend();
         self.authentication
             .update(cx, |prompt, cx| prompt.suspend(cx));
         self.lock_screen.unlock_hash = Some(hash);
@@ -336,16 +336,16 @@ impl Workspace {
             pane.set_locked(true, cx);
             pane.set_visible(false, cx);
         }
-        if let Some(Modal::Settings(form)) = &self.modal {
+        if let Some(Modal::Settings(form)) = &self.main_ui.dialog.modal {
             form.update(cx, |form, cx| form.clear_lock_secrets(cx));
         }
-        if let Some(Modal::Profile(form)) = &self.modal {
+        if let Some(Modal::Profile(form)) = &self.main_ui.dialog.modal {
             form.update(cx, |form, cx| form.clear_sensitive(cx));
         }
-        self.menu = None;
-        self.dragging = None;
         self.sidebar_overlay_requested = false;
-        self.popup_return_focus = None;
+        for host in self.detached.values_mut() {
+            host.ui.suspend();
+        }
         window.set_window_title(&format!("RustTerm — {}", tr(i18n_key::SETTINGS_LOCKED)));
         self.lock_screen.password.read(cx).focus(window);
         self.refresh_lock_retry(cx);
@@ -586,7 +586,7 @@ impl Workspace {
             .text_color(rgb(ui::colors().text))
             .font_family(".SystemUIFont")
             .text_size(px(13.))
-            .track_focus(&self.workspace_focus)
+            .track_focus(&self.main_ui.root)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -609,7 +609,7 @@ impl Workspace {
                     } else {
                         window.focus_next();
                     }
-                    if !this.workspace_focus.contains_focused(window, cx) {
+                    if !this.main_ui.root.contains_focused(window, cx) {
                         this.focus_lock_password(window, cx);
                     }
                     window.prevent_default();
@@ -651,12 +651,12 @@ impl Workspace {
                         this.note_activity();
                         let covered = this.closing
                             || this.modal_saving
-                            || this.menu.is_some()
-                            || this.palette.open
-                            || this.modal.is_some()
+                            || this.main_ui.menu.open.is_some()
+                            || this.main_ui.palette.is_open()
+                            || this.main_ui.dialog.modal.is_some()
                             || this.authentication.read(cx).is_active()
                             || this.sidebar_overlay_active()
-                            || this.utility_overlay
+                            || this.dock.overlay
                             || this.window_state.prompts.is_busy();
                         for pane in this.panes.values() {
                             if let Pane::Rdp(view) = pane {

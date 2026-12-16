@@ -28,29 +28,17 @@ impl Workspace {
         }
         let id = reconnect.unwrap_or_else(|| self.id());
         let refocus = self.reconnect_focus(id, window, cx);
-        let gateway = launch
-            .config
-            .ssh_profile
-            .and_then(|id| self.config.profiles.iter().find(|p| p.id == id))
-            .map(|p| (p.id, p.connection.clone()));
         let view = cx.new(|cx| {
             PveView::new(
                 id,
                 profile.name.clone(),
                 launch,
-                self.window_state.clone(),
+                self.host_state(window).clone(),
                 window,
                 cx,
             )
         });
-        view.update(cx, |view, _| view.gateway = gateway);
-        let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-            this.pane_event(event, window, cx)
-        });
-        if let Some(previous) = self.panes.insert(id, Pane::Pve(view)) {
-            previous.close(cx);
-        }
-        self.subscriptions.insert(id, subscription);
+        self.install_pane(id, Pane::Pve(view), cx);
         if reconnect.is_some() {
             self.finish_reconnect(id, profile, refocus, window, cx);
         } else {
@@ -84,24 +72,11 @@ impl Workspace {
         }
         let id = self.id();
         let title = format!("{} · {}", vm.label_with_id(), tr(i18n_key::PVE_CONSOLE));
-        let view =
-            cx.new(|cx| PveConsoleView::new(id, client, vm, self.window_state.clone(), window, cx));
-        let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-            this.pane_event(event, window, cx)
+        let view = cx.new(|cx| {
+            PveConsoleView::new(id, client, vm, self.host_state(window).clone(), window, cx)
         });
-        self.subscriptions.insert(id, sub);
-        self.panes.insert(id, Pane::PveConsole(view));
-        let tab_id = self.id();
-        self.tabs.push(Tab {
-            id: tab_id,
-            title,
-            pinned: false,
-            layout: PaneNode::Leaf(id),
-            focused: id,
-        });
-        self.zoomed = None;
-        self.focused = id;
-        self.set_active(self.tabs.len() - 1, window, cx);
+        self.install_pane(id, Pane::PveConsole(view), cx);
+        self.open_hosted_tab(id, title, window, cx);
     }
     fn guest_profiles(&self) -> Vec<(Uuid, String)> {
         let mut profiles: Vec<_> = self
@@ -117,30 +92,26 @@ impl Workspace {
         let mut candidates = None;
         for (index, pane) in &self.panes {
             let Pane::Pve(view) = pane else { continue };
-            let saved = self.saved_pve(*index, cx).map(|(_, pve)| pve);
+            let saved = self.saved_pve(*index).map(|(_, pve)| pve);
             let links = candidates.get_or_insert_with(|| self.guest_profiles());
             view.update(cx, |view, cx| view.sync_links(saved, links, cx));
         }
     }
-    fn saved_pve(&self, index: usize, cx: &App) -> Option<(Uuid, &PveConfig)> {
-        let Pane::Pve(view) = self.panes.get(&index)? else {
-            return None;
-        };
-        if !super::super::connections::route_matches(
-            view.read(cx).gateway.as_ref(),
-            &self.config.profiles,
-        ) {
+    fn saved_pve(&self, index: usize) -> Option<(Uuid, &PveConfig)> {
+        if !matches!(self.panes.get(&index)?, Pane::Pve(_))
+            || self
+                .pane_profiles
+                .change(index, &self.config.profiles)
+                .is_some()
+        {
             return None;
         }
         let original = self.pane_profiles.get(&index)?;
-        let Connection::Pve(before) = &original.connection else {
-            return None;
-        };
         let profile = self.config.profiles.iter().find(|p| p.id == original.id)?;
         let Connection::Pve(now) = &profile.connection else {
             return None;
         };
-        now.same_auth_identity(before).then_some((profile.id, now))
+        Some((profile.id, now))
     }
     pub(super) fn set_pve_link(
         &mut self,
@@ -149,7 +120,7 @@ impl Workspace {
         target: Option<Uuid>,
         cx: &mut Context<Self>,
     ) {
-        let Some((profile_id, _)) = self.saved_pve(index, cx) else {
+        let Some((profile_id, _)) = self.saved_pve(index) else {
             return;
         };
         if target.is_some_and(|t| {
@@ -187,7 +158,7 @@ impl Workspace {
         {
             return;
         }
-        let Some((_, config)) = self.saved_pve(index, cx) else {
+        let Some((_, config)) = self.saved_pve(index) else {
             return;
         };
         if let Some(profile) = config

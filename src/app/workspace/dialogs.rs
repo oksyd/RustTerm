@@ -79,7 +79,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let modal = self.modal.as_ref()?;
+        let modal = self.modal_in(window)?;
         let connection_title;
         let (title, body, save_label) = match modal {
             Modal::Help => (
@@ -212,13 +212,13 @@ impl Workspace {
                     .child(div().text_color(rgb(ui::colors().muted)).child(format!("{}: {path}", tr(i18n_key::WORKSPACE_GROUP_PARENT))))
                     .child(fields.rows()).into_any_element(), Some(tr(i18n_key::COMMON_SAVE)))
             },
-            Modal::Auth { profile, reconnect, secret, secondary_secret, auto_connect, remember, tunnel, .. } => {
+            Modal::Auth { profile, reconnect, auto_connect, .. } => {
                 let name = reconnect.map(|target| self.session_names.name(target.pane(), &profile.name));
                 connection_title = rustterm::trf!(i18n_key::WORKSPACE_AUTH_CONNECT_TO, name = name.as_deref().unwrap_or(&profile.name));
                 let body = if *auto_connect {
                     div().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS)).into_any_element()
                 } else {
-                    self.credential_fields(profile, secret, secondary_secret.as_ref(), *remember, tunnel.as_deref(), cx)
+                    self.credential_fields(modal, window, cx)
                 };
                 (connection_title.as_str(), body, (!auto_connect).then(|| tr(i18n_key::COMMON_CONNECT)))
             }
@@ -280,7 +280,18 @@ impl Workspace {
         let settings_dirty = settings && save_label.is_some() && !self.save_failed;
         let sync_pending =
             matches!(modal, Modal::Settings(form) if form.read(cx).has_sync_edits(cx));
-        let save_enabled = self.modal_submit_enabled(cx);
+        let profile_status = if let Modal::Profile(form) = modal {
+            let form = form.read(cx);
+            (form.original.is_some() && form.is_dirty(cx)).then(|| {
+                form.has_desktop_edits(cx)
+                    && self
+                        .open_sessions()
+                        .any(|(_, _, profile, pane)| profile.id == form.id() && pane.is_running(cx))
+            })
+        } else {
+            None
+        };
+        let save_enabled = self.modal_submit_enabled(window, cx);
         let body = if preferences {
             div()
                 .size_full()
@@ -302,13 +313,15 @@ impl Workspace {
                         .debug_selector(|| "connection-auth-body".into())
                 })
                 .min_w_0()
-                .track_scroll(&self.modal_scroll)
+                .track_scroll(&self.ui_for(window).dialog.scroll)
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .map(ui::preserve_scroll_axes)
                 .child(body)
-                .map(|content| ui::scrollable(content, Some(self.modal_scroll.clone())))
+                .map(|content| {
+                    ui::scrollable(content, Some(self.ui_for(window).dialog.scroll.clone()))
+                })
                 .into_any_element()
         };
         let auth = matches!(modal, Modal::Auth { .. });
@@ -390,7 +403,9 @@ impl Workspace {
             .child(header)
             .child(body);
         if let Some(error) = self
-            .modal_error
+            .ui_for(window)
+            .dialog
+            .error
             .as_ref()
             .or(self.last_save_error.as_ref().filter(|_| settings))
         {
@@ -460,8 +475,21 @@ impl Workspace {
                             tr(i18n_key::CONNECTIONS_TEST_CONNECTION)
                         }, ui::ButtonStyle::Neutral, (running == Some(ProbeScope::Gateway)).then_some(i18n_key::CONNECTIONS_WAIT_FOR_TEST))
                         .on_click(cx.listener(|this, _, window, cx| this.test_profile(ProbeScope::Destination, window, cx))))
-                        .child(div().flex_1())
                 })
+                .when(profile, |footer| footer.child(
+                    div().flex_1().min_w_0().text_size(px(11.)).text_color(rgb(ui::colors().muted)).id("profile-status").truncate()
+                        .when_some(profile_status, |status, next_connection| {
+                            if next_connection {
+                                status
+                                    .debug_selector(|| "profile-next-connection".into())
+                                    .child(tr(i18n_key::RDP_APPLIES_ON_NEXT_CONNECTION))
+                                    .tooltip(ui::hint(tr(i18n_key::RDP_SAVED_CHANGES_APPLY_TO_THE_NEXT_CONNECTION_THE_CURRENT_SESSION)))
+                            } else {
+                                status.debug_selector(|| "profile-unsaved".into())
+                                    .child(tr(i18n_key::CONNECTIONS_UNSAVED_CHANGES))
+                            }
+                        })
+                ))
                 .child(
                     ui::text_button_with_reason(
                         "cancel-modal",
@@ -474,7 +502,7 @@ impl Workspace {
                         (settings && self.modal_saving).then_some(i18n_key::WORKSPACE_SAVING),
                     )
                     .when(settings, |button| button.debug_selector(|| "settings-cancel".into()))
-                    .track_focus(&self.modal_cancel_focus.clone().tab_stop(!settings || !self.modal_saving))
+                    .track_focus(&self.ui_for(window).dialog.cancel.clone().tab_stop(!settings || !self.modal_saving))
                     .focus(|style| style.bg(rgb(ui::colors().selected)).border_color(rgb(ui::colors().accent)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.request_leave_modal(LeaveAction::CloseModal, window, cx);
@@ -484,14 +512,14 @@ impl Workspace {
                 .when_some(save_label, |d, label| {
                     d.child(
                         ui::text_button_with_reason("save-modal", label, ui::ButtonStyle::Primary, (!save_enabled).then_some(
-                            if auth {i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS}
-                            else if self.modal_saving {i18n_key::WORKSPACE_SAVING}
+                            if self.modal_saving {i18n_key::WORKSPACE_SAVING}
+                            else if auth {i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS}
                             else {i18n_key::SETTINGS_NO_CHANGES}
                         ))
                             .when(auth, |button| button.debug_selector(|| "connection-auth-submit".into()))
-                            .track_focus(&self.modal_save_focus.clone().tab_stop(save_enabled))
+                            .track_focus(&self.ui_for(window).dialog.save.clone().tab_stop(save_enabled))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if matches!(this.modal, Some(Modal::Auth { .. })) {
+                                if matches!(this.ui_for(window).dialog.modal, Some(Modal::Auth { .. })) {
                                     this.authenticate(window, cx);
                                 } else {
                                     this.save_modal(window, cx);
@@ -510,7 +538,7 @@ impl Workspace {
                 .bg(rgba(0x000000aa))
                 .map(|backdrop| WindowFrame::new(window).rounded(backdrop))
                 .occlude()
-                .track_focus(&self.modal_focus)
+                .track_focus(&self.ui_for(window).dialog.focus)
                 .tab_group()
                 .tab_index(0)
                 .tab_stop(false)

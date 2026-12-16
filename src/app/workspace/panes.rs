@@ -1,3 +1,4 @@
+use crate::app::workspace::NoticeSource;
 mod pve;
 use super::{Reconnect, Tab, Workspace};
 use crate::app::database_view::{DatabaseLaunch, DatabaseView};
@@ -30,255 +31,75 @@ impl Workspace {
         id: usize,
         state: &crate::app::interaction::WindowState,
         window: &mut Window,
-        owner: &gpui::WeakEntity<Self>,
         cx: &mut App,
     ) {
         let Some(pane) = self.panes.get(&id) else {
             return;
         };
         pane.rehost(state, window, cx);
-        let host = window.window_handle();
-        let owner = owner.clone();
-        let on_event = move |event: &PaneEvent, cx: &mut App| {
-            let _ = host.update(cx, |_, window, cx| {
-                let _ = owner.update(cx, |this, cx| {
-                    if this.pane_window(id) == Some(host) {
-                        this.hosted_pane_event(id, event, window, cx);
-                    }
-                });
-            });
-        };
-        let sub = match pane {
-            Pane::Terminal(entity) => cx.subscribe(entity, move |_, event, cx| on_event(event, cx)),
-            Pane::Pve(entity) => cx.subscribe(entity, move |_, event, cx| on_event(event, cx)),
-            Pane::PveConsole(entity) => {
-                cx.subscribe(entity, move |_, event, cx| on_event(event, cx))
-            }
-            Pane::Elasticsearch(entity) => {
-                cx.subscribe(entity, move |_, event, cx| on_event(event, cx))
-            }
-            Pane::Redis(entity) => cx.subscribe(entity, move |_, event, cx| on_event(event, cx)),
-            Pane::Database(entity) => cx.subscribe(entity, move |_, event, cx| on_event(event, cx)),
-            Pane::Rdp(entity) => cx.subscribe(entity, move |_, event, cx| on_event(event, cx)),
-        };
-        self.subscriptions.insert(id, sub);
+        if let Some(files) = self.files.get(&id) {
+            files.update(cx, |view, cx| view.rehost(window, cx));
+        }
+        if let Some(commands) = self.command_views.get(&id) {
+            commands.update(cx, |view, cx| view.rehost(window, cx));
+        }
+        self.rehost_monitors(id, state, cx);
     }
 
-    fn hosted_pane_event(
-        &mut self,
+    fn pane_subscription<V: gpui::EventEmitter<PaneEvent> + 'static>(
         id: usize,
-        event: &PaneEvent,
-        window: &mut Window,
+        view: &Entity<V>,
         cx: &mut Context<Self>,
-    ) {
-        if (self.closing || self.lock_screen.locked) && !matches!(event, PaneEvent::Activity) {
-            return;
-        }
-        let Some(host) = self.detached.get(&window.window_handle().window_id()) else {
-            self.pane_event(event, window, cx);
-            return;
-        };
-        match event {
-            PaneEvent::Focused(_) => {
-                let acknowledged = self.acknowledge_command(id);
-                if let Some(host) = self.detached.get_mut(&window.window_handle().window_id())
-                    && let Some(tab) = host.tabs.get_mut(host.active)
-                    && tab.focused != id
-                    && tab.layout.leaves().contains(&id)
-                {
-                    tab.focused = id;
-                    cx.notify();
-                } else if acknowledged {
-                    cx.notify();
-                }
-            }
-            PaneEvent::NextPane => {
-                if let Some(tab) = host.tabs.get(host.active) {
-                    let ids = tab.layout.leaves();
-                    if let Some(index) = ids.iter().position(|pane| *pane == id) {
-                        self.focus_detached_pane(ids[(index + 1) % ids.len()], cx);
-                    }
-                }
-            }
-            PaneEvent::Close(_) => {
-                self.close_detached_pane(id, window, cx);
-            }
-            PaneEvent::Zoom => {
-                if let Some(host) = self.detached.get_mut(&window.window_handle().window_id())
-                    && let Some(tab) = host.tabs.get(host.active)
-                    && tab.layout.leaves().len() > 1
-                    && tab.focused == id
-                {
-                    host.zoomed = (host.zoomed != Some(id)).then_some(id);
-                    self.sync_visibility(cx);
-                    cx.notify();
-                }
-            }
-            PaneEvent::DirectoryChanged(_) => {}
-            PaneEvent::Activity
-            | PaneEvent::MinimizeWindow
-            | PaneEvent::StopReconnect(_)
-            | PaneEvent::SwitchDesktop { .. }
-            | PaneEvent::RdpViewChanged { .. }
-            | PaneEvent::PveLink { .. }
-            | PaneEvent::PveCertificateTrusted { .. }
-            | PaneEvent::RdpCertificateTrusted { .. }
-            | PaneEvent::CommandFinished(_) => self.pane_event(event, window, cx),
-            PaneEvent::Reconnect(_)
-            | PaneEvent::ReconnectPlainShell { .. }
-            | PaneEvent::DatabaseChanged { .. }
-            | PaneEvent::PveConsole { .. }
-            | PaneEvent::PveOpenLinked { .. }
-            | PaneEvent::Split(_)
-            | PaneEvent::NewTab => {
-                self.run_main_pane_action(id, event, window.window_handle(), cx);
-            }
-            PaneEvent::RevealRemotePath { .. } | PaneEvent::Tool(_) => {
-                let Some(tab) = host.tabs.get(host.active).filter(|tab| tab.focused == id) else {
-                    return;
-                };
-                self.confirm_tool_in_main(tab.id, id, event, window, cx);
-            }
-        }
-    }
-
-    fn tool_targets_pane(&self, id: usize, event: &PaneEvent, cx: &App) -> bool {
-        match event {
-            PaneEvent::RevealRemotePath { index, run, .. } => {
-                *index == id
-                    && matches!(self.panes.get(index), Some(Pane::Terminal(pane)) if pane.read(cx).history_run() == Some(*run))
-            }
-            PaneEvent::Tool(_) => true,
-            _ => false,
-        }
-    }
-
-    fn confirm_tool_in_main(
-        &self,
-        tab: usize,
-        id: usize,
-        event: &PaneEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.modal.is_some() || !self.tool_targets_pane(id, event, cx) {
-            return;
-        }
-        let Some(permit) = self.window_state.prompts.acquire() else {
-            return;
-        };
-        let response = window.prompt(
-            gpui::PromptLevel::Info,
-            tr(i18n_key::WORKSPACE_TOOL_MAIN_WINDOW),
-            Some(tr(i18n_key::WORKSPACE_TOOL_MAIN_WINDOW_DETAIL)),
-            &[
-                tr(i18n_key::COMMON_CANCEL),
-                tr(i18n_key::WORKSPACE_TOOL_MOVE_OPEN),
-            ],
+    ) -> gpui::Subscription {
+        Self::subscribe_hosted(
+            move |ws| ws.pane_window(id),
+            view,
             cx,
-        );
-        let event = event.clone();
-        cx.spawn_in(window, async move |owner, cx| {
-            if response.await != Ok(1) || !permit.is_valid() {
-                return;
-            }
-            drop(permit);
-            let _ = cx.update(|window, cx| {
-                owner.update(cx, |ws, cx| {
-                    let source = window.window_handle();
-                    if !ws
-                        .detached
-                        .get(&source.window_id())
-                        .and_then(|host| host.tabs.get(host.active))
-                        .is_some_and(|active| active.id == tab && active.focused == id)
-                        || !ws.tool_targets_pane(id, &event, cx)
-                    {
-                        return;
-                    }
-                    let main = ws.main_window;
-                    ws.move_dragged_tab(tab, Some(main.window_id()), None, window, cx);
-                    ws.run_main_pane_action(id, &event, main, cx);
-                })
-            });
-        })
-        .detach();
+            move |ws, _, event, window, cx| {
+                if matches!(
+                    event,
+                    PaneEvent::Tool(_)
+                        | PaneEvent::Split(_)
+                        | PaneEvent::NextPane
+                        | PaneEvent::Zoom
+                ) && ws.window_focus(window) != id
+                {
+                    return;
+                }
+                ws.pane_event(event, window, cx)
+            },
+        )
     }
 
-    fn run_main_pane_action(
-        &self,
-        id: usize,
-        event: &PaneEvent,
-        expected: gpui::AnyWindowHandle,
-        cx: &mut Context<Self>,
-    ) {
-        let main = self.main_window;
-        let owner = cx.weak_entity();
-        let event = event.clone();
-        cx.defer(move |cx| {
-            let _ = main.update(cx, |_, window, cx| {
-                let _ = owner.update(cx, |this, cx| {
-                    if this.lock_screen.locked
-                        || this.closing
-                        || this.pane_window(id) != Some(expected)
-                    {
-                        return;
-                    }
-                    if expected == main {
-                        this.focus_pane(id, window, cx);
-                    }
-                    let previous_tab = this.tabs.get(this.active).map(|tab| tab.id);
-                    let next_id = this.next_id;
-                    if let PaneEvent::Tool(tool) = &event {
-                        this.open_session_tool(*tool, window, cx);
-                    } else if let PaneEvent::Split(axis) = &event {
-                        if let Some(profile) = this.profile_for_pane(id, cx) {
-                            this.open_profile_at(profile, None, Some((id, *axis)), window, cx);
-                        }
-                    } else {
-                        this.pane_event(&event, window, cx);
-                    }
-                    if expected != main
-                        && let Some(new_tab) = this
-                            .tabs
-                            .get(this.active)
-                            .map(|tab| tab.id)
-                            .filter(|tab| *tab >= next_id)
-                    {
-                        this.move_dragged_tab(
-                            new_tab,
-                            Some(expected.window_id()),
-                            None,
-                            window,
-                            cx,
-                        );
-                        if let Some(index) = this
-                            .tabs
-                            .iter()
-                            .position(|tab| Some(tab.id) == previous_tab)
-                        {
-                            this.set_active(index, window, cx);
-                        }
-                    }
-                    if this.modal.is_some() {
-                        window.activate_window();
-                    }
-                });
-            });
-        });
+    // A pane's lifetime is independent of its window. Subscribe once per instance.
+    pub(super) fn install_pane(&mut self, id: usize, pane: Pane, cx: &mut Context<Self>) {
+        let subscription = match &pane {
+            Pane::Terminal(view) => Self::pane_subscription(id, view, cx),
+            Pane::Pve(view) => Self::pane_subscription(id, view, cx),
+            Pane::PveConsole(view) => Self::pane_subscription(id, view, cx),
+            Pane::Elasticsearch(view) => Self::pane_subscription(id, view, cx),
+            Pane::Redis(view) => Self::pane_subscription(id, view, cx),
+            Pane::Database(view) => Self::pane_subscription(id, view, cx),
+            Pane::Rdp(view) => Self::pane_subscription(id, view, cx),
+        };
+        self.subscriptions.insert(id, subscription);
+        if let Some(previous) = self.panes.insert(id, pane) {
+            self.files.remove(&id);
+            self.files_subscriptions.remove(&id);
+            self.command_views.remove(&id);
+            self.command_subscriptions.remove(&id);
+            previous.close(cx);
+        }
     }
 
     pub(super) fn sync_desktop_sessions(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let host = self.detached.get(&window.window_handle().window_id());
-        let focused = host
-            .and_then(|host| host.tabs.get(host.active))
-            .map_or(self.focused, |tab| tab.focused);
+        let focused = self.window_focus(window);
         let Some(Pane::Rdp(current)) = self.panes.get(&focused) else {
             return;
         };
-        let tabs = host.map_or(&self.tabs, |host| &host.tabs);
         let desktops = || {
-            tabs.iter()
-                .flat_map(|tab| tab.layout.leaves())
+            self.all_tabs()
+                .flat_map(|tab| tab.layout.pane_ids())
                 .filter_map(|id| match self.panes.get(&id) {
                     Some(Pane::Rdp(view)) if view.read(cx).has_desktop() => Some(view),
                     _ => None,
@@ -309,8 +130,8 @@ impl Workspace {
     ) {
         if !window.is_fullscreen()
             || !window.is_window_active()
-            || self.modal.is_some()
-            || self.palette.open
+            || self.modal_in(window).is_some()
+            || self.ui_for(window).palette.is_open()
             || self.authentication.read(cx).is_active()
             || self.window_state.prompts.is_busy()
             || self.window_state.prompts.lock_epoch() != lock_epoch
@@ -335,6 +156,8 @@ impl Workspace {
             return;
         };
         if self.pane_window(destination) != Some(window.window_handle()) {
+            // Each window keeps its own full-screen state and connection bar position.
+            self.focus_pane(destination, window, cx);
             return;
         }
         let fraction = source.read(cx).fullscreen_bar_position();
@@ -393,19 +216,21 @@ impl Workspace {
         }
         Some(profile)
     }
-    pub(super) fn active_files(&self) -> Option<&Entity<FileTransferView>> {
-        (self.tools.get(&self.focused) == Some(&SessionTool::Files))
-            .then(|| self.files.get(&self.focused))
+    pub(super) fn active_files(&self, window: &Window) -> Option<&Entity<FileTransferView>> {
+        let pane = self.window_focus(window);
+        (self.window_dock(window).tool_for(pane) == Some(SessionTool::Files))
+            .then(|| self.files.get(&pane))
             .flatten()
     }
     pub(super) fn bind_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let previous = self.files.get(&self.focused);
+        let pane_id = self.window_focus(window);
+        let previous = self.files.get(&pane_id);
         if let Some(files) = previous.filter(|files| files.read(cx).is_connected()) {
-            self.sync_file_directory(self.focused, files, cx);
+            self.sync_file_directory(pane_id, files, cx);
             cx.notify();
             return;
         }
-        let Some(Pane::Terminal(pane)) = self.panes.get(&self.focused) else {
+        let Some(Pane::Terminal(pane)) = self.panes.get(&pane_id) else {
             return;
         };
         let Some(client) = pane.read(cx).sftp_client() else {
@@ -426,17 +251,19 @@ impl Workspace {
                 cx,
             )
         });
-        let pane_id = self.focused;
         if refocus {
             files.read(cx).focus(window, cx);
         }
-        let subscription =
-            cx.subscribe_in(&files, window, move |this, source, event, window, cx| {
+        let subscription = Self::subscribe_hosted(
+            move |ws| ws.pane_window(pane_id),
+            &files,
+            cx,
+            move |this, source, event, window, cx| {
                 if this.files.get(&pane_id) != Some(source) {
                     return;
                 }
                 if matches!(event, FileTransferEvent::ToggleFollow) {
-                    if this.focused == pane_id && this.dock_tool == Some(SessionTool::Files) {
+                    if this.active_tool(pane_id) == Some(SessionTool::Files) {
                         this.follow_terminal_directory(window, cx);
                     }
                     return;
@@ -445,46 +272,51 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                if matches!(event, FileTransferEvent::Hide) && this.focused == pane_id {
+                if matches!(event, FileTransferEvent::Hide) && this.window_focus(window) == pane_id
+                {
                     this.close_utility_panel(window, cx);
                     return;
                 }
                 if matches!(event, FileTransferEvent::Close) {
                     this.files.remove(&pane_id);
                     this.files_subscriptions.remove(&pane_id);
-                    if this.tools.get(&pane_id) == Some(&SessionTool::Files) {
-                        this.tools.remove(&pane_id);
-                    }
-                    if this.focused == pane_id && this.dock_tool == Some(SessionTool::Files) {
+                    if this.active_tool(pane_id) == Some(SessionTool::Files) {
                         this.close_utility_panel(window, cx);
-                    } else if this.focused == pane_id {
-                        if !this.utility_is_open() {
-                            this.utility_overlay = false;
-                        }
-                        this.sync_visibility(cx);
-                        this.restore_focus(window, cx);
                     }
                     cx.notify();
                 }
-            });
+            },
+        );
         self.files_subscriptions.insert(pane_id, subscription);
         self.files.insert(pane_id, files);
         cx.notify();
     }
-    pub(super) fn profile_open_action(&self, profile: &Profile, cx: &App) -> ProfileOpen {
+    pub(super) fn profile_open_action(
+        &self,
+        profile: &Profile,
+        window: &Window,
+        cx: &App,
+    ) -> ProfileOpen {
+        let host = window.window_handle().window_id();
+        let (tabs, active) = self.window_tabs(host);
+        let local = tabs.get(active).into_iter().chain(
+            tabs.iter()
+                .enumerate()
+                .filter_map(|(i, tab)| (i != active).then_some(tab)),
+        );
+        let other = self
+            .hosted_tabs()
+            .filter_map(|(id, tab)| (id != host).then_some(tab));
+        let panes = local.chain(other).flat_map(|tab| tab.layout.pane_ids());
         ProfileOpen::resolve(
             profile,
-            std::iter::once(self.focused)
-                .chain(
-                    self.tabs
-                        .get(self.active)
-                        .into_iter()
-                        .flat_map(|tab| tab.layout.leaves()),
-                )
-                .chain(self.tabs.iter().flat_map(|tab| tab.layout.leaves()))
-                .chain(self.detached.values().flat_map(|host| host.tabs.iter().flat_map(|tab| tab.layout.leaves())))
+            std::iter::once(self.window_focus(window))
+                .chain(panes)
                 .filter_map(|id| {
                     let opened = self.pane_profiles.get(&id)?;
+                    if opened.id != profile.id || !self.pane_profiles.route_matches(id, &self.config.profiles) {
+                        return None;
+                    }
                     let running = matches!(self.panes.get(&id)?, Pane::Rdp(view) if view.read(cx).is_running());
                     Some((id, opened, running))
                 }),
@@ -499,25 +331,28 @@ impl Workspace {
     ) {
         if self.closing
             || self.window_state.is_locked()
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.input_composing(window, cx)
             || self.window_state.prompts.is_busy()
         {
             return;
         }
-        self.sidebar_overlay_requested = false;
-        match self.profile_open_action(&profile, cx) {
+        if window.window_handle() == self.main_window {
+            self.sidebar_overlay_requested = false;
+        }
+        match self.profile_open_action(&profile, window, cx) {
             ProfileOpen::Focus(id) => {
                 self.remember_opened_connection(profile.id, cx);
                 self.focus_pane(id, window, cx);
             }
             ProfileOpen::Reconnect(id) => {
-                // Credential forms for a detached session still open in the workspace.
-                if self.tab_host_for_pane(id).is_none() {
-                    self.focus_pane(id, window, cx);
-                }
-                self.reset_reconnect(id);
-                self.open_profile(profile, Some(id), window, cx);
+                self.in_pane_window(id, window, cx, move |ws, window, cx| {
+                    if ws.profile_open_action(&profile, window, cx) == ProfileOpen::Reconnect(id) {
+                        ws.focus_pane(id, window, cx);
+                        ws.reset_reconnect(id);
+                        ws.open_profile(profile, Some(id), window, cx);
+                    }
+                });
             }
             ProfileOpen::New | ProfileOpen::AnotherSsh(_) => {
                 self.connect_profile(profile, None, window, cx);
@@ -534,22 +369,23 @@ impl Workspace {
     ) {
         if self.closing
             || self.window_state.is_locked()
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || self.input_composing(window, cx)
             || self.window_state.prompts.is_busy()
         {
             return;
         }
+        let target = self.window_focus(window);
         if let Some(axis) = axis {
             if self
                 .panes
-                .get(&self.focused)
+                .get(&target)
                 .is_none_or(|pane| pane.input_composing(cx))
             {
                 return;
             }
             let same_kind = matches!(
-                (&profile.connection, self.panes.get(&self.focused)),
+                (&profile.connection, self.panes.get(&target)),
                 (
                     Connection::Local(_) | Connection::Ssh(_) | Connection::Telnet(_),
                     Some(Pane::Terminal(_))
@@ -565,31 +401,31 @@ impl Workspace {
                         Some(Pane::Database(_))
                     )
             );
-            if same_kind && !self.can_split_target(self.focused, axis, cx) {
-                self.error =
-                    Some(i18n_key::REDIS_THIS_PANE_IS_TOO_SMALL_TO_SPLIT_ENLARGE_THE_WINDOW.into());
+            if same_kind && !self.can_split_target(target, axis, cx) {
+                self.notices.report(
+                    NoticeSource::Session(target),
+                    i18n_key::REDIS_THIS_PANE_IS_TOO_SMALL_TO_SPLIT_ENLARGE_THE_WINDOW.into(),
+                );
                 cx.notify();
                 return;
             }
-            if self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| tab.layout.leaves().len() >= 16)
+            let (tabs, active) = self.window_tabs(window.window_handle().window_id());
+            if tabs
+                .get(active)
+                .is_some_and(|tab| tab.layout.pane_ids().count() >= 16)
             {
-                self.error =
-                    Some(i18n_key::WORKSPACE_A_TAB_CAN_CONTAIN_UP_TO_16_PANES_OPEN_A.into());
+                self.notices.report(
+                    NoticeSource::Session(target),
+                    i18n_key::WORKSPACE_A_TAB_CAN_CONTAIN_UP_TO_16_PANES_OPEN_A.into(),
+                );
                 cx.notify();
                 return;
             }
         }
-        self.sidebar_overlay_requested = false;
-        self.open_profile_at(
-            profile,
-            None,
-            axis.map(|axis| (self.focused, axis)),
-            window,
-            cx,
-        );
+        if window.window_handle() == self.main_window {
+            self.sidebar_overlay_requested = false;
+        }
+        self.open_profile_at(profile, None, axis.map(|axis| (target, axis)), window, cx);
     }
     pub(super) fn add_session(
         &mut self,
@@ -643,9 +479,6 @@ impl Workspace {
                 if !same_target {
                     self.files.remove(&id);
                     self.files_subscriptions.remove(&id);
-                    if self.tools.get(&id) == Some(&SessionTool::Files) {
-                        self.tools.remove(&id);
-                    }
                 }
                 pane.update(cx, |pane, cx| {
                     pane.reconnect(session, cx);
@@ -668,25 +501,14 @@ impl Workspace {
                 title,
                 session,
                 &self.config.settings,
-                self.window_state.clone(),
+                self.host_state(window).clone(),
                 window,
                 cx,
             );
             pane.set_profile(&profile, cx);
             pane
         });
-        let subscription = cx.subscribe_in(&entity, window, |this, _entity, event, window, cx| {
-            this.pane_event(event, window, cx)
-        });
-        if let Some(previous) = self.panes.insert(id, Pane::Terminal(entity)) {
-            self.files.remove(&id);
-            self.files_subscriptions.remove(&id);
-            self.command_views.remove(&id);
-            self.command_subscriptions.remove(&id);
-            self.tools.remove(&id);
-            previous.close(cx);
-        }
-        self.subscriptions.insert(id, subscription);
+        self.install_pane(id, Pane::Terminal(entity), cx);
         if reconnect.is_some() {
             self.finish_reconnect(id, profile, refocus, window, cx);
         } else {
@@ -712,23 +534,12 @@ impl Workspace {
                 id,
                 profile.name.clone(),
                 launch,
-                self.window_state.clone(),
+                self.host_state(window).clone(),
                 window,
                 cx,
             )
         });
-        let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-            this.pane_event(event, window, cx)
-        });
-        if let Some(previous) = self.panes.insert(id, Pane::Redis(view)) {
-            self.files.remove(&id);
-            self.files_subscriptions.remove(&id);
-            self.command_views.remove(&id);
-            self.command_subscriptions.remove(&id);
-            self.tools.remove(&id);
-            previous.close(cx);
-        }
-        self.subscriptions.insert(id, subscription);
+        self.install_pane(id, Pane::Redis(view), cx);
         if reconnect.is_some() {
             self.finish_reconnect(id, profile, refocus, window, cx);
         } else {
@@ -758,7 +569,7 @@ impl Workspace {
                 id,
                 profile.name.clone(),
                 launch,
-                self.window_state.clone(),
+                self.host_state(window).clone(),
                 window,
                 cx,
             )
@@ -766,18 +577,7 @@ impl Workspace {
         if let Some(draft) = draft {
             view.update(cx, |view, cx| view.restore_draft(draft, cx));
         }
-        let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-            this.pane_event(event, window, cx)
-        });
-        if let Some(previous) = self.panes.insert(id, Pane::Elasticsearch(view)) {
-            self.files.remove(&id);
-            self.files_subscriptions.remove(&id);
-            self.command_views.remove(&id);
-            self.command_subscriptions.remove(&id);
-            self.tools.remove(&id);
-            previous.close(cx);
-        }
-        self.subscriptions.insert(id, subscription);
+        self.install_pane(id, Pane::Elasticsearch(view), cx);
         if reconnect.is_some() {
             self.finish_reconnect(id, profile, refocus, window, cx);
         } else {
@@ -805,22 +605,11 @@ impl Workspace {
             _ => None,
         });
         let view =
-            cx.new(|cx| DatabaseView::new(id, launch, self.window_state.clone(), window, cx));
+            cx.new(|cx| DatabaseView::new(id, launch, self.host_state(window).clone(), window, cx));
         if let Some(draft) = draft {
             view.update(cx, |view, cx| view.restore_draft(draft, cx));
         }
-        let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-            this.pane_event(event, window, cx)
-        });
-        if let Some(previous) = self.panes.insert(id, Pane::Database(view)) {
-            self.files.remove(&id);
-            self.files_subscriptions.remove(&id);
-            self.command_views.remove(&id);
-            self.command_subscriptions.remove(&id);
-            self.tools.remove(&id);
-            previous.close(cx);
-        }
-        self.subscriptions.insert(id, subscription);
+        self.install_pane(id, Pane::Database(view), cx);
         // Keep the saved identity as the baseline; the view owns its current database.
         let profile = self
             .config
@@ -865,7 +654,7 @@ impl Workspace {
                 profile.name.clone(),
                 launch,
                 audio_muted,
-                self.window_state.clone(),
+                self.host_state(window).clone(),
                 window,
                 cx,
             )
@@ -873,18 +662,7 @@ impl Workspace {
         if let Some(preview) = preview {
             view.update(cx, |view, cx| view.restore_desktop_preview(preview, cx));
         }
-        let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-            this.pane_event(event, window, cx)
-        });
-        if let Some(previous) = self.panes.insert(id, Pane::Rdp(view)) {
-            self.files.remove(&id);
-            self.files_subscriptions.remove(&id);
-            self.command_views.remove(&id);
-            self.command_subscriptions.remove(&id);
-            self.tools.remove(&id);
-            previous.close(cx);
-        }
-        self.subscriptions.insert(id, subscription);
+        self.install_pane(id, Pane::Rdp(view), cx);
         if reconnect.is_some() {
             self.finish_reconnect(id, profile, refocus, window, cx);
         } else {
@@ -912,7 +690,7 @@ impl Workspace {
         }
         if self.focused != id {
             ReconnectFocus::Elsewhere
-        } else if self.utility_focus.contains_focused(window, cx) {
+        } else if self.dock.focus.contains_focused(window, cx) {
             ReconnectFocus::Tool
         } else if self
             .panes
@@ -933,6 +711,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.notices.resolve(NoticeSource::Session(id));
+        self.notices.resolve(NoticeSource::Profile(profile.id));
         // Automatic recovery is initiated by the workspace timer. Replacement views
         // must receive events and paint on the window that owns the session now.
         self.bind_detached_pane(id, window, cx);
@@ -957,39 +737,46 @@ impl Workspace {
             }
         }
         self.session_names.assign(id, &profile, None);
-        self.pane_profiles.insert(id, profile);
+        self.pane_profiles.bind(id, profile, &self.config.profiles);
         self.refresh_session_name(id, cx);
         self.regroup_tabs();
-        if self.utility_overlay && !self.utility_is_open() {
-            self.utility_overlay = false;
+        if self.dock.overlay && !self.utility_is_open() {
+            self.dock.overlay = false;
         }
         self.sync_visibility(cx);
-        if !self.lock_screen.locked {
+        if !self.lock_screen.locked && window.window_handle() == self.main_window {
             if let Some(tab) = self.tabs.get(self.active) {
                 window.set_window_title(&format!("{} — RustTerm", self.workspace_tab_title(tab)));
             }
             if self.focused == id
-                && self.modal.is_none()
-                && !self.palette.open
+                && self.modal_in(window).is_none()
+                && !self.ui_for(window).palette.is_open()
                 && !self.authentication.read(cx).is_active()
                 && !self.window_state.prompts.is_busy()
                 && !self.input_composing(window, cx)
             {
                 match refocus {
                     ReconnectFocus::Pane => self.restore_focus(window, cx),
-                    ReconnectFocus::Tool
-                        if self.utility_is_open() && !self.tools.contains_key(&id) =>
-                    {
-                        self.utility_focus.focus(window)
-                    }
+                    ReconnectFocus::Tool if self.utility_is_open() => self.dock.focus.focus(window),
                     _ => {}
                 }
             }
         }
         cx.notify();
     }
-    fn discard_unplaced_pane(&mut self, id: usize, error: &'static str, cx: &mut Context<Self>) {
-        self.error = Some(error.into());
+    fn discard_unplaced_pane(
+        &mut self,
+        id: usize,
+        target: usize,
+        error: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let source = if self.panes.contains_key(&target) {
+            NoticeSource::Session(target)
+        } else {
+            NoticeSource::Workspace
+        };
+        self.notices.report(source, error.into());
         if let Some(pane) = self.panes.remove(&id) {
             pane.close(cx);
         }
@@ -1003,10 +790,12 @@ impl Workspace {
             .and_then(|host| self.detached.get(&host))
         {
             let handle = host.handle.into();
+            if handle == window.window_handle() {
+                return;
+            }
             let state = host.state.clone();
-            let owner = cx.weak_entity();
             let _ = super::tab_windows::with_window(handle, window, cx, |w, cx| {
-                self.rehost_pane(id, &state, w, &owner, cx);
+                self.rehost_pane(id, &state, w, cx);
             });
         }
     }
@@ -1026,22 +815,20 @@ impl Workspace {
         let tabs = secondary.map_or(&self.tabs, |host| &host.tabs);
         let tab = tabs
             .iter()
-            .position(|tab| tab.layout.leaves().contains(&target))
+            .position(|tab| tab.layout.contains(target))
             .ok_or(CLOSED)?;
-        if tabs[tab].layout.leaves().len() >= 16 {
+        if tabs[tab].layout.pane_ids().count() >= 16 {
             return Err(i18n_key::WORKSPACE_A_TAB_CAN_CONTAIN_UP_TO_16_PANES_OPEN_A);
         }
-        let (area, layout) = if let Some(host) = secondary {
-            let area = super::tab_windows::with_window(host.handle.into(), window, cx, |w, _| {
-                super::tab_windows::content_size(w, false)
+        let area = if let Some(host) = secondary {
+            super::tab_windows::with_window(host.handle.into(), window, cx, |w, cx| {
+                self.session_layout(w, false, cx).area
             })
-            .map_err(|_| CLOSED)?;
-            let mut layout = tabs[tab].layout.clone();
-            layout.fit(area, &|id| self.panes[&id].minimum_size(cx));
-            (area, layout)
+            .map_err(|_| CLOSED)?
         } else {
-            (self.terminal_size, self.fitted_layout(&tabs[tab], cx))
+            self.main_ui.area
         };
+        let layout = self.fitted_layout(&tabs[tab], area, cx);
         let extent = layout.pane_size(target, area).ok_or(CLOSED)?;
         let ratio = if area == (0., 0.) {
             // Initial local panes are created before the first layout pass.
@@ -1066,6 +853,31 @@ impl Workspace {
             .ok_or(CLOSED)
     }
 
+    pub(super) fn open_hosted_tab(
+        &mut self,
+        pane: usize,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.id();
+        let tab = Tab {
+            id,
+            title,
+            pinned: false,
+            layout: PaneNode::Leaf(pane),
+            focused: pane,
+        };
+        if let Some(host) = self.detached.get_mut(&window.window_handle().window_id()) {
+            host.tabs.push(tab);
+            host.zoomed = None;
+        } else {
+            self.tabs.push(tab);
+            self.zoomed = None;
+        }
+        self.select_hosted_tab(id, window, cx);
+    }
+
     fn place_pane(
         &mut self,
         id: usize,
@@ -1076,43 +888,45 @@ impl Workspace {
     ) {
         let destination = if let Some((target, axis)) = split {
             match self.insert_split(id, target, axis, window, cx) {
-                Ok(tab) => tab,
+                Ok(tab) => Some(tab),
                 Err(error) => {
-                    self.discard_unplaced_pane(id, error, cx);
+                    self.discard_unplaced_pane(id, target, error, cx);
                     return;
                 }
             }
         } else {
-            let tab_id = self.id();
-            self.tabs.push(Tab {
-                id: tab_id,
-                title: profile.name.clone(),
-                pinned: false,
-                layout: PaneNode::Leaf(id),
-                focused: id,
-            });
-            self.tabs.len() - 1
+            None
         };
+        self.notices.resolve(NoticeSource::Profile(profile.id));
         self.remember_opened_connection(profile.id, cx);
-        let saved_number = self.restoring_session_number(profile.id);
+        let position = self.restored_position(profile.id, window);
+        let restoring = position.is_some();
+        let saved_number = position.and_then(|position| position.ssh_session);
         self.session_names.assign(id, &profile, saved_number);
-        self.pane_profiles.insert(id, profile);
+        let title = profile.name.clone();
+        self.pane_profiles.bind(id, profile, &self.config.profiles);
         self.refresh_session_name(id, cx);
-        if let Some(host) = self
-            .tab_host_for_pane(id)
-            .and_then(|which| self.detached.get_mut(&which))
-        {
-            host.zoomed = None;
-            self.bind_detached_pane(id, window, cx);
-            self.focus_detached_pane(id, cx);
+        if let Some(index) = destination {
+            if let Some(host) = self
+                .tab_host_for_pane(id)
+                .and_then(|which| self.detached.get_mut(&which))
+            {
+                host.zoomed = None;
+                self.bind_detached_pane(id, window, cx);
+                self.focus_detached_pane(id, window, cx);
+            } else {
+                self.zoomed = None;
+                self.focused = id;
+                self.tabs[index].focused = id;
+                self.set_active(index, window, cx);
+            }
         } else {
-            self.zoomed = None;
-            self.focused = id;
-            self.tabs[destination].focused = id;
-            self.set_active(destination, window, cx);
+            self.open_hosted_tab(id, title, window, cx);
         }
         self.window_state.record("session-created", id);
-        self.capture_restored_pane(id, window, cx);
+        if restoring {
+            self.capture_restored_pane(id, cx);
+        }
     }
     pub(super) fn local_session(&self, config: &LocalConfig) -> anyhow::Result<Session> {
         Session::spawn_local(
@@ -1143,8 +957,10 @@ impl Workspace {
                     self.command_notices.push(*notice);
                 }
             }
-            PaneEvent::RevealRemotePath { index, path, .. } => {
-                if self.tool_targets_pane(self.focused, event, cx) {
+            PaneEvent::RevealRemotePath { index, path, run } => {
+                if *index == self.window_focus(window)
+                    && matches!(self.panes.get(index), Some(Pane::Terminal(pane)) if pane.read(cx).history_run() == Some(*run))
+                {
                     self.open_session_tool(SessionTool::Files, window, cx);
                     if let Some(files) = self.files.get(index) {
                         files.update(cx, |files, cx| files.reveal_path(path.clone(), cx));
@@ -1152,17 +968,21 @@ impl Workspace {
                 }
             }
             PaneEvent::DirectoryChanged(id) => {
-                if *id != self.focused || self.active_files().is_none() {
+                if *id != self.window_focus(window) || self.active_files(window).is_none() {
                     return;
                 }
             }
             PaneEvent::Focused(id) => {
                 self.acknowledge_command(*id);
-                if let Some(tab) = self.tabs.get_mut(self.active)
-                    && tab.layout.leaves().contains(id)
+                let host = window.window_handle().window_id();
+                if let Some((tabs, active)) = self.window_tabs_mut(host)
+                    && let Some(tab) = tabs.get_mut(*active)
+                    && tab.layout.contains(*id)
                 {
-                    self.focused = *id;
                     tab.focused = *id;
+                    if window.window_handle() == self.main_window {
+                        self.focused = *id;
+                    }
                 }
             }
             PaneEvent::NewTab => {
@@ -1178,14 +998,12 @@ impl Workspace {
                 self.open_profile(profile, None, window, cx);
             }
             PaneEvent::NextPane => {
-                let ids = self
-                    .tabs
-                    .get(self.active)
-                    .map(|tab| tab.layout.leaves())
-                    .unwrap_or_default();
-                if !ids.is_empty() {
-                    let current = ids.iter().position(|id| *id == self.focused).unwrap_or(0);
-                    self.focus_pane(ids[(current + 1) % ids.len()], window, cx);
+                let (tabs, active) = self.window_tabs(window.window_handle().window_id());
+                if let Some(tab) = tabs.get(active) {
+                    let ids = tab.layout.leaves();
+                    if let Some(current) = ids.iter().position(|id| *id == tab.focused) {
+                        self.focus_pane(ids[(current + 1) % ids.len()], window, cx);
+                    }
                 }
             }
             PaneEvent::Split(axis) => self.split(*axis, window, cx),
@@ -1204,7 +1022,7 @@ impl Workspace {
                 {
                     return;
                 }
-                if self.reconnect_container(*id, cx) {
+                if self.reconnect_container(*id, cx) || self.reject_changed_target(*id, cx) {
                     return;
                 }
                 self.reset_reconnect(*id);
@@ -1215,6 +1033,9 @@ impl Workspace {
             PaneEvent::ReconnectPlainShell { index, run } => {
                 if !matches!(self.panes.get(index), Some(Pane::Terminal(view)) if view.read(cx).refused_shell_run() == Some(*run))
                 {
+                    return;
+                }
+                if self.reject_changed_target(*index, cx) {
                     return;
                 }
                 let retry = Reconnect::PlainShell {
@@ -1238,6 +1059,9 @@ impl Workspace {
                 self.open_pve_link(*index, *vm_id, window, cx)
             }
             PaneEvent::DatabaseChanged { index, database } => {
+                if self.reject_changed_target(*index, cx) {
+                    return;
+                }
                 if let Some(mut profile) = self.profile_for_pane(*index, cx) {
                     let config = match &mut profile.connection {
                         Connection::Mysql(config)
@@ -1247,7 +1071,8 @@ impl Workspace {
                     };
                     config.database = database.clone();
                     if let Err(error) = config.validate() {
-                        self.error = Some(Message::from_error(error));
+                        self.notices
+                            .report(NoticeSource::Session(*index), Message::from_error(error));
                     } else {
                         self.reset_reconnect(*index);
                         self.open_profile(profile, Some(*index), window, cx);
@@ -1257,6 +1082,10 @@ impl Workspace {
             PaneEvent::RdpViewChanged { index, view } => {
                 if let Some(profile) = self.pane_profiles.get(index)
                     && matches!(profile.connection, Connection::Rdp(_))
+                    && self
+                        .pane_profiles
+                        .change(*index, &self.config.profiles)
+                        .is_none()
                 {
                     self.config.rdp_views.insert(profile.id, *view);
                     self.mark_workspace_dirty(cx);
@@ -1266,7 +1095,8 @@ impl Workspace {
             | PaneEvent::PveCertificateTrusted { index, fingerprint } => {
                 self.remember_server_certificate(*index, fingerprint, cx);
             }
-            PaneEvent::Close(id) => self.confirm_close(vec![*id], window, cx),
+            PaneEvent::Close(id) => self.confirm_hosted_close(vec![*id], window, cx),
+            PaneEvent::TransferChanged => {}
             PaneEvent::Activity => {
                 for (id, pane) in &self.panes {
                     let state = pane.diagnostic_state(cx);
@@ -1279,14 +1109,17 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(profile) = self.profile_for_pane(self.focused, cx) {
+        let id = self.window_focus(window);
+        if !self.reject_changed_target(id, cx)
+            && let Some(profile) = self.profile_for_pane(id, cx)
+        {
             self.connect_profile(profile, Some(axis), window, cx);
         }
     }
     pub(super) fn delete_pane_resources(&mut self, ids: &[usize], cx: &mut Context<Self>) {
         for id in ids {
+            self.notices.resolve(NoticeSource::Session(*id));
             self.reset_reconnect(*id);
-            self.tools.remove(id);
             self.acknowledge_command(*id);
             self.command_views.remove(id);
             self.command_subscriptions.remove(id);
@@ -1324,8 +1157,8 @@ impl Workspace {
                 })
             })
             .collect();
-        self.split_bounds.clear();
-        self.dragging = None;
+        self.main_ui.split_bounds.clear();
+        self.main_ui.dragging = None;
         let active_id = self.tab_history.after_close(
             self.config.settings.tab_switch_order,
             &previous_tabs,
@@ -1355,14 +1188,14 @@ impl ProfileOpen {
         let matching = panes
             .into_iter()
             .filter(|(_, opened, _)| opened.id == profile.id);
-        if let Connection::Rdp(target) = &profile.connection {
+        if matches!(profile.connection, Connection::Rdp(_)) {
             let mut same_target = None;
             let mut old_target = None;
             for (id, opened, running) in matching {
-                let Connection::Rdp(previous) = &opened.connection else {
+                if !matches!(opened.connection, Connection::Rdp(_)) {
                     continue;
-                };
-                if previous.same_auth_identity(target) {
+                }
+                if opened.connection.same_session_target(&profile.connection) {
                     if running {
                         return Self::Focus(id);
                     }
@@ -1375,7 +1208,9 @@ impl ProfileOpen {
                 .or(old_target)
                 .map_or(Self::New, Self::Reconnect);
         }
-        let mut matching = matching.map(|(id, _, _)| id);
+        let mut matching = matching
+            .filter(|(_, opened, _)| opened.connection.same_session_target(&profile.connection))
+            .map(|(id, _, _)| id);
         let Some(first) = matching.next() else {
             return Self::New;
         };
@@ -1559,6 +1394,85 @@ mod tests {
         cx.update(|_, cx| assert_eq!(workspace.read(cx).focused, second_pane));
 
         let (_, replacement) = open("replacement", Some(first_pane), cx);
+        let detached = workspace.update_in(cx, |ws, window, cx| {
+            let id = ws
+                .tabs
+                .iter()
+                .find(|tab| tab.focused == first_pane)
+                .unwrap()
+                .id;
+            ws.move_dragged_tab(id, None, None, window, cx);
+            let host = ws.tab_host_for_pane(first_pane).unwrap();
+            let local = ws
+                .tabs
+                .iter()
+                .find(|tab| tab.focused != second_pane)
+                .unwrap()
+                .id;
+            ws.move_dragged_tab(local, Some(host), None, window, cx);
+            assert_ne!(ws.detached_active_pane(host), Some(first_pane));
+            ws.detached[&host].handle
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(window.is_window_active());
+            assert!(window.is_fullscreen());
+            assert_eq!(workspace.read(cx).focused, second_pane);
+            assert_eq!(
+                second.read(cx).desktop_instances().collect::<Vec<_>>(),
+                [second.entity_id(), replacement.entity_id()]
+            );
+        });
+        let title = cx.debug_bounds("rdp-session-title").unwrap().center();
+        cx.simulate_click(title, modifiers);
+        let list = cx.debug_bounds("rdp-session-list").unwrap();
+        cx.simulate_click(
+            gpui::point(list.center().x, list.bottom() - gpui::px(20.)),
+            modifiers,
+        );
+        cx.run_until_parked();
+        detached
+            .update(cx, |_, w, cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.window_focus(w), first_pane);
+                assert_eq!(ws.focused, second_pane);
+                assert!(!w.is_fullscreen());
+                assert!(replacement.read(cx).focus_handle().is_focused(w));
+            })
+            .unwrap();
+        let mut other = gpui::VisualTestContext::from_window(detached.into(), cx);
+        workspace.update_in(&mut other, |ws, window, cx| {
+            window.toggle_fullscreen();
+            ws.notices.report(
+                NoticeSource::Session(first_pane),
+                rustterm::i18n::Message::from_error("clipboard unavailable"),
+            );
+            cx.notify();
+        });
+        other.run_until_parked();
+        assert!(other.debug_bounds("workspace-error").is_some());
+        assert!(cx.debug_bounds("workspace-error").is_none());
+        let dismiss = other.debug_bounds("dismiss-workspace-error").unwrap();
+        let viewport = other.update(|window, _| window.viewport_size());
+        assert!(
+            dismiss.right() <= viewport.width && dismiss.bottom() <= viewport.height,
+            "{dismiss:?} outside {viewport:?}"
+        );
+        other.simulate_click(dismiss.center(), Default::default());
+        other.run_until_parked();
+        assert!(
+            other.read(|cx| workspace.read(cx).notices.latest().is_none()),
+            "click on {dismiss:?} in {viewport:?} did not dismiss the error"
+        );
+        workspace.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            assert!(window.is_fullscreen());
+            // Restore the local target for the stale-instance and lock checks below.
+            let tab = ws.detached[&detached.window_id()].tabs[0].id;
+            ws.move_dragged_tab(tab, Some(ws.main_window.window_id()), None, window, cx);
+            ws.focus_pane(second_pane, window, cx);
+        });
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 let switch = |target: &Entity<RdpView>| PaneEvent::SwitchDesktop {
@@ -1692,8 +1606,12 @@ mod tests {
         ws.update_in(cx, |ws, window, cx| {
             ws.panes[&id].close(cx);
             assert_eq!(
-                ws.profile_open_action(&profile, cx),
+                ws.profile_open_action(&profile, window, cx),
                 ProfileOpen::Reconnect(id)
+            );
+            ws.notices.report(
+                NoticeSource::Session(id),
+                Message::from_error("old desktop"),
             );
             ws.reconnect_with_credentials(
                 profile,
@@ -1716,6 +1634,14 @@ mod tests {
         .unwrap();
         ws.update_in(cx, |ws, _, cx| {
             assert!(ws.tab_host_for_pane(id).is_some());
+            assert!(
+                ws.notices.latest().is_none(),
+                "old desktop error survived reconnect"
+            );
+            ws.notices.report(
+                NoticeSource::Session(id),
+                Message::from_error("new desktop"),
+            );
             let Pane::Rdp(view) = &ws.panes[&id] else {
                 panic!("expected desktop")
             };
@@ -1729,6 +1655,10 @@ mod tests {
             let ws = ws.read(cx);
             assert!(!ws.panes.contains_key(&id));
             assert!(ws.detached.is_empty());
+            assert!(
+                ws.notices.latest().is_none(),
+                "closed desktop left an orphaned error"
+            );
             assert_eq!(ws.tabs.len(), 1);
         });
     }
@@ -1759,6 +1689,30 @@ mod tests {
             Some(tr(i18n_key::WORKSPACE_QUICK_OPEN_SWITCH_DESKTOP))
         );
         assert_eq!(ProfileOpen::resolve(&ssh, []).hint(&ssh.connection), None);
+    }
+
+    #[test]
+    fn opening_an_edited_database_never_focuses_the_old_target() {
+        let original = Profile::mysql("reports", rustterm::config::SqlConfig::mysql());
+        let mut edited = original.clone();
+        let Connection::Mysql(db) = &mut edited.connection else {
+            panic!("expected MySQL")
+        };
+        db.host = "new.example.org".into();
+        assert_eq!(
+            ProfileOpen::resolve(&edited, [(7, &original, true)]),
+            ProfileOpen::New,
+        );
+        assert_eq!(
+            ProfileOpen::resolve(&edited, [(7, &original, true), (8, &edited, true)]),
+            ProfileOpen::Focus(8),
+        );
+        let mut renamed = edited.clone();
+        renamed.name = "renamed".into();
+        assert_eq!(
+            ProfileOpen::resolve(&renamed, [(8, &edited, true)]),
+            ProfileOpen::Focus(8)
+        );
     }
 
     #[test]

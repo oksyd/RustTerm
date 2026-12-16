@@ -858,3 +858,8 @@ rdp-fewer-displays = 减少一台虚拟屏幕
 rdp-more-displays = 增加一台虚拟屏幕
 
 rdp-enterprise-required = 此连接需要启用 rdp-enterprise 特性的 RustTerm。
+
+rdp-startup-options = 启动程序
+rdp-routing-options = 会话路由
+rdp-license-options = 许可设置
+rdp-applies-on-next-connection = 下次连接生效

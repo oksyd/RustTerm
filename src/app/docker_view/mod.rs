@@ -187,6 +187,14 @@ impl DockerView {
     fn interactive(&self, cx: &App) -> bool {
         self.visible() && !self.window_state.prompts.is_busy() && !self.input_composing(cx)
     }
+    pub fn rehost(&mut self, state: &WindowState, cx: &mut Context<Self>) {
+        if self.window_state.handle != state.handle {
+            // Pause the old visibility watcher without cancelling in-flight actions.
+            self.set_active(false, cx);
+            self.window_state = state.clone();
+        }
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.closed || self.active == active {
             return;

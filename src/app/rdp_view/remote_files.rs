@@ -86,6 +86,64 @@ struct FileClipboard {
 impl gpui::Global for FileClipboard {}
 
 impl RdpView {
+    pub(in crate::app) fn transfer_activity(&self) -> Option<crate::app::transfer::Activity> {
+        use crate::app::transfer::{Activity, Source, progress};
+        if self.closed || self.state != State::Connected {
+            return None;
+        }
+        if let Some(clipboard::Feedback::FileFailed { offer_id, message }) =
+            &self.clipboard.feedback
+        {
+            return Some(Activity {
+                source: Source::RdpReceive(*offer_id),
+                count: 1,
+                failed: 1,
+                detail: message.render(),
+                metric: None,
+            });
+        }
+        if let Some(transfer) = &self.incoming_files {
+            // A published virtual file is a clipboard offer, not a background download.
+            if transfer.ready() {
+                return None;
+            }
+            return Some(Activity {
+                source: Source::RdpReceive(transfer.offer_id),
+                count: 1,
+                failed: 0,
+                detail: transfer.text(),
+                metric: (transfer.received > 0)
+                    .then(|| progress(transfer.received, Some(transfer.total))),
+            });
+        }
+        let transfer = self
+            .file_transfer
+            .as_ref()
+            .filter(|t| t.available && t.bytes_sent > 0)?;
+        // CLIPRDR can request ranges repeatedly. Bytes served are not a completion percentage.
+        Some(Activity {
+            source: Source::RdpSend(transfer.offer_id),
+            count: 1,
+            failed: 0,
+            detail: transfer.text(),
+            metric: Some(crate::app::file_transfer::format_bytes(transfer.bytes_sent)),
+        })
+    }
+
+    pub(in crate::app) fn show_transfer_actions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.menu_trigger() != Some(menu::Page::Actions)
+            && self
+                .transfer_activity()
+                .is_some_and(|activity| activity.failed == 0)
+        {
+            self.toggle_menu(menu::Page::Actions, window, cx);
+        }
+    }
+
     pub(super) fn refresh_clipboard_ownership(&self, cx: &App) {
         if cx.has_global::<FileClipboard>()
             && let Some(export) = &cx.global::<FileClipboard>().current
@@ -481,7 +539,10 @@ impl RdpView {
             .is_some_and(|transfer| transfer.offer_id == offer_id)
         {
             self.cancel_remote_file_receive(cx);
-            self.error = Some(Message::new(error.message()));
+            self.clipboard.feedback = Some(clipboard::Feedback::FileFailed {
+                offer_id,
+                message: Message::new(error.message()),
+            });
             cx.emit(PaneEvent::Activity);
             cx.notify();
         }

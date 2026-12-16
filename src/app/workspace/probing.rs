@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 impl Workspace {
     pub(super) fn cancel_profile_test(&self, cx: &mut Context<Self>) {
-        if let Some(Modal::Profile(form)) = &self.modal
+        if let Some(Modal::Profile(form)) = &self.main_ui.dialog.modal
             && form.read(cx).test.is_some()
         {
             form.update(cx, |form, cx| {
@@ -37,7 +37,7 @@ impl Workspace {
     fn profile_test_current(&self, id: usize, cx: &App) -> bool {
         !self.closing
             && !self.window_state.is_locked()
-            && matches!(&self.modal, Some(Modal::Profile(form)) if form.read(cx).test.as_ref()
+            && matches!(&self.main_ui.dialog.modal, Some(Modal::Profile(form)) if form.read(cx).test.as_ref()
                 .is_some_and(|test| test.id == id && test.is_running()))
     }
 
@@ -51,12 +51,12 @@ impl Workspace {
             || self.modal_saving
             || self.window_state.is_locked()
             || self.window_state.prompts.is_busy()
-            || self.modal_composing(cx)
+            || self.main_ui.dialog.composing(cx)
             || self.authentication.read(cx).is_active()
         {
             return;
         }
-        let Some(Modal::Profile(form)) = self.modal.as_ref() else {
+        let Some(Modal::Profile(form)) = self.main_ui.dialog.modal.as_ref() else {
             return;
         };
         let form = form.clone();
@@ -67,7 +67,7 @@ impl Workspace {
             return;
         }
         self.cancel_profile_test(cx);
-        self.modal_error = None;
+        self.main_ui.dialog.error = None;
         let id = self.id();
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
@@ -84,7 +84,7 @@ impl Workspace {
                             .then(|| (this.window_state.clone(), true))
                     },
                     move |this, challenge, cx| {
-                        let Some(Modal::Profile(form)) = &this.modal else {
+                        let Some(Modal::Profile(form)) = &this.main_ui.dialog.modal else {
                             return false;
                         };
                         form.update(cx, |form, cx| {
@@ -118,7 +118,7 @@ impl Workspace {
                 let shown = form.update(cx, |form, cx| {
                     form.reveal_validation_error(&error, window, cx)
                 });
-                self.modal_error = (!shown).then(|| Message::from_error(error));
+                self.main_ui.dialog.error = (!shown).then(|| Message::from_error(error));
                 cx.notify();
                 return;
             }
@@ -129,7 +129,7 @@ impl Workspace {
                     result = &mut test => {
                         let _ = this.update(cx, |this, cx| {
                             if !this.profile_test_current(id, cx) { return; }
-                            if let Some(Modal::Profile(form)) = &this.modal {
+                            if let Some(Modal::Profile(form)) = &this.main_ui.dialog.modal {
                                 form.update(cx, |form, cx| {
                                     if let Some(test) = &mut form.test {
                                         test.finish(result, started.elapsed());

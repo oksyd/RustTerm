@@ -1,4 +1,5 @@
 use super::Workspace;
+use crate::app::workspace::NoticeSource;
 use gpui::Context;
 use rustterm::config::CredentialStore;
 use rustterm::config::{CredentialRef, ProcessCredentialStore, Profile};
@@ -9,17 +10,16 @@ use std::collections::HashSet;
 impl Workspace {
     pub(super) fn clear_save_failure(&mut self) {
         self.save_failed = false;
-        if let Some(previous) = self.last_save_error.take() {
-            for message in [&mut self.error, &mut self.modal_error] {
-                if message.as_ref() == Some(&previous) {
-                    *message = None;
-                }
-            }
+        self.notices.resolve(NoticeSource::Save);
+        if let Some(previous) = self.last_save_error.take()
+            && self.main_ui.dialog.error.as_ref() == Some(&previous)
+        {
+            self.main_ui.dialog.error = None;
         }
     }
 
     pub(super) fn save(&mut self, cx: &mut Context<Self>) {
-        self.palette.invalidate_connections();
+        self.invalidate_connection_results();
         if self.saving {
             self.save_again = true;
             return;
@@ -62,7 +62,7 @@ impl Workspace {
                             error = Message::from_error(error)
                         );
                         this.last_save_error = Some(message.clone());
-                        this.error = Some(message);
+                        this.notices.report(NoticeSource::Save, message);
                         // Do not remove either old or new secrets after an uncertain commit.
                     }
                 }
@@ -104,10 +104,7 @@ impl Workspace {
                             i18n_key::CONNECTIONS_CREDENTIAL_CLEANUP_COULD_NOT_BE_CONFIRMED_ERROR,
                             error = Message::from_error(error)
                         );
-                        this.error = Some(match this.error.take() {
-                            Some(previous) => Message::join([previous, message], "\n"),
-                            None => message,
-                        });
+                        this.notices.report(NoticeSource::Workspace, message);
                     }
                     this.cleanup_credentials(cx);
                     cx.notify();

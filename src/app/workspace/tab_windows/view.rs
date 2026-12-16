@@ -7,17 +7,10 @@ pub(in crate::app::workspace) struct DetachedWindow {
     // GPUI performs an initial draw inside open_window, before the workspace receives the handle.
     pub(super) ready: bool,
     _changes: Subscription,
+    _bounds: Subscription,
     title: String,
     #[cfg(windows)]
     placement: crate::app::window_placement::Tracker,
-}
-
-pub(in crate::app::workspace) fn content_size(window: &Window, immersive: bool) -> (f32, f32) {
-    let area = WindowFrame::new(window).content_size(window.viewport_size());
-    (
-        f32::from(area.width),
-        (f32::from(area.height) - if immersive { 0. } else { ui::TITLE_HEIGHT }).max(0.),
-    )
 }
 
 impl DetachedWindow {
@@ -40,6 +33,15 @@ impl DetachedWindow {
             #[cfg(windows)]
             placement: Default::default(),
             _changes: cx.observe(&owner, |_, _, cx| cx.notify()),
+            _bounds: cx.observe_window_bounds(window, move |this, window, cx| {
+                if this.ready {
+                    let _ = this.owner.update(cx, |ws, cx| {
+                        if ws.detached.contains_key(&id) {
+                            ws.record_window_bounds(window, cx);
+                        }
+                    });
+                }
+            }),
         }
     }
 
@@ -173,7 +175,10 @@ impl Workspace {
     }
     fn detached_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let controls = super::super::chrome::window_controls_width(window);
-        let strip = self.render_tabs(content_size(window, false).0 - controls, window, cx);
+        let width = WindowFrame::new(window)
+            .content_size(window.viewport_size())
+            .width;
+        let strip = self.render_tabs(f32::from(width) - controls, window, cx);
         let bar = div()
             .id("detached-window-titlebar")
             .h(px(ui::TITLE_HEIGHT))
@@ -202,75 +207,21 @@ impl Workspace {
         if self.menu_key(event, window, cx) {
             return;
         }
-        let id = window.window_handle().window_id();
-        let Some(focused) = self.detached_active_pane(id) else {
-            return;
-        };
-        if matches!(self.panes.get(&focused), Some(Pane::Rdp(view)) if view.read(cx).captures_keyboard())
-        {
+        if self.rdp_captures_keyboard(window, cx) {
             return;
         }
         if Self::is_lock_shortcut(event) {
-            let owner = cx.weak_entity();
-            let main = self.main_window;
-            cx.defer(move |cx| {
-                let _ = main.update(cx, |_, w, cx| {
-                    let _ = owner.update(cx, |ws, cx| {
-                        w.activate_window();
-                        ws.lock_workspace(w, cx);
-                    });
-                });
-            });
-        } else if super::super::palette::is_reconnect_shortcut(&event.keystroke)
-            && let Some(Pane::Terminal(view)) = self.panes.get(&focused)
-        {
-            if !event.is_held
-                && !self.window_state.prompts.is_busy()
-                && !view.read(cx).input_composing(cx)
-            {
-                view.update(cx, |view, cx| view.reconnect_ended(None, window, cx));
-            }
-        } else {
-            let modifiers = event.keystroke.modifiers;
-            if event.keystroke.key != "tab"
-                || !modifiers.control
-                || modifiers.platform
-                || modifiers.alt
-                || self.window_state.prompts.is_busy()
-                || self
-                    .panes
-                    .get(&focused)
-                    .is_some_and(|pane| pane.input_composing(cx))
-            {
-                return;
-            }
-            let Some(host) = self.detached.get_mut(&id) else {
-                return;
-            };
-            let next = match self.config.settings.tab_switch_order {
-                rustterm::config::TabSwitchOrder::TabBar => {
-                    tab_history::adjacent(host.active, host.tabs.len(), modifiers.shift)
-                }
-                rustterm::config::TabSwitchOrder::RecentlyUsed => host
-                    .tabs
-                    .get(host.active)
-                    .and_then(|tab| host.history.step(tab.id, modifiers.shift))
-                    .and_then(|id| host.tabs.iter().position(|tab| tab.id == id)),
-            };
-            if let Some(index) = next {
-                host.active = index;
-                host.zoomed = None;
-                let focused = host.tabs[index].focused;
-                if let Some(pane) = self.panes.get(&focused) {
-                    pane.focus_handle(cx).focus(window);
-                }
-                self.acknowledge_command(focused);
-                self.sync_visibility(cx);
-                cx.notify();
-            }
+            self.in_workspace_window(self.main_window, window, cx, Self::lock_workspace);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
         }
-        window.prevent_default();
-        cx.stop_propagation();
+        if self.closing || self.authentication.read(cx).is_active() {
+            return;
+        }
+        if !self.navigate_session(event, window, cx) {
+            self.session_shortcuts(event, window, cx);
+        }
     }
 
     fn render_detached(
@@ -307,38 +258,29 @@ impl Workspace {
                 );
             return frame.wrap(mask, window);
         }
+        self.bind_modal(window, cx);
+        self.sync_session_panels(window, cx);
+        let immersive = self.sync_desktop_mode(window, cx);
         let Some(host) = self.detached.get(&id) else {
             return div().into_any_element();
         };
         let Some(tab) = host.tabs.get(host.active) else {
             return div().into_any_element();
         };
-        let focused = tab.focused;
-        let immersive = window.is_fullscreen()
-            && matches!(self.panes.get(&focused), Some(Pane::Rdp(view)) if view.read(cx).has_desktop());
         let title = format!("{} — RustTerm", self.workspace_tab_title(tab));
         if title != *last_title {
             window.set_window_title(&title);
             *last_title = title;
         }
-        let mut node = if immersive {
-            Some(focused)
-        } else {
-            host.zoomed
-        }
-        .map(PaneNode::Leaf)
-        .unwrap_or_else(|| tab.layout.clone());
         if !window.is_window_active() || immersive {
             self.dismiss_menu(window, cx);
         }
         let toolbar = (!immersive).then(|| self.detached_titlebar(window, cx));
-        let area = content_size(window, immersive);
-        node.fit(area, &|pane| self.panes[&pane].minimum_size(cx));
-        if immersive {
-            self.sync_desktop_sessions(window, cx);
-        }
-        let body = self.render_node(&node, area, cx);
+        let layout = self.session_layout(window, immersive, cx);
+        let body = self.render_session_area(&layout, window, cx);
+        let footer = self.window_footer(immersive, layout.dock_width(), window, cx);
         let root = div()
+            .track_focus(&self.ui_for(window).root)
             .size_full()
             .relative()
             .flex()
@@ -363,19 +305,16 @@ impl Workspace {
                 },
             ))
             .on_mouse_move(cx.listener(|ws, event, window, cx| ws.drag_resize(event, window, cx)))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |ws, event: &gpui::MouseUpEvent, window, cx| {
-                    ws.dragging = None;
-                    if let Some(Pane::Terminal(view)) = ws.panes.get(&focused) {
-                        view.update(cx, |view, cx| {
-                            view.drag_selection(event.position, true, window, cx)
-                        });
-                    }
-                }),
-            )
-            .child(div().flex_1().min_h_0().min_w_0().child(body))
-            .children(self.render_menu(window, cx));
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
+            .child(body)
+            .children(footer)
+            .on_key_down(cx.listener(Self::window_key))
+            .children(self.render_menu(window, cx))
+            .children(self.render_modal(window, cx))
+            .when(
+                self.ui_for(window).palette.is_open() && !self.authentication.read(cx).is_active(),
+                |root| root.child(self.render_palette(window, cx)),
+            );
         frame.wrap(root, window)
     }
 }

@@ -9,7 +9,6 @@ use rustterm::{
 #[derive(Default)]
 pub(super) struct Ports {
     pub registry: ForwardRegistry,
-    panel: Option<Entity<TunnelPanel>>,
     synchronized: HashMap<Uuid, ForwardSettings>,
     poll: Option<Task<()>>,
     status: (usize, usize),
@@ -131,9 +130,10 @@ impl Workspace {
         }));
     }
 
-    pub(super) fn active_ports(&self) -> Option<Entity<TunnelPanel>> {
-        (self.dock_tool == Some(SessionTool::Ports))
-            .then(|| self.ports.panel.clone())
+    pub(super) fn active_ports(&self, window: &Window) -> Option<Entity<TunnelPanel>> {
+        let dock = self.window_dock(window);
+        (dock.tool() == Some(SessionTool::Ports))
+            .then(|| dock.ports.clone())
             .flatten()
     }
 
@@ -157,14 +157,17 @@ impl Workspace {
     }
 
     pub(super) fn open_all_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lock_screen.locked || self.modal.is_some() {
+        if self.lock_screen.locked || self.modal_in(window).is_some() {
             return;
         }
         self.open_session_tool(SessionTool::Ports, window, cx);
     }
 
     pub(super) fn sync_port_panel(&mut self, cx: &mut Context<Self>) {
-        if self.dock_tool != Some(SessionTool::Ports) && self.ports.panel.is_none() {
+        if !std::iter::once(&self.dock)
+            .chain(self.detached.values().map(|host| &host.dock))
+            .any(|dock| dock.tool() == Some(SessionTool::Ports))
+        {
             return;
         }
         let mut connections: Vec<_> = self
@@ -184,15 +187,27 @@ impl Workspace {
             })
             .collect();
         connections.sort_by(|a, b| a.0.cmp(&b.0));
-        if connections.is_empty() {
-            self.ports.panel = None;
-        } else if let Some(panel) = &self.ports.panel {
-            panel.update(cx, |panel, cx| panel.update_connections(connections, cx));
-        } else {
-            self.ports.panel =
-                Some(cx.new(|cx| {
-                    TunnelPanel::connections(connections, self.window_state.clone(), cx)
-                }));
+        let docks = std::iter::once((&mut self.dock, &self.window_state)).chain(
+            self.detached
+                .values_mut()
+                .map(|host| (&mut host.dock, &host.state)),
+        );
+        for (dock, state) in docks {
+            if dock.tool() != Some(SessionTool::Ports) {
+                continue;
+            }
+            if connections.is_empty() {
+                dock.ports = None;
+            } else if let Some(panel) = &dock.ports {
+                panel.update(cx, |panel, cx| {
+                    panel.update_connections(connections.clone(), cx)
+                });
+            } else {
+                dock.ports =
+                    Some(cx.new(|cx| {
+                        TunnelPanel::connections(connections.clone(), state.clone(), cx)
+                    }));
+            }
         }
     }
 }

@@ -35,10 +35,10 @@ impl Workspace {
         );
         let requested = self.menu_size(parent, limits.size, cx);
         let parent_bounds = if let Some(index) = menu.button_index() {
-            let trigger = self.menu_button_bounds[index]?;
+            let trigger = self.ui_for(window).menu.button_bounds[index]?;
             ui::popup::at_button(trigger, requested, limits, menu.category().is_none())
         } else {
-            fit_popup(self.menu_anchor, requested, limits)
+            fit_popup(self.ui_for(window).menu.anchor, requested, limits)
         };
         let mut backdrop = div()
             .absolute()
@@ -61,7 +61,8 @@ impl Workspace {
                 )
                 .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
         }
-        backdrop = backdrop.child(self.render_menu_popup(parent, parent_bounds, content, cx));
+        backdrop =
+            backdrop.child(self.render_menu_popup(parent, parent_bounds, content, window, cx));
         if menu == Menu::NewConnection {
             let index = Menu::File
                 .items()
@@ -70,14 +71,15 @@ impl Workspace {
                 .expect("File contains the connection submenu");
             let row_y = parent_bounds.top()
                 + px(MENU_PADDING + index as f32 * ROW_HEIGHT)
-                + self.menu_scroll.offset().y;
+                + self.ui_for(window).menu.scroll.offset().y;
             let child_bounds = place_submenu(
                 parent_bounds,
                 row_y,
                 self.menu_size(menu, limits.size, cx),
                 limits,
             );
-            backdrop = backdrop.child(self.render_menu_popup(menu, child_bounds, content, cx));
+            backdrop =
+                backdrop.child(self.render_menu_popup(menu, child_bounds, content, window, cx));
         }
         Some(backdrop.into_any_element())
     }
@@ -103,11 +105,12 @@ impl Workspace {
         )
     }
 
-    fn disabled_action_reason(&self, action: MenuAction) -> &'static str {
+    fn disabled_action_reason(&self, action: MenuAction, window: &Window) -> &'static str {
         use MenuAction::*;
-        if self.utility_overlay && !action.is_tab_action() {
+        if self.window_dock(window).overlay && !action.is_tab_action() {
             return i18n_key::WORKSPACE_CLOSE_OVERLAY_FIRST;
         }
+        let pane = self.panes.get(&self.window_focus(window));
         match action {
             GroupToRoot => i18n_key::WORKSPACE_GROUP_AT_ROOT,
             CloseTab | CloseOtherTabs | CloseTabsToRight | CloseTabGroup => {
@@ -116,11 +119,9 @@ impl Workspace {
             Zoom => i18n_key::WORKSPACE_ZOOM_NEEDS_SPLIT,
             Files => i18n_key::WORKSPACE_TOOL_NEEDS_SSH,
             LineNumbers | LineTimestamps | Highlight => i18n_key::WORKSPACE_SELECT_TERMINAL,
-            _ if self.panes.is_empty() => i18n_key::WORKSPACE_ACTION_NEEDS_SESSION,
-            Paste if matches!(self.panes.get(&self.focused), Some(Pane::Terminal(_))) => {
-                i18n_key::TERMINAL_NEEDS_LIVE_INPUT
-            }
-            Copy if matches!(self.panes.get(&self.focused), Some(Pane::Terminal(_))) => {
+            _ if pane.is_none() => i18n_key::WORKSPACE_ACTION_NEEDS_SESSION,
+            Paste if matches!(pane, Some(Pane::Terminal(_))) => i18n_key::TERMINAL_NEEDS_LIVE_INPUT,
+            Copy if matches!(pane, Some(Pane::Terminal(_))) => {
                 i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST
             }
             _ => i18n_key::WORKSPACE_ACTION_NOT_SUPPORTED,
@@ -132,14 +133,17 @@ impl Workspace {
         menu: Menu,
         bounds: Bounds<Pixels>,
         content: Bounds<Pixels>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let child = menu == Menu::NewConnection;
-        let active = self.menu == Some(menu);
+        let state = &self.ui_for(window).menu;
+        let pane = self.panes.get(&self.window_focus(window));
+        let active = state.open == Some(menu);
         let scroll = if child {
-            &self.submenu_scroll
+            &state.submenu_scroll
         } else {
-            &self.menu_scroll
+            &state.scroll
         };
         let mut popup = ui::popup::surface(if child {
             "connection-submenu"
@@ -155,7 +159,7 @@ impl Workspace {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .when(active, |d| d.track_focus(&self.menu_focus));
+        .when(active, |d| d.track_focus(&self.ui_for(window).menu.focus));
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             popup = popup
                 .on_mouse_down(button, |_, window, cx| {
@@ -196,13 +200,13 @@ impl Workspace {
         for (index, item) in self.menu_items(menu, cx).iter().enumerate() {
             let action = item.action;
             let submenu = matches!(action, MenuAction::NewConnection);
-            let enabled = self.action_enabled(action, cx);
+            let enabled = self.action_enabled(action, window, cx);
             let selected = if active {
-                index == self.menu_index
+                index == state.index
             } else {
                 submenu
             };
-            let label = match (action, self.panes.get(&self.focused)) {
+            let label = match (action, pane) {
                 (MenuAction::Copy, Some(Pane::Terminal(_))) => {
                     i18n_key::WORKSPACE_COPY_TERMINAL_SELECTION
                 }
@@ -240,7 +244,7 @@ impl Workspace {
             let shortcut = if let Some(binding) = configurable {
                 self.config.settings.shortcuts.label(binding)
             } else if action == MenuAction::Disconnect
-                && matches!(self.panes.get(&self.focused), Some(Pane::Terminal(view)) if !view.read(cx).is_running())
+                && matches!(pane, Some(Pane::Terminal(view)) if !view.read(cx).is_running())
             {
                 "Ctrl+Shift+R"
             } else {
@@ -264,7 +268,7 @@ impl Workspace {
                 MenuAction::LineTimestamps => self.config.settings.line_timestamps,
                 MenuAction::Highlight => self.config.settings.highlight,
                 MenuAction::Sidebar => self.sidebar_visible,
-                MenuAction::Zoom => self.zoomed.is_some(),
+                MenuAction::Zoom => self.window_selection(window).1.is_some(),
                 _ => false,
             };
             items = items.child(
@@ -274,7 +278,7 @@ impl Workspace {
                         row.debug_selector(|| "menu-zoom".into())
                     })
                     .when(!enabled, |row| {
-                        row.tooltip(ui::hint(tr(self.disabled_action_reason(action))))
+                        row.tooltip(ui::hint(tr(self.disabled_action_reason(action, window))))
                     })
                     .when(dynamic_label && enabled, |row| {
                         row.tooltip(ui::hint(caption.clone()))
@@ -305,11 +309,11 @@ impl Workspace {
                         d.cursor_pointer()
                             .hover(|style| style.bg(rgb(ui::colors().selected)))
                             .on_mouse_move(cx.listener(move |this, _, window, cx| {
-                                if this.menu == Some(menu) {
+                                if this.ui_for(window).menu.open == Some(menu) {
                                     if submenu {
                                         this.menu_action(action, window, cx);
-                                    } else if this.menu_index != index {
-                                        this.menu_index = index;
+                                    } else if this.ui_for(window).menu.index != index {
+                                        this.ui_for_mut(window).menu.index = index;
                                         cx.notify();
                                     }
                                 }
@@ -324,7 +328,9 @@ impl Workspace {
                                 d.when_some(
                                     match action {
                                         MenuAction::FilterType(Some(kind)) => Some(kind.icon()),
-                                        MenuAction::ShowTransfers(_) => Some(Icon::Folder),
+                                        MenuAction::ShowTransfers(target) => {
+                                            Some(target.source.icon())
+                                        }
                                         MenuAction::ActivateTab(_) => tab
                                             .and_then(|tab| self.pane_profiles.get(&tab.focused))
                                             .map(|profile| {
@@ -355,8 +361,9 @@ impl Workspace {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.menu == Some(menu)
-                            || (menu == Menu::File && this.menu == Some(Menu::NewConnection))
+                        if this.ui_for(window).menu.open == Some(menu)
+                            || (menu == Menu::File
+                                && this.ui_for(window).menu.open == Some(Menu::NewConnection))
                         {
                             this.menu_action(action, window, cx);
                         }

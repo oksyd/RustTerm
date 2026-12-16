@@ -1,7 +1,8 @@
 use super::*;
 use crate::app::layout::{Axis, PaneNode};
+use rustterm::config::Profile;
 
-fn fixture(profiles: &[Profile]) -> (Vec<Tab>, HashMap<usize, Profile>) {
+fn fixture(profiles: &[Profile]) -> (Vec<Tab>, PaneProfiles) {
     let tabs = profiles
         .iter()
         .enumerate()
@@ -13,11 +14,12 @@ fn fixture(profiles: &[Profile]) -> (Vec<Tab>, HashMap<usize, Profile>) {
             focused: i + 1,
         })
         .collect();
-    let profiles = profiles
-        .iter()
-        .enumerate()
-        .map(|(i, profile)| (i + 1, profile.clone()))
-        .collect();
+    let profiles = PaneProfiles::from_entries(
+        profiles
+            .iter()
+            .enumerate()
+            .map(|(i, profile)| (i + 1, profile.clone())),
+    );
     (tabs, profiles)
 }
 
@@ -128,8 +130,8 @@ fn mixed_splits_stay_independent_and_homogeneous_splits_join_their_profile() {
     let a = Profile::ssh("A", Default::default());
     let b = Profile::ssh("B", Default::default());
     let (mut tabs, mut profiles) = fixture(&[a.clone(), a.clone(), a.clone()]);
-    profiles.insert(90, b);
-    profiles.insert(91, a.clone());
+    profiles.bind(90, b, &[]);
+    profiles.bind(91, a.clone(), &[]);
     assert!(tabs[1].layout.split(2, 90, 100, Axis::Horizontal, 0.5));
     assert!(tabs[2].layout.split(3, 91, 101, Axis::Vertical, 0.5));
     let groups = group_tabs(&tabs, &profiles);
@@ -169,7 +171,7 @@ fn groups_appear_on_second_tab_and_disappear_when_only_one_remains() {
     let groups = group_tabs(&tabs, &profiles);
     assert_eq!(groups[0].profile, None);
     assert_eq!(groups[0].tabs, [1]);
-    profiles.insert(4, a.clone());
+    profiles.bind(4, a.clone(), &[]);
     tabs.push(Tab {
         id: 4,
         title: a.name.clone(),

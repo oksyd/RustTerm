@@ -164,6 +164,27 @@ pub enum Connection {
 }
 
 impl Connection {
+    /// Whether a running session still represents this saved destination.
+    /// A referenced SSH route must also match the route used at launch.
+    pub fn same_session_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(a), Self::Local(b)) => a == b,
+            (Self::Ssh(a), Self::Ssh(b)) => a.same_auth_identity(b),
+            (Self::Telnet(a), Self::Telnet(b)) => {
+                a.host == b.host && a.port == b.port && a.ssh_profile == b.ssh_profile
+            }
+            (Self::Rdp(a), Self::Rdp(b)) => a.same_auth_identity(b) && a.remote_app == b.remote_app,
+            (Self::Mysql(a), Self::Mysql(b))
+            | (Self::Postgres(a), Self::Postgres(b))
+            | (Self::ClickHouse(a), Self::ClickHouse(b)) => a.same_auth_identity(b),
+            (Self::Sqlite(a), Self::Sqlite(b)) => a.path == b.path && a.read_only == b.read_only,
+            (Self::Redis(a), Self::Redis(b)) => a.same_auth_identity(b) && a.database == b.database,
+            (Self::Elasticsearch(a), Self::Elasticsearch(b)) => a.same_auth_identity(b),
+            (Self::Pve(a), Self::Pve(b)) => a.same_auth_identity(b),
+            _ => false,
+        }
+    }
+
     pub fn credential_ref(&self) -> Option<CredentialRef> {
         match self {
             Self::Ssh(config) => match &config.auth {

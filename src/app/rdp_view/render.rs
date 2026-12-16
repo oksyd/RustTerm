@@ -743,7 +743,9 @@ impl RdpView {
                 .map(|s| sharing_text(s).to_owned())
         });
         let copy_error = copy_error.or_else(|| match &self.clipboard.feedback {
-            Some(Feedback::Rejected(_)) => self.clipboard.feedback_text(),
+            Some(Feedback::Rejected(_) | Feedback::FileFailed { .. }) => {
+                self.clipboard.feedback_text()
+            }
             _ => None,
         });
         let feedback = copy_error
@@ -756,12 +758,7 @@ impl RdpView {
             .or_else(|| {
                 self.incoming_files
                     .as_ref()
-                    .map(|transfer| (transfer.text(), ui::colors().muted, false))
-            })
-            .or_else(|| {
-                self.file_transfer
-                    .as_ref()
-                    .filter(|transfer| transfer.available && transfer.bytes_sent > 0)
+                    .filter(|transfer| transfer.ready())
                     .map(|transfer| (transfer.text(), ui::colors().muted, false))
             })
             .or_else(|| {

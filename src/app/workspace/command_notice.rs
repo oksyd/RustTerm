@@ -44,22 +44,27 @@ impl Workspace {
     ) {
         if self.lock_screen.locked
             || self.window_state.prompts.is_busy()
-            || self.modal.is_some()
+            || self.modal_in(window).is_some()
             || !self.command_notices.contains(&notice)
         {
             return;
         }
-        self.acknowledge_command(notice.pane);
-        if self.utility_overlay {
-            self.close_utility_panel(window, cx);
-        }
-        self.focus_pane(notice.pane, window, cx);
-        if let Some(Pane::Terminal(view)) = self.panes.get(&notice.pane) {
-            view.update(cx, |view, cx| {
-                view.reveal_completed_command(notice.run, notice.command, window, cx);
-            });
-        }
-        cx.notify();
+        self.in_pane_window(notice.pane, window, cx, move |ws, window, cx| {
+            if !ws.command_notices.contains(&notice) {
+                return;
+            }
+            ws.acknowledge_command(notice.pane);
+            if ws.window_dock(window).overlay {
+                ws.close_utility_panel(window, cx);
+            }
+            ws.focus_pane(notice.pane, window, cx);
+            if let Some(Pane::Terminal(view)) = ws.panes.get(&notice.pane) {
+                view.update(cx, |view, cx| {
+                    view.reveal_completed_command(notice.run, notice.command, window, cx);
+                });
+            }
+            cx.notify();
+        });
     }
 
     pub(super) fn render_command_notice(
@@ -165,7 +170,7 @@ mod tests {
             );
             ws.session_names.assign(usize::MAX, &profile, None);
             ws.session_names.assign(id, &profile, None);
-            ws.pane_profiles.insert(id, profile);
+            ws.pane_profiles.bind(id, profile, &ws.config.profiles);
             ws.pane_event(
                 &PaneEvent::CommandFinished(CommandCompletion {
                     pane: id,

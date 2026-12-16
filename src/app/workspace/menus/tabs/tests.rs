@@ -1,6 +1,44 @@
 use super::*;
 use crate::app::layout::{Axis, PaneNode};
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn duplicating_or_splitting_a_tab_never_opens_an_edited_destination(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{AppConfig, SshConfig};
+    let original = Profile::ssh(
+        "node",
+        SshConfig {
+            host: "original.example.org".into(),
+            ..Default::default()
+        },
+    );
+    let config = AppConfig {
+        profiles: vec![original.clone()],
+        ..Default::default()
+    };
+    let (_dir, owner, cx) = crate::app::workspace::test_support::workspace(app, config);
+    owner.update_in(cx, |ws, window, cx| {
+        ws.pane_profiles
+            .bind(ws.focused, original, &ws.config.profiles);
+        ws.open_tab_menu(ws.tabs[0].id, Point::default(), window, cx);
+        assert!(ws.tab_action_enabled(MenuAction::NewTabSession, window, cx));
+        let mut config = ws.config.clone();
+        let Connection::Ssh(ssh) = &mut config.profiles[0].connection else {
+            panic!("expected SSH")
+        };
+        ssh.host = "replacement.example.org".into();
+        ws.adopt_committed_config(config, true, cx);
+        assert!(!ws.tab_action_enabled(MenuAction::NewTabSession, window, cx));
+        ws.dismiss_menu(window, cx);
+        ws.split(Axis::Horizontal, window, cx);
+        assert!(ws.modal_in(window).is_none());
+        assert_eq!(ws.panes.len(), 1);
+        assert!(ws.notices.latest().is_some());
+    });
+}
+
 fn tab(id: usize, pane: usize) -> Tab {
     Tab {
         id,
@@ -16,7 +54,7 @@ fn pinned_tabs_survive_bulk_close_but_can_be_closed_explicitly() {
     let mut tabs = vec![tab(10, 1), tab(20, 2), tab(30, 3)];
     tabs[0].pinned = true;
     tabs[2].pinned = true;
-    let profiles = HashMap::new();
+    let profiles = PaneProfiles::default();
     assert!(
         close_targets(
             Target::Tab(20),
@@ -77,7 +115,8 @@ fn closing_an_ssh_group_excludes_a_pinned_session_of_the_same_connection() {
     let ssh = Profile::ssh("server", Default::default());
     let mut tabs = vec![tab(10, 1), tab(20, 2), tab(30, 3)];
     tabs[0].pinned = true;
-    let profiles = HashMap::from([(1, ssh.clone()), (2, ssh.clone()), (3, ssh.clone())]);
+    let profiles =
+        PaneProfiles::from_entries([(1, ssh.clone()), (2, ssh.clone()), (3, ssh.clone())]);
     assert_eq!(
         close_targets(
             Target::Group(ssh.id),
@@ -93,7 +132,7 @@ fn closing_an_ssh_group_excludes_a_pinned_session_of_the_same_connection() {
 fn background_target_and_its_splits_are_independent_of_active_tab_and_reordering() {
     let mut tabs = vec![tab(10, 1), tab(20, 2), tab(30, 3)];
     assert!(tabs[1].layout.split(2, 4, 100, Axis::Horizontal, 0.5));
-    let profiles = HashMap::new();
+    let profiles = PaneProfiles::default();
     let target = Target::Tab(20);
     assert_eq!(
         close_targets(target, MenuAction::CloseTab, &tabs, &profiles),
@@ -121,7 +160,7 @@ fn background_target_and_its_splits_are_independent_of_active_tab_and_reordering
 #[test]
 fn stale_or_empty_targets_cannot_close_unrelated_tabs() {
     let tabs = [tab(10, 1)];
-    let profiles = HashMap::new();
+    let profiles = PaneProfiles::default();
     for action in [
         MenuAction::CloseTab,
         MenuAction::CloseOtherTabs,
@@ -141,7 +180,7 @@ fn group_close_includes_split_panes_but_not_same_named_connections_or_mixed_tabs
     let mut tabs = vec![tab(10, 1), tab(20, 2), tab(30, 3), tab(40, 6)];
     assert!(tabs[1].layout.split(2, 4, 100, Axis::Horizontal, 0.5));
     assert!(tabs[3].layout.split(6, 7, 101, Axis::Vertical, 0.5));
-    let profiles = HashMap::from([
+    let profiles = PaneProfiles::from_entries([
         (1, ssh.clone()),
         (2, ssh.clone()),
         (3, other.clone()),

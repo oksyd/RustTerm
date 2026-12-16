@@ -6,17 +6,29 @@ use uuid::Uuid;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct SavedWorkspace {
-    pub tabs: Vec<SavedTab>,
-    pub active: usize,
-    pub focused: usize,
+pub struct WorkspaceSnapshot {
+    /// The first window is the main window, even when all tabs are detached.
+    pub windows: Vec<SavedWindow>,
+    pub panes: Vec<PanePosition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub collapsed_ssh_tab_groups: Vec<Uuid>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedWindow {
+    pub tabs: Vec<SavedTab>,
+    pub active: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<super::WindowPlacement>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedTab {
     pub title: String,
+    /// An index into WorkspaceSnapshot::panes that is part of this tab's layout.
+    pub focused: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     pub layout: SavedLayout,
@@ -33,6 +45,22 @@ pub enum SavedLayout {
         first: Box<SavedLayout>,
         second: Box<SavedLayout>,
     },
+}
+
+impl SavedLayout {
+    fn contains(&self, pane: usize) -> bool {
+        match self {
+            Self::Pane { index } => *index == pane,
+            Self::Split { first, second, .. } => first.contains(pane) || second.contains(pane),
+        }
+    }
+
+    pub fn first_pane(&self) -> usize {
+        match self {
+            Self::Pane { index } => *index,
+            Self::Split { first, .. } => first.first_pane(),
+        }
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -54,16 +82,14 @@ pub struct SshSessionPosition {
     pub number: u64,
     pub last: u64,
 }
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WorkspaceSnapshot {
-    pub layout: SavedWorkspace,
-    pub panes: Vec<PanePosition>,
-}
 
 impl WorkspaceSnapshot {
     pub fn is_empty(&self) -> bool {
-        self == &Self::default()
+        self.panes.is_empty()
+    }
+
+    pub fn main_placement(&self) -> Option<&super::WindowPlacement> {
+        self.windows.first()?.placement.as_ref()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -93,19 +119,22 @@ impl WorkspaceSnapshot {
             }
         }
         let mut seen = std::collections::HashSet::new();
+        let mut groups = std::collections::HashSet::new();
         if self.panes.len() > 64
-            || self.layout.tabs.len() > 64
-            || self.layout.collapsed_ssh_tab_groups.len() > 64
-            || {
-                let mut groups = std::collections::HashSet::new();
-                self.layout.collapsed_ssh_tab_groups.iter().any(|profile| {
-                    !groups.insert(profile)
-                        || !self.panes.iter().any(|pane| pane.profile == *profile)
-                })
-            }
-            || !self.layout.tabs.iter().all(|tab| {
-                tab.title.len() <= 1024 && node(&tab.layout, 0, &mut seen, self.panes.len())
+            || self.collapsed_ssh_tab_groups.len() > self.panes.len()
+            || self.collapsed_ssh_tab_groups.iter().any(|profile| {
+                !groups.insert(profile) || !self.panes.iter().any(|pane| pane.profile == *profile)
             })
+            || self.windows.iter().enumerate().any(|(index, window)| {
+                (index != 0 && window.tabs.is_empty())
+                    || window.active >= window.tabs.len().max(1)
+                    || window.tabs.iter().any(|tab| {
+                        tab.title.len() > 1024
+                            || !node(&tab.layout, 0, &mut seen, self.panes.len())
+                            || !tab.layout.contains(tab.focused)
+                    })
+            })
+            || seen.len() != self.panes.len()
         {
             return Err(invalid(i18n_key::WORKSPACE_INVALID_SAVED_WORKSPACE_LAYOUT));
         }
