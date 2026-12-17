@@ -28,7 +28,7 @@ pub(super) fn tools_width() -> f32 {
 
 impl Workspace {
     pub(super) fn sync_dock_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.window_state.is_locked() {
+        if self.primary.state.is_locked() {
             return;
         }
         self.sync_tool_selection(window, cx);
@@ -59,7 +59,7 @@ impl Workspace {
     ) -> AnyElement {
         let focused = self.window_focus(window);
         let dock = self.window_dock(window);
-        let detached = window.window_handle() != self.main_window;
+        let detached = window.window_handle() != self.primary.state.handle;
         let mut buttons = div()
             .id("panel-buttons")
             .debug_selector(|| "panel-buttons".into())

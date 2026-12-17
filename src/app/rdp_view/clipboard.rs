@@ -1,3 +1,5 @@
+mod outgoing;
+
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
     i18n::tr,
@@ -75,12 +77,16 @@ enum Origin {
     Files {
         selected: Option<ClipboardRead>,
         sequence: Option<u32>,
+        ready: bool,
+        upload: outgoing::Upload,
     },
 }
 
 pub(super) enum Feedback {
     ReadingFiles,
     Waiting,
+    WaitingForRead,
+    NoFileRead,
     Requesting,
     RemoteEmpty,
     Message(&'static str),
@@ -96,6 +102,8 @@ impl Feedback {
         let message = match self {
             Self::ReadingFiles => i18n_key::RDP_READING_FILES_FROM_THE_LOCAL_CLIPBOARD,
             Self::Waiting => i18n_key::RDP_WAITING_FOR_REMOTE_CLIPBOARD_CONFIRMATION,
+            Self::WaitingForRead => i18n_key::RDP_CLIPBOARD_WAITING_FOR_FILE_READ,
+            Self::NoFileRead => i18n_key::RDP_CLIPBOARD_NO_FILE_REQUEST,
             Self::Requesting => i18n_key::RDP_FETCHING_REMOTE_CLIPBOARD,
             Self::RemoteEmpty => i18n_key::RDP_CLIPBOARD_UNAVAILABLE_DETAIL,
             Self::Message(message) => message,
@@ -138,7 +146,6 @@ pub(super) struct ClipboardState {
     pub(super) pending_paste: Option<PendingTextPaste>,
     remote_offer_seen: bool,
     export: Option<Export>,
-    files_ready: bool,
 }
 
 struct Export {
@@ -189,7 +196,7 @@ impl ClipboardState {
         true
     }
 
-    pub(super) fn feedback_text(&self) -> Option<String> {
+    fn visible_feedback(&self) -> Option<&Feedback> {
         let feedback = self.feedback.as_ref()?;
         if matches!(feedback, Feedback::Message(key) if matches!(*key,
             i18n_key::RDP_REMOTE_CLIPBOARD_CONFIRMED_PRESS_CTRL_V_IN_THE_REMOTE_DESKTOP
@@ -198,6 +205,11 @@ impl ClipboardState {
         {
             return None;
         }
+        Some(feedback)
+    }
+
+    pub(super) fn feedback_text(&self) -> Option<String> {
+        let feedback = self.visible_feedback()?;
         let Some(operation) = self.operation else {
             return Some(feedback.text());
         };
@@ -226,6 +238,7 @@ impl ClipboardState {
     pub(super) fn begin(&mut self) -> u64 {
         self.pending_paste = None;
         self.accepts_file_selection = false;
+        self.clear_files();
         self.revision = self.revision.wrapping_add(1);
         self.feedback = None;
         self.operation = None;
@@ -254,6 +267,7 @@ impl ClipboardState {
         }
         // Files and images can both have no text. A newer host copy supersedes
         // the earlier remote selection even when the text snapshot is identical.
+        self.clear_files();
         self.origin = Origin::Local;
         self.export = None;
     }
@@ -270,8 +284,9 @@ impl ClipboardState {
         self.origin = Origin::Files {
             selected,
             sequence: None,
+            ready: false,
+            upload: outgoing::Upload::default(),
         };
-        self.files_ready = false;
         self.export = None;
         self.feedback = Some(Feedback::Waiting);
     }
@@ -297,14 +312,17 @@ impl ClipboardState {
     }
 
     pub(super) fn files_ready(&self) -> bool {
-        self.has_file_offer() && self.files_ready
+        matches!(self.origin, Origin::Files { ready: true, .. })
     }
 
     pub(super) fn clear_files(&mut self) {
         if self.has_file_offer() {
             self.origin = Origin::Unobserved;
+            if matches!(self.feedback, Some(Feedback::Waiting)) {
+                self.feedback = None;
+            }
+            self.clear_read_feedback();
         }
-        self.files_ready = false;
     }
 
     pub(super) fn remote_copy(&mut self, local: ClipboardRead) {
@@ -564,13 +582,20 @@ impl ClipboardState {
                     self.feedback = Some(Feedback::RemoteEmpty);
                 }
             }
+            // A range read can fail before the writer reports the paste key.
+            // A key receipt says nothing about whether that read succeeded.
+            RdpClipboardEvent::PasteSent | RdpClipboardEvent::Published
+                if matches!(self.feedback, Some(Feedback::Rejected(_))) =>
+            {
+                return false;
+            }
             event if current => {
-                if self.has_file_offer() {
+                if let Origin::Files { ready, .. } = &mut self.origin {
                     if matches!(
                         event,
                         RdpClipboardEvent::Published | RdpClipboardEvent::PasteSent
                     ) {
-                        self.files_ready = true;
+                        *ready = true;
                     } else if matches!(event, RdpClipboardEvent::Rejected(_)) {
                         self.clear_files();
                     }
@@ -909,6 +934,36 @@ mod tests {
         clipboard.receive(revision, RdpClipboardEvent::Rejected(RdpError::FileChanged));
         assert!(!clipboard.has_file_offer());
         assert!(!clipboard.files_ready());
+    }
+
+    #[test]
+    fn a_late_paste_receipt_cannot_hide_a_file_read_failure() {
+        let mut clipboard = ClipboardState::default();
+        let revision = clipboard.begin();
+        clipboard.publish_files(None);
+        clipboard.receive(revision, RdpClipboardEvent::Rejected(RdpError::FileChanged));
+        let error = clipboard.feedback_text().unwrap();
+        clipboard.receive(revision, RdpClipboardEvent::PasteSent);
+        assert_eq!(clipboard.feedback_text(), Some(error));
+        assert!(!clipboard.files_ready());
+    }
+
+    #[test]
+    fn replacing_an_unconfirmed_file_offer_ends_only_its_own_pending_feedback() {
+        let mut clipboard = ClipboardState::default();
+        let revision = clipboard.begin();
+        clipboard.publish_files(None);
+        assert!(clipboard.feedback_text().is_some());
+        clipboard.remote_offer(revision);
+        assert!(clipboard.feedback_text().is_none());
+
+        clipboard.publish_files(None);
+        clipboard.observe_native_copy(Some(42));
+        assert!(clipboard.feedback_text().is_none());
+
+        clipboard.publish();
+        clipboard.clear_files();
+        assert!(clipboard.feedback_text().is_some());
     }
 
     #[test]

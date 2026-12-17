@@ -17,6 +17,7 @@ const ACTIVITY_MIN: f32 = 52.;
 pub(super) enum NoticeSource {
     Workspace,
     Layout,
+    Navigation,
     Save,
     Sync,
     RdpFile,
@@ -24,48 +25,130 @@ pub(super) enum NoticeSource {
     Profile(rustterm::config::Uuid),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Application,
+    Window(gpui::WindowId),
+    Session(usize),
+}
+
+#[derive(Clone)]
 struct Notice {
+    id: u64,
+    scope: Scope,
     source: NoticeSource,
     message: rustterm::i18n::Message,
 }
 
 #[derive(Default)]
-pub(super) struct Notices(std::collections::VecDeque<Notice>);
+pub(super) struct Notices {
+    entries: std::collections::VecDeque<Notice>,
+    sequence: u64,
+}
 
 impl Notices {
     pub(super) fn report(&mut self, source: NoticeSource, message: rustterm::i18n::Message) {
-        const LIMIT: usize = 8;
-        let notice = Notice { source, message };
-        if matches!(
+        let scope = match source {
+            NoticeSource::Session(pane) => Scope::Session(pane),
+            _ => Scope::Application,
+        };
+        self.push(scope, source, message);
+    }
+
+    pub(super) fn report_in(
+        &mut self,
+        window: &Window,
+        source: NoticeSource,
+        message: rustterm::i18n::Message,
+    ) {
+        self.push(
+            Scope::Window(window.window_handle().window_id()),
             source,
-            NoticeSource::Save | NoticeSource::Layout | NoticeSource::Sync | NoticeSource::RdpFile
-        ) {
-            self.resolve(source);
-        } else {
-            // Independent error values may have equal text but different identities.
-            let text = notice.message.render();
-            self.0
-                .retain(|entry| entry.source != source || entry.message.render() != text);
+            message,
+        );
+    }
+
+    fn push(&mut self, scope: Scope, source: NoticeSource, message: rustterm::i18n::Message) {
+        const LIMIT: usize = 8;
+        let replace = matches!(
+            source,
+            NoticeSource::Save
+                | NoticeSource::Layout
+                | NoticeSource::Navigation
+                | NoticeSource::Sync
+                | NoticeSource::RdpFile
+        );
+        let text = message.render();
+        self.entries.retain(|item| {
+            item.scope != scope
+                || item.source != source
+                || (!replace && item.message.render() != text)
+        });
+        // Keep noisy connections from evicting failures in other sessions.
+        let mut previous = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.scope == scope);
+        if let Some((oldest, _)) = previous.next()
+            && previous.count() >= LIMIT - 1
+        {
+            self.entries.remove(oldest);
         }
-        if self.0.len() == LIMIT {
-            self.0.pop_front();
-        }
-        self.0.push_back(notice);
+        self.sequence = self.sequence.wrapping_add(1);
+        self.entries.push_back(Notice {
+            id: self.sequence,
+            scope,
+            source,
+            message,
+        });
     }
 
     pub(super) fn resolve(&mut self, source: NoticeSource) {
-        self.0.retain(|entry| entry.source != source);
+        self.entries.retain(|entry| entry.source != source);
+    }
+
+    pub(super) fn resolve_in(&mut self, window: gpui::WindowId, source: NoticeSource) {
+        self.entries
+            .retain(|entry| entry.source != source || entry.scope != Scope::Window(window));
+    }
+
+    pub(super) fn forget_window(&mut self, window: gpui::WindowId) {
+        self.entries
+            .retain(|entry| entry.scope != Scope::Window(window));
     }
 
     #[cfg(test)]
     pub(super) fn latest(&self) -> Option<&rustterm::i18n::Message> {
-        self.0.back().map(|entry| &entry.message)
+        self.entries.back().map(|entry| &entry.message)
+    }
+}
+
+impl Workspace {
+    fn current_notice(&self, window: &Window, immersive: bool) -> Option<(&Notice, usize)> {
+        let host = self.host(window);
+        let mut visible = self
+            .notices
+            .entries
+            .iter()
+            .rev()
+            .filter(|notice| match notice.scope {
+                Scope::Session(pane) if immersive => host.focused() == pane,
+                Scope::Session(pane) => host.contains(pane),
+                Scope::Application => {
+                    !immersive && window.window_handle() == self.primary.state.handle
+                }
+                Scope::Window(id) => !immersive && window.window_handle().window_id() == id,
+            });
+        Some((visible.next()?, 1 + visible.count()))
     }
 
-    fn dismiss(&mut self, displayed: &Notice) {
-        if self.0.back() == Some(displayed) {
-            self.0.pop_back();
+    fn dismiss_notice(&mut self, window: &Window, id: u64) {
+        if self
+            .current_notice(window, self.host(window).immersive)
+            .is_some_and(|(latest, _)| latest.id == id)
+        {
+            self.notices.entries.retain(|item| item.id != id);
         }
     }
 }
@@ -83,7 +166,7 @@ impl Workspace {
             NoticeSource::RdpFile => Some(".rdp".to_owned()),
             NoticeSource::Save => Some(tr(i18n_key::WORKSPACE_GLOBAL_SETTINGS).into()),
             NoticeSource::Sync => Some("Git".to_owned()),
-            NoticeSource::Workspace | NoticeSource::Layout => None,
+            NoticeSource::Workspace | NoticeSource::Layout | NoticeSource::Navigation => None,
         };
         let text = notice.message.render();
         match label {
@@ -108,14 +191,7 @@ impl Workspace {
     }
 
     fn fullscreen_notice(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
-        // A background session should never cover a different window's desktop.
-        let owner = match self.notices.0.back()?.source {
-            NoticeSource::Session(id) => self.pane_window(id).unwrap_or(self.main_window),
-            _ => self.main_window,
-        };
-        if owner != window.window_handle() {
-            return None;
-        }
+        let (notice, count) = self.current_notice(window, true)?;
         Some(
             div()
                 .absolute()
@@ -125,84 +201,91 @@ impl Workspace {
                 .flex()
                 .occlude()
                 .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.release_rdp_control(cx)))
-                .child(self.render_workspace_error(320., cx)?),
+                .child(self.render_workspace_error(notice, count, 320., cx)),
         )
     }
 
-    fn render_workspace_error(&self, width: f32, cx: &Context<Self>) -> Option<Div> {
-        let displayed = self.notices.0.back()?.clone();
-        let count = self.notices.0.len();
-        let text = self.notice_caption(&displayed);
+    fn render_workspace_error(
+        &self,
+        displayed: &Notice,
+        count: usize,
+        width: f32,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = displayed.id;
+        let text = self.notice_caption(displayed);
         let tooltip = text.clone();
         let target = match displayed.source {
             NoticeSource::Session(id) if self.panes.contains_key(&id) => Some(id),
             _ => None,
         };
-        Some(
-            div()
-                .debug_selector(|| "workspace-error".into())
-                .h_full()
-                .flex()
-                .flex_shrink_0()
-                .w(px(width))
-                .min_w_0()
-                .items_center()
-                .gap_1()
-                .px_1()
-                .bg(rgb(ui::colors().danger_bg))
-                .text_color(rgb(ui::colors().danger))
-                .text_size(px(11.))
-                .child(
-                    div()
-                        .id("workspace-error")
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
-                        .child(
-                            ui::icon(Icon::Warning)
-                                .size(px(13.))
-                                .text_color(rgb(ui::colors().danger)),
-                        )
-                        .when(count > 1, |row| row.child(count.to_string()))
-                        .when(width >= 144., |row| {
-                            row.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(text.lines().next().unwrap_or_default().to_owned()),
-                            )
-                        })
-                        .when_some(target, |row, pane| {
-                            row.cursor_pointer()
-                                .on_click(cx.listener(move |ws, _, window, cx| {
-                                    if !ws.lock_screen.locked
-                                        && ws.main_ui.dialog.modal.is_none()
-                                        && !ws.window_state.prompts.is_busy()
-                                    {
-                                        ws.focus_pane(pane, window, cx);
-                                    }
-                                }))
-                        }),
-                )
-                .child(ui::copy_error_button(text))
-                .child(
-                    ui::icon_button(
-                        "dismiss-workspace-error",
-                        Icon::Close,
-                        i18n_key::TERMINAL_DISMISS_NOTIFICATION,
+        div()
+            .debug_selector(|| "workspace-error".into())
+            .h_full()
+            .flex()
+            .flex_shrink_0()
+            .w(px(width))
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .bg(rgb(ui::colors().danger_bg))
+            .text_color(rgb(ui::colors().danger))
+            .text_size(px(11.))
+            .child(
+                div()
+                    .id("workspace-error")
+                    .debug_selector(|| "workspace-error-message".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
+                    .child(
+                        ui::icon(Icon::Warning)
+                            .size(px(13.))
+                            .text_color(rgb(ui::colors().danger)),
                     )
-                    .size(px(24.))
-                    .debug_selector(|| "dismiss-workspace-error".into())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.notices.dismiss(&displayed);
-                        cx.notify();
-                    })),
-                ),
-        )
+                    .when(count > 1, |row| row.child(count.to_string()))
+                    .when(width >= 144., |row| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(text.lines().next().unwrap_or_default().to_owned()),
+                        )
+                    })
+                    .when_some(target, |row, pane| {
+                        row.cursor_pointer()
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                if ws
+                                    .current_notice(window, ws.host(window).immersive)
+                                    .is_some_and(|(notice, _)| notice.id == id)
+                                    && !ws.input_composing(window, cx)
+                                {
+                                    ws.in_pane_window(pane, window, cx, move |ws, window, cx| {
+                                        ws.reveal_session(pane, window, cx);
+                                    });
+                                }
+                            }))
+                    }),
+            )
+            .child(ui::copy_error_button(text))
+            .child(
+                ui::icon_button(
+                    "dismiss-workspace-error",
+                    Icon::Close,
+                    i18n_key::TERMINAL_DISMISS_NOTIFICATION,
+                )
+                .size(px(24.))
+                .debug_selector(|| "dismiss-workspace-error".into())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dismiss_notice(window, id);
+                    cx.notify();
+                })),
+            )
     }
 
     fn connection_status(
@@ -320,7 +403,7 @@ impl Workspace {
     ) -> AnyElement {
         let frame = WindowFrame::new(window);
         let corners = frame.corners;
-        let main = window.window_handle() == self.main_window;
+        let main = window.window_handle() == self.primary.state.handle;
         let panel = if main {
             super::activity::panel_width(dock_width, window)
         } else {
@@ -332,7 +415,8 @@ impl Workspace {
                 - ui::metrics::CONTROL;
         let has_update = main && self.updates.read(cx).attention();
         let available = available - if has_update { ui::metrics::CONTROL } else { 0. };
-        let notice_width = if self.notices.0.is_empty() {
+        let notice = self.current_notice(window, false);
+        let notice_width = if notice.is_none() {
             0.
         } else {
             ((available - CONNECTION_MIN - 2. * ACTIVITY_MIN) * 0.55).clamp(92., 320.)
@@ -353,10 +437,12 @@ impl Workspace {
                 .items_center()
                 .overflow_hidden()
                 .child(self.connection_status(self.window_focus(window), available < 530., cx))
-                .children(self.render_command_notice(activity_width, cx))
+                .children(self.render_command_notice(activity_width, window, cx))
                 .children(self.render_transfer_status(activity_width, window, cx))
                 .children(metrics)
-                .children(self.render_workspace_error(notice_width, cx))
+                .children(notice.map(|(entry, count)| {
+                    self.render_workspace_error(entry, count, notice_width, cx)
+                }))
         };
         div()
             .h(px(ui::STATUS_HEIGHT))
@@ -398,6 +484,95 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn fullscreen_shows_only_errors_for_the_visible_desktop(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            let id = ws.primary.focused();
+            ws.open_profile(
+                rustterm::config::Profile::local("other", Default::default()),
+                None,
+                window,
+                cx,
+            );
+            ws.notices.report(
+                NoticeSource::Session(id),
+                rustterm::i18n::Message::from_error("offline"),
+            );
+            assert!(ws.fullscreen_notice(window, cx).is_none());
+            ws.focus_pane(id, window, cx);
+            for i in 0..10 {
+                ws.notices.report(
+                    NoticeSource::Workspace,
+                    rustterm::i18n::Message::from_error(format!("later {i}")),
+                );
+            }
+            assert!(ws.fullscreen_notice(window, cx).is_some());
+            ws.notices.resolve(NoticeSource::Session(id));
+            assert!(ws.fullscreen_notice(window, cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn dismissing_a_window_error_leaves_the_other_windows_later_error_alone(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::i18n::Message;
+        let (_dir, owner, cx) = workspace(app, Default::default());
+        let handle = owner.update_in(cx, |ws, window, cx| {
+            let pane = ws.primary.focused();
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            ws.notices
+                .report(NoticeSource::Session(pane), Message::from_error("offline"));
+            ws.notices
+                .report(NoticeSource::Save, Message::from_error("not saved"));
+            cx.notify();
+            ws.pane_window(pane).unwrap()
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        other.update(|window, _| window.activate_window());
+        other.run_until_parked();
+        let close = other.debug_bounds("dismiss-workspace-error").unwrap();
+        other.simulate_click(close.center(), Default::default());
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.notices.entries.len(), 1);
+            assert_eq!(
+                ws.notices.entries.back().unwrap().source,
+                NoticeSource::Save
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_profile_only_clears_its_error_in_the_originating_window(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = workspace(app, Default::default());
+        let profile = rustterm::config::Profile::local("Retry", Default::default());
+        let source = NoticeSource::Profile(profile.id);
+        let handle = owner.update_in(cx, |ws, window, cx| {
+            let pane = ws.primary.focused();
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            ws.notices
+                .report_in(window, source, "First error".to_string().into());
+            ws.pane_window(pane).unwrap()
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        owner.update_in(&mut other, |ws, window, cx| {
+            ws.notices
+                .report_in(window, source, "Second error".to_string().into());
+            ws.open_profile(profile, None, window, cx);
+            assert!(ws.current_notice(window, false).is_none());
+        });
+        owner.update_in(cx, |ws, window, _| {
+            let (notice, count) = ws
+                .current_notice(window, false)
+                .expect("another window's retry must not dismiss this error");
+            assert_eq!(count, 1);
+            assert_eq!(notice.message.render(), "First error");
+        });
+    }
+
+    #[gpui::test]
     fn background_error_leaves_session_and_tools_visible_and_preserves_focus(
         app: &mut gpui::TestAppContext,
     ) {
@@ -423,27 +598,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn clicking_a_session_error_exposes_the_terminal_behind_a_narrow_tool_overlay(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(px(480.), px(540.)));
+        owner.update_in(cx, |ws, window, cx| {
+            ws.open_session_tool(super::super::SessionTool::Commands, window, cx);
+            ws.notices.report(
+                NoticeSource::Session(ws.window_focus(window)),
+                "offline".to_owned().into(),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.dock.overlay));
+        let message = cx.debug_bounds("workspace-error-message").unwrap();
+        assert!(
+            message.size.width >= px(16.) && message.right() <= px(480.),
+            "{message:?}"
+        );
+        cx.simulate_click(message.center(), Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(!ws.window_dock(window).overlay);
+            assert!(ws.session_focus(window, cx).contains_focused(window, cx));
+            assert!(
+                ws.current_notice(window, false).is_some(),
+                "keep the error available to copy"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn notices_deduplicate_and_recovery_clears_only_the_resolved_error(
         app: &mut gpui::TestAppContext,
     ) {
         use rustterm::i18n::Message;
         let (_dir, ws, cx) = workspace(app, Default::default());
-        ws.update_in(cx, |ws, _, cx| {
+        ws.update_in(cx, |ws, window, cx| {
             for _ in 0..3 {
                 ws.notices.report(
-                    NoticeSource::Session(ws.focused),
+                    NoticeSource::Session(ws.primary.focused()),
                     Message::from_error("not connected"),
                 );
             }
             ws.notices
                 .report(NoticeSource::Save, Message::from_error("write failed"));
-            let stale = ws.notices.0.back().unwrap().clone();
+            let stale = ws.notices.entries.back().unwrap().clone();
             ws.notices
                 .report(NoticeSource::Sync, Message::from_error("sync failed"));
-            ws.notices.dismiss(&stale);
-            assert_eq!(ws.notices.0.len(), 3);
+            ws.dismiss_notice(window, stale.id);
+            assert_eq!(ws.notices.entries.len(), 3);
             ws.clear_save_failure();
-            assert_eq!(ws.notices.0.len(), 2);
+            assert_eq!(ws.notices.entries.len(), 2);
             cx.notify();
         });
         cx.run_until_parked();
@@ -452,9 +661,9 @@ mod tests {
         cx.run_until_parked();
         cx.read(|cx| {
             let ws = ws.read(cx);
-            let notice = ws.notices.0.back().unwrap();
+            let notice = ws.notices.entries.back().unwrap();
             assert_eq!(ws.notice_caption(notice), "Local · not connected");
-            assert_eq!(ws.notices.0.len(), 1);
+            assert_eq!(ws.notices.entries.len(), 1);
         });
     }
 

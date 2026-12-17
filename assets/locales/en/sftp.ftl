@@ -10,7 +10,16 @@ sftp-additional-item-count =
        *[other] { "\u000A" }and { $count } more items
     }
 
-sftp-at-most-limit-files-can-be-scheduled-at-once-wait = At most { $limit } files can be scheduled at once; wait for current transfers and select the rest in batches.
+sftp-queue = Transfers
+sftp-history = History
+sftp-dismiss-failure = Dismiss failed transfer
+sftp-retry-failed = Retry failed transfers
+sftp-retry-overwrite =
+    { $count ->
+        [one] Retrying this transfer may overwrite existing files.
+       *[other] Retrying these { $count } transfers may overwrite existing files.
+    }
+sftp-queue-full = Could not add this batch. The queue holds up to { $limit } items. Wait for space or resolve failed transfers, then select the files again.
 
 sftp-could-not-create-folder-error = Could not create folder: { $error }
 

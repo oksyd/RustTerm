@@ -59,6 +59,7 @@ pub enum PaneEvent {
     Focused(usize),
     Reconnect(usize),
     StopReconnect(usize),
+    DismissReconnect(usize),
     ReconnectPlainShell {
         index: usize,
         run: rustterm::config::Uuid,

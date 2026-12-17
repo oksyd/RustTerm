@@ -210,11 +210,11 @@ impl Workspace {
             || self.closing
             || self.confirming_close
             || self.ui_for(window).dialog.composing(cx)
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return false;
         }
-        if handle == self.main_window {
+        if handle == self.primary.state.handle {
             if self.modal_saving {
                 return false;
             }
@@ -244,15 +244,15 @@ impl Workspace {
         expected: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
-        let host = if closing == self.main_window {
+        let host = if closing == self.primary.state.handle {
             let Some(next) = self.detached.values().next() else {
                 return;
             };
-            next.handle.into()
+            next.state.handle
         } else {
             closing
         };
-        let epoch = self.window_state.prompts.lock_epoch();
+        let epoch = self.primary.state.prompts.lock_epoch();
         self.confirming_close = true;
         cx.spawn(async move |owner, cx| {
             let result = Self::update_host(&owner, host, cx, |this, window, cx| {
@@ -260,13 +260,13 @@ impl Workspace {
                 let id = closing.window_id();
                 if this.lock_screen.locked
                     || this.closing
-                    || this.window_state.prompts.lock_epoch() != epoch
+                    || this.primary.state.prompts.lock_epoch() != epoch
                     || this.workspace_handle(id) != Some(closing)
                     || !this.window_pane_ids(id).eq(expected.iter().copied())
                 {
                     return;
                 }
-                if closing != this.main_window {
+                if closing != this.primary.state.handle {
                     this.remove_hosted_panes(&expected, window, cx);
                 } else if this.promote_window(window, &expected, cx) {
                     let _ = closing.update(cx, |_, old, _| old.remove_window());
@@ -286,7 +286,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         finish: impl FnOnce(&mut Self, Vec<usize>, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if self.confirming_close {
+        if self.confirming_close || self.host_state(window).prompts.is_busy() {
             return;
         }
         let panes: Vec<_> = ids
@@ -297,10 +297,9 @@ impl Workspace {
             finish(self, ids, window, cx);
             return;
         };
-        let Some(permit) = self.window_state.prompts.acquire() else {
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
-        self.confirming_close = true;
         let response = prompt.ask(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let yes = response.await;
@@ -308,8 +307,7 @@ impl Workspace {
                 this.update(cx, |this, cx| {
                     let valid = permit.is_valid();
                     drop(permit);
-                    this.confirming_close = false;
-                    if yes && valid {
+                    if yes && valid && !this.closing {
                         finish(this, ids, window, cx);
                     }
                     cx.notify();

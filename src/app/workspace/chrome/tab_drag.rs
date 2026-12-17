@@ -206,7 +206,7 @@ pub(in crate::app::workspace) fn pane_site(
 ) -> impl IntoElement + use<> {
     let host = window.window_handle().window_id();
     let covered = ws.window_dock(window).overlay
-        || (window.window_handle() == ws.main_window && ws.sidebar_overlay_active());
+        || (window.window_handle() == ws.primary.state.handle && ws.sidebar_overlay_active());
     let preview = cx.try_global::<Targets>().and_then(|targets| {
         let active = targets.active.as_ref()?;
         let Marker::Pane { window, pane, edge } = active.marker? else {
@@ -636,7 +636,7 @@ mod tests {
         let (_dir, ws, cx) = test_support::workspace(app, AppConfig::default());
         cx.simulate_resize(size(px(1500.), px(900.)));
         let (first, second, entity) = ws.update_in(cx, |ws, window, cx| {
-            let first = ws.focused;
+            let first = ws.primary.focused();
             let Pane::Terminal(view) = &ws.panes[&first] else {
                 panic!("terminal")
             };
@@ -654,7 +654,7 @@ mod tests {
                 window,
                 cx,
             );
-            (first, ws.focused, entity)
+            (first, ws.primary.focused(), entity)
         });
         cx.run_until_parked();
         let (_, from) = first_tab(cx);
@@ -662,11 +662,11 @@ mod tests {
         drag(cx, from, edge);
         cx.simulate_keystrokes("escape");
         cx.simulate_mouse_up(edge, MouseButton::Left, Default::default());
-        cx.update(|_, cx| assert_eq!(ws.read(cx).tabs.len(), 2));
+        cx.update(|_, cx| assert_eq!(ws.read(cx).primary.tabs.len(), 2));
         drag(cx, from, edge);
         cx.update(|_, cx| {
             let workspace = ws.read(cx);
-            assert_eq!(workspace.tabs.len(), 2);
+            assert_eq!(workspace.primary.tabs.len(), 2);
             let active = cx.global::<Targets>().active.as_ref().unwrap();
             let Some(Marker::Pane {
                 window,
@@ -687,13 +687,13 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             let ws = ws.read(cx);
-            assert_eq!(ws.tabs.len(), 1);
+            assert_eq!(ws.primary.tabs.len(), 1);
             assert!(
                 ws.detached.is_empty(),
                 "the edge should split inside the current window"
             );
-            assert_eq!(ws.tabs[0].layout.leaves(), [first, second]);
-            assert_eq!(ws.focused, first);
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), [first, second]);
+            assert_eq!(ws.primary.focused(), first);
         });
         let grip = cx
             .debug_bounds("pane-drag-handle")
@@ -704,8 +704,8 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             let ws = ws.read(cx);
-            assert_eq!(ws.tabs.len(), 2);
-            assert!(ws.tabs.iter().all(|tab| !tab.layout.is_split()));
+            assert_eq!(ws.primary.tabs.len(), 2);
+            assert!(ws.primary.tabs.iter().all(|tab| !tab.layout.is_split()));
             assert_eq!(ws.panes.len(), 2);
             assert!(matches!(&ws.panes[&first],Pane::Terminal(view) if view.entity_id()==entity));
         });
@@ -723,7 +723,7 @@ mod tests {
             ws.open_session_tool(crate::app::pane::SessionTool::Commands, window, cx);
         });
         cx.run_until_parked();
-        assert!(ws.read_with(cx, |ws, _| ws.dock.overlay));
+        assert!(ws.read_with(cx, |ws, _| ws.primary.dock.overlay));
         let (_, origin) = first_tab(cx);
         let overlay = cx.debug_bounds("session-utility").unwrap().center();
         drag(cx, origin, overlay);
@@ -732,7 +732,7 @@ mod tests {
         cx.run_until_parked();
         ws.read_with(cx, |ws, _| {
             assert!(ws.detached.is_empty());
-            assert!(ws.dock.overlay);
+            assert!(ws.primary.dock.overlay);
         });
     }
 
@@ -755,13 +755,13 @@ mod tests {
                 ws.detached.is_empty(),
                 "the footer is not a new-window target"
             );
-            assert_eq!(ws.tabs[0].id, tab);
+            assert_eq!(ws.primary.tabs[0].id, tab);
         });
         drag(cx, origin, outside);
         cx.simulate_mouse_up(outside, MouseButton::Left, Default::default());
         cx.run_until_parked();
         ws.read_with(cx, |ws, _| {
-            assert!(ws.tabs.is_empty());
+            assert!(ws.primary.tabs.is_empty());
             assert_eq!(ws.detached.values().next().unwrap().tabs[0].id, tab);
         });
     }
@@ -785,10 +785,10 @@ mod tests {
         main.simulate_mouse_up(outside, MouseButton::Left, Default::default());
         let other = main.update(|_, cx| {
             let ws = ws.read(cx);
-            assert!(ws.tabs.is_empty());
+            assert!(ws.primary.tabs.is_empty());
             let detached = ws.detached.values().next().unwrap();
             assert_eq!(detached.tabs[0].id, initial);
-            detached.handle.into()
+            detached.state.handle
         });
         let mut detached = gpui::VisualTestContext::from_window(other, main);
         let (_, origin) = first_tab(&mut detached);
@@ -801,7 +801,7 @@ mod tests {
         main.simulate_mouse_move(destination, MouseButton::Left, Default::default());
         main.simulate_mouse_up(destination, MouseButton::Left, Default::default());
         main.update(|_, cx| {
-            assert_eq!(ws.read(cx).tabs[0].id, initial);
+            assert_eq!(ws.read(cx).primary.tabs[0].id, initial);
             assert!(ws.read(cx).detached.is_empty());
         });
         let (_, origin) = first_tab(main);

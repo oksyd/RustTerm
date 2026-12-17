@@ -1,0 +1,244 @@
+use super::*;
+use crate::app::pane::RetryProgress;
+use gpui::{AnyElement, Div, MouseButton, div, px, relative, rgb};
+use ui::{ButtonStyle, Icon};
+
+/// A read-only projection of the workspace retry timer for the current desktop.
+#[derive(Clone, PartialEq)]
+pub(in crate::app) enum DesktopRetry {
+    Progress(RetryProgress),
+    Paused { reason: Message, can_retry: bool },
+}
+
+impl RdpView {
+    pub(in crate::app) fn set_retry(
+        &mut self,
+        retry: Option<DesktopRetry>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.retry != retry {
+            self.retry = retry;
+            cx.notify();
+        }
+    }
+
+    pub(in crate::app) fn can_retry_now(&self) -> bool {
+        !self.is_running()
+            && !matches!(
+                self.retry,
+                Some(
+                    DesktopRetry::Progress(RetryProgress::Connecting { .. })
+                        | DesktopRetry::Paused {
+                            can_retry: false,
+                            ..
+                        }
+                )
+            )
+    }
+
+    fn connection_detail(&self) -> String {
+        let detail = match self.state {
+            State::Connecting => i18n_key::RDP_NEGOTIATING_A_SECURE_REMOTE_DESKTOP_CONNECTION,
+            State::WaitingCertificate => i18n_key::RDP_CONFIRM_THE_SERVER_CERTIFICATE_TO_CONTINUE,
+            State::WaitingHostKey => i18n_key::TERMINAL_WAITING_FOR_HOST_CONFIRMATION,
+            State::Connected => i18n_key::RDP_WAITING_FOR_THE_FIRST_DESKTOP_FRAME,
+            State::Disconnected => i18n_key::RDP_THE_REMOTE_DESKTOP_CONNECTION_IS_CLOSED,
+            State::Failed => i18n_key::RDP_THE_REMOTE_DESKTOP_CONNECTION_COULD_NOT_BE_ESTABLISHED,
+        };
+        tr(detail).into()
+    }
+
+    fn connection_actions(&self, cx: &mut Context<Self>) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(8.));
+        if self.can_retry_now() {
+            let (id, label) = if self.retry.is_some() {
+                ("retry-now", i18n_key::WORKSPACE_RETRY_NOW)
+            } else {
+                ("rdp-reconnect", i18n_key::COMMON_RECONNECT)
+            };
+            row = row.child(
+                ui::text_button((id, self.index), label, ButtonStyle::Primary)
+                    .debug_selector(move || id.into())
+                    .tab_index(0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.can_retry_now() {
+                            cx.emit(PaneEvent::Reconnect(this.index));
+                        }
+                    })),
+            );
+        }
+        match &self.retry {
+            Some(DesktopRetry::Progress(RetryProgress::Stopped) | DesktopRetry::Paused { .. }) => {
+                row.child(
+                    ui::icon_button(
+                        ("dismiss-reconnect-notice", self.index),
+                        Icon::Close,
+                        i18n_key::TERMINAL_DISMISS_NOTIFICATION,
+                    )
+                    .debug_selector(|| "dismiss-reconnect-notice".into())
+                    .tab_index(0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.emit(PaneEvent::DismissReconnect(this.index))
+                    })),
+                )
+            }
+            Some(DesktopRetry::Progress(_)) => row.child(
+                ui::text_button(
+                    ("retry-stop", self.index),
+                    i18n_key::WORKSPACE_RETRY_STOP,
+                    ButtonStyle::Neutral,
+                )
+                .debug_selector(|| "retry-stop".into())
+                .tab_index(0)
+                .on_click(
+                    cx.listener(|this, _, _, cx| cx.emit(PaneEvent::StopReconnect(this.index))),
+                ),
+            ),
+            None => row,
+        }
+    }
+
+    fn connection_details(&self) -> impl IntoElement {
+        let mut details = div()
+            .id(("rdp-state-details", self.index))
+            .debug_selector(|| "rdp-state-details".into())
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .max_w(relative(1.))
+            .overflow_y_scroll()
+            .text_size(px(12.))
+            .text_color(rgb(ui::colors().muted))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.));
+        if !self.images.is_empty() {
+            let hint = if self.retry.is_some() {
+                i18n_key::WORKSPACE_RETRY_RDP_DETAIL
+            } else {
+                i18n_key::RDP_PREVIOUS_DESKTOP_READ_ONLY
+            };
+            details = details.child(tr(hint));
+        }
+        if let Some(error) = &self.error {
+            details = details.child(
+                ui::copyable_error(error.render())
+                    .id("rdp-connection-error")
+                    .debug_selector(|| "rdp-connection-error".into())
+                    .text_color(rgb(ui::colors().danger)),
+            );
+        }
+        match &self.retry {
+            Some(DesktopRetry::Paused { reason, .. }) if self.error.as_ref() != Some(reason) => {
+                details = details.child(
+                    ui::copyable_error(reason.render())
+                        .id("rdp-retry-reason")
+                        .debug_selector(|| "rdp-retry-reason".into()),
+                );
+            }
+            Some(DesktopRetry::Progress(phase)) => {
+                details = details.child(
+                    div()
+                        .text_color(rgb(ui::colors().text))
+                        .child(phase.label()),
+                );
+            }
+            _ if self.error.is_none() => details = details.child(self.connection_detail()),
+            _ => {}
+        }
+        ui::scrollable(details, None)
+    }
+
+    pub(super) fn render_connection_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let content = div()
+            .id(("rdp-connection-state", self.index))
+            .debug_selector(|| "rdp-connection-state".into())
+            .occlude()
+            .w(px(492.))
+            .max_w(relative(1.))
+            .min_w_0()
+            .max_h(relative(1.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(12.))
+            .p(px(16.))
+            .bg(rgb(ui::colors().raised))
+            .border_1()
+            .border_color(rgb(ui::colors().border))
+            .rounded(px(6.))
+            .cursor(gpui::CursorStyle::Arrow)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(14.))
+                    .text_color(rgb(self.status_color()))
+                    .child(ui::icon(Icon::Desktop).size(px(20.)))
+                    .child(self.status_text()),
+            )
+            .child(self.connection_details())
+            .when(self.retry.is_some() || !self.is_running(), |card| {
+                card.child(self.connection_actions(cx))
+            });
+        div()
+            .absolute()
+            .inset_0()
+            .p(px(8.))
+            .flex()
+            .justify_center()
+            .when(self.images.is_empty(), |outer| outer.items_center())
+            .when(!self.images.is_empty(), |outer| outer.items_start())
+            .child(content)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn each_diagnostic_copies_its_own_message(app: &mut gpui::TestAppContext) {
+        let (view, cx, _connection) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, _, cx| {
+            view.close(cx);
+            view.error = Some(Message::from_error("Desktop disconnected"));
+            view.set_retry(
+                Some(DesktopRetry::Paused {
+                    reason: Message::from_error("Credentials needed"),
+                    can_retry: true,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        for (id, expected) in [
+            ("rdp-connection-error", "Desktop disconnected"),
+            ("rdp-retry-reason", "Credentials needed"),
+        ] {
+            let area = cx.debug_bounds(id).unwrap();
+            let button = gpui::point(area.right() - px(12.), area.top() + px(12.));
+            let details = cx.debug_bounds("rdp-state-details").unwrap();
+            assert!(
+                details.contains(&button),
+                "{area:?} is clipped by {details:?}"
+            );
+            cx.simulate_mouse_move(button, None, Default::default());
+            cx.simulate_click(button, Default::default());
+            cx.run_until_parked();
+            let text = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+            assert_eq!(text.as_deref(), Some(expected), "{id}: {area:?}");
+        }
+    }
+}

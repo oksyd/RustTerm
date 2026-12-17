@@ -27,6 +27,8 @@ use tokio::sync::watch;
 mod cadence;
 mod clipboard;
 mod connection;
+mod connection_state;
+pub(super) use connection_state::DesktopRetry;
 mod control;
 mod cursor;
 mod displays;
@@ -124,23 +126,6 @@ struct FileClipboardRead {
 impl Drop for FileClipboardRead {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-struct FileTransferStatus {
-    offer_id: u64,
-    files: usize,
-    bytes_sent: u64,
-    available: bool,
-}
-
-impl FileTransferStatus {
-    fn text(&self) -> String {
-        rustterm::trf!(
-            i18n_key::RDP_SENT_FILE_COUNT,
-            files = self.files,
-            size = super::file_transfer::format_bytes(self.bytes_sent)
-        )
     }
 }
 
@@ -259,7 +244,6 @@ pub struct RdpView {
     sharing: Option<rustrdp::multiparty::Status>,
     clipboard: clipboard::ClipboardState,
     file_clipboard_read: Option<FileClipboardRead>,
-    file_transfer: Option<FileTransferStatus>,
     file_export_snapshot:
         Option<Task<Result<file_clipboard::export::Snapshot, file_clipboard::export::ExportError>>>,
     incoming_files: Option<remote_files::Transfer>,
@@ -267,6 +251,7 @@ pub struct RdpView {
     audio_muted: bool,
     microphone_enabled: bool,
     reconnect_policy: ReconnectPolicy,
+    retry: Option<DesktopRetry>,
     reconnect_ticket: Option<rustterm::rdp::RdpReconnectTicket>,
     control: control::KeyboardControl,
     relative: relative::RelativeInput,
@@ -405,13 +390,13 @@ impl RdpView {
             sharing: None,
             clipboard: clipboard::ClipboardState::default(),
             file_clipboard_read: None,
-            file_transfer: None,
             file_export_snapshot: None,
             incoming_files: None,
             content_publication: None,
             audio_muted,
             microphone_enabled: launch.config.audio_input,
             reconnect_policy: ReconnectPolicy::Manual,
+            retry: None,
             reconnect_ticket: launch.reconnect,
             control: control::KeyboardControl::Released,
             relative: Default::default(),
@@ -873,7 +858,7 @@ impl RdpView {
             self.resize_task = None;
             cx.emit(PaneEvent::Activity);
             cx.notify();
-        } else {
+        } else if self.can_retry_now() {
             cx.emit(PaneEvent::Reconnect(self.index));
         }
     }
@@ -1006,7 +991,6 @@ impl RdpView {
             self.drop_control();
             self.notice = None;
             self.clipboard = clipboard::ClipboardState::default();
-            self.file_transfer = None;
             self.incoming_files = None;
             self.file_export_snapshot = None;
             cx.emit(PaneEvent::Activity);
@@ -1034,7 +1018,6 @@ impl RdpView {
         self.state = State::Disconnected;
         self.notice = None;
         self.clipboard = clipboard::ClipboardState::default();
-        self.file_transfer = None;
         self.incoming_files = None;
         self.file_export_snapshot = None;
     }

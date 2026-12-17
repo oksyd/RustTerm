@@ -100,7 +100,7 @@ impl TerminalView {
     pub(super) fn render_sticky_command(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let heading = visible_command_heading(
             self.snapshot.as_deref()?,
-            self.search_open,
+            self.search_origin.is_some(),
             self.show_final_alternate,
         )?;
         let id = heading.id;

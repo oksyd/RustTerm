@@ -167,7 +167,7 @@ impl Workspace {
     }
 
     pub(super) fn sync_port_panel(&mut self, cx: &mut gpui::App) {
-        if !std::iter::once(&self.dock)
+        if !std::iter::once(&self.primary.dock)
             .chain(self.detached.values().map(|host| &host.dock))
             .any(|dock| dock.tool() == Some(SessionTool::Ports))
         {
@@ -190,7 +190,7 @@ impl Workspace {
             })
             .collect();
         connections.sort_by(|a, b| a.0.cmp(&b.0));
-        let docks = std::iter::once((&mut self.dock, &self.window_state)).chain(
+        let docks = std::iter::once((&mut self.primary.dock, &self.primary.state)).chain(
             self.detached
                 .values_mut()
                 .map(|host| (&mut host.dock, &host.state)),

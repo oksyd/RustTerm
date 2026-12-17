@@ -98,30 +98,19 @@ impl Workspace {
     }
 
     // Re-evaluate on each turn so a tab the user just selected goes first.
-    fn startup_priority(&self, id: usize) -> u8 {
-        if self.focused == id {
-            return 0;
+    fn startup_priority(&self, id: usize, foreground: gpui::AnyWindowHandle) -> Option<u8> {
+        let window = self.pane_window(id)?;
+        let host = self.host_by_id(window.window_id())?;
+        if host.state.prompts.is_busy() {
+            return None;
         }
-        if self.detached.values().any(|host| {
-            host.tabs
-                .get(host.active)
-                .is_some_and(|tab| tab.focused == id)
-        }) {
-            return 1;
-        }
-        if self
-            .tabs
-            .get(self.active)
-            .is_some_and(|tab| tab.layout.contains(id))
-            || self.detached.values().any(|host| {
-                host.tabs
-                    .get(host.active)
-                    .is_some_and(|tab| tab.layout.contains(id))
-            })
-        {
-            return 2;
-        }
-        3
+        Some(if host.focused() == id {
+            u8::from(window != foreground)
+        } else if host.visible_ids().any(|visible| visible == id) {
+            2
+        } else {
+            3
+        })
     }
 
     pub(super) fn advance_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -129,7 +118,7 @@ impl Workspace {
             self.recovery.restoring = None;
             return false;
         }
-        if self.lock_screen.locked || self.window_state.prompts.is_busy() {
+        if self.lock_screen.locked {
             return self.recovery.restoring.is_some();
         }
         let Some(mut restore) = self.recovery.restoring.take() else {
@@ -142,12 +131,20 @@ impl Workspace {
                 && !self.awaiting_verification(*id, cx)
         });
         restore.pending.retain(|id| matches!(self.panes.get(id), Some(Pane::Pending(view)) if view.read(cx).scheduled()));
+        let foreground = cx
+            .active_window()
+            .filter(|handle| self.host_by_id(handle.window_id()).is_some())
+            .unwrap_or(self.primary.state.handle);
         if restore.starting.len() < MAX_STARTING
             && let Some((index, _)) = restore
                 .pending
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, id)| self.startup_priority(**id))
+                .filter_map(|(index, &id)| {
+                    self.startup_priority(id, foreground)
+                        .map(|priority| (index, priority))
+                })
+                .min_by_key(|(_, priority)| *priority)
         {
             let id = restore.pending.remove(index);
             self.start_pending(id, window, cx);

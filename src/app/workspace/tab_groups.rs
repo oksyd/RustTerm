@@ -169,66 +169,67 @@ fn move_tab(tabs: &mut [Tab], profiles: &PaneProfiles, from: usize, to: usize, w
     apply_order(tabs, &groups);
 }
 
+impl super::tab_windows::SessionWindow {
+    fn order_tabs(&mut self, order: impl FnOnce(&mut [Tab])) {
+        let selected = self.selected().map(|tab| tab.id);
+        order(&mut self.tabs);
+        self.active = self
+            .tabs
+            .iter()
+            .position(|tab| Some(tab.id) == selected)
+            .unwrap_or_default();
+    }
+
+    pub(super) fn regroup(&mut self, profiles: &PaneProfiles, reveal: bool) {
+        let groups = group_tabs(&self.tabs, profiles);
+        self.order_tabs(|tabs| apply_order(tabs, &groups));
+        let selected = self.selected().map(|tab| tab.id);
+        self.collapsed_tab_groups.retain(|id| {
+            groups.iter().any(|group| {
+                group.profile == Some(*id)
+                    && !(reveal && selected.is_some_and(|tab| group.tabs.contains(&tab)))
+            })
+        });
+        self.tab_group_colors.reconcile(&groups);
+    }
+}
+
 impl Workspace {
     pub(super) fn set_tab_pinned(&mut self, id: usize, pinned: bool, cx: &mut Context<Self>) {
         let Some(host) = self.host_of_tab(id) else {
             return;
         };
-        let Some((tabs, active)) = self.window_tabs_mut(host.window_id()) else {
+        let Some((host, profiles)) = self.host_and_profiles(host.window_id()) else {
             return;
         };
-        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
+        let Some(tab) = host.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        if tab.pinned == pinned {
-            return;
+        if tab.pinned != pinned {
+            tab.pinned = pinned;
+            host.regroup(profiles, true);
+            self.persist_workspace(cx);
+            cx.notify();
         }
-        tab.pinned = pinned;
-        let selected = tabs.get(*active).map(|tab| tab.id);
-        tabs.sort_by_key(|tab| !tab.pinned);
-        *active = tabs
-            .iter()
-            .position(|tab| Some(tab.id) == selected)
-            .unwrap_or_default();
-        if host == self.main_window {
-            self.regroup_tabs();
-            self.expand_active_tab_group();
-        }
-        self.persist_workspace(cx);
-        cx.notify();
-    }
-
-    pub(super) fn tab_groups(&self) -> Vec<TabGroup> {
-        group_tabs(&self.tabs, &self.pane_profiles)
     }
 
     pub(super) fn regroup_tabs(&mut self) {
-        let active = self.tabs.get(self.active).map(|tab| tab.id);
-        let groups = self.tab_groups();
-        apply_order(&mut self.tabs, &groups);
-        if let Some(index) = active.and_then(|id| self.tabs.iter().position(|tab| tab.id == id)) {
-            self.active = index;
-        }
-        self.collapsed_tab_groups
-            .retain(|profile| groups.iter().any(|group| group.profile == Some(*profile)));
-        self.tab_group_colors.reconcile(&groups);
-    }
-
-    pub(super) fn expand_active_tab_group(&mut self) {
-        if let Some(profile) = self
-            .tabs
-            .get(self.active)
-            .filter(|tab| !tab.pinned)
-            .and_then(|tab| tab_profile(tab, &self.pane_profiles))
-        {
-            self.collapsed_tab_groups.remove(&profile);
+        for host in std::iter::once(&mut self.primary).chain(self.detached.values_mut()) {
+            host.regroup(&self.pane_profiles, false);
         }
     }
 
-    pub(super) fn toggle_tab_group(&mut self, profile: Uuid, cx: &mut Context<Self>) {
-        if !self.collapsed_tab_groups.remove(&profile) {
-            self.collapsed_tab_groups.insert(profile);
+    pub(super) fn toggle_tab_group(
+        &mut self,
+        profile: Uuid,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let collapsed = &mut self.host_mut(window).collapsed_tab_groups;
+        if !collapsed.remove(&profile) {
+            collapsed.insert(profile);
         }
+        self.mark_workspace_dirty(cx);
         cx.notify();
     }
 
@@ -239,11 +240,16 @@ impl Workspace {
         whole_group: bool,
         cx: &mut Context<Self>,
     ) {
-        let active = self.tabs.get(self.active).map(|tab| tab.id);
-        move_tab(&mut self.tabs, &self.pane_profiles, from, to, whole_group);
-        if let Some(index) = active.and_then(|id| self.tabs.iter().position(|tab| tab.id == id)) {
-            self.active = index;
+        let Some(handle) = self.host_of_tab(from) else {
+            return;
+        };
+        let Some((host, profiles)) = self.host_and_profiles(handle.window_id()) else {
+            return;
+        };
+        if host.tabs.iter().any(|tab| tab.id == to) {
+            host.order_tabs(|tabs| move_tab(tabs, profiles, from, to, whole_group));
+            self.mark_workspace_dirty(cx);
+            cx.notify();
         }
-        cx.notify();
     }
 }

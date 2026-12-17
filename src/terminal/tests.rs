@@ -1067,6 +1067,93 @@ fn scrollbar_search_markers_follow_results_across_the_whole_history() {
 }
 
 #[test]
+fn leaving_search_restores_the_reading_row_and_partial_scroll_after_new_output() {
+    let mut t = Terminal::new(16, 3, 100);
+    t.feed(b"start\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\nhit");
+    t.scroll_fractional(2.5);
+    assert!(text(&t)[0].starts_with("one"));
+    t.begin_search_navigation();
+    t.start_search("hit".into(), true);
+    finish_search(&mut t);
+    assert!(t.search_next(false));
+    assert_eq!(t.snapshot().display_offset, 0);
+    t.feed(b"\r\nsix\r\nseven");
+    t.cancel_search();
+    t.start_search("start".into(), true);
+    finish_search(&mut t);
+    assert!(t.search_next(false));
+    t.finish_search_navigation(true);
+    let restored = t.snapshot();
+    assert_eq!(restored.scroll_fraction, 0.5);
+    assert!(text(&t)[0].starts_with("one"));
+    assert!(restored.new_output);
+    assert!(restored.search.query.is_empty());
+    assert!(!restored.viewport_evicted);
+}
+
+#[test]
+fn search_origin_survives_reflow_and_reports_eviction_instead_of_following() {
+    let mut t = Terminal::new(20, 3, 40);
+    t.feed(b"hit\r\none\r\nreading\r\nthree\r\nfour\r\nfive\r\nsix");
+    t.scroll_to(2);
+    assert!(text(&t)[0].starts_with("reading"));
+    t.begin_search_navigation();
+    t.scroll_to_bottom();
+    t.resize(12, 4);
+    t.finish_search_navigation(true);
+    assert!(text(&t)[0].starts_with("reading"));
+    assert!(!t.snapshot().viewport_evicted);
+    t.begin_search_navigation();
+    t.scroll_to_bottom();
+    t.feed(b"\r\neight");
+    t.set_history_limits(1, DEFAULT_HISTORY_BYTES);
+    t.finish_search_navigation(true);
+    assert!(t.snapshot().viewport_evicted);
+    assert_eq!(t.snapshot().display_offset, 1);
+}
+
+#[test]
+fn escaping_search_in_a_fullscreen_program_restores_the_main_screen_when_it_returns() {
+    for offset in [0., 1.5] {
+        let mut t = Terminal::new(12, 2, 12);
+        t.feed(b"first\r\nsecond\r\nthird\r\nfourth\r\nlast");
+        t.scroll_fractional(offset);
+        let before = t.snapshot();
+        t.begin_search_navigation();
+        t.start_search("first".into(), true);
+        finish_search(&mut t);
+        assert!(t.search_next(false));
+        assert!(text(&t)[0].starts_with("first"));
+        t.feed(b"\x1b[?1049h\x1b[HALT");
+        t.finish_search_navigation(true);
+        assert!(text(&t)[0].starts_with("ALT"));
+        t.feed(b"\x1b[?1049l");
+        let after = t.snapshot();
+        assert_eq!(after.display_offset, before.display_offset);
+        assert_eq!(after.scroll_fraction, before.scroll_fraction);
+    }
+}
+
+#[test]
+fn closing_search_keeps_the_result_while_escape_restores_live_following() {
+    let mut t = Terminal::new(12, 2, 12);
+    t.feed(b"first\r\nsecond\r\nthird\r\nlast");
+    for restore in [true, false] {
+        t.begin_search_navigation();
+        t.start_search("first".into(), true);
+        finish_search(&mut t);
+        assert!(t.search_next(false));
+        t.feed(b"\r\nmore");
+        t.finish_search_navigation(restore);
+        assert_eq!(t.snapshot().display_offset == 0, restore);
+        assert!(t.snapshot().search.query.is_empty());
+        if !restore {
+            assert!(text(&t)[0].starts_with("first"));
+        }
+    }
+}
+
+#[test]
 fn search_starts_in_the_viewport_and_distinguishes_the_current_match() {
     let mut terminal = Terminal::new(12, 3, 100);
     for row in 0..8 {

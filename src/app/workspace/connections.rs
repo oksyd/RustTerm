@@ -264,7 +264,8 @@ impl Workspace {
             && !self.panes.contains_key(&target)
         {
             if target != slot.id {
-                self.notices.report(
+                self.notices.report_in(
+                    window,
                     NoticeSource::Workspace,
                     i18n_key::WORKSPACE_THE_TARGET_PANE_WAS_CLOSED_CHOOSE_A_DESTINATION_AND_CONNECT
                         .into(),
@@ -286,7 +287,8 @@ impl Workspace {
         let ssh = if let Some((route, secret)) = tunnel {
             let Connection::Ssh(config) = &route.connection else {
                 self.session_auth.remove(&slot.id);
-                self.notices.report(
+                self.notices.report_in(
+                    window,
                     NoticeSource::Profile(profile.id),
                     i18n_key::CONNECTIONS_INVALID_SSH_ROUTE.into(),
                 );
@@ -397,7 +399,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.closing
-            || self.window_state.is_locked()
+            || self.primary.state.is_locked()
             || self.ui_for(window).dialog.modal.is_some()
         {
             return;
@@ -405,7 +407,8 @@ impl Workspace {
         if let Connection::Rdp(config) = &profile.connection
             && let Err(error) = rustterm::rdp::check_support(config)
         {
-            self.notices.report(
+            self.notices.report_in(
+                window,
                 NoticeSource::Profile(profile.id),
                 Message::from_error(error),
             );
@@ -421,7 +424,7 @@ impl Workspace {
             _ => None,
         };
         if let Some(controller) = restart {
-            let Some(permit) = self.window_state.prompts.acquire() else {
+            let Some(permit) = self.host_state(window).prompts.acquire() else {
                 return;
             };
             let detail = rustterm::trf!(
@@ -467,13 +470,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.closing
-            || self.window_state.is_locked()
+            || self.primary.state.is_locked()
             || self.ui_for(window).dialog.modal.is_some()
         {
             return;
         }
         if retry.is_some_and(|retry| !self.reconnect_is_current(retry, &profile, cx)) {
-            self.notices.report(
+            self.notices.report_in(
+                window,
                 NoticeSource::Profile(profile.id),
                 i18n_key::TERMINAL_RETRY_SESSION_CHANGED.into(),
             );
@@ -487,7 +491,8 @@ impl Workspace {
             return;
         }
         if self.panes.len() >= 64 && reconnect.is_none() {
-            self.notices.report(
+            self.notices.report_in(
+                window,
                 NoticeSource::Workspace,
                 i18n_key::WORKSPACE_THE_LIMIT_OF_64_RUNNING_PANES_HAS_BEEN_REACHED.into(),
             );
@@ -517,7 +522,8 @@ impl Workspace {
                     })
                     .cloned()
                 else {
-                    self.notices.report(
+                    self.notices.report_in(
+                        window,
                         NoticeSource::Profile(profile.id),
                         i18n_key::CONNECTIONS_SSH_ROUTE_UNAVAILABLE.into(),
                     );
@@ -684,7 +690,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_state.is_locked()
+        if self.primary.state.is_locked()
             || self.ui_for(window).dialog.credential_state(field) != CredentialState::Saved
         {
             return;
@@ -739,7 +745,7 @@ impl Workspace {
     pub(super) fn authenticate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing
             || self.modal_saving
-            || self.window_state.is_locked()
+            || self.primary.state.is_locked()
             || self.ui_for(window).dialog.composing(cx)
             || self.ui_for(window).dialog.auth_credentials_loading()
         {
@@ -749,7 +755,7 @@ impl Workspace {
             && let Some(reason) = self.stale_login(modal, cx)
         {
             self.notices
-                .report(NoticeSource::Profile(profile.id), reason.into());
+                .report_in(window, NoticeSource::Profile(profile.id), reason.into());
             self.cancel_reconnect_for_modal(window, cx);
             self.dismiss_window_modal(window, cx);
             self.restore_popup_focus(window, cx);
@@ -1126,8 +1132,8 @@ impl Workspace {
         }
         self.remember_popup_focus(window, cx);
         self.dismiss_modal(cx);
-        self.main_ui.dialog.modal = Some(Modal::Loading);
-        self.main_ui.dialog.focus.focus(window);
+        self.primary.ui.dialog.modal = Some(Modal::Loading);
+        self.primary.ui.dialog.focus.focus(window);
         let generation = self.modal_generation;
         let path = self.path.join("known_hosts.toml");
         let task = cx
@@ -1138,12 +1144,12 @@ impl Workspace {
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     if this.modal_generation != generation
-                        || !matches!(this.main_ui.dialog.modal, Some(Modal::Loading))
+                        || !matches!(this.primary.ui.dialog.modal, Some(Modal::Loading))
                     {
                         return;
                     }
                     match result {
-                        Ok(hosts) => this.main_ui.dialog.modal = Some(Modal::Trust(hosts)),
+                        Ok(hosts) => this.primary.ui.dialog.modal = Some(Modal::Trust(hosts)),
                         Err(error) => {
                             this.notices
                                 .report(NoticeSource::Workspace, Message::from_error(error));
@@ -1166,7 +1172,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(permit) = self.window_state.prompts.acquire() else {
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
         let response = window.prompt(
@@ -1194,7 +1200,7 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.modal_generation != generation
-                    || !matches!(this.main_ui.dialog.modal, Some(Modal::Trust(_)))
+                    || !matches!(this.primary.ui.dialog.modal, Some(Modal::Trust(_)))
                 {
                     if let Err(error) = result {
                         this.notices
@@ -1205,10 +1211,10 @@ impl Workspace {
                 }
                 match result {
                     Ok(hosts) => {
-                        this.main_ui.dialog.error = None;
-                        this.main_ui.dialog.modal = Some(Modal::Trust(hosts));
+                        this.primary.ui.dialog.error = None;
+                        this.primary.ui.dialog.modal = Some(Modal::Trust(hosts));
                     }
-                    Err(error) => this.main_ui.dialog.error = Some(Message::from_error(error)),
+                    Err(error) => this.primary.ui.dialog.error = Some(Message::from_error(error)),
                 }
                 cx.notify();
             });
@@ -1261,8 +1267,8 @@ mod tests {
     ) {
         let (_directory, owner, cx, target) = gateway_auth_prompt(app);
         let other = owner.update_in(cx, |ws, window, cx| {
-            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
-            ws.detached.values().next().unwrap().handle.into()
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            ws.detached.values().next().unwrap().state.handle
         });
         let mut other = gpui::VisualTestContext::from_window(other, cx);
         owner.update_in(&mut other, |ws, window, cx| {
@@ -1314,7 +1320,7 @@ mod tests {
         let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
         workspace.update_in(cx, |ws, window, cx| {
             ws.open_profile_confirmed(target, None, None, window, cx);
-            let Some(Modal::Auth { secret, .. }) = &ws.main_ui.dialog.modal else {
+            let Some(Modal::Auth { secret, .. }) = &ws.primary.ui.dialog.modal else {
                 panic!("expected login")
             };
             let field = secret.clone();
@@ -1348,19 +1354,19 @@ mod tests {
                     secret,
                     tunnel: Some(tunnel),
                     ..
-                }) = &this.main_ui.dialog.modal
+                }) = &this.primary.ui.dialog.modal
                 else {
                     panic!("expected an authentication dialog")
                 };
                 let destination = secret.clone();
                 let gateway = tunnel.secret.clone();
-                this.main_ui.dialog.use_stored_secret(
+                this.primary.ui.dialog.use_stored_secret(
                     &destination,
                     Secret::new("x".repeat(crate::app::text_input::MAX_INPUT_BYTES + 1)),
                     cx,
                 );
                 assert_eq!(
-                    this.main_ui.dialog.credential_state(&destination),
+                    this.primary.ui.dialog.credential_state(&destination),
                     CredentialState::Manual
                 );
                 assert!(destination.read(cx).value().is_empty());
@@ -1372,16 +1378,16 @@ mod tests {
                 );
                 // The database accepts an empty password. The SSH password is required.
                 assert!(gateway.read(cx).focus_handle().is_focused(window));
-                this.main_ui.dialog.use_stored_secret(
+                this.primary.ui.dialog.use_stored_secret(
                     &destination,
                     Secret::new("stored test password".into()),
                     cx,
                 );
                 this.restore_focus(window, cx);
                 assert!(gateway.read(cx).focus_handle().is_focused(window));
-                assert_eq!(this.main_ui.dialog.inputs(cx), vec![gateway.clone()]);
+                assert_eq!(this.primary.ui.dialog.inputs(cx), vec![gateway.clone()]);
                 assert_eq!(
-                    this.main_ui.dialog.credential_state(&destination),
+                    this.primary.ui.dialog.credential_state(&destination),
                     CredentialState::Saved
                 );
                 cx.notify();
@@ -1400,18 +1406,18 @@ mod tests {
                 secret,
                 tunnel: Some(tunnel),
                 ..
-            }) = &view.main_ui.dialog.modal
+            }) = &view.primary.ui.dialog.modal
             else {
                 panic!("editing a stored credential should keep the dialog open")
             };
             assert!(secret.read(cx).focus_handle().is_focused(window));
             assert!(secret.read(cx).value().is_empty());
             assert_eq!(
-                view.main_ui.dialog.credential_state(secret),
+                view.primary.ui.dialog.credential_state(secret),
                 CredentialState::Manual
             );
             assert_eq!(
-                view.main_ui.dialog.inputs(cx),
+                view.primary.ui.dialog.inputs(cx),
                 vec![secret.clone(), tunnel.secret.clone()]
             );
         });
@@ -1424,14 +1430,14 @@ mod tests {
                 secret,
                 tunnel: Some(tunnel),
                 ..
-            }) = &view.main_ui.dialog.modal
+            }) = &view.primary.ui.dialog.modal
             else {
                 panic!("gateway password still required")
             };
             assert_eq!(secret.read(cx).value(), "new");
             assert!(tunnel.secret.read(cx).focus_handle().is_focused(window));
             assert_eq!(
-                view.main_ui.dialog.credential_state(secret),
+                view.primary.ui.dialog.credential_state(secret),
                 CredentialState::Manual
             );
             assert!(view.notices.latest().is_none());
@@ -1446,8 +1452,8 @@ mod tests {
         let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
         let (finish, read) = tokio::sync::oneshot::channel();
         let (pane, handle) = workspace.update_in(cx, |ws, window, cx| {
-            let pane = ws.focused;
-            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
+            let pane = ws.primary.focused();
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
             (pane, ws.pane_window(pane).unwrap())
         });
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
@@ -1478,7 +1484,7 @@ mod tests {
             "the main status bar must leave the pending state"
         );
         workspace.read_with(cx, |ws, _| {
-            assert!(ws.main_ui.dialog.modal.is_none());
+            assert!(ws.primary.ui.dialog.modal.is_none());
             assert_eq!(ws.pending_credentials, 0);
             assert!(ws.panes.is_empty());
         });
@@ -1498,7 +1504,7 @@ mod tests {
                 secret,
                 tunnel: Some(tunnel),
                 ..
-            }) = &this.main_ui.dialog.modal
+            }) = &this.primary.ui.dialog.modal
             else {
                 panic!("expected database and gateway credentials")
             };
@@ -1521,7 +1527,15 @@ mod tests {
         cx.update(|window, cx| assert!(gateway.read(cx).focus_handle().is_focused(window)));
         cx.simulate_keystrokes("shift-tab");
         cx.update(|window, cx| {
-            assert!(workspace.read(cx).main_ui.dialog.cancel.is_focused(window));
+            assert!(
+                workspace
+                    .read(cx)
+                    .primary
+                    .ui
+                    .dialog
+                    .cancel
+                    .is_focused(window)
+            );
         });
         cx.simulate_keystrokes("tab");
         cx.update(|window, cx| assert!(gateway.read(cx).focus_handle().is_focused(window)));
@@ -1537,7 +1551,7 @@ mod tests {
                 view.notices.latest().is_none(),
                 "a pending read should gate submit quietly"
             );
-            assert_eq!(view.main_ui.dialog.inputs(cx), vec![gateway.clone()]);
+            assert_eq!(view.primary.ui.dialog.inputs(cx), vec![gateway.clone()]);
             assert_eq!(gateway.read(cx).value(), "typed gateway password");
         });
         assert!(finish.send(Err(CredentialError::Missing)).is_ok());
@@ -1547,11 +1561,11 @@ mod tests {
             let view = workspace.read(cx);
             assert!(view.modal_submit_enabled(window, cx));
             assert_eq!(
-                view.main_ui.dialog.credential_state(&destination),
+                view.primary.ui.dialog.credential_state(&destination),
                 CredentialState::Manual
             );
             assert_eq!(
-                view.main_ui.dialog.inputs(cx),
+                view.primary.ui.dialog.inputs(cx),
                 vec![destination.clone(), gateway.clone()]
             );
             assert!(destination.read(cx).validation_message().is_some());
@@ -1715,7 +1729,7 @@ mod tests {
     fn a_late_login_cannot_open_a_transport_for_a_closed_pane(app: &mut gpui::TestAppContext) {
         let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
-            let closed = ws.focused;
+            let closed = ws.primary.focused();
             ws.remove_hosted_panes(&[closed], window, cx);
             assert!(!ws.panes.contains_key(&closed));
             let profile = Profile::ssh(
@@ -2021,12 +2035,12 @@ mod tests {
             ] {
                 ws.config.profiles = vec![profile.clone(), route.clone()];
                 ws.pane_profiles
-                    .bind(ws.focused, profile.clone(), &ws.config.profiles);
+                    .bind(ws.primary.focused(), profile.clone(), &ws.config.profiles);
                 let Connection::Ssh(ssh) = &mut ws.config.profiles[1].connection else {
                     panic!("expected SSH")
                 };
                 ssh.host = "current.example.org".into();
-                ws.remember_server_certificate(ws.focused, &"ab".repeat(32), cx);
+                ws.remember_server_certificate(ws.primary.focused(), &"ab".repeat(32), cx);
                 assert_eq!(ws.config.profiles[0].connection, profile.connection);
                 assert!(ws.notices.latest().is_some());
             }

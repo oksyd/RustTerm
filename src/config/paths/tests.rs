@@ -25,7 +25,6 @@ fn with_workspace() -> WorkspaceState {
             profile: super::super::Uuid::new_v4(),
             ..Default::default()
         }],
-        ..Default::default()
     };
     WorkspaceState {
         snapshot,

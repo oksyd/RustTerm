@@ -330,7 +330,7 @@ impl Workspace {
             || self.closing
             || self.modal_in(window).is_some()
             || self.active_authentication(window, cx).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }
@@ -356,6 +356,7 @@ impl Workspace {
         panel.editing = None;
         panel.query.update(cx, |input, cx| {
             input.set_placeholder(scope.placeholder(), cx);
+            input.clear_validation_error(cx);
             if !switching {
                 input.clear(cx);
             }
@@ -365,7 +366,7 @@ impl Workspace {
         panel.query.read(cx).focus(window);
         cx.notify();
     }
-    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = &mut self.ui_for_mut(window).palette;
         panel.hide();
         panel.editing = None;
@@ -382,7 +383,7 @@ impl Workspace {
         }
     }
     fn open_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.in_workspace_window(self.main_window, window, cx, |ws, window, cx| {
+        self.in_workspace_window(self.primary.state.handle, window, cx, |ws, window, cx| {
             ws.open_settings(SettingsSection::General, window, cx)
         });
     }
@@ -393,14 +394,31 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = &event.keystroke;
+        let cycling = key.key == "tab"
+            && key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.platform;
+        if !cycling {
+            let cancelled = self.cancel_tab_switch(window, cx);
+            if cancelled && key.key == "escape" {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !self.lock_screen.locked && self.rdp_captures_keyboard(window, cx) {
             self.note_activity();
             return;
         }
-        if let Some(super::Modal::Settings(form)) = &self.main_ui.dialog.modal
+        if self.menu_key(event, window, cx) {
+            self.note_activity();
+            return;
+        }
+        if let Some(super::Modal::Settings(form)) = self.modal_in(window)
             && !self.lock_screen.locked
             && !self.modal_saving
-            && !self.window_state.prompts.is_busy()
+            && !self.host_state(window).prompts.is_busy()
             && form.update(cx, |form, cx| form.record_shortcut(event, window, cx))
         {
             self.note_activity();
@@ -409,10 +427,12 @@ impl Workspace {
             return;
         }
         self.lock_key(event, window, cx);
-        if self.lock_screen.locked {
-            return;
-        }
-        if !self.authentication_key(event, window, cx) {
+        if !self.lock_screen.locked
+            && !self.closing
+            && !Self::is_lock_shortcut(event)
+            && !self.authentication_key(event, window, cx)
+            && !self.navigate_session(event, window, cx)
+        {
             self.session_shortcuts(event, window, cx);
         }
     }
@@ -428,14 +448,14 @@ impl Workspace {
             || modifiers.alt
             || modifiers.platform
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || self.input_composing(window, cx)
             || self.ui_for(window).palette.is_open()
         {
             return false;
         }
         match event.keystroke.key.as_str() {
-            "tab" => self.switch_tab(modifiers.shift, window, cx),
+            "tab" => self.preview_tab_switch(modifiers.shift, window, cx),
             "j" if modifiers.shift => self.pane_event(&PaneEvent::NextPane, window, cx),
             "enter" if modifiers.shift => self.pane_event(&PaneEvent::Zoom, window, cx),
             _ => return false,
@@ -464,7 +484,7 @@ impl Workspace {
             cx.stop_propagation();
         } else if let Some(action) = self.config.settings.shortcuts.action(&event.keystroke)
             && self.modal_in(window).is_none()
-            && !self.window_state.prompts.is_busy()
+            && !self.host_state(window).prompts.is_busy()
             && !self.input_composing(window, cx)
             && !(ui.palette.is_open() && ui.palette.is_composing(cx))
         {
@@ -473,7 +493,7 @@ impl Workspace {
                 ShortcutAction::QuickOpen => MenuAction::QuickOpen,
                 ShortcutAction::Palette => MenuAction::Palette,
                 ShortcutAction::Sidebar
-                    if window.window_handle() == self.main_window
+                    if window.window_handle() == self.primary.state.handle
                         && !ui.palette.is_open()
                         && ui.menu.open.is_none() =>
                 {
@@ -518,8 +538,8 @@ impl Workspace {
                 && !self.closing
                 && !self.modal_saving
                 && !self.input_composing(window, cx)
-                && !self.window_state.prompts.is_busy()
-                && !self.window_state.prompts.is_blocked()
+                && !self.host_state(window).prompts.is_busy()
+                && !self.primary.state.prompts.is_blocked()
                 && view.update(cx, |view, cx| view.reconnect_ended(None, window, cx))
             {
                 self.ui_for_mut(window).menu.open = None;
@@ -542,7 +562,7 @@ impl Workspace {
         if self.lock_screen.locked
             || self.closing
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || self.active_authentication(window, cx).is_some()
             || self.input_composing(window, cx)
         {
@@ -554,14 +574,64 @@ impl Workspace {
         };
         let multiple = matches.next().is_some();
         drop(matches);
+        if !multiple && !self.open_existing_session(first, profile, window, cx) {
+            return;
+        }
         self.sidebar_overlay_requested = false;
         self.clear_library_search(cx);
-        self.release_rdp_control(cx);
         if multiple {
+            self.release_rdp_control(cx);
             self.toggle_palette(PaletteScope::Sessions(profile), window, cx);
-        } else {
-            self.focus_pane(first, window, cx);
         }
+    }
+
+    fn open_existing_session(
+        &mut self,
+        pane: usize,
+        profile: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = if self
+            .pane_profiles
+            .get(&pane)
+            .is_some_and(|opened| opened.id == profile)
+        {
+            self.switch_session(pane, window, cx)
+        } else {
+            Err(i18n_key::WORKSPACE_SESSION_NO_LONGER_OPEN)
+        };
+        self.finish_navigation(result, window, cx)
+    }
+
+    pub(super) fn finish_navigation(
+        &mut self,
+        result: Result<(), &'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let source = NoticeSource::Navigation;
+        let Err(reason) = result else {
+            self.notices
+                .resolve_in(window.window_handle().window_id(), source);
+            return true;
+        };
+        if self.ui_for(window).palette.is_open() {
+            self.palette_error(reason, window, cx);
+        } else {
+            self.notices.report_in(window, source, reason.into());
+            cx.notify();
+        }
+        false
+    }
+
+    fn palette_error(&self, reason: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = &self.ui_for(window).palette.query;
+        query.update(cx, |input, cx| {
+            input.set_validation_error(reason.into(), cx)
+        });
+        query.read(cx).focus(window);
+        cx.notify();
     }
 
     fn picker_sessions(
@@ -580,7 +650,7 @@ impl Workspace {
         self.picker_sessions(profile)
             .filter_map(|(host, pane, opened, view)| {
                 let name = self.session_names.name(pane, &opened.name);
-                let location = tr(if host == self.main_window.window_id() {
+                let location = tr(if host == self.primary.state.handle.window_id() {
                     i18n_key::WORKSPACE_MAIN_WINDOW
                 } else {
                     i18n_key::WORKSPACE_DETACHED_WINDOW
@@ -629,7 +699,7 @@ impl Workspace {
                 let saved = self
                     .detached
                     .get_mut(&window.window_handle().window_id())
-                    .map_or(&mut self.main_ui, |host| &mut host.ui)
+                    .map_or(&mut self.primary.ui, |host| &mut host.ui)
                     .palette
                     .quick_open
                     .items(&self.config, self.local.recent.ids(), query);
@@ -780,13 +850,6 @@ impl Workspace {
 
     fn palette_action_available(&self, action: &Action, window: &Window, cx: &App) -> bool {
         match action {
-            Action::Switch { profile, pane } => {
-                self.panes.contains_key(pane)
-                    && self
-                        .pane_profiles
-                        .get(pane)
-                        .is_some_and(|opened| opened.id == *profile)
-            }
             Action::Files
             | Action::SyncFiles
             | Action::Forwards
@@ -962,10 +1025,10 @@ impl Workspace {
                 self.run_history_action(record, HistoryAction::Insert, window, cx);
                 return;
             }
-            _ => self.close_palette(window, cx),
-        }
-        match action {
-            Action::Switch { pane, .. } => self.focus_pane(pane, window, cx),
+            Action::Switch { profile, pane } => {
+                self.open_existing_session(pane, profile, window, cx);
+                return;
+            }
             Action::Connect { id, .. } => {
                 if let Some(profile) = self
                     .config
@@ -975,8 +1038,14 @@ impl Workspace {
                     .cloned()
                 {
                     self.open_or_focus_profile(profile, window, cx);
+                } else {
+                    self.palette_error(i18n_key::WORKSPACE_CONNECTION_UNAVAILABLE, window, cx);
                 }
+                return;
             }
+            _ => self.close_palette(window, cx),
+        }
+        match action {
             Action::PasteSaved { run, text } => {
                 if let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window)) {
                     terminal.update(cx, |terminal, cx| {
@@ -991,9 +1060,12 @@ impl Workspace {
             Action::Files => self.open_session_tool(SessionTool::Files, window, cx),
             Action::SyncFiles => self.follow_terminal_directory(window, cx),
             Action::Forwards => self.open_tunnels(window, cx),
-            Action::Lock => {
-                self.in_workspace_window(self.main_window, window, cx, Self::lock_workspace)
-            }
+            Action::Lock => self.in_workspace_window(
+                self.primary.state.handle,
+                window,
+                cx,
+                Self::lock_workspace,
+            ),
             Action::Settings => self.open_general_settings(window, cx),
             _ => {}
         }
@@ -1022,7 +1094,7 @@ impl Workspace {
     ) {
         if self.lock_screen.locked
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || self.input_composing(window, cx)
         {
             return;
@@ -1132,6 +1204,9 @@ impl Workspace {
             self.ui_for_mut(window).palette.display(&items, cx);
             let panel = &self.ui_for(window).palette;
             let selected_hint = items.get(panel.selected).and_then(|item| {
+                if panel.query.read(cx).validation_message().is_some() {
+                    return None;
+                }
                 if let (PaletteScope::Connections, Action::Connect { index, id }) =
                     (panel.scope, &item.action)
                 {
@@ -1287,6 +1362,9 @@ impl Workspace {
                         (panel.selected + 1) % count
                     };
                     panel.scroll.scroll_to_item(panel.selected);
+                    panel
+                        .query
+                        .update(cx, |input, cx| input.clear_validation_error(cx));
                     panel.query.read(cx).focus(window);
                     cx.notify();
                     window.prevent_default();
@@ -1317,7 +1395,7 @@ mod shortcut_tests {
         });
         cx.simulate_keystrokes("ctrl-shift-space");
         cx.run_until_parked();
-        cx.update(|_, cx| assert!(owner.read(cx).main_ui.palette.is_open()));
+        cx.update(|_, cx| assert!(owner.read(cx).primary.ui.palette.is_open()));
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -1327,19 +1405,206 @@ mod shortcut_tests {
         });
     }
 
+    #[gpui::test]
+    fn a_busy_sign_in_window_keeps_quick_open_until_the_login_can_be_revealed(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let profile = rustterm::config::Profile::rdp(
+            "Desktop",
+            rustterm::config::RdpConfig {
+                host: "example.invalid".into(),
+                username: "user".into(),
+                ..Default::default()
+            },
+        );
+        let config = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let handle = owner.update_in(cx, |ws, window, cx| {
+            let tab = ws.primary.selected().unwrap().id;
+            ws.move_dragged_tab(tab, None, None, window, cx);
+            ws.host_of_tab(tab).unwrap()
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        let gate = owner.update_in(&mut other, |ws, window, cx| {
+            ws.open_or_focus_profile(profile.clone(), window, cx);
+            assert!(matches!(
+                ws.modal_in(window),
+                Some(super::super::Modal::Auth { .. })
+            ));
+            ws.host_state(window).prompts.clone()
+        });
+        let permit = gate.acquire().unwrap();
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("desk");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            let panel = &ws.primary.ui.palette;
+            assert!(panel.is_open());
+            assert_eq!(panel.query.read(cx).value(), "desk");
+            assert!(panel.query.read(cx).validation_message().is_some());
+        });
+        drop(permit);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
+        assert!(other.debug_bounds("connection-auth-dialog").is_some());
+        assert!(cx.debug_bounds("connection-auth-dialog").is_none());
+    }
+
+    #[gpui::test]
+    fn quick_open_keeps_the_connection_query_when_reconnect_would_displace_a_dialog(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::Profile;
+        let profile = Profile::local("Reports", Default::default());
+        let config = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let target = owner.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(None, None);
+            let pane = slot.id;
+            ws.add_session(
+                profile.clone(),
+                Err(anyhow::anyhow!("offline")),
+                slot,
+                window,
+                cx,
+            );
+            ws.move_dragged_tab(ws.primary.selected().unwrap().id, None, None, window, cx);
+            assert_eq!(
+                ws.profile_open_action(&profile, window, cx),
+                super::super::panes::ProfileOpen::Reconnect(pane)
+            );
+            ws.pane_window(pane).unwrap()
+        });
+        let mut other = gpui::VisualTestContext::from_window(target, cx);
+        owner.update_in(&mut other, |ws, window, cx| {
+            ws.toggle_palette(PaletteScope::Commands, window, cx);
+        });
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("reports");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.panes.len(), 2);
+            let panel = &ws.primary.ui.palette;
+            assert!(panel.is_open());
+            assert_eq!(panel.query.read(cx).value(), "reports");
+            assert!(panel.query.read(cx).validation_message().is_some());
+            assert!(ws.detached[&target.window_id()].ui.palette.is_open());
+        });
+    }
+
+    #[gpui::test]
+    fn blocked_window_keeps_quick_open_query_selection_and_focus_until_retry(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::{Profile, SshConfig};
+        let profile = Profile::ssh(
+            "Build",
+            SshConfig {
+                host: "build.example.org".into(),
+                ..Default::default()
+            },
+        );
+        let config = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let (target, pane) = owner.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(None, None);
+            let pane = slot.id;
+            ws.add_session(
+                profile.clone(),
+                Err(anyhow::anyhow!("offline")),
+                slot,
+                window,
+                cx,
+            );
+            ws.move_dragged_tab(ws.primary.selected().unwrap().id, None, None, window, cx);
+            (ws.pane_window(pane).unwrap(), pane)
+        });
+        let mut other = gpui::VisualTestContext::from_window(target, cx);
+        owner.update_in(&mut other, |ws, window, cx| {
+            ws.toggle_palette(PaletteScope::Commands, window, cx);
+        });
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("build");
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        let check = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let ws = owner.read(cx);
+                let panel = &ws.ui_for(window).palette;
+                assert!(
+                    panel.is_open(),
+                    "blocked navigation must not dismiss the picker"
+                );
+                assert_eq!(panel.query.read(cx).value(), "build");
+                assert_eq!(panel.selected, 1);
+                assert_eq!(
+                    panel.query.read(cx).validation_message().unwrap().render(),
+                    tr(i18n_key::WORKSPACE_FINISH_WINDOW_DIALOG)
+                );
+                assert!(panel.query.read(cx).focus_handle().is_focused(window));
+                assert_eq!(ws.panes.len(), 2);
+                assert!(ws.pane_window(pane) == Some(target));
+            });
+        };
+        check(cx);
+        let permit = owner.update_in(&mut other, |ws, window, cx| {
+            assert!(ws.ui_for(window).palette.is_open());
+            ws.close_palette(window, cx);
+            ws.host_state(window).prompts.acquire().unwrap()
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        check(cx);
+        drop(permit);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
+        other.update(|window, cx| {
+            assert!(
+                owner.read(cx).panes[&pane]
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn quick_open_queries_and_dismissal_are_local_to_each_window(app: &mut gpui::TestAppContext) {
         let (_dir, owner, cx) = super::super::test_support::workspace(app, AppConfig::default());
         let handle = owner.update_in(cx, |ws, window, cx| {
-            let first = ws.focused;
+            let first = ws.primary.focused();
             ws.open_profile(
                 rustterm::config::Profile::local("second", Default::default()),
                 None,
                 window,
                 cx,
             );
-            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
             ws.toggle_palette(PaletteScope::Connections, window, cx);
             ws.ui_for(window)
                 .palette
@@ -1384,7 +1649,7 @@ mod shortcut_tests {
         };
         let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
         owner.update_in(cx, |ws, window, cx| {
-            let old = ws.focused;
+            let old = ws.primary.focused();
             ws.pane_profiles
                 .bind(old, profile.clone(), &ws.config.profiles);
             let Connection::Ssh(ssh) = &mut profile.connection else {
@@ -1400,12 +1665,12 @@ mod shortcut_tests {
                 window,
                 cx,
             );
-            let current = ws.focused;
+            let current = ws.primary.focused();
             ws.pane_profiles
                 .bind(current, profile.clone(), &ws.config.profiles);
             ws.focus_pane(old, window, cx);
             assert_eq!(
-                ws.tab_groups().len(),
+                super::super::tab_groups::group_tabs(&ws.primary.tabs, &ws.pane_profiles).len(),
                 2,
                 "different destinations must not fold into one group"
             );
@@ -1416,7 +1681,7 @@ mod shortcut_tests {
             assert_eq!(saved.len(), 1);
             assert!(matches!(saved[0].action, Action::Switch { pane, .. } if pane == current));
             ws.choose_open_session(profile.id, window, cx);
-            assert_eq!(ws.focused, current);
+            assert_eq!(ws.primary.focused(), current);
             assert!(!ws.ui_for(window).palette.is_open());
         });
     }
@@ -1437,7 +1702,9 @@ mod shortcut_tests {
                 cx,
             );
             ws.session_names.set_alias(slot.id, "编译");
-            let tooltip = ws.tab_tooltip(ws.tabs[ws.active].id, cx).unwrap();
+            let tooltip = ws
+                .tab_tooltip(ws.primary.tabs[ws.primary.active].id, cx)
+                .unwrap();
             for term in ["编译", "Test", "/srv/build"] {
                 assert!(tooltip.contains(term));
             }
@@ -1469,7 +1736,7 @@ mod shortcut_tests {
         };
         let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
         let (host, second) = owner.update_in(cx, |ws, window, cx| {
-            let first = ws.focused;
+            let first = ws.primary.focused();
             let local = || {
                 Profile::local(
                     "local",
@@ -1480,17 +1747,32 @@ mod shortcut_tests {
                 )
             };
             ws.open_profile(local(), None, window, cx);
-            let second = ws.focused;
+            let second = ws.primary.focused();
             for id in [first, second] {
                 ws.pane_profiles
                     .bind(id, profile.clone(), &ws.config.profiles);
                 ws.session_names.assign(id, &profile, None);
             }
-            ws.move_dragged_tab(ws.tabs[ws.active].id, None, None, window, cx);
+            ws.move_dragged_tab(
+                ws.primary.tabs[ws.primary.active].id,
+                None,
+                None,
+                window,
+                cx,
+            );
             let host = ws.tab_host_for_pane(second).unwrap();
             ws.open_profile(local(), None, window, cx);
-            ws.move_dragged_tab(ws.tabs[ws.active].id, Some(host), None, window, cx);
-            assert_ne!(ws.detached_active_pane(host), Some(second));
+            ws.move_dragged_tab(
+                ws.primary.tabs[ws.primary.active].id,
+                Some(host),
+                None,
+                window,
+                cx,
+            );
+            assert_ne!(
+                ws.detached[&host].selected().map(|tab| tab.focused),
+                Some(second)
+            );
             ws.toggle_palette(PaletteScope::Connections, window, cx);
             ws.ui_for(window)
                 .palette
@@ -1541,7 +1823,10 @@ mod shortcut_tests {
                 Some("example:2")
             );
             ws.run_palette_selection(window, cx);
-            assert_eq!(ws.detached_active_pane(host), Some(second));
+            assert_eq!(
+                ws.detached[&host].selected().map(|tab| tab.focused),
+                Some(second)
+            );
             assert_eq!(ws.panes.len(), 3);
             assert!(!ws.ui_for(window).palette.is_open());
         });
@@ -1563,7 +1848,7 @@ mod shortcut_tests {
             ws.close_palette(window, cx);
         });
 
-        let handle = cx.read(|cx| owner.read(cx).detached[&host].handle.into());
+        let handle = cx.read(|cx| owner.read(cx).detached[&host].state.handle);
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
         other.update(|window, cx| {
             window.activate_window();
@@ -1597,7 +1882,7 @@ mod shortcut_tests {
             let ws = owner.read(cx);
             assert!(!ws.ui_for(window).palette.is_open());
             assert_eq!(ws.detached[&host].tabs.len(), 3);
-            assert_eq!(ws.tabs.len(), 1);
+            assert_eq!(ws.primary.tabs.len(), 1);
             assert_ne!(ws.window_focus(window), second);
         });
     }

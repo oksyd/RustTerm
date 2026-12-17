@@ -21,8 +21,8 @@ fn duplicating_or_splitting_a_tab_never_opens_an_edited_destination(
     let (_dir, owner, cx) = crate::app::workspace::test_support::workspace(app, config);
     owner.update_in(cx, |ws, window, cx| {
         ws.pane_profiles
-            .bind(ws.focused, original, &ws.config.profiles);
-        ws.open_tab_menu(ws.tabs[0].id, Point::default(), window, cx);
+            .bind(ws.primary.focused(), original, &ws.config.profiles);
+        ws.open_tab_menu(ws.primary.tabs[0].id, Point::default(), window, cx);
         assert!(ws.tab_action_enabled(MenuAction::NewTabSession, window, cx));
         let mut config = ws.config.clone();
         let Connection::Ssh(ssh) = &mut config.profiles[0].connection else {
@@ -232,7 +232,12 @@ fn a_session_alias_survives_reconnect_and_can_be_cleared_without_editing_the_pro
     let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
     let profile = Profile::ssh("Build", config);
     let open = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
-        ws.open_tab_menu(ws.tabs[ws.active].id, Point::default(), window, cx);
+        ws.open_tab_menu(
+            ws.primary.tabs[ws.primary.active].id,
+            Point::default(),
+            window,
+            cx,
+        );
         let menu = ws.menu_in(window).unwrap();
         let action = menu
             .items()
@@ -274,7 +279,10 @@ fn a_session_alias_survives_reconnect_and_can_be_cleared_without_editing_the_pro
         assert_eq!(ws.pane_display_name(pane).as_deref(), Some("日志"));
         let slot = ws.reserve_pane(Some(pane), None);
         ws.add_session(profile.clone(), Ok(second), slot, window, cx);
-        assert_eq!(ws.workspace_tab_title(&ws.tabs[ws.active]), "日志");
+        assert_eq!(
+            ws.workspace_tab_title(&ws.primary.tabs[ws.primary.active]),
+            "日志"
+        );
         assert_eq!(ws.config.profiles.last().unwrap().name, "Build");
         assert_eq!(ws.pane_profiles.get(&pane).unwrap().name, "Build");
         open(ws, window, cx);

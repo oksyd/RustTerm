@@ -95,39 +95,25 @@ impl Workspace {
     }
 
     pub(super) fn window_dock(&self, window: &Window) -> &SessionDock {
-        self.detached
-            .get(&window.window_handle().window_id())
-            .map_or(&self.dock, |host| &host.dock)
+        &self.host(window).dock
     }
 
     pub(super) fn window_dock_mut(&mut self, window: &Window) -> &mut SessionDock {
-        self.detached
-            .get_mut(&window.window_handle().window_id())
-            .map_or(&mut self.dock, |host| &mut host.dock)
+        &mut self.host_mut(window).dock
     }
 
     pub(super) fn host_state(&self, window: &Window) -> &crate::app::interaction::WindowState {
-        self.detached
-            .get(&window.window_handle().window_id())
-            .map_or(&self.window_state, |host| &host.state)
+        &self.host(window).state
     }
 
     pub(super) fn active_tool(&self, pane: usize) -> Option<SessionTool> {
-        if self.focused == pane
-            && let Some(tool) = self.dock.tool_for(pane)
-        {
-            return Some(tool);
-        }
-        self.detached.values().find_map(|host| {
-            host.tabs
-                .get(host.active)
-                .filter(|tab| tab.focused == pane)
-                .and_then(|_| host.dock.tool_for(pane))
-        })
+        self.hosts()
+            .find(|host| host.focused() == pane)
+            .and_then(|host| host.dock.tool_for(pane))
     }
 
     pub(super) fn utility_is_open(&self) -> bool {
-        self.dock.tool().is_some()
+        self.primary.dock.tool().is_some()
     }
 
     pub(super) fn active_commands(&self, window: &Window) -> Option<&Entity<CommandHistoryView>> {
@@ -193,7 +179,7 @@ impl Workspace {
     ) {
         if self.lock_screen.locked
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || self.input_composing(window, cx)
         {
             return;
@@ -257,7 +243,7 @@ impl Workspace {
                         || this.active_tool(pane) != Some(SessionTool::Commands)
                         || this.lock_screen.locked
                         || this.modal_in(window).is_some()
-                        || this.window_state.prompts.is_busy()
+                        || this.host_state(window).prompts.is_busy()
                     {
                         return;
                     }
@@ -265,10 +251,7 @@ impl Workspace {
                         CommandHistoryEvent::Close => this.close_utility_panel(window, cx),
                         CommandHistoryEvent::Reveal { run, command }
                         | CommandHistoryEvent::Insert { run, command } => {
-                            if this.window_dock(window).overlay {
-                                this.close_utility_panel(window, cx);
-                            }
-                            this.focus_pane(pane, window, cx);
+                            this.reveal_session(pane, window, cx);
                             if let Some(Pane::Terminal(terminal)) = this.panes.get(&pane) {
                                 terminal.update(cx, |terminal, cx| match event {
                                     CommandHistoryEvent::Reveal { .. } => {
@@ -294,7 +277,7 @@ impl Workspace {
     pub(super) fn close_utility_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lock_screen.locked
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || self.input_composing(window, cx)
         {
             return;

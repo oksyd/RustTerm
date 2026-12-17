@@ -24,7 +24,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     if matches!(
                         event,
                         RdpEvent::FileTransfer {
-                            available: false,
+                            stage: RdpFileStage::Released,
                             ..
                         }
                     ) {
@@ -34,10 +34,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                             .await
                             .map_err(|_| RdpError::Disconnected)?;
                     } else {
-                        self.clipboard.progress.insert((false, offer_id), event);
-                        self.clipboard
-                            .progress_deadline
-                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+                        self.queue_upload_progress(offer_id, event);
                     }
                 }
                 Ok(Step::Skip)
@@ -45,6 +42,13 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             _ => Err(RdpError::Runtime),
         }
     }
+    fn queue_upload_progress(&mut self, offer_id: u64, event: RdpEvent) {
+        self.clipboard.progress.insert((false, offer_id), event);
+        self.clipboard
+            .progress_deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+    }
+
     async fn reject_file_offer(&mut self, revision: u64, error: RdpError) -> Result<Step> {
         self.clipboard.request = None;
         notify_rejection(error, Some(revision), self.events, &mut self.last_rejection).await?;
@@ -70,7 +74,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     Ok(prepared) => prepared,
                     Err(error) => return self.reject_file_offer(revision, error).await,
                 };
-                let (outputs, sources) = match prepared.publish(&mut self.session, revision) {
+                let (outputs, files) = match prepared.publish(&mut self.session, revision) {
                     Ok(offer) => offer,
                     Err(
                         error @ (rustrdp::Error::Unsupported(_)
@@ -81,8 +85,8 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                if let Some(sources) = sources {
-                    let event = self.clipboard.files.retain(revision, sources);
+                if let Some(files) = files {
+                    let event = self.clipboard.files.retain(revision, files);
                     self.events
                         .send(event)
                         .await
@@ -91,7 +95,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 outputs
             }
             Some(Ok(FileCompleted::Read { request, result })) => {
-                if !self.clipboard.files.contains(request.offer_id) {
+                if !self.clipboard.files.read_complete(request.offer_id) {
                     return Ok(Step::Skip);
                 }
                 match result {
@@ -130,8 +134,14 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     }
                     Err(error) => {
                         let outputs = self.session.clipboard_file_contents(request.id, None)?;
-                        notify_rejection(error, None, self.events, &mut self.last_rejection)
-                            .await?;
+                        self.clipboard.progress.remove(&(false, request.offer_id));
+                        notify_rejection(
+                            error,
+                            Some(request.offer_id),
+                            self.events,
+                            &mut self.last_rejection,
+                        )
+                        .await?;
                         outputs
                     }
                 }
@@ -314,7 +324,9 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
     ) -> Result<()> {
         match event {
             Event::ClipboardFileRequest(request) => {
-                if !self.clipboard.files.request(request) {
+                if let Some(event) = self.clipboard.files.request(request) {
+                    self.queue_upload_progress(request.offer_id, event);
+                } else {
                     outputs.extend(self.session.clipboard_file_contents(request.id, None)?);
                 }
             }

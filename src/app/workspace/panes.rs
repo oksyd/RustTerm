@@ -61,7 +61,7 @@ impl Workspace {
         };
         pane.rehost(state, window, cx);
         if let Some(files) = self.files.get(&id) {
-            files.update(cx, |view, cx| view.rehost(window, cx));
+            files.update(cx, |view, cx| view.rehost(&state.prompts, window, cx));
         }
         if let Some(commands) = self.command_views.get(&id) {
             commands.update(cx, |view, cx| view.rehost(window, cx));
@@ -170,14 +170,12 @@ impl Workspace {
             || self.modal_in(window).is_some()
             || self.ui_for(window).palette.is_open()
             || self.active_authentication(window, cx).is_some()
-            || self.window_state.prompts.is_busy()
-            || self.window_state.prompts.lock_epoch() != lock_epoch
+            || self.host_state(window).prompts.is_busy()
+            || self.primary.state.prompts.lock_epoch() != lock_epoch
         {
             return;
         }
-        let focused = self
-            .detached_active_pane(window.window_handle().window_id())
-            .unwrap_or(self.focused);
+        let focused = self.window_focus(window);
         let Some(Pane::Rdp(source)) = self.panes.get(&focused) else {
             return;
         };
@@ -201,9 +199,6 @@ impl Workspace {
         target.update(cx, |view, cx| {
             view.set_fullscreen_bar_position(fraction, cx)
         });
-        if window.window_handle() == self.main_window {
-            self.immersive_rdp = Some(destination);
-        }
         self.focus_pane(destination, window, cx);
     }
 
@@ -307,7 +302,7 @@ impl Workspace {
             FileTransferView::new(
                 client,
                 pane.clone(),
-                self.window_state.prompts.clone(),
+                self.host_state(window).prompts.clone(),
                 window,
                 cx,
             )
@@ -356,10 +351,10 @@ impl Workspace {
         cx: &App,
     ) -> ProfileOpen {
         if !matches!(profile.connection, Connection::Ssh(_)) {
-            let hosts = std::iter::once((self.main_window, &self.main_ui)).chain(
+            let hosts = std::iter::once((self.primary.state.handle, &self.primary.ui)).chain(
                 self.detached
                     .values()
-                    .map(|host| (host.handle.into(), &host.ui)),
+                    .map(|host| (host.state.handle, &host.ui)),
             );
             for (handle, ui) in hosts {
                 if let Some(
@@ -421,36 +416,38 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.closing
-            || self.window_state.is_locked()
+            || self.primary.state.is_locked()
             || self.modal_in(window).is_some()
             || self.input_composing(window, cx)
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }
-        if window.window_handle() == self.main_window {
+        let action = self.profile_open_action(&profile, window, cx);
+        let result = match action {
+            ProfileOpen::Focus(id) | ProfileOpen::Reconnect(id) => {
+                self.switch_session(id, window, cx)
+            }
+            ProfileOpen::Authenticate(id) => self.reveal_sign_in(id, window, cx),
+            ProfileOpen::New | ProfileOpen::AnotherSsh(_) => {
+                if self.ui_for(window).palette.is_open() {
+                    self.close_palette(window, cx);
+                }
+                Ok(())
+            }
+        };
+        if !self.finish_navigation(result, window, cx) {
+            return;
+        }
+        if window.window_handle() == self.primary.state.handle {
             self.sidebar_overlay_requested = false;
         }
-        match self.profile_open_action(&profile, window, cx) {
-            ProfileOpen::Authenticate(id) => {
-                let Some(handle) = self.workspace_handle(id) else {
-                    return;
-                };
-                self.in_workspace_window(handle, window, cx, move |ws, window, cx| {
-                    if ws.profile_open_action(&profile, window, cx) == ProfileOpen::Authenticate(id)
-                    {
-                        ws.restore_focus(window, cx);
-                    }
-                });
-            }
-            ProfileOpen::Focus(id) => {
-                self.remember_opened_connection(profile.id, cx);
-                self.focus_pane(id, window, cx);
-            }
+        match action {
+            ProfileOpen::Authenticate(_) => {}
+            ProfileOpen::Focus(_) => self.remember_opened_connection(profile.id, cx),
             ProfileOpen::Reconnect(id) => {
                 self.in_pane_window(id, window, cx, move |ws, window, cx| {
                     if ws.profile_open_action(&profile, window, cx) == ProfileOpen::Reconnect(id) {
-                        ws.focus_pane(id, window, cx);
                         ws.reset_reconnect(id);
                         let target = match ws.panes.get(&id) {
                             Some(Pane::Pending(_) | Pane::Database(_)) => {
@@ -478,10 +475,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.closing
-            || self.window_state.is_locked()
+            || self.primary.state.is_locked()
             || self.modal_in(window).is_some()
             || self.input_composing(window, cx)
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }
@@ -532,7 +529,7 @@ impl Workspace {
                 return;
             }
         }
-        if window.window_handle() == self.main_window {
+        if window.window_handle() == self.primary.state.handle {
             self.sidebar_overlay_requested = false;
         }
         self.open_profile_at(profile, None, axis.map(|axis| (target, axis)), window, cx);
@@ -796,7 +793,7 @@ impl Workspace {
             .tab_host_for_pane(id)
             .and_then(|which| self.detached.get(&which))
         {
-            let handle = host.handle.into();
+            let handle = host.state.handle;
             let focused = super::tab_windows::with_window(handle, window, cx, |window, cx| {
                 self.panes
                     .get(&id)
@@ -809,9 +806,9 @@ impl Workspace {
                 ReconnectFocus::Preserve
             };
         }
-        if self.focused != id {
+        if self.primary.focused() != id {
             ReconnectFocus::Preserve
-        } else if self.dock.focus.contains_focused(window, cx) {
+        } else if self.primary.dock.focus.contains_focused(window, cx) {
             ReconnectFocus::Tool
         } else if self
             .panes
@@ -833,13 +830,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.notices.resolve(NoticeSource::Session(id));
-        self.notices.resolve(NoticeSource::Profile(profile.id));
+        if let Some(host) = self.pane_window(id) {
+            self.notices
+                .resolve_in(host.window_id(), NoticeSource::Profile(profile.id));
+        }
         // Automatic recovery is initiated by the workspace timer. Replacement views
         // must receive events and paint on the window that owns the session now.
         self.bind_detached_pane(id, window, cx);
         if let ReconnectFocus::Detached(handle) = refocus
-            && !self.window_state.is_locked()
-            && !self.window_state.prompts.is_busy()
+            && !self.primary.state.is_locked()
+            && self
+                .host_by_id(handle.window_id())
+                .is_some_and(|host| !host.state.prompts.is_busy())
             && let Some(pane) = self.panes.get(&id)
         {
             // Update the old selection in this window without activating it when
@@ -849,6 +851,7 @@ impl Workspace {
             });
         }
         for tab in self
+            .primary
             .tabs
             .iter_mut()
             .chain(self.detached.values_mut().flat_map(|host| &mut host.tabs))
@@ -866,24 +869,26 @@ impl Workspace {
         self.pane_profiles.bind(id, profile, &self.config.profiles);
         self.refresh_session_name(id, cx);
         self.regroup_tabs();
-        if self.dock.overlay && !self.utility_is_open() {
-            self.dock.overlay = false;
+        if self.primary.dock.overlay && !self.utility_is_open() {
+            self.primary.dock.overlay = false;
         }
         self.sync_visibility(cx);
-        if !self.lock_screen.locked && window.window_handle() == self.main_window {
-            if let Some(tab) = self.tabs.get(self.active) {
+        if !self.lock_screen.locked && window.window_handle() == self.primary.state.handle {
+            if let Some(tab) = self.primary.tabs.get(self.primary.active) {
                 window.set_window_title(&format!("{} — RustTerm", self.workspace_tab_title(tab)));
             }
-            if self.focused == id
+            if self.primary.focused() == id
                 && self.modal_in(window).is_none()
                 && !self.ui_for(window).palette.is_open()
                 && self.active_authentication(window, cx).is_none()
-                && !self.window_state.prompts.is_busy()
+                && !self.host_state(window).prompts.is_busy()
                 && !self.input_composing(window, cx)
             {
                 match refocus {
                     ReconnectFocus::Pane => self.restore_focus(window, cx),
-                    ReconnectFocus::Tool if self.utility_is_open() => self.dock.focus.focus(window),
+                    ReconnectFocus::Tool if self.utility_is_open() => {
+                        self.primary.dock.focus.focus(window)
+                    }
                     _ => {}
                 }
             }
@@ -916,7 +921,7 @@ impl Workspace {
             .tab_host_for_pane(id)
             .and_then(|host| self.detached.get(&host))
         {
-            let handle = host.handle.into();
+            let handle = host.state.handle;
             if handle == window.window_handle() {
                 return;
             }
@@ -939,7 +944,7 @@ impl Workspace {
             i18n_key::WORKSPACE_THE_TARGET_PANE_WAS_CLOSED_CHOOSE_A_DESTINATION_AND_CONNECT;
         let host_id = self.tab_host_for_pane(target);
         let secondary = host_id.and_then(|id| self.detached.get(&id));
-        let tabs = secondary.map_or(&self.tabs, |host| &host.tabs);
+        let tabs = secondary.map_or(&self.primary.tabs, |host| &host.tabs);
         let tab = tabs
             .iter()
             .position(|tab| tab.layout.contains(target))
@@ -948,12 +953,12 @@ impl Workspace {
             return Err(i18n_key::WORKSPACE_A_TAB_CAN_CONTAIN_UP_TO_16_PANES_OPEN_A);
         }
         let area = if let Some(host) = secondary {
-            super::tab_windows::with_window(host.handle.into(), window, cx, |w, cx| {
+            super::tab_windows::with_window(host.state.handle, window, cx, |w, cx| {
                 self.session_layout(w, false, cx).area
             })
             .map_err(|_| CLOSED)?
         } else {
-            self.main_ui.area
+            self.primary.ui.area
         };
         let layout = self.fitted_layout(&tabs[tab], area, cx);
         let extent = layout.pane_size(target, area).ok_or(CLOSED)?;
@@ -972,7 +977,7 @@ impl Workspace {
         let split_id = self.id();
         let tabs = host_id
             .and_then(|id| self.detached.get_mut(&id))
-            .map_or(&mut self.tabs, |host| &mut host.tabs);
+            .map_or(&mut self.primary.tabs, |host| &mut host.tabs);
         tabs[tab]
             .layout
             .split(target, id, split_id, axis, ratio)
@@ -995,13 +1000,9 @@ impl Workspace {
             layout: PaneNode::Leaf(pane),
             focused: pane,
         };
-        if let Some(host) = self.detached.get_mut(&window.window_handle().window_id()) {
-            host.tabs.push(tab);
-            host.zoomed = None;
-        } else {
-            self.tabs.push(tab);
-            self.zoomed = None;
-        }
+        let host = self.host_mut(window);
+        host.tabs.push(tab);
+        host.zoomed = None;
         self.select_hosted_tab(id, window, cx);
     }
 
@@ -1024,7 +1025,10 @@ impl Workspace {
         } else {
             None
         };
-        self.notices.resolve(NoticeSource::Profile(profile.id));
+        self.notices.resolve_in(
+            window.window_handle().window_id(),
+            NoticeSource::Profile(profile.id),
+        );
         self.remember_opened_connection(profile.id, cx);
         self.session_names.assign(id, &profile, None);
         let title = profile.name.clone();
@@ -1037,17 +1041,16 @@ impl Workspace {
             {
                 host.zoomed = None;
                 self.bind_detached_pane(id, window, cx);
-                self.focus_detached_pane(id, window, cx);
+                self.focus_pane(id, window, cx);
             } else {
-                self.zoomed = None;
-                self.focused = id;
-                self.tabs[index].focused = id;
+                self.primary.zoomed = None;
+                self.primary.tabs[index].focused = id;
                 self.set_active(index, window, cx);
             }
         } else {
             self.open_hosted_tab(id, title, window, cx);
         }
-        self.window_state.record("session-created", id);
+        self.primary.state.record("session-created", id);
     }
     pub(super) fn local_session(&self, config: &LocalConfig) -> anyhow::Result<Session> {
         Session::spawn_local(
@@ -1094,16 +1097,13 @@ impl Workspace {
                 }
             }
             PaneEvent::Focused(id) => {
-                self.acknowledge_command(*id);
                 let host = window.window_handle().window_id();
                 if let Some((tabs, active)) = self.window_tabs_mut(host)
                     && let Some(tab) = tabs.get_mut(*active)
                     && tab.layout.contains(*id)
                 {
                     tab.focused = *id;
-                    if window.window_handle() == self.main_window {
-                        self.focused = *id;
-                    }
+                    self.acknowledge_command(*id);
                     if let Some(prompt) = self.active_authentication(window, cx) {
                         prompt.read(cx).focus(window, cx);
                     }
@@ -1140,9 +1140,15 @@ impl Workspace {
             } => self.switch_fullscreen_desktop(*from, *to, *lock_epoch, window, cx),
             PaneEvent::Tool(tool) => self.toggle_tool(*tool, window, cx),
             PaneEvent::StopReconnect(id) => self.stop_pane_retry(*id, cx),
+            PaneEvent::DismissReconnect(id) => self.dismiss_pane_retry(*id, cx),
             PaneEvent::Reconnect(id) => {
-                // Ignore a queued terminal retry if another attempt already started.
-                if matches!(self.panes.get(id), Some(Pane::Terminal(view)) if view.read(cx).is_running())
+                // Ignore stale button events after the tab moved or a new attempt started.
+                if self.pane_window(*id) != Some(window.window_handle())
+                    || self.lock_screen.locked
+                    || self.host_state(window).prompts.is_busy()
+                    || matches!(self.panes.get(id), Some(Pane::Terminal(view)) if view.read(cx).is_running())
+                    || matches!(self.panes.get(id), Some(Pane::Rdp(view)) if view.read(cx).is_running()
+                        || matches!(self.recovery.progress(*id, std::time::Instant::now()), Some(crate::app::pane::RetryProgress::Connecting { .. })))
                     || matches!(self.panes.get(id), Some(Pane::Pending(view)) if view.read(cx).scheduled())
                 {
                     return;
@@ -1226,7 +1232,7 @@ impl Workspace {
                 for (id, pane) in &self.panes {
                     let state = pane.diagnostic_state(cx);
                     if self.diagnostic_states.insert(*id, state) != Some(state) {
-                        self.window_state.record(state, *id);
+                        self.primary.state.record(state, *id);
                     }
                 }
             }
@@ -1259,44 +1265,8 @@ impl Workspace {
             self.session_auth.remove(id);
             self.session_names.remove(*id);
             self.diagnostic_states.remove(id);
-            self.window_state.record("session-closed", *id);
+            self.primary.state.record("session-closed", *id);
         }
-    }
-
-    pub(super) fn remove_panes(
-        &mut self,
-        ids: &[usize],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let previous_tabs: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
-        self.delete_pane_resources(ids, cx);
-        self.tabs = std::mem::take(&mut self.tabs)
-            .into_iter()
-            .filter_map(|mut tab| {
-                let mut layout = Some(tab.layout.clone());
-                for id in ids {
-                    layout = layout.and_then(|node| node.remove(*id));
-                }
-                layout.map(|node| {
-                    tab.layout = node;
-                    tab
-                })
-            })
-            .collect();
-        self.main_ui.split_bounds.clear();
-        self.main_ui.dragging = None;
-        let active_id = self.tab_history.after_close(
-            self.config.settings.tab_switch_order,
-            &previous_tabs,
-            self.active,
-            self.tabs.iter().map(|tab| tab.id),
-        );
-        self.active = active_id
-            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
-            .unwrap_or(0);
-        self.set_active(self.active, window, cx);
-        cx.notify();
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1461,7 +1431,7 @@ mod tests {
                         window,
                         cx,
                     );
-                    let pane = replace.unwrap_or(this.focused);
+                    let pane = replace.unwrap_or(this.primary.focused());
                     let Pane::Rdp(view) = &this.panes[&pane] else {
                         panic!("expected desktop")
                     };
@@ -1509,8 +1479,8 @@ mod tests {
         });
         cx.update(|window, cx| {
             let ws = workspace.read(cx);
-            assert_eq!(ws.focused, first_pane);
-            assert_eq!(ws.visible_ids(), [first_pane]);
+            assert_eq!(ws.primary.focused(), first_pane);
+            assert_eq!(ws.primary.visible_ids().collect::<Vec<_>>(), [first_pane]);
             assert!(window.is_fullscreen());
             assert_eq!(first.read(cx).fullscreen_bar_position(), position);
         });
@@ -1522,11 +1492,12 @@ mod tests {
             gpui::point(list.center().x, list.bottom() - gpui::px(20.)),
             modifiers,
         );
-        cx.update(|_, cx| assert_eq!(workspace.read(cx).focused, second_pane));
+        cx.update(|_, cx| assert_eq!(workspace.read(cx).primary.focused(), second_pane));
 
         let (_, replacement) = open("replacement", Some(first_pane), cx);
         let detached = workspace.update_in(cx, |ws, window, cx| {
             let id = ws
+                .primary
                 .tabs
                 .iter()
                 .find(|tab| tab.focused == first_pane)
@@ -1535,21 +1506,25 @@ mod tests {
             ws.move_dragged_tab(id, None, None, window, cx);
             let host = ws.tab_host_for_pane(first_pane).unwrap();
             let local = ws
+                .primary
                 .tabs
                 .iter()
                 .find(|tab| tab.focused != second_pane)
                 .unwrap()
                 .id;
             ws.move_dragged_tab(local, Some(host), None, window, cx);
-            assert_ne!(ws.detached_active_pane(host), Some(first_pane));
-            ws.detached[&host].handle
+            assert_ne!(
+                ws.detached[&host].selected().map(|tab| tab.focused),
+                Some(first_pane)
+            );
+            ws.detached[&host].state.handle
         });
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(window.is_window_active());
             assert!(window.is_fullscreen());
-            assert_eq!(workspace.read(cx).focused, second_pane);
+            assert_eq!(workspace.read(cx).primary.focused(), second_pane);
             assert_eq!(
                 second.read(cx).desktop_instances().collect::<Vec<_>>(),
                 [second.entity_id(), replacement.entity_id()]
@@ -1568,12 +1543,12 @@ mod tests {
             .update(cx, |_, w, cx| {
                 let ws = workspace.read(cx);
                 assert_eq!(ws.window_focus(w), first_pane);
-                assert_eq!(ws.focused, second_pane);
+                assert_eq!(ws.primary.focused(), second_pane);
                 assert!(!w.is_fullscreen());
                 assert!(replacement.read(cx).focus_handle().is_focused(w));
             })
             .unwrap();
-        let mut other = gpui::VisualTestContext::from_window(detached.into(), cx);
+        let mut other = gpui::VisualTestContext::from_window(detached, cx);
         workspace.update_in(&mut other, |ws, window, cx| {
             window.toggle_fullscreen();
             ws.notices.report(
@@ -1602,7 +1577,13 @@ mod tests {
             assert!(window.is_fullscreen());
             // Restore the local target for the stale-instance and lock checks below.
             let tab = ws.detached[&detached.window_id()].tabs[0].id;
-            ws.move_dragged_tab(tab, Some(ws.main_window.window_id()), None, window, cx);
+            ws.move_dragged_tab(
+                tab,
+                Some(ws.primary.state.handle.window_id()),
+                None,
+                window,
+                cx,
+            );
             ws.focus_pane(second_pane, window, cx);
         });
         cx.update(|window, cx| {
@@ -1610,15 +1591,15 @@ mod tests {
                 let switch = |target: &Entity<RdpView>| PaneEvent::SwitchDesktop {
                     from: second.entity_id(),
                     to: target.entity_id(),
-                    lock_epoch: ws.window_state.prompts.lock_epoch(),
+                    lock_epoch: ws.primary.state.prompts.lock_epoch(),
                 };
                 let stale = switch(&first);
                 let valid = switch(&replacement);
                 ws.pane_event(&stale, window, cx);
-                assert_eq!(ws.focused, second_pane);
+                assert_eq!(ws.primary.focused(), second_pane);
                 ws.lock_screen.locked = true;
                 ws.pane_event(&valid, window, cx);
-                assert_eq!(ws.focused, second_pane);
+                assert_eq!(ws.primary.focused(), second_pane);
             })
         });
     }
@@ -1650,8 +1631,8 @@ mod tests {
             )
         });
         let (id, pane, host) = ws.update_in(cx, |ws, window, cx| {
-            let id = ws.focused;
-            let tab = ws.tabs[ws.active].id;
+            let id = ws.primary.focused();
+            let tab = ws.primary.tabs[ws.primary.active].id;
             ws.move_dragged_tab(tab, None, None, window, cx);
             let Pane::Terminal(pane) = &ws.panes[&id] else {
                 panic!("expected terminal")
@@ -1665,7 +1646,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             let ws = ws.read(cx);
-            assert!(ws.tabs.is_empty());
+            assert!(ws.primary.tabs.is_empty());
             let leaves = ws.detached[&host].tabs[0].layout.leaves();
             assert_eq!(leaves.len(), 2);
             assert!(leaves.contains(&id));
@@ -1726,8 +1707,8 @@ mod tests {
                 window,
                 cx,
             );
-            let id = ws.focused;
-            let tab = ws.tabs[ws.active].id;
+            let id = ws.primary.focused();
+            let tab = ws.primary.tabs[ws.primary.active].id;
             ws.move_dragged_tab(tab, None, None, window, cx);
             id
         });
@@ -1792,7 +1773,7 @@ mod tests {
                 ws.notices.latest().is_none(),
                 "closed desktop left an orphaned error"
             );
-            assert_eq!(ws.tabs.len(), 1);
+            assert_eq!(ws.primary.tabs.len(), 1);
         });
     }
 
@@ -1933,15 +1914,13 @@ mod tests {
         cx.simulate_input("/srv/log");
         cx.simulate_keystrokes("left ctrl-shift-space");
         cx.run_until_parked();
-        assert!(ws.read_with(cx, |ws, _| ws.main_ui.palette.is_open()));
+        assert!(ws.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(cx.update(|window, _| path.is_focused(window)));
-        cx.simulate_keystrokes("ctrl-tab");
-        cx.run_until_parked();
+        super::super::test_support::press_ctrl_tab(cx);
         assert!(ws.read_with(cx, |ws, _| !ws.utility_is_open()));
-        cx.simulate_keystrokes("ctrl-tab");
-        cx.run_until_parked();
+        super::super::test_support::press_ctrl_tab(cx);
         assert!(cx.update(|window, _| path.is_focused(window)));
         cx.simulate_input("n");
         cx.simulate_keystrokes("ctrl-a ctrl-c");

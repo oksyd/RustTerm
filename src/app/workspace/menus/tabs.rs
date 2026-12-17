@@ -124,7 +124,7 @@ impl Workspace {
             || self.lock_screen.locked
             || self.modal_in(window).is_some()
             || self.ui_for(window).palette.is_open()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || target_tabs(target, tabs, &self.pane_profiles).is_empty()
         {
             return;

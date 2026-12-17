@@ -5,13 +5,35 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(from = "StoredWorkspace")]
 pub struct WorkspaceSnapshot {
     /// The first window is the main window, even when all tabs are detached.
     pub windows: Vec<SavedWindow>,
     pub panes: Vec<PanePosition>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub collapsed_ssh_tab_groups: Vec<Uuid>,
+}
+
+// Older workspace files stored the main window's groups at the document root.
+// Normalize once at the storage boundary. Only windows own group state at runtime.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredWorkspace {
+    windows: Vec<SavedWindow>,
+    panes: Vec<PanePosition>,
+    collapsed_ssh_tab_groups: Vec<Uuid>,
+}
+
+impl From<StoredWorkspace> for WorkspaceSnapshot {
+    fn from(mut stored: StoredWorkspace) -> Self {
+        if let Some(main) = stored.windows.first_mut()
+            && main.collapsed_ssh_tab_groups.is_empty()
+        {
+            main.collapsed_ssh_tab_groups = stored.collapsed_ssh_tab_groups;
+        }
+        Self {
+            windows: stored.windows,
+            panes: stored.panes,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +59,27 @@ pub struct SavedWindow {
     pub active: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<super::WindowPlacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_ssh_tab_groups: Vec<Uuid>,
+}
+
+impl SavedWindow {
+    pub fn contains_profile(&self, profile: Uuid, panes: &[PanePosition]) -> bool {
+        self.tabs.iter().any(|tab| {
+            panes
+                .get(tab.focused)
+                .is_some_and(|pane| pane.profile == profile)
+        })
+    }
+
+    fn valid_groups(&self, panes: &[PanePosition]) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.collapsed_ssh_tab_groups.len() <= self.tabs.len()
+            && self
+                .collapsed_ssh_tab_groups
+                .iter()
+                .all(|profile| seen.insert(profile) && self.contains_profile(*profile, panes))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,16 +182,12 @@ impl WorkspaceSnapshot {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        let mut groups = std::collections::HashSet::new();
         if self.panes.len() > 64
-            || self.collapsed_ssh_tab_groups.len() > self.panes.len()
-            || self.collapsed_ssh_tab_groups.iter().any(|profile| {
-                !groups.insert(profile) || !self.panes.iter().any(|pane| pane.profile == *profile)
-            })
             || self.windows.iter().enumerate().any(|(index, window)| {
                 window.panels.is_some_and(|panels| !panels.valid())
                     || (index != 0 && window.tabs.is_empty())
                     || window.active >= window.tabs.len().max(1)
+                    || !window.valid_groups(&self.panes)
                     || window.tabs.iter().any(|tab| {
                         tab.title.len() > 1024
                             || !node(&tab.layout, 0, &mut seen, self.panes.len())

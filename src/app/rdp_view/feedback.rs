@@ -64,7 +64,11 @@ impl RdpView {
         let feedback = self.clipboard.feedback.as_ref()?;
         let kind = match feedback {
             Feedback::Rejected(_) | Feedback::FileFailed { .. } => Kind::Error,
-            Feedback::ReadingFiles | Feedback::Waiting | Feedback::Requesting => Kind::Progress,
+            Feedback::ReadingFiles
+            | Feedback::Waiting
+            | Feedback::WaitingForRead
+            | Feedback::Requesting => Kind::Progress,
+            Feedback::NoFileRead => Kind::Hint,
             Feedback::RemoteEmpty => Kind::Warning,
             Feedback::Message(i18n_key::COMMON_FILE_TRANSFER_CANCELLED) => Kind::Hint,
             Feedback::Message(_) => Kind::Warning,
@@ -144,6 +148,11 @@ impl RdpView {
             Source::Request => self.error = None,
             Source::Logon => self.logon = None,
             Source::Hint(_) => self.notice = None,
+            Source::Clipboard(_)
+                if matches!(self.clipboard.feedback, Some(Feedback::WaitingForRead)) =>
+            {
+                self.clipboard.feedback = None;
+            }
             Source::Clipboard(_) if expected.kind == Kind::Progress => {
                 self.feedback.hidden_progress = Some(expected.clone());
             }
@@ -285,7 +294,176 @@ impl RdpView {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::super::*;
+    use rustterm::rdp::RdpFileStage;
     use std::time::Duration;
+
+    fn transfer(offer_id: u64, stage: RdpFileStage, bytes_sent: u64) -> RdpEvent {
+        RdpEvent::FileTransfer {
+            offer_id,
+            files: 1,
+            bytes_sent,
+            stage,
+        }
+    }
+
+    fn offer_files(
+        view: &mut RdpView,
+        window: &mut Window,
+        cx: &mut Context<RdpView>,
+        expects_read: bool,
+        event: RdpClipboardEvent,
+    ) -> u64 {
+        let revision = view.clipboard.begin();
+        view.clipboard.publish_files(None);
+        view.handle_event(
+            transfer(revision, RdpFileStage::Offered { expects_read }, 0),
+            window,
+            cx,
+        );
+        view.handle_event(RdpEvent::Clipboard { revision, event }, window, cx);
+        assert!(view.clipboard.files_ready());
+        assert!(view.transfer_activity().is_none());
+        assert!(view.clipboard.feedback_text().is_none());
+        revision
+    }
+
+    #[gpui::test]
+    fn a_sent_paste_shortcut_is_not_a_file_read_and_late_reads_clear_the_hint(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = test_support::connected_desktop(app);
+        let revision = desktop.update_in(cx, |view, window, cx| {
+            offer_files(view, window, cx, true, RdpClipboardEvent::PasteSent)
+        });
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_millis(700));
+        cx.run_until_parked();
+        let waiting = desktop.read_with(cx, |view, _| {
+            view.clipboard
+                .feedback_text()
+                .expect("a waiting paste should explain what is pending")
+        });
+        cx.background_executor.advance_clock(Duration::from_secs(4));
+        cx.run_until_parked();
+        desktop.update_in(cx, |view, window, cx| {
+            assert_ne!(view.clipboard.feedback_text().unwrap(), waiting);
+            assert!(view.transfer_activity().is_none());
+            view.handle_event(transfer(revision, RdpFileStage::Reading, 0), window, cx);
+            assert!(view.clipboard.feedback_text().is_none());
+            assert!(view.transfer_activity().unwrap().metric.is_none());
+        });
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        desktop.update_in(cx, |view, window, cx| {
+            assert!(view.transfer_activity().is_some());
+            view.handle_event(transfer(revision, RdpFileStage::Idle, 35), window, cx);
+            assert!(view.transfer_activity().unwrap().metric.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn a_superseded_offer_and_a_paste_with_pixel_fallback_stay_quiet(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = test_support::connected_desktop(app);
+        desktop.update_in(cx, |view, window, cx| {
+            let old = offer_files(view, window, cx, true, RdpClipboardEvent::PasteSent);
+            offer_files(view, window, cx, false, RdpClipboardEvent::PasteSent);
+            view.handle_event(transfer(old, RdpFileStage::Reading, 900), window, cx);
+            view.handle_event(transfer(old, RdpFileStage::Released, 1000), window, cx);
+        });
+        cx.run_until_parked();
+        for seconds in [1, 4] {
+            cx.background_executor
+                .advance_clock(Duration::from_secs(seconds));
+            cx.run_until_parked();
+            desktop.read_with(cx, |view, _| {
+                assert!(view.clipboard.feedback_text().is_none());
+                assert!(view.transfer_activity().is_none());
+                assert!(view.clipboard.files_ready());
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn dismissing_or_expiring_file_read_feedback_keeps_the_offer_and_does_not_repeat_it(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = test_support::connected_desktop(app);
+        cx.update(|window, _| window.toggle_fullscreen());
+        for dismiss in [true, false] {
+            let revision = desktop.update_in(cx, |view, window, cx| {
+                view.fullscreen = true;
+                offer_files(view, window, cx, true, RdpClipboardEvent::PasteSent)
+            });
+            cx.run_until_parked();
+            cx.background_executor
+                .advance_clock(Duration::from_millis(600));
+            cx.run_until_parked();
+            desktop.read_with(cx, |view, _| {
+                assert_eq!(
+                    view.active_item().map(|item| item.text),
+                    view.clipboard.feedback_text()
+                );
+                assert!(matches!(
+                    view.clipboard.feedback,
+                    Some(clipboard::Feedback::WaitingForRead)
+                ));
+            });
+            let close = cx.debug_bounds("rdp-dismiss").unwrap();
+            if dismiss {
+                cx.simulate_click(close.center(), Default::default());
+                cx.run_until_parked();
+                desktop.read_with(cx, |view, _| {
+                    assert_eq!(view.clipboard.feedback_text(), None);
+                });
+            }
+            cx.background_executor.advance_clock(Duration::from_secs(4));
+            cx.run_until_parked();
+            desktop.read_with(cx, |view, _| {
+                let item = view.active_item();
+                if dismiss {
+                    assert!(item.is_none());
+                } else {
+                    assert_eq!(item.unwrap().text, view.clipboard.feedback_text().unwrap());
+                    assert!(matches!(
+                        view.clipboard.feedback,
+                        Some(clipboard::Feedback::NoFileRead)
+                    ));
+                }
+            });
+            cx.background_executor.advance_clock(Duration::from_secs(6));
+            cx.run_until_parked();
+            desktop.read_with(cx, |view, _| {
+                assert!(view.active_item().is_none());
+                assert!(view.clipboard.files_ready());
+                assert_eq!(view.clipboard.revision(), revision);
+                assert!(view.transfer_activity().is_none());
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn retained_files_stop_showing_as_active_without_revoking_the_offer(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = test_support::connected_desktop(app);
+        desktop.update_in(cx, |view, window, cx| {
+            let revision = offer_files(view, window, cx, true, RdpClipboardEvent::Published);
+            view.handle_event(transfer(revision, RdpFileStage::Idle, 4096), window, cx);
+            assert!(view.transfer_activity().is_some());
+        });
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        desktop.read_with(cx, |view, _| {
+            assert!(view.transfer_activity().is_none());
+            assert!(view.clipboard.files_ready());
+            assert!(view.clipboard.feedback_text().is_none());
+        });
+    }
 
     #[gpui::test]
     fn fullscreen_dismissal_only_removes_the_visible_message(app: &mut gpui::TestAppContext) {

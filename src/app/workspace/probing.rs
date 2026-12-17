@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 impl Workspace {
     pub(super) fn cancel_profile_test(&self, cx: &mut Context<Self>) {
-        if let Some(Modal::Profile(form)) = &self.main_ui.dialog.modal
+        if let Some(Modal::Profile(form)) = &self.primary.ui.dialog.modal
             && form.read(cx).test.is_some()
         {
             form.update(cx, |form, cx| {
@@ -36,8 +36,8 @@ impl Workspace {
 
     fn profile_test_current(&self, id: usize, cx: &App) -> bool {
         !self.closing
-            && !self.window_state.is_locked()
-            && matches!(&self.main_ui.dialog.modal, Some(Modal::Profile(form)) if form.read(cx).test.as_ref()
+            && !self.primary.state.is_locked()
+            && matches!(&self.primary.ui.dialog.modal, Some(Modal::Profile(form)) if form.read(cx).test.as_ref()
                 .is_some_and(|test| test.id == id && test.is_running()))
     }
 
@@ -49,14 +49,14 @@ impl Workspace {
     ) {
         if self.closing
             || self.modal_saving
-            || self.window_state.is_locked()
-            || self.window_state.prompts.is_busy()
-            || self.main_ui.dialog.composing(cx)
+            || self.primary.state.is_locked()
+            || self.primary.state.prompts.is_busy()
+            || self.primary.ui.dialog.composing(cx)
             || self.active_authentication(window, cx).is_some()
         {
             return;
         }
-        let Some(Modal::Profile(form)) = self.main_ui.dialog.modal.as_ref() else {
+        let Some(Modal::Profile(form)) = self.primary.ui.dialog.modal.as_ref() else {
             return;
         };
         let form = form.clone();
@@ -67,7 +67,7 @@ impl Workspace {
             return;
         }
         self.cancel_profile_test(cx);
-        self.main_ui.dialog.error = None;
+        self.primary.ui.dialog.error = None;
         let id = self.id();
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
@@ -81,10 +81,10 @@ impl Workspace {
                     CertificateUse::ProfileTest,
                     move |this: &Self, cx| {
                         this.profile_test_current(id, cx)
-                            .then(|| (this.window_state.clone(), true))
+                            .then(|| (this.primary.state.clone(), true))
                     },
                     move |this, challenge, cx| {
-                        let Some(Modal::Profile(form)) = &this.main_ui.dialog.modal else {
+                        let Some(Modal::Profile(form)) = &this.primary.ui.dialog.modal else {
                             return false;
                         };
                         form.update(cx, |form, cx| {
@@ -118,7 +118,7 @@ impl Workspace {
                 let shown = form.update(cx, |form, cx| {
                     form.reveal_validation_error(&error, window, cx)
                 });
-                self.main_ui.dialog.error = (!shown).then(|| Message::from_error(error));
+                self.primary.ui.dialog.error = (!shown).then(|| Message::from_error(error));
                 cx.notify();
                 return;
             }
@@ -129,7 +129,7 @@ impl Workspace {
                     result = &mut test => {
                         let _ = this.update(cx, |this, cx| {
                             if !this.profile_test_current(id, cx) { return; }
-                            if let Some(Modal::Profile(form)) = &this.main_ui.dialog.modal {
+                            if let Some(Modal::Profile(form)) = &this.primary.ui.dialog.modal {
                                 form.update(cx, |form, cx| {
                                     if let Some(test) = &mut form.test {
                                         test.finish(result, started.elapsed());
@@ -227,7 +227,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prompts = self.window_state.prompts.clone();
+        let prompts = self.primary.state.prompts.clone();
         // Keep native prompts and their permit alive until answered. Cancelling the
         // test invalidates the answer without allowing another prompt to replace it.
         cx.spawn_in(window, async move |this, cx| {
@@ -238,7 +238,8 @@ impl Workspace {
                 let state = this
                     .update(cx, |this, cx| {
                         this.profile_test_current(id, cx).then(|| {
-                            this.window_state
+                            this.primary
+                                .state
                                 .visibility
                                 .is_visible()
                                 .then(|| prompts.acquire())

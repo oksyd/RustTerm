@@ -37,7 +37,7 @@ impl Workspace {
         WorkspaceLayout::new(
             content.width.into(),
             &self.ui_for(window).panels,
-            window.window_handle() == self.main_window && self.sidebar_overlay_requested,
+            window.window_handle() == self.primary.state.handle && self.sidebar_overlay_requested,
             self.preferred_content_width(window, cx),
             tools,
         )
@@ -49,7 +49,7 @@ impl Workspace {
         immersive: bool,
         cx: &gpui::App,
     ) -> SessionLayout {
-        let main = window.window_handle() == self.main_window;
+        let main = window.window_handle() == self.primary.state.handle;
         let content = WindowFrame::new(window).content_size(window.viewport_size());
         let width = f32::from(content.width);
         let tools = !immersive && self.window_dock(window).tool().is_some();
@@ -83,13 +83,7 @@ impl Workspace {
                     .minimum_size(&|id| self.panes[&id].minimum_size(cx));
                 available < minimum.0 || height < minimum.1
             });
-        let single = tab.and_then(|tab| {
-            if immersive || compact || !tab.layout.is_split() {
-                Some(tab.focused)
-            } else {
-                zoomed
-            }
-        });
+        let single = self.host(window).single_pane(immersive, compact);
         if compact {
             height -= ui::TITLE_HEIGHT;
         }
@@ -149,7 +143,7 @@ impl Workspace {
                 i18n_key::WORKSPACE_SELECT_A_CONNECTION_PROFILE_OR_CREATE_A_LOCAL_TERMINAL,
             )).size_full().into_any_element()
                 });
-        let detached = window.window_handle() != self.main_window;
+        let detached = window.window_handle() != self.primary.state.handle;
         let weak = cx.weak_entity();
         let terminal = div()
             .relative()
@@ -204,7 +198,7 @@ impl gpui::Render for Workspace {
             self.settings_position.grab = None;
         }
         if !window.is_window_active() {
-            self.tab_history.finish();
+            self.primary.history.cancel();
             self.dismiss_menu(window, cx);
         }
         let frame = WindowFrame::new(window);
@@ -214,12 +208,13 @@ impl gpui::Render for Workspace {
         {
             let layout = self.fullscreen_monitor_layout(window, cx);
             #[cfg(windows)]
-            if self.main_window.downcast::<Self>().is_some() {
+            if self.primary.state.handle.downcast::<Self>().is_some() {
                 self.window_placement
                     .sync_fullscreen(layout.as_ref(), window, cx);
             }
             #[cfg(target_os = "linux")]
-            self.window_state
+            self.primary
+                .state
                 .visibility
                 .set_fullscreen_layout(layout.as_ref());
         }
@@ -255,41 +250,8 @@ impl gpui::Render for Workspace {
         }
         let toolbar = (!immersive).then(|| self.render_titlebar(window, cx));
         let footer = self.window_footer(immersive, surface.dock_width(), window, cx);
-        let mut root = div()
-            .track_focus(&self.main_ui.root)
-            .on_modifiers_changed(
-                cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, _| {
-                    if !event.modifiers.control {
-                        this.tab_history.finish();
-                    }
-                }),
-            )
-            .capture_key_down(
-                cx.listener(|this, event, window, cx| this.workspace_shortcuts(event, window, cx)),
-            )
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                if this.lock_screen.locked {
-                    cx.stop_propagation();
-                } else {
-                    this.remember_pane_input(window, cx);
-                }
-            }))
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(ui::colors().bg))
-            .map(|d| frame.rounded(d))
-            .overflow_hidden()
-            .text_color(rgb(ui::colors().text))
-            .font_family(".SystemUIFont")
-            .text_size(px(13.))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                this.drag_resize(event, window, cx)
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
-            .on_key_down(cx.listener(Self::window_key))
-            .child(self.activity_listener(cx))
+        let mut root = self
+            .session_root(window, &frame, cx)
             .children(toolbar)
             .child(workspace)
             .children(footer);
@@ -336,7 +298,7 @@ impl gpui::Render for Workspace {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .track_focus(&self.main_ui.dialog.focus)
+                    .track_focus(&self.primary.ui.dialog.focus)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -351,7 +313,7 @@ impl gpui::Render for Workspace {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .track_focus(&self.main_ui.dialog.focus)
+                    .track_focus(&self.primary.ui.dialog.focus)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -405,6 +367,50 @@ impl gpui::Render for Workspace {
 }
 
 impl Workspace {
+    pub(super) fn session_root(
+        &self,
+        window: &Window,
+        frame: &WindowFrame,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .track_focus(&self.ui_for(window).root)
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    if !event.modifiers.control {
+                        this.commit_tab_switch(window, cx);
+                    }
+                },
+            ))
+            .capture_key_down(
+                cx.listener(|this, event, window, cx| this.workspace_shortcuts(event, window, cx)),
+            )
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                if this.lock_screen.locked {
+                    cx.stop_propagation();
+                } else {
+                    this.cancel_tab_switch(window, cx);
+                    this.remember_pane_input(window, cx);
+                }
+            }))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(ui::colors().bg))
+            .map(|d| frame.rounded(d))
+            .overflow_hidden()
+            .text_color(rgb(ui::colors().text))
+            .font_family(".SystemUIFont")
+            .text_size(px(13.))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.drag_resize(event, window, cx)
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
+            .on_key_down(cx.listener(Self::window_key))
+            .child(self.activity_listener(cx))
+    }
+
     pub(super) fn sync_desktop_mode(
         &mut self,
         window: &mut Window,
@@ -413,13 +419,8 @@ impl Workspace {
         let focused = self.window_focus(window);
         let immersive = window.is_fullscreen()
             && matches!(self.panes.get(&focused), Some(Pane::Rdp(view)) if view.read(cx).has_desktop());
-        let changed = if let Some(host) = self.detached.get_mut(&window.window_handle().window_id())
-        {
-            std::mem::replace(&mut host.immersive, immersive) != immersive
-        } else {
-            let id = immersive.then_some(focused);
-            std::mem::replace(&mut self.immersive_rdp, id) != id
-        };
+        let changed =
+            std::mem::replace(&mut self.host_mut(window).immersive, immersive) != immersive;
         if changed {
             self.sync_visibility(cx);
         }
@@ -435,7 +436,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let main = window.window_handle() == self.main_window;
+        let main = window.window_handle() == self.primary.state.handle;
         if self.rdp_captures_keyboard(window, cx) {
             return;
         }
@@ -447,13 +448,10 @@ impl Workspace {
         {
             return;
         }
-        if self.menu_key(event, window, cx) || (main && self.sidebar_key(event, window, cx)) {
+        if main && self.sidebar_key(event, window, cx) {
             return;
         }
         let modifiers = event.keystroke.modifiers;
-        if self.navigate_session(event, window, cx) {
-            return;
-        }
         if main
             && event.keystroke.key == "escape"
             && self
@@ -496,8 +494,8 @@ impl Workspace {
             && self.window_dock(window).focus.is_focused(window)
             && self.modal_in(window).is_none()
             && !self.ui_for(window).palette.is_open()
-            && !self.window_state.prompts.is_blocked()
-            && !self.window_state.prompts.is_busy()
+            && !self.primary.state.prompts.is_blocked()
+            && !self.host_state(window).prompts.is_busy()
             && self.active_authentication(window, cx).is_none()
         {
             self.focus_active_tool(window, cx);
@@ -520,7 +518,7 @@ impl Workspace {
                 && self.modal_in(window).is_none()
                 && !self.ui_for(window).palette.is_open()
                 && self.active_authentication(window, cx).is_none()
-                && !self.window_state.prompts.is_busy())
+                && !self.host_state(window).prompts.is_busy())
                 || (was_overlay && !panel_open)
             {
                 self.restore_focus(window, cx);

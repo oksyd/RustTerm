@@ -1,7 +1,7 @@
 //! Map reading, selection and search anchors through reflow by logical position.
 use super::{
     Terminal,
-    reading::SelectionOrigin,
+    reading::{SearchNavigation, SelectionOrigin},
     timestamps::{self, LogicalTime},
 };
 use alacritty_terminal::{
@@ -47,6 +47,7 @@ struct ReflowMatch {
 #[derive(Default)]
 pub(super) struct ReflowReading {
     viewport: ReadingAnchor,
+    search_origin: Option<Coordinate>,
     selection: Option<ReflowSelection>,
     current: Option<ReflowMatch>,
 }
@@ -187,7 +188,14 @@ impl Terminal {
         let viewport = self.viewport();
         let reading = self.viewport_anchor.is_some() || viewport.offset > 0;
         let current = self.current_search_points();
-        if !reading && current.is_none() && !self.selection_valid(0) {
+        let search_origin = match self.search_navigation {
+            SearchNavigation::Searching(origin) => origin
+                .row
+                .and_then(|row| self.point_for(row, 0))
+                .and_then(|point| map.coordinate(self, point)),
+            _ => None,
+        };
+        if !reading && current.is_none() && search_origin.is_none() && !self.selection_valid(0) {
             return ReflowReading::default();
         }
         let anchor = if reading {
@@ -211,6 +219,7 @@ impl Terminal {
         });
         ReflowReading {
             viewport: anchor,
+            search_origin,
             selection: self.selection_before_reflow(map),
             current,
         }
@@ -223,6 +232,12 @@ impl Terminal {
         folded_anchor: Option<u64>,
     ) {
         if !self.is_alternate() {
+            if let Some(coordinate) = saved.search_origin
+                && let Some(row) = self.reflowed_row(map, coordinate)
+                && let SearchNavigation::Searching(origin) = &mut self.search_navigation
+            {
+                origin.row = Some(row);
+            }
             self.reading_anchor_after_reflow(saved.viewport, map, folded_anchor);
         }
         let had_selection = self.selection_anchor.is_some();
@@ -241,13 +256,19 @@ impl Terminal {
         self.search_after_reflow(current);
     }
 
+    fn reflowed_row(&self, map: &LogicalMap, coordinate: Coordinate) -> Option<u64> {
+        let point = map.point(self, coordinate)?;
+        self.main_tracker
+            .id_at((point.line.0 + self.term.grid().history_size() as i32) as usize)
+    }
+
     fn reading_anchor_after_reflow(
         &mut self,
         saved: ReadingAnchor,
         map: &LogicalMap,
         folded_anchor: Option<u64>,
     ) {
-        let point = match saved {
+        let row = match saved {
             ReadingAnchor::Following => {
                 if let Some(id) = folded_anchor {
                     // Folding supplies a header to retain; reading restoration
@@ -260,13 +281,11 @@ impl Terminal {
                 }
                 return;
             }
-            ReadingAnchor::Retained(coordinate) => map.point(self, coordinate),
+            ReadingAnchor::Retained(coordinate) => self.reflowed_row(map, coordinate),
             ReadingAnchor::Unavailable => None,
         };
-        if let Some(point) = point {
-            self.viewport_anchor = self
-                .main_tracker
-                .id_at((point.line.0 + self.term.grid().history_size() as i32) as usize);
+        if let Some(row) = row {
+            self.viewport_anchor = Some(row);
             self.restore_viewport();
         } else {
             self.term

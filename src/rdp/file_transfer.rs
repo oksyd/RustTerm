@@ -1,6 +1,6 @@
 //! Bounded background file work; the protocol driver remains responsive during disk I/O.
 
-use super::{RdpClipboardFiles, RdpError, RdpEvent, Result, files::OpenFiles};
+use super::{RdpClipboardFiles, RdpError, RdpEvent, RdpFileStage, Result, files::OpenFiles};
 use rustrdp::{ClipboardContent, ClipboardFileRequest};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::task::{JoinError, JoinSet};
@@ -25,6 +25,11 @@ pub(super) enum Prepared {
         image: ClipboardContent,
     },
     Image(ClipboardContent),
+}
+
+pub(super) struct PublishedFiles {
+    sources: Arc<OpenFiles>,
+    expects_read: bool,
 }
 
 impl Prepared {
@@ -54,17 +59,23 @@ impl Prepared {
         self,
         session: &mut rustrdp::Session,
         revision: u64,
-    ) -> rustrdp::Result<(Vec<rustrdp::Event>, Option<Arc<OpenFiles>>)> {
+    ) -> rustrdp::Result<(Vec<rustrdp::Event>, Option<PublishedFiles>)> {
         match self {
             Self::Files { sources, image }
                 if session.clipboard_file_streams_available() || image.is_empty() =>
             {
-                let events = session.set_clipboard_files_with_content(
-                    revision,
-                    sources.descriptions(),
-                    image,
-                )?;
-                Ok((events, Some(sources)))
+                let files = sources.descriptions();
+                // Empty entries need only descriptors. An image can be consumed
+                // entirely through its pixel format without a file range request.
+                let expects_read = image.is_empty() && files.iter().any(|file| file.size > 0);
+                let events = session.set_clipboard_files_with_content(revision, files, image)?;
+                Ok((
+                    events,
+                    Some(PublishedFiles {
+                        sources,
+                        expects_read,
+                    }),
+                ))
             }
             Self::Files { image, .. } | Self::Image(image) => {
                 Ok((session.set_clipboard_content(image)?, None))
@@ -78,7 +89,26 @@ struct Offer {
     file_count: usize,
     cancel: CancellationToken,
     bytes_sent: u64,
+    reads: usize,
     deliveries: usize,
+}
+
+impl Offer {
+    fn progress(&self, offer_id: u64) -> RdpEvent {
+        let stage = if self.files.is_none() && self.deliveries == 0 {
+            RdpFileStage::Released
+        } else if self.reads > 0 || self.deliveries > 0 {
+            RdpFileStage::Reading
+        } else {
+            RdpFileStage::Idle
+        };
+        RdpEvent::FileTransfer {
+            offer_id,
+            files: self.file_count,
+            bytes_sent: self.bytes_sent,
+            stage,
+        }
+    }
 }
 
 pub(super) struct Transfers {
@@ -126,15 +156,16 @@ impl Transfers {
         Ok(())
     }
 
-    pub fn retain(&mut self, revision: u64, files: Arc<OpenFiles>) -> RdpEvent {
-        let count = files.file_count();
+    pub fn retain(&mut self, revision: u64, files: PublishedFiles) -> RdpEvent {
+        let count = files.sources.file_count();
         self.offers.insert(
             revision,
             Offer {
-                files: Some(files),
+                files: Some(files.sources),
                 file_count: count,
                 cancel: self.stop.child_token(),
                 bytes_sent: 0,
+                reads: 0,
                 deliveries: 0,
             },
         );
@@ -142,32 +173,36 @@ impl Transfers {
             offer_id: revision,
             files: count,
             bytes_sent: 0,
-            available: true,
+            stage: RdpFileStage::Offered {
+                expects_read: files.expects_read,
+            },
         }
     }
 
-    pub fn request(&mut self, request: ClipboardFileRequest) -> bool {
-        let Some(offer) = self.offers.get(&request.offer_id) else {
-            return false;
-        };
+    pub fn request(&mut self, request: ClipboardFileRequest) -> Option<RdpEvent> {
+        let offer = self.offers.get_mut(&request.offer_id)?;
         if self.jobs.len() >= MAX_JOBS || offer.cancel.is_cancelled() {
-            return false;
+            return None;
         }
-        let Some(files) = offer.files.clone() else {
-            return false;
-        };
+        let files = offer.files.clone()?;
+        offer.reads += 1;
         let cancel = offer.cancel.clone();
         self.jobs.spawn_blocking(move || Completed::Read {
             request,
             result: files.read(&request, &cancel),
         });
-        true
+        Some(offer.progress(request.offer_id))
     }
 
-    pub fn contains(&self, offer_id: u64) -> bool {
-        self.offers
-            .get(&offer_id)
-            .is_some_and(|offer| offer.files.is_some() && !offer.cancel.is_cancelled())
+    pub fn read_complete(&mut self, offer_id: u64) -> bool {
+        let Some(offer) = self.offers.get_mut(&offer_id) else {
+            return false;
+        };
+        let Some(reads) = offer.reads.checked_sub(1) else {
+            return false;
+        };
+        offer.reads = reads;
+        offer.files.is_some() && !offer.cancel.is_cancelled()
     }
 
     pub fn queued(&mut self, offer_id: u64) -> bool {
@@ -188,14 +223,8 @@ impl Transfers {
         }
         offer.deliveries -= 1;
         offer.bytes_sent = offer.bytes_sent.saturating_add(bytes);
-        let finished = offer.files.is_none() && offer.deliveries == 0;
-        let event = RdpEvent::FileTransfer {
-            offer_id,
-            files: offer.file_count,
-            bytes_sent: offer.bytes_sent,
-            available: !finished,
-        };
-        if finished {
+        let event = offer.progress(offer_id);
+        if offer.files.is_none() && offer.deliveries == 0 {
             self.offers.remove(&offer_id);
         }
         Some(event)
@@ -211,12 +240,7 @@ impl Transfers {
         if offer.deliveries != 0 {
             return None;
         }
-        let event = RdpEvent::FileTransfer {
-            offer_id,
-            files: offer.file_count,
-            bytes_sent: offer.bytes_sent,
-            available: false,
-        };
+        let event = offer.progress(offer_id);
         self.offers.remove(&offer_id);
         Some(event)
     }
@@ -239,10 +263,13 @@ impl Drop for Transfers {
 mod tests {
     use super::*;
 
-    fn opened(directory: &tempfile::TempDir) -> Arc<OpenFiles> {
+    fn opened(directory: &tempfile::TempDir) -> PublishedFiles {
         let path = directory.path().join("file");
         std::fs::write(&path, b"123456789").unwrap();
-        Arc::new(OpenFiles::open(vec![path], CancellationToken::new()).unwrap())
+        PublishedFiles {
+            sources: Arc::new(OpenFiles::open(vec![path], CancellationToken::new()).unwrap()),
+            expects_read: true,
+        }
     }
 
     #[test]
@@ -282,32 +309,80 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn ranges_are_active_until_the_last_write_and_repeated_reads_count_only_served_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut transfers = Transfers::new();
+        let offer = transfers.retain(7, opened(&directory));
+        assert!(matches!(
+            offer,
+            RdpEvent::FileTransfer {
+                stage: RdpFileStage::Offered { expects_read: true },
+                bytes_sent: 0,
+                ..
+            }
+        ));
+        for id in [1, 2] {
+            let event = transfers.request(ClipboardFileRequest {
+                id,
+                offer_id: 7,
+                index: 0,
+                offset: 0,
+                length: 9,
+            });
+            assert!(matches!(
+                event,
+                Some(RdpEvent::FileTransfer {
+                    stage: RdpFileStage::Reading,
+                    bytes_sent: 0,
+                    ..
+                })
+            ));
+        }
+        for (total, stage) in [(9, RdpFileStage::Reading), (18, RdpFileStage::Idle)] {
+            let Some(Ok(Completed::Read { request, result })) = transfers.next().await else {
+                panic!("missing file read")
+            };
+            assert!(transfers.read_complete(request.offer_id));
+            assert!(transfers.queued(request.offer_id));
+            assert!(matches!(transfers.sent(7, result.unwrap().len() as u64),
+                Some(RdpEvent::FileTransfer { stage: actual, bytes_sent, .. })
+                    if actual == stage && bytes_sent == total
+            ));
+        }
+        assert!(transfers.release(7).is_some());
+    }
+
     #[test]
     fn released_sources_close_while_progress_waits_for_the_last_delivery() {
         let directory = tempfile::tempdir().unwrap();
         let files = opened(&directory);
-        let weak = Arc::downgrade(&files);
+        let weak = Arc::downgrade(&files.sources);
         let mut transfers = Transfers::new();
         transfers.retain(7, files);
         assert!(transfers.queued(7));
         assert!(transfers.queued(7));
         assert!(transfers.release(7).is_none());
         assert!(weak.upgrade().is_none());
-        assert!(!transfers.contains(7));
-        assert!(!transfers.request(ClipboardFileRequest {
-            id: 1,
-            offer_id: 7,
-            index: 0,
-            offset: 0,
-            length: 1
-        }));
+
+        assert!(
+            transfers
+                .request(ClipboardFileRequest {
+                    id: 1,
+                    offer_id: 7,
+                    index: 0,
+                    offset: 0,
+                    length: 1
+                })
+                .is_none()
+        );
         assert!(matches!(
             transfers.sent(7, 4),
             Some(RdpEvent::FileTransfer {
                 offer_id: 7,
                 files: 1,
                 bytes_sent: 4,
-                available: true
+                stage: RdpFileStage::Reading
             })
         ));
         assert!(matches!(
@@ -316,15 +391,15 @@ mod tests {
                 offer_id: 7,
                 files: 1,
                 bytes_sent: 9,
-                available: false
+                stage: RdpFileStage::Released
             })
         ));
         assert!(transfers.sent(7, 1).is_none());
         assert!(!transfers.offers.contains_key(&7));
     }
 
-    #[test]
-    fn delivered_offer_remains_readable_until_protocol_releases_it() {
+    #[tokio::test]
+    async fn delivered_offer_remains_readable_until_protocol_releases_it() {
         let directory = tempfile::tempdir().unwrap();
         let mut transfers = Transfers::new();
         transfers.retain(8, opened(&directory));
@@ -333,21 +408,35 @@ mod tests {
             transfers.sent(8, 9),
             Some(RdpEvent::FileTransfer {
                 bytes_sent: 9,
-                available: true,
+                stage: RdpFileStage::Idle,
                 ..
             })
         ));
-        assert!(transfers.contains(8));
+
+        let request = ClipboardFileRequest {
+            id: 2,
+            offer_id: 8,
+            index: 0,
+            offset: 2,
+            length: 3,
+        };
+        assert!(transfers.request(request).is_some());
+        let Some(Ok(Completed::Read { result, .. })) = transfers.next().await else {
+            panic!("expected another read from the retained file");
+        };
+        assert_eq!(result.unwrap(), b"345");
+        assert!(transfers.read_complete(8));
+        assert!(transfers.queued(8));
+        assert!(transfers.sent(8, 3).is_some());
         assert!(matches!(
             transfers.release(8),
             Some(RdpEvent::FileTransfer {
                 offer_id: 8,
-                bytes_sent: 9,
-                available: false,
+                bytes_sent: 12,
+                stage: RdpFileStage::Released,
                 ..
             })
         ));
         assert!(!transfers.queued(8));
-        assert!(!transfers.contains(8));
     }
 }

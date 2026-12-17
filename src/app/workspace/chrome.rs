@@ -1,7 +1,8 @@
 pub(in crate::app::workspace) mod tab_drag;
 
 use super::menus::{Menu, MenuAction};
-use super::tab_groups::TabGroup;
+use super::tab_groups::{TabGroup, group_tabs};
+use super::tab_windows::SessionWindow;
 use super::{Tab, Workspace};
 use crate::app::pane::{Pane, PaneEvent};
 use crate::app::ui;
@@ -117,6 +118,25 @@ fn titlebar_button(
         )
 }
 
+impl SessionWindow {
+    // Traverse folded groups without changing the saved layout or activating a pane.
+    fn strip_selection(&self) -> Option<usize> {
+        self.history
+            .preview()
+            .or_else(|| self.selected().map(|tab| tab.id))
+    }
+
+    fn group_folded(&self, group: &TabGroup) -> bool {
+        group
+            .profile
+            .is_some_and(|id| self.collapsed_tab_groups.contains(&id))
+            && !self
+                .history
+                .preview()
+                .is_some_and(|id| group.tabs.contains(&id))
+    }
+}
+
 impl Workspace {
     fn titlebar_brand(&self, menu: Option<Menu>, cx: &Context<Self>) -> Stateful<Div> {
         div()
@@ -192,7 +212,9 @@ impl Workspace {
             window_controls::start_move(window)
         };
         if !accepted {
-            self.window_state.record("window-caption-request-failed", 0);
+            self.primary
+                .state
+                .record("window-caption-request-failed", 0);
         }
     }
 
@@ -427,7 +449,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         if !window_controls::toggle_size(window) {
-                            this.window_state.record("window-size-request-failed", 0);
+                            this.primary.state.record("window-size-request-failed", 0);
                         }
                     })),
             );
@@ -578,14 +600,14 @@ impl Workspace {
         })
     }
 
-    pub(super) fn render_workspace_tab(
+    fn render_workspace_tab(
         &self,
         tab: &Tab,
-        group: Option<rustterm::config::Uuid>,
+        active: bool,
+        group_color: Option<u32>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = tab.id;
-        let active = self.tab_is_active(id);
         let leaves = tab.layout.leaves();
         let close_ids = leaves.clone();
         let activity = self.tab_activity_color(&leaves, cx);
@@ -730,7 +752,7 @@ impl Workspace {
                     .w(px(1.))
                     .bg(rgb(ui::colors().border)),
             )
-            .when_some(group, |tab, profile| {
+            .when_some(group_color, |tab, color| {
                 tab.child(
                     div()
                         .absolute()
@@ -738,17 +760,17 @@ impl Workspace {
                         .left_0()
                         .right_0()
                         .h(px(2.))
-                        .bg(rgb(self.tab_group_colors.color(profile))),
+                        .bg(rgb(color)),
                 )
             });
         tab_drag::tab(element, id, title, cx.weak_entity()).into_any_element()
     }
 
-    fn tab_group_label(&self, group: &TabGroup) -> (&str, &str) {
+    fn tab_group_label(&self, host: &SessionWindow, group: &TabGroup) -> (&str, &str) {
         let profile = group
             .tabs
             .first()
-            .and_then(|id| self.tabs.iter().find(|tab| tab.id == *id))
+            .and_then(|id| host.tabs.iter().find(|tab| tab.id == *id))
             .and_then(|tab| self.pane_profiles.get(&tab.focused));
         match profile {
             Some(profile) => {
@@ -764,19 +786,21 @@ impl Workspace {
 
     fn render_tab_group(
         &self,
+        host: &SessionWindow,
         profile: Uuid,
         group: &TabGroup,
         width: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let first = group.tabs[0];
-        let (name, short_name) = self.tab_group_label(group);
-        let collapsed = self.collapsed_tab_groups.contains(&profile);
-        let active = self
-            .tabs
-            .get(self.active)
-            .is_some_and(|tab| group.tabs.contains(&tab.id));
-        let activity = self
+        let Some(&first) = group.tabs.first() else {
+            return gpui::Empty.into_any_element();
+        };
+        let (name, short_name) = self.tab_group_label(host, group);
+        let collapsed = host.group_folded(group);
+        let active = host
+            .strip_selection()
+            .is_some_and(|id| group.tabs.contains(&id));
+        let activity = host
             .tabs
             .iter()
             .filter(|tab| group.tabs.contains(&tab.id))
@@ -790,9 +814,16 @@ impl Workspace {
             name = name,
             count = group.tabs.len()
         );
-        let color = self.tab_group_colors.color(profile);
+        let color = host.tab_group_colors.color(profile);
         let element = div()
             .id(gpui::SharedString::from(format!("ssh-tab-group-{profile}")))
+            .debug_selector(move || {
+                if collapsed {
+                    "ssh-tab-group-collapsed".into()
+                } else {
+                    "ssh-tab-group-expanded".into()
+                }
+            })
             .relative()
             .h_full()
             .w(px(width))
@@ -869,7 +900,7 @@ impl Workspace {
                     .bg(rgb(color)),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_tab_group(profile, cx);
+                this.toggle_tab_group(profile, window, cx);
                 this.restore_focus(window, cx);
                 cx.stop_propagation();
             }))
@@ -902,26 +933,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let host = window.window_handle().window_id();
-        let main = host == self.main_window.window_id();
+        let main = host == self.primary.state.handle.window_id();
         let menu = Menu::Tabs(host);
-        let (tabs, selected) = self.window_tabs(host);
-        let selected_tab = tabs.get(selected).map(|tab| tab.id);
-        let groups = if main {
-            self.tab_groups()
-        } else {
-            vec![TabGroup {
-                profile: None,
-                tabs: tabs.iter().map(|tab| tab.id).collect(),
-            }]
-        };
+        let owner = self.host(window);
+        let tabs = &owner.tabs;
+        let selected_tab = owner.strip_selection();
+        let groups = group_tabs(tabs, &self.pane_profiles);
         let entries: Vec<_> = groups
             .iter()
             .flat_map(|group| {
-                let folded = group
-                    .profile
-                    .is_some_and(|profile| self.collapsed_tab_groups.contains(&profile));
+                let folded = owner.group_folded(group);
                 let group_width = if group.profile.is_some() {
-                    let (_, label) = self.tab_group_label(group);
+                    let (_, label) = self.tab_group_label(owner, group);
                     // Insets, chevron, gaps, count and an unread indicator.
                     let text = ui::label_width(label, 11., window)
                         + ui::label_width(&group.tabs.len().to_string(), 12., window);
@@ -941,16 +964,11 @@ impl Workspace {
                     })
             })
             .collect();
-        let active = tabs.get(selected).map(|tab| {
+        let active = selected_tab.map(|id| {
             groups
                 .iter()
-                .find(|group| {
-                    group.tabs.contains(&tab.id)
-                        && group
-                            .profile
-                            .is_some_and(|id| self.collapsed_tab_groups.contains(&id))
-                })
-                .map_or(tab.id, |group| group.tabs[0])
+                .find(|group| group.tabs.contains(&id) && owner.group_folded(group))
+                .map_or(id, |group| group.tabs[0])
         });
         let pinned = tabs.iter().filter(|tab| tab.pinned).count();
         let (visible, show_menu) = plan_strip(&entries, pinned, active, available);
@@ -969,13 +987,28 @@ impl Workspace {
                 && previous != Some(profile)
                 && let Some(group) = groups.iter().find(|group| group.profile == Some(profile))
             {
-                strip = strip.child(self.render_tab_group(profile, group, entry.group_width, cx));
+                strip = strip.child(self.render_tab_group(
+                    owner,
+                    profile,
+                    group,
+                    entry.group_width,
+                    cx,
+                ));
             }
             previous = entry.profile;
             if !entry.folded
                 && let Some(tab) = tabs.iter().find(|tab| tab.id == entry.id)
             {
-                strip = strip.child(self.render_workspace_tab(tab, entry.profile, cx));
+                strip = strip.child(
+                    self.render_workspace_tab(
+                        tab,
+                        selected_tab == Some(tab.id),
+                        entry
+                            .profile
+                            .map(|profile| owner.tab_group_colors.color(profile)),
+                        cx,
+                    ),
+                );
             }
         }
         if !show_menu && self.menu_in(window) == Some(menu) {
@@ -1179,7 +1212,7 @@ mod strip_tests {
                     cx,
                 );
             }
-            assert_eq!(ws.tabs.len(), 3);
+            assert_eq!(ws.primary.tabs.len(), 3);
         });
         cx.update(|window, _| window.activate_window());
         let mut shared = false;
@@ -1211,13 +1244,13 @@ mod strip_tests {
         cx.simulate_click(trigger.center(), Default::default());
         cx.run_until_parked();
         assert!(matches!(
-            owner.read_with(cx, |ws, _| ws.main_ui.menu.open),
+            owner.read_with(cx, |ws, _| ws.primary.ui.menu.open),
             Some(Menu::Tabs(_))
         ));
         cx.simulate_resize(gpui::size(px(1200.), px(550.)));
         cx.run_until_parked();
-        assert!(owner.read_with(cx, |ws, _| ws.main_ui.menu.open.is_none()));
-        cx.update(|window, app| assert!(!owner.read(app).main_ui.menu.focus.is_focused(window)));
+        assert!(owner.read_with(cx, |ws, _| ws.primary.ui.menu.open.is_none()));
+        cx.update(|window, app| assert!(!owner.read(app).primary.ui.menu.focus.is_focused(window)));
     }
     #[test]
     fn a_narrow_window_keeps_the_active_ssh_tab_next_to_its_group() {

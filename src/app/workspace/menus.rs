@@ -331,8 +331,8 @@ impl Workspace {
                     }),
             )
             .collect(),
-            Menu::Transfers(_) => self
-                .background_transfers(cx)
+            Menu::Transfers(host) => self
+                .background_transfers(host, cx)
                 .into_iter()
                 .map(|entry| MenuItem {
                     label: entry.label.into(),
@@ -380,7 +380,7 @@ impl Workspace {
         if self.closing
             || self.lock_screen.locked
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }
@@ -390,7 +390,7 @@ impl Workspace {
         self.remember_popup_focus(window, cx);
         let fields = Fields::new(vec![(i18n_key::WORKSPACE_GROUP_NAME, name)], cx);
         fields.focus(window, cx);
-        self.main_ui.dialog.modal = Some(Modal::Group {
+        self.primary.ui.dialog.modal = Some(Modal::Group {
             editing,
             parent,
             fields,
@@ -411,7 +411,7 @@ impl Workspace {
         if self.closing
             || self.lock_screen.locked
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || !self.config.groups.iter().any(|g| g.id == id)
         {
             return;
@@ -421,28 +421,30 @@ impl Workspace {
         self.library_selection = Some(LibraryItem::Group(Some(id)));
         self.focus_library(window, cx);
         self.remember_popup_focus(window, cx);
-        self.main_ui.menu.open = Some(Menu::Group(id));
-        self.main_ui.menu.anchor = position;
-        self.main_ui.menu.index = 0;
-        self.main_ui.menu.scroll.scroll_to_item(0);
-        self.main_ui.menu.focus.focus(window);
+        self.primary.ui.menu.open = Some(Menu::Group(id));
+        self.primary.ui.menu.anchor = position;
+        self.primary.ui.menu.index = 0;
+        self.primary.ui.menu.scroll.scroll_to_item(0);
+        self.primary.ui.menu.focus.focus(window);
         cx.notify();
     }
 
     pub(super) fn application_menu(&self) -> Option<Menu> {
-        self.main_ui.menu.open.and_then(Menu::category)
+        self.primary.ui.menu.open.and_then(Menu::category)
     }
 
     pub(super) fn menu_button_bounds(&self, menu: Menu, cx: &Context<Self>) -> gpui::Canvas<()> {
         ui::popup::measure_button(cx, move |this, bounds| {
             let state = match menu {
-                Menu::Tabs(id) | Menu::Transfers(id) if id != this.main_window.window_id() => {
+                Menu::Tabs(id) | Menu::Transfers(id)
+                    if id != this.primary.state.handle.window_id() =>
+                {
                     let Some(host) = this.detached.get_mut(&id) else {
                         return false;
                     };
                     &mut host.ui.menu
                 }
-                _ => &mut this.main_ui.menu,
+                _ => &mut this.primary.ui.menu,
             };
             if matches!(menu, Menu::Tabs(_) | Menu::Transfers(_)) && state.open != Some(menu) {
                 return false;
@@ -470,20 +472,21 @@ impl Workspace {
     }
 
     pub(super) fn return_to_parent_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.main_ui.menu.open != Some(Menu::NewConnection) {
+        if self.primary.ui.menu.open != Some(Menu::NewConnection) {
             return;
         }
-        self.main_ui.menu.open = Some(Menu::File);
-        self.main_ui.menu.index = Menu::File
+        self.primary.ui.menu.open = Some(Menu::File);
+        self.primary.ui.menu.index = Menu::File
             .items()
             .iter()
             .position(|item| item.action == MenuAction::NewConnection)
             .expect("File contains the new connection submenu");
-        self.main_ui
+        self.primary
+            .ui
             .menu
             .scroll
-            .scroll_to_item(self.main_ui.menu.index);
-        self.main_ui.menu.focus.focus(window);
+            .scroll_to_item(self.primary.ui.menu.index);
+        self.primary.ui.menu.focus.focus(window);
         cx.notify();
     }
 
@@ -497,7 +500,7 @@ impl Workspace {
         if self.closing
             || self.lock_screen.locked
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || !self.config.profiles.iter().any(|profile| profile.id == id)
         {
             return;
@@ -507,11 +510,11 @@ impl Workspace {
         self.release_rdp_control(cx);
         self.focus_library(window, cx);
         self.remember_popup_focus(window, cx);
-        self.main_ui.menu.open = Some(Menu::Profile(id));
-        self.main_ui.menu.anchor = position;
-        self.main_ui.menu.index = 0;
-        self.main_ui.menu.scroll.scroll_to_item(0);
-        self.main_ui.menu.focus.focus(window);
+        self.primary.ui.menu.open = Some(Menu::Profile(id));
+        self.primary.ui.menu.anchor = position;
+        self.primary.ui.menu.index = 0;
+        self.primary.ui.menu.scroll.scroll_to_item(0);
+        self.primary.ui.menu.focus.focus(window);
         cx.notify();
     }
     pub(super) fn menu_in(&self, window: &Window) -> Option<Menu> {
@@ -529,7 +532,7 @@ impl Workspace {
         if self.closing
             || self.lock_screen.locked
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }
@@ -695,7 +698,8 @@ impl Workspace {
         }
         if matches!(action, NewSubgroup | EditGroup | DeleteGroup | GroupToRoot) {
             return self
-                .main_ui
+                .primary
+                .ui
                 .menu
                 .open
                 .and_then(|menu| match menu {
@@ -707,7 +711,8 @@ impl Workspace {
         }
         if action == ExportRdp {
             return self
-                .main_ui
+                .primary
+                .ui
                 .menu
                 .open
                 .and_then(|menu| menu.profile(&self.config.profiles))
@@ -724,7 +729,8 @@ impl Workspace {
             EditProfile | OpenProfile | OpenProfileRight | OpenProfileBelow | DeleteProfile
         ) {
             return self
-                .main_ui
+                .primary
+                .ui
                 .menu
                 .open
                 .and_then(|menu| menu.profile(&self.config.profiles))
@@ -804,7 +810,7 @@ impl Workspace {
         if self.closing
             || self.lock_screen.locked
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || !self.action_enabled(action, window, cx)
         {
             cx.notify();
@@ -988,12 +994,8 @@ impl Workspace {
             SplitVertical => self.split(Axis::Vertical, window, cx),
             NextPane => self.pane_event(&PaneEvent::NextPane, window, cx),
             NextTab => {
-                self.switch_tab(false, window, cx);
-                if let Some(host) = self.detached.get_mut(&window.window_handle().window_id()) {
-                    host.history.finish();
-                } else {
-                    self.tab_history.finish();
-                }
+                self.preview_tab_switch(false, window, cx);
+                self.commit_tab_switch(window, cx);
             }
             LineNumbers | LineTimestamps | Highlight => {
                 if matches!(action, LineNumbers) {
@@ -1012,7 +1014,7 @@ impl Workspace {
             Trust => self.open_trust(window, cx),
             Help => {
                 self.remember_popup_focus(window, cx);
-                self.main_ui.dialog.modal = Some(Modal::Help);
+                self.primary.ui.dialog.modal = Some(Modal::Help);
             }
         }
         cx.notify();
@@ -1035,7 +1037,7 @@ mod tests {
         owner.update_in(cx, |ws, window, cx| ws.toggle_menu(Menu::View, window, cx));
         cx.run_until_parked();
         owner.read_with(cx, |ws, _| {
-            assert_eq!(ws.main_ui.menu.open, Some(Menu::View))
+            assert_eq!(ws.primary.ui.menu.open, Some(Menu::View))
         });
         assert!(cx.debug_bounds("workspace-popup").is_some());
         let button = cx.debug_bounds("menu-zoom").unwrap();
@@ -1047,8 +1049,8 @@ mod tests {
         assert!(cx.debug_bounds("ui-tooltip").is_some());
         cx.simulate_click(button.center(), Default::default());
         owner.read_with(cx, |ws, _| {
-            assert!(ws.zoomed.is_none());
-            assert_eq!(ws.main_ui.menu.open, Some(Menu::View));
+            assert!(ws.primary.zoomed.is_none());
+            assert_eq!(ws.primary.ui.menu.open, Some(Menu::View));
         });
     }
 
@@ -1092,11 +1094,11 @@ mod tests {
             for width in [1160., 990.] {
                 cx.simulate_resize(gpui::size(px(width), px(760.)));
                 cx.run_until_parked();
-                cx.update(|_, cx| assert_eq!(workspace.read(cx).main_ui.menu.open, Some(menu)));
+                cx.update(|_, cx| assert_eq!(workspace.read(cx).primary.ui.menu.open, Some(menu)));
                 let button = cx.debug_bounds(id).unwrap();
                 let popup = cx.debug_bounds("workspace-popup").unwrap();
                 let measured = cx.update(|_, cx| {
-                    workspace.read(cx).main_ui.menu.button_bounds[menu.button_index().unwrap()]
+                    workspace.read(cx).primary.ui.menu.button_bounds[menu.button_index().unwrap()]
                 });
                 assert!(
                     (popup.right() - button.right()).abs() <= px(1.),
@@ -1111,7 +1113,7 @@ mod tests {
             } else {
                 cx.simulate_keystrokes("escape");
             }
-            cx.update(|_, cx| assert!(workspace.read(cx).main_ui.menu.open.is_none()));
+            cx.update(|_, cx| assert!(workspace.read(cx).primary.ui.menu.open.is_none()));
         }
     }
 

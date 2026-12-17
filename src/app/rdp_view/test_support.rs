@@ -67,6 +67,26 @@ fn desktop_frame(sequence: u64, shade: u8, published_at: Instant) -> Arc<RdpFram
     })
 }
 
+#[cfg(target_os = "linux")]
+impl RdpView {
+    pub(in crate::app) fn simulate_desktop(&mut self) -> impl Fn(u64, u8) + use<> {
+        let (published, frames) = watch::channel(None);
+        self.pending_launch = None;
+        self.state = State::Connected;
+        self.frames = Some(frames);
+        move |sequence, shade| {
+            published.send_replace(Some(desktop_frame(sequence, shade, Instant::now())));
+        }
+    }
+
+    pub(in crate::app) fn painted_recently(&self, now: Instant) -> bool {
+        self.cadence
+            .read(now, None, None)
+            .fps
+            .is_some_and(|fps| fps > 0)
+    }
+}
+
 impl Drop for TestConnection {
     fn drop(&mut self) {
         self.handle.close();

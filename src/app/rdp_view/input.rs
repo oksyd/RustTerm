@@ -883,7 +883,9 @@ impl RdpView {
             }
             if !auxiliary && self.clipboard.prefers_files(&local) {
                 if self.clipboard.files_ready() {
-                    self.send(RdpCommand::PasteRemote(shortcut), cx);
+                    if self.send(RdpCommand::PasteRemote(shortcut), cx) {
+                        self.wait_for_remote_file_read(cx);
+                    }
                 } else {
                     self.clipboard.feedback = Some(Feedback::Waiting);
                 }
@@ -1133,7 +1135,6 @@ impl RdpView {
                     .record("rdp-clipboard-paste-queued", self.index);
             }
             self.clipboard.publish();
-            self.file_transfer = None;
             cx.emit(PaneEvent::Activity);
         } else {
             self.clipboard.pending_paste = None;
@@ -1165,7 +1166,6 @@ impl RdpView {
             self.clipboard.publish_files(local);
             self.clipboard
                 .remember_native_copy(file_clipboard::sequence());
-            self.file_transfer = None;
             cx.emit(PaneEvent::Activity);
             cx.notify();
         }
@@ -1213,12 +1213,8 @@ impl RdpView {
             },
             cx,
         ) {
-            self.clipboard.clear_files();
             self.clipboard.feedback =
                 Some(Feedback::Message(i18n_key::COMMON_FILE_TRANSFER_CANCELLED));
-            if let Some(transfer) = &mut self.file_transfer {
-                transfer.available = false;
-            }
             cx.emit(PaneEvent::Activity);
             cx.notify();
         }

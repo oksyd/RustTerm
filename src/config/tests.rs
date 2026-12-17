@@ -1036,7 +1036,6 @@ fn saved_workspace(profile: Uuid, tabs: usize) -> WorkspaceSnapshot {
             };
             tabs
         ],
-        ..Default::default()
     }
 }
 
@@ -1046,14 +1045,44 @@ fn pinned_tabs_and_collapsed_groups_round_trip_in_their_window() {
     let mut snapshot = saved_workspace(profile, 2);
     snapshot.windows[0].tabs[0].pinned = true;
     snapshot.windows[0].active = 1;
-    snapshot.collapsed_ssh_tab_groups.push(profile);
+    snapshot.windows[0].collapsed_ssh_tab_groups.push(profile);
     snapshot.validate().unwrap();
     let restored: WorkspaceSnapshot = toml::from_str(&toml::to_string(&snapshot).unwrap()).unwrap();
     assert_eq!(restored, snapshot);
-    snapshot.collapsed_ssh_tab_groups.push(profile);
+    snapshot.windows[0].collapsed_ssh_tab_groups.push(profile);
     assert!(snapshot.validate().is_err());
-    snapshot.collapsed_ssh_tab_groups = vec![Uuid::new_v4()];
+    snapshot.windows[0].collapsed_ssh_tab_groups = vec![Uuid::new_v4()];
     assert!(snapshot.validate().is_err());
+}
+
+#[test]
+fn saved_collapsed_groups_are_scoped_to_windows_and_upgrade_the_main_window() {
+    let profile = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let mut snapshot = saved_workspace(profile, 4);
+    let tabs = snapshot.windows[0].tabs.split_off(2);
+    snapshot.windows.push(SavedWindow {
+        tabs,
+        ..Default::default()
+    });
+    let legacy = format!(
+        "collapsed_ssh_tab_groups = [\"{profile}\"]\n{}",
+        toml::to_string(&snapshot).unwrap()
+    );
+    let decoded: WorkspaceSnapshot = toml::from_str(&legacy).unwrap();
+    decoded.validate().unwrap();
+    let mut value = serde_json::to_value(&decoded).unwrap();
+    let groups = "collapsed_ssh_tab_groups";
+    assert_eq!(value["windows"][0][groups], serde_json::json!([profile]));
+    assert!(value.get(groups).is_none());
+    assert!(value["windows"][1].get(groups).is_none());
+    value["windows"][1][groups] = serde_json::json!([profile]);
+    let mut shared: WorkspaceSnapshot = serde_json::from_value(value).unwrap();
+    shared.validate().unwrap();
+    for pane in &mut shared.panes[2..] {
+        pane.profile = other;
+    }
+    assert!(shared.validate().is_err());
 }
 
 #[test]

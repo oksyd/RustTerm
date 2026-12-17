@@ -92,7 +92,7 @@ impl TerminalView {
         let width =
             f32::from(self.cell_width) * 20. + f32::from(self.gutter_width()) + 2. * PADDING;
         let chrome = ui::PANE_HEADER_HEIGHT
-            + if self.search_open {
+            + if self.search_origin.is_some() {
                 ui::SEARCH_HEIGHT
             } else {
                 0.
@@ -112,7 +112,7 @@ impl TerminalView {
         let minimum_width = self.minimum_size().0;
         let minimum_body = f32::from(self.line_height) * 6. + 2. * PADDING;
         let chrome = ui::PANE_HEADER_HEIGHT
-            + if self.search_open {
+            + if self.search_origin.is_some() {
                 ui::SEARCH_HEIGHT
             } else {
                 0.

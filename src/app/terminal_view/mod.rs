@@ -70,7 +70,7 @@ pub struct TerminalView {
     selection_pointer: Option<Point<Pixels>>,
     search_input: Entity<TextInput>,
     search_seed_task: Option<Task<()>>,
-    search_open: bool,
+    search_origin: Option<search::Origin>,
     search_case: bool,
     search_scope: search::Scope,
     show_final_alternate: bool,

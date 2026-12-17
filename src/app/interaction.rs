@@ -1,76 +1,72 @@
 //! Window prompts are exclusive: GPUI otherwise replaces the previous prompt.
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-const PROMPT_BUSY: u64 = 1;
-const WINDOW_LOCKED: u64 = 2;
-const NEXT_GENERATION: u64 = 4;
-const FLAGS: u64 = PROMPT_BUSY | WINDOW_LOCKED;
-
 #[derive(Clone, Default)]
-pub struct PromptGate(Arc<AtomicU64>);
-pub struct PromptPermit {
-    state: Arc<AtomicU64>,
-    generation: u64,
+pub struct PromptGate {
+    // Each native window can own one prompt. Only the lock epoch is shared.
+    busy: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
 }
+
+pub struct PromptPermit {
+    gate: PromptGate,
+    epoch: u64,
+}
+
 impl PromptGate {
+    fn for_window(&self) -> Self {
+        Self {
+            busy: Default::default(),
+            epoch: self.epoch.clone(),
+        }
+    }
+
     pub fn acquire(&self) -> Option<PromptPermit> {
-        let state = self.0.load(Ordering::Acquire);
-        if state & FLAGS != 0 {
+        let epoch = self.lock_epoch();
+        if epoch & 1 != 0 || self.busy.swap(true, Ordering::AcqRel) {
             return None;
         }
-        self.0
-            .compare_exchange(
-                state,
-                state | PROMPT_BUSY,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .ok()
-            .map(|_| PromptPermit {
-                state: self.0.clone(),
-                generation: state,
-            })
+        let permit = PromptPermit {
+            gate: self.clone(),
+            epoch,
+        };
+        permit.is_valid().then_some(permit)
     }
 
     pub fn is_busy(&self) -> bool {
-        self.0.load(Ordering::Acquire) & PROMPT_BUSY != 0
+        self.busy.load(Ordering::Acquire)
     }
 
     pub fn is_blocked(&self) -> bool {
-        self.0.load(Ordering::Acquire) & WINDOW_LOCKED != 0
+        self.lock_epoch() & 1 != 0
     }
 
-    /// Changes when the window locks, including a lock/unlock between callbacks.
+    /// Odd epochs are locked. A lock/unlock pair also invalidates old callbacks.
     pub fn lock_epoch(&self) -> u64 {
-        self.0.load(Ordering::Acquire) & !PROMPT_BUSY
+        self.epoch.load(Ordering::Acquire)
     }
 
     pub(super) fn set_locked(&self, locked: bool) {
-        if locked {
-            let _ = self
-                .0
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                    (state & WINDOW_LOCKED == 0)
-                        .then(|| state.wrapping_add(NEXT_GENERATION) | WINDOW_LOCKED)
-                });
-        } else {
-            self.0.fetch_and(!WINDOW_LOCKED, Ordering::AcqRel);
-        }
+        let _ = self
+            .epoch
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                (epoch & 1 != u64::from(locked)).then(|| epoch.wrapping_add(1))
+            });
     }
 }
 
 impl PromptPermit {
-    /// A result obtained before locking cannot authorize work after unlocking.
     pub fn is_valid(&self) -> bool {
-        self.state.load(Ordering::Acquire) & !PROMPT_BUSY == self.generation
+        self.gate.lock_epoch() == self.epoch
     }
 }
+
 impl Drop for PromptPermit {
     fn drop(&mut self) {
-        self.state.fetch_and(!PROMPT_BUSY, Ordering::Release);
+        self.gate.busy.store(false, Ordering::Release);
     }
 }
 
@@ -131,6 +127,32 @@ mod tests {
         assert!(!gate.is_busy());
     }
 
+    #[gpui::test]
+    fn prompts_are_exclusive_per_window_and_an_application_lock_invalidates_all(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().into())).unwrap();
+        let first = app
+            .add_empty_window()
+            .update(|window, _| WindowState::new(window, &paths));
+        let second = app
+            .add_empty_window()
+            .update(|window, _| first.for_window(window));
+        let a = first.prompts.acquire().unwrap();
+        let b = second.prompts.acquire().expect("independent window");
+        assert!(first.prompts.acquire().is_none() && second.prompts.acquire().is_none());
+        drop(a);
+        assert!(!first.prompts.is_busy() && b.is_valid() && second.prompts.is_busy());
+        let a = first.prompts.acquire().unwrap();
+        second.set_locked(true);
+        assert!(!a.is_valid() && !b.is_valid());
+        first.set_locked(false);
+        assert!(!a.is_valid() && !b.is_valid());
+        drop((a, b));
+        assert!(first.prompts.acquire().is_some() && second.prompts.acquire().is_some());
+    }
+
     #[test]
     fn locking_invalidates_pending_prompts_even_after_unlocking() {
         let gate = PromptGate::default();
@@ -181,6 +203,7 @@ impl WindowState {
     pub fn for_window(&self, window: &mut gpui::Window) -> Self {
         Self {
             handle: window.window_handle(),
+            prompts: self.prompts.for_window(),
             visibility: crate::app::window_visibility::WindowVisibility::detached(window),
             ..self.clone()
         }

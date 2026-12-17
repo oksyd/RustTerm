@@ -326,14 +326,24 @@ fn jumping_to_a_file_transfer_shows_live_progress_without_selecting_cancel(
     app: &mut gpui::TestAppContext,
 ) {
     let (view, cx, _session) = connected_desktop(app);
+    let upload =
+        |desktop: &mut RdpView, window: &mut Window, cx: &mut Context<RdpView>, bytes_sent| {
+            desktop.handle_event(
+                RdpEvent::FileTransfer {
+                    offer_id: desktop.clipboard.revision(),
+                    files: 2,
+                    bytes_sent,
+                    stage: rustterm::rdp::RdpFileStage::Reading,
+                },
+                window,
+                cx,
+            );
+        };
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.file_transfer = Some(FileTransferStatus {
-                offer_id: 8,
-                files: 2,
-                available: true,
-                bytes_sent: 2048,
-            });
+            view.clipboard.begin();
+            view.clipboard.publish_files(None);
+            upload(view, window, cx, 2048);
             view.show_transfer_actions(window, cx);
         });
     });
@@ -357,18 +367,20 @@ fn jumping_to_a_file_transfer_shows_live_progress_without_selecting_cancel(
     cx.update(|window, cx| {
         view.update(cx, |desktop, cx| {
             let first = desktop.menu_transfer().unwrap().detail;
-            desktop.file_transfer.as_mut().unwrap().bytes_sent = 4096;
+            upload(desktop, window, cx, 4096);
             assert_ne!(desktop.menu_transfer().unwrap().detail, first);
-            desktop.file_transfer.as_mut().unwrap().offer_id = 9;
+            desktop.clipboard.begin();
+            desktop.clipboard.publish_files(None);
+            upload(desktop, window, cx, 512);
             assert!(desktop.menu_transfer().is_none());
             desktop.run_menu_action(Action::CancelFiles, window, cx);
-            assert!(desktop.file_transfer.as_ref().unwrap().available);
+            assert!(desktop.clipboard.has_file_offer());
             assert!(desktop.menu_focus.is_focused(window));
         });
     });
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(view.read_with(cx, |view, _| view.file_transfer.as_ref().unwrap().available));
+    assert!(view.read_with(cx, |view, _| view.clipboard.has_file_offer()));
 }
 
 #[cfg(target_os = "linux")]

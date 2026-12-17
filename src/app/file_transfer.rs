@@ -8,7 +8,9 @@ mod navigation;
 mod picker;
 mod preview;
 mod queue;
+mod transfers;
 use queue::TransferQueue;
+use transfers::TransferPage;
 
 use actions::FileMenu;
 use picker::{LocalTarget, TransferJob};
@@ -324,6 +326,7 @@ pub struct FileTransferView {
     queue: TransferQueue,
     scroll: UniformListScrollHandle,
     transfer_scroll: UniformListScrollHandle,
+    transfer_page: TransferPage,
     revealed_transfer: Option<Highlight>,
     conflict_policy: SftpConflictPolicy,
     preview: Option<preview::TextPreview>,
@@ -390,6 +393,7 @@ impl FileTransferView {
             queue: TransferQueue::default(),
             scroll: UniformListScrollHandle::default(),
             transfer_scroll: UniformListScrollHandle::default(),
+            transfer_page: TransferPage::Queue,
             revealed_transfer: None,
             conflict_policy: SftpConflictPolicy::Rename,
             preview: None,
@@ -504,7 +508,8 @@ impl FileTransferView {
         })
     }
 
-    pub fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn rehost(&mut self, prompts: &PromptGate, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompts = prompts.clone();
         self.menu = None;
         self.menu_button = None;
         self.menu_panel = None;
@@ -629,13 +634,9 @@ impl FileTransferView {
         cx.notify();
     }
 
-    pub fn active_transfer_count(&self) -> usize {
-        self.queue.active_transfers().count()
-    }
-
     pub fn append_close_warnings(&self, warnings: &mut Vec<&'static str>) {
-        for row in self.queue.active_transfers() {
-            let key = match row.direction {
+        for direction in self.queue.pending_directions() {
+            let key = match direction {
                 Direction::Upload => i18n_key::WORKSPACE_CLOSE_UPLOADS,
                 Direction::Download => i18n_key::WORKSPACE_CLOSE_DOWNLOADS,
             };
@@ -1092,10 +1093,9 @@ impl FileTransferView {
         if self.closed || !self.client.is_connected() || jobs.is_empty() {
             return;
         }
-        let active = self.active_transfer_count();
-        if jobs.len() + active > MAX_TRANSFER_ROWS {
+        if !self.queue.enqueue(jobs, policy) {
             self.error = Some(rustterm::i18n::Message::with_arg(
-                i18n_key::SFTP_AT_MOST_LIMIT_FILES_CAN_BE_SCHEDULED_AT_ONCE_WAIT,
+                i18n_key::SFTP_QUEUE_FULL,
                 "limit",
                 MAX_TRANSFER_ROWS,
             ));
@@ -1103,11 +1103,11 @@ impl FileTransferView {
         }
         self.error = None;
         self.notice = None;
-        self.queue.enqueue(jobs, policy);
         self.drive_queue(cx);
     }
 
     fn drive_queue(&mut self, cx: &mut Context<Self>) {
+        self.select_transfer_page(TransferPage::Queue);
         self.queue
             .poll(self.client.is_connected().then_some(&self.client));
         self.progress_task = Some(cx.spawn(async move |this, cx| {
@@ -1199,19 +1199,6 @@ impl FileTransferView {
             });
         })
         .detach();
-    }
-
-    fn cancel_transfer(&mut self, id: usize, cx: &mut Context<Self>) {
-        if let Some(row) = self.queue.rows.iter_mut().find(|row| row.id == id) {
-            row.cancel_requested = true;
-            if let Some(transfer) = &row.transfer {
-                transfer.cancel();
-            } else {
-                row.progress.state = SftpTransferState::Cancelled;
-            }
-        }
-        cx.emit(FileTransferEvent::Updated);
-        cx.notify();
     }
 
     fn cancel_all(&mut self) {
@@ -1453,177 +1440,6 @@ impl FileTransferView {
             );
         }
         row.into_any_element()
-    }
-
-    fn retry_transfer(&mut self, id: usize, resume: bool, cx: &mut Context<Self>) {
-        if self.closed || self.prompts.is_blocked() || !self.client.is_connected() {
-            return;
-        }
-        if !self.queue.retry(id, resume) {
-            return;
-        }
-        self.drive_queue(cx);
-    }
-
-    fn reveal_download_button(
-        id: impl Into<gpui::ElementId>,
-        location: &DownloadLocation,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let location = location.clone();
-        icon_button(id, Icon::Folder, download_location::label(&location))
-            .tab_index(0)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.closed && !this.prompts.is_blocked() {
-                    download_location::show_from(&location, cx, |this, error| {
-                        this.error = Some(error)
-                    });
-                }
-            }))
-    }
-
-    fn render_transfer(&self, row: &TransferRow, cx: &mut Context<Self>) -> AnyElement {
-        let id = row.id;
-        let name = escaped_name(row.displayed_name()).into_owned();
-        let detail = row.path_hint();
-        let (state, color) = row.status();
-        div()
-            .id(("transfer", id))
-            .when(
-                self.revealed_transfer
-                    .as_ref()
-                    .is_some_and(|mark| mark.source == Source::Sftp(id)),
-                |row| {
-                    row.debug_selector(move || format!("revealed-file-transfer-{id}"))
-                        .bg(rgb(ui::colors().selected))
-                },
-            )
-            .w_full()
-            .min_w_0()
-            .h(px(28.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .child(div().w(px(32.)).text_color(rgb(ui::colors().muted)).child(
-                if row.direction == Direction::Upload {
-                    tr(i18n_key::TERMINAL_UPLOAD)
-                } else {
-                    tr(i18n_key::TERMINAL_DOWNLOAD)
-                },
-            ))
-            .child(
-                div()
-                    .id(("transfer-name", id))
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(name)
-                    .tooltip(ui::hint(detail)),
-            )
-            .child(
-                div()
-                    .max_w(gpui::relative(0.5))
-                    .min_w_0()
-                    .truncate()
-                    .id(("transfer-state", id))
-                    .tooltip(ui::hint(state.clone()))
-                    .text_color(rgb(color))
-                    .child(state),
-            )
-            .when_some(row.download_location.as_ref(), |d, location| {
-                d.child(Self::reveal_download_button(
-                    ("show-download", id),
-                    location,
-                    cx,
-                ))
-            })
-            .when(row.waiting_for_name() && self.client.is_connected(), |d| {
-                d.child(
-                    icon_button(
-                        ("name-download", id),
-                        Icon::Edit,
-                        i18n_key::SFTP_NAME_DOWNLOAD,
-                    )
-                    .tab_index(0)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_download_name(id, window, cx)
-                    })),
-                )
-                .child(
-                    icon_button(("skip-download", id), Icon::Close, i18n_key::SFTP_SKIP)
-                        .tab_index(0)
-                        .on_click(cx.listener(move |this, _, _, cx| this.skip_download(id, cx))),
-                )
-            })
-            .when(
-                !finished(&row.progress.state) && !row.cancel_requested && !row.waiting_for_name(),
-                |d| {
-                    d.child(
-                        icon_button(
-                            ("cancel-transfer", id),
-                            Icon::Stop,
-                            i18n_key::TERMINAL_CANCEL_TRANSFER,
-                        )
-                        .tab_index(0)
-                        .on_click(cx.listener(move |this, _, _, cx| this.cancel_transfer(id, cx))),
-                    )
-                },
-            )
-            .when(
-                self.client.is_connected()
-                    && matches!(
-                        row.progress.state,
-                        SftpTransferState::Failed(_) | SftpTransferState::Cancelled
-                    ),
-                |d| {
-                    d.when(row.transfer.is_some(), |d| {
-                        d.child(
-                            icon_button(
-                                ("retry-transfer", id),
-                                Icon::Resume,
-                                i18n_key::SFTP_RESUME_INTERRUPTED_TRANSFER,
-                            )
-                            .tab_index(0)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.retry_transfer(id, true, cx)
-                                }),
-                            ),
-                        )
-                    })
-                    .child(
-                        icon_button(
-                            ("restart-transfer", id),
-                            Icon::Refresh,
-                            i18n_key::SFTP_RESTART_TRANSFER,
-                        )
-                        .tab_index(0)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.retry_transfer(id, false, cx)),
-                        ),
-                    )
-                },
-            )
-            .when(
-                matches!(row.progress.state, SftpTransferState::Failed(_)),
-                |d| {
-                    d.child(
-                        icon_button(
-                            ("transfer-error", id),
-                            Icon::Warning,
-                            i18n_key::TERMINAL_VIEW_ERROR,
-                        )
-                        .tab_index(0)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| this.show_transfer_error(id, window, cx),
-                        )),
-                    )
-                },
-            )
-            .into_any_element()
     }
 }
 
@@ -1885,104 +1701,7 @@ impl Render for FileTransferView {
             }),
         ));
         if !self.queue.rows.is_empty() {
-            let batch = self
-                .queue
-                .rows
-                .iter()
-                .filter(|row| Some(row.batch) == self.queue.summary_batch);
-            let batch_counts = completed_batch_counts(batch.clone().map(|row| &row.progress.state));
-            let folder = batch_counts.and_then(|_| {
-                batch_download_folder(batch.filter_map(|row| row.download_location.as_ref()))
-            });
-            panel = panel.child(
-                div()
-                    .h(px(26.))
-                    .flex_shrink_0()
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(rgb(ui::colors().border))
-                    .bg(rgb(ui::colors().surface))
-                    .text_size(px(11.))
-                    .child(div().flex_1().min_w_0().truncate().child(
-                        if let Some((files, skipped)) = batch_counts {
-                            rustterm::trf!(
-                                i18n_key::SFTP_LATEST_BATCH,
-                                result = transfer_counts(files, skipped)
-                            )
-                        } else {
-                            rustterm::trf!(
-                                i18n_key::SFTP_TRANSFER_ITEM_COUNT,
-                                count = self.queue.rows.len()
-                            )
-                        },
-                    ))
-                    .when_some(folder.as_ref(), |header, location| {
-                        header.child(Self::reveal_download_button(
-                            "show-download-batch",
-                            location,
-                            cx,
-                        ))
-                    })
-                    .when(
-                        self.queue
-                            .rows
-                            .iter()
-                            .any(|row| !finished(&row.progress.state) && !row.cancel_requested),
-                        |header| {
-                            header.child(
-                                icon_button(
-                                    "cancel-all-transfers",
-                                    Icon::Stop,
-                                    i18n_key::TERMINAL_CANCEL_ALL_UNFINISHED_TRANSFERS,
-                                )
-                                .tab_index(0)
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.cancel_all();
-                                        cx.emit(FileTransferEvent::Updated);
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                        },
-                    ),
-            );
-            panel = panel.child(
-                div()
-                    .relative()
-                    .min_w_0()
-                    .h(px((self.queue.rows.len().min(4) * 28) as f32))
-                    .flex_shrink_0()
-                    .pr(px(ui::SCROLLBAR_WIDTH))
-                    .child(
-                        uniform_list(
-                            "file-transfers",
-                            self.queue.rows.len(),
-                            cx.processor(
-                                |this, range: std::ops::Range<usize>, _, cx| -> Vec<AnyElement> {
-                                    range
-                                        .map(|index| {
-                                            this.render_transfer(&this.queue.rows[index], cx)
-                                        })
-                                        .collect()
-                                },
-                            ),
-                        )
-                        .map(ui::preserve_scroll_axes)
-                        .w_full()
-                        .min_w_0()
-                        .h_full()
-                        .track_scroll(self.transfer_scroll.clone()),
-                    )
-                    .child(ui::scrollbars(
-                        "sftp-transfers-scrollbar",
-                        None,
-                        Some(self.transfer_scroll.0.borrow().base_handle.clone()),
-                    )),
-            );
+            panel = panel.child(self.render_transfers(cx));
         }
         if let Some(error) = &self.error {
             panel = panel.child(

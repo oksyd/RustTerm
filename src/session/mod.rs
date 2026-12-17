@@ -243,6 +243,11 @@ pub enum Command {
         case_sensitive: bool,
         scope: crate::terminal::SearchScope,
     },
+    /// The search panel can change or clear its query without leaving the reading position.
+    BeginSearchNavigation,
+    FinishSearchNavigation {
+        restore_position: bool,
+    },
     CancelSearch,
     NextMatch {
         backwards: bool,

@@ -6,7 +6,12 @@ sftp-a-transfer-source-changed-type-restart-the-transfer = 传输源的类型已
 
 sftp-additional-item-count = { "\u000A" }以及另外 { $count } 项
 
-sftp-at-most-limit-files-can-be-scheduled-at-once-wait = 最多同时安排 { $limit } 个文件，请等待当前传输完成后分批选择。
+sftp-queue = 传输中
+sftp-history = 历史
+sftp-dismiss-failure = 移除失败记录
+sftp-retry-failed = 重试失败项
+sftp-retry-overwrite = 将按原设置重试 { $count } 项传输，可能覆盖已有文件。
+sftp-queue-full = 这批文件未加入队列。队列上限为 { $limit } 项，请等待传输完成或处理失败项后重新选择。
 
 sftp-could-not-create-folder-error = 新建文件夹失败：{ $error }
 

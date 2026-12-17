@@ -331,7 +331,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.search_open
+        if self.search_origin.is_none()
             || self.menu_open
             || !self.visible
             || !self.window_state.visibility.is_visible()
@@ -352,7 +352,7 @@ impl TerminalView {
         }
         match key.key.as_str() {
             "escape" if !modifiers.shift => {
-                self.close_search(cx);
+                self.finish_search(Some(window), cx);
                 self.focus.focus(window);
                 cx.notify();
             }

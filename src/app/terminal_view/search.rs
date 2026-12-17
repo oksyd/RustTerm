@@ -11,6 +11,11 @@ use rustterm::{
     terminal::{MAX_SEARCH_QUERY_BYTES, SearchScope, SearchStatus},
 };
 
+pub(super) struct Origin {
+    run: rustterm::config::Uuid,
+    final_alternate: bool,
+}
+
 #[derive(Default)]
 pub(super) enum Scope {
     #[default]
@@ -116,7 +121,7 @@ fn destination(
 impl TerminalView {
     pub(super) fn resume_search(&mut self, cx: &mut Context<Self>) {
         self.search_seed_task.take();
-        if !self.search_open {
+        if self.search_origin.is_none() {
             return;
         }
         // Command ids are local to a grid and can recur after reconnect.
@@ -262,7 +267,7 @@ impl TerminalView {
     }
 
     pub(super) fn next_match(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        if !self.search_open || self.window_state.is_locked() {
+        if self.search_origin.is_none() || self.window_state.is_locked() {
             return;
         }
         match &mut self.search_scope {
@@ -330,27 +335,69 @@ impl TerminalView {
     }
 
     pub(super) fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.finish_search(None, cx);
+    }
+
+    // Closing the bar keeps the result. Escape returns to the original run,
+    // even after reconnect or eviction has shifted its index in the list.
+    pub(super) fn finish_search(
+        &mut self,
+        return_to_origin: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.search_seed_task.take();
-        if !self.search_open {
+        let Some(origin) = self.search_origin.take() else {
             return;
-        }
-        self.search_open = false;
+        };
+        self.flush_motion(cx);
         self.search_scope = Default::default();
-        for run in &self.runs {
-            let _ = run.send(Command::CancelSearch);
+        let mut restore = None;
+        for (index, run) in self.runs.iter().enumerate() {
+            let command = if run.id() == origin.run {
+                restore = return_to_origin.map(|window| (index, window));
+                Command::FinishSearchNavigation {
+                    restore_position: restore.is_some(),
+                }
+            } else {
+                Command::CancelSearch
+            };
+            if let Err(error) = run.send(command) {
+                self.error = Some(rustterm::i18n::Message::from_error(error));
+                cx.emit(PaneEvent::Activity);
+            }
         }
+        if let Some((index, window)) = restore {
+            if index != self.viewed_run {
+                self.choose_run(index, window, cx);
+            }
+            if origin.final_alternate {
+                self.toggle_final_alternate(cx);
+            }
+        }
+        self.poll_wake.notify_one();
         cx.notify();
     }
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_final_alternate {
-            self.toggle_final_alternate(cx);
-        }
-        if !self.search_open {
+        if self.search_origin.is_none() {
+            let Some(session) = self.runs.get(self.viewed_run) else {
+                return;
+            };
+            let origin = Origin {
+                run: session.id(),
+                final_alternate: self.show_final_alternate,
+            };
+            if self.show_final_alternate {
+                self.toggle_final_alternate(cx);
+            }
+            if !self.flush_motion(cx) || !self.send_input(Command::BeginSearchNavigation, false, cx)
+            {
+                return;
+            }
+            self.search_origin = Some(origin);
             self.sync_search(cx);
             self.seed_search(cx);
         }
-        self.search_open = true;
         cx.emit(PaneEvent::Focused(self.index));
         self.search_input
             .update(cx, |input, cx| input.select_all(cx));
@@ -378,7 +425,7 @@ impl TerminalView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if !this.search_open
+                if this.search_origin.is_none()
                     || !this.visible
                     || this.chrome_blocked(cx)
                     || this.generation != generation

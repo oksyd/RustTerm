@@ -6,7 +6,7 @@ use gpui::{
 use rustterm::i18n::messages as i18n_key;
 use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
 use std::{sync::Weak, time::Instant};
-use ui::{ButtonStyle, Icon};
+use ui::Icon;
 
 mod band;
 use band::{Difference, RetainedBand};
@@ -714,6 +714,7 @@ impl RdpView {
             Icon::More,
             i18n_key::RDP_REMOTE_DESKTOP_ACTIONS,
         )
+        .debug_selector(|| "rdp-actions".into())
         .tab_index(0)
         .when(self.menu_trigger() == Some(menu::Page::Actions), |button| {
             button.bg(rgb(ui::colors().selected))
@@ -1006,91 +1007,6 @@ impl RdpView {
         self.image_size = (0, 0);
         self.image_acknowledgement = None;
         self.invalidate_frame_acknowledgements();
-    }
-
-    fn render_connection_state(&self, cx: &mut Context<Self>) -> AnyElement {
-        let detail = match self.state {
-            State::Connecting => i18n_key::RDP_NEGOTIATING_A_SECURE_REMOTE_DESKTOP_CONNECTION,
-            State::WaitingCertificate => i18n_key::RDP_CONFIRM_THE_SERVER_CERTIFICATE_TO_CONTINUE,
-            State::WaitingHostKey => i18n_key::TERMINAL_WAITING_FOR_HOST_CONFIRMATION,
-            State::Connected => i18n_key::RDP_WAITING_FOR_THE_FIRST_DESKTOP_FRAME,
-            State::Disconnected => i18n_key::RDP_THE_REMOTE_DESKTOP_CONNECTION_IS_CLOSED,
-            State::Failed => i18n_key::RDP_THE_REMOTE_DESKTOP_CONNECTION_COULD_NOT_BE_ESTABLISHED,
-        };
-        let content = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(12.))
-            .p(px(20.))
-            .bg(rgb(ui::colors().raised))
-            .rounded(px(4.))
-            .when(!self.images.is_empty(), |d| {
-                d.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(ui::colors().muted))
-                        .child(tr(i18n_key::RDP_PREVIOUS_DESKTOP_READ_ONLY)),
-                )
-            })
-            .cursor(CursorStyle::Arrow)
-            .child(
-                ui::icon(Icon::Desktop)
-                    .size(px(30.))
-                    .text_color(rgb(self.status_color())),
-            )
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(rgb(self.status_color()))
-                    .child(self.status_text()),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(ui::colors().muted))
-                    .child(tr(detail)),
-            )
-            .when_some(self.error.as_ref(), |d, error| {
-                d.child(
-                    div()
-                        .max_w(px(520.))
-                        .text_size(px(12.))
-                        .text_color(rgb(ui::colors().danger))
-                        .child(ui::copyable_error(error.render())),
-                )
-            })
-            .when(!self.is_running(), |d| {
-                d.child(
-                    ui::text_button(
-                        ("rdp-reconnect", self.index),
-                        i18n_key::COMMON_RECONNECT,
-                        ButtonStyle::Primary,
-                    )
-                    .on_click(
-                        cx.listener(|this, _, _, cx| cx.emit(PaneEvent::Reconnect(this.index))),
-                    ),
-                )
-            })
-            .into_any_element();
-        let outer = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top_0()
-            .flex()
-            .justify_center()
-            .p(px(8.));
-        if self.images.is_empty() {
-            outer
-                .h_full()
-                .items_center()
-                .child(content)
-                .into_any_element()
-        } else {
-            outer.child(content).into_any_element()
-        }
     }
 
     fn visible_desktop_bounds(&self, viewport: Bounds<Pixels>) -> Bounds<Pixels> {

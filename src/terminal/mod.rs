@@ -318,6 +318,7 @@ pub struct Terminal {
     selection_kind: Option<SelectionKind>,
     selection_origin: Option<reading::SelectionOrigin>,
     search: Option<reading::SearchState>,
+    search_navigation: reading::SearchNavigation,
     next_query_id: u64,
     highlight_enabled: bool,
     selection_highlight_enabled: bool,
@@ -373,6 +374,7 @@ impl Terminal {
             selection_kind: None,
             selection_origin: None,
             search: None,
+            search_navigation: Default::default(),
             next_query_id: 0,
             highlight_enabled: true,
             selection_highlight_enabled: true,
@@ -450,9 +452,7 @@ impl Terminal {
                     if !self.is_alternate() {
                         self.line_times
                             .written(self.term.grid(), received_at, false);
-                        if self.term.grid().display_offset() > 0 {
-                            self.new_output = true;
-                        }
+                        self.note_output();
                         if !self.term.mode().intersects(TermMode::MOUSE_MODE)
                             && !self.shell.snapshot.at_prompt
                         {
@@ -491,11 +491,8 @@ impl Terminal {
                 && matches!(accepted, b' '..=b'~')
                 && self.gate.string.is_none()
                 && !self.gate.escaped;
-            if !old_alt
-                && self.term.grid().display_offset() > 0
-                && (observation.printed || observation.linefeed || observation.bulk)
-            {
-                self.new_output = true;
+            if !old_alt && (observation.printed || observation.linefeed || observation.bulk) {
+                self.note_output();
             }
             // LF emits the row being left, even when it contains no characters.
             // The destination remains unused until something is written there.

@@ -36,7 +36,7 @@ terminal-close-pane = Close pane
 
 terminal-close-pane-ctrl-shift-w = Close pane · Ctrl+Shift+W
 
-terminal-close-search-escape = Close search · Escape
+terminal-close-search-escape = Close and stay here · Press Esc to return to the starting position
 
 terminal-closing = Closing
 

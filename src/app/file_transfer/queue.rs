@@ -25,6 +25,36 @@ impl TransferRow {
         }
     }
 
+    fn can_retry_with_batch(&self) -> bool {
+        matches!(self.progress.state, SftpTransferState::Failed(_))
+            && !self.cancel_requested
+            && matches!(self.local, LocalTarget::Ready(_))
+    }
+
+    fn cancel(&mut self) {
+        if finished(&self.progress.state) || self.cancel_requested {
+            return;
+        }
+        self.cancel_requested = true;
+        if let Some(transfer) = &self.transfer {
+            transfer.cancel();
+        } else {
+            self.transfer = self.retry.take();
+            self.progress.state = SftpTransferState::Cancelled;
+        }
+    }
+
+    fn requeue(&mut self, resume: bool) {
+        let previous = self.transfer.take();
+        self.retry = if resume { previous } else { None };
+        if self.retry.is_none() {
+            self.progress.bytes_done = 0;
+            self.progress.total_bytes = None;
+        }
+        self.progress.state = SftpTransferState::Queued;
+        self.cancel_requested = false;
+    }
+
     fn listed(&self) -> bool {
         !matches!(
             self.progress.state,
@@ -66,17 +96,6 @@ impl FileTransferView {
         }?;
         Some(row.activity(count, failed))
     }
-
-    pub(in crate::app) fn reveal_transfer(&mut self, id: usize, cx: &mut Context<Self>) {
-        let Some(index) = self.queue.rows.iter().position(|row| row.id == id) else {
-            return;
-        };
-        self.transfer_scroll
-            .scroll_to_item_strict(index, ScrollStrategy::Center);
-        self.revealed_transfer = Some(Highlight::new(Source::Sftp(id), cx, |view| {
-            view.revealed_transfer = None;
-        }));
-    }
 }
 
 #[derive(Default)]
@@ -89,21 +108,54 @@ pub(super) struct TransferQueue {
 }
 
 impl TransferQueue {
-    pub(super) fn enqueue(&mut self, jobs: Vec<TransferJob>, policy: SftpConflictPolicy) {
-        if self.rows.len() + jobs.len() > MAX_TRANSFER_ROWS {
-            self.rows.retain(|row| !finished(&row.progress.state));
+    fn available(&self) -> usize {
+        MAX_TRANSFER_ROWS.saturating_sub(self.rows.iter().filter(|row| row.listed()).count())
+    }
+
+    fn make_room(&mut self, count: usize) {
+        // Reclaim the oldest history entries only. Failed rows own the plan
+        // for a safe resume and must survive until the user resolves them.
+        let mut evict = (self.rows.len() + count).saturating_sub(MAX_TRANSFER_ROWS);
+        if evict == 0 {
+            return;
         }
+        self.rows.retain(|row| {
+            if evict == 0 || row.listed() {
+                return true;
+            }
+            evict -= 1;
+            if Some(row.batch) == self.summary_batch {
+                self.summary_batch = None;
+            }
+            false
+        });
+    }
+
+    pub(super) fn enqueue(&mut self, jobs: Vec<TransferJob>, policy: SftpConflictPolicy) -> bool {
+        if jobs.is_empty() || jobs.len() > self.available() {
+            return false;
+        }
+        self.make_room(jobs.len());
         let batch = self.next_transfer;
         self.summary_batch = Some(batch);
         for job in jobs {
             self.push_transfer(job, batch, policy);
         }
+        true
     }
 
     pub(super) fn active_transfers(&self) -> impl Iterator<Item = &TransferRow> {
         self.rows
             .iter()
             .filter(|row| !finished(&row.progress.state))
+    }
+
+    pub(super) fn pending_directions(&self) -> impl Iterator<Item = Direction> + '_ {
+        self.active_transfers().map(|row| row.direction).chain(
+            self.deferred_downloads
+                .iter()
+                .map(|(_, _, job)| job.direction),
+        )
     }
 
     fn push_transfer(&mut self, job: TransferJob, batch: usize, policy: SftpConflictPolicy) {
@@ -203,22 +255,11 @@ impl TransferQueue {
         if self.deferred_downloads.is_empty() {
             return false;
         }
-        let slots = MAX_TRANSFER_ROWS.saturating_sub(self.active_transfers().count());
-        let count = slots.min(self.deferred_downloads.len());
+        let count = self.available().min(self.deferred_downloads.len());
         if count == 0 {
             return false;
         }
-        if self.rows.len() + count > MAX_TRANSFER_ROWS {
-            self.rows.retain(|row| {
-                if finished(&row.progress.state) {
-                    if Some(row.batch) == self.summary_batch {
-                        self.summary_batch = None;
-                    }
-                    return false;
-                }
-                true
-            });
-        }
+        self.make_room(count);
         for _ in 0..count {
             if let Some((batch, policy, job)) = self.deferred_downloads.pop_front() {
                 self.push_transfer(job, batch, policy);
@@ -237,32 +278,51 @@ impl TransferQueue {
         }) else {
             return false;
         };
-        row.retry = if resume {
-            row.transfer.take()
-        } else {
-            row.transfer = None;
-            None
-        };
-        if !resume {
-            row.progress.bytes_done = 0;
-            row.progress.total_bytes = None;
-        }
-        row.progress.state = SftpTransferState::Queued;
-        row.cancel_requested = false;
+        row.requeue(resume);
         true
+    }
+
+    pub(super) fn failed_jobs(&self) -> impl Iterator<Item = &TransferRow> {
+        self.rows.iter().filter(|row| row.can_retry_with_batch())
+    }
+
+    /// Do not include a job that failed while an overwrite confirmation was open.
+    pub(super) fn retry_failed(&mut self, selected: &[usize]) -> bool {
+        let mut changed = false;
+        for row in &mut self.rows {
+            if row.can_retry_with_batch() && selected.contains(&row.id) {
+                row.requeue(true);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(super) fn dismiss_failed(&mut self, id: usize) -> bool {
+        let Some(index) = self.rows.iter().position(|row| {
+            row.id == id && matches!(row.progress.state, SftpTransferState::Failed(_))
+        }) else {
+            return false;
+        };
+        let row = self.rows.remove(index);
+        if self.summary_batch == Some(row.batch) {
+            self.summary_batch = None;
+        }
+        self.publish_deferred_downloads();
+        true
+    }
+
+    pub(super) fn cancel(&mut self, id: usize) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.cancel();
+            self.publish_deferred_downloads();
+        }
     }
 
     pub(super) fn cancel_all(&mut self) {
         self.deferred_downloads.clear();
         for row in &mut self.rows {
-            if !finished(&row.progress.state) {
-                row.cancel_requested = true;
-                if let Some(transfer) = &row.transfer {
-                    transfer.cancel();
-                } else {
-                    row.progress.state = SftpTransferState::Cancelled;
-                }
-            }
+            row.cancel();
         }
     }
 }
@@ -277,6 +337,271 @@ mod tests {
             local: LocalTarget::Ready(name.into()),
             remote: format!("/packages/{name}"),
             direction: Direction::Upload,
+        }
+    }
+
+    #[test]
+    fn full_queue_rejects_a_batch_atomically_until_a_failure_is_resolved() {
+        let mut queue = TransferQueue::default();
+        let policy = SftpConflictPolicy::Rename;
+        queue.enqueue(
+            (0..MAX_TRANSFER_ROWS)
+                .map(|i| upload(&i.to_string()))
+                .collect(),
+            policy,
+        );
+        queue.poll(None);
+        assert_eq!(queue.active_transfers().count(), 0);
+        queue.enqueue(vec![upload("new")], policy);
+        assert_eq!(queue.rows.len(), MAX_TRANSFER_ROWS);
+        assert!(
+            queue
+                .rows
+                .iter()
+                .all(|row| matches!(row.progress.state, SftpTransferState::Failed(_)))
+        );
+        assert_eq!(queue.summary_batch, Some(0));
+        queue
+            .deferred_downloads
+            .push_back((0, policy, upload("deferred")));
+        assert!(!queue.publish_deferred_downloads());
+        assert_eq!(queue.deferred_downloads.len(), 1);
+        assert!(queue.retry(0, true));
+        queue.rows[0].progress.state = SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+        assert!(queue.publish_deferred_downloads());
+        assert!(queue.deferred_downloads.is_empty());
+        assert_eq!(queue.active_transfers().next().unwrap().name, "deferred");
+        assert_eq!(queue.rows.len(), MAX_TRANSFER_ROWS);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn batch_retry_never_restarts_cancelled_or_completed_jobs_and_requires_overwrite_consent(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            ui::prompt::install(cx);
+            view.queue.enqueue(
+                ["first", "second", "cancelled", "done"].map(upload).into(),
+                SftpConflictPolicy::Rename,
+            );
+            view.queue.rows[1].policy = SftpConflictPolicy::Overwrite;
+            view.queue.rows[2].progress.state = SftpTransferState::Cancelled;
+            view.queue.rows[3].progress.state =
+                SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+            view.queue.poll(None);
+            cx.emit(FileTransferEvent::Updated);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let retry = cx
+            .debug_bounds("retry-failed-transfers")
+            .expect("two failures can be retried together");
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| view.prompts.is_busy()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| !view.prompts.is_busy()
+            && view.queue.active_transfers().count() == 0));
+        cx.simulate_click(retry.center(), Default::default());
+        cx.simulate_keystrokes("right enter");
+        cx.run_until_parked();
+        files.read_with(cx, |view, _| {
+            let rows = &view.queue.rows;
+            assert!(rows[..2].iter().all(|row| row.transfer.is_some()));
+            assert_eq!(rows[1].policy, SftpConflictPolicy::Overwrite);
+            assert!(matches!(
+                rows[2].progress.state,
+                SftpTransferState::Cancelled
+            ));
+            assert!(matches!(
+                rows[3].progress.state,
+                SftpTransferState::Completed(_)
+            ));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_pending_picker_blocks_transfer_clicks_only_until_it_closes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            view.queue
+                .enqueue(vec![upload("pending")], SftpConflictPolicy::Skip);
+            view.reveal_transfer(0, cx);
+        });
+        cx.run_until_parked();
+        let cancel = cx.debug_bounds("cancel-transfer-0").unwrap().center();
+        let picker = files.read_with(cx, |view, _| view.prompts.acquire().unwrap());
+        cx.simulate_click(cancel, Default::default());
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| matches!(
+            view.queue.rows[0].progress.state,
+            SftpTransferState::Queued
+        )));
+        drop(picker);
+        cx.simulate_click(cancel, Default::default());
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| matches!(
+            view.queue.rows[0].progress.state,
+            SftpTransferState::Cancelled
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_single_overwrite_restart_requires_consent_even_if_the_policy_was_changed(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            ui::prompt::install(cx);
+            view.queue
+                .enqueue(vec![upload("previous")], SftpConflictPolicy::Overwrite);
+            view.queue.poll(None);
+            view.conflict_policy = SftpConflictPolicy::Skip;
+            view.reveal_transfer(0, cx);
+        });
+        cx.run_until_parked();
+        let action = cx.debug_bounds("restart-transfer-0").unwrap();
+        cx.simulate_click(action.center(), Default::default());
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| view.prompts.is_busy()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        files.read_with(cx, |view, _| {
+            assert!(!view.prompts.is_busy());
+            assert_eq!(view.queue.failed_jobs().count(), 1);
+            assert!(view.queue.rows[0].transfer.is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn saturated_queue_retains_unnamed_downloads_in_close_warnings_and_accepts_new_work_after_dismissal(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            let policy = SftpConflictPolicy::Rename;
+            let queue = &mut view.queue;
+            queue.enqueue(
+                (0..MAX_TRANSFER_ROWS)
+                    .map(|n| upload(&n.to_string()))
+                    .collect(),
+                policy,
+            );
+            queue.poll(None);
+            let mut waiting = upload("reserved");
+            waiting.direction = Direction::Download;
+            waiting.local = LocalTarget::NeedsName {
+                directory: dir.path().into(),
+                is_dir: false,
+            };
+            queue.deferred_downloads.push_back((0, policy, waiting));
+            view.enqueue(vec![upload("new")], policy, cx);
+            assert!(view.error.is_some());
+            let mut warnings = Vec::new();
+            view.append_close_warnings(&mut warnings);
+            assert!(warnings.contains(&i18n_key::WORKSPACE_CLOSE_DOWNLOADS));
+            assert!(view.queue.dismiss_failed(0));
+            assert_eq!(
+                view.queue.active_transfers().next().unwrap().name,
+                "reserved"
+            );
+            assert!(!view.queue.enqueue(vec![upload("new")], policy));
+            assert!(view.queue.dismiss_failed(1));
+            view.enqueue(vec![upload("new")], policy, cx);
+            assert!(view.error.is_none());
+            assert_eq!(view.queue.failed_jobs().count(), MAX_TRANSFER_ROWS - 2);
+            assert_eq!(view.queue.rows.last().unwrap().name, "new");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn revealing_a_failed_job_uses_its_section_and_dismisses_only_its_record(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            view.queue.enqueue(
+                [
+                    "queued",
+                    "server-production-weekly-archive.tar.gz",
+                    "history",
+                ]
+                .map(upload)
+                .into(),
+                SftpConflictPolicy::Skip,
+            );
+            view.queue.rows[1].progress.state =
+                SftpTransferState::Failed("unavailable remote path ".repeat(10));
+            view.queue.rows[2].progress.state =
+                SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+            view.reveal_transfer(1, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let row = cx.debug_bounds("revealed-file-transfer-1").unwrap();
+        let name = cx.debug_bounds("transfer-name-1").unwrap();
+        let remove = cx.debug_bounds("dismiss-failed-transfer-1").unwrap();
+        assert!(
+            name.size.width >= px(100.),
+            "truncated filename {name:?} in {row:?}"
+        );
+        assert!(row.right() >= remove.right());
+        cx.simulate_click(remove.center(), Default::default());
+        cx.run_until_parked();
+        files.read_with(cx, |view, _| {
+            assert_eq!(
+                view.queue.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+                [0, 2]
+            );
+            assert_eq!(view.queue.active_transfers().count(), 1);
+            assert_eq!(view.transfer_activity().unwrap().failed, 0);
+        });
+    }
+
+    #[test]
+    fn queue_pressure_keeps_failed_jobs_retryable_including_deferred_children() {
+        for deferred in [false, true] {
+            let mut queue = TransferQueue::default();
+            let policy = SftpConflictPolicy::Rename;
+            queue.enqueue(
+                (0..MAX_TRANSFER_ROWS)
+                    .map(|i| upload(&i.to_string()))
+                    .collect(),
+                policy,
+            );
+            queue.rows[0].progress.state = SftpTransferState::Failed("interrupted".into());
+            queue.rows[1].progress.state =
+                SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+            if deferred {
+                queue
+                    .deferred_downloads
+                    .push_back((0, policy, upload("next")));
+                assert!(queue.publish_deferred_downloads());
+            } else {
+                queue.enqueue(vec![upload("next")], policy);
+            }
+            assert!(queue.retry(0, true), "lost failed job while making space");
+            assert_eq!(queue.active_transfers().count(), MAX_TRANSFER_ROWS);
+            assert!(queue.rows.len() <= MAX_TRANSFER_ROWS);
         }
     }
 
@@ -388,6 +713,47 @@ mod tests {
             let failures = rustterm::trf!(i18n_key::SFTP_FAILED_TRANSFER_COUNT, count = 2);
             assert_eq!(summary.detail, format!("↑ c · {failures}"));
         });
+    }
+
+    #[test]
+    fn batch_retry_only_picks_the_failures_seen_by_the_user_and_preserves_their_policy() {
+        let mut queue = TransferQueue::default();
+        queue.enqueue(
+            ["one", "two", "later", "cancelled", "naming"]
+                .map(upload)
+                .into(),
+            SftpConflictPolicy::Skip,
+        );
+        queue.rows[0].policy = SftpConflictPolicy::Rename;
+        queue.rows[1].policy = SftpConflictPolicy::Overwrite;
+        queue.rows[3].progress.state = SftpTransferState::Cancelled;
+        queue.rows[4].local = LocalTarget::NeedsName {
+            directory: "out".into(),
+            is_dir: false,
+        };
+        queue.poll(None);
+        queue.rows[2].progress.state = SftpTransferState::Running;
+        let failed = queue.failed_jobs().map(|row| row.id).collect::<Vec<_>>();
+        assert_eq!(failed, [0, 1]);
+        queue.rows[2].progress.state = SftpTransferState::Failed("later".into());
+        assert!(queue.retry_failed(&failed));
+        assert!(!queue.retry_failed(&failed));
+        assert_eq!(queue.rows[0].policy, SftpConflictPolicy::Rename);
+        assert_eq!(queue.rows[1].policy, SftpConflictPolicy::Overwrite);
+        assert_eq!(queue.rows[1].remote, "/packages/two");
+        assert!(matches!(
+            queue.rows[2].progress.state,
+            SftpTransferState::Failed(_)
+        ));
+        assert!(matches!(
+            queue.rows[3].progress.state,
+            SftpTransferState::Cancelled
+        ));
+        assert!(queue.rows[4].waiting_for_name());
+        assert!(!queue.dismiss_failed(0));
+        assert!(queue.dismiss_failed(2));
+        assert!(!queue.dismiss_failed(2));
+        assert_eq!(queue.active_transfers().count(), 3);
     }
 
     #[test]

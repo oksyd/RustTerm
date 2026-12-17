@@ -236,26 +236,24 @@ impl Workspace {
     }
 
     pub(super) fn invalidate_connection_results(&mut self) {
-        self.main_ui.palette.invalidate_connections();
+        self.primary.ui.palette.invalidate_connections();
         for host in self.detached.values_mut() {
             host.ui.palette.invalidate_connections();
         }
     }
 
     pub(super) fn ui_for(&self, window: &Window) -> &WindowUi {
-        self.ui_for_id(window.window_handle().window_id())
+        &self.host(window).ui
     }
 
     pub(super) fn ui_for_id(&self, id: gpui::WindowId) -> &WindowUi {
         self.detached
             .get(&id)
-            .map_or(&self.main_ui, |host| &host.ui)
+            .map_or(&self.primary.ui, |host| &host.ui)
     }
 
     pub(super) fn ui_for_mut(&mut self, window: &Window) -> &mut WindowUi {
-        self.detached
-            .get_mut(&window.window_handle().window_id())
-            .map_or(&mut self.main_ui, |host| &mut host.ui)
+        &mut self.host_mut(window).ui
     }
 
     pub(super) fn remember_popup_focus(&mut self, window: &Window, cx: &App) {

@@ -31,7 +31,7 @@ fn showing_and_dismissing_a_global_error_never_resizes_the_session(app: &mut Tes
     let (_directory, workspace, cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(760.), px(520.)));
     cx.run_until_parked();
-    let size = workspace.read_with(cx, |ws, _| ws.main_ui.area);
+    let size = workspace.read_with(cx, |ws, _| ws.primary.ui.area);
     let text = "Configuration save failed\n".repeat(10);
     workspace.update_in(cx, |ws, _, cx| {
         ws.notices.report(
@@ -41,13 +41,13 @@ fn showing_and_dismissing_a_global_error_never_resizes_the_session(app: &mut Tes
         cx.notify();
     });
     cx.run_until_parked();
-    assert_eq!(workspace.read_with(cx, |ws, _| ws.main_ui.area), size);
+    assert_eq!(workspace.read_with(cx, |ws, _| ws.primary.ui.area), size);
     let close = cx.debug_bounds("dismiss-workspace-error").unwrap();
     cx.simulate_click(close.center(), Modifiers::default());
     cx.run_until_parked();
     workspace.read_with(cx, |ws, _| {
         assert!(ws.notices.latest().is_none());
-        assert_eq!(ws.main_ui.area, size);
+        assert_eq!(ws.primary.ui.area, size);
     });
 }
 
@@ -86,7 +86,7 @@ fn a_late_lock_password_failure_does_not_reach_a_reopened_dialog(app: &mut TestA
             window,
             cx,
         );
-        assert!(ws.main_ui.dialog.error.is_none());
+        assert!(ws.primary.ui.dialog.error.is_none());
     });
 }
 
@@ -96,11 +96,11 @@ fn successful_save_only_clears_its_own_errors(app: &mut TestAppContext) {
     workspace.update_in(cx, |ws, _, _| {
         let failure = rustterm::i18n::Message::from_error("write failed");
         ws.last_save_error = Some(failure.clone());
-        ws.main_ui.dialog.error = Some(failure);
+        ws.primary.ui.dialog.error = Some(failure);
         ws.notices
             .report(NoticeSource::Workspace, i18n_key::UPDATES_BUSY_EXIT.into());
         ws.clear_save_failure();
-        assert!(ws.main_ui.dialog.error.is_none());
+        assert!(ws.primary.ui.dialog.error.is_none());
         assert_eq!(
             ws.notices.latest().cloned(),
             Some(i18n_key::UPDATES_BUSY_EXIT.into())
@@ -127,7 +127,7 @@ fn closing_a_pending_repository_draft_does_not_silently_discard_or_connect(
     let repository = workspace.update_in(cx, |ws, window, cx| {
         ws.config.app_lock.password_hash = Some("configured".into());
         ws.open_settings(SettingsSection::Sync, window, cx);
-        let repository = ws.main_ui.dialog.inputs(cx)[0].clone();
+        let repository = ws.primary.ui.dialog.inputs(cx)[0].clone();
         repository.update(cx, |field, cx| {
             field.set_value("git@example.invalid:personal.git", cx)
         });
@@ -153,7 +153,7 @@ fn closing_a_pending_repository_draft_does_not_silently_discard_or_connect(
     cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_DISCARD_CHANGES));
     cx.run_until_parked();
     cx.update(|_, cx| {
-        assert!(workspace.read(cx).main_ui.dialog.modal.is_none());
+        assert!(workspace.read(cx).primary.ui.dialog.modal.is_none());
         assert!(workspace.read(cx).git_sync.session.is_none());
     });
 }
@@ -171,14 +171,14 @@ fn an_incorrect_current_password_returns_to_its_input(app: &mut TestAppContext) 
     cx.simulate_click(toggle.center(), Default::default());
     cx.simulate_input("wrong password");
     let current = workspace.update_in(cx, |ws, window, cx| {
-        let input = ws.main_ui.dialog.inputs(cx)[0].clone();
+        let input = ws.primary.ui.dialog.inputs(cx)[0].clone();
         ws.save_modal(window, cx);
         input
     });
     cx.run_until_parked();
     cx.update(|window, cx| {
         assert!(workspace.read(cx).config.app_lock.password_hash.is_some());
-        assert!(workspace.read(cx).main_ui.dialog.error.is_none());
+        assert!(workspace.read(cx).primary.ui.dialog.error.is_none());
         assert!(current.read(cx).focus_handle().is_focused(window));
         assert_eq!(
             current.read(cx).validation_message(),
@@ -200,7 +200,7 @@ fn sync_rejects_a_wrong_device_password_in_place_and_keeps_the_repository(
             Some(rustterm::app_lock::create("example password").unwrap());
         ws.paths.save_config(&ws.config).unwrap();
         ws.open_settings(SettingsSection::Sync, window, cx);
-        let inputs = ws.main_ui.dialog.inputs(cx);
+        let inputs = ws.primary.ui.dialog.inputs(cx);
         (inputs[0].clone(), inputs[1].clone())
     });
     let input = cx.debug_bounds("sync-address-input").unwrap();
@@ -218,7 +218,7 @@ fn sync_rejects_a_wrong_device_password_in_place_and_keeps_the_repository(
         assert!(!ws.git_sync.busy);
         assert!(ws.git_sync.session.is_none());
         assert_eq!(repository.read(cx).value(), address);
-        assert!(ws.main_ui.dialog.error.is_none());
+        assert!(ws.primary.ui.dialog.error.is_none());
         assert!(password.read(cx).value().is_empty());
         assert_eq!(
             password.read(cx).validation_message(),
@@ -241,7 +241,7 @@ fn setting_up_a_lock_from_sync_returns_to_an_empty_repository_form(app: &mut Tes
     cx.simulate_click(setup.center(), Modifiers::default());
     cx.simulate_input("example password");
     let confirm = workspace.update_in(cx, |ws, window, cx| {
-        let inputs = ws.main_ui.dialog.inputs(cx);
+        let inputs = ws.primary.ui.dialog.inputs(cx);
         assert_eq!(inputs[0].read(cx).value(), "example password");
         ws.save_modal(window, cx);
         inputs[1].clone()
@@ -261,9 +261,9 @@ fn setting_up_a_lock_from_sync_returns_to_an_empty_repository_form(app: &mut Tes
         assert!(ws.config.app_lock.password_hash.is_some());
         assert!(!ws.modal_dirty(cx));
         assert!(
-            matches!(&ws.main_ui.dialog.modal, Some(Modal::Settings(form)) if form.read(cx).git_sync_selected())
+            matches!(&ws.primary.ui.dialog.modal, Some(Modal::Settings(form)) if form.read(cx).git_sync_selected())
         );
-        let inputs = ws.main_ui.dialog.inputs(cx);
+        let inputs = ws.primary.ui.dialog.inputs(cx);
         assert_eq!(inputs.len(), 2);
         assert!(inputs.iter().all(|field| field.read(cx).value().is_empty()));
         assert!(ws.git_sync.session.is_none());
@@ -290,7 +290,7 @@ fn saving_preferences_from_sync_returns_to_the_sync_page(app: &mut TestAppContex
         assert!(!ws.config.settings.restore_workspace);
         assert!(!ws.modal_dirty(cx));
         assert!(
-            matches!(&ws.main_ui.dialog.modal, Some(Modal::Settings(form)) if form.read(cx).git_sync_selected())
+            matches!(&ws.primary.ui.dialog.modal, Some(Modal::Settings(form)) if form.read(cx).git_sync_selected())
         );
         assert!(ws.git_sync.session.is_none());
     });
@@ -330,7 +330,7 @@ fn connection_footer_distinguishes_renaming_from_changes_to_a_live_desktop(
     });
     assert!(cx.debug_bounds("profile-unsaved").is_none());
     assert!(cx.debug_bounds("profile-next-connection").is_none());
-    let inputs = workspace.read_with(cx, |ws, cx| ws.main_ui.dialog.inputs(cx));
+    let inputs = workspace.read_with(cx, |ws, cx| ws.primary.ui.dialog.inputs(cx));
     let update = |input: &gpui::Entity<crate::app::text_input::TextInput>,
                   text: &str,
                   cx: &mut VisualTestContext| {
@@ -359,7 +359,7 @@ fn settings_footer_tracks_edits_and_keeps_save_retries_available(app: &mut TestA
     let close = cx.debug_bounds("settings-cancel").unwrap();
     assert!(dialog.right() - close.right() < px(30.));
     let original = cx.update(|_, cx| {
-        workspace.read(cx).main_ui.dialog.inputs(cx)[0]
+        workspace.read(cx).primary.ui.dialog.inputs(cx)[0]
             .read(cx)
             .value()
             .to_owned()
@@ -388,7 +388,7 @@ fn saving_from_another_page_reveals_and_focuses_the_invalid_setting(app: &mut Te
     let budget = workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.open_settings(SettingsSection::Terminal, window, cx);
-        let budget = ws.main_ui.dialog.inputs(cx).last().unwrap().clone();
+        let budget = ws.primary.ui.dialog.inputs(cx).last().unwrap().clone();
         budget.update(cx, |input, cx| input.set_value("1", cx));
         ws.open_settings(SettingsSection::Updates, window, cx);
         budget
@@ -398,7 +398,7 @@ fn saving_from_another_page_reveals_and_focuses_the_invalid_setting(app: &mut Te
     assert!(cx.debug_bounds("modal-error").is_none());
     let error = cx.debug_bounds("input-validation-error").unwrap();
     let previous_height = cx.update(|window, cx| {
-        let Some(Modal::Settings(form)) = &workspace.read(cx).main_ui.dialog.modal else {
+        let Some(Modal::Settings(form)) = &workspace.read(cx).primary.ui.dialog.modal else {
             panic!("the settings draft must remain open");
         };
         let scroll = form.read(cx).scroll_handle();
@@ -411,7 +411,7 @@ fn saving_from_another_page_reveals_and_focuses_the_invalid_setting(app: &mut Te
     cx.simulate_input("512");
     cx.run_until_parked();
     cx.update(|_, cx| {
-        let Some(Modal::Settings(form)) = &workspace.read(cx).main_ui.dialog.modal else {
+        let Some(Modal::Settings(form)) = &workspace.read(cx).primary.ui.dialog.modal else {
             panic!("correcting the budget must not close settings");
         };
         assert_eq!(budget.read(cx).value(), "512");
@@ -466,7 +466,7 @@ fn settings_drag_stays_in_the_window_and_resets_on_reopen(app: &mut TestAppConte
     assert!(small.contains(&cancel.center()));
     cx.update(|_, cx| assert!(!workspace.read(cx).modal_dirty(cx)));
     cx.simulate_click(cancel.center(), modifiers);
-    cx.update(|_, cx| assert!(workspace.read(cx).main_ui.dialog.modal.is_none()));
+    cx.update(|_, cx| assert!(workspace.read(cx).primary.ui.dialog.modal.is_none()));
     cx.simulate_resize(viewport);
     open(cx);
     assert_eq!(cx.debug_bounds("settings-dialog"), Some(original));
@@ -547,7 +547,7 @@ fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut Test
     assert_eq!(cx.debug_bounds("remember-secret-label"), Some(label));
     cx.update(|_, cx| {
         assert!(matches!(
-            &workspace.read(cx).main_ui.dialog.modal,
+            &workspace.read(cx).primary.ui.dialog.modal,
             Some(Modal::Auth { remember: true, .. })
         ))
     });
@@ -557,7 +557,7 @@ fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut Test
     });
     cx.update(|_, cx| {
         assert!(matches!(
-            &workspace.read(cx).main_ui.dialog.modal,
+            &workspace.read(cx).primary.ui.dialog.modal,
             Some(Modal::Auth {
                 remember: false,
                 ..
@@ -567,7 +567,7 @@ fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut Test
     cx.simulate_resize(size(px(360.), px(190.)));
     let body = cx.debug_bounds("connection-auth-body").unwrap();
     let submit = cx.debug_bounds("connection-auth-submit").unwrap();
-    let scroll = cx.update(|_, cx| workspace.read(cx).main_ui.dialog.scroll.clone());
+    let scroll = cx.update(|_, cx| workspace.read(cx).primary.ui.dialog.scroll.clone());
     assert!(scroll.max_offset().height > px(0.));
     cx.simulate_event(gpui::ScrollWheelEvent {
         position: body.center(),

@@ -32,7 +32,7 @@ terminal-close-pane = 关闭分屏
 
 terminal-close-pane-ctrl-shift-w = 关闭分屏 · Ctrl+Shift+W
 
-terminal-close-search-escape = 关闭搜索 · Escape
+terminal-close-search-escape = 关闭并停留在此处 · 按 Esc 返回搜索前的位置
 
 terminal-closing = 正在关闭
 

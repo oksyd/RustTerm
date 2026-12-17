@@ -9,13 +9,9 @@ impl Workspace {
         positions: &HashMap<usize, usize>,
         panes: Vec<PanePosition>,
     ) -> WorkspaceSnapshot {
-        let main = (&self.tabs, self.active, &self.main_ui);
-        let others = self
-            .detached
-            .values()
-            .map(|host| (&host.tabs, host.active, &host.ui));
         let mut windows = Vec::new();
-        for (index, (tabs, active, ui)) in std::iter::once(main).chain(others).enumerate() {
+        for (index, host) in self.hosts().enumerate() {
+            let (tabs, active, ui) = (&host.tabs, host.active, &host.ui);
             let mut window = SavedWindow {
                 placement: ui.placement.clone(),
                 panels: Some(ui.panels),
@@ -38,21 +34,17 @@ impl Workspace {
             }
             if index == 0 || !window.tabs.is_empty() {
                 window.active = window.active.min(window.tabs.len().saturating_sub(1));
+                window.collapsed_ssh_tab_groups = host
+                    .collapsed_tab_groups
+                    .iter()
+                    .copied()
+                    .filter(|profile| window.contains_profile(*profile, &panes))
+                    .collect();
+                window.collapsed_ssh_tab_groups.sort_unstable();
                 windows.push(window);
             }
         }
-        let mut collapsed_ssh_tab_groups: Vec<_> = self
-            .collapsed_tab_groups
-            .iter()
-            .copied()
-            .filter(|profile| panes.iter().any(|pane| pane.profile == *profile))
-            .collect();
-        collapsed_ssh_tab_groups.sort_unstable();
-        WorkspaceSnapshot {
-            windows,
-            panes,
-            collapsed_ssh_tab_groups,
-        }
+        WorkspaceSnapshot { windows, panes }
     }
 
     pub(super) fn restore_layout(
@@ -64,34 +56,28 @@ impl Workspace {
     ) {
         let mut main = Vec::new();
         let mut active = 0;
-        for (index, group) in snapshot.windows.into_iter().enumerate() {
-            let (mut tabs, selected) = self.rebuild_tabs(group.tabs, group.active, mapping);
+        for (index, mut saved) in snapshot.windows.into_iter().enumerate() {
+            let (mut tabs, selected) =
+                self.rebuild_tabs(std::mem::take(&mut saved.tabs), saved.active, mapping);
             if index == 0 {
                 main = tabs;
                 active = selected;
-            } else if let Err(error) = self.restore_tab_window(
-                &mut tabs,
-                selected,
-                group.placement,
-                group.panels,
-                window,
-                cx,
-            ) {
+                self.primary.collapsed_tab_groups =
+                    saved.collapsed_ssh_tab_groups.into_iter().collect();
+            } else if let Err(error) =
+                self.restore_tab_window(&mut tabs, selected, saved, window, cx)
+            {
                 main.append(&mut tabs);
                 self.notices
                     .report(NoticeSource::Workspace, Message::from_error(error));
             }
         }
-        self.tabs = main;
-        self.tab_history
-            .sync_open(self.tabs.iter().map(|tab| tab.id));
-        self.active = active;
-        self.focused = self.tabs.get(active).map_or(0, |tab| tab.focused);
-        self.collapsed_tab_groups = snapshot.collapsed_ssh_tab_groups.into_iter().collect();
+        self.primary.tabs = main;
+        self.primary
+            .history
+            .sync_open(self.primary.tabs.iter().map(|tab| tab.id));
+        self.primary.active = active;
         self.set_active(active, window, cx);
-        if self.tabs.is_empty() {
-            self.sync_visibility(cx);
-        }
         self.schedule_workspace_persistence(cx);
         cx.notify();
     }

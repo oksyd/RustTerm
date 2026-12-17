@@ -634,6 +634,14 @@ fn command_effect(
             terminal.start_search(query, case_sensitive);
             None
         }
+        ActorCommand::User(Command::BeginSearchNavigation) => {
+            terminal.begin_search_navigation();
+            None
+        }
+        ActorCommand::User(Command::FinishSearchNavigation { restore_position }) => {
+            terminal.finish_search_navigation(restore_position);
+            None
+        }
         ActorCommand::User(Command::CancelSearch) => {
             terminal.cancel_search();
             None

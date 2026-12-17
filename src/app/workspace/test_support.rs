@@ -22,6 +22,17 @@ pub(in crate::app) fn open_files(
     (server, files)
 }
 
+// GPUI dispatches keystrokes and modifier changes separately.
+pub(super) fn press_ctrl_tab(cx: &mut VisualTestContext) {
+    cx.simulate_modifiers_change(gpui::Modifiers {
+        control: true,
+        ..Default::default()
+    });
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_modifiers_change(Default::default());
+    cx.run_until_parked();
+}
+
 pub(in crate::app) fn workspace(
     app: &mut TestAppContext,
     config: AppConfig,

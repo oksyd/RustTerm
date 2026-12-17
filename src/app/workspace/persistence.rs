@@ -12,9 +12,9 @@ impl Workspace {
         self.save_failed = false;
         self.notices.resolve(NoticeSource::Save);
         if let Some(previous) = self.last_save_error.take()
-            && self.main_ui.dialog.error.as_ref() == Some(&previous)
+            && self.primary.ui.dialog.error.as_ref() == Some(&previous)
         {
-            self.main_ui.dialog.error = None;
+            self.primary.ui.dialog.error = None;
         }
     }
 

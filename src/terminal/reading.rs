@@ -463,7 +463,59 @@ impl SearchState {
     }
 }
 
+#[derive(Default)]
+pub(super) enum SearchNavigation {
+    #[default]
+    Closed,
+    Searching(SearchPosition),
+    Restoring(SearchPosition),
+}
+
+/// The row identity survives output that changes its distance from the bottom.
+#[derive(Clone, Copy)]
+pub(super) struct SearchPosition {
+    pub(super) row: Option<u64>,
+    fraction: f64,
+    evicted: bool,
+    new_output: bool,
+}
+
 impl Terminal {
+    pub(super) fn note_output(&mut self) {
+        if self.term.grid().display_offset() > 0 {
+            self.new_output = true;
+        }
+        if let SearchNavigation::Searching(position) | SearchNavigation::Restoring(position) =
+            &mut self.search_navigation
+        {
+            position.new_output |= position.row.is_some();
+        }
+    }
+
+    pub(crate) fn begin_search_navigation(&mut self) {
+        let position = match self.search_navigation {
+            SearchNavigation::Restoring(position) => position,
+            _ => SearchPosition {
+                row: self.viewport_anchor,
+                fraction: self.scroll_fraction,
+                evicted: self.viewport_evicted,
+                new_output: self.new_output,
+            },
+        };
+        self.search_navigation = SearchNavigation::Searching(position);
+    }
+
+    pub(crate) fn finish_search_navigation(&mut self, restore_position: bool) {
+        self.cancel_search();
+        if let SearchNavigation::Searching(position) = self.search_navigation {
+            self.search_navigation = SearchNavigation::Closed;
+            if restore_position {
+                self.search_navigation = SearchNavigation::Restoring(position);
+                self.restore_viewport();
+            }
+        }
+    }
+
     pub(super) fn anchor_viewport(&mut self) {
         if self.is_alternate() {
             return;
@@ -483,6 +535,19 @@ impl Terminal {
     pub(super) fn restore_viewport(&mut self) {
         if self.is_alternate() {
             return;
+        }
+        // The primary grid is inaccessible while a full-screen program owns
+        // the alternate grid. Apply a pending return on the first main frame.
+        if let SearchNavigation::Restoring(position) = self.search_navigation {
+            self.search_navigation = SearchNavigation::Closed;
+            if position.row.is_none() {
+                self.scroll_to_bottom();
+                return;
+            }
+            self.viewport_anchor = position.row;
+            self.scroll_fraction = position.fraction;
+            self.viewport_evicted = position.evicted;
+            self.new_output = position.new_output;
         }
         let Some(id) = self.viewport_anchor else {
             self.anchor_viewport();

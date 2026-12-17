@@ -46,21 +46,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.lock_screen.locked
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || self.modal_in(window).is_some()
+            || !self.host(window).contains(notice.pane)
             || !self.command_notices.contains(&notice)
         {
             return;
         }
         self.in_pane_window(notice.pane, window, cx, move |ws, window, cx| {
-            if !ws.command_notices.contains(&notice) {
+            if !ws.command_notices.contains(&notice) || ws.input_composing(window, cx) {
                 return;
             }
-            ws.acknowledge_command(notice.pane);
-            if ws.window_dock(window).overlay {
-                ws.close_utility_panel(window, cx);
-            }
-            ws.focus_pane(notice.pane, window, cx);
+            ws.reveal_session(notice.pane, window, cx);
             if let Some(Pane::Terminal(view)) = ws.panes.get(&notice.pane) {
                 view.update(cx, |view, cx| {
                     view.reveal_completed_command(notice.run, notice.command, window, cx);
@@ -73,9 +70,15 @@ impl Workspace {
     pub(super) fn render_command_notice(
         &self,
         width: f32,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let notice = *self.command_notices.last()?;
+        let host = self.host(window);
+        let notice = *self
+            .command_notices
+            .iter()
+            .rev()
+            .find(|notice| host.contains(notice.pane))?;
         let name = self.pane_display_name(notice.pane)?;
         let label = rustterm::trf!(
             key::TERMINAL_COMMAND_FINISHED_NAME_SECONDS_S_EXIT_STATUS,
@@ -127,9 +130,13 @@ impl Workspace {
                     )
                     .size(px(24.))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.command_notices.retain(|item| *item != notice);
-                        this.restore_focus(window, cx);
-                        cx.notify();
+                        if this.host(window).contains(notice.pane)
+                            && this.command_notices.contains(&notice)
+                        {
+                            this.acknowledge_command(notice.pane);
+                            this.restore_focus(window, cx);
+                            cx.notify();
+                        }
                     })),
                 )
                 .into_any_element(),
@@ -145,11 +152,53 @@ mod tests {
     use rustterm::config::{LocalConfig, Profile};
 
     #[gpui::test]
+    fn command_completion_only_appears_in_its_current_window(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (handle, pane) = owner.update_in(cx, |ws, window, cx| {
+            let pane = ws.primary.focused();
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            (ws.pane_window(pane).unwrap(), pane)
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        let notice = CommandCompletion {
+            pane,
+            run: rustterm::config::Uuid::new_v4(),
+            command: 1,
+            seconds: 12,
+            exit_status: Some(0),
+        };
+        owner.update_in(&mut other, |ws, window, cx| {
+            ws.open_profile(
+                Profile::local("next", LocalConfig::default()),
+                None,
+                window,
+                cx,
+            );
+            ws.pane_event(&PaneEvent::CommandFinished(notice), window, cx);
+        });
+        other.run_until_parked();
+        let show = other.debug_bounds("view-completed-command").unwrap();
+        assert!(
+            cx.debug_bounds("view-completed-command").is_none(),
+            "notification escaped its window"
+        );
+        owner.update_in(cx, |ws, window, cx| ws.view_command(notice, window, cx));
+        other.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.command_notices.contains(&notice)));
+        other.simulate_click(show.center(), Default::default());
+        other.run_until_parked();
+        owner.update_in(&mut other, |ws, window, _| {
+            assert_eq!(ws.window_focus(window), pane);
+            assert!(ws.command_notices.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn command_notice_stays_in_statusbar_and_opens_its_own_session(app: &mut gpui::TestAppContext) {
         let (_dir, owner, cx) = workspace(app, Default::default());
         cx.simulate_resize(gpui::size(px(840.), px(550.)));
         let id = owner.update_in(cx, |ws, window, cx| {
-            let id = ws.focused;
+            let id = ws.primary.focused();
             ws.open_profile(
                 Profile::local(
                     "second",
@@ -166,7 +215,7 @@ mod tests {
         });
         cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
-            assert_ne!(ws.focused, id);
+            assert_ne!(ws.primary.focused(), id);
             let profile = Profile::ssh(
                 "development workspace with a very long connection name",
                 Default::default(),
@@ -209,7 +258,7 @@ mod tests {
         assert!(button.right() <= cx.debug_bounds("panel-buttons").unwrap().left());
         cx.simulate_click(button.center(), Default::default());
         cx.run_until_parked();
-        assert_eq!(owner.read_with(cx, |ws, _| ws.focused), id);
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), id);
         assert!(owner.read_with(cx, |ws, _| ws.command_notices.is_empty()));
         assert!(
             cx.debug_bounds("focused-pane-status").unwrap().right()

@@ -55,7 +55,7 @@ impl TerminalView {
         let scrollbar_terminal = cx.entity().downgrade();
         let scrollbar_metrics = scrollbar_terminal.clone();
         let markers = self.snapshot.as_ref().filter(|snapshot| {
-            self.search_open
+            self.search_origin.is_some()
                 && !self.show_final_alternate
                 && !snapshot.search_markers.rows.is_empty()
                 && snapshot.search.scope == self.search_scope.local()
@@ -162,7 +162,8 @@ impl TerminalView {
     pub fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let focused = self.focus.is_focused(window)
             || self.menu_focus.is_focused(window)
-            || (self.search_open && self.search_input.read(cx).focus_handle().is_focused(window));
+            || (self.search_origin.is_some()
+                && self.search_input.read(cx).focus_handle().is_focused(window));
         let pane_index = self.index;
         let header_entity = cx.entity();
         let address = if self.kind != TerminalKind::Local {
@@ -537,7 +538,7 @@ impl Render for TerminalView {
             })
             .children(self.recovery_banner(cx))
             .children(self.render_transfer(cx))
-            .when(self.search_open, |d| {
+            .when(self.search_origin.is_some(), |d| {
                 // Window resize precedes pane measurement. Respect both constraints
                 // so the search input stays usable during a resize or split.
                 let viewport = window.viewport_size().width;
@@ -630,6 +631,7 @@ impl Render for TerminalView {
                         )
                         .child(
                             pane_button("search-close", pane_index, Icon::Close)
+                                .debug_selector(|| "terminal-search-close".into())
                                 .tab_index(0)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_search(cx);

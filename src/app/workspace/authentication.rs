@@ -16,7 +16,7 @@ impl Authentication {
         let subscription = Workspace::subscribe_hosted(
             move |ws| match pane {
                 Some(id) => ws.pane_window(id),
-                None => Some(ws.main_window),
+                None => Some(ws.primary.state.handle),
             },
             &prompt,
             cx,
@@ -54,7 +54,7 @@ impl Workspace {
         id: usize,
         cx: &mut Context<Self>,
     ) -> ChallengeSender {
-        let binding = Authentication::new(Some(id), self.window_state.prompts.clone(), cx);
+        let binding = Authentication::new(Some(id), self.primary.state.prompts.clone(), cx);
         let sender = binding.prompt.read(cx).sender();
         self.session_auth.insert(id, binding);
         sender
@@ -66,7 +66,7 @@ impl Workspace {
         cx: &App,
     ) -> Option<&Entity<AuthPrompt>> {
         self.probe_authentication(cx)
-            .filter(|_| window.window_handle() == self.main_window)
+            .filter(|_| window.window_handle() == self.primary.state.handle)
             .or_else(|| self.session_authentication(window, cx))
     }
 

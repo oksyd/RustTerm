@@ -119,7 +119,7 @@ impl Workspace {
                     || this.closing
                     || this.modal_in(window).is_some()
                     || this.ui_for(window).palette.is_open()
-                    || this.window_state.prompts.is_busy()
+                    || this.host_state(window).prompts.is_busy()
                     || this.input_composing(window, cx)
                 {
                     return;
@@ -212,7 +212,7 @@ impl Workspace {
                 && !self.lock_screen.locked
                 && self.modal_in(window).is_none()
                 && !self.ui_for(window).palette.is_open()
-                && !self.window_state.prompts.is_busy()
+                && !self.host_state(window).prompts.is_busy()
             {
                 self.focus_active_tool(window, cx);
             }

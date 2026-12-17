@@ -481,6 +481,9 @@ rdp-clipboard-text = Text
 
 rdp-clipboard-image = Image
 
+rdp-clipboard-waiting-for-file-read = Remote clipboard ready. Waiting for a file request…
+rdp-clipboard-no-file-request = No file request yet. Try pasting in the remote file manager.
+rdp-clipboard-reading-file = Remote desktop is reading file data…
 rdp-clipboard-files = Files
 
 rdp-clipboard-unavailable-detail = Remote clipboard data is unavailable. It may be empty, unsupported or refused by the server.

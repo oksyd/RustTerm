@@ -120,7 +120,7 @@ impl TerminalView {
         search_input.update(cx, |input, cx| input.set_compact(true, cx));
         let search_subscription = cx.subscribe(&search_input, |this, _input, event, cx| {
             match event {
-                InputEvent::Changed if this.search_open => {
+                InputEvent::Changed if this.search_origin.is_some() => {
                     this.search_seed_task.take();
                     this.sync_search(cx);
                 }
@@ -169,7 +169,7 @@ impl TerminalView {
             selection_pointer: None,
             search_input,
             search_seed_task: None,
-            search_open: false,
+            search_origin: None,
             search_case: false,
             search_scope: Default::default(),
             show_final_alternate: false,
@@ -1383,6 +1383,7 @@ mod tests {
         let output = format!("Ready\r\nReady\r\n{}", "line\r\n".repeat(80));
         let (_server, config, [first, second]) =
             crate::app::test_ssh::with_output::<2>(dir.path(), &output);
+        let original = first.id();
         let (pane, cx) = app.add_window_view(|window, cx| {
             let mut view = TerminalView::new(
                 2,
@@ -1444,7 +1445,7 @@ mod tests {
         pane.update_in(cx, |view, window, cx| {
             view.reconnect(second, cx);
             view.poll(window, cx);
-            assert!(view.search_open);
+            assert!(view.search_origin.is_some());
             assert_eq!(view.search_input.read(cx).value(), "Ready");
             assert_eq!(view.viewed_run, 1);
         });
@@ -1479,6 +1480,71 @@ mod tests {
                 view.search_status_label(cx),
                 tr(i18n_key::TERMINAL_SEARCH_QUERY_TOO_LONG)
             );
+        });
+        pane.update_in(cx, |view, window, cx| view.choose_run(1, window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        pane.update_in(cx, |view, _, _| {
+            assert!(view.search_origin.is_none());
+            assert_eq!(view.runs[view.viewed_run].id(), original);
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            cx.run_until_parked();
+            if pane.update_in(cx, |view, window, cx| {
+                view.poll(window, cx);
+                let snapshot = view.snapshot.as_ref().unwrap();
+                snapshot.search.query.is_empty()
+                    && snapshot.is_read_only
+                    && snapshot.display_offset == 0
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Escape did not return to the original viewport"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pane.update_in(cx, |view, _, cx| view.close(cx));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn clicking_search_close_keeps_the_chosen_connection_and_keyboard_focus(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let (_server, _, [first, second]) = crate::app::test_ssh::sessions(dir.path());
+        let destination = second.id();
+        let (pane, cx) = app.add_window_view(|window, cx| {
+            TerminalView::new(
+                2,
+                "Build".into(),
+                Ok(first),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.open_search(window, cx);
+            view.reconnect(second, cx);
+            view.poll(window, cx);
+            assert_eq!(view.runs[view.viewed_run].id(), destination);
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds("terminal-search-close").unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        cx.run_until_parked();
+        pane.update_in(cx, |view, window, cx| {
+            assert!(view.search_origin.is_none());
+            assert_eq!(view.runs[view.viewed_run].id(), destination);
+            assert!(view.focus.is_focused(window));
             view.close(cx);
         });
     }

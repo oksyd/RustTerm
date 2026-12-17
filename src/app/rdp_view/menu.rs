@@ -601,11 +601,7 @@ impl RdpView {
                         || self
                             .incoming_files
                             .as_ref()
-                            .is_some_and(|transfer| !transfer.ready())
-                        || self
-                            .file_transfer
-                            .as_ref()
-                            .is_some_and(|transfer| transfer.available))
+                            .is_some_and(|transfer| !transfer.ready()))
             }
             Action::MuteAudio => self.state == State::Connected && self.config.audio_output.local(),
             Action::Microphone => self.state == State::Connected && self.config.audio_input,
@@ -631,7 +627,8 @@ impl RdpView {
                 !self.displays.switching()
                     && (self.follows_window() || (self.displays.ready && self.has_desktop()))
             }
-            Action::Fit | Action::Actual | Action::KeyboardHelp | Action::Disconnect => true,
+            Action::Disconnect => self.is_running() || self.can_retry_now(),
+            Action::Fit | Action::Actual | Action::KeyboardHelp => true,
         }
     }
 

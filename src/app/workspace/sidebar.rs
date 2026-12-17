@@ -264,11 +264,11 @@ impl Workspace {
         let typing = input.focus_handle().is_focused(window);
         if !self.sidebar_visible
             || (!self.sidebar_focus.is_focused(window) && !typing && !navigating_filter)
-            || self.main_ui.dialog.modal.is_some()
-            || self.main_ui.menu.open.is_some()
+            || self.primary.ui.dialog.modal.is_some()
+            || self.primary.ui.menu.open.is_some()
             || self.lock_screen.locked
             || self.closing
-            || self.window_state.prompts.is_busy()
+            || self.primary.state.prompts.is_busy()
             || self.active_authentication(window, cx).is_some()
             || input.is_composing()
         {
@@ -445,8 +445,8 @@ impl Workspace {
     ) {
         if self.closing
             || self.lock_screen.locked
-            || self.main_ui.dialog.modal.is_some()
-            || self.window_state.prompts.is_busy()
+            || self.primary.ui.dialog.modal.is_some()
+            || self.primary.state.prompts.is_busy()
         {
             return;
         }
@@ -813,8 +813,8 @@ impl Workspace {
                             cx.stop_propagation();
                             if this.closing
                                 || this.lock_screen.locked
-                                || this.main_ui.dialog.modal.is_some()
-                                || this.window_state.prompts.is_busy()
+                                || this.primary.ui.dialog.modal.is_some()
+                                || this.primary.state.prompts.is_busy()
                             {
                                 return;
                             }

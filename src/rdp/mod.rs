@@ -460,6 +460,16 @@ pub enum SecurityKeyUse {
     Pin,
 }
 
+/// Clipboard ownership outlives individual range reads. An idle offer can
+/// serve another paste and does not imply the destination accepted the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpFileStage {
+    Offered { expects_read: bool },
+    Reading,
+    Idle,
+    Released,
+}
+
 pub enum RdpEvent {
     #[cfg(feature = "rdp-enterprise")]
     SecurityKey {
@@ -506,7 +516,7 @@ pub enum RdpEvent {
         offer_id: u64,
         files: usize,
         bytes_sent: u64,
-        available: bool,
+        stage: RdpFileStage,
     },
     RemoteFilesAvailable {
         revision: u64,

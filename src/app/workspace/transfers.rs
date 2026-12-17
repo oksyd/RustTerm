@@ -25,13 +25,22 @@ pub(super) struct TransferStatus {
 }
 
 impl Workspace {
-    pub(super) fn background_transfers(&self, cx: &App) -> Vec<TransferStatus> {
-        self.collect_transfers(cx, true)
+    pub(super) fn background_transfers(
+        &self,
+        host: gpui::WindowId,
+        cx: &App,
+    ) -> Vec<TransferStatus> {
+        self.collect_transfers(host, cx, true)
     }
 
-    fn collect_transfers(&self, cx: &App, expand_queues: bool) -> Vec<TransferStatus> {
+    fn collect_transfers(
+        &self,
+        host: gpui::WindowId,
+        cx: &App,
+        expand_queues: bool,
+    ) -> Vec<TransferStatus> {
         let mut entries = Vec::new();
-        for tab in self.all_tabs() {
+        for tab in self.window_tabs(host).0 {
             for pane in tab.layout.pane_ids() {
                 let mut add = |view, activity: Activity| {
                     let session = self
@@ -114,14 +123,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.host(window).contains(target.pane) {
+            return;
+        }
         self.in_pane_window(target.pane, window, cx, move |ws, window, cx| {
             if ws.input_composing(window, cx) || !ws.transfer_exists(target, cx) {
                 return;
             }
-            if ws.window_dock(window).overlay && !matches!(target.source, Source::Sftp(_)) {
-                ws.close_utility_panel(window, cx);
+            if matches!(target.source, Source::Sftp(_)) {
+                ws.focus_pane(target.pane, window, cx);
+            } else {
+                ws.reveal_session(target.pane, window, cx);
             }
-            ws.focus_pane(target.pane, window, cx);
             match target.source {
                 Source::Sftp(id) => {
                     ws.open_session_tool(SessionTool::Files, window, cx);
@@ -150,7 +163,7 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let entries = self.collect_transfers(cx, false);
+        let entries = self.collect_transfers(window.window_handle().window_id(), cx, false);
         let first = entries.first()?;
         let failed = entries.iter().any(|entry| entry.failed > 0);
         let count: usize = entries.iter().map(|entry| entry.count).sum();
@@ -225,6 +238,65 @@ mod tests {
     use rustterm::config::{LocalConfig, Profile};
 
     #[gpui::test]
+    fn transfer_status_follows_a_detached_tab_and_ignores_a_stale_click(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (session, _peer, _request) = crate::app::terminal_view::upload_request();
+        let tab = owner.update_in(cx, |ws, window, cx| {
+            let home = ws.primary.focused();
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(
+                Profile::local("upload", LocalConfig::default()),
+                Ok(session),
+                slot,
+                window,
+                cx,
+            );
+            let tab = ws.primary.tabs[ws.primary.active].id;
+            ws.focus_pane(home, window, cx);
+            tab
+        });
+        cx.run_until_parked();
+        let (handle, target) = owner.update_in(cx, |ws, window, cx| {
+            let target = ws
+                .background_transfers(window.window_handle().window_id(), cx)
+                .first()
+                .expect("active upload")
+                .target;
+            ws.move_dragged_tab(tab, None, None, window, cx);
+            let handle = ws.host_of_tab(tab).unwrap();
+            assert!(handle != window.window_handle());
+            ws.open_profile(
+                Profile::local("second", LocalConfig::default()),
+                None,
+                window,
+                cx,
+            );
+            ws.move_dragged_tab(
+                ws.primary.tabs[ws.primary.active].id,
+                Some(handle.window_id()),
+                None,
+                window,
+                cx,
+            );
+            (handle, target)
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        other.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.render_transfer_status(120., window, cx).is_none());
+            ws.show_transfers(target, window, cx);
+        });
+        other.run_until_parked();
+        assert!(other.debug_bounds("revealed-zmodem-transfer").is_none());
+        let badge = other.debug_bounds("background-transfers").unwrap();
+        other.simulate_click(badge.center(), Default::default());
+        other.run_until_parked();
+        assert!(other.debug_bounds("revealed-zmodem-transfer").is_some());
+    }
+
+    #[gpui::test]
     fn transfer_menu_survives_a_notice_and_never_activates_a_removed_job(
         app: &mut gpui::TestAppContext,
     ) {
@@ -232,7 +304,7 @@ mod tests {
         let (first, _peer1, _) = crate::app::terminal_view::upload_request();
         let (second, _peer2, _) = crate::app::terminal_view::upload_request();
         let (home, one, two) = workspace.update_in(cx, |ws, window, cx| {
-            let home = ws.focused;
+            let home = ws.primary.focused();
             let slot = ws.reserve_pane(None, None);
             ws.add_session(
                 Profile::local("one", LocalConfig::default()),
@@ -241,7 +313,7 @@ mod tests {
                 window,
                 cx,
             );
-            let one = ws.focused;
+            let one = ws.primary.focused();
             let slot = ws.reserve_pane(None, None);
             ws.add_session(
                 Profile::local("two", LocalConfig::default()),
@@ -250,7 +322,7 @@ mod tests {
                 window,
                 cx,
             );
-            let two = ws.focused;
+            let two = ws.primary.focused();
             ws.focus_pane(home, window, cx);
             window.activate_window();
             (home, one, two)
@@ -265,7 +337,7 @@ mod tests {
                 rustterm::i18n::Message::from_error("save interrupted"),
             );
             cx.notify();
-            let entries = ws.background_transfers(cx);
+            let entries = ws.background_transfers(window.window_handle().window_id(), cx);
             assert_eq!(entries.len(), 2);
             assert_eq!([entries[0].target.pane, entries[1].target.pane], [one, two]);
             entries[0].target
@@ -273,14 +345,19 @@ mod tests {
         cx.run_until_parked();
         workspace.update_in(cx, |ws, window, cx| {
             assert!(matches!(ws.menu_in(window), Some(Menu::Transfers(_))));
-            ws.remove_panes(&[one], window, cx);
+            ws.remove_hosted_panes(&[one], window, cx);
         });
         cx.run_until_parked();
         workspace.update_in(cx, |ws, window, cx| {
             assert!(ws.menu_in(window).is_none());
             ws.show_transfers(selected, window, cx);
-            assert_eq!(ws.focused, home);
-            assert_eq!(ws.background_transfers(cx)[0].target.pane, two);
+            assert_eq!(ws.primary.focused(), home);
+            assert_eq!(
+                ws.background_transfers(window.window_handle().window_id(), cx)[0]
+                    .target
+                    .pane,
+                two
+            );
         });
     }
 
@@ -291,7 +368,7 @@ mod tests {
         let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
         let (session, _peer, _request) = crate::app::terminal_view::upload_request();
         let id = ws.update_in(cx, |ws, window, cx| {
-            let first = ws.focused;
+            let first = ws.primary.focused();
             let slot = ws.reserve_pane(None, None);
             ws.add_session(
                 Profile::local("build", LocalConfig::default()),
@@ -300,13 +377,14 @@ mod tests {
                 window,
                 cx,
             );
-            let id = ws.focused;
+            let id = ws.primary.focused();
             ws.focus_pane(first, window, cx);
             id
         });
         cx.run_until_parked();
         cx.read(|cx| {
-            let entries = ws.read(cx).background_transfers(cx);
+            let owner = ws.read(cx);
+            let entries = owner.background_transfers(owner.primary.state.handle.window_id(), cx);
             assert_eq!(entries.len(), 1);
             assert!(entries[0].label.contains("build"));
             assert!(entries[0].label.contains("ZMODEM"));
@@ -317,8 +395,8 @@ mod tests {
         assert!(cx.debug_bounds("revealed-zmodem-transfer").is_some());
         cx.read(|cx| {
             let ws = ws.read(cx);
-            assert_eq!(ws.focused, id);
-            assert!(ws.dock.tool().is_none());
+            assert_eq!(ws.primary.focused(), id);
+            assert!(ws.primary.dock.tool().is_none());
         });
     }
 }

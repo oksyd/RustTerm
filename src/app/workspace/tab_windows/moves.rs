@@ -57,14 +57,13 @@ pub(super) struct Split {
 
 impl Workspace {
     fn movable(&self, window: WindowId, cx: &App) -> bool {
-        if window != self.main_window.window_id() && !self.detached.contains_key(&window) {
+        let Some(host) = self.host_by_id(window) else {
             return false;
-        }
-        let ui = self.ui_for_id(window);
-        let (tabs, active) = self.window_tabs(window);
-        !ui.blocks_session_change()
-            && ui.dragging.is_none()
-            && !tabs.get(active).is_some_and(|t| {
+        };
+        !host.state.prompts.is_busy()
+            && !host.ui.blocks_session_change()
+            && host.ui.dragging.is_none()
+            && !host.selected().is_some_and(|t| {
                 t.layout.pane_ids().any(|id| {
                     self.panes.get(&id).is_none_or(|p| p.input_composing(cx))
                         || self
@@ -82,11 +81,7 @@ impl Workspace {
         destination: Destination,
         cx: &App,
     ) -> Option<MovePlan> {
-        if self.closing
-            || self.confirming_close
-            || self.lock_screen.locked
-            || self.window_state.prompts.is_busy()
-        {
+        if self.closing || self.confirming_close || self.lock_screen.locked {
             return None;
         }
         let source = self.host_of_tab(drag.tab())?.window_id();
@@ -138,17 +133,13 @@ impl Workspace {
             }
             Destination::Edge { pane, edge } => {
                 let host = host?;
-                let (targets, active) = self.window_tabs(host);
-                let target = targets.get(active)?;
+                let target_host = self.host_by_id(host)?;
+                let target = target_host.selected()?;
                 if !target.layout.contains(pane)
                     || plan.incoming.layout.contains(pane)
-                    || self.ui_for_id(host).compact
-                    || self
-                        .detached
-                        .get(&host)
-                        .map_or(self.zoomed.is_some() || self.immersive_rdp.is_some(), |h| {
-                            h.zoomed.is_some() || h.immersive
-                        })
+                    || target_host.ui.compact
+                    || target_host.zoomed.is_some()
+                    || target_host.immersive
                 {
                     return None;
                 }
@@ -286,9 +277,9 @@ mod tests {
         let (_dir, ws, cx) = test_support::workspace(app, Default::default());
         cx.simulate_resize(size(px(1900.), px(1000.)));
         ws.update_in(cx, |ws, window, cx| {
-            let main = ws.main_window.window_id();
-            let a = ws.focused;
-            let original = ws.tabs[0].id;
+            let main = ws.primary.state.handle.window_id();
+            let a = ws.primary.focused();
+            let original = ws.primary.tabs[0].id;
             let config = LocalConfig {
                 #[cfg(unix)]
                 shell: "/bin/true".into(),
@@ -304,13 +295,13 @@ mod tests {
                     cx,
                 );
             }
-            let b = ws.tabs[1].focused;
-            let c = ws.tabs[2].focused;
-            let middle = ws.tabs[1].id;
-            let last = ws.tabs[2].id;
+            let b = ws.primary.tabs[1].focused;
+            let c = ws.primary.tabs[2].focused;
+            let middle = ws.primary.tabs[1].id;
+            let last = ws.primary.tabs[2].id;
             let target = |pane, edge| Destination::Edge { pane, edge };
-            let area = ws.main_ui.area;
-            ws.main_ui.area = (120., 80.);
+            let area = ws.primary.ui.area;
+            ws.primary.ui.area = (120., 80.);
             ws.move_content(
                 Dragged::Tab(original),
                 Some(main),
@@ -318,9 +309,9 @@ mod tests {
                 window,
                 cx,
             );
-            assert_eq!(ws.tabs.len(), 3);
-            ws.main_ui.area = area;
-            ws.tabs[0].pinned = true;
+            assert_eq!(ws.primary.tabs.len(), 3);
+            ws.primary.ui.area = area;
+            ws.primary.tabs[0].pinned = true;
             ws.move_content(
                 Dragged::Tab(original),
                 Some(main),
@@ -328,11 +319,11 @@ mod tests {
                 window,
                 cx,
             );
-            assert_eq!(ws.tabs[0].layout.leaves(), [c, a]);
-            assert!(ws.tabs[0].pinned);
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, a]);
+            assert!(ws.primary.tabs[0].pinned);
             ws.move_dragged_tab(last, None, None, window, cx);
             let other = ws.tab_host_for_pane(a).unwrap();
-            assert_eq!(ws.focused, b);
+            assert_eq!(ws.primary.focused(), b);
             ws.move_content(
                 Dragged::Tab(last),
                 Some(main),
@@ -341,9 +332,9 @@ mod tests {
                 cx,
             );
             assert!(ws.detached.is_empty());
-            assert_eq!(ws.tabs[0].layout.leaves(), [c, a, b]);
-            assert_eq!(ws.focused, a);
-            assert_eq!(ws.tabs[0].id, middle);
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, a, b]);
+            assert_eq!(ws.primary.focused(), a);
+            assert_eq!(ws.primary.tabs[0].id, middle);
             assert!(!ws.detached.contains_key(&other));
             let single = Dragged::Pane {
                 tab: middle,
@@ -354,16 +345,19 @@ mod tests {
                     .is_none()
             );
             ws.move_content(single, Some(other), Destination::Strip(None), window, cx);
-            assert_eq!(ws.tabs[0].layout.leaves(), [c, a, b]);
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, a, b]);
             ws.move_content(single, Some(main), target(a, Edge::Bottom), window, cx);
-            assert_eq!(ws.tabs[0].layout.leaves(), [c, a, b]);
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, a, b]);
             ws.move_content(single, Some(main), target(b, Edge::Bottom), window, cx);
-            assert_eq!(ws.tabs[0].layout.leaves(), [c, b, a]);
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, b, a]);
             ws.move_content(single, None, Destination::Strip(None), window, cx);
-            assert_eq!(ws.tabs[0].layout.leaves(), [c, b]);
-            assert!(ws.tabs[0].layout.contains(ws.focused));
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, b]);
+            assert!(ws.primary.tabs[0].layout.contains(ws.primary.focused()));
             let host = ws.tab_host_for_pane(a).unwrap();
-            assert_eq!(ws.detached_active_pane(host), Some(a));
+            assert_eq!(
+                ws.detached[&host].selected().map(|tab| tab.focused),
+                Some(a)
+            );
             ws.move_content(
                 Dragged::Pane {
                     tab: middle,
@@ -374,10 +368,13 @@ mod tests {
                 window,
                 cx,
             );
-            assert_eq!(ws.focused, c);
-            assert_eq!(ws.detached_active_pane(host), Some(b));
-            assert_eq!(ws.tabs[0].layout.leaves(), [c]);
-            assert!(ws.tabs[0].pinned);
+            assert_eq!(ws.primary.focused(), c);
+            assert_eq!(
+                ws.detached[&host].selected().map(|tab| tab.focused),
+                Some(b)
+            );
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), [c]);
+            assert!(ws.primary.tabs[0].pinned);
             assert_eq!(ws.panes.len(), 3);
             assert_eq!(
                 ws.all_tabs().flat_map(|tab| tab.layout.pane_ids()).count(),

@@ -83,7 +83,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_state.is_locked() || self.window_state.prompts.is_busy() {
+        if self.primary.state.is_locked() || self.host_state(window).prompts.is_busy() {
             return;
         }
         let (purpose, output) = if let Some(profile) = profile {
@@ -93,8 +93,11 @@ impl Workspace {
             let bytes = match config.export_rdp() {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    self.notices
-                        .report(NoticeSource::RdpFile, Message::from_error(error));
+                    self.notices.report_in(
+                        window,
+                        NoticeSource::RdpFile,
+                        Message::from_error(error),
+                    );
                     cx.notify();
                     return;
                 }
@@ -120,7 +123,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(permit) = self.window_state.prompts.acquire() else {
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -151,16 +154,20 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 let valid = permit.is_valid();
                 drop(permit);
-                if !valid || this.window_state.is_locked() {
+                if !valid || this.primary.state.is_locked() {
                     return;
                 }
                 match result {
-                    Ok(Some(profile)) => {
-                        this.notices.resolve(NoticeSource::RdpFile);
-                        this.review_rdp_file(profile, window, cx);
+                    Ok(profile) => {
+                        this.notices
+                            .resolve_in(window.window_handle().window_id(), NoticeSource::RdpFile);
+                        if let Some(profile) = profile {
+                            this.review_rdp_file(profile, window, cx);
+                        }
                     }
-                    Ok(None) => this.notices.resolve(NoticeSource::RdpFile),
-                    Err(message) => this.notices.report(NoticeSource::RdpFile, message),
+                    Err(message) => this
+                        .notices
+                        .report_in(window, NoticeSource::RdpFile, message),
                 }
                 cx.notify();
             });
@@ -176,7 +183,7 @@ impl Workspace {
     ) {
         profile.group = self.selected_library_group();
         self.edit_profile(Some(profile), ProfileKind::Rdp, window, cx);
-        if let Some(Modal::Profile(form)) = &self.main_ui.dialog.modal {
+        if let Some(Modal::Profile(form)) = &self.primary.ui.dialog.modal {
             form.update(cx, |form, _| form.mark_imported_rdp());
         }
     }
@@ -216,7 +223,7 @@ mod tests {
         workspace.update_in(cx, |this, window, cx| {
             let before = this.config.profiles.len();
             this.review_rdp_file(profile, window, cx);
-            assert!(this.main_ui.dialog.modal.is_none());
+            assert!(this.primary.ui.dialog.modal.is_none());
             assert!(
                 this.notices
                     .latest()
@@ -241,7 +248,7 @@ mod tests {
         workspace.update_in(cx, |this, window, cx| {
             let before = this.config.profiles.len();
             this.review_rdp_file(profile, window, cx);
-            let Some(Modal::Profile(form)) = &this.main_ui.dialog.modal else {
+            let Some(Modal::Profile(form)) = &this.primary.ui.dialog.modal else {
                 panic!()
             };
             let form = form.read(cx);

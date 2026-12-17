@@ -86,7 +86,6 @@ impl RdpView {
         self.applications.shell.clear(window);
         self.applications = remote_app::Applications::default();
         self.cancel_file_clipboard_read();
-        self.file_transfer = None;
         self.microphone_enabled = self.config.audio_input;
         self.clipboard = clipboard::ClipboardState::default();
         // Resolve automatic DPI for this session without changing the saved profile.
@@ -347,7 +346,6 @@ impl RdpView {
                 self.file_export_snapshot = None;
                 self.feedback = Default::default();
                 self.clipboard = clipboard::ClipboardState::default();
-                self.file_transfer = None;
                 self.release_control(cx);
                 self.logon = None;
                 #[cfg(feature = "rdp-enterprise")]
@@ -469,7 +467,6 @@ impl RdpView {
                 self.notice = None;
                 self.feedback = Default::default();
                 self.clipboard = clipboard::ClipboardState::default();
-                self.file_transfer = None;
             }
             RdpEvent::Failed(error) => {
                 self.shares = Default::default();
@@ -498,7 +495,6 @@ impl RdpView {
                 self.notice = None;
                 self.feedback = Default::default();
                 self.clipboard = clipboard::ClipboardState::default();
-                self.file_transfer = None;
             }
             RdpEvent::RequestRejected(error) => {
                 self.window_state.record("rdp-request-rejected", self.index);
@@ -673,23 +669,10 @@ impl RdpView {
                 offer_id,
                 files,
                 bytes_sent,
-                available,
+                stage,
             } => {
-                if offer_id >= self.clipboard.revision()
-                    && self
-                        .file_transfer
-                        .as_ref()
-                        .is_none_or(|current| offer_id >= current.offer_id)
-                {
-                    self.file_transfer = Some(FileTransferStatus {
-                        offer_id,
-                        files,
-                        bytes_sent,
-                        available,
-                    });
-                    if !available && offer_id == self.clipboard.revision() {
-                        self.clipboard.clear_files();
-                    }
+                if !self.update_file_upload(offer_id, files, bytes_sent, stage, cx) {
+                    return;
                 }
             }
             RdpEvent::RemoteFilesAvailable {
@@ -786,7 +769,11 @@ impl RdpView {
                     &event,
                     RdpClipboardEvent::Unavailable | RdpClipboardEvent::Rejected(_)
                 );
+                let pasted = matches!(event, RdpClipboardEvent::PasteSent);
                 let current = self.clipboard.receive(revision, event);
+                if current && pasted {
+                    self.wait_for_remote_file_read(cx);
+                }
                 if current && let Some(event) = diagnostic {
                     self.window_state.record(event, self.index);
                     if let Some(code) = error_code {

@@ -155,7 +155,7 @@ impl Workspace {
                 && !self.lock_screen.locked
                 && self.modal_in(window).is_none()
                 && !self.ui_for(window).palette.is_open()
-                && !self.window_state.prompts.is_busy()
+                && !self.host_state(window).prompts.is_busy()
             {
                 self.focus_active_tool(window, cx);
             }
@@ -197,7 +197,7 @@ impl Workspace {
         if self.lock_screen.locked
             || self.closing
             || self.modal_in(window).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }

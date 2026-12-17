@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::ui;
-use gpui::{AnyElement, KeyDownEvent, MouseButton, Render, div, rgb};
+use gpui::{AnyElement, Render, div, rgb};
 
 pub(in crate::app::workspace) struct DetachedWindow {
     // Every native window keeps the application alive until its own close.
@@ -93,7 +93,7 @@ impl Render for DetachedWindow {
                     host.state.visibility.set_fullscreen_layout(layout.as_ref());
                 }
             }
-            if owner.read(cx).main_window == window.window_handle() {
+            if owner.read(cx).primary.state.handle == window.window_handle() {
                 return owner.clone().into_any_element();
             }
             return owner.update(cx, |ws, cx| ws.render_detached(window, &mut self.title, cx));
@@ -114,12 +114,7 @@ impl Workspace {
         if !window.is_fullscreen() || self.lock_screen.locked {
             return None;
         }
-        let host = window.window_handle().window_id();
-        let focused = if host == self.main_window.window_id() {
-            self.focused
-        } else {
-            self.detached_active_pane(host)?
-        };
+        let focused = self.window_focus(window);
         match self.panes.get(&focused)? {
             Pane::Rdp(view) => Some(view),
             _ => None,
@@ -200,33 +195,6 @@ impl Workspace {
         }
     }
 
-    fn detached_shortcuts(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.note_activity();
-        if self.menu_key(event, window, cx) {
-            return;
-        }
-        if self.rdp_captures_keyboard(window, cx) {
-            return;
-        }
-        if Self::is_lock_shortcut(event) {
-            self.in_workspace_window(self.main_window, window, cx, Self::lock_workspace);
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
-        if self.closing || self.authentication_key(event, window, cx) {
-            return;
-        }
-        if !self.navigate_session(event, window, cx) {
-            self.session_shortcuts(event, window, cx);
-        }
-    }
-
     fn render_detached(
         &mut self,
         window: &mut Window,
@@ -241,7 +209,7 @@ impl Workspace {
                 window.set_window_title("RustTerm");
                 "RustTerm".clone_into(last_title);
             }
-            let main = self.main_window;
+            let main = self.primary.state.handle;
             let mask = div()
                 .id("detached-locked")
                 .size_full()
@@ -276,45 +244,20 @@ impl Workspace {
             *last_title = title;
         }
         if !window.is_window_active() || immersive {
+            if !window.is_window_active() {
+                self.host_mut(window).history.cancel();
+            }
             self.dismiss_menu(window, cx);
         }
         let toolbar = (!immersive).then(|| self.detached_titlebar(window, cx));
         let layout = self.session_layout(window, immersive, cx);
         let body = self.render_session_area(&layout, window, cx);
         let footer = self.window_footer(immersive, layout.dock_width(), window, cx);
-        let root = div()
-            .track_focus(&self.ui_for(window).root)
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(rgb(ui::colors().bg))
-            .text_color(rgb(ui::colors().text))
-            .font_family(".SystemUIFont")
-            .text_size(px(13.))
+        let root = self
+            .session_root(window, &frame, cx)
             .children(toolbar)
-            .capture_any_mouse_down(cx.listener(|ws, _, window, cx| {
-                ws.note_activity();
-                ws.remember_pane_input(window, cx);
-            }))
-            .capture_key_down(
-                cx.listener(|ws, event, window, cx| ws.detached_shortcuts(event, window, cx)),
-            )
-            .on_modifiers_changed(cx.listener(
-                move |ws, event: &gpui::ModifiersChangedEvent, _, _| {
-                    if !event.modifiers.control
-                        && let Some(host) = ws.detached.get_mut(&id)
-                    {
-                        host.history.finish();
-                    }
-                },
-            ))
-            .on_mouse_move(cx.listener(|ws, event, window, cx| ws.drag_resize(event, window, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
             .child(body)
             .children(footer)
-            .on_key_down(cx.listener(Self::window_key))
             .children(self.render_menu(window, cx))
             .children(self.render_modal(window, cx))
             .when(

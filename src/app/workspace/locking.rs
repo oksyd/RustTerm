@@ -44,7 +44,7 @@ impl LockState {
             input
         });
         let subscription = Workspace::subscribe_hosted(
-            |ws| Some(ws.main_window),
+            |ws| Some(ws.primary.state.handle),
             &password,
             cx,
             |this, _, event, window, cx| match event {
@@ -84,7 +84,7 @@ impl Workspace {
         if self.can_verify_lock(cx) {
             true
         } else {
-            self.main_ui.dialog.error = self.lock_screen.error.take();
+            self.primary.ui.dialog.error = self.lock_screen.error.take();
             false
         }
     }
@@ -110,16 +110,16 @@ impl Workspace {
         }
         if incorrect
             && !self.lock_screen.locked
-            && let Some(Modal::Settings(form)) = &self.main_ui.dialog.modal
+            && let Some(Modal::Settings(form)) = &self.primary.ui.dialog.modal
             && let Some(message) = &message
             && form.update(cx, |form, cx| {
                 form.reveal_field(field, message.clone(), window, cx)
             })
         {
-            self.main_ui.dialog.error = None;
+            self.primary.ui.dialog.error = None;
             return;
         }
-        self.main_ui.dialog.error = message;
+        self.primary.ui.dialog.error = message;
         self.restore_focus(window, cx);
     }
 
@@ -200,7 +200,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.lock_screen.locked {
-            self.window_state.set_locked(true);
+            self.primary.state.set_locked(true);
             self.lock_screen.pending_initial = Some(startup);
             window.set_window_title(&format!("RustTerm — {}", tr(i18n_key::SETTINGS_LOCKED)));
             self.lock_screen.password.read(cx).focus(window);
@@ -224,14 +224,14 @@ impl Workspace {
         self.opening_initial_tabs = true;
         self.open_profile(initial.clone(), None, window, cx);
         if panes == 4 {
-            let first = self.focused;
+            let first = self.primary.focused();
             for (target, axis) in [(first, Axis::Horizontal), (first, Axis::Vertical)] {
                 self.open_profile_at(initial.clone(), None, Some((target, axis)), window, cx);
             }
             let second = self
+                .primary
                 .visible_ids()
-                .into_iter()
-                .find(|id| *id != first && *id != self.focused);
+                .find(|id| *id != first && *id != self.primary.focused());
             if let Some(target) = second {
                 self.open_profile_at(initial, None, Some((target, Axis::Vertical)), window, cx);
             }
@@ -244,7 +244,7 @@ impl Workspace {
 
     pub(super) fn note_activity(&mut self) {
         if !self.lock_screen.locked {
-            self.window_state.note_input();
+            self.primary.state.note_input();
         }
     }
 
@@ -267,7 +267,7 @@ impl Workspace {
                                 Duration::from_secs(
                                     u64::from(this.config.app_lock.idle_minutes) * 60,
                                 )
-                                .saturating_sub(this.window_state.idle_time()),
+                                .saturating_sub(this.primary.state.idle_time()),
                             )
                         }
                     })
@@ -296,7 +296,8 @@ impl Workspace {
         self.persist_workspace(cx);
         self.lock_git_sync();
         self.lock_screen.locked = true;
-        self.main_ui.suspend();
+        self.primary.history.cancel();
+        self.primary.ui.suspend();
         for auth in std::iter::once(&self.probe_auth).chain(self.session_auth.values()) {
             auth.prompt.update(cx, |prompt, cx| prompt.suspend(cx));
         }
@@ -305,9 +306,9 @@ impl Workspace {
         self.lock_screen
             .password
             .update(cx, |input, cx| input.clear(cx));
-        self.window_state.set_locked(true);
+        self.primary.state.set_locked(true);
         for host in self.detached.values() {
-            let handle = host.handle;
+            let handle = host.state.handle;
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
                     crate::app::ui::prompt::dismiss(window, cx);
@@ -330,14 +331,15 @@ impl Workspace {
             pane.set_locked(true, cx);
             pane.set_visible(false, cx);
         }
-        if let Some(Modal::Settings(form)) = &self.main_ui.dialog.modal {
+        if let Some(Modal::Settings(form)) = &self.primary.ui.dialog.modal {
             form.update(cx, |form, cx| form.clear_lock_secrets(cx));
         }
-        if let Some(Modal::Profile(form)) = &self.main_ui.dialog.modal {
+        if let Some(Modal::Profile(form)) = &self.primary.ui.dialog.modal {
             form.update(cx, |form, cx| form.clear_sensitive(cx));
         }
         self.sidebar_overlay_requested = false;
         for host in self.detached.values_mut() {
+            host.history.cancel();
             host.ui.suspend();
         }
         window.set_window_title(&format!("RustTerm — {}", tr(i18n_key::SETTINGS_LOCKED)));
@@ -422,7 +424,7 @@ impl Workspace {
                         this.lock_screen.failures = 0;
                         this.lock_screen.retry_at = Instant::now();
                         this.lock_screen.retry_task = None;
-                        this.window_state.set_locked(false);
+                        this.primary.state.set_locked(false);
                         this.unlock_git_sync(password, cx);
                         for pane in this.panes.values() {
                             pane.set_locked(false, cx);
@@ -430,7 +432,7 @@ impl Workspace {
                         if let Some(startup) = this.lock_screen.pending_initial.take() {
                             this.open_initial(startup, window, cx);
                         } else {
-                            this.set_active(this.active, window, cx);
+                            this.set_active(this.primary.active, window, cx);
                             this.restore_focus(window, cx);
                         }
                         this.note_activity();
@@ -477,7 +479,7 @@ impl Workspace {
             return;
         }
         if Self::is_lock_shortcut(event) {
-            self.lock_workspace(window, cx);
+            self.in_workspace_window(self.primary.state.handle, window, cx, Self::lock_workspace);
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -580,7 +582,7 @@ impl Workspace {
             .text_color(rgb(ui::colors().text))
             .font_family(".SystemUIFont")
             .text_size(px(13.))
-            .track_focus(&self.main_ui.root)
+            .track_focus(&self.primary.ui.root)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -603,7 +605,7 @@ impl Workspace {
                     } else {
                         window.focus_next();
                     }
-                    if !this.main_ui.root.contains_focused(window, cx) {
+                    if !this.primary.ui.root.contains_focused(window, cx) {
                         this.focus_lock_password(window, cx);
                     }
                     window.prevent_default();
@@ -643,17 +645,21 @@ impl Workspace {
                     }
                     let _ = press.update(cx, |this, cx| {
                         this.note_activity();
+                        let host = this.host(window);
+                        let main = window.window_handle() == this.primary.state.handle;
                         let covered = this.closing
-                            || this.modal_saving
-                            || this.main_ui.menu.open.is_some()
-                            || this.main_ui.palette.is_open()
-                            || this.main_ui.dialog.modal.is_some()
+                            || (main && (this.modal_saving || this.sidebar_overlay_active()))
+                            || host.ui.menu.open.is_some()
+                            || host.ui.blocks_session_change()
                             || this.active_authentication(window, cx).is_some()
-                            || this.sidebar_overlay_active()
-                            || this.dock.overlay
-                            || this.window_state.prompts.is_busy();
-                        for pane in this.panes.values() {
-                            if let Pane::Rdp(view) = pane {
+                            || host.dock.overlay
+                            || host.state.prompts.is_busy();
+                        for id in host
+                            .selected()
+                            .into_iter()
+                            .flat_map(|tab| tab.layout.pane_ids())
+                        {
+                            if let Some(Pane::Rdp(view)) = this.panes.get(&id) {
                                 let release = {
                                     let view = view.read(cx);
                                     view.captures_keyboard()
@@ -728,6 +734,97 @@ pub(super) fn resolve_lock_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn unlocking_restores_the_detached_rdp_desktop_and_its_actions(app: &mut gpui::TestAppContext) {
+        use crate::app::rdp_view::RdpLaunch;
+        use rustterm::config::{Profile, RdpConfig};
+
+        const PASSWORD: &str = "fixture-password";
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (desktop, publish, host) = owner.update_in(cx, |ws, window, cx| {
+            ws.config.app_lock.password_hash = Some(app_lock::create(PASSWORD).unwrap());
+            let config = RdpConfig::default();
+            let slot = ws.reserve_pane(Some(ws.primary.focused()), None);
+            ws.add_rdp(
+                Profile::rdp("Desktop", config.clone()),
+                RdpLaunch {
+                    config,
+                    reconnect: None,
+                    ssh: None,
+                    view: None,
+                    secret: Secret::new(String::new()).into(),
+                },
+                slot,
+                window,
+                cx,
+            );
+            let id = ws.primary.focused();
+            ws.move_dragged_tab(
+                ws.primary.tabs[ws.primary.active].id,
+                None,
+                None,
+                window,
+                cx,
+            );
+            assert!(ws.primary.tabs.is_empty());
+            let Pane::Rdp(view) = &ws.panes[&id] else {
+                panic!("expected desktop")
+            };
+            let publish = view.update(cx, |view, _| view.simulate_desktop());
+            publish(1, 255);
+            (view.clone(), publish, ws.pane_window(id).unwrap())
+        });
+        let mut other = gpui::VisualTestContext::from_window(host, cx);
+        other.update(|window, _| window.activate_window());
+        other.run_until_parked();
+        let painted = |cx: &gpui::VisualTestContext| {
+            desktop.read_with(cx, |view, cx| {
+                view.painted_recently(cx.background_executor().now())
+            })
+        };
+        assert!(painted(&other));
+
+        owner.update_in(cx, |ws, window, cx| ws.lock_workspace(window, cx));
+        cx.run_until_parked();
+        let unlock = cx.debug_bounds("unlock-workspace").unwrap();
+        cx.background_executor
+            .advance_clock(Duration::from_secs(7200));
+        publish(2, 96);
+        desktop.update(&mut cx.cx, |_, cx| cx.notify());
+        other.run_until_parked();
+        assert!(!painted(&other));
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_input(PASSWORD);
+        cx.simulate_click(unlock.center(), Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| assert!(!ws.lock_screen.locked));
+
+        other.update(|window, _| window.activate_window());
+        other.run_until_parked();
+        assert!(
+            painted(&other),
+            "new desktop frame was not painted after unlock"
+        );
+        let actions = other.debug_bounds("rdp-actions").unwrap();
+        other.simulate_click(actions.center(), Default::default());
+        // Disconnect is the last action and commits on key release.
+        for key in ["end", "enter"] {
+            other.simulate_keystrokes(key);
+            other.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+        }
+        other.run_until_parked();
+        assert!(
+            !desktop.read_with(cx, |view, _| view.is_running()),
+            "Disconnect did not run"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn empty_password_explains_unlock_without_starting_verification(

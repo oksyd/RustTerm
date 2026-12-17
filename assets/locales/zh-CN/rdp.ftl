@@ -469,6 +469,9 @@ rdp-clipboard-text = 文本
 
 rdp-clipboard-image = 图片
 
+rdp-clipboard-waiting-for-file-read = 远程剪贴板已就绪，等待远端读取文件…
+rdp-clipboard-no-file-request = 远端尚未请求文件，可尝试在远程文件管理器中粘贴。
+rdp-clipboard-reading-file = 远端正在读取文件内容…
 rdp-clipboard-files = 文件
 
 rdp-clipboard-unavailable-detail = 远程剪贴板数据不可用，可能为空、格式不支持或被服务端拒绝。

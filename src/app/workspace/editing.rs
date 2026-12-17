@@ -85,11 +85,11 @@ impl Workspace {
             || self.closing
             || self.modal_saving
             || self.active_authentication(window, cx).is_some()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }
-        if let Some(Modal::Settings(form)) = &self.main_ui.dialog.modal {
+        if let Some(Modal::Settings(form)) = &self.primary.ui.dialog.modal {
             if matches!(
                 section,
                 SettingsSection::Security | SettingsSection::Sync | SettingsSection::Updates
@@ -100,11 +100,11 @@ impl Workspace {
             }
             return;
         }
-        if self.main_ui.dialog.modal.is_some() {
+        if self.primary.ui.dialog.modal.is_some() {
             return;
         }
         self.remember_popup_focus(window, cx);
-        self.main_ui.menu.open = None;
+        self.primary.ui.menu.open = None;
         self.ui_for_mut(window).palette.hide();
         let form = cx.new(|cx| {
             SettingsForm::new(
@@ -131,14 +131,15 @@ impl Workspace {
                     return;
                 }
                 if this.modal_dirty(cx) {
-                    this.main_ui.dialog.error = Some(i18n_key::UPDATES_SAVE_BEFORE_RESTART.into());
+                    this.primary.ui.dialog.error =
+                        Some(i18n_key::UPDATES_SAVE_BEFORE_RESTART.into());
                     cx.notify();
                     return;
                 }
                 this.confirm_exit(true, window, cx);
             },
         ));
-        self.main_ui.dialog.modal = Some(Modal::Settings(form));
+        self.primary.ui.dialog.modal = Some(Modal::Settings(form));
         cx.notify();
     }
 
@@ -217,7 +218,7 @@ impl Workspace {
     }
 
     pub(super) fn modal_dirty(&self, cx: &App) -> bool {
-        match &self.main_ui.dialog.modal {
+        match &self.primary.ui.dialog.modal {
             Some(Modal::Profile(form)) => form.read(cx).is_dirty(cx),
             Some(Modal::Settings(form)) => {
                 form.read(cx).is_dirty(cx) || form.read(cx).has_sync_edits(cx)
@@ -231,7 +232,7 @@ impl Workspace {
         // Theme selection is a visual preview. A successful save updates the
         // config first; every other dismissal restores the committed choice.
         crate::app::ui::set_theme(self.config.settings.app_theme, cx);
-        self.main_ui.dialog.reset();
+        self.primary.ui.dialog.reset();
         self.modal_observer = None;
         self.modal_action_subscription = None;
         self.settings_position = Default::default();
@@ -239,7 +240,7 @@ impl Workspace {
     }
 
     pub(super) fn dismiss_window_modal(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if window.window_handle() == self.main_window {
+        if window.window_handle() == self.primary.state.handle {
             self.dismiss_modal(cx);
         } else {
             self.ui_for_mut(window).dialog.reset();
@@ -277,10 +278,10 @@ impl Workspace {
         let dialog = &self.ui_for(window).dialog;
         let inputs = dialog.inputs(cx);
         let newly_opened = dialog.inputs_bound.is_none();
-        if newly_opened && inputs.is_empty() && !self.window_state.prompts.is_busy() {
+        if newly_opened && inputs.is_empty() && !self.host_state(window).prompts.is_busy() {
             self.restore_focus(window, cx);
         }
-        if window.window_handle() == self.main_window && self.modal_observer.is_none() {
+        if window.window_handle() == self.primary.state.handle && self.modal_observer.is_none() {
             self.modal_observer = match &self.ui_for(window).dialog.modal {
                 Some(Modal::Profile(form)) => {
                     let mut stamp = form.read(cx).change_stamp(cx);
@@ -337,7 +338,7 @@ impl Workspace {
                         return;
                     }
                     if !matches!(event, InputEvent::Submit)
-                        || this.window_state.is_locked()
+                        || this.primary.state.is_locked()
                         || this.ui_for(window).dialog.composing(cx)
                         || this.closing
                         || this.modal_saving
@@ -416,7 +417,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_state.is_locked() {
+        if self.primary.state.is_locked() {
             return;
         }
         if let Some(Connection::Rdp(config)) = profile.as_ref().map(|p| &p.connection)
@@ -438,7 +439,7 @@ impl Workspace {
                 self.config.groups.clone(),
                 self.config.profiles.clone(),
                 default_group,
-                self.window_state.prompts.clone(),
+                self.host_state(window).prompts.clone(),
                 cx,
             );
             form.set_key_storage(&self.path, self.config.app_lock.password_hash.clone());
@@ -452,7 +453,7 @@ impl Workspace {
             },
         ));
         form.read(cx).focus(window, cx);
-        self.main_ui.dialog.modal = Some(Modal::Profile(form));
+        self.primary.ui.dialog.modal = Some(Modal::Profile(form));
         cx.notify();
     }
     pub(super) fn request_leave_modal(
@@ -461,14 +462,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_state.is_locked()
-            || (self.modal_saving && window.window_handle() == self.main_window)
+        if self.primary.state.is_locked()
+            || (self.modal_saving && window.window_handle() == self.primary.state.handle)
             || self.ui_for(window).dialog.composing(cx)
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }
-        if window.window_handle() != self.main_window || !self.modal_dirty(cx) {
+        if window.window_handle() != self.primary.state.handle || !self.modal_dirty(cx) {
             if matches!(action, LeaveAction::CloseModal)
                 && matches!(self.ui_for(window).dialog.modal, Some(Modal::Auth { .. }))
             {
@@ -477,7 +478,7 @@ impl Workspace {
             self.finish_leaving_modal(action, window, cx);
             return;
         }
-        let Some(permit) = self.window_state.prompts.acquire() else {
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
         let generation = self.modal_generation;
@@ -574,7 +575,7 @@ impl Workspace {
     }
     fn edited_config(&self, cx: &App) -> anyhow::Result<AppConfig> {
         let mut config = self.config.clone();
-        match &self.main_ui.dialog.modal {
+        match &self.primary.ui.dialog.modal {
             Some(Modal::Profile(form)) => {
                 let profile = form.read(cx).profile(&self.config.profiles, cx)?;
                 apply_profile(&mut config, profile);
@@ -629,9 +630,9 @@ impl Workspace {
     pub(super) fn save_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Modal::SessionAlias { pane, input }) = self.modal_in(window) {
             if self.closing
-                || self.window_state.is_locked()
+                || self.primary.state.is_locked()
                 || self.ui_for(window).dialog.composing(cx)
-                || self.window_state.prompts.is_busy()
+                || self.host_state(window).prompts.is_busy()
                 || !self.modal_submit_enabled(window, cx)
             {
                 return;
@@ -654,11 +655,11 @@ impl Workspace {
             return;
         }
         if !self.save_failed
-            && matches!(&self.main_ui.dialog.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx))
+            && matches!(&self.primary.ui.dialog.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx))
         {
             return;
         }
-        let action = match &self.main_ui.dialog.modal {
+        let action = match &self.primary.ui.dialog.modal {
             Some(Modal::Settings(form)) if form.read(cx).continue_sync_after_save(cx) => {
                 LeaveAction::ContinueSync
             }
@@ -673,16 +674,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.closing
-            || self.window_state.is_locked()
+            || self.primary.state.is_locked()
             || self.modal_saving
-            || self.main_ui.dialog.composing(cx)
-            || self.window_state.prompts.is_busy()
+            || self.primary.ui.dialog.composing(cx)
+            || self.host_state(window).prompts.is_busy()
         {
             return;
         }
         let changes = self
             .edited_config(cx)
-            .and_then(|_| match &self.main_ui.dialog.modal {
+            .and_then(|_| match &self.primary.ui.dialog.modal {
                 Some(Modal::Settings(form)) => Ok((form.read(cx).lock_change(cx)?, None)),
                 Some(Modal::Profile(form)) => {
                     let form = form.read(cx);
@@ -701,7 +702,7 @@ impl Workspace {
         let (lock_change, credential_change) = match changes {
             Ok(change) => change,
             Err(error) => {
-                let shown = match &self.main_ui.dialog.modal {
+                let shown = match &self.primary.ui.dialog.modal {
                     Some(Modal::Profile(form)) => form.update(cx, |form, cx| {
                         form.reveal_validation_error(&error, window, cx)
                     }),
@@ -710,7 +711,7 @@ impl Workspace {
                     }),
                     _ => false,
                 };
-                self.main_ui.dialog.error = (!shown).then(|| Message::from_error(error));
+                self.primary.ui.dialog.error = (!shown).then(|| Message::from_error(error));
                 cx.notify();
                 return;
             }
@@ -718,7 +719,7 @@ impl Workspace {
         let changing_lock = lock_change.is_some();
         let sync_session = self.git_sync.session.clone();
         if changing_lock && self.git_sync.busy {
-            self.main_ui.dialog.error = Some(i18n_key::SYNC_WAIT_FOR_OPERATION.into());
+            self.primary.ui.dialog.error = Some(i18n_key::SYNC_WAIT_FOR_OPERATION.into());
             cx.notify();
             return;
         }
@@ -729,7 +730,7 @@ impl Workspace {
         self.modal_saving = true;
         let generation = self.modal_generation;
         // The captured secrets survive an idle lock. Keep the draft intact for write retries.
-        self.main_ui.dialog.focus.focus(window);
+        self.primary.ui.dialog.focus.focus(window);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             // Only saves and current credential writes can change the commit snapshot.
@@ -753,7 +754,7 @@ impl Workspace {
                 Ok(Err(error)) => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.modal_saving = false;
-                        this.main_ui.dialog.error = Some(Message::from_error(error));
+                        this.primary.ui.dialog.error = Some(Message::from_error(error));
                         this.restore_focus(window, cx);
                         cx.notify();
                     });
@@ -814,7 +815,7 @@ impl Workspace {
                         .map_or_else(|error| error.was_committed(), |_| true);
                     if changing_lock && committed {
                         this.apply_lock_settings(candidate.app_lock.clone(), cx);
-                        if let Some(Modal::Settings(form)) = &this.main_ui.dialog.modal {
+                        if let Some(Modal::Settings(form)) = &this.primary.ui.dialog.modal {
                             form.update(cx, |form, cx| {
                                 form.accept_lock_config(&candidate.app_lock, cx)
                             });
@@ -855,11 +856,11 @@ impl Workspace {
                                 } else {
                                     Message::from_error(error)
                                 };
-                            this.main_ui.dialog.error = Some(message);
+                            this.primary.ui.dialog.error = Some(message);
                             this.cleanup_credentials(cx);
-                            if this.window_state.is_locked() {
+                            if this.primary.state.is_locked() {
                                 this.focus_lock_password(window, cx);
-                            } else if let Some(input) = this.main_ui.dialog.inputs(cx).first() {
+                            } else if let Some(input) = this.primary.ui.dialog.inputs(cx).first() {
                                 input.read(cx).focus(window);
                             }
                         }
@@ -926,7 +927,7 @@ impl Workspace {
         let Some(profile) = self.config.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };
-        let Some(permit) = self.window_state.prompts.acquire() else {
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
         let response = window.prompt(
@@ -983,7 +984,7 @@ impl Workspace {
         .detach();
     }
     pub(super) fn delete_group(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(permit) = self.window_state.prompts.acquire() else {
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
         let response = window.prompt(
@@ -1039,7 +1040,7 @@ mod tests {
         };
         let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
         owner.update_in(cx, |ws, window, cx| {
-            let pane = ws.focused;
+            let pane = ws.primary.focused();
             ws.pane_profiles
                 .bind(pane, profile.clone(), &ws.config.profiles);
             ws.persist_workspace(cx);

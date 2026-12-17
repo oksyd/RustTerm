@@ -146,21 +146,15 @@ pub struct Workspace {
     _lock: ConfigLock,
     #[cfg(windows)]
     activation: Option<crate::app::instance_activation::Registration>,
-    tabs: Vec<Tab>,
-    main_window: gpui::AnyWindowHandle,
-    detached: BTreeMap<gpui::WindowId, tab_windows::DetachedTabs>,
-    tab_history: tab_history::TabHistory,
+    primary: tab_windows::SessionWindow,
+    detached: BTreeMap<gpui::WindowId, tab_windows::SessionWindow>,
     opening_initial_tabs: bool,
-    collapsed_tab_groups: HashSet<Uuid>,
-    tab_group_colors: tab_groups::TabGroupColors,
     save_confirmation: Option<gpui::Task<()>>,
     panes: HashMap<usize, Pane>,
     pane_ui: HashMap<usize, window_ui::PaneUi>,
     pane_profiles: targets::PaneProfiles,
     session_names: session_names::SessionNames,
     subscriptions: HashMap<usize, Subscription>,
-    active: usize,
-    focused: usize,
     next_id: usize,
     notices: status::Notices,
     command_notices: Vec<crate::app::pane::CommandCompletion>,
@@ -174,7 +168,6 @@ pub struct Workspace {
     _bounds: Subscription,
     #[cfg(windows)]
     window_placement: super::window_placement::Tracker,
-    window_state: WindowState,
     modal_generation: usize,
     closing: bool,
     pending_credentials: usize,
@@ -183,8 +176,6 @@ pub struct Workspace {
     persisted_credentials: HashSet<CredentialRef>,
     session_filter: Entity<TextInput>,
     _filter_subscription: Subscription,
-    main_ui: window_ui::WindowUi,
-    dock: utilities::SessionDock,
     settings_position: dialogs::SettingsPosition,
     files: HashMap<usize, Entity<FileTransferView>>,
     files_subscriptions: HashMap<usize, Subscription>,
@@ -200,8 +191,6 @@ pub struct Workspace {
     sidebar_scroll: gpui::ScrollHandle,
     sidebar_visible: bool,
     sidebar_overlay_requested: bool,
-    zoomed: Option<usize>,
-    immersive_rdp: Option<usize>,
     modal_observer: Option<Subscription>,
     modal_saving: bool,
     lock_screen: locking::LockState,
@@ -242,13 +231,13 @@ impl Workspace {
             input
         });
         let filter_subscription = Self::subscribe_hosted(
-            |ws| Some(ws.main_window),
+            |ws| Some(ws.primary.state.handle),
             &session_filter,
             cx,
             |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Submit)
                     && !this.lock_screen.locked
-                    && this.main_ui.dialog.modal.is_none()
+                    && this.primary.ui.dialog.modal.is_none()
                     && !this.session_filter.read(cx).is_composing()
                 {
                     let profile = this.selected_filtered_profile(cx);
@@ -307,21 +296,15 @@ impl Workspace {
             }),
             paths,
             _lock: lock,
-            tabs: Vec::new(),
-            main_window: window.window_handle(),
+            primary: tab_windows::SessionWindow::new(window_state, panels, cx),
             detached: BTreeMap::new(),
-            tab_history: Default::default(),
             opening_initial_tabs: false,
-            collapsed_tab_groups: HashSet::new(),
-            tab_group_colors: tab_groups::TabGroupColors::default(),
             save_confirmation: None,
             panes: HashMap::new(),
             pane_ui: HashMap::new(),
             pane_profiles: targets::PaneProfiles::default(),
             session_names: session_names::SessionNames::default(),
             subscriptions: HashMap::new(),
-            active: 0,
-            focused: 0,
             next_id: 1,
             notices: Default::default(),
             command_notices: Vec::new(),
@@ -335,7 +318,6 @@ impl Workspace {
             _bounds: bounds,
             #[cfg(windows)]
             window_placement: super::window_placement::Tracker::default(),
-            window_state,
             modal_generation: 0,
             closing: false,
             pending_credentials: 0,
@@ -344,8 +326,6 @@ impl Workspace {
             persisted_credentials,
             session_filter,
             _filter_subscription: filter_subscription,
-            main_ui: window_ui::WindowUi::new(window.window_handle(), panels, cx),
-            dock: utilities::SessionDock::new(cx),
             settings_position: Default::default(),
             files: HashMap::new(),
             files_subscriptions: HashMap::new(),
@@ -361,8 +341,6 @@ impl Workspace {
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_visible: false,
             sidebar_overlay_requested: false,
-            zoomed: None,
-            immersive_rdp: None,
             modal_observer: None,
             modal_saving: false,
             lock_screen,
@@ -371,7 +349,7 @@ impl Workspace {
             session_auth: HashMap::new(),
             recovery: recovery::Recovery::default(),
         };
-        this.main_ui.placement =
+        this.primary.ui.placement =
             super::window_placement::capture(window, this.local.snapshot.main_placement(), cx);
         this.initialize_workspace_storage(state_status);
         this.initialize_lock(startup, window, cx);
@@ -395,20 +373,27 @@ impl Workspace {
         if self.lock_screen.locked {
             return self.close_locked(window, cx);
         }
-        if self.modal_saving || self.main_ui.dialog.composing(cx) {
+        if self.modal_saving || self.primary.ui.dialog.composing(cx) {
             return false;
         }
         if self.modal_dirty(cx) {
             self.request_leave_modal(LeaveAction::Exit, window, cx);
             return false;
         }
-        self.main_ui.menu.open = None;
+        self.primary.ui.menu.open = None;
         if self.confirming_close {
             return false;
         }
-        let Some(permit) = self.window_state.prompts.acquire() else {
+        // The quit dialog lists losses across the application. Hold each
+        // window's gate until the user cancels or the exit transaction ends.
+        let Some(permits) = self
+            .hosts()
+            .map(|host| host.state.prompts.acquire())
+            .collect::<Option<Vec<_>>>()
+        else {
             return false;
         };
+        let still_valid = move || permits.iter().all(|permit| permit.is_valid());
         self.confirming_close = true;
         let response = self.exit_prompt(cx).map(|prompt| prompt.ask(window, cx));
         cx.spawn_in(window, async move |this, cx| {
@@ -422,7 +407,7 @@ impl Workspace {
             }
             let started = this
                 .update(cx, |this, cx| {
-                    if !permit.is_valid() {
+                    if !still_valid() {
                         this.confirming_close = false;
                         cx.notify();
                         return false;
@@ -473,7 +458,7 @@ impl Workspace {
                 .update(cx, |this, cx| {
                     let forced = this.panes.values().any(|p| p.is_running(cx));
                     if forced {
-                        this.window_state.record("forced-application-exit", 0);
+                        this.primary.state.record("forced-application-exit", 0);
                     }
                     this.saving
                         || this.workspace_saving()
@@ -483,7 +468,7 @@ impl Workspace {
                 .unwrap_or(false);
             if incomplete {
                 let response = cx.update(|window, cx| {
-                    if !permit.is_valid() {
+                    if !still_valid() {
                         return None;
                     }
                     Some(window.prompt(
@@ -503,7 +488,7 @@ impl Workspace {
                     Ok(Some(response)) => response.await == Ok(1),
                     _ => false,
                 };
-                if !confirmed || !permit.is_valid() {
+                if !confirmed || !still_valid() {
                     let _ = this.update(cx, |this, cx| {
                         this.confirming_close = false;
                         this.closing = false;
@@ -514,7 +499,7 @@ impl Workspace {
             }
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
-                    if permit.is_valid() {
+                    if still_valid() {
                         this.finish_exit(restart, window, cx);
                     } else {
                         this.confirming_close = false;
@@ -572,8 +557,8 @@ impl Workspace {
         // every native window so the app's final-window hook can terminate.
         let others = std::mem::take(&mut self.detached)
             .into_values()
-            .map(|host| host.handle.into());
-        for handle in std::iter::once(self.main_window).chain(others) {
+            .map(|host| host.state.handle);
+        for handle in std::iter::once(self.primary.state.handle).chain(others) {
             if handle != window.window_handle() {
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());

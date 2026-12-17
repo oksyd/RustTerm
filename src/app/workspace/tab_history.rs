@@ -12,11 +12,7 @@ pub(super) struct TabHistory {
 
 impl TabHistory {
     pub(super) fn visit(&mut self, id: usize) {
-        self.finish();
-        self.promote(id);
-    }
-
-    fn promote(&mut self, id: usize) {
+        self.cancel();
         if let Some(index) = self.recent.iter().position(|&tab| tab == id) {
             self.recent[..=index].rotate_right(1);
         } else {
@@ -24,14 +20,16 @@ impl TabHistory {
         }
     }
 
-    pub(super) fn finish(&mut self) {
-        if let Some(id) = self.pending.take() {
-            self.promote(id);
-        }
+    pub(super) fn preview(&self) -> Option<usize> {
+        self.pending
+    }
+
+    pub(super) fn cancel(&mut self) -> bool {
+        self.pending.take().is_some()
     }
 
     pub(super) fn sync_open(&mut self, ids: impl Iterator<Item = usize> + Clone) {
-        self.finish();
+        self.cancel();
         let mut remaining: HashSet<_> = ids.clone().collect();
         self.recent.retain(|id| remaining.remove(id));
         self.recent.extend(ids.filter(|id| remaining.contains(id)));
@@ -59,11 +57,10 @@ impl TabHistory {
         }
     }
 
-    pub(super) fn step(&mut self, current: usize, reverse: bool) -> Option<usize> {
+    fn step(&self, current: usize, reverse: bool) -> Option<usize> {
         let index = self.recent.iter().position(|&id| id == current)?;
         let next = adjacent(index, self.recent.len(), reverse)?;
-        self.pending = Some(self.recent[next]);
-        self.pending
+        Some(self.recent[next])
     }
 }
 
@@ -79,38 +76,141 @@ pub(super) fn adjacent(index: usize, count: usize, reverse: bool) -> Option<usiz
 }
 
 impl Workspace {
-    pub(super) fn switch_tab(
+    pub(super) fn preview_tab_switch(
         &mut self,
         reverse: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let order = self.config.settings.tab_switch_order;
-        let host = window.window_handle().window_id();
-        let (history, tabs, active) = self
-            .detached
-            .get_mut(&host)
-            .map(|host| (&mut host.history, &host.tabs, host.active))
-            .unwrap_or((&mut self.tab_history, &self.tabs, self.active));
-        let next = match order {
-            TabSwitchOrder::TabBar => adjacent(active, tabs.len(), reverse),
-            TabSwitchOrder::RecentlyUsed => tabs
-                .get(active)
-                .and_then(|tab| history.step(tab.id, reverse))
-                .and_then(|id| tabs.iter().position(|tab| tab.id == id)),
+        let host = self.host_mut(window);
+        let Some(tab) = host.selected() else { return };
+        let current = host.history.preview().unwrap_or(tab.id);
+        host.history.pending = match order {
+            TabSwitchOrder::TabBar => host
+                .tabs
+                .iter()
+                .position(|tab| tab.id == current)
+                .and_then(|index| adjacent(index, host.tabs.len(), reverse))
+                .map(|index| host.tabs[index].id),
+            TabSwitchOrder::RecentlyUsed => host.history.step(current, reverse),
         };
-        let Some(index) = next else { return };
-        let id = tabs[index].id;
-        if order == TabSwitchOrder::TabBar {
-            history.visit(id);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_tab_switch(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let cancelled = self.host_mut(window).history.cancel();
+        if cancelled {
+            cx.notify();
         }
-        self.show_hosted_tab(index, window, cx);
+        cancelled
+    }
+
+    pub(super) fn commit_tab_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.host_mut(window).history.pending.take() else {
+            return;
+        };
+        let host = self.host(window);
+        if window.is_window_active()
+            && !self.lock_screen.locked
+            && !self.closing
+            && !host.ui.blocks_session_change()
+            && !host.state.prompts.is_busy()
+            && host.selected().is_none_or(|tab| tab.id != id)
+        {
+            self.select_hosted_tab(id, window, cx);
+        }
+        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn only_releasing_control_acknowledges_the_destination(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::workspace;
+        use crate::app::pane::{CommandCompletion, PaneEvent};
+        use rustterm::config::{Profile, Uuid};
+
+        for order in [TabSwitchOrder::RecentlyUsed, TabSwitchOrder::TabBar] {
+            let (_dir, owner, cx) = workspace(app, Default::default());
+            let (first, second, origin) = owner.update_in(cx, |ws, window, cx| {
+                window.activate_window();
+                ws.config.settings.tab_switch_order = order;
+                let first = ws.primary.focused();
+                ws.open_profile(
+                    Profile::local("Second", Default::default()),
+                    None,
+                    window,
+                    cx,
+                );
+                let second = ws.primary.focused();
+                ws.open_profile(
+                    Profile::local("Third", Default::default()),
+                    None,
+                    window,
+                    cx,
+                );
+                for pane in [first, second] {
+                    ws.pane_event(
+                        &PaneEvent::CommandFinished(CommandCompletion {
+                            pane,
+                            run: Uuid::new_v4(),
+                            command: 1,
+                            seconds: 30,
+                            exit_status: Some(0),
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+                (first, second, ws.primary.focused())
+            });
+            cx.run_until_parked();
+            let initial = cx.update(|window, cx| window.focused(cx).unwrap());
+            let strip = cx.debug_bounds("active-workspace-tab").unwrap();
+            let control = gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            };
+            cx.simulate_modifiers_change(control);
+            cx.simulate_keystrokes("ctrl-tab");
+            owner.read_with(cx, |ws, _| {
+                assert_eq!(ws.command_notices.len(), 2);
+                assert_eq!(ws.primary.focused(), origin);
+            });
+            assert!(cx.update(|window, _| initial.is_focused(window)));
+            assert_ne!(cx.debug_bounds("active-workspace-tab").unwrap(), strip);
+            cx.simulate_keystrokes("ctrl-tab");
+            assert_eq!(owner.read_with(cx, |ws, _| ws.command_notices.len()), 2);
+            cx.simulate_modifiers_change(Default::default());
+            cx.run_until_parked();
+            let (skipped, landed) = match order {
+                TabSwitchOrder::RecentlyUsed => (second, first),
+                TabSwitchOrder::TabBar => (first, second),
+            };
+            owner.read_with(cx, |ws, _| {
+                assert_eq!(ws.primary.focused(), landed);
+                assert_eq!(ws.command_notices.len(), 1);
+                assert_eq!(ws.command_notices[0].pane, skipped);
+            });
+            // A focus notification queued by an old frame cannot read a hidden tab.
+            owner.update_in(cx, |ws, window, cx| {
+                ws.pane_event(&PaneEvent::Focused(skipped), window, cx);
+                assert_eq!(ws.command_notices.len(), 1);
+            });
+            cx.simulate_modifiers_change(control);
+            cx.simulate_keystrokes("ctrl-shift-tab escape");
+            cx.simulate_modifiers_change(Default::default());
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                assert_eq!(ws.primary.focused(), landed);
+                assert_eq!(ws.command_notices.len(), 1);
+            });
+        }
+    }
 
     #[test]
     fn closing_tabs_respects_the_selected_order_and_keeps_surviving_focus() {
@@ -145,9 +245,9 @@ mod tests {
         assert_eq!(history.step(7, false), Some(1));
         assert_eq!(history.step(1, true), Some(7));
         assert_eq!(history.step(7, false), Some(1));
-        history.finish();
+        history.visit(1);
         assert_eq!(history.step(1, false), Some(2));
-        history.finish();
+        history.visit(2);
         assert_eq!(history.step(2, false), Some(1));
     }
 
@@ -158,7 +258,7 @@ mod tests {
         history.visit(80);
         history.sync_open([80, 10, 90, 30].into_iter());
         assert_eq!(history.step(80, true), Some(30));
-        history.finish();
+        history.visit(30);
         assert_eq!(history.step(30, false), Some(80));
         history.sync_open([30, 10].into_iter());
         history.visit(30);

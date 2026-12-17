@@ -225,6 +225,13 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn dismiss_pane_retry(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(stop) = self.recovery.stopped.get_mut(&id) {
+            *stop = StoppedRetry::Dismissed;
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_reconnect_progress(
         &self,
         id: usize,
@@ -236,6 +243,28 @@ impl Workspace {
             Some(StoppedRetry::Notice(message)) => Some(message),
             _ => None,
         };
+        if let Pane::Rdp(view) = pane {
+            use crate::app::rdp_view::DesktopRetry;
+            let retry = progress.and_then(|phase| {
+                if pane.diagnostic_state(cx) == "connected"
+                    || (phase == RetryProgress::Stopped && pane.is_running(cx))
+                {
+                    return None;
+                }
+                Some(match notice {
+                    Some(message) => DesktopRetry::Paused {
+                        reason: message.clone(),
+                        can_retry: self
+                            .pane_profiles
+                            .change(id, &self.config.profiles)
+                            .is_none(),
+                    },
+                    None => DesktopRetry::Progress(phase),
+                })
+            });
+            view.update(cx, |view, cx| view.set_retry(retry, cx));
+            return None;
+        }
         if let Pane::Terminal(view) = pane
             && view.read(cx).is_ssh()
         {
@@ -253,30 +282,24 @@ impl Workspace {
             return None;
         }
         let (content, can_retry) = if let Some(message) = notice {
-            (
-                ui::copyable_error(message.render()),
-                matches!(pane, Pane::Rdp(_))
-                    && self
-                        .pane_profiles
-                        .change(id, &self.config.profiles)
-                        .is_none(),
-            )
-        } else {
-            let detail = match pane {
-                Pane::Terminal(_) => i18n_key::WORKSPACE_RETRY_SSH_DETAIL,
-                Pane::Rdp(_) => i18n_key::WORKSPACE_RETRY_RDP_DETAIL,
-                _ => return None,
-            };
+            (ui::copyable_error(message.render()), false)
+        } else if let Pane::Terminal(_) = pane {
             let content = div()
                 .flex()
                 .flex_col()
                 .gap(px(3.))
                 .child(progress.label())
-                .child(div().text_color(rgb(ui::colors().muted)).child(tr(detail)));
+                .child(
+                    div()
+                        .text_color(rgb(ui::colors().muted))
+                        .child(tr(i18n_key::WORKSPACE_RETRY_SSH_DETAIL)),
+                );
             (
                 content,
                 !running && !matches!(progress, RetryProgress::Connecting { .. }),
             )
+        } else {
+            return None;
         };
         Some(
             div()
@@ -325,10 +348,7 @@ impl Workspace {
                     .debug_selector(|| "dismiss-reconnect-notice".into())
                     .tab_index(0)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(stop) = this.recovery.stopped.get_mut(&id) {
-                            *stop = StoppedRetry::Dismissed;
-                            cx.notify();
-                        }
+                        this.dismiss_pane_retry(id, cx);
                     }))
                 } else {
                     ui::text_button(
@@ -446,9 +466,8 @@ impl Workspace {
                 if this.closing {
                     return;
                 }
-                if this.window_state.is_locked()
+                if this.primary.state.is_locked()
                     || this.retry_window_busy(id, window, cx)
-                    || this.window_state.prompts.is_busy()
                 {
                     if let Some(retry) = this.recovery.retries.get_mut(&id) {
                         retry.due = Instant::now() + Duration::from_secs(2);
@@ -494,7 +513,7 @@ impl Workspace {
         if self.closing
             || self.lock_screen.locked
             || self.ui_for(window).palette.is_open()
-            || self.window_state.prompts.is_busy()
+            || self.host_state(window).prompts.is_busy()
             || self.ui_for(window).dialog.composing(cx)
             || self.active_authentication(window, cx).is_some()
             || self.ui_for(window).dialog.auth_credentials_loading()
@@ -807,7 +826,8 @@ impl Workspace {
             return true;
         };
         super::tab_windows::with_window(host, window, cx, |owner, cx| {
-            self.ui_for(owner).blocks_session_change()
+            self.host_state(owner).prompts.is_busy()
+                || self.ui_for(owner).blocks_session_change()
                 || self.awaiting_verification(id, cx)
                 || self.input_composing(owner, cx)
         })
@@ -824,7 +844,7 @@ impl Workspace {
                     ..
                 })
             ) {
-                let handle = host.handle;
+                let handle = host.state.handle;
                 let owner = cx.weak_entity();
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |_, window, cx| {
@@ -850,7 +870,6 @@ impl Workspace {
             return true;
         }
         if self.lock_screen.locked
-            || self.window_state.prompts.is_busy()
             || self
                 .recovery
                 .retries
@@ -1105,50 +1124,109 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn rdp_authentication_pause_clears_on_manual_reconnect_and_can_be_dismissed(
-        app: &mut gpui::TestAppContext,
-    ) {
-        use crate::app::rdp_view::RdpLaunch;
-        use rustterm::config::RdpConfig;
-
-        let (_directory, workspace, cx) = workspace(app);
-        let config = RdpConfig {
+    fn disconnected_rdp(
+        ws: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> (usize, Profile) {
+        let config = rustterm::config::RdpConfig {
             host: "127.0.0.1".into(),
             username: "test".into(),
             ..Default::default()
         };
-        let open_paused = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
-            let profile = Profile::rdp("Desktop", config.clone());
-            let slot = ws.reserve_pane(None, None);
-            ws.add_rdp(
-                profile.clone(),
-                RdpLaunch {
-                    config: config.clone(),
-                    secret: Secret::new(String::new()).into(),
-                    ssh: None,
-                    reconnect: None,
-                    view: None,
-                },
-                slot,
-                window,
-                cx,
+        let profile = Profile::rdp("Desktop", config.clone());
+        let slot = ws.reserve_pane(None, None);
+        ws.add_rdp(
+            profile.clone(),
+            crate::app::rdp_view::RdpLaunch {
+                config,
+                secret: Secret::new(String::new()).into(),
+                ssh: None,
+                reconnect: None,
+                view: None,
+            },
+            slot,
+            window,
+            cx,
+        );
+        let id = ws.primary.focused();
+        ws.panes[&id].close(cx);
+        (id, profile)
+    }
+
+    #[gpui::test]
+    fn long_rdp_diagnostics_scroll_without_pushing_recovery_actions_offscreen(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, workspace, cx) = workspace(app);
+        cx.simulate_resize(gpui::size(gpui::px(410.), gpui::px(288.)));
+        let pane = workspace.update_in(cx, |ws, window, cx| {
+            let (id, _) = disconnected_rdp(ws, window, cx);
+            ws.recovery.pause_reconnect(
+                id,
+                Message::from_error(
+                    "The connection could not be started. Check the server settings.\n".repeat(32),
+                ),
             );
-            let id = ws.focused;
-            ws.panes[&id].close(cx);
+            cx.notify();
+            id
+        });
+        cx.run_until_parked();
+        let card = cx.debug_bounds("rdp-connection-state").unwrap();
+        let dismiss = cx.debug_bounds("dismiss-reconnect-notice").unwrap();
+        let retry = cx.debug_bounds("retry-now").unwrap();
+        assert!(
+            card.bottom() <= gpui::px(288.) && card.right() <= gpui::px(410.),
+            "{card:?}"
+        );
+        for button in [dismiss, retry] {
+            assert!(
+                card.contains(&button.origin) && card.contains(&button.bottom_right()),
+                "{button:?} in {card:?}"
+            );
+        }
+        cx.simulate_click(dismiss.center(), Default::default());
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |ws, _| {
+            ws.recovery.progress(pane, Instant::now()).is_none()
+        }));
+        assert!(cx.debug_bounds("rdp-reconnect").is_some());
+    }
+
+    #[gpui::test]
+    fn rdp_authentication_pause_clears_on_manual_reconnect_and_can_be_dismissed(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, workspace, cx) = workspace(app);
+        let open_paused = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            let (id, profile) = disconnected_rdp(ws, window, cx);
             ws.reconnect_in_background(profile, id, cx);
             id
         };
         let first = workspace.update_in(cx, open_paused);
         let retry = cx.debug_bounds("retry-now").unwrap();
+        let card = cx
+            .debug_bounds("rdp-connection-state")
+            .expect("one connection card");
+        assert!(
+            card.contains(&retry.center()),
+            "the action belongs to the card"
+        );
+        assert!(
+            cx.debug_bounds("rdp-reconnect").is_none(),
+            "two competing recovery buttons"
+        );
         cx.simulate_click(retry.center(), gpui::Modifiers::default());
         let second = workspace.update_in(cx, |ws, window, cx| {
-            assert!(matches!(ws.main_ui.dialog.modal, Some(Modal::Auth { .. })));
+            assert!(matches!(
+                ws.primary.ui.dialog.modal,
+                Some(Modal::Auth { .. })
+            ));
             assert!(
                 ws.notices.latest().is_none(),
                 "stale pause in the authentication dialog"
             );
-            assert!(ws.render_reconnect_progress(first, cx).is_none());
+            assert!(ws.recovery.progress(first, Instant::now()).is_none());
             ws.cancel_reconnect_for_modal(window, cx);
             ws.dismiss_modal(cx);
             ws.notices
@@ -1157,9 +1235,12 @@ mod tests {
         });
         let dismiss = cx.debug_bounds("dismiss-reconnect-notice").unwrap();
         cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+        // GPUI retains the last bounds of a selector after removal. Check the
+        // replacement action and the actual retry state instead.
+        assert!(cx.debug_bounds("rdp-reconnect").is_some());
         workspace.update_in(cx, |ws, window, cx| {
-            assert!(ws.render_reconnect_progress(second, cx).is_none());
-            assert!(ws.render_reconnect_progress(first, cx).is_some());
+            assert!(ws.recovery.progress(second, Instant::now()).is_none());
+            assert!(ws.recovery.progress(first, Instant::now()).is_some());
             assert!(
                 !ws.recovery
                     .retry_ready(second, false, false, true, Instant::now())
@@ -1167,13 +1248,66 @@ mod tests {
             assert!(ws.recovery.retries.is_empty());
             let profile = ws.profile_for_pane(second, cx).unwrap();
             ws.open_or_focus_profile(profile, window, cx);
-            assert!(matches!(ws.main_ui.dialog.modal, Some(Modal::Auth { .. })));
+            assert!(matches!(
+                ws.primary.ui.dialog.modal,
+                Some(Modal::Auth { .. })
+            ));
             assert_eq!(
                 ws.notices.latest().cloned(),
                 Some(i18n_key::UPDATES_BUSY_EXIT.into())
             );
-            assert!(ws.render_reconnect_progress(first, cx).is_some());
+            assert!(ws.recovery.progress(first, Instant::now()).is_some());
         });
+    }
+
+    #[gpui::test]
+    fn rdp_retry_countdown_stop_and_manual_retry_share_one_card(app: &mut gpui::TestAppContext) {
+        let (_directory, workspace, cx) = workspace(app);
+        let id = workspace.update_in(cx, |ws, window, cx| {
+            let (id, _) = disconnected_rdp(ws, window, cx);
+            ws.config.settings.auto_reconnect = true;
+            ws.recovery
+                .retry_ready(id, false, false, true, Instant::now());
+            cx.notify();
+            id
+        });
+        let card = cx.debug_bounds("rdp-connection-state").unwrap();
+        let stop = cx.debug_bounds("retry-stop").unwrap();
+        assert!(card.contains(&stop.center()));
+        assert!(card.contains(&cx.debug_bounds("retry-now").unwrap().center()));
+        assert!(cx.debug_bounds("rdp-reconnect").is_none());
+        cx.simulate_click(stop.center(), Default::default());
+        assert!(cx.debug_bounds("dismiss-reconnect-notice").is_some());
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| ws.recovery.progress(id, Instant::now())),
+            Some(RetryProgress::Stopped)
+        );
+        assert!(cx.debug_bounds("retry-now").is_some());
+        assert!(cx.debug_bounds("rdp-reconnect").is_none());
+        workspace.update_in(cx, |ws, _, cx| {
+            ws.recovery.reset(id);
+            ws.recovery
+                .retry_ready(id, false, false, true, Instant::now());
+            let retry = ws.recovery.retries.get_mut(&id).unwrap();
+            retry.connecting = true;
+            retry.attempts = 1;
+            cx.notify();
+        });
+        workspace.update_in(cx, |ws, window, cx| {
+            assert!(matches!(&ws.panes[&id], Pane::Rdp(view) if !view.read(cx).can_retry_now()));
+            ws.pane_event(&PaneEvent::Reconnect(id), window, cx);
+            assert!(ws.modal_in(window).is_none());
+            assert_eq!(
+                ws.recovery.progress(id, Instant::now()),
+                Some(RetryProgress::Connecting { attempt: 1 })
+            );
+        });
+        let stop = cx.debug_bounds("retry-stop").unwrap();
+        cx.simulate_click(stop.center(), Default::default());
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| ws.recovery.progress(id, Instant::now())),
+            Some(RetryProgress::Stopped)
+        );
     }
 
     #[gpui::test]
@@ -1189,7 +1323,7 @@ mod tests {
                 window,
                 cx,
             );
-            let id = ws.focused;
+            let id = ws.primary.focused();
             let slot = ws.reserve_pane(Some(id), None);
             ws.add_session(
                 profile,
@@ -1222,11 +1356,29 @@ mod tests {
                 window,
                 cx,
             );
-            let first = ws.focused;
-            ws.move_dragged_tab(ws.tabs[ws.active].id, None, None, window, cx);
+            let first = ws.primary.focused();
+            ws.move_dragged_tab(
+                ws.primary.tabs[ws.primary.active].id,
+                None,
+                None,
+                window,
+                cx,
+            );
             ws.open_settings(crate::app::forms::SettingsSection::General, window, cx);
-            assert!(ws.retry_window_busy(ws.focused, window, cx));
+            assert!(ws.retry_window_busy(ws.primary.focused(), window, cx));
             assert!(!ws.retry_window_busy(first, window, cx));
+            let permit = ws
+                .detached
+                .values()
+                .next()
+                .unwrap()
+                .state
+                .prompts
+                .acquire()
+                .unwrap();
+            assert!(ws.retry_window_busy(first, window, cx));
+            drop(permit);
+            let _main = ws.host_state(window).prompts.acquire().unwrap();
             let now = Instant::now();
             ws.recovery.retry_ready(first, false, false, true, now);
             assert!(ws.recovery.progress(first, now).is_some());
@@ -1243,7 +1395,7 @@ mod tests {
     fn recovery_does_not_move_an_open_session_to_an_edited_gateway(app: &mut gpui::TestAppContext) {
         let (_directory, owner, cx) = workspace(app);
         owner.update_in(cx, |ws, window, cx| {
-            let id = ws.focused;
+            let id = ws.primary.focused();
             let mut gateway = Profile::ssh(
                 "route",
                 SshConfig {
@@ -1331,25 +1483,68 @@ mod tests {
         );
         let (_dir, owner, cx) = workspace_from(app, config, Some(state));
         owner.update_in(cx, |ws, window, cx| {
-            assert_eq!((ws.tabs.len(), ws.active), (2, 1));
-            assert_eq!(ws.tabs[1].title, "Selected");
-            assert_eq!(ws.focused, ws.tabs[1].focused);
+            assert_eq!((ws.primary.tabs.len(), ws.primary.active), (2, 1));
+            assert_eq!(ws.primary.tabs[1].title, "Selected");
+            assert_eq!(ws.primary.focused(), ws.primary.tabs[1].focused);
             assert!(ws.advance_restore(window, cx));
-            assert!(matches!(ws.panes[&ws.focused], Pane::Terminal(_)));
-            assert!(!matches!(ws.panes[&ws.tabs[0].focused], Pane::Terminal(_)));
+            assert!(matches!(ws.panes[&ws.primary.focused()], Pane::Terminal(_)));
+            assert!(!matches!(
+                ws.panes[&ws.primary.tabs[0].focused],
+                Pane::Terminal(_)
+            ));
             ws.cancel_workspace_recovery(window, cx);
             assert!(!ws.advance_restore(window, cx));
-            assert_eq!(ws.tabs.len(), 2);
-            assert!(!matches!(ws.panes[&ws.tabs[0].focused], Pane::Terminal(_)));
+            assert_eq!(ws.primary.tabs.len(), 2);
+            assert!(!matches!(
+                ws.panes[&ws.primary.tabs[0].focused],
+                Pane::Terminal(_)
+            ));
             ws.set_active(0, window, cx);
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(owner.read_with(cx, |ws, _| matches!(
-            ws.panes[&ws.focused],
+            ws.panes[&ws.primary.focused()],
             Pane::Terminal(_)
         )));
+    }
+
+    #[gpui::test]
+    fn restore_starts_the_focused_window_before_an_inactive_primary_window(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (config, mut state) = startup_layout(
+            &[
+                Profile::local("Background", LocalConfig::default()),
+                Profile::local("Foreground", LocalConfig::default()),
+            ],
+            0,
+        );
+        let tabs = state.snapshot.windows[0].tabs.split_off(1);
+        state.snapshot.windows.push(rustterm::config::SavedWindow {
+            tabs,
+            ..Default::default()
+        });
+        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+        let handle = owner.read_with(cx, |ws, _| {
+            ws.detached.values().next().unwrap().state.handle
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        other.update(|window, _| window.activate_window());
+        other.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(cx.active_window() == Some(handle));
+            let id = ws.detached[&handle.window_id()].focused();
+            assert!(ws.advance_restore(window,cx));
+            assert!(ws.panes[&id].is_connecting(cx));
+            assert!(matches!(&ws.panes[&ws.primary.focused()], Pane::Pending(view) if view.read(cx).scheduled()));
+        });
+        other.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            let focused = ws.detached[&handle.window_id()].focused();
+            assert!(matches!(ws.panes[&focused], Pane::Terminal(_)));
+        });
     }
 
     #[gpui::test]
@@ -1372,7 +1567,7 @@ mod tests {
         });
         let (_dir, owner, cx) = workspace_from(app, config, Some(state));
         let remaining = owner.read_with(cx, |ws, _| {
-            ws.detached.values().next().unwrap().handle.into()
+            ws.detached.values().next().unwrap().state.handle
         });
         assert!(!cx.simulate_close());
         cx.run_until_parked();
@@ -1385,8 +1580,8 @@ mod tests {
             other.run_until_parked();
         }
         owner.update_in(&mut other, |ws, window, cx| {
-            assert_eq!(ws.tabs.len(), 2);
-            assert_eq!(ws.tabs[ws.active].title, "Foreground");
+            assert_eq!(ws.primary.tabs.len(), 2);
+            assert_eq!(ws.primary.tabs[ws.primary.active].title, "Foreground");
             assert_eq!(ws.panes.len(), 2);
             assert!(
                 ws.panes
@@ -1394,7 +1589,7 @@ mod tests {
                     .all(|pane| matches!(pane, Pane::Terminal(_)))
             );
             assert!(
-                ws.panes[&ws.focused]
+                ws.panes[&ws.primary.focused()]
                     .focus_handle(cx)
                     .contains_focused(window, cx)
             );
@@ -1428,7 +1623,7 @@ mod tests {
             let preparing = |id| matches!(&ws.panes[&id], Pane::Pending(view) if matches!(view.read(cx).state, crate::app::pane::PendingState::Preparing { .. }));
             assert!(preparing(other.tabs[4].focused));
             assert_eq!(ws.panes.keys().filter(|&&id| preparing(id)).count(), 3);
-            let handle = other.handle.into();
+            let handle = other.state.handle;
             ws.cancel_workspace_recovery(window, cx);
             handle
         });
@@ -1473,7 +1668,7 @@ mod tests {
             let Connection::Rdp(settings) = &mut saved.connection else { unreachable!() };
             settings.persistent_bitmap_cache = !settings.persistent_bitmap_cache;
             let updated = saved.connection.clone();
-            ws.pane_event(&PaneEvent::Reconnect(ws.focused), window, cx);
+            ws.pane_event(&PaneEvent::Reconnect(ws.primary.focused()), window, cx);
             assert!(matches!(ws.modal_in(window), Some(Modal::Auth { profile, .. }) if profile.connection == updated));
             let snapshot = ws.workspace_for_profiles(&ws.config.profiles, cx);
             assert_eq!(snapshot.panes.len(), 1);
@@ -1550,13 +1745,13 @@ mod tests {
             assert!(profile_at_position(&saved, &ws.config.profiles).is_none());
             ws.advance_restore(window, cx);
             assert!(
-                matches!(&ws.panes[&ws.focused], Pane::Pending(view) if !view.read(cx).scheduled())
+                matches!(&ws.panes[&ws.primary.focused()], Pane::Pending(view) if !view.read(cx).scheduled())
             );
             assert!(
                 ws.workspace_for_profiles(&ws.config.profiles, cx)
                     .is_empty()
             );
-            ws.pane_event(&PaneEvent::Reconnect(ws.focused), window, cx);
+            ws.pane_event(&PaneEvent::Reconnect(ws.primary.focused()), window, cx);
             assert!(ws.modal_in(window).is_none());
         });
     }
@@ -1589,8 +1784,11 @@ mod tests {
                 ws.modal_in(window).is_none(),
                 "startup must never open a password dialog"
             );
-            assert_eq!((ws.tabs.len(), ws.active), (2, 0));
-            assert!(matches!(ws.panes[&ws.tabs[1].focused], Pane::Terminal(_)));
+            assert_eq!((ws.primary.tabs.len(), ws.primary.active), (2, 0));
+            assert!(matches!(
+                ws.panes[&ws.primary.tabs[1].focused],
+                Pane::Terminal(_)
+            ));
             assert!(ws.recovery_status().is_none());
             assert_eq!(
                 ws.workspace_for_profiles(&ws.config.profiles, cx)
@@ -1610,8 +1808,8 @@ mod tests {
             assert!(ws.modal_in(window).is_none());
             ws.set_active(1, window, cx);
             ws.open_or_focus_profile(remote, window, cx);
-            assert_eq!(ws.tabs.len(), 2);
-            assert_eq!(ws.active, 0);
+            assert_eq!(ws.primary.tabs.len(), 2);
+            assert_eq!(ws.primary.active, 0);
             assert!(matches!(ws.modal_in(window), Some(Modal::Auth { .. })));
         });
     }
@@ -1674,8 +1872,8 @@ mod tests {
                 ws.advance_restore(window, cx);
             }
             assert_eq!(ws.panes.len(), 3);
-            assert_eq!(ws.tabs.len(), 1);
-            assert_eq!(ws.tabs[0].title, "tab 0");
+            assert_eq!(ws.primary.tabs.len(), 1);
+            assert_eq!(ws.primary.tabs[0].title, "tab 0");
             assert_eq!(ws.detached.len(), 1);
             let group = ws.detached.values().next().unwrap();
             assert_eq!(group.active, 0);
@@ -1702,8 +1900,8 @@ mod tests {
                 ws.advance_restore(window, cx);
             }
             assert!(ws.detached.is_empty());
-            assert_eq!(ws.tabs.len(), 3);
-            assert_eq!(ws.tabs[ws.active].title, "tab 4");
+            assert_eq!(ws.primary.tabs.len(), 3);
+            assert_eq!(ws.primary.tabs[ws.primary.active].title, "tab 4");
         });
     }
 
@@ -1730,7 +1928,7 @@ mod tests {
                 window,
                 cx,
             );
-            let pane = ws.focused;
+            let pane = ws.primary.focused();
             let mut config = ws.config.clone();
             let Connection::Ssh(ssh) = &mut config.profiles.last_mut().unwrap().connection else {
                 panic!("expected SSH")
@@ -1811,12 +2009,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn restart_keeps_the_same_ssh_group_collapsed_only_in_its_own_window(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let profile = Profile::ssh(
+            "Build",
+            rustterm::config::SshConfig {
+                host: "build.example.org".into(),
+                ..Default::default()
+            },
+        );
+        let profiles = vec![profile.clone(); 4];
+        let (mut config, mut state) = startup_layout(&profiles, 1);
+        config.profiles.dedup_by_key(|entry| entry.id);
+        let tabs = state.snapshot.windows[0].tabs.split_off(2);
+        state.snapshot.windows.push(rustterm::config::SavedWindow {
+            tabs,
+            active: 1,
+            ..Default::default()
+        });
+        let (_dir, owner, cx) = workspace_from(app, config.clone(), Some(state));
+        let handle = owner.read_with(cx, |ws, _| {
+            ws.detached.values().next().unwrap().state.handle
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        let saved = owner.update_in(&mut other, |ws, window, cx| {
+            ws.toggle_tab_group(profile.id, window, cx);
+            // An autosave may run between Ctrl+Tab and releasing Ctrl.
+            ws.preview_tab_switch(false, window, cx);
+            let host = ws.host(window);
+            assert_eq!(host.history.preview(), Some(host.tabs[0].id));
+            ws.capture_workspace(cx);
+            ws.paths.save_workspace(&ws.local).unwrap();
+            ws.paths.load_workspace().0
+        });
+        let (_dir, owner, cx) = workspace_from(app, config, Some(saved));
+        owner.read_with(cx, |ws, _| {
+            let other = ws.detached.values().next().unwrap();
+            assert_eq!((ws.primary.active, other.active), (1, 1));
+            assert!(ws.primary.collapsed_tab_groups.is_empty());
+            assert!(other.collapsed_tab_groups.contains(&profile.id));
+        });
+    }
+
+    #[gpui::test]
     fn restart_preserves_window_groups_split_focus_and_selection(app: &mut gpui::TestAppContext) {
         let (_dir, owner, cx) = workspace(app);
         let saved = owner.update_in(cx, |ws, window, cx| {
             ws.config.settings.restore_workspace = true;
             let profile = ws.config.profiles.last().unwrap().clone();
-            let first = ws.focused;
+            let first = ws.primary.focused();
             ws.open_profile_at(
                 profile.clone(),
                 None,
@@ -1824,19 +2066,19 @@ mod tests {
                 window,
                 cx,
             );
-            let second = ws.focused;
+            let second = ws.primary.focused();
             assert_ne!(first, second);
-            let PaneNode::Split { ratio, .. } = &mut ws.tabs[0].layout else {
+            let PaneNode::Split { ratio, .. } = &mut ws.primary.tabs[0].layout else {
                 panic!("expected a split")
             };
             *ratio = 0.38;
-            ws.tabs[0].title = "pair".into();
-            ws.tabs[0].pinned = true;
-            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
+            ws.primary.tabs[0].title = "pair".into();
+            ws.primary.tabs[0].pinned = true;
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
             let other = ws.tab_host_for_pane(first).unwrap();
             ws.open_profile(profile.clone(), None, window, cx);
-            ws.tabs[0].title = "single".into();
-            ws.move_dragged_tab(ws.tabs[0].id, Some(other), None, window, cx);
+            ws.primary.tabs[0].title = "single".into();
+            ws.move_dragged_tab(ws.primary.tabs[0].id, Some(other), None, window, cx);
             ws.open_profile(profile.clone(), None, window, cx);
             ws.open_profile(profile, None, window, cx);
             ws.set_active(0, window, cx);
@@ -1861,7 +2103,10 @@ mod tests {
                     .values()
                     .all(|pane| matches!(pane, Pane::Terminal(_)))
             );
-            assert_eq!((ws.tabs.len(), ws.active, ws.detached.len()), (2, 0, 1));
+            assert_eq!(
+                (ws.primary.tabs.len(), ws.primary.active, ws.detached.len()),
+                (2, 0, 1)
+            );
             let other = ws.detached.values().next().unwrap();
             assert_eq!((other.tabs.len(), other.active), (2, 1));
             let pair = &other.tabs[0];
@@ -1879,7 +2124,7 @@ mod tests {
             ));
             assert_eq!(ws.panes.len(), 5);
             for id in pair.layout.pane_ids() {
-                assert!(ws.pane_window(id) == Some(other.handle.into()));
+                assert!(ws.pane_window(id) == Some(other.state.handle));
             }
         });
     }
@@ -1893,17 +2138,24 @@ mod tests {
             ws.config.settings.restore_workspace = true;
             let profile = ws.config.profiles.last().unwrap().clone();
             ws.split(Axis::Horizontal, window, cx);
-            assert!(ws.tabs[0].layout.is_split());
-            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
-            let other = ws.detached.values().next().unwrap().handle.window_id();
+            assert!(ws.primary.tabs[0].layout.is_split());
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            let other = ws
+                .detached
+                .values()
+                .next()
+                .unwrap()
+                .state
+                .handle
+                .window_id();
             ws.open_profile(profile, None, window, cx);
-            ws.move_dragged_tab(ws.tabs[0].id, Some(other), None, window, cx);
+            ws.move_dragged_tab(ws.primary.tabs[0].id, Some(other), None, window, cx);
             ws.capture_workspace(cx);
             (ws.config.clone(), ws.local.clone())
         });
         let (_dir, owner, cx) = workspace_from(app, saved.0, Some(saved.1));
         owner.update_in(cx, |ws, window, cx| {
-            assert!(ws.tabs.is_empty());
+            assert!(ws.primary.tabs.is_empty());
             assert_eq!(ws.detached.len(), 1);
             assert_eq!(ws.detached.values().next().unwrap().tabs.len(), 2);
             ws.advance_restore(window, cx);
@@ -1917,8 +2169,11 @@ mod tests {
             let other = ws.detached.values().next().unwrap();
             assert_eq!(other.tabs.len(), 2);
             assert!(other.tabs[0].layout.is_split());
-            assert_eq!(ws.tabs.len(), 1);
-            assert_eq!(ws.pane_profiles.get(&ws.focused).unwrap().id, manual.id);
+            assert_eq!(ws.primary.tabs.len(), 1);
+            assert_eq!(
+                ws.pane_profiles.get(&ws.primary.focused()).unwrap().id,
+                manual.id
+            );
         });
         cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
@@ -1927,9 +2182,9 @@ mod tests {
                     .values()
                     .all(|pane| matches!(pane, Pane::Terminal(_)))
             );
-            assert_eq!(ws.tabs[0].title, "manual");
+            assert_eq!(ws.primary.tabs[0].title, "manual");
             assert!(
-                ws.panes[&ws.focused]
+                ws.panes[&ws.primary.focused()]
                     .focus_handle(cx)
                     .contains_focused(window, cx)
             );
@@ -1941,8 +2196,8 @@ mod tests {
         let (_dir, owner, cx) = workspace(app);
         let handle = owner.update_in(cx, |ws, window, cx| {
             ws.config.settings.restore_workspace = true;
-            ws.move_dragged_tab(ws.tabs[0].id, None, None, window, cx);
-            ws.detached.values().next().unwrap().handle.into()
+            ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            ws.detached.values().next().unwrap().state.handle
         });
         let expected = gpui::size(px(925.), px(653.));
         let other = gpui::VisualTestContext::from_window(handle, cx);
@@ -1954,16 +2209,17 @@ mod tests {
         });
         let (_dir, owner, cx) = workspace_from(app, saved.0, Some(saved.1));
         owner.update_in(cx, |ws, window, cx| {
-            assert!(ws.tabs.is_empty());
+            assert!(ws.primary.tabs.is_empty());
             assert_eq!(ws.detached.len(), 1);
             ws.advance_restore(window, cx);
         });
         cx.run_until_parked();
         owner.update_in(cx, |ws, _, cx| {
-            assert!(ws.tabs.is_empty());
+            assert!(ws.primary.tabs.is_empty());
             let host = ws.detached.values().next().unwrap();
             assert_eq!(host.tabs.len(), 1);
-            host.handle
+            host.state
+                .handle
                 .update(cx, |_, window, cx| {
                     assert_eq!(window.bounds().size, expected);
                     let pane = &ws.panes[&host.tabs[0].focused];
@@ -1979,11 +2235,11 @@ mod tests {
     ) {
         let (_directory, workspace, cx) = workspace(app);
         workspace.update_in(cx, |ws, window, cx| {
-            let detached = ws.tabs[0].id;
+            let detached = ws.primary.tabs[0].id;
             let profile = ws.config.profiles[0].clone();
             ws.open_profile(profile, None, window, cx);
             ws.move_dragged_tab(detached, None, None, window, cx);
-            assert_eq!((ws.tabs.len(), ws.detached.len()), (1, 1));
+            assert_eq!((ws.primary.tabs.len(), ws.detached.len()), (1, 1));
             ws.capture_workspace(cx);
             assert_eq!(ws.local.snapshot.windows.len(), 2);
             assert!(

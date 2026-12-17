@@ -117,18 +117,7 @@ impl RdpView {
                     .then(|| progress(transfer.received, Some(transfer.total))),
             });
         }
-        let transfer = self
-            .file_transfer
-            .as_ref()
-            .filter(|t| t.available && t.bytes_sent > 0)?;
-        // CLIPRDR can request ranges repeatedly. Bytes served are not a completion percentage.
-        Some(Activity {
-            source: Source::RdpSend(transfer.offer_id),
-            count: 1,
-            failed: 0,
-            detail: transfer.text(),
-            metric: Some(crate::app::file_transfer::format_bytes(transfer.bytes_sent)),
-        })
+        self.clipboard.upload_activity()
     }
 
     pub(super) fn refresh_clipboard_ownership(&self, cx: &App) {
@@ -333,7 +322,6 @@ impl RdpView {
             task: None,
             ownership: None,
         });
-        self.file_transfer = None;
         self.clipboard.feedback = None;
         #[cfg(not(windows))]
         drop(reader);
