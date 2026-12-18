@@ -4,9 +4,11 @@ version = "0.1.47"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.100.0"
-description = "A native desktop workspace for terminals, remote desktops, and databases"
+description = "Native SSH and RDP client with SFTP, terminal emulation, and database tools"
 repository = "https://github.com/oksyd/RustTerm"
 readme = "README.md"
+keywords = ["ssh", "rdp", "terminal", "sftp", "remote-desktop"]
+categories = ["network-programming", "database"]
 publish = true
 include = [
     "/Cargo.toml",

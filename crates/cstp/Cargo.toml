@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"
-description = "An AnyConnect-compatible SSL VPN client library for Rust"
+description = "Async TCP tunnels through Cisco AnyConnect-compatible SSL VPN gateways using CSTP"
 repository = "https://github.com/oksyd/RustTerm"
+keywords = ["anyconnect", "vpn", "ssl-vpn", "tunnel", "tokio"]
+categories = ["network-programming", "asynchronous"]
 include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [dependencies]
