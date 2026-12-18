@@ -36,6 +36,7 @@ fn select_context_target(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FileAction {
+    Travel(NavigationDirection),
     Upload,
     NewFolder,
     Preview,
@@ -47,6 +48,8 @@ pub(super) enum FileAction {
 }
 
 impl FileAction {
+    const HISTORY: [NavigationDirection; 2] =
+        [NavigationDirection::Back, NavigationDirection::Forward];
     const DIRECTORY_ACTIONS: [Self; 2] = [Self::Upload, Self::NewFolder];
     const LIST_SHORTCUTS: &[(Self, &str)] = &[(Self::Preview, "F4")];
 
@@ -87,6 +90,10 @@ impl FileAction {
 
     fn item(self) -> (Icon, &'static str) {
         match self {
+            Self::Travel(NavigationDirection::Back) => (Icon::ChevronLeft, i18n_key::SFTP_BACK),
+            Self::Travel(NavigationDirection::Forward) => {
+                (Icon::ChevronRight, i18n_key::SFTP_FORWARD)
+            }
             Self::Upload => (Icon::Upload, i18n_key::TERMINAL_UPLOAD),
             Self::NewFolder => (Icon::Folder, i18n_key::TERMINAL_NEW_FOLDER),
             Self::Preview => (Icon::Eye, i18n_key::SFTP_PREVIEW),
@@ -108,6 +115,7 @@ impl FileAction {
         cx: &mut Context<FileTransferView>,
     ) {
         match self {
+            Self::Travel(direction) => view.travel(direction, cx),
             Self::Upload => view.choose_upload(window, cx),
             Self::NewFolder => view.begin_name(false, window, cx),
             Self::Preview => view.preview_selected(cx),
@@ -137,6 +145,16 @@ fn copy_remote_paths(entries: &[SftpEntry], selected: &BTreeSet<usize>, cx: &mut
 }
 
 impl FileTransferView {
+    pub(super) fn history_buttons(&self, cx: &Context<Self>) -> [gpui::Stateful<gpui::Div>; 2] {
+        FileAction::HISTORY.map(|direction| {
+            let (icon, label) = FileAction::Travel(direction).item();
+            let enabled = self.unavailable_reason(true).is_none()
+                && self.history.destination(direction).is_some();
+            ui::icon_button_enabled(label, icon, label, enabled)
+                .on_click(cx.listener(move |this, _, _, cx| this.travel(direction, cx)))
+        })
+    }
+
     pub(super) fn open_listing_menu(
         &mut self,
         index: Option<usize>,
@@ -260,13 +278,21 @@ impl FileTransferView {
             .top(area.top())
             .w(area.size.width)
             .max_h(area.size.height)
+            .when(!self.wide, |popup| {
+                popup.children(
+                    FileAction::HISTORY
+                        .into_iter()
+                        .filter(|direction| self.history.destination(*direction).is_some())
+                        .map(|direction| {
+                            self.action_row(menu, FileAction::Travel(direction), unavailable, cx)
+                        }),
+                )
+            })
             .children(
                 FileAction::DIRECTORY_ACTIONS
                     .into_iter()
                     .map(|action| self.action_row(menu, action, unavailable, cx)),
             )
-            .child(separator())
-            .child(self.render_conflict_policy(cx))
             .child(separator())
             .child(self.action_row(menu, FileAction::Disconnect, None, cx));
         div()

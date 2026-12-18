@@ -28,6 +28,12 @@ workspace-arguments-json-array = Arguments (JSON array)
 
 workspace-automatic-reconnect-paused-for-name-reconnect-manually-to-authenticate = Automatic reconnect paused for { $name }. Reconnect manually to authenticate.
 workspace-target-changed = The destination or tunnel changed. Reopen the connection from the connection list.
+workspace-target-review = Connection settings for “{ $name }” changed
+workspace-target-comparison =
+    Previous   { $before }
+    Current    { $after }
+workspace-target-options-changed = Connection options or authentication settings changed.
+workspace-open-updated-profile = Open with new settings
 workspace-target-removed = This connection was deleted. Add it again to reconnect.
 workspace-previous-target = Previous target
 
@@ -48,6 +54,18 @@ workspace-close-panes-confirmation =
     }
 
 workspace-close-tab = Close tab
+workspace-close-tabs-summary = Close { $total } tabs?
+workspace-tabs-with-work =
+    { $count ->
+        [one] One tab has unfinished work.
+       *[other] { $count } tabs have unfinished work.
+    }
+workspace-close-unprotected =
+    { $count ->
+        [one] Close only the other tab
+       *[other] Close only the other { $count } tabs
+    }
+workspace-close-all-targets = Close all
 workspace-disconnect-named-session = Disconnect “{ $name }”?
 workspace-close-named-session = Close “{ $name }”?
 workspace-close-running-sessions =
@@ -86,6 +104,9 @@ workspace-finish-window-dialog = Finish the dialog in the target window, then tr
 workspace-session-no-longer-open = This session is no longer open.
 workspace-connection-unavailable = This connection is no longer available.
 workspace-quick-open-connection = Quick open connection…
+workspace-pick-again = Selection unavailable. Choose another result.
+workspace-quick-open-saved = Saved connections
+workspace-quick-open-new-ssh = New SSH session
 workspace-quick-open-another-ssh = Enter opens a new SSH session · { $count } already open
 workspace-quick-open-switch-desktop = Enter switches to the open remote desktop
 workspace-quick-open-switch-session = Enter switches to the open session
@@ -307,6 +328,10 @@ workspace-named-pane-count =
 workspace-new-group = New group…
 
 workspace-new-local-terminal = New local terminal
+workspace-reopen-closed-tab = Reopen closed tab
+workspace-recently-closed = Recently closed
+workspace-closed-split = { $count } panes
+workspace-closed-tab-unavailable = A connection in this tab changed or was removed. Open it from the connection list.
 
 workspace-new-local-workspace-tab-ctrl-shift-t = New local workspace tab · Ctrl+Shift+T
 
@@ -568,6 +593,11 @@ workspace-retry-stopped = Automatic retry stopped
 workspace-retry-now = Retry now
 
 workspace-retry-stop = Stop retrying
+workspace-gateway-outage = SSH gateway “{ $name }” unavailable
+workspace-gateway-impact = { $count } sessions affected · { $services }
+workspace-gateway-retry = Retry affected sessions
+workspace-gateway-pause = Pause retries
+workspace-gateway-review = Review gateway
 
 workspace-retry-ssh-detail = Previous output stays read-only. Reconnecting starts a new shell; previous commands are not resumed or replayed.
 
@@ -598,6 +628,8 @@ workspace-auth-required = This field is required.
 workspace-auth-session-only = Used for this connection only.
 
 workspace-zoom-needs-split = Split this tab into panes to zoom one of them.
+workspace-show-notices = Show notifications
+workspace-next-pane-needs-split = Split this tab to switch between panes.
 workspace-close-overlay-first = Close the panel covering the session first.
 workspace-select-terminal = Select a terminal session first.
 workspace-action-needs-session = Open a session first.

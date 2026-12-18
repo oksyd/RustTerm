@@ -1,12 +1,12 @@
 use super::{PADDING, TerminalKind, TerminalView};
-use crate::app::{layout::Axis, ui};
+use crate::app::ui;
 use gpui::{
     App, Bounds, ContentMask, Context, Font, FontFeatures, Pixels, SharedString, TextRun,
     UnderlineStyle, Window, fill, font, outline, point, px, rgb, size,
 };
 use rustterm::{
     color::{contrast, mix, readable_on},
-    config::Theme,
+    config::{Settings, Theme},
     terminal::{AnsiPalette, Cell, Cursor, CursorShape, MAX_COLUMNS, MAX_ROWS, SearchHighlight},
 };
 use std::sync::Arc;
@@ -88,63 +88,54 @@ impl TerminalView {
                 .as_ref()
                 .map_or(0., |snapshot| snapshot.scroll_fraction)
     }
-    pub fn minimum_size(&self) -> (f32, f32) {
-        let width =
-            f32::from(self.cell_width) * 20. + f32::from(self.gutter_width()) + 2. * PADDING;
-        let chrome = ui::PANE_HEADER_HEIGHT
-            + if self.search_origin.is_some() {
-                ui::SEARCH_HEIGHT
-            } else {
-                0.
-            };
+    pub(super) fn initial_cell(settings: &Settings) -> (Pixels, Pixels) {
         (
-            width.max(self.header_minimum_width()),
-            f32::from(self.line_height) * 6. + 2. * PADDING + chrome,
+            px(settings.font_size * 0.6),
+            px((settings.font_size * settings.line_height).ceil()),
         )
     }
 
-    pub fn can_split(&self, axis: Axis) -> bool {
-        let Some(bounds) = self.bounds else {
-            return false;
-        };
-        let width = f32::from(bounds.size.width);
-        let body_height = f32::from(bounds.size.height);
-        let minimum_width = self.minimum_size().0;
-        let minimum_body = f32::from(self.line_height) * 6. + 2. * PADDING;
-        let chrome = ui::PANE_HEADER_HEIGHT
-            + if self.search_origin.is_some() {
-                ui::SEARCH_HEIGHT
-            } else {
-                0.
-            };
-        match axis {
-            Axis::Horizontal => width >= minimum_width * 2. + 6. && body_height >= minimum_body,
-            Axis::Vertical => {
-                body_height + chrome >= (minimum_body + chrome) * 2. + 6. && width >= minimum_width
-            }
-        }
+    pub(in crate::app) fn initial_minimum_size(ssh: bool, settings: &Settings) -> (f32, f32) {
+        Self::minimum_for_cell(Self::initial_cell(settings), settings, ssh, false, false)
     }
 
-    fn header_minimum_width(&self) -> f32 {
+    pub fn minimum_size(&self) -> (f32, f32) {
+        Self::minimum_for_cell(
+            (self.cell_width, self.line_height),
+            &self.settings,
+            self.kind == TerminalKind::Ssh,
+            self.search_origin.is_some(),
+            self.viewed_run + 1 < self.runs.len(),
+        )
+    }
+
+    fn minimum_for_cell(
+        cell: (Pixels, Pixels),
+        settings: &Settings,
+        ssh: bool,
+        search: bool,
+        archive: bool,
+    ) -> (f32, f32) {
+        let width = f32::from(cell.0 * 20. + Self::gutter(cell.0, settings)) + 2. * PADDING;
         // Compact tools keep 28 px hit areas and leave room for the address.
-        (if self.kind == TerminalKind::Ssh {
-            320.
-        } else {
-            256.
-        }) + if self.viewed_run + 1 < self.runs.len() {
-            32.
-        } else {
-            0.
-        }
+        let header = (if ssh { 320. } else { 256. }) + if archive { 32. } else { 0. };
+        let chrome = ui::PANE_HEADER_HEIGHT + if search { ui::SEARCH_HEIGHT } else { 0. };
+        (
+            width.max(header),
+            f32::from(cell.1) * 6. + 2. * PADDING + chrome,
+        )
+    }
+
+    fn gutter(cell: Pixels, settings: &Settings) -> Pixels {
+        cell * gutter_columns(
+            settings.history_lines,
+            settings.line_numbers,
+            settings.line_timestamps,
+        ) as f32
     }
 
     pub(super) fn gutter_width(&self) -> Pixels {
-        self.cell_width
-            * gutter_columns(
-                self.settings.history_lines,
-                self.settings.line_numbers,
-                self.settings.line_timestamps,
-            ) as f32
+        Self::gutter(self.cell_width, &self.settings)
     }
 
     pub(super) fn layout_canvas(

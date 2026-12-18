@@ -1,7 +1,5 @@
 use super::*;
-use crate::app::interaction::PromptPermit;
 use crate::app::local_picker::{self, Purpose};
-use std::io;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LocalTarget {
@@ -60,8 +58,8 @@ impl TransferRequest {
         }
     }
 
-    fn jobs(self, paths: Vec<PathBuf>) -> Result<Vec<TransferJob>, rustterm::i18n::Message> {
-        match (self, paths.as_slice()) {
+    fn jobs(self, paths: &[PathBuf]) -> Result<Vec<TransferJob>, rustterm::i18n::Message> {
+        match (self, paths) {
             (Self::UploadTo(directory), _) => {
                 if paths.len() > MAX_TRANSFER_ROWS {
                     return Err(rustterm::i18n::Message::with_arg(
@@ -70,13 +68,17 @@ impl TransferRequest {
                         MAX_TRANSFER_ROWS,
                     ));
                 }
-                paths.into_iter().map(|local| {
+                paths.iter().map(|local| {
                     let name = local.file_name()
                         .and_then(|name| name.to_str())
                         .filter(|name| valid_remote_name(name))
-                        .ok_or(i18n_key::TERMINAL_A_SELECTED_FILE_HAS_AN_UNSUPPORTED_NAME_RENAME_IT_AND)?
-                        .to_owned();
-                    Ok(TransferJob {direction: Direction::Upload, local: LocalTarget::Ready(local), remote:remote_join(&directory, &name), name})
+                        .ok_or(i18n_key::TERMINAL_A_SELECTED_FILE_HAS_AN_UNSUPPORTED_NAME_RENAME_IT_AND)?;
+                    Ok(TransferJob {
+                        direction: Direction::Upload,
+                        local: LocalTarget::Ready(local.clone()),
+                        remote: remote_join(&directory, name),
+                        name: name.to_owned(),
+                    })
                 }).collect()
             }
             (Self::SaveAs(entry), [local]) => {
@@ -102,60 +104,28 @@ impl TransferRequest {
     }
 }
 
-enum SaveConflict {
-    New,
-    ExistingFile,
-}
-
-fn save_conflict(path: &Path) -> io::Result<SaveConflict> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SaveConflict::New),
-        Ok(metadata) if metadata.is_file() => Ok(SaveConflict::ExistingFile),
-        Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
-        Err(error) => Err(error),
-    }
-}
-
-async fn save_policy(
-    path: PathBuf,
-    permit: &PromptPermit,
-    cx: &mut gpui::AsyncWindowContext,
-) -> Result<Option<SftpConflictPolicy>, rustterm::i18n::Message> {
-    let local = path.clone();
-    let conflict = cx
-        .background_executor()
-        .spawn(async move { save_conflict(&local) })
-        .await;
-    match conflict {
-        // A new file appearing after selection must not be overwritten without consent.
-        Ok(SaveConflict::New) => Ok(Some(SftpConflictPolicy::Skip)),
-        Ok(SaveConflict::ExistingFile) if permit.is_valid() => {
-            let answer = cx
-                .prompt(
-                    PromptLevel::Warning,
-                    tr(i18n_key::SFTP_OVERWRITE_EXISTING_LOCAL_FILE),
-                    Some(&escaped_name(&path.to_string_lossy())),
-                    &[
-                        gpui::PromptButton::cancel(tr(i18n_key::COMMON_CANCEL)),
-                        gpui::PromptButton::new(tr(i18n_key::SFTP_OVERWRITE)),
-                    ],
-                )
-                .await;
-            Ok((answer == Ok(1)).then_some(SftpConflictPolicy::Overwrite))
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Err(
-            i18n_key::SFTP_OVERWRITE_CANNOT_REPLACE_FOLDERS_SYMBOLIC_LINKS_OR_SPECIAL_FILES.into(),
-        ),
-        Err(error) => Err(rustterm::i18n::Message::with_arg(
-            i18n_key::TERMINAL_FILE_SELECTION_FAILED_ERROR,
-            "error",
-            rustterm::i18n::Message::from_error(error),
-        )),
-    }
-}
-
 impl FileTransferView {
+    pub(super) fn enqueue_upload(
+        &mut self,
+        directory: String,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_request(TransferRequest::UploadTo(directory), paths, cx);
+    }
+
+    fn enqueue_request(
+        &mut self,
+        request: TransferRequest,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        match request.jobs(paths) {
+            Ok(jobs) => self.enqueue(jobs, cx),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     pub(super) fn choose_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pick_transfer(
             TransferRequest::UploadTo(self.directory.clone()),
@@ -258,7 +228,7 @@ impl FileTransferView {
         let Some(row) = self
             .queue
             .rows
-            .iter()
+            .iter_mut()
             .find(|row| row.id == id && row.waiting_for_name())
         else {
             self.cancel_name(window, cx);
@@ -272,66 +242,16 @@ impl FileTransferView {
             cx.notify();
             return;
         };
-        let policy = row.policy;
-        if policy != SftpConflictPolicy::Overwrite {
-            self.queue_named_download(id, path, policy, cx);
-            self.focus(window, cx);
-            return;
-        }
-        let Some(permit) = self.prompts.acquire() else {
-            return;
-        };
-        self.prompt_pending = true;
-        let generation = self.generation;
-        cx.spawn_in(window, async move |this, cx| {
-            let result = save_policy(path.clone(), &permit, cx).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if generation != this.generation {
-                    return;
-                }
-                let valid = permit.is_valid();
-                drop(permit);
-                this.prompt_pending = false;
-                if valid && !this.closed && this.client.is_connected() {
-                    match result {
-                        Ok(Some(policy)) => {
-                            this.queue_named_download(id, path, policy, cx);
-                            this.focus(window, cx);
-                        }
-                        Err(error) => this.error = Some(error),
-                        Ok(None) => {}
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn queue_named_download(
-        &mut self,
-        id: usize,
-        path: PathBuf,
-        policy: SftpConflictPolicy,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(row) = self
-            .queue
-            .rows
-            .iter_mut()
-            .find(|row| row.id == id && row.waiting_for_name())
-        else {
-            return;
-        };
         if let Some(name) = path.file_name() {
             row.name = name.to_string_lossy().into_owned();
         }
         row.local = LocalTarget::Ready(path);
-        row.policy = policy;
+        // Naming an incompatible child is a new, explicit destination.
+        row.policy = SftpConflictPolicy::ask();
         self.editor = None;
         self.error = None;
         self.drive_queue(cx);
+        self.focus(window, cx);
     }
 
     fn pick_transfer(
@@ -348,17 +268,10 @@ impl FileTransferView {
         };
         self.prompt_pending = true;
         let generation = self.generation;
-        let connection = self.terminal.read(cx).display_name().to_owned();
+        let connection = self.terminal.read(cx).operation_target();
         let response = local_picker::pick(request.purpose(), &connection, window, cx);
-        let policy = self.conflict_policy;
         cx.spawn_in(window, async move |this, cx| {
             let paths = response.await;
-            let policy = match (&request, paths.as_deref(), policy) {
-                (TransferRequest::SaveAs(_), Some([path]), SftpConflictPolicy::Overwrite) => {
-                    save_policy(path.clone(), &permit, cx).await
-                }
-                _ => Ok(Some(policy)),
-            };
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
                     return;
@@ -370,13 +283,8 @@ impl FileTransferView {
                     cx.notify();
                     return;
                 }
-                match (paths, policy) {
-                    (Some(paths), Ok(Some(policy))) => match request.jobs(paths) {
-                        Ok(jobs) => this.enqueue(jobs, policy, cx),
-                        Err(error) => this.error = Some(error),
-                    },
-                    (_, Err(error)) => this.error = Some(error),
-                    _ => {}
+                if let Some(paths) = paths {
+                    this.enqueue_request(request, &paths, cx);
                 }
                 this.refresh_completed_uploads(cx);
                 cx.notify();
@@ -410,7 +318,7 @@ mod tests {
         let saved = folder.join("renamed.txt");
         let plan = TransferRequest::download(vec![remote_file.clone()]);
         assert!(matches!(plan.purpose(), Purpose::SaveFile(name) if name == "source.txt"));
-        let jobs = plan.jobs(vec![saved.clone()]).unwrap();
+        let jobs = plan.jobs(std::slice::from_ref(&saved)).unwrap();
         assert_eq!(
             (&jobs[0].local, &jobs[0].remote, &jobs[0].name),
             (
@@ -423,7 +331,7 @@ mod tests {
         for batch in [vec![remote_dir.clone()], vec![remote_dir, remote_file]] {
             let plan = TransferRequest::download(batch.clone());
             assert!(matches!(plan.purpose(), Purpose::DownloadDirectory));
-            let jobs = plan.jobs(vec![folder.clone()]).unwrap();
+            let jobs = plan.jobs(std::slice::from_ref(&folder)).unwrap();
             let destinations: Vec<_> = jobs.into_iter().map(|job| job.local).collect();
             assert_eq!(
                 destinations,
@@ -443,7 +351,7 @@ mod tests {
         let file = entry(name, false);
         let folder = PathBuf::from("destination");
         let batch = TransferRequest::download(vec![entry("log.txt", false), file.clone()]);
-        let jobs = batch.jobs(vec![folder.clone()]).unwrap();
+        let jobs = batch.jobs(std::slice::from_ref(&folder)).unwrap();
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].local, LocalTarget::Ready(folder.join("log.txt")));
         assert_eq!(
@@ -458,54 +366,9 @@ mod tests {
 
         let renamed = folder.join("daily.csv");
         let jobs = TransferRequest::download(vec![file])
-            .jobs(vec![renamed.clone()])
+            .jobs(std::slice::from_ref(&renamed))
             .unwrap();
         assert_eq!(jobs[0].local, LocalTarget::Ready(renamed));
         assert_eq!(jobs[0].remote, "/remote/report:daily.csv");
-    }
-
-    #[test]
-    fn save_as_distinguishes_a_new_path_from_a_replaceable_file_and_rejects_special_targets() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("report.txt");
-        assert!(matches!(save_conflict(&file).unwrap(), SaveConflict::New));
-        std::fs::write(&file, b"original").unwrap();
-        assert!(matches!(
-            save_conflict(&file).unwrap(),
-            SaveConflict::ExistingFile
-        ));
-        assert!(save_conflict(dir.path()).is_err());
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("link");
-            std::os::unix::fs::symlink(&file, &link).unwrap();
-            assert!(save_conflict(&link).is_err());
-        }
-    }
-
-    #[gpui::test]
-    fn an_existing_save_destination_requires_explicit_overwrite(app: &mut gpui::TestAppContext) {
-        use futures_util::FutureExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("report.txt");
-        std::fs::write(&path, b"original").unwrap();
-        let cx = app.add_empty_window();
-        for (keys, expected) in [
-            ("enter", None),
-            ("right enter", Some(SftpConflictPolicy::Overwrite)),
-        ] {
-            let permit = PromptGate::default().acquire().unwrap();
-            let target = path.clone();
-            let task = cx.update(|window, cx| {
-                ui::prompt::install(cx);
-                window.spawn(cx, async move |cx| save_policy(target, &permit, cx).await)
-            });
-            let mut task = std::pin::pin!(task);
-            cx.run_until_parked();
-            assert!(task.as_mut().now_or_never().is_none());
-            cx.simulate_keystrokes(keys);
-            assert_eq!(task.now_or_never(), Some(Ok(expected)));
-        }
     }
 }

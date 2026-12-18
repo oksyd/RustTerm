@@ -7,6 +7,7 @@ mod closing;
 mod command_notice;
 mod connection_kind;
 mod connections;
+mod diagnosis;
 mod dialogs;
 mod docker;
 mod editing;

@@ -34,8 +34,9 @@ pub use resources::{
     DiskUsage, MemoryUsage, NetworkUsage, ResourceClient, ResourceError, ResourceSnapshot,
 };
 pub use sftp::{
-    SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome,
-    SftpTransferProgress, SftpTransferState, local_transfer_path, sftp_filename_parts,
+    SftpClient, SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision, SftpEntry,
+    SftpError, SftpTransfer, SftpTransferOutcome, SftpTransferProgress, SftpTransferState,
+    local_transfer_path, sftp_filename_parts,
 };
 pub use ssh::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
@@ -438,14 +439,14 @@ impl Session {
         let runtime = runtime()?;
         let (mut handle, terminal, commands) = Self::create(columns, rows, history)?;
         handle.protection = options.production_protection.into();
-        runtime.spawn(ssh::run(
+        runtime.spawn(crate::connection_progress::Progress::inherit(ssh::run(
             options,
             terminal,
             columns,
             rows,
             commands,
             handle.shared.clone(),
-        ));
+        )));
         Ok(handle)
     }
     pub fn spawn_telnet(
@@ -471,7 +472,7 @@ impl Session {
         let runtime = runtime()?;
         let (handle, terminal, commands) = Self::create(columns, rows, history)?;
         handle.shared.local_echo.store(true, Ordering::Release);
-        runtime.spawn(telnet::run(
+        runtime.spawn(crate::connection_progress::Progress::inherit(telnet::run(
             options,
             ssh,
             terminal,
@@ -479,7 +480,7 @@ impl Session {
             rows,
             commands,
             handle.shared.clone(),
-        ));
+        )));
         Ok(handle)
     }
     /// Nonblocking admission. Errors mean that the command was not accepted.

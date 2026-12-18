@@ -215,6 +215,7 @@ async fn on_probe_runtime(
 ) -> Result<ProbeOutcome, ProbeError> {
     let _guard = stop.clone().drop_guard();
     let (reply, result) = oneshot::channel();
+    let probe = crate::connection_progress::Progress::connecting(probe);
     runtime()?.spawn(async move {
         let result = tokio::select! {
             biased;
@@ -288,6 +289,7 @@ async fn run(
                 drop(stream);
                 return Ok(ProbeOutcome::new(ProbeKind::TelnetReachable));
             }
+            crate::connection_progress::Step::Destination.begin();
             let socket = tokio::time::timeout(
                 Duration::from_secs(config.timeout_secs),
                 tokio::net::TcpStream::connect((host, config.port)),
@@ -687,6 +689,7 @@ mod tests {
                 let options = SshOptions::from_config(&config, &secret, Default::default());
                 (Profile::ssh("Terminal", config), Some(options))
             };
+            let (attempt, path) = crate::connection_progress::Progress::channel();
             let failure = tokio::time::timeout(Duration::from_secs(5), async {
                 let (host_keys, _trust) = mpsc::channel(1);
                 let (certificates, _decisions) = mpsc::channel(1);
@@ -706,7 +709,17 @@ mod tests {
                             "expected a TLS handshake"
                         );
                     },
-                    test(request, host_keys, certificates, CancellationToken::new())
+                    attempt.track(test(
+                        request,
+                        host_keys,
+                        certificates,
+                        CancellationToken::new()
+                    ))
+                );
+                assert_eq!(
+                    path.borrow().current,
+                    Some(crate::connection_progress::Step::Vpn),
+                    "{protocol}"
                 );
                 outcome.unwrap_err()
             })
@@ -738,7 +751,17 @@ mod tests {
             ..Default::default()
         };
         let profile = Profile::sqlite("Local database", config.clone());
-        assert!(probe(profile, CancellationToken::new()).await.is_err());
+        let (attempt, path) = crate::connection_progress::Progress::channel();
+        assert!(
+            attempt
+                .track(probe(profile, CancellationToken::new()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            path.borrow().current,
+            Some(crate::connection_progress::Step::DatabaseFile)
+        );
         assert!(!config.path.exists());
         config.read_only = false;
         crate::database::create_sqlite(config.clone())

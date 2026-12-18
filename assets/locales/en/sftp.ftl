@@ -42,12 +42,19 @@ sftp-delete-selected-confirmation =
 sftp-directory-transfers-do-not-follow-symbolic-links-or-special-files = Directory transfers do not follow symbolic links or special files.
 
 sftp-edit-remote-path = Edit remote path (Ctrl+L)
+sftp-back = Back (Alt+←)
+sftp-forward = Forward (Alt+→)
 
 sftp-close-preview-before-browsing = Close the file preview to browse.
 
 sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = Double-click to open · Type to find a name · F4 to preview · Ctrl/Shift to select
 
-sftp-existing-files = Existing files:
+sftp-conflict = Name conflict
+sftp-keep-both = Keep both
+sftp-merge = Merge
+sftp-apply-batch = Apply to similar conflicts in this batch
+sftp-conflict-upload = Already on server
+sftp-conflict-download = Already on this device
 
 sftp-failed-transfer-count = { $count } failed
 sftp-transfer-failed = Failed
@@ -72,7 +79,7 @@ sftp-overwrite = Overwrite
 
 sftp-overwrite-existing-local-file = Replace the existing local file?
 
-sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = Overwrite cannot replace folders, symbolic links, or special files.
+sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = Only regular files can be replaced.
 
 sftp-preview = Preview
 sftp-preview-truncated = Showing the first 64 KiB. Download the file to view the rest.

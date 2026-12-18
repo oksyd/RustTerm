@@ -181,7 +181,7 @@ impl FileTransferView {
             self.column_header(Column::Size, cx),
         )
         .pr(px(10. + ui::SCROLLBAR_WIDTH))
-        .h(px(28.))
+        .h(px(FILE_ROW_HEIGHT))
         .flex_shrink_0()
         .text_size(px(11.))
         .text_color(rgb(ui::colors().muted))
@@ -236,7 +236,19 @@ impl FileTransferView {
         .when(self.selected.contains(&index), |d| {
             d.bg(rgb(ui::colors().selected))
         })
-        .hover(|s| s.bg(rgb(ui::colors().hover)))
+        .when(self.dropping_into(index), |row| {
+            row.debug_selector(|| "sftp-drop-folder".into())
+                .bg(rgb(ui::colors().selected))
+                .text_color(rgb(ui::colors().accent))
+        })
+        .when(!self.dropping_into(index), |row| {
+            row.hover(|s| s.bg(rgb(ui::colors().hover)))
+        })
+        .on_drop(
+            cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
+                this.drop_upload(Some(index), generation, paths.paths(), cx);
+            }),
+        )
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,

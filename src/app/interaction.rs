@@ -204,6 +204,8 @@ impl WindowState {
         Self {
             handle: window.window_handle(),
             prompts: self.prompts.for_window(),
+            #[cfg(target_os = "linux")]
+            keyboard_source: Default::default(),
             visibility: crate::app::window_visibility::WindowVisibility::detached(window),
             ..self.clone()
         }

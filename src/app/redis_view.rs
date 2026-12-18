@@ -11,7 +11,6 @@ mod value;
 
 use crate::app::{
     interaction::WindowState,
-    layout::Axis,
     pane::PaneEvent,
     text_input::{InputEvent, TextInput},
     ui,
@@ -417,6 +416,10 @@ impl RedisView {
         &self.focus
     }
 
+    pub(in crate::app) fn connection_failed(&self) -> bool {
+        matches!(self.state, ConnectionState::Failed)
+    }
+
     pub(in crate::app) fn is_connecting(&self) -> bool {
         matches!(self.state, ConnectionState::Connecting)
     }
@@ -490,9 +493,7 @@ impl RedisView {
         }
     }
 
-    pub fn minimum_size(&self) -> (f32, f32) {
-        (360., ui::PANE_HEADER_HEIGHT + 180.)
-    }
+    pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (360., ui::PANE_HEADER_HEIGHT + 180.);
 
     /// Workspace supplies the size before this entity renders. Prepaint bounds
     /// are reserved for pointer coordinates and must not drive responsive state.
@@ -502,15 +503,6 @@ impl RedisView {
             self.viewport_size = size;
             self.compact = size.0 < BROWSER_MIN_WIDTH;
             cx.notify();
-        }
-    }
-
-    pub fn can_split(&self, axis: Axis) -> bool {
-        let (width, height) = self.minimum_size();
-        let (available_width, available_height) = self.viewport_size;
-        match axis {
-            Axis::Horizontal => available_width >= width * 2. + 6. && available_height >= height,
-            Axis::Vertical => available_height >= height * 2. + 6. && available_width >= width,
         }
     }
 
@@ -1297,14 +1289,10 @@ impl RedisView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform {
-            match key {
-                "t" => cx.emit(PaneEvent::NewTab),
-                "w" => cx.emit(PaneEvent::Close(self.index)),
-                "j" => cx.emit(PaneEvent::NextPane),
-                "d" => cx.emit(PaneEvent::Split(Axis::Horizontal)),
-                "e" => cx.emit(PaneEvent::Split(Axis::Vertical)),
-                "enter" => cx.emit(PaneEvent::Zoom),
-                _ => return,
+            if let Some(command) = crate::app::pane::PaneCommand::from_key(&event.keystroke) {
+                cx.emit(command.event(self.index));
+            } else {
+                return;
             }
         } else if modifiers.control
             && !modifiers.shift

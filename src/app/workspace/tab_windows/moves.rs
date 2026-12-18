@@ -173,13 +173,8 @@ impl Workspace {
         if target.pane_ids().count() + incoming.pane_ids().count() > PaneNode::MAX_PANES {
             return None;
         }
-        let mut area = self.ui_for_id(self.pane_window(pane)?.window_id()).area;
-        if !target.is_split()
-            && matches!(self.panes.get(&pane), Some(Pane::Terminal(_)))
-            && self.all_tabs().any(|t| t.id == tab && !t.layout.is_split())
-        {
-            area.1 += crate::app::ui::PANE_HEADER_HEIGHT;
-        }
+        let host = self.host_by_id(self.pane_window(pane)?.window_id())?;
+        let area = self.split_area(host, host.ui.area);
         let minimum = |id| self.panes[&id].minimum_size(cx);
         let mut fitted = target.clone();
         fitted.fit(area, &minimum);

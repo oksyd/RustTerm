@@ -436,12 +436,49 @@ impl Workspace {
         };
         let running = test.filter(|test| test.is_running()).map(|t| t.scope);
         if let Some(test) = test {
-            let text = test.message();
+            let note = test.note(cx);
+            let text = match &note {
+                Some(stage) if stage.failed => format!("{}\n{}", stage.detail(), test.message()),
+                Some(stage) => stage.detail(),
+                None => test.message(),
+            };
             let message = if test.failed() {
                 ui::copyable_error(text).into_any_element()
             } else {
                 text.into_any_element()
             };
+            let message = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().min_w_0().flex_1().child(message))
+                .when_some(note.filter(|note| note.can_review), |row, note| {
+                    let id = test.id;
+                    row.child(
+                        ui::text_button(
+                            "review-probe-settings",
+                            i18n_key::CONNECTIONS_REVIEW_SETTINGS,
+                            ui::ButtonStyle::Neutral,
+                        )
+                        .debug_selector(|| "review-probe-settings".into())
+                        .tab_index(0)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if let Some(Modal::Profile(form)) = &this.primary.ui.dialog.modal
+                                    && form
+                                        .read(cx)
+                                        .test
+                                        .as_ref()
+                                        .is_some_and(|test| test.id == id && test.failed())
+                                {
+                                    form.update(cx, |form, cx| {
+                                        form.review_step(note.current, window, cx)
+                                    });
+                                }
+                            },
+                        )),
+                    )
+                });
             card = card.child(
                 ui::feedback(message, false)
                     .id("profile-test-result")

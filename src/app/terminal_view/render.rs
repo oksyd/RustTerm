@@ -166,13 +166,17 @@ impl TerminalView {
                 && self.search_input.read(cx).focus_handle().is_focused(window));
         let pane_index = self.index;
         let header_entity = cx.entity();
-        let address = if self.kind != TerminalKind::Local {
-            self.target.as_ref().unwrap_or(&self.shell)
-        } else {
-            self.local_shell.as_ref().unwrap_or(&self.shell)
+        let address = match self.kind {
+            TerminalKind::Local => self.local_shell.as_ref().unwrap_or(&self.shell),
+            TerminalKind::Container => &self.shell,
+            _ => self.target.as_ref().unwrap_or(&self.shell),
         }
         .clone();
-        let mut detail = self.display_name.clone();
+        let mut detail = if self.is_container() {
+            self.operation_target()
+        } else {
+            self.display_name.clone()
+        };
         if self.production_protected() {
             detail.push('\n');
             detail.push_str(tr(i18n_key::CONNECTIONS_PRODUCTION_DESCRIPTION));

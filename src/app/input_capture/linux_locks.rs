@@ -1,4 +1,4 @@
-//! Observe the native keyboard independently of shortcut-inhibitor permission.
+//! Own keyboard state per window, independently of shortcut-inhibitor permission.
 use super::wayland;
 use gpui::Window;
 use rustrdp::KeyboardLocks;
@@ -44,6 +44,13 @@ enum Backend {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyboardMode {
+    Inactive,
+    Observe,
+    Remote,
+}
+
 impl Backend {
     fn for_window(window: &Window) -> Self {
         // GPUI synthetic test windows have no native handles.
@@ -59,25 +66,29 @@ impl Backend {
         }
     }
 
-    fn set_active(&mut self, active: bool) {
+    fn set_mode(&mut self, mode: KeyboardMode) {
         match self {
-            Self::Wayland(source) => source.set_observing_locks(active),
-            Self::X11(source) if active && source.is_none() => *source = x11::Observer::new(),
-            Self::X11(source) if !active => *source = None,
+            Self::Wayland(source) => source.set_keyboard_mode(mode),
+            Self::X11(source) if mode == KeyboardMode::Inactive => *source = None,
+            Self::X11(source) if source.is_none() => *source = x11::Observer::new(),
             _ => {}
         }
     }
 }
 
 impl Source {
-    pub(crate) fn acquire(&self, window: &Window) -> Lease {
-        self.lease(|| Backend::for_window(window))
+    pub(crate) fn observe(&self, window: &Window) -> Lease {
+        self.lease(KeyboardMode::Observe, || Backend::for_window(window))
     }
 
-    fn lease(&self, open: impl FnOnce() -> Backend) -> Lease {
+    pub(crate) fn control(&self, window: &Window) -> Lease {
+        self.lease(KeyboardMode::Remote, || Backend::for_window(window))
+    }
+
+    fn lease(&self, mode: KeyboardMode, open: impl FnOnce() -> Backend) -> Lease {
         let token = Rc::new(());
         let mut shared = self.0.borrow_mut();
-        shared.backend.get_or_insert_with(open).set_active(true);
+        shared.backend.get_or_insert_with(open).set_mode(mode);
         shared.owner = Rc::downgrade(&token);
         Lease {
             source: self.clone(),
@@ -150,7 +161,7 @@ impl Drop for Lease {
         if self.owns(&shared)
             && let Some(source) = &mut shared.backend
         {
-            source.set_active(false);
+            source.set_mode(KeyboardMode::Inactive);
         }
     }
 }
@@ -159,10 +170,34 @@ impl Drop for Lease {
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    fn taking_control_in_a_detached_window_does_not_steal_the_main_keyboard(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::interaction::WindowState;
+        let directory = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(directory.path().into())).unwrap();
+        let main = app
+            .add_empty_window()
+            .update(|window, _| WindowState::new(window, &paths));
+        let detached = app
+            .add_empty_window()
+            .update(|window, _| main.for_window(window));
+        let (observer, _events) = x11::Observer::for_test(KeyboardLocks::default());
+        let mut first = main
+            .keyboard_source
+            .lease(KeyboardMode::Remote, || Backend::X11(Some(observer)));
+        let second = detached
+            .keyboard_source
+            .lease(KeyboardMode::Remote, || Backend::Unavailable);
+        assert_eq!(first.snapshot(), Some(KeyboardLocks::default()));
+        assert!(!second.can_observe());
+    }
+
     #[test]
     fn unavailable_keyboard_source_needs_no_timer() {
         let source = Source::default();
-        let lease = source.lease(|| Backend::Unavailable);
+        let lease = source.lease(KeyboardMode::Observe, || Backend::Unavailable);
         assert!(!lease.needs_dispatch());
         assert!(!lease.can_observe());
     }
@@ -175,10 +210,12 @@ mod tests {
             ..Default::default()
         };
         let (observer, sender) = x11::Observer::for_test(locks);
-        let mut first = source.lease(|| Backend::X11(Some(observer)));
+        let mut first = source.lease(KeyboardMode::Observe, || Backend::X11(Some(observer)));
         assert!(first.can_observe());
         assert_eq!(first.snapshot(), Some(locks));
-        let mut second = source.lease(|| panic!("a second native observer was opened"));
+        let mut second = source.lease(KeyboardMode::Remote, || {
+            panic!("a second native observer was opened")
+        });
         assert_eq!(first.snapshot(), None);
         assert!(first.subscribe().is_none());
         assert!(!first.can_observe());

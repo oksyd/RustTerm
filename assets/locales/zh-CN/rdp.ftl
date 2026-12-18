@@ -280,7 +280,7 @@ rdp-remove-shared-directory = 移除共享目录
 
 rdp-requested-desktop-scale = 请求的远程缩放
 
-rdp-requesting-keyboard-control-ctrl-alt-releases = 正在申请键盘控制… · Ctrl+Alt 释放
+rdp-system-shortcuts-pending = 正在申请接管系统快捷键… · Ctrl+Alt 释放
 
 rdp-resize-desktop-with-window = 随窗口调整桌面分辨率
 
@@ -450,6 +450,12 @@ rdp-display-fit = 本地缩放适应窗口
 rdp-display-current = 远程 { $width } × { $height } · 本地缩放 { $scale }%
 
 rdp-display-waiting = 已请求调整分辨率 · 等待服务端
+rdp-display-adjusting = 正在匹配窗口
+rdp-display-matched = 已匹配窗口
+rdp-display-unanswered = 服务端未调整分辨率 · 本地缩放中
+rdp-display-limited = 超出服务端显示限制 · 本地缩放中
+rdp-display-scaled-short = 显示：本地缩放
+rdp-display-retry = 重新匹配窗口
 
 rdp-relative-mouse = 相对鼠标模式
 rdp-relative-mouse-help = 点击远程桌面捕获鼠标，按 Ctrl+Alt 释放。
@@ -471,7 +477,10 @@ rdp-clipboard-image = 图片
 
 rdp-clipboard-waiting-for-file-read = 远程剪贴板已就绪，等待远端读取文件…
 rdp-clipboard-no-file-request = 远端尚未请求文件，可尝试在远程文件管理器中粘贴。
+rdp-clipboard-not-read-yet = 远端尚未请求文件。
+rdp-clipboard-share-instead = 临时只读共享…
 rdp-clipboard-reading-file = 远端正在读取文件内容…
+rdp-clipboard-local-reading = 正在从远程桌面接收文件…
 rdp-clipboard-files = 文件
 
 rdp-clipboard-unavailable-detail = 远程剪贴板数据不可用，可能为空、格式不支持或被服务端拒绝。

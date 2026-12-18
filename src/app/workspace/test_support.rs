@@ -9,17 +9,47 @@ pub(in crate::app) fn open_files(
     dir: &std::path::Path,
     cx: &mut VisualTestContext,
 ) -> (tokio::runtime::Runtime, Entity<super::FileTransferView>) {
-    let (server, config, [session]) = crate::app::test_ssh::with_output(dir, "Ready");
-    cx.simulate_resize(gpui::size(gpui::px(1480.), gpui::px(780.)));
+    let server = open_ssh(owner, dir, cx);
     let files = owner.update_in(cx, |ws, window, cx| {
-        window.activate_window();
-        let slot = ws.reserve_pane(None, None);
-        ws.add_session(Profile::ssh("Files", config), Ok(session), slot, window, cx);
         ws.open_session_tool(super::SessionTool::Files, window, cx);
         ws.active_files(window).unwrap().clone()
     });
     cx.run_until_parked();
     (server, files)
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::app) fn open_docker(
+    owner: &Entity<Workspace>,
+    dir: &std::path::Path,
+    cx: &mut VisualTestContext,
+) -> (
+    tokio::runtime::Runtime,
+    Entity<crate::app::docker_view::DockerView>,
+) {
+    let server = open_ssh(owner, dir, cx);
+    let docker = owner.update_in(cx, |ws, window, cx| {
+        ws.open_session_tool(super::SessionTool::Docker, window, cx);
+        ws.active_docker(window).unwrap()
+    });
+    cx.run_until_parked();
+    (server, docker)
+}
+
+#[cfg(target_os = "linux")]
+fn open_ssh(
+    owner: &Entity<Workspace>,
+    dir: &std::path::Path,
+    cx: &mut VisualTestContext,
+) -> tokio::runtime::Runtime {
+    let (server, config, [session]) = crate::app::test_ssh::with_output(dir, "Ready");
+    cx.simulate_resize(gpui::size(gpui::px(1480.), gpui::px(780.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(Profile::ssh("Files", config), Ok(session), slot, window, cx);
+    });
+    server
 }
 
 // GPUI dispatches keystrokes and modifier changes separately.

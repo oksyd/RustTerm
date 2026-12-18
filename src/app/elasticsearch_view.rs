@@ -4,7 +4,6 @@ use response::PreparedResponse;
 
 use super::{
     interaction::WindowState,
-    layout::Axis,
     pane::PaneEvent,
     text_input::{InputEvent, TextInput},
     ui,
@@ -153,9 +152,11 @@ impl ElasticsearchView {
         view.bind_window(window, cx);
         let config = view.config.clone();
         let ssh = launch.ssh.map(|ssh| (ssh, view.trust_channel(cx)));
-        let task = cx
-            .background_executor()
-            .spawn(async move { ElasticsearchClient::connect(config, launch.secret, ssh).await });
+        let task =
+            cx.background_executor()
+                .spawn(rustterm::connection_progress::Progress::connecting(
+                    ElasticsearchClient::connect(config, launch.secret, ssh),
+                ));
         view.task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -202,6 +203,10 @@ impl ElasticsearchView {
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
+    pub(in crate::app) fn connection_failed(&self) -> bool {
+        !self.connecting && self.client.is_none() && self.error.is_some()
+    }
+
     pub(in crate::app) fn is_connecting(&self) -> bool {
         self.connecting && !self.waiting_host_key
     }
@@ -256,20 +261,12 @@ impl ElasticsearchView {
     pub fn input_composing(&self, cx: &App) -> bool {
         self.query.read(cx).is_composing() || self.filter.read(cx).is_composing()
     }
-    pub fn minimum_size(&self) -> (f32, f32) {
-        (400., 400.)
-    }
+    pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (400., 400.);
+
     pub fn set_layout_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
         if self.viewport_size != size {
             self.viewport_size = size;
             cx.notify();
-        }
-    }
-    pub fn can_split(&self, axis: Axis) -> bool {
-        let (w, h) = self.minimum_size();
-        match axis {
-            Axis::Horizontal => self.viewport_size.0 >= 2. * w + 6. && self.viewport_size.1 >= h,
-            Axis::Vertical => self.viewport_size.1 >= 2. * h + 6. && self.viewport_size.0 >= w,
         }
     }
     pub fn set_pane_close_visible(&mut self, visible: bool, cx: &mut Context<Self>) {

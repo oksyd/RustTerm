@@ -87,10 +87,7 @@ impl TerminalView {
         preview.input.update(cx, |input, cx| {
             input.set_multiline_height((height * 0.45).clamp(80., 340.), cx)
         });
-        let target = self.target.as_ref().map_or_else(
-            || self.display_name.clone(),
-            |address| format!("{} · {address}", self.display_name),
-        );
+        let target = self.operation_target();
         let actions = div()
             .flex()
             .flex_wrap()

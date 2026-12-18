@@ -1,4 +1,4 @@
-use super::CaptureStatus;
+use super::{CaptureStatus, linux_locks::KeyboardMode};
 use anyhow::{Context as _, Result, bail};
 use gpui::Window;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -21,10 +21,13 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1 as manager,
     zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor,
 };
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 
+mod composition;
 mod keyboard_indicators;
-pub(crate) use keyboard_indicators::KeyboardIndicators;
 mod physical_gesture;
+use composition::Composition;
+pub(crate) use keyboard_indicators::KeyboardIndicators;
 pub(crate) use physical_gesture::PhysicalReleaseGesture;
 
 // A compositor may ask the user to approve the request. Do not leave the RDP
@@ -86,11 +89,12 @@ struct Seat {
     has_keyboard: bool,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     indicators: KeyboardIndicators,
+    composition: Option<Composition>,
 }
 
 impl Seat {
-    fn update_keyboard(&mut self, id: u32, enabled: bool, handle: &QueueHandle<State>) {
-        if self.has_keyboard && enabled {
+    fn update_keyboard(&mut self, id: u32, mode: KeyboardMode, handle: &QueueHandle<State>) {
+        if self.has_keyboard && mode != KeyboardMode::Inactive {
             self.keyboard
                 .get_or_insert_with(|| self.proxy.get_keyboard(handle, id));
         } else if let Some(keyboard) = self.keyboard.take() {
@@ -100,11 +104,23 @@ impl Seat {
     }
 }
 
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.composition = None;
+        if let Some(keyboard) = self.keyboard.take() {
+            keyboard.release();
+        }
+        self.proxy.release();
+    }
+}
+
 struct State {
     purpose: Purpose,
-    keyboards_enabled: bool,
+    keyboard_mode: KeyboardMode,
     surface: wl_surface::WlSurface,
     manager: Option<(u32, manager::ZwpKeyboardShortcutsInhibitManagerV1)>,
+    shared_text_input: bool,
+    text_manager: Option<(u32, ZwpTextInputManagerV3)>,
     seats: BTreeMap<u32, Seat>,
     focused_seat: Option<u32>,
     inhibitor: Option<inhibitor::ZwpKeyboardShortcutsInhibitorV1>,
@@ -138,9 +154,10 @@ impl Capture {
         else {
             bail!(Message::new(i18n_key::RDP_NATIVE_WINDOW_NOT_WAYLAND));
         };
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
         // SAFETY: these are live handles from the same GPUI window. Its owner
         // releases the guard before destroying the native window/display.
-        unsafe { Self::from_handles(display.display, surface.surface, purpose) }
+        unsafe { Self::from_handles(display.display, surface.surface, purpose, &desktop) }
     }
 
     /// The display and surface must belong to the same connection and outlive
@@ -150,6 +167,7 @@ impl Capture {
         display: NonNull<std::ffi::c_void>,
         surface: NonNull<std::ffi::c_void>,
         purpose: Purpose,
+        desktop: &str,
     ) -> Result<Self> {
         // The protocol treats a second inhibitor on the same seat/surface as a
         // fatal error for the entire display. Protect against overlapping pane
@@ -188,9 +206,12 @@ impl Capture {
             queue,
             state: State {
                 purpose,
-                keyboards_enabled: true,
+                keyboard_mode: KeyboardMode::Observe,
                 surface,
                 manager: None,
+                shared_text_input: purpose == Purpose::ObserveLocks
+                    && composition::supported(desktop),
+                text_manager: None,
                 seats: BTreeMap::new(),
                 focused_seat: None,
                 inhibitor: None,
@@ -222,24 +243,38 @@ impl Capture {
 
     pub(super) fn needs_lock_dispatch(&self) -> bool {
         !self.released
-            && self.state.keyboards_enabled
+            && self.state.keyboard_mode != KeyboardMode::Inactive
             && self.state.purpose == Purpose::ObserveLocks
     }
 
-    pub(super) fn set_observing_locks(&mut self, enabled: bool) {
-        if self.released || self.state.keyboards_enabled == enabled {
+    pub(super) fn set_keyboard_mode(&mut self, mode: KeyboardMode) {
+        if self.released || self.state.keyboard_mode == mode {
             return;
         }
         // Keep the registry across focus changes: Wayland retains get_registry
         // resources on the server until the entire display disconnects.
-        self.state.keyboards_enabled = enabled;
-        if self.queue.dispatch_pending(&mut self.state).is_err() {
-            self.release();
+        self.dispatch_keyboard(mode);
+    }
+
+    fn dispatch_keyboard(&mut self, mode: KeyboardMode) {
+        if self.released {
             return;
         }
-        let handle = self.queue.handle();
-        for (&id, seat) in &mut self.state.seats {
-            seat.update_keyboard(id, enabled, &handle);
+        let changed = std::mem::replace(&mut self.state.keyboard_mode, mode) != mode;
+        let Ok(events) = self.queue.dispatch_pending(&mut self.state) else {
+            self.release();
+            return;
+        };
+        // Reconcile after the whole batch. A queued leave may already have
+        // moved text focus to another window on GPUI's display.
+        if changed || events > 0 {
+            let handle = self.queue.handle();
+            for (&id, seat) in &mut self.state.seats {
+                seat.update_composition(id, mode, self.state.text_manager.as_ref(), &handle);
+                if changed {
+                    seat.update_keyboard(id, mode, &handle);
+                }
+            }
         }
         if self.flush().is_err() {
             self.release();
@@ -247,11 +282,8 @@ impl Capture {
     }
 
     pub(super) fn keyboard_locks(&mut self) -> Option<rustrdp::KeyboardLocks> {
+        self.dispatch_keyboard(self.state.keyboard_mode);
         if self.released {
-            return None;
-        }
-        if self.queue.dispatch_pending(&mut self.state).is_err() || self.flush().is_err() {
-            self.release();
             return None;
         }
         let mut focused = self
@@ -314,14 +346,15 @@ impl Capture {
             return;
         }
         self.released = true;
-        self.state.deny();
-        for (_, seat) in std::mem::take(&mut self.state.seats) {
-            if let Some(keyboard) = seat.keyboard {
-                keyboard.release();
-            }
-            seat.proxy.release();
+        if self.state.purpose == Purpose::ObserveLocks {
+            let _ = self.queue.dispatch_pending(&mut self.state);
         }
+        self.state.deny();
+        self.state.seats.clear();
         if let Some((_, manager)) = self.state.manager.take() {
+            manager.destroy();
+        }
+        if let Some((_, manager)) = self.state.text_manager.take() {
             manager.destroy();
         }
         let _ = self
@@ -391,6 +424,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 {
                     state.manager = Some((name, registry.bind(name, version.min(1), handle, ())));
                     state.maybe_inhibit(handle);
+                } else if state.shared_text_input
+                    && interface == ZwpTextInputManagerV3::interface().name
+                    && state.text_manager.is_none()
+                    && version >= 1
+                {
+                    state.text_manager = Some((name, registry.bind(name, 1, handle, ())));
                 } else if interface == wl_seat::WlSeat::interface().name && version >= 5 {
                     // v5 supports explicit seat/keyboard release. Each seat gets
                     // its own listener so we identify the actual focused seat,
@@ -403,22 +442,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                             has_keyboard: false,
                             keyboard: None,
                             indicators: KeyboardIndicators::default(),
+                            composition: None,
                         },
                     );
                 }
             }
             wl_registry::Event::GlobalRemove { name } => {
+                if let Some((_, manager)) = state.text_manager.take_if(|(id, _)| *id == name) {
+                    manager.destroy();
+                }
                 if state.manager.as_ref().is_some_and(|(id, _)| *id == name)
                     || state.focused_seat == Some(name)
                 {
                     state.deny();
                 }
-                if let Some(seat) = state.seats.remove(&name) {
-                    if let Some(keyboard) = seat.keyboard {
-                        keyboard.release();
-                    }
-                    seat.proxy.release();
-                }
+                state.seats.remove(&name);
             }
             _ => {}
         }
@@ -460,7 +498,7 @@ impl Dispatch<wl_seat::WlSeat, u32> for State {
                 return;
             };
             seat.has_keyboard = capabilities.contains(wl_seat::Capability::Keyboard);
-            seat.update_keyboard(*id, state.keyboards_enabled, handle);
+            seat.update_keyboard(*id, state.keyboard_mode, handle);
             if !seat.has_keyboard && state.focused_seat == Some(*id) {
                 state.deny();
             }

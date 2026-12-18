@@ -6,7 +6,7 @@ use rustterm::i18n::Message;
 pub(super) struct MenuState {
     pub open: Option<Menu>,
     pub index: usize,
-    pub transfer: Option<super::transfers::TransferTarget>,
+    pub tracked: Option<menus::MenuAction>,
     pub focus: FocusHandle,
     pub scroll: gpui::ScrollHandle,
     pub submenu_scroll: gpui::ScrollHandle,
@@ -15,11 +15,19 @@ pub(super) struct MenuState {
 }
 
 impl MenuState {
+    pub(super) fn scroll_for(&self, menu: Menu) -> &gpui::ScrollHandle {
+        if matches!(menu, Menu::Child(_)) {
+            &self.submenu_scroll
+        } else {
+            &self.scroll
+        }
+    }
+
     fn new(cx: &App) -> Self {
         Self {
             open: None,
             index: 0,
-            transfer: None,
+            tracked: None,
             focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             submenu_scroll: gpui::ScrollHandle::new(),
@@ -30,8 +38,10 @@ impl MenuState {
 
     pub(super) fn select(&mut self, index: usize, action: menus::MenuAction) {
         self.index = index;
-        self.transfer = match action {
-            menus::MenuAction::ShowTransfers(target) => Some(target),
+        self.tracked = match action {
+            menus::MenuAction::ShowTransfers(_)
+            | menus::MenuAction::ShowNotice { .. }
+            | menus::MenuAction::ReopenClosedTab(_) => Some(action),
             _ => None,
         };
     }
@@ -72,6 +82,7 @@ impl DialogState {
 
 #[derive(Default)]
 pub(super) struct PaneUi {
+    pub attempt: Option<crate::app::connection_progress::Attempt>,
     input: Option<WeakFocusHandle>,
     pub tool: Option<SessionTool>,
     tool_input: Option<WeakFocusHandle>,
@@ -244,12 +255,6 @@ impl Workspace {
 
     pub(super) fn ui_for(&self, window: &Window) -> &WindowUi {
         &self.host(window).ui
-    }
-
-    pub(super) fn ui_for_id(&self, id: gpui::WindowId) -> &WindowUi {
-        self.detached
-            .get(&id)
-            .map_or(&self.primary.ui, |host| &host.ui)
     }
 
     pub(super) fn ui_for_mut(&mut self, window: &Window) -> &mut WindowUi {

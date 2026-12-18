@@ -67,7 +67,10 @@ impl CstpRoute {
     }
 
     pub(crate) async fn open(&self, host: &str, port: u16) -> Result<NetworkStream, String> {
-        let (session, slot) = self.connect().await.map_err(vpn_error)?;
+        let (session, slot) = crate::connection_progress::Step::Vpn
+            .during(self.connect())
+            .await
+            .map_err(vpn_error)?;
         let stream = session.open_tcp(host, port).await.map_err(vpn_error)?;
         Ok(NetworkStream::Cstp {
             stream,
@@ -76,7 +79,11 @@ impl CstpRoute {
     }
 
     pub(crate) async fn verify_gateway(&self) -> Result<(), String> {
-        self.connect().await.map(drop).map_err(vpn_error)
+        crate::connection_progress::Step::Vpn
+            .during(self.connect())
+            .await
+            .map(drop)
+            .map_err(vpn_error)
     }
 
     async fn connect(&self) -> io::Result<(cstp::Session, Slot)> {

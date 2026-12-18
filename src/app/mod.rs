@@ -2,6 +2,7 @@ use rustterm::i18n::messages as i18n_key;
 mod auth_prompt;
 mod clipboard;
 mod command_view;
+mod connection_progress;
 mod database_view;
 mod diagnostics;
 mod docker_view;

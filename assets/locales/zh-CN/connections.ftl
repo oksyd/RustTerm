@@ -1,3 +1,18 @@
+connections-review-settings = 检查设置
+connections-step-failed = { $stage }失败
+connections-step-pending = 进行中 · { $stage }
+connections-step-jump = 第 { $hop } 跳 SSH 连接
+connections-step-ssh = SSH 连接
+connections-step-shell = Shell 启动
+connections-step-destination = 目标端口连接
+connections-step-service = 目标服务连接
+connections-step-database-file = 数据库文件打开
+connections-step-dns = 域名解析
+connections-step-negotiation = RDP 协商
+connections-step-tls = TLS 握手
+connections-step-rdp-auth = RDP 身份验证
+connections-step-session = 桌面初始化
+
 connections-a-credential-reference-cannot-have-a-nil-id = 凭证引用不能为空 ID
 
 connections-a-directory-cannot-be-downloaded-as-a-file = 不能把目录下载为文件

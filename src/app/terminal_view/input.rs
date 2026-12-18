@@ -1,5 +1,8 @@
 use super::{PADDING, SessionTool, TerminalView};
-use crate::app::{layout::Axis, pane::PaneEvent, text_input::alt_gr_text};
+use crate::app::{
+    pane::{PaneCommand, PaneEvent},
+    text_input::alt_gr_text,
+};
 use gpui::{
     Bounds, Context, DispatchPhase, EntityInputHandler, KeyDownEvent, Modifiers, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, UTF16Selection,
@@ -527,6 +530,11 @@ impl TerminalView {
                 return;
             }
         }
+        if let Some(command) = PaneCommand::from_key(key) {
+            cx.emit(command.event(self.index));
+            cx.stop_propagation();
+            return;
+        }
         if mods.control && mods.shift && !mods.alt {
             match key.key.to_ascii_lowercase().as_str() {
                 "up" | "down"
@@ -538,11 +546,6 @@ impl TerminalView {
                     self.navigate_command(key.key == "up", false, cx);
                     cx.stop_propagation();
                     window.prevent_default();
-                    return;
-                }
-                "enter" | "return" => {
-                    cx.emit(PaneEvent::Zoom);
-                    cx.stop_propagation();
                     return;
                 }
                 "c" => {
@@ -558,31 +561,6 @@ impl TerminalView {
                 }
                 "s" => {
                     cx.emit(PaneEvent::Tool(SessionTool::Files));
-                    cx.stop_propagation();
-                    return;
-                }
-                "t" => {
-                    cx.emit(PaneEvent::NewTab);
-                    cx.stop_propagation();
-                    return;
-                }
-                "w" => {
-                    cx.emit(PaneEvent::Close(self.index));
-                    cx.stop_propagation();
-                    return;
-                }
-                "d" => {
-                    cx.emit(PaneEvent::Split(Axis::Horizontal));
-                    cx.stop_propagation();
-                    return;
-                }
-                "e" => {
-                    cx.emit(PaneEvent::Split(Axis::Vertical));
-                    cx.stop_propagation();
-                    return;
-                }
-                "j" => {
-                    cx.emit(PaneEvent::NextPane);
                     cx.stop_propagation();
                     return;
                 }

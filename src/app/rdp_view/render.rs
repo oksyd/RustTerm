@@ -485,10 +485,7 @@ impl Render for RdpView {
                                 this.release_control(cx);
                                 return;
                             }
-                            this.focus.focus(window);
-                            if !this.captures_keyboard() {
-                                this.track_pointer_button(button, true);
-                                this.request_control(window, cx);
+                            if !this.accept_desktop_press(button, event.modifiers, window, cx) {
                                 window.prevent_default();
                                 cx.stop_propagation();
                                 return;

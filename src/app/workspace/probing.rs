@@ -100,18 +100,21 @@ impl Workspace {
                 )
             });
         let started = Instant::now();
-        let prepared = self.start_probe(
-            scope,
-            form.read(cx),
-            worker_cancel,
-            ProbePrompts {
-                host_keys,
-                rdp_certificates: certificates,
-                pve_certificates,
-                authentication: Some(self.probe_auth.prompt.read(cx).sender()),
-            },
-            cx,
-        );
+        let (progress, attempt) = crate::app::connection_progress::Attempt::start(cx);
+        let prepared = progress.enter(|| {
+            self.start_probe(
+                scope,
+                form.read(cx),
+                worker_cancel,
+                ProbePrompts {
+                    host_keys,
+                    rdp_certificates: certificates,
+                    pve_certificates,
+                    authentication: Some(self.probe_auth.prompt.read(cx).sender()),
+                },
+                cx,
+            )
+        });
         let mut test = match prepared {
             Ok(test) => test,
             Err(error) => {
@@ -157,7 +160,7 @@ impl Workspace {
             }
         });
         form.update(cx, |form, cx| {
-            form.test = Some(ProfileTest::new(id, scope, cancel, task));
+            form.test = Some(ProfileTest::new(id, scope, cancel, task, attempt));
             cx.notify();
         });
         cx.notify();
@@ -173,11 +176,13 @@ impl Workspace {
     ) -> anyhow::Result<gpui::Task<Result<ProbeOutcome, Message>>> {
         if scope == ProbeScope::Gateway {
             let (gateway, password) = form.gateway_for_test(&self.config.profiles, cx)?;
-            return Ok(cx.background_executor().spawn(async move {
-                connection_probe::test_gateway(gateway, password, cancel)
-                    .await
-                    .map_err(Message::from_error)
-            }));
+            return Ok(cx.background_executor().spawn(
+                rustterm::connection_progress::Progress::inherit(async move {
+                    connection_probe::test_gateway(gateway, password, cancel)
+                        .await
+                        .map_err(Message::from_error)
+                }),
+            ));
         }
         let mut profile = form.profile(&self.config.profiles, cx)?;
         let credentials = form.secret_for_test(&self.config.profiles, cx)?;
@@ -192,7 +197,7 @@ impl Workspace {
             profile.connection.set_credential(None);
         }
         let known_hosts = self.path.join("known_hosts.toml");
-        Ok(cx.background_executor().spawn(async move {
+        Ok(cx.background_executor().spawn(rustterm::connection_progress::Progress::inherit(async move {
             let secret = resolve_secret(credentials)?;
             if connections::needs_password(&profile) && secret.expose().is_empty() {
                 return Err(i18n_key::WORKSPACE_ENTER_A_PASSWORD_NO_AUTHENTICATION_REQUEST_HAS_BEEN_SENT.into());
@@ -217,7 +222,7 @@ impl Workspace {
                 prompts,
                 cancel,
             ).await.map_err(Message::from_error)
-        }))
+        })))
     }
 
     fn prompt_probe_trust(

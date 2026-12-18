@@ -1,0 +1,346 @@
+use super::*;
+
+fn split_first_pair(state: &mut rustterm::config::WorkspaceState) {
+    state.snapshot.windows[0].tabs.truncate(1);
+    state.snapshot.windows[0].tabs[0].layout = SavedLayout::Split {
+        vertical: false,
+        ratio: 0.5,
+        first: Box::new(SavedLayout::Pane { index: 0 }),
+        second: Box::new(SavedLayout::Pane { index: 1 }),
+    };
+}
+
+#[gpui::test]
+fn reopening_a_closed_split_creates_fresh_sessions_in_the_original_layout(
+    app: &mut gpui::TestAppContext,
+) {
+    use crate::app::workspace::palette::PaletteScope;
+    let (config, mut state) = startup_layout(
+        &[
+            Profile::local("Left", LocalConfig::default()),
+            Profile::local("Right", LocalConfig::default()),
+        ],
+        0,
+    );
+    let saved = SavedTab {
+        title: "Pair".into(),
+        pinned: true,
+        focused: 1,
+        layout: SavedLayout::Split {
+            vertical: true,
+            ratio: 0.37,
+            first: Box::new(SavedLayout::Pane { index: 0 }),
+            second: Box::new(SavedLayout::Pane { index: 1 }),
+        },
+    };
+    state.snapshot.windows[0].tabs = vec![saved.clone()];
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    let closed = owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let ids: Vec<_> = ws.primary.tabs[0].layout.pane_ids().collect();
+        ws.confirm_hosted_close(ids.clone(), window, cx);
+        assert!(ws.primary.tabs.is_empty());
+        assert!(ws.panes.is_empty());
+        assert_eq!(ws.last_closed_tab().map(|(_, title)| title), Some("Pair"));
+        window.activate_window();
+        ws.toggle_palette(PaletteScope::Commands, window, cx);
+        assert!(ws.primary.ui.palette.is_open());
+        ids
+    });
+    cx.run_until_parked();
+    cx.simulate_input("pair");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert!(!ws.primary.ui.palette.is_open());
+        assert_eq!(ws.primary.tabs.len(), 1);
+        assert_eq!(ws.panes.len(), 2);
+        assert!(closed.iter().all(|id| !ws.panes.contains_key(id)));
+        let snapshot = ws.workspace_for_profiles(&ws.config.profiles, cx);
+        assert_eq!(snapshot.windows[0].tabs, [saved]);
+        assert!(ws.recovery.restoring.is_some());
+    });
+}
+
+#[gpui::test]
+fn reopening_uses_the_invoking_window_and_keeps_other_queued_sessions(
+    app: &mut gpui::TestAppContext,
+) {
+    use crate::app::workspace::menus::MenuAction;
+    let (config, mut state) = startup_layout(
+        &[
+            Profile::local("First", LocalConfig::default()),
+            Profile::local("Second", LocalConfig::default()),
+        ],
+        0,
+    );
+    let tabs = state.snapshot.windows[0].tabs.split_off(1);
+    state.snapshot.windows.push(rustterm::config::SavedWindow {
+        tabs,
+        ..Default::default()
+    });
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    let (handle, closed) = owner.update_in(cx, |ws, window, cx| {
+        let closed = ws.primary.tabs[0].id;
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        (ws.detached.values().next().unwrap().state.handle, closed)
+    });
+    let mut other = gpui::VisualTestContext::from_window(handle, cx);
+    owner.update_in(&mut other, |ws, window, cx| {
+        let original = ws.window_focus(window);
+        ws.menu_action(MenuAction::ReopenClosedTab(closed), window, cx);
+        ws.menu_action(MenuAction::ReopenClosedTab(closed), window, cx);
+        assert!(ws.primary.tabs.is_empty());
+        assert_eq!(ws.host(window).tabs.len(), 2);
+        assert_eq!(ws.host(window).selected().unwrap().title, "First");
+        assert!(ws.last_closed_tab().is_none());
+        assert!(ws.advance_restore(window, cx));
+        // A local shell can already be connected when advance_restore returns.
+        // Only a live session counts here, never a queued placeholder.
+        assert!(ws.panes[&ws.window_focus(window)].is_running(cx));
+        assert!(matches!(&ws.panes[&original], Pane::Pending(view) if view.read(cx).scheduled()));
+        assert!(!ws.advance_restore(window, cx));
+        assert!(ws.panes[&original].is_running(cx));
+    });
+}
+
+#[gpui::test]
+fn tab_menu_restores_only_the_selected_older_tab(app: &mut gpui::TestAppContext) {
+    let profiles =
+        ["One", "Two", "Three", "Four"].map(|name| Profile::local(name, LocalConfig::default()));
+    let (config, state) = startup_layout(&profiles, 1);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert!(window.is_window_active());
+        ws.cancel_workspace_recovery(window, cx);
+        let ids: Vec<_> = ws
+            .primary
+            .tabs
+            .iter()
+            .take(3)
+            .map(|tab| tab.focused)
+            .collect();
+        ws.remove_hosted_panes(&ids, window, cx);
+        ws.open_tab_menu(
+            ws.primary.tabs[0].id,
+            gpui::point(gpui::px(30.), gpui::px(50.)),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end right");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert!(
+            matches!(
+                ws.primary.ui.menu.open,
+                Some(crate::app::workspace::Menu::Child(_))
+            ),
+            "{:?}",
+            ws.primary.ui.menu.open
+        );
+    });
+    cx.simulate_keystrokes("left right end enter");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(
+            ws.primary
+                .tabs
+                .iter()
+                .map(|tab| tab.title.as_str())
+                .collect::<Vec<_>>(),
+            ["One", "Four"]
+        );
+        assert_eq!(ws.panes.len(), 2);
+        assert_eq!(ws.last_closed_tab().unwrap().1, "Two");
+        assert!(ws.primary.ui.menu.open.is_none());
+    });
+}
+
+#[gpui::test]
+fn reopening_a_batch_restores_the_active_tab_first_and_preserves_tab_order(
+    app: &mut gpui::TestAppContext,
+) {
+    let profiles =
+        ["One", "Two", "Three", "Four"].map(|name| Profile::local(name, LocalConfig::default()));
+    let (config, state) = startup_layout(&profiles, 1);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let ids: Vec<_> = ws
+            .primary
+            .tabs
+            .iter()
+            .take(3)
+            .map(|tab| tab.focused)
+            .collect();
+        ws.remove_hosted_panes(&ids, window, cx);
+        assert_eq!(ws.last_closed_tab().unwrap().1, "Two");
+        for _ in 0..3 {
+            let (id, _) = ws.last_closed_tab().unwrap();
+            ws.reopen_closed_tab(id, window, cx);
+        }
+        assert_eq!(
+            ws.primary
+                .tabs
+                .iter()
+                .map(|tab| tab.title.as_str())
+                .collect::<Vec<_>>(),
+            ["One", "Two", "Three", "Four"]
+        );
+    });
+}
+
+#[gpui::test]
+fn closing_one_pane_or_a_launch_command_is_not_a_reopenable_tab(app: &mut gpui::TestAppContext) {
+    let (config, mut state) = startup_layout(
+        &[
+            Profile::local("Terminal", LocalConfig::default()),
+            Profile::local(
+                "Command",
+                LocalConfig {
+                    args: vec!["-c".into(), "exit".into()],
+                    ..Default::default()
+                },
+            ),
+        ],
+        0,
+    );
+    split_first_pair(&mut state);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        assert!(ws.last_closed_tab().is_none());
+        assert_eq!(ws.panes.len(), 1);
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        assert!(ws.last_closed_tab().is_none());
+        assert!(ws.panes.is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_changed_profile_prevents_reopening_even_part_of_a_split(app: &mut gpui::TestAppContext) {
+    let ssh = Profile::ssh(
+        "Remote",
+        SshConfig {
+            host: "old.example.org".into(),
+            ..Default::default()
+        },
+    );
+    let (config, mut state) = startup_layout(
+        &[Profile::local("Local", LocalConfig::default()), ssh.clone()],
+        0,
+    );
+    split_first_pair(&mut state);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let ids: Vec<_> = ws.primary.tabs[0].layout.pane_ids().collect();
+        ws.remove_hosted_panes(&ids, window, cx);
+        let (closed, _) = ws.last_closed_tab().unwrap();
+        let profile = ws
+            .config
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == ssh.id)
+            .unwrap();
+        let Connection::Ssh(server) = &mut profile.connection else {
+            panic!("expected SSH")
+        };
+        server.host = "new.example.org".into();
+        ws.reopen_closed_tab(closed, window, cx);
+        assert!(ws.primary.tabs.is_empty());
+        assert!(ws.panes.is_empty());
+        assert!(ws.recovery.restoring.is_none());
+        assert!(ws.last_closed_tab().is_none());
+    });
+}
+
+#[gpui::test]
+fn reopening_an_older_tab_first_preserves_order_across_separate_closes(
+    app: &mut gpui::TestAppContext,
+) {
+    let profiles =
+        ["One", "Two", "Three", "Four"].map(|name| Profile::local(name, LocalConfig::default()));
+    let (config, state) = startup_layout(&profiles, 0);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let second = ws.primary.tabs[1].id;
+        let third = ws.primary.tabs[2].id;
+        for index in [2, 1] {
+            ws.remove_hosted_panes(&[ws.primary.tabs[index].focused], window, cx);
+        }
+        ws.reopen_closed_tab(third, window, cx);
+        ws.reopen_closed_tab(second, window, cx);
+        assert_eq!(
+            ws.primary
+                .tabs
+                .iter()
+                .map(|tab| tab.title.as_str())
+                .collect::<Vec<_>>(),
+            ["One", "Two", "Three", "Four"]
+        );
+    });
+}
+
+#[gpui::test]
+fn blocked_reopen_preserves_history_and_the_existing_login_focus(app: &mut gpui::TestAppContext) {
+    let desktop = Profile::rdp(
+        "Desktop",
+        rustterm::config::RdpConfig {
+            host: "desktop.invalid".into(),
+            username: "user".into(),
+            ..Default::default()
+        },
+    );
+    let (config, mut state) = startup_layout(
+        &[
+            desktop.clone(),
+            Profile::local("Terminal", Default::default()),
+        ],
+        0,
+    );
+    let tabs = state.snapshot.windows[0].tabs.split_off(1);
+    state.snapshot.windows.push(rustterm::config::SavedWindow {
+        tabs,
+        ..Default::default()
+    });
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    let (handle, closed) = owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let closed = ws.primary.tabs[0].id;
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        (ws.detached.values().next().unwrap().state.handle, closed)
+    });
+    let mut other = gpui::VisualTestContext::from_window(handle, cx);
+    let gate = owner.update_in(&mut other, |ws, window, cx| {
+        ws.open_or_focus_profile(desktop, window, cx);
+        ws.host_state(window).prompts.clone()
+    });
+    other.run_until_parked();
+    let permit = gate.acquire().unwrap();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.reopen_closed_tab(closed, window, cx);
+        assert_eq!(ws.last_closed_tab(), Some((closed, "Desktop")));
+        assert!(ws.primary.tabs.is_empty());
+        assert!(ws.primary.ui.dialog.modal.is_none());
+    });
+    drop(permit);
+    owner.update_in(&mut other, |ws, window, _| {
+        ws.ui_for(window).dialog.cancel.focus(window);
+    });
+    other.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.reopen_closed_tab(closed, window, cx);
+        assert!(ws.last_closed_tab().is_none());
+        assert_eq!(ws.panes.len(), 1);
+    });
+    owner.update_in(&mut other, |ws, window, _| {
+        assert!(ws.ui_for(window).dialog.cancel.is_focused(window));
+    });
+}

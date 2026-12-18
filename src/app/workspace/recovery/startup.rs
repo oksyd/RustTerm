@@ -63,12 +63,7 @@ impl Workspace {
                 continue;
             };
             let id = self.id();
-            self.session_names
-                .assign(id, &profile, position.ssh_session);
-            let name = self.session_names.name(id, &profile.name);
-            self.pane_profiles.bind(id, profile, &self.config.profiles);
-            let view = cx.new(|cx| PendingSession::new(id, name, position, cx));
-            self.install_pane(id, Pane::Pending(view), cx);
+            self.install_pending(id, profile, position, cx);
             mapping.insert(index, id);
         }
         if mapping.is_empty() {
@@ -79,6 +74,31 @@ impl Workspace {
             .all_tabs()
             .flat_map(|tab| tab.layout.pane_ids())
             .collect();
+        self.enqueue_restore(pending, cx);
+        true
+    }
+
+    pub(super) fn install_pending(
+        &mut self,
+        id: usize,
+        profile: Profile,
+        position: PanePosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_names
+            .assign(id, &profile, position.ssh_session);
+        let name = self.session_names.name(id, &profile.name);
+        self.pane_profiles.bind(id, profile, &self.config.profiles);
+        let view = cx.new(|cx| PendingSession::new(id, name, position, cx));
+        self.install_pane(id, Pane::Pending(view), cx);
+    }
+
+    pub(super) fn enqueue_restore(&mut self, pending: Vec<usize>, cx: &mut Context<Self>) {
+        if let Some(restore) = self.recovery.restoring.as_mut() {
+            restore.total += pending.len();
+            restore.pending.extend(pending);
+            return;
+        }
         self.recovery.restoring = Some(Restore {
             total: pending.len(),
             pending,
@@ -94,7 +114,6 @@ impl Workspace {
                 }
             }),
         });
-        true
     }
 
     // Re-evaluate on each turn so a tab the user just selected goes first.

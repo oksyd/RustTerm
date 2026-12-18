@@ -1,6 +1,6 @@
-use super::{DragTarget, HashSet, Modal, Tab, Workspace};
+use super::{DragTarget, HashSet, Modal, Tab, Workspace, tab_windows::SessionWindow};
 use crate::app::layout::{Axis, DockPanel, PaneNode, WorkspaceLayout};
-use crate::app::pane::Pane;
+use crate::app::pane::{LayoutActions, Pane, PaneCommand};
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
 use gpui::prelude::*;
@@ -8,7 +8,20 @@ use gpui::{
     AnyElement, App, Context, CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Window, canvas, div, px, relative, rgb,
 };
+use rustterm::config::Profile;
 use rustterm::i18n::messages as key;
+
+/// One fitted tree supplies both the session surface and its split commands.
+pub(super) struct SplitLayout {
+    pub(super) tree: PaneNode,
+    area: (f32, f32),
+    full: bool,
+}
+
+enum SessionVisit {
+    Select { tab: usize, pane: usize },
+    SignIn,
+}
 
 impl Workspace {
     pub(super) fn rdp_captures_keyboard(&self, window: &Window, cx: &App) -> bool {
@@ -190,21 +203,11 @@ impl Workspace {
                 Some((host, index))
             })
             .ok_or(missing)?;
-        if host.ui.dialog.modal.is_some()
-            || (host.ui.palette.is_open() && host.state.handle != window.window_handle())
-        {
-            return Err(key::WORKSPACE_FINISH_WINDOW_DIALOG);
-        }
         self.visit_session_window(
             host.state.handle.window_id(),
+            SessionVisit::Select { tab, pane },
             window,
             cx,
-            |ws, destination, cx| {
-                if destination.window_handle() == ws.primary.state.handle {
-                    ws.sidebar_overlay_requested = false;
-                }
-                ws.select_tab(tab, Some(pane), destination, cx);
-            },
         )
     }
 
@@ -214,38 +217,64 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        self.visit_session_window(id, window, cx, |ws, destination, cx| {
-            ws.restore_focus(destination, cx);
-        })
+        self.visit_session_window(id, SessionVisit::SignIn, window, cx)
     }
 
     fn visit_session_window(
         &mut self,
         id: gpui::WindowId,
+        visit: SessionVisit,
         window: &mut Window,
         cx: &mut Context<Self>,
-        present: impl FnOnce(&mut Self, &mut Window, &mut App),
     ) -> Result<(), &'static str> {
         let missing = key::WORKSPACE_SESSION_NO_LONGER_OPEN;
         let host = self.host_by_id(id).ok_or(missing)?;
-        if self.lock_screen.locked || self.closing || host.state.prompts.is_busy() {
+        if self.lock_screen.locked || self.closing {
             return Err(key::WORKSPACE_FINISH_WINDOW_DIALOG);
         }
         let handle = host.state.handle;
         let picker = self.ui_for(window).palette.is_open();
         let local = handle == window.window_handle();
-        // A local picker must give up focus before the next pane takes it.
-        // For another window, keep the picker until we know the window still exists.
-        if local && picker {
+        let busy = host.state.prompts.is_busy();
+        let blocked = busy
+            || (matches!(visit, SessionVisit::Select { .. })
+                && (host.ui.dialog.modal.is_some() || (!local && host.ui.palette.is_open())));
+        if local && picker && !blocked {
             self.close_palette(window, cx);
         }
         super::tab_windows::with_window(handle, window, cx, |destination, cx| {
-            present(self, destination, cx);
             if !local {
                 destination.activate_window();
             }
+            // Raise the existing dialog without resetting its input or selecting a
+            // different tab underneath it. Keep the source picker available for retry.
+            if blocked || (!local && self.active_authentication(destination, cx).is_some()) {
+                if !busy && destination.focused(cx).is_none() {
+                    self.focus_foreground(destination, cx);
+                }
+                return Err(key::WORKSPACE_FINISH_WINDOW_DIALOG);
+            }
+            match visit {
+                SessionVisit::SignIn => {
+                    if !self
+                        .ui_for(destination)
+                        .dialog
+                        .focus
+                        .contains_focused(destination, cx)
+                    {
+                        self.restore_focus(destination, cx);
+                    }
+                }
+                SessionVisit::Select { tab, pane } => {
+                    if handle == self.primary.state.handle {
+                        self.sidebar_overlay_requested = false;
+                    }
+                    self.select_tab(tab, Some(pane), destination, cx);
+                }
+            }
+            Ok(())
         })
-        .map_err(|_| missing)?;
+        .map_err(|_| missing)??;
         if !local && picker {
             self.close_palette(window, cx);
         }
@@ -265,7 +294,7 @@ impl Workspace {
             && let Some(Pane::Rdp(view)) = self.panes.get(&host.focused())
             && view.read(cx).captures_keyboard()
         {
-            view.update(cx, |view, cx| view.release_control(cx));
+            view.update(cx, |view, cx| view.suspend_control(cx));
         }
         let Some((host, profiles)) = self.host_and_profiles(id) else {
             return;
@@ -372,36 +401,98 @@ impl Workspace {
         self.restore_focus(window, cx);
         cx.notify();
     }
-    pub(super) fn can_split_target(&self, target: usize, axis: Axis, cx: &App) -> bool {
-        let Some(pane) = self.panes.get(&target) else {
-            return false;
-        };
-        let (active, ui, zoomed) = match self
-            .tab_host_for_pane(target)
-            .and_then(|id| self.detached.get(&id))
-        {
-            Some(host) => (host.tabs.get(host.active), &host.ui, host.zoomed),
-            None => (
-                self.primary.tabs.get(self.primary.active),
-                &self.primary.ui,
-                self.primary.zoomed,
-            ),
-        };
-        if zoomed.is_none() && !ui.compact {
-            return pane.can_split(axis, cx);
+    // A single terminal keeps its header outside the pane tree. When the tree
+    // becomes visible again each pane includes its own header in its minimum.
+    pub(super) fn split_area(&self, host: &SessionWindow, mut area: (f32, f32)) -> (f32, f32) {
+        if area != (0., 0.) {
+            if host.ui.compact {
+                area.1 += ui::TITLE_HEIGHT;
+            }
+            if let Some(id) = host.single_pane(host.immersive, host.ui.compact)
+                && matches!(self.panes.get(&id), Some(Pane::Terminal(_)))
+            {
+                area.1 += ui::PANE_HEADER_HEIGHT;
+            }
         }
-        let Some(size) = active.and_then(|tab| {
-            self.fitted_layout(tab, ui.area, cx)
-                .pane_size(target, ui.area)
-        }) else {
-            return false;
-        };
-        let minimum = pane.minimum_size(cx);
-        match axis {
-            Axis::Horizontal => size.0 >= 2. * minimum.0 + 5. && size.1 >= minimum.1,
-            Axis::Vertical => size.1 >= 2. * minimum.1 + 5. && size.0 >= minimum.0,
-        }
+        area
     }
+
+    pub(super) fn split_layout(&self, window: &Window, cx: &App) -> Option<SplitLayout> {
+        let host = self.host(window);
+        let tab = host.selected()?;
+        let area = self.split_area(host, host.ui.area);
+        Some(SplitLayout {
+            tree: self.fitted_layout(tab, area, cx),
+            area,
+            full: tab.layout.pane_ids().count() >= PaneNode::MAX_PANES,
+        })
+    }
+
+    pub(super) fn layout_actions(&self, window: &Window, target: usize, cx: &App) -> LayoutActions {
+        self.split_actions(self.split_layout(window, cx).as_ref(), target, None, cx)
+    }
+
+    pub(super) fn profile_split_disabled(
+        &self,
+        profile: &Profile,
+        axis: Axis,
+        window: &Window,
+        cx: &App,
+    ) -> Option<&'static str> {
+        self.split_actions(
+            self.split_layout(window, cx).as_ref(),
+            self.window_focus(window),
+            Some(profile),
+            cx,
+        )
+        .disabled_reason(PaneCommand::Split(axis))
+    }
+
+    pub(super) fn split_actions(
+        &self,
+        layout: Option<&SplitLayout>,
+        target: usize,
+        chosen: Option<&Profile>,
+        cx: &App,
+    ) -> LayoutActions {
+        let (Some(layout), Some(pane)) = (layout, self.panes.get(&target)) else {
+            return LayoutActions {
+                split_blocked: Some(key::WORKSPACE_ACTION_NEEDS_SESSION),
+                ..Default::default()
+            };
+        };
+        let profile = chosen.or_else(|| self.pane_profiles.get(&target));
+        let split_blocked = if layout.full {
+            Some(key::WORKSPACE_A_TAB_CAN_CONTAIN_UP_TO_16_PANES_OPEN_A)
+        } else if chosen.is_none()
+            && (profile.is_none()
+                || matches!(pane, Pane::Pending(_) | Pane::Pve(_) | Pane::PveConsole(_)))
+        {
+            Some(key::WORKSPACE_ACTION_NOT_SUPPORTED)
+        } else if chosen.is_none() && self.pane_profiles.previous_target(target) {
+            self.pane_profiles
+                .change(target, &self.config.profiles)
+                .map(|change| change.message())
+        } else {
+            None
+        };
+        let mut actions = LayoutActions {
+            multiple: layout.tree.is_split(),
+            split_blocked,
+            ..Default::default()
+        };
+        if let Some(profile) = profile
+            && actions.split_blocked.is_none()
+            && let Some(extent) = layout.tree.pane_size(target, layout.area)
+        {
+            let current = pane.minimum_size(cx);
+            let incoming = Pane::initial_minimum_size(&profile.connection, &self.config.settings);
+            actions.right = split_ratio(Axis::Horizontal, extent, current, incoming).is_some();
+            actions.below = split_ratio(Axis::Vertical, extent, current, incoming).is_some();
+        }
+        actions
+    }
+
     pub(super) fn finish_drag(
         &mut self,
         event: &MouseUpEvent,
@@ -614,11 +705,17 @@ impl Workspace {
                 let (first_size, second_size) = match axis {
                     Axis::Horizontal => (
                         (size.0 * ratio, size.1),
-                        ((size.0 * (1. - ratio) - 5.).max(0.), size.1),
+                        (
+                            (size.0 * (1. - ratio) - WorkspaceLayout::DIVIDER_WIDTH).max(0.),
+                            size.1,
+                        ),
                     ),
                     Axis::Vertical => (
                         (size.0, size.1 * ratio),
-                        (size.0, (size.1 * (1. - ratio) - 5.).max(0.)),
+                        (
+                            size.0,
+                            (size.1 * (1. - ratio) - WorkspaceLayout::DIVIDER_WIDTH).max(0.),
+                        ),
                     ),
                 };
                 let first = self.render_node(first, first_size, window, cx);
@@ -660,10 +757,14 @@ impl Workspace {
                             .bg(rgb(ui::colors().bg))
                             .hover(|s| s.bg(rgb(ui::colors().accent)))
                             .when(axis == Axis::Horizontal, |d| {
-                                d.w(px(5.)).h_full().cursor(CursorStyle::ResizeLeftRight)
+                                d.w(px(WorkspaceLayout::DIVIDER_WIDTH))
+                                    .h_full()
+                                    .cursor(CursorStyle::ResizeLeftRight)
                             })
                             .when(axis == Axis::Vertical, |d| {
-                                d.h(px(5.)).w_full().cursor(CursorStyle::ResizeUpDown)
+                                d.h(px(WorkspaceLayout::DIVIDER_WIDTH))
+                                    .w_full()
+                                    .cursor(CursorStyle::ResizeUpDown)
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -690,10 +791,13 @@ pub(super) fn split_ratio(
         Axis::Horizontal => (size.0, size.1, first.0, second.0, first.1.max(second.1)),
         Axis::Vertical => (size.1, size.0, first.1, second.1, first.0.max(second.0)),
     };
-    (extent >= first + second + 5. && cross >= cross_min).then(|| {
+    (extent >= first + second + WorkspaceLayout::DIVIDER_WIDTH && cross >= cross_min).then(|| {
         // Clamp in pixels before normalizing: subtracting two normalized
         // fractions can invert the bounds at an exact minimum-size fit.
-        (extent * 0.5).clamp(first, (extent - second - 5.).max(first)) / extent
+        (extent * 0.5).clamp(
+            first,
+            (extent - second - WorkspaceLayout::DIVIDER_WIDTH).max(first),
+        ) / extent
     })
 }
 

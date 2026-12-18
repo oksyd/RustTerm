@@ -48,9 +48,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(Pane::Terminal(terminal)) = self.panes.get(&pane) else {
+            return;
+        };
         let view = cx.new(|cx| {
             DockerView::new(
                 session,
+                terminal.clone(),
                 client,
                 self.resources.registry.clone(),
                 self.host_state(window).clone(),
@@ -201,6 +205,10 @@ impl Workspace {
         {
             return;
         }
+        let Some(Pane::Terminal(host)) = self.panes.get(&parent) else {
+            return;
+        };
+        let title = format!("{name} · {}", host.read(cx).display_name());
         let launch = ConsoleLaunch {
             client,
             id: container,
@@ -214,13 +222,8 @@ impl Workspace {
             24,
             self.config.settings.history_lines,
         );
+        let host = host.clone();
         let id = self.id();
-        let host = self
-            .pane_profiles
-            .get(&parent)
-            .map(|p| p.name.as_str())
-            .unwrap_or("SSH");
-        let title = format!("{name} · {host}");
         let view = cx.new(|cx| {
             let mut view = crate::app::terminal_view::TerminalView::new(
                 id,
@@ -231,7 +234,7 @@ impl Workspace {
                 window,
                 cx,
             );
-            view.set_container(title.clone(), cx);
+            view.set_container(title.clone(), host.read(cx));
             view
         });
         self.install_pane(id, Pane::Terminal(view), cx);
@@ -264,4 +267,38 @@ impl Workspace {
         cx.notify();
         true
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[gpui::test]
+fn console_paste_names_the_container_and_the_actual_ssh_peer(app: &mut gpui::TestAppContext) {
+    let (dir, owner, cx) = super::test_support::workspace(app, Default::default());
+    let (_server, _docker) = super::test_support::open_docker(&owner, dir.path(), cx);
+    owner.update_in(cx, |ws, window, cx| {
+        let id = ws.window_focus(window);
+        let (_, Some(client)) = ws.docker_target(id, cx).unwrap() else {
+            panic!()
+        };
+        let Some(Pane::Terminal(parent)) = ws.panes.get(&id) else {
+            panic!()
+        };
+        let host = parent.read(cx).operation_target();
+        ws.open_container(
+            client,
+            "abc".into(),
+            "backend".into(),
+            rustterm::docker::Shell::Sh,
+            id,
+            window,
+            cx,
+        );
+        let Some(Pane::Terminal(console)) = ws.panes.get(&ws.window_focus(window)) else {
+            panic!()
+        };
+        assert!(console.read(cx).is_container());
+        assert_eq!(
+            console.read(cx).operation_target(),
+            format!("backend · {host}")
+        );
+    });
 }

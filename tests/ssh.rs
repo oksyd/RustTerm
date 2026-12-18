@@ -1282,8 +1282,15 @@ async fn multiple_jump_hosts_authenticate_each_hop_and_reach_target_shell() {
                 agent_socket: None,
             })
             .collect();
-        let session = Session::spawn_ssh(options, 80, 24, 100).unwrap();
+        use rustterm::connection_progress::{Progress, Step};
+        let (attempt, path) = Progress::channel();
+        let session = attempt
+            .enter(|| Session::spawn_ssh(options, 80, 24, 100))
+            .unwrap();
         until(|| matches!(session.state(), SessionState::WaitingHostKey { .. })).await;
+        // The two hops must be distinguishable when the second needs attention.
+        assert_eq!(path.borrow().completed, [Step::Jump(1)]);
+        assert_eq!(path.borrow().current, Some(Step::Jump(2)));
         let SessionState::WaitingHostKey {
             review_id,
             previous,
@@ -1312,6 +1319,16 @@ async fn multiple_jump_hosts_authenticate_each_hop_and_reach_target_shell() {
             })
             .unwrap();
         until(|| session.state() == SessionState::Connected).await;
+        assert!(path.borrow().ready);
+        assert_eq!(
+            path.borrow().completed,
+            [
+                Step::Jump(1),
+                Step::Jump(2),
+                Step::Ssh,
+                Step::SshAuthentication
+            ]
+        );
         assert!(text(&session).await.contains("READY"));
         assert_eq!(first.handler.authentications.load(Ordering::SeqCst), 1);
         assert_eq!(second.handler.authentications.load(Ordering::SeqCst), 1);

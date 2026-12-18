@@ -3,6 +3,21 @@ use super::*;
 use crate::app::workspace::NoticeSource;
 use rustterm::config::SavedWindow;
 
+impl Tab {
+    pub(super) fn saved(&self, positions: &HashMap<usize, usize>) -> Option<SavedTab> {
+        let layout = save_layout(&self.layout, positions)?;
+        Some(SavedTab {
+            title: self.title.clone(),
+            pinned: self.pinned,
+            focused: positions
+                .get(&self.focused)
+                .copied()
+                .unwrap_or_else(|| layout.first_pane()),
+            layout,
+        })
+    }
+}
+
 impl Workspace {
     pub(super) fn snapshot_layout(
         &self,
@@ -18,19 +33,11 @@ impl Workspace {
                 ..Default::default()
             };
             for (i, tab) in tabs.iter().enumerate() {
-                let Some(layout) = save_layout(&tab.layout, positions) else {
+                let Some(tab) = tab.saved(positions) else {
                     continue;
                 };
                 window.active += usize::from(i < active);
-                window.tabs.push(SavedTab {
-                    title: tab.title.clone(),
-                    pinned: tab.pinned,
-                    focused: positions
-                        .get(&tab.focused)
-                        .copied()
-                        .unwrap_or_else(|| layout.first_pane()),
-                    layout,
-                });
+                window.tabs.push(tab);
             }
             if index == 0 || !window.tabs.is_empty() {
                 window.active = window.active.min(window.tabs.len().saturating_sub(1));
@@ -91,26 +98,32 @@ impl Workspace {
         let mut tabs = Vec::new();
         let mut active = 0;
         for (index, tab) in saved.into_iter().enumerate() {
-            let Some(layout) = rebuild_layout(&tab.layout, mapping, &mut self.next_id) else {
-                continue;
-            };
-            let Some(focused) = mapping
-                .get(&tab.focused)
-                .copied()
-                .or_else(|| layout.pane_ids().next())
-            else {
+            let Some(tab) = self.rebuild_tab(tab, mapping) else {
                 continue;
             };
             active += usize::from(index < selected);
-            tabs.push(Tab {
-                id: self.id(),
-                title: tab.title,
-                pinned: tab.pinned,
-                focused,
-                layout,
-            });
+            tabs.push(tab);
         }
         active = active.min(tabs.len().saturating_sub(1));
         (tabs, active)
+    }
+
+    pub(super) fn rebuild_tab(
+        &mut self,
+        tab: SavedTab,
+        mapping: &HashMap<usize, usize>,
+    ) -> Option<Tab> {
+        let layout = rebuild_layout(&tab.layout, mapping, &mut self.next_id)?;
+        let focused = mapping
+            .get(&tab.focused)
+            .copied()
+            .or_else(|| layout.pane_ids().next())?;
+        Some(Tab {
+            id: self.id(),
+            title: tab.title,
+            pinned: tab.pinned,
+            focused,
+            layout,
+        })
     }
 }

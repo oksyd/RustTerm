@@ -288,7 +288,7 @@ rdp-remove-shared-directory = Remove shared directory
 
 rdp-requested-desktop-scale = Requested desktop scale
 
-rdp-requesting-keyboard-control-ctrl-alt-releases = Requesting keyboard control… · Ctrl+Alt releases
+rdp-system-shortcuts-pending = Requesting system shortcuts… · Ctrl+Alt releases
 
 rdp-resize-desktop-with-window = Resize desktop with window
 
@@ -462,6 +462,12 @@ rdp-display-fit = Scale to fit locally
 rdp-display-current = Remote { $width } × { $height } · Local scale { $scale }%
 
 rdp-display-waiting = Resize requested · Waiting for server
+rdp-display-adjusting = Matching window size
+rdp-display-matched = Matched to window
+rdp-display-unanswered = No size change received · Scaled locally
+rdp-display-limited = Server size limit · Scaled locally
+rdp-display-scaled-short = Display: Scaled
+rdp-display-retry = Match window again
 
 rdp-relative-mouse = Relative mouse mode
 rdp-relative-mouse-help = Click the remote desktop to capture the mouse. Press Ctrl+Alt to release.
@@ -483,7 +489,10 @@ rdp-clipboard-image = Image
 
 rdp-clipboard-waiting-for-file-read = Remote clipboard ready. Waiting for a file request…
 rdp-clipboard-no-file-request = No file request yet. Try pasting in the remote file manager.
+rdp-clipboard-not-read-yet = The remote app hasn't requested the files yet.
+rdp-clipboard-share-instead = Share folder read-only…
 rdp-clipboard-reading-file = Remote desktop is reading file data…
+rdp-clipboard-local-reading = Receiving files from the remote desktop…
 rdp-clipboard-files = Files
 
 rdp-clipboard-unavailable-detail = Remote clipboard data is unavailable. It may be empty, unsupported or refused by the server.

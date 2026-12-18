@@ -614,7 +614,7 @@ fn closing_one_live_window_confirms_only_its_sessions_and_can_be_cancelled(
 
 #[gpui::test]
 fn session_actions_use_the_invoking_windows_overlay_and_split(app: &mut gpui::TestAppContext) {
-    use crate::app::workspace::menus::MenuAction;
+    use crate::app::{layout::Axis, pane::PaneCommand, workspace::menus::MenuAction};
     let (_dir, owner, cx) = workspace(app, 1);
     let handle = owner.update_in(cx, |ws, window, cx| {
         let first = ws.primary.focused();
@@ -625,15 +625,19 @@ fn session_actions_use_the_invoking_windows_overlay_and_split(app: &mut gpui::Te
     owner.update_in(&mut other, |ws, window, cx| {
         let id = handle.window_id();
         ws.primary.dock.overlay = true;
-        ws.menu_action(MenuAction::SplitHorizontal, window, cx);
+        ws.menu_action(
+            MenuAction::Session(PaneCommand::Split(Axis::Horizontal)),
+            window,
+            cx,
+        );
         assert!(ws.detached[&id].tabs[0].layout.is_split());
-        ws.menu_action(MenuAction::Zoom, window, cx);
+        ws.menu_action(MenuAction::Session(PaneCommand::Zoom), window, cx);
         assert_eq!(ws.detached[&id].zoomed, Some(ws.window_focus(window)));
         assert!(ws.primary.zoomed.is_none());
         assert!(ws.primary.tabs.is_empty());
         ws.primary.dock.overlay = false;
         ws.detached.get_mut(&id).unwrap().dock.overlay = true;
-        ws.menu_action(MenuAction::Zoom, window, cx);
+        ws.menu_action(MenuAction::Session(PaneCommand::Zoom), window, cx);
         assert!(ws.detached[&id].zoomed.is_some());
     });
 }

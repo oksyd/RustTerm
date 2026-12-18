@@ -16,7 +16,11 @@ impl RdpView {
             self.connect(secret, ssh, window, cx);
             return;
         }
-        self.pending_launch = Some((secret, ssh));
+        self.pending_launch = Some(PendingLaunch {
+            secret,
+            ssh,
+            progress: rustterm::connection_progress::Progress::current(),
+        });
         cx.on_next_frame(window, move |this, window, cx| {
             if this.closed
                 || this.state != State::Connecting
@@ -45,9 +49,11 @@ impl RdpView {
 
     fn connect_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.event_window.get() == window.window_handle()
-            && let Some((secret, ssh)) = self.pending_launch.take()
+            && let Some(pending) = self.pending_launch.take()
         {
-            self.connect(secret, ssh, window, cx);
+            pending
+                .progress
+                .enter(|| self.connect(pending.secret, pending.ssh, window, cx));
         }
     }
 
@@ -194,7 +200,7 @@ impl RdpView {
                             if this.desktop_size != size {
                                 this.desktop_size = size;
                                 this.apply_monitor_layout(cx);
-                                this.last_resize.observed(size);
+                                this.displays.observed(size);
                                 this.window_state.record_values(
                                     "rdp-desktop-resized",
                                     [this.index as u64, u64::from(size.0), u64::from(size.1)],
@@ -338,8 +344,7 @@ impl RdpView {
                 self.close_application_windows(cx);
                 self.applications.shell.clear(window);
                 self.applications = remote_app::Applications::default();
-                self.resize_task = None;
-                self.last_resize = LastResize::Settled;
+                self.displays.reset_viewport(LastResize::Settled);
                 self.cancel_file_clipboard_read();
                 self.content_publication = None;
                 self.incoming_files = None;
@@ -499,7 +504,13 @@ impl RdpView {
             RdpEvent::RequestRejected(error) => {
                 self.window_state.record("rdp-request-rejected", self.index);
                 self.record_error(&error);
-                self.error = Some(Message::from_error(error));
+                if !matches!(
+                    error,
+                    rustterm::rdp::RdpError::Limit("server display area" | "server monitor count")
+                ) || !self.unmatched_viewport(ResizeIssue::Limit)
+                {
+                    self.error = Some(Message::from_error(error));
+                }
             }
             RdpEvent::CertificateAccepted { fingerprint, save } => {
                 self.state = State::Connecting;
@@ -1110,8 +1121,18 @@ mod tests {
                     view.transfer_activity().unwrap().metric.as_deref(),
                     Some("42%")
                 );
-                view.incoming_files.as_mut().unwrap().mark_ready(true);
+                let (readers, stream) = watch::channel(0);
+                view.incoming_files.as_mut().unwrap().mark_virtual(stream);
                 assert!(view.transfer_activity().is_none());
+                assert!(view.active_transfer().is_none());
+                readers.send_replace(1);
+                assert!(view.transfer_activity().is_some());
+                assert!(matches!(
+                    view.active_transfer(),
+                    Some((_, Direction::Download))
+                ));
+                readers.send_replace(0);
+                assert!(view.active_transfer().is_none());
                 view.clipboard
                     .remote_files(tokio_util::sync::CancellationToken::new());
                 view.start_clipboard_action(Some(RdpPasteShortcut::CtrlV), window, cx);
@@ -1257,7 +1278,7 @@ mod tests {
                         files(7)
                     };
                     view.handle_event(previous, window, cx);
-                    assert!(!view.receiving_files());
+                    assert!(view.active_transfer().is_none());
                     assert!(view.file_export_snapshot.is_some());
                     view.handle_event(
                         RdpEvent::Clipboard {

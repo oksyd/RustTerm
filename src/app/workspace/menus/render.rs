@@ -20,13 +20,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.menu_in(window)?;
-        let parent = if menu == Menu::NewConnection {
-            Menu::File
-        } else {
-            menu
-        };
+        let parent = menu.root();
         let items = self.menu_items(parent, cx);
-        if matches!(parent, Menu::Transfers(_)) && !self.align_transfer_menu(&items, window, cx) {
+        if !self.align_live_menu(parent, &items, window, cx) {
             return None;
         }
         let content = WindowFrame::new(window).content_bounds(window.viewport_size());
@@ -73,25 +69,26 @@ impl Workspace {
             window,
             cx,
         ));
-        if menu == Menu::NewConnection {
-            let items = self.menu_items(menu, cx);
-            let index = Menu::File
-                .items()
+        if let Menu::Child(child) = menu {
+            let children = self.menu_items(menu, cx);
+            if !self.align_live_menu(menu, &children, window, cx) {
+                return None;
+            }
+            let index = items
                 .iter()
-                .position(|item| matches!(item.action, MenuAction::NewConnection))
-                .expect("File contains the connection submenu");
+                .position(|item| item.action == MenuAction::OpenChild(child))?;
             let row_y = parent_bounds.top()
                 + px(MENU_PADDING + index as f32 * ROW_HEIGHT)
                 + self.ui_for(window).menu.scroll.offset().y;
             let child_bounds = place_submenu(
                 parent_bounds,
                 row_y,
-                self.menu_size(menu, items.len(), limits.size),
+                self.menu_size(menu, children.len(), limits.size),
                 limits,
             );
             backdrop = backdrop.child(self.render_menu_popup(
                 menu,
-                &items,
+                &children,
                 child_bounds,
                 content,
                 window,
@@ -104,10 +101,11 @@ impl Workspace {
     fn menu_size(&self, menu: Menu, count: usize, available: Size<Pixels>) -> Size<Pixels> {
         let width = match menu {
             Menu::Tab(_) => 240.,
+            Menu::Notices(_) => 460.,
             Menu::ConnectionType => 196.,
             Menu::Tabs(_) => 320.,
             Menu::File => 320.,
-            Menu::Create | Menu::NewConnection | Menu::Profile(_) | Menu::Group(_) => 300.,
+            Menu::Create | Menu::Child(_) | Menu::Profile(_) | Menu::Group(_) => 300.,
             _ => 380.,
         };
         let header = if menu.profile(&self.config.profiles).is_some() {
@@ -121,29 +119,6 @@ impl Workspace {
         )
     }
 
-    fn disabled_action_reason(&self, action: MenuAction, window: &Window) -> &'static str {
-        use MenuAction::*;
-        if self.window_dock(window).overlay && !action.is_tab_action() {
-            return i18n_key::WORKSPACE_CLOSE_OVERLAY_FIRST;
-        }
-        let pane = self.panes.get(&self.window_focus(window));
-        match action {
-            GroupToRoot => i18n_key::WORKSPACE_GROUP_AT_ROOT,
-            CloseTab | CloseOtherTabs | CloseTabsToRight | CloseTabGroup => {
-                i18n_key::WORKSPACE_NO_CLOSABLE_TABS
-            }
-            Zoom => i18n_key::WORKSPACE_ZOOM_NEEDS_SPLIT,
-            Files => i18n_key::WORKSPACE_TOOL_NEEDS_SSH,
-            LineNumbers | LineTimestamps | Highlight => i18n_key::WORKSPACE_SELECT_TERMINAL,
-            _ if pane.is_none() => i18n_key::WORKSPACE_ACTION_NEEDS_SESSION,
-            Paste if matches!(pane, Some(Pane::Terminal(_))) => i18n_key::TERMINAL_NEEDS_LIVE_INPUT,
-            Copy if matches!(pane, Some(Pane::Terminal(_))) => {
-                i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST
-            }
-            _ => i18n_key::WORKSPACE_ACTION_NOT_SUPPORTED,
-        }
-    }
-
     fn render_menu_popup(
         &self,
         menu: Menu,
@@ -153,15 +128,11 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let child = menu == Menu::NewConnection;
+        let child = matches!(menu, Menu::Child(_));
         let state = &self.ui_for(window).menu;
         let pane = self.panes.get(&self.window_focus(window));
         let active = state.open == Some(menu);
-        let scroll = if child {
-            &state.submenu_scroll
-        } else {
-            &state.scroll
-        };
+        let scroll = state.scroll_for(menu);
         let mut popup = ui::popup::surface(if child {
             "connection-submenu"
         } else {
@@ -216,12 +187,17 @@ impl Workspace {
             .track_scroll(scroll);
         for (index, item) in entries.iter().enumerate() {
             let action = item.action;
-            let submenu = matches!(action, MenuAction::NewConnection);
-            let enabled = self.action_enabled(action, window, cx);
+            if let Some(row) = notice_row(menu, item, index, active && index == state.index, cx) {
+                items = items.child(row);
+                continue;
+            }
+            let submenu = matches!(action, MenuAction::OpenChild(_));
+            let disabled = self.action_disabled_reason(action, window, cx);
+            let enabled = disabled.is_none();
             let selected = if active {
                 index == state.index
             } else {
-                submenu
+                matches!(action, MenuAction::OpenChild(child) if state.open == Some(Menu::Child(child)))
             };
             let label = match (action, pane) {
                 (MenuAction::Copy, Some(Pane::Terminal(_))) => {
@@ -238,39 +214,17 @@ impl Workspace {
                 }
                 (MenuAction::Copy, Some(Pane::Elasticsearch(_))) => i18n_key::ES_COPY,
                 (MenuAction::Paste, Some(Pane::Elasticsearch(_))) => i18n_key::ES_PASTE,
-                (MenuAction::Disconnect, Some(Pane::Pve(view))) if !view.read(cx).is_running() => {
-                    i18n_key::COMMON_RECONNECT
+                (MenuAction::Disconnect, Some(Pane::PveConsole(_))) => {
+                    i18n_key::WORKSPACE_CLOSE_CURRENT_PANE
                 }
-                (MenuAction::Disconnect, Some(Pane::Terminal(view))) => {
-                    if view.read(cx).is_running() {
-                        i18n_key::COMMON_DISCONNECT
-                    } else {
-                        i18n_key::COMMON_RECONNECT
-                    }
+                (MenuAction::Disconnect, Some(pane)) if pane.is_running(cx) => {
+                    i18n_key::COMMON_DISCONNECT
                 }
+                (MenuAction::Disconnect, Some(_)) => i18n_key::COMMON_RECONNECT,
                 _ => item.label.as_ref(),
             };
-            use rustterm::config::ShortcutAction;
-            let configurable = match action {
-                MenuAction::Palette => Some(ShortcutAction::Palette),
-                MenuAction::QuickOpen => Some(ShortcutAction::QuickOpen),
-                MenuAction::Sidebar => Some(ShortcutAction::Sidebar),
-                MenuAction::Search => Some(ShortcutAction::Search),
-                _ => None,
-            };
-            let shortcut = if let Some(binding) = configurable {
-                self.config.settings.shortcuts.label(binding)
-            } else if action == MenuAction::Disconnect
-                && matches!(pane, Some(Pane::Terminal(view)) if !view.read(cx).is_running())
-            {
-                "Ctrl+Shift+R"
-            } else {
-                item.shortcut
-            };
-            let dynamic_label = matches!(
-                action,
-                MenuAction::ActivateTab(_) | MenuAction::ShowTransfers(_)
-            );
+            let shortcut = item.binding(&self.config.settings, pane, cx);
+            let dynamic_label = matches!(item.label, std::borrow::Cow::Owned(_));
             let caption = if dynamic_label { label } else { tr(label) }.to_owned();
             let tab = match (menu, action) {
                 (Menu::Tabs(host), MenuAction::ActivateTab(id)) => {
@@ -285,18 +239,19 @@ impl Workspace {
                 MenuAction::LineTimestamps => self.config.settings.line_timestamps,
                 MenuAction::Highlight => self.config.settings.highlight,
                 MenuAction::Sidebar => self.sidebar_visible,
-                MenuAction::Zoom => self.window_selection(window).1.is_some(),
+                MenuAction::Session(super::PaneCommand::Zoom) => {
+                    self.window_selection(window).1.is_some()
+                }
                 _ => false,
             };
             items = items.child(
                 div()
                     .id((if child { "submenu-item" } else { "menu-item" }, index))
-                    .when(action == MenuAction::Zoom, |row| {
-                        row.debug_selector(|| "menu-zoom".into())
-                    })
-                    .when(!enabled, |row| {
-                        row.tooltip(ui::hint(tr(self.disabled_action_reason(action, window))))
-                    })
+                    .when(
+                        action == MenuAction::Session(super::PaneCommand::Zoom),
+                        |row| row.debug_selector(|| "menu-zoom".into()),
+                    )
+                    .when_some(disabled, |row, reason| row.tooltip(ui::hint(tr(reason))))
                     .when(dynamic_label && enabled, |row| {
                         row.tooltip(ui::hint(caption.clone()))
                     })
@@ -326,7 +281,13 @@ impl Workspace {
                         d.cursor_pointer()
                             .hover(|style| style.bg(rgb(ui::colors().selected)))
                             .on_mouse_move(cx.listener(move |this, _, window, cx| {
-                                if this.ui_for(window).menu.open == Some(menu) {
+                                if this.menu_in(window).map(Menu::root) == Some(menu) && !submenu {
+                                    this.return_to_parent_menu(window, cx);
+                                }
+                                if this
+                                    .menu_in(window)
+                                    .is_some_and(|open| open == menu || open.root() == menu)
+                                {
                                     if submenu {
                                         this.menu_action(action, window, cx);
                                     } else if this.ui_for(window).menu.index != index {
@@ -378,9 +339,9 @@ impl Workspace {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.ui_for(window).menu.open == Some(menu)
-                            || (menu == Menu::File
-                                && this.ui_for(window).menu.open == Some(Menu::NewConnection))
+                        if this
+                            .menu_in(window)
+                            .is_some_and(|open| open == menu || open.root() == menu)
                         {
                             this.menu_action(action, window, cx);
                         }
@@ -392,6 +353,82 @@ impl Workspace {
             .child(ui::scrollable(items, Some(scroll.clone())))
             .into_any_element()
     }
+}
+
+fn notice_row(
+    menu: Menu,
+    item: &MenuItem,
+    index: usize,
+    selected: bool,
+    cx: &Context<Workspace>,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    let action = item.action;
+    let MenuAction::ShowNotice { id, pane } = action else {
+        return None;
+    };
+    let details = item.label.to_string();
+    Some(
+        div()
+            .id(("workspace-notice", id))
+            .debug_selector(move || format!("notice-item-{index}"))
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .when(selected, |row| row.bg(rgb(ui::colors().selected)))
+            .hover(|style| style.bg(rgb(ui::colors().selected)))
+            .on_mouse_move(cx.listener(move |ws, _, window, cx| {
+                let state = &mut ws.ui_for_mut(window).menu;
+                if state.open == Some(menu) && state.index != index {
+                    state.select(index, action);
+                    cx.notify();
+                }
+            }))
+            .child(
+                icon(Icon::Warning)
+                    .size(px(13.))
+                    .text_color(rgb(ui::colors().danger)),
+            )
+            .child(
+                div()
+                    .id("notice-label")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(ui::hint(details.clone()))
+                    .child(details.lines().next().unwrap_or_default().to_owned())
+                    .when(pane.is_some(), |label| {
+                        label
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                if ws.menu_in(window) == Some(menu) {
+                                    ws.menu_action(action, window, cx);
+                                }
+                                cx.stop_propagation();
+                            }))
+                    }),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("notice-copy-{index}"))
+                    .child(ui::copy_error_button(details)),
+            )
+            .child(
+                ui::icon_button(
+                    "dismiss-notice",
+                    Icon::Close,
+                    i18n_key::TERMINAL_DISMISS_NOTIFICATION,
+                )
+                .debug_selector(move || format!("notice-dismiss-{index}"))
+                .size(px(24.))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.dismiss_list_item(action, window, cx);
+                    cx.stop_propagation();
+                })),
+            ),
+    )
 }
 
 fn fit_popup(anchor: Point<Pixels>, size: Size<Pixels>, limits: Bounds<Pixels>) -> Bounds<Pixels> {

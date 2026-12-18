@@ -8,7 +8,7 @@ use crate::app::{
     ui,
 };
 use futures_util::FutureExt;
-use gpui::{Context, PromptLevel, ScrollHandle, Timer, Window, prelude::*, px};
+use gpui::{Context, PromptLevel, ScrollHandle, Timer, Window, prelude::*};
 use rustterm::config::Settings;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
@@ -103,6 +103,7 @@ impl TerminalView {
         let snapshot = session.as_ref().map(Session::snapshot);
         let font = terminal_font(&settings.font_family);
         let font_size = settings.font_size;
+        let (cell_width, line_height) = Self::initial_cell(settings);
         if let Some(session) = &session {
             apply_view_settings(session, settings);
             let _ = session.send(Command::SetHistoryBudget {
@@ -184,8 +185,9 @@ impl TerminalView {
             menu_open: false,
             context_menu_position: None,
             context_block: None,
-            selected_pane_action: super::chrome::PaneMenuAction::Split(
-                crate::app::layout::Axis::Horizontal,
+            layout_actions: Default::default(),
+            selected_pane_action: super::chrome::PaneMenuAction::Pane(
+                crate::app::pane::PaneCommand::Split(crate::app::layout::Axis::Horizontal),
             ),
             context_menu_index: 0,
             menu_scroll: ScrollHandle::default(),
@@ -206,8 +208,8 @@ impl TerminalView {
             metrics_font_size: None,
             font_size,
             initial_font_size: font_size,
-            cell_width: px(font_size * 0.6),
-            line_height: px(font_size * 1.4),
+            cell_width,
+            line_height,
             bounds: None,
             header_bounds: None,
             menu_button: None,
@@ -383,6 +385,12 @@ impl TerminalView {
     pub fn sftp_client(&self) -> Option<rustterm::session::SftpClient> {
         // The file browser belongs to the live session, even while reading an earlier run.
         self.runs.last().and_then(Session::sftp)
+    }
+
+    pub(in crate::app) fn connection_failed(&self) -> bool {
+        self.runs
+            .last()
+            .is_some_and(|run| matches!(run.state(), SessionState::Failed { .. }))
     }
 
     pub(in crate::app) fn is_connecting(&self) -> bool {
@@ -578,10 +586,6 @@ impl TerminalView {
         })
     }
 
-    pub fn forwarding(&self) -> Option<rustterm::session::ForwardController> {
-        self.runs.last().and_then(Session::forwarding)
-    }
-
     pub(in crate::app) fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.manually_disconnected = true;
         if let Some(session) = self.runs.last() {
@@ -592,7 +596,8 @@ impl TerminalView {
 
     pub fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
         if self.is_running() {
-            self.disconnect(cx);
+            // The workspace owns any SFTP queue sharing this transport.
+            cx.emit(PaneEvent::DisconnectTerminal(self.index));
         } else {
             cx.emit(PaneEvent::Reconnect(self.index));
         }
@@ -1452,11 +1457,11 @@ mod tests {
         wait(cx, None, false);
         pane.update_in(cx, |view, window, cx| view.choose_run(0, window, cx));
         let rows = wait(cx, Some(1), true);
-        cx.simulate_resize(gpui::size(px(352.), px(600.)));
+        cx.simulate_resize(gpui::size(gpui::px(352.), gpui::px(600.)));
         assert!(wait(cx, Some(1), true) < rows);
         let input = cx.debug_bounds("terminal-search-input").unwrap();
         assert!(
-            input.size.width >= px(120.),
+            input.size.width >= gpui::px(120.),
             "narrow search input {input:?}"
         );
         let history = cx.debug_bounds("search-retained-runs").unwrap();

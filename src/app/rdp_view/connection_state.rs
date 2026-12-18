@@ -11,6 +11,17 @@ pub(in crate::app) enum DesktopRetry {
 }
 
 impl RdpView {
+    pub(in crate::app) fn set_connection_note(
+        &mut self,
+        note: Option<crate::app::connection_progress::Note>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_note != note {
+            self.connection_note = note;
+            cx.notify();
+        }
+    }
+
     pub(in crate::app) fn set_retry(
         &mut self,
         retry: Option<DesktopRetry>,
@@ -57,10 +68,13 @@ impl RdpView {
             .justify_center()
             .gap(px(8.));
         if self.can_retry_now() {
-            let (id, label) = if self.retry.is_some() {
-                ("retry-now", i18n_key::WORKSPACE_RETRY_NOW)
-            } else {
-                ("rdp-reconnect", i18n_key::COMMON_RECONNECT)
+            let (id, label) = match self.retry {
+                Some(DesktopRetry::Progress(RetryProgress::TargetChanged)) => (
+                    "open-updated-profile",
+                    i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE,
+                ),
+                Some(_) => ("retry-now", i18n_key::WORKSPACE_RETRY_NOW),
+                None => ("rdp-reconnect", i18n_key::COMMON_RECONNECT),
             };
             row = row.child(
                 ui::text_button((id, self.index), label, ButtonStyle::Primary)
@@ -71,6 +85,24 @@ impl RdpView {
                             cx.emit(PaneEvent::Reconnect(this.index));
                         }
                     })),
+            );
+        }
+        if self
+            .connection_note
+            .as_ref()
+            .is_some_and(|note| note.can_review)
+        {
+            row = row.child(
+                ui::text_button(
+                    ("review-connection-settings", self.index),
+                    i18n_key::CONNECTIONS_REVIEW_SETTINGS,
+                    ButtonStyle::Neutral,
+                )
+                .debug_selector(|| "review-connection-settings".into())
+                .tab_index(0)
+                .on_click(
+                    cx.listener(|this, _, _, cx| cx.emit(PaneEvent::ReviewConnection(this.index))),
+                ),
             );
         }
         match &self.retry {
@@ -88,6 +120,7 @@ impl RdpView {
                     })),
                 )
             }
+            Some(DesktopRetry::Progress(RetryProgress::TargetChanged)) => row,
             Some(DesktopRetry::Progress(_)) => row.child(
                 ui::text_button(
                     ("retry-stop", self.index),
@@ -127,6 +160,13 @@ impl RdpView {
             };
             details = details.child(tr(hint));
         }
+        if let Some(note) = &self.connection_note {
+            details = details.child(
+                div()
+                    .text_color(rgb(ui::colors().text))
+                    .child(note.detail()),
+            );
+        }
         if let Some(error) = &self.error {
             details = details.child(
                 ui::copyable_error(error.render())
@@ -150,7 +190,9 @@ impl RdpView {
                         .child(phase.label()),
                 );
             }
-            _ if self.error.is_none() => details = details.child(self.connection_detail()),
+            _ if self.error.is_none() && self.connection_note.is_none() => {
+                details = details.child(self.connection_detail())
+            }
             _ => {}
         }
         ui::scrollable(details, None)

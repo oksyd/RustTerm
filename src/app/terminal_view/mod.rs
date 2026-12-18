@@ -7,6 +7,7 @@ mod clipboard;
 mod colors;
 mod completion;
 mod context_menu;
+pub(super) use context_menu::Action as TerminalAction;
 mod folding;
 mod input;
 mod lifecycle;
@@ -86,6 +87,7 @@ pub struct TerminalView {
     context_menu_position: Option<Point<Pixels>>,
     context_block: Option<(rustterm::config::Uuid, u64)>,
     selected_pane_action: chrome::PaneMenuAction,
+    layout_actions: crate::app::pane::LayoutActions,
     context_menu_index: usize,
     menu_scroll: ScrollHandle,
     index: usize,
@@ -172,19 +174,31 @@ impl TerminalView {
         self.kind == TerminalKind::Container
     }
 
-    pub fn set_container(&mut self, name: String, cx: &mut Context<Self>) {
+    pub fn set_container(&mut self, name: String, host: &Self) {
         self.kind = TerminalKind::Container;
         self.display_name = name.clone();
         self.shell = name;
-        self.target = None;
+        self.target.clone_from(&host.target);
         self.local_shell = None;
-        cx.notify();
     }
 
     pub fn set_active_tool(&mut self, tool: Option<SessionTool>, cx: &mut Context<Self>) {
         if self.active_tool != tool {
             self.active_tool = tool;
             cx.notify();
+        }
+    }
+
+    pub(super) fn set_layout_actions(
+        &mut self,
+        actions: crate::app::pane::LayoutActions,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout_actions != actions {
+            self.layout_actions = actions;
+            if self.menu_open {
+                cx.notify();
+            }
         }
     }
 
@@ -202,6 +216,24 @@ impl TerminalView {
     pub fn display_name(&self) -> &str {
         &self.display_name
     }
+
+    pub(super) fn endpoint(&self) -> &str {
+        self.target.as_deref().unwrap_or(&self.display_name)
+    }
+
+    /// Use the live pane's identity, including its instance name and the endpoint it opened.
+    pub(super) fn operation_target(&self) -> String {
+        let name = crate::app::ui::display_name(&self.display_name);
+        match &self.target {
+            Some(address) => format!("{name} · {}", crate::app::ui::escaped_name(address)),
+            None => name,
+        }
+    }
+
+    pub(super) fn operation_detail(&self, detail: &str) -> String {
+        format!("{}\n\n{detail}", self.operation_target())
+    }
+
     pub fn monitor_session(&self) -> Option<&Session> {
         if !matches!(self.kind, TerminalKind::Ssh | TerminalKind::Container)
             || self.viewed_run + 1 != self.runs.len()

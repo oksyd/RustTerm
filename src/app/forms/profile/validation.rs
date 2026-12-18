@@ -3,8 +3,57 @@ use super::{ProfileForm, ProfileKind};
 use crate::app::forms::validation_details;
 use gpui::{Context, Window};
 use rustterm::i18n::messages as i18n_key;
+use rustterm::{connection_progress::Step, rdp::ConnectionStage};
 
 impl ProfileForm {
+    /// A failed test must keep its draft intact, including any unsaved secret.
+    pub(in crate::app) fn review_step(
+        &mut self,
+        step: Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_pending || self.prompts.is_blocked() {
+            return;
+        }
+        self.group_open = false;
+        self.tunnel_open = false;
+        if self.ssh_profile.is_some() && crate::app::connection_progress::gateway_step(step) {
+            if self.kind == ProfileKind::Rdp {
+                self.rdp_view.page = super::rdp::RdpPage::Advanced;
+            } else {
+                self.advanced = true;
+            }
+            self.tunnel_focus.focus(window);
+            cx.notify();
+            return;
+        }
+        let field = match step {
+            Step::Vpn => i18n_key::CONNECTIONS_CSTP_GATEWAY_URL,
+            Step::DatabaseFile => i18n_key::DATABASE_DATABASE_FILE,
+            Step::Jump(_) => i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED,
+            Step::SshAuthentication | Step::Rdp(ConnectionStage::Authentication) => {
+                i18n_key::WORKSPACE_USERNAME
+            }
+            _ => i18n_key::WORKSPACE_HOST,
+        };
+        self.reveal_field_page(field);
+        if let Some((_, input)) = self.fields.0.iter().find(|(label, _)| *label == field) {
+            input.read(cx).focus(window);
+        } else {
+            self.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn reveal_field_page(&mut self, field: &'static str) {
+        if self.kind == ProfileKind::Rdp {
+            self.reveal_rdp_field(field);
+        } else {
+            self.advanced = self.advanced_fields().contains(&field) || Self::is_vpn_field(field);
+        }
+    }
+
     /// Present a local validation failure at its input; connection failures stay global.
     pub fn reveal_validation_error(
         &mut self,
@@ -67,11 +116,7 @@ impl ProfileForm {
         self.rdp_view
             .gateway_password
             .update(cx, |field, cx| field.clear_validation_error(cx));
-        if self.kind == ProfileKind::Rdp {
-            self.reveal_rdp_field(field);
-        } else {
-            self.advanced = self.advanced_fields().contains(&field) || Self::is_vpn_field(field);
-        }
+        self.reveal_field_page(field);
         input.update(cx, |input, cx| input.set_validation_error(message, cx));
         input.read(cx).focus(window);
         cx.notify();

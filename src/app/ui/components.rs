@@ -275,3 +275,52 @@ pub fn toggle_row_enabled(
                 .focus(|style| style.border_color(rgb(colors().accent)))
         })
 }
+
+pub fn checkbox(id: &'static str, label: &'static str, checked: bool) -> gpui::Stateful<Div> {
+    let palette = colors();
+    div()
+        .id(id)
+        .debug_selector(|| id.to_owned())
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_h(px(metrics::CONTROL_COMPACT))
+        .px_1()
+        .rounded(px(metrics::RADIUS))
+        .cursor_pointer()
+        .border_1()
+        .border_color(gpui::rgba(0))
+        .hover(|s| s.bg(rgb(colors().hover)))
+        .focus(|s| s.border_color(rgb(colors().accent)))
+        .child(
+            div()
+                .debug_selector(move || format!("{id}-box"))
+                .size(px(15.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(rgb(if checked {
+                    palette.accent
+                } else {
+                    palette.muted
+                }))
+                .when(checked, |mark| {
+                    mark.bg(rgb(palette.accent)).child(
+                        icon(Icon::Check)
+                            .size(px(12.))
+                            .text_color(rgb(palette.on_accent)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .debug_selector(move || format!("{id}-label"))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(rustterm::i18n::tr(label)),
+        )
+}

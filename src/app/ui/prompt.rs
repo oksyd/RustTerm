@@ -307,6 +307,7 @@ fn cancel_index(actions: &[PromptButton]) -> Option<usize> {
 fn dangerous(label: &str) -> bool {
     [
         key::WORKSPACE_END_AND_CLOSE,
+        key::WORKSPACE_CLOSE_ALL_TARGETS,
         key::WORKSPACE_QUIT,
         key::WORKSPACE_QUIT_ANYWAY,
         key::WORKSPACE_DISCARD_CHANGES,

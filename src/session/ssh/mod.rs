@@ -193,6 +193,7 @@ async fn connect(
         shared.io_stop.child_token(),
     )
     .await?;
+    crate::connection_progress::Step::Shell.begin();
     let mut startup_output = Vec::new();
     let mut channel = stage(
         handle.channel_open_session(),
@@ -417,6 +418,7 @@ async fn connect(
         // reads again. Waiting for the handle observes its actual shutdown.
         let _ = tokio::time::timeout(IO_TIMEOUT, &mut handle).await;
     });
+    crate::connection_progress::Progress::ready();
     shared.transition(LifecycleEvent::Connected);
     Ok(Transport {
         output,

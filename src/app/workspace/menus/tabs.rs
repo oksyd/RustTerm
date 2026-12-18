@@ -185,7 +185,7 @@ impl Workspace {
     }
 
     pub(super) fn tab_action_enabled(&self, action: MenuAction, window: &Window, cx: &App) -> bool {
-        let Some(Menu::Tab(menu)) = self.menu_in(window) else {
+        let Some(Menu::Tab(menu)) = self.menu_in(window).map(Menu::root) else {
             return false;
         };
         if !menu.items().iter().any(|item| item.action == action) {
@@ -211,7 +211,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Menu::Tab(menu)) = self.dismiss_menu(window, cx) else {
+        let Some(Menu::Tab(menu)) = self.dismiss_menu(window, cx).map(Menu::root) else {
             return;
         };
         let tabs = self.window_tabs(window.window_handle().window_id()).0;

@@ -93,15 +93,28 @@ impl ConnectionKind {
     }
 }
 
-/// Display destinations only; credentials and URL query strings never belong in the library.
-pub(super) fn target(connection: &Connection) -> String {
-    fn host(host: &str, port: u16) -> String {
-        if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        }
+pub(super) fn host(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
+}
+
+/// Keep userinfo, paths and query strings out of connection labels and comparisons.
+pub(super) fn display_authority(endpoint: &str) -> &str {
+    endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+}
+
+pub(super) fn target(connection: &Connection) -> String {
     match connection {
         Connection::Local(c) => c.shell.clone(),
         Connection::Ssh(c) => host(&c.host, c.port),
@@ -116,18 +129,7 @@ pub(super) fn target(connection: &Connection) -> String {
             .url()
             .map(|url| url[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
             .unwrap_or_default(),
-        Connection::Elasticsearch(c) => c
-            .endpoint
-            .split("://")
-            .nth(1)
-            .unwrap_or(&c.endpoint)
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default()
-            .rsplit('@')
-            .next()
-            .unwrap_or_default()
-            .to_owned(),
+        Connection::Elasticsearch(c) => display_authority(&c.endpoint).to_owned(),
     }
 }
 

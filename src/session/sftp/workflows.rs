@@ -2,9 +2,9 @@ use crate::i18n::messages as i18n_key;
 
 use super::{
     CHUNK, CLEANUP_TIMEOUT, ClientInner, Connection, MAX_ENTRIES, MAX_LIST_BYTES, REQUEST_TIMEOUT,
-    SftpError, SftpTransferOutcome, TransferState, bounded, ensure_absent, join_remote,
-    list_directory, local_transfer_path, open_regular_file, remote_temporary, set_progress,
-    sftp_filename_parts, validate_target,
+    SftpConflictKind, SftpConflictPolicy, SftpDecision, SftpError, SftpTransferOutcome,
+    TransferState, bounded, ensure_absent, join_remote, list_directory, local_transfer_path,
+    open_regular_file, remote_temporary, set_progress, sftp_filename_parts, validate_target,
 };
 use russh_sftp::{
     client::{RawSftpSession, error::Error as ProtocolError},
@@ -24,14 +24,6 @@ use tokio_util::sync::CancellationToken;
 const MAX_DEPTH: usize = 64;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SftpConflictPolicy {
-    #[default]
-    Rename,
-    Skip,
-    Overwrite,
-}
-
 pub(super) struct TransferPlan {
     local: PathBuf,
     remote: String,
@@ -44,7 +36,7 @@ pub(super) struct TransferPlan {
     completed: Mutex<BTreeMap<usize, u64>>,
 }
 
-struct Manifest {
+pub(super) struct Manifest {
     jobs: Vec<Job>,
     skipped: usize,
     needs_names: Arc<[(PathBuf, super::SftpEntry)]>,
@@ -54,7 +46,76 @@ struct Job {
     local: PathBuf,
     remote: String,
     directory: bool,
+    replace: bool,
     size: u64,
+}
+
+#[derive(Default)]
+struct TreeScan {
+    pending: VecDeque<(PathBuf, String, usize)>,
+    jobs: Vec<Job>,
+    skipped: usize,
+    needs_names: Vec<(PathBuf, super::SftpEntry)>,
+    name_bytes: usize,
+}
+
+impl TreeScan {
+    fn account_names(&mut self, bytes: usize) -> Result<(), SftpError> {
+        self.name_bytes = self.name_bytes.saturating_add(bytes);
+        if self.name_bytes > MAX_LIST_BYTES {
+            return Err(failure(
+                i18n_key::SFTP_THE_TRANSFER_CONTAINS_TOO_MANY_LONG_FILENAMES,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_child(&self, depth: usize) -> Result<(), SftpError> {
+        // The current directory has been taken off the queue but not committed yet.
+        if depth > MAX_DEPTH
+            || self.jobs.len() + 1 + self.pending.len() + self.needs_names.len() + self.skipped
+                >= MAX_ENTRIES
+        {
+            return Err(failure(
+                i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn children(
+        &mut self,
+        raw: &RawSftpSession,
+        job: &Job,
+        upload: bool,
+        depth: usize,
+    ) -> Result<(), SftpError> {
+        if upload {
+            let mut entries = tokio::fs::read_dir(&job.local).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                self.check_child(depth)?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| failure(i18n_key::SFTP_A_FILENAME_IS_NOT_VALID_UTF_8))?;
+                self.pending
+                    .push_back((entry.path(), join_remote(&job.remote, &name)?, depth));
+            }
+        } else {
+            for entry in list_directory(raw, &job.remote).await? {
+                self.check_child(depth)?;
+                match local_transfer_path(&job.local, &entry.name) {
+                    Ok(child) => self.pending.push_back((child, entry.path, depth)),
+                    Err(_) if entry.is_symlink => return Err(failure(i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES)),
+                    Err(_) => {
+                        self.account_names(job.local.as_os_str().len() + entry.path.len() + entry.name.len())?;
+                        self.needs_names.push((job.local.clone(), entry));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 enum Checkpoint {
@@ -130,6 +191,34 @@ impl TransferPlan {
         }
     }
 
+    pub(super) fn has_replacements(&self) -> bool {
+        self.manifest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|plan| plan.jobs.iter().any(|job| job.replace))
+    }
+
+    pub(super) fn for_retry(self: &Arc<Self>) -> Arc<Self> {
+        // Before planning finishes there are no checkpoints or authorized paths.
+        // Never carry a batch choice into a new attempt after a disconnect.
+        if matches!(self.policy, SftpConflictPolicy::Ask(_))
+            && self
+                .manifest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
+            return Arc::new(Self::new(
+                self.local.clone(),
+                self.remote.clone(),
+                self.upload,
+                SftpConflictPolicy::ask(),
+            ));
+        }
+        self.clone()
+    }
+
     pub(super) async fn run(
         &self,
         raw: &RawSftpSession,
@@ -146,9 +235,7 @@ impl TransferPlan {
         let manifest = match existing {
             Some(manifest) => manifest,
             None => {
-                let manifest = Arc::new(
-                    bounded(&state.cancel, Duration::from_secs(600), self.manifest(raw)).await?,
-                );
+                let manifest = Arc::new(self.prepare(raw, state, Duration::from_secs(600)).await?);
                 *self.manifest.lock().unwrap_or_else(|e| e.into_inner()) = Some(manifest.clone());
                 manifest
             }
@@ -282,157 +369,120 @@ impl TransferPlan {
         })
     }
 
-    async fn manifest(&self, raw: &RawSftpSession) -> Result<Manifest, SftpError> {
-        let mut skipped = 0;
-        let mut needs_names = Vec::new();
-        let mut pending = VecDeque::from([(self.local.clone(), self.remote.clone(), 0)]);
-        let mut jobs = Vec::new();
-        let mut name_bytes = 0usize;
-        while let Some((mut local, mut remote, depth)) = pending.pop_front() {
-            if jobs.len() + needs_names.len() + skipped >= MAX_ENTRIES || depth > MAX_DEPTH {
-                return Err(failure(
-                    i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
-                ));
-            }
-            let (directory, size) = if self.upload {
-                let metadata = tokio::fs::symlink_metadata(&local).await?;
-                if metadata.file_type().is_symlink() || (!metadata.is_file() && !metadata.is_dir())
-                {
-                    return Err(failure(
-                        i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES,
-                    ));
-                }
-                (
-                    metadata.is_dir(),
-                    if metadata.is_file() {
-                        metadata.len()
-                    } else {
-                        0
-                    },
-                )
-            } else {
-                let metadata = raw.lstat(remote.clone()).await?.attrs;
-                regular_or_directory(&metadata)?;
-                (
-                    metadata.is_dir(),
-                    if metadata.is_dir() {
-                        0
-                    } else {
-                        metadata.size.unwrap_or(0)
-                    },
-                )
-            };
-            if self.upload {
-                if let Some(attrs) = remote_metadata(raw, &remote).await? {
-                    let merge = directory
-                        && attrs.is_dir()
-                        && !attrs.is_symlink()
-                        && self.policy != SftpConflictPolicy::Rename;
-                    if !merge {
-                        match self.policy {
-                            SftpConflictPolicy::Skip => {
-                                skipped += 1;
-                                continue;
-                            }
-                            SftpConflictPolicy::Rename => {
-                                remote = unique_remote(raw, &remote, directory).await?;
-                            }
-                            SftpConflictPolicy::Overwrite
-                                if !directory && !attrs.is_dir() && !attrs.is_symlink() => {}
-                            SftpConflictPolicy::Overwrite => {
-                                return Err(failure(
-                                    i18n_key::SFTP_OVERWRITE_CANNOT_REPLACE_FOLDERS_SYMBOLIC_LINKS_OR_SPECIAL_FILES,
-                                ));
-                            }
-                        }
-                    }
-                }
-            } else if let Ok(metadata) = tokio::fs::symlink_metadata(&local).await {
-                let merge = directory
-                    && metadata.is_dir()
-                    && !metadata.file_type().is_symlink()
-                    && self.policy != SftpConflictPolicy::Rename;
-                if !merge {
-                    match self.policy {
-                        SftpConflictPolicy::Skip => {
-                            skipped += 1;
-                            continue;
-                        }
-                        SftpConflictPolicy::Rename => {
-                            local = unique_local(&local, directory).await?;
-                        }
-                        SftpConflictPolicy::Overwrite
-                            if !directory
-                                && metadata.is_file()
-                                && !metadata.file_type().is_symlink() => {}
-                        SftpConflictPolicy::Overwrite => {
-                            return Err(failure(
-                                i18n_key::SFTP_OVERWRITE_CANNOT_REPLACE_FOLDERS_SYMBOLIC_LINKS_OR_SPECIAL_FILES,
-                            ));
-                        }
-                    }
-                }
-            }
-            name_bytes = name_bytes.saturating_add(remote.len() + local.as_os_str().len());
-            if name_bytes > MAX_LIST_BYTES {
-                return Err(failure(
-                    i18n_key::SFTP_THE_TRANSFER_CONTAINS_TOO_MANY_LONG_FILENAMES,
-                ));
-            }
-            jobs.push(Job {
-                local: local.clone(),
-                remote: remote.clone(),
-                directory,
-                size,
-            });
-            if directory {
-                if self.upload {
-                    let mut entries = tokio::fs::read_dir(&local).await?;
-                    while let Some(entry) = entries.next_entry().await? {
-                        if jobs.len() + needs_names.len() + skipped + pending.len() >= MAX_ENTRIES {
-                            return Err(failure(
-                                i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
-                            ));
-                        }
-                        let name = entry
-                            .file_name()
-                            .into_string()
-                            .map_err(|_| failure(i18n_key::SFTP_A_FILENAME_IS_NOT_VALID_UTF_8))?;
-                        pending.push_back((entry.path(), join_remote(&remote, &name)?, depth + 1));
-                    }
+    pub(super) async fn prepare(
+        &self,
+        raw: &RawSftpSession,
+        state: &TransferState,
+        timeout: Duration,
+    ) -> Result<Manifest, SftpError> {
+        let mut scan = TreeScan::default();
+        scan.pending
+            .push_back((self.local.clone(), self.remote.clone(), 0));
+        let mut deadline = tokio::time::Instant::now() + timeout;
+        while let Some((local, remote, depth)) = scan.pending.pop_front() {
+            let (mut job, collision) = bounded(
+                &state.cancel,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                self.inspect(raw, local, remote),
+            )
+            .await?;
+            if let Some(kind) = collision {
+                let target = if self.upload {
+                    std::borrow::Cow::Borrowed(job.remote.as_str())
                 } else {
-                    // Read from the source path, even if the local destination was renamed.
-                    let entries = list_directory(raw, &remote).await?;
-                    for entry in entries {
-                        if jobs.len() + needs_names.len() + skipped + pending.len() >= MAX_ENTRIES {
-                            return Err(failure(
-                                i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
-                            ));
-                        }
-                        match local_transfer_path(&local, &entry.name) {
-                            Ok(child) => pending.push_back((child, entry.path, depth + 1)),
-                            Err(_) => {
-                                if entry.is_symlink {
-                                    return Err(failure(i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES));
-                                }
-                                name_bytes = name_bytes.saturating_add(
-                                    local.as_os_str().len() + entry.path.len() + entry.name.len(),
-                                );
-                                if name_bytes > MAX_LIST_BYTES {
-                                    return Err(failure(i18n_key::SFTP_THE_TRANSFER_CONTAINS_TOO_MANY_LONG_FILENAMES));
-                                }
-                                needs_names.push((local.clone(), entry));
-                            }
+                    job.local.to_string_lossy()
+                };
+                // The scan has one I/O deadline. Time waiting for this user or
+                // an earlier question in the same batch is not server latency.
+                let waiting = tokio::time::Instant::now();
+                let choice = self.policy.resolve(kind, &target, state).await?;
+                deadline += waiting.elapsed();
+                match choice {
+                    SftpDecision::Skip => {
+                        scan.skipped += 1;
+                        continue;
+                    }
+                    SftpDecision::KeepBoth => {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if self.upload {
+                            job.remote = bounded(
+                                &state.cancel,
+                                remaining,
+                                unique_remote(raw, &job.remote, job.directory),
+                            )
+                            .await?;
+                        } else {
+                            job.local = bounded(
+                                &state.cancel,
+                                remaining,
+                                unique_local(&job.local, job.directory),
+                            )
+                            .await?;
                         }
                     }
+                    SftpDecision::Replace => job.replace = true,
+                    SftpDecision::Merge => {}
                 }
             }
+            scan.account_names(job.remote.len() + job.local.as_os_str().len())?;
+            if job.directory {
+                bounded(
+                    &state.cancel,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    scan.children(raw, &job, self.upload, depth + 1),
+                )
+                .await?;
+            }
+            scan.jobs.push(job);
         }
         Ok(Manifest {
-            jobs,
-            skipped,
-            needs_names: needs_names.into(),
+            jobs: scan.jobs,
+            skipped: scan.skipped,
+            needs_names: scan.needs_names.into(),
         })
+    }
+
+    async fn inspect(
+        &self,
+        raw: &RawSftpSession,
+        local: PathBuf,
+        remote: String,
+    ) -> Result<(Job, Option<SftpConflictKind>), SftpError> {
+        let (directory, size, collision) = if self.upload {
+            let source = tokio::fs::symlink_metadata(&local).await?;
+            if !source.is_dir() && !source.is_file() {
+                return Err(failure(i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES));
+            }
+            let collision = remote_metadata(raw, &remote).await?.map(|attrs| {
+                let kind = attrs.file_type();
+                SftpConflictKind::classify(source.is_dir(), kind.is_dir(), kind.is_file())
+            });
+            (source.is_dir(), source.len(), collision)
+        } else {
+            let source = raw.lstat(remote.clone()).await?.attrs;
+            regular_or_directory(&source)?;
+            let collision = match tokio::fs::symlink_metadata(&local).await {
+                Ok(attrs) => Some(SftpConflictKind::classify(
+                    source.is_dir(),
+                    attrs.is_dir(),
+                    attrs.is_file(),
+                )),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            (source.is_dir(), source.size.unwrap_or(0), collision)
+        };
+        Ok((
+            Job {
+                local,
+                remote,
+                directory,
+                replace: false,
+                size: if directory { 0 } else { size },
+            },
+            collision,
+        ))
     }
 
     async fn upload_file(
@@ -543,7 +593,7 @@ impl TransferPlan {
                 ));
             }
             bounded(stop, REQUEST_TIMEOUT, raw.close(handle)).await?;
-            let replace = self.policy == SftpConflictPolicy::Overwrite;
+            let replace = job.replace;
             if !replace {
                 bounded(
                     &state.cancel,
@@ -680,16 +730,15 @@ impl TransferPlan {
                 return Err(SftpError::Local(std::io::Error::other("invalid download checkpoint")));
             };
             let target = job.local.clone();
-            let replace = self.policy == SftpConflictPolicy::Overwrite;
+            let replace = job.replace;
             let committed = tokio::task::spawn_blocking(move || {
+                let replace = replace && match std::fs::symlink_metadata(&target) {
+                    Ok(attrs) if attrs.is_file() => true,
+                    Ok(_) => return Err(failure(i18n_key::SFTP_OVERWRITE_CANNOT_REPLACE_FOLDERS_SYMBOLIC_LINKS_OR_SPECIAL_FILES)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error.into()),
+                };
                 if replace {
-                    if let Ok(attrs) = std::fs::symlink_metadata(&target)
-                        && (!attrs.is_file() || attrs.file_type().is_symlink())
-                    {
-                        return Err(failure(
-                            i18n_key::SFTP_OVERWRITE_CANNOT_REPLACE_FOLDERS_SYMBOLIC_LINKS_OR_SPECIAL_FILES,
-                        ));
-                    }
                     temporary
                         .persist(target)
                         .map_err(|e| SftpError::Local(e.error))?;
@@ -857,17 +906,15 @@ async fn commit_remote(
     target: &str,
     replace: bool,
 ) -> Result<(), SftpError> {
-    if !replace {
-        raw.rename(source, target).await?;
-        return Ok(());
-    }
-    if let Some(attrs) = remote_metadata(raw, target).await? {
-        regular_or_directory(&attrs)?;
-        if attrs.is_dir() {
+    if replace && let Some(attrs) = remote_metadata(raw, target).await? {
+        if !attrs.file_type().is_file() {
             return Err(failure(
                 i18n_key::SFTP_OVERWRITE_CANNOT_REPLACE_FOLDERS_SYMBOLIC_LINKS_OR_SPECIAL_FILES,
             ));
         }
+    } else {
+        raw.rename(source, target).await?;
+        return Ok(());
     }
     atomic_rename(raw, source, target)
         .await

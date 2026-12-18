@@ -17,12 +17,15 @@ use std::time::Duration;
 use rustterm::config::{PanePosition, SavedLayout, SavedTab, WorkspaceSnapshot};
 use std::time::Instant;
 
+mod closed;
+mod gateway;
 mod startup;
 mod windows;
 use startup::Restore;
 
 #[derive(Default)]
 pub(super) struct Recovery {
+    closed: std::collections::VecDeque<closed::ClosedTab>,
     restoring: Option<Restore>,
     save_task: Option<gpui::Task<()>>,
     pending_save: bool,
@@ -30,6 +33,7 @@ pub(super) struct Recovery {
     retry_task: Option<gpui::Task<()>>,
     retries: HashMap<usize, Retry>,
     stopped: HashMap<usize, StoppedRetry>,
+    gateway_retries: Vec<gateway::Batch>,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Writer {
@@ -44,6 +48,8 @@ enum StoppedRetry {
     // Dismissing a notice must not re-arm the retry timer.
     Dismissed,
 }
+const MAX_RETRIES: u32 = 5;
+
 struct Retry {
     attempts: u32,
     due: Instant,
@@ -196,7 +202,7 @@ impl Recovery {
             retry.connecting = false;
             retry.due = now + retry_delay(retry.attempts);
         }
-        if retry.attempts >= 5 {
+        if retry.attempts >= MAX_RETRIES {
             self.stop_reconnect(id, StoppedRetry::Summary);
             return false;
         }
@@ -238,11 +244,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pane = self.panes.get(&id)?;
-        let progress = self.recovery.progress(id, Instant::now());
-        let notice = match self.recovery.stopped.get(&id) {
+        let changed = self.pane_profiles.previous_target(id)
+            && !pane.is_running(cx)
+            && matches!(pane, Pane::Rdp(_) | Pane::Terminal(_))
+            && self
+                .pane_profiles
+                .replacement(id, &self.config.profiles)
+                .is_some();
+        let progress = if changed {
+            Some(RetryProgress::TargetChanged)
+        } else {
+            self.recovery.progress(id, Instant::now())
+        };
+        let notice = match self.recovery.stopped.get(&id).filter(|_| !changed) {
             Some(StoppedRetry::Notice(message)) => Some(message),
             _ => None,
         };
+        let progress = progress.filter(|_| notice.is_some() || !self.grouped_gateway(id, cx));
         if let Pane::Rdp(view) = pane {
             use crate::app::rdp_view::DesktopRetry;
             let retry = progress.and_then(|phase| {
@@ -262,7 +280,11 @@ impl Workspace {
                     None => DesktopRetry::Progress(phase),
                 })
             });
-            view.update(cx, |view, cx| view.set_retry(retry, cx));
+            let note = self.connection_note(id, cx);
+            view.update(cx, |view, cx| {
+                view.set_retry(retry, cx);
+                view.set_connection_note(note, cx);
+            });
             return None;
         }
         if let Pane::Terminal(view) = pane
@@ -395,6 +417,86 @@ impl Workspace {
         self.notices
             .report(super::NoticeSource::Session(id), change.message().into());
         cx.notify();
+        true
+    }
+
+    /// Only a manual retry may open a replacement. Keep the old pane and
+    /// credentials bound to the endpoint for which they were created.
+    pub(super) fn review_changed_target(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = &self.config.profiles;
+        let Some(current) = self.pane_profiles.replacement(id, saved) else {
+            return self.reject_changed_target(id, cx);
+        };
+        let (Some(revision), Some(detail)) = (
+            profile_revision(current, saved),
+            self.pane_profiles.compare_routes(id, current, saved),
+        ) else {
+            return self.reject_changed_target(id, cx);
+        };
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
+            return true;
+        };
+        self.recovery.stop_reconnect(id, StoppedRetry::Dismissed);
+        let title = rustterm::trf!(
+            i18n_key::WORKSPACE_TARGET_REVIEW,
+            name = ui::display_name(&current.name)
+        );
+        let response = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &[
+                tr(i18n_key::COMMON_CANCEL),
+                tr(i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let accepted = response.await == Ok(1);
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let valid = permit.is_valid();
+                drop(permit);
+                cx.notify();
+                if !accepted
+                    || !valid
+                    || ws.closing
+                    || ws.pane_window(id) != Some(window.window_handle())
+                    || ws
+                        .panes
+                        .get(&id)
+                        .is_none_or(|pane| pane.is_running(cx) || pane.is_connecting(cx))
+                {
+                    return;
+                }
+                let saved = &ws.config.profiles;
+                let Some(profile) = ws
+                    .pane_profiles
+                    .replacement(id, saved)
+                    .filter(|p| profile_revision(p, saved) == Some(revision))
+                    .cloned()
+                else {
+                    ws.reject_changed_target(id, cx);
+                    return;
+                };
+                ws.notices.resolve(NoticeSource::Session(id));
+                // Normal desktop launches may recycle a disconnected pane.
+                // This action explicitly keeps the original target intact.
+                if let super::panes::ProfileOpen::Reconnect(previous) =
+                    ws.profile_open_action(&profile, window, cx)
+                    && ws.pane_profiles.change(previous, saved).is_some()
+                {
+                    ws.connect_profile(profile, None, window, cx);
+                } else {
+                    ws.open_or_focus_profile(profile, window, cx);
+                }
+            });
+        })
+        .detach();
         true
     }
 
@@ -587,8 +689,11 @@ impl Workspace {
         }) = &self.ui_for(window).dialog.modal
             && !matches!(self.panes.get(&retry.pane()), Some(Pane::Pending(_)))
         {
+            let id = retry.pane();
             self.recovery
-                .stop_reconnect(retry.pane(), StoppedRetry::Summary);
+                .gateway_retries
+                .retain(|batch| batch.current != id);
+            self.recovery.stop_reconnect(id, StoppedRetry::Summary);
         }
         cx.notify();
     }
@@ -598,6 +703,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.recovery.gateway_retries.clear();
         if self.recovery.restoring.is_some() {
             self.stop_restore(cx);
             self.restore_focus(window, cx);
@@ -748,59 +854,74 @@ impl Workspace {
         profiles: &[Profile],
         cx: &gpui::App,
     ) -> WorkspaceSnapshot {
+        let ids = self.all_tabs().flat_map(|tab| tab.layout.pane_ids());
+        let (positions, panes) = self.snapshot_positions(ids, profiles, cx);
+        self.snapshot_layout(&positions, panes)
+    }
+
+    fn snapshot_positions(
+        &self,
+        ids: impl Iterator<Item = usize>,
+        profiles: &[Profile],
+        cx: &gpui::App,
+    ) -> (HashMap<usize, usize>, Vec<PanePosition>) {
         let mut panes = Vec::new();
         let mut positions = HashMap::new();
-        for tab in self.all_tabs() {
-            for id in tab.layout.pane_ids() {
-                let Some(profile) = self.pane_profiles.get(&id) else {
-                    continue;
-                };
-                if self.pane_profiles.change(id, profiles).is_some() {
-                    continue;
-                }
-                let saved = profiles.iter().find(|known| known.id == profile.id);
-                let known = saved.is_some();
-                if !known
-                    && !matches!(&profile.connection, Connection::Local(local) if local.args.is_empty() && local.env.is_empty())
-                {
-                    continue;
-                }
-                let mut position = PanePosition {
-                    profile: profile.id,
-                    revision: if let Some(saved) = saved {
-                        let Some(revision) = profile_revision(saved, profiles) else {
-                            continue;
-                        };
-                        Some(revision)
-                    } else {
-                        None
-                    },
-                    ssh_session: self.session_names.position(id),
-                    ..match self.panes.get(&id) {
-                        Some(Pane::Pending(view)) => view.read(cx).position.clone(),
-                        _ => PanePosition::default(),
-                    }
-                };
-                match self.panes.get(&id) {
-                    Some(Pane::Terminal(view)) => {
-                        position.directory = view.read(cx).current_directory();
-                        if !known && let Connection::Local(local) = &profile.connection {
-                            position.local = Some(local.clone());
-                        }
-                    }
-                    Some(Pane::Redis(view)) => {
-                        view.read(cx).save_position(&mut position);
-                    }
-                    Some(Pane::Database(view)) if profile.connection.sql().is_some() => {
-                        position.sql_database = Some(view.read(cx).database().to_owned());
-                    }
-                    _ => {}
-                }
+        for id in ids {
+            if let Some(position) = self.pane_position(id, profiles, cx) {
                 positions.insert(id, panes.len());
                 panes.push(position);
             }
         }
-        self.snapshot_layout(&positions, panes)
+        (positions, panes)
+    }
+
+    fn pane_position(
+        &self,
+        id: usize,
+        profiles: &[Profile],
+        cx: &gpui::App,
+    ) -> Option<PanePosition> {
+        let profile = self.pane_profiles.get(&id)?;
+        if self.pane_profiles.change(id, profiles).is_some() {
+            return None;
+        }
+        let saved = profiles.iter().find(|known| known.id == profile.id);
+        let known = saved.is_some();
+        if !known
+            && !matches!(&profile.connection, Connection::Local(local) if local.args.is_empty() && local.env.is_empty())
+        {
+            return None;
+        }
+        let mut position = PanePosition {
+            profile: profile.id,
+            revision: if let Some(saved) = saved {
+                Some(profile_revision(saved, profiles)?)
+            } else {
+                None
+            },
+            ssh_session: self.session_names.position(id),
+            ..match self.panes.get(&id) {
+                Some(Pane::Pending(view)) => view.read(cx).position.clone(),
+                _ => PanePosition::default(),
+            }
+        };
+        match self.panes.get(&id) {
+            Some(Pane::Terminal(view)) => {
+                position.directory = view.read(cx).current_directory();
+                if !known && let Connection::Local(local) = &profile.connection {
+                    position.local = Some(local.clone());
+                }
+            }
+            Some(Pane::Redis(view)) => {
+                view.read(cx).save_position(&mut position);
+            }
+            Some(Pane::Database(view)) if profile.connection.sql().is_some() => {
+                position.sql_database = Some(view.read(cx).database().to_owned());
+            }
+            _ => {}
+        }
+        Some(position)
     }
 
     fn start_reconnect_worker(&mut self, cx: &mut Context<Self>) {
@@ -855,6 +976,23 @@ impl Workspace {
         }
     }
 
+    pub(super) fn may_auto_reconnect(&self, id: usize, cx: &gpui::App) -> bool {
+        let Some(pane) = self.panes.get(&id) else {
+            return false;
+        };
+        match pane {
+            Pane::Terminal(view) => view.read(cx).may_auto_reconnect(),
+            Pane::Redis(view) => view.read(cx).may_auto_reconnect(),
+            Pane::Database(view) => view.read(cx).may_auto_reconnect(),
+            Pane::Rdp(view) => {
+                let desktop = view.read(cx);
+                desktop.may_auto_reconnect()
+                    || (desktop.connection_failed() && self.gateway_issue_step(id, cx).is_some())
+            }
+            Pane::Pending(_) | Pane::Elasticsearch(_) | Pane::Pve(_) | Pane::PveConsole(_) => false,
+        }
+    }
+
     fn reconnect_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
             return false;
@@ -862,6 +1000,7 @@ impl Workspace {
         // Manual opens also finish here after a lock/native prompt is dismissed,
         // independently of whether automatic reconnect is enabled.
         self.resume_pending_logins(window, cx);
+        self.advance_gateway_retries(window, cx);
         if !self.config.settings.auto_reconnect {
             if !self.recovery.retries.is_empty() {
                 self.recovery.retries.clear();
@@ -886,21 +1025,16 @@ impl Workspace {
             .stopped
             .retain(|id, _| self.panes.contains_key(id));
         let now = Instant::now();
+        let waiting = self.gateway_waiters(cx);
         for (&id, pane) in &self.panes {
-            let retryable = match pane {
-                Pane::Terminal(view) => view.read(cx).may_auto_reconnect(),
-                Pane::Redis(view) => view.read(cx).may_auto_reconnect(),
-                Pane::Pending(_) | Pane::Elasticsearch(_) | Pane::Pve(_) | Pane::PveConsole(_) => {
-                    false
-                }
-                Pane::Database(view) => view.read(cx).may_auto_reconnect(),
-                Pane::Rdp(view) => view.read(cx).may_auto_reconnect(),
-            };
+            if waiting.contains(&id) {
+                continue;
+            }
             if !self.recovery.retry_ready(
                 id,
                 pane.diagnostic_state(cx) == "connected",
                 pane.is_running(cx),
-                retryable,
+                self.may_auto_reconnect(id, cx),
                 now,
             ) || self.retry_window_busy(id, window, cx)
             {
@@ -1051,6 +1185,8 @@ fn rebuild_layout(
 }
 #[cfg(test)]
 mod tests {
+    mod closed;
+    mod gateway;
     use super::*;
     use crate::app::workspace::NoticeSource;
     use rustterm::config::{AppConfig, LocalConfig};
@@ -1677,6 +1813,81 @@ mod tests {
     }
 
     #[gpui::test]
+    fn manual_retry_reviews_the_new_tunnel_and_keeps_the_old_tab(app: &mut gpui::TestAppContext) {
+        let mut gateway = Profile::ssh(
+            "Gateway",
+            SshConfig {
+                username: "test".into(),
+                host: "one.example.org".into(),
+                ..Default::default()
+            },
+        );
+        let desktop = Profile::rdp(
+            "Remote",
+            rustterm::config::RdpConfig {
+                username: "tester".into(),
+                host: "desktop.example.org".into(),
+                ssh_profile: Some(gateway.id),
+                ..Default::default()
+            },
+        );
+        let (mut config, mut state) = startup_layout(std::slice::from_ref(&desktop), 0);
+        let gateway_slot = config.profiles.len();
+        config.profiles.push(gateway.clone());
+        state.snapshot.panes[0].revision = profile_revision(&desktop, &config.profiles);
+        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+        let id = owner.update_in(cx, |ws, window, cx| {
+            ws.cancel_workspace_recovery(window, cx);
+            let id = ws.primary.focused();
+            let Connection::Ssh(route) = &mut gateway.connection else {
+                panic!("route")
+            };
+            route.host = "two.example.org".into();
+            ws.config.profiles[gateway_slot] = gateway.clone();
+            ws.pane_profiles.refresh(&ws.config.profiles);
+            ws.pane_event(&PaneEvent::Reconnect(id), window, cx);
+            id
+        });
+        let (_, detail) = cx
+            .cx
+            .pending_prompt()
+            .expect("manual retry should review the changed route");
+        assert!(detail.contains("one.example.org") && detail.contains("two.example.org"));
+        cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.modal_in(window).is_none());
+            ws.pane_event(&PaneEvent::Reconnect(id), window, cx);
+            let Connection::Ssh(route) = &mut gateway.connection else {
+                panic!("route")
+            };
+            route.host = "three.example.org".into();
+            ws.config.profiles[gateway_slot] = gateway.clone();
+            ws.pane_profiles.refresh(&ws.config.profiles);
+        });
+        cx.cx
+            .simulate_prompt_answer(tr(i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(
+                ws.modal_in(window).is_none(),
+                "a stale confirmation cannot open another route"
+            );
+            ws.pane_event(&PaneEvent::Reconnect(id), window, cx);
+        });
+        cx.cx
+            .simulate_prompt_answer(tr(i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, _| {
+            assert!(matches!(ws.modal_in(window), Some(Modal::Auth {
+                reconnect: None, tunnel: Some(tunnel), ..
+            }) if tunnel.profile.connection == gateway.connection));
+            assert!(ws.pane_profiles.previous_target(id));
+            assert!(ws.panes.contains_key(&id));
+        });
+    }
+
+    #[gpui::test]
     fn reopening_an_edited_desktop_ignores_the_stale_pending_login(app: &mut gpui::TestAppContext) {
         let original = Profile::rdp(
             "Remote",
@@ -1906,11 +2117,11 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_pane_retry_never_uses_a_replaced_or_deleted_saved_destination(
+    fn a_pane_retry_reviews_a_replaced_destination_and_never_uses_a_deleted_one(
         app: &mut gpui::TestAppContext,
     ) {
         let (_dir, owner, cx) = workspace(app);
-        owner.update_in(cx, |ws, window, cx| {
+        let pane = owner.update_in(cx, |ws, window, cx| {
             let profile = Profile::ssh(
                 "offline",
                 SshConfig {
@@ -1941,8 +2152,17 @@ mod tests {
                 ws.pane_profiles.get(&pane).unwrap().connection,
                 profile.connection
             );
-            assert!(ws.notices.latest().is_some());
             ws.config.remove_profile(profile.id).unwrap();
+            pane
+        });
+        let (_, detail) = cx.cx.pending_prompt().unwrap();
+        assert!(detail.contains("old.example.org") && detail.contains("new.example.org"));
+        cx.cx
+            .simulate_prompt_answer(tr(i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.modal_in(window).is_none());
+            assert!(ws.notices.latest().is_some());
             assert!(ws.pause_if_target_changed(pane, cx));
             let Some(StoppedRetry::Notice(reason)) = ws.recovery.stopped.get(&pane) else {
                 panic!("expected a paused retry");
@@ -1951,6 +2171,7 @@ mod tests {
             ws.pane_event(&PaneEvent::Reconnect(pane), window, cx);
             assert!(ws.modal_in(window).is_none());
         });
+        assert!(!cx.cx.has_pending_prompt());
     }
 
     #[gpui::test]

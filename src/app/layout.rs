@@ -106,13 +106,14 @@ impl PaneNode {
                 Axis::Horizontal => (size.0, a.0, b.0),
                 Axis::Vertical => (size.1, a.1, b.1),
             };
-            if extent >= minimum_a + minimum_b + 5. {
-                *ratio = (*ratio * extent)
-                    .clamp(minimum_a, (extent - minimum_b - 5.).max(minimum_a))
-                    / extent;
+            if extent >= minimum_a + minimum_b + WorkspaceLayout::DIVIDER_WIDTH {
+                *ratio = (*ratio * extent).clamp(
+                    minimum_a,
+                    (extent - minimum_b - WorkspaceLayout::DIVIDER_WIDTH).max(minimum_a),
+                ) / extent;
             }
             let first_extent = extent * *ratio;
-            let second_extent = (extent - first_extent - 5.).max(0.);
+            let second_extent = (extent - first_extent - WorkspaceLayout::DIVIDER_WIDTH).max(0.);
             let (first_size, second_size) = match axis {
                 Axis::Horizontal => ((first_extent, size.1), (second_extent, size.1)),
                 Axis::Vertical => ((size.0, first_extent), (size.0, second_extent)),
@@ -134,11 +135,17 @@ impl PaneNode {
                 let (a, b) = match axis {
                     Axis::Horizontal => (
                         (size.0 * ratio, size.1),
-                        ((size.0 * (1. - ratio) - 5.).max(0.), size.1),
+                        (
+                            (size.0 * (1. - ratio) - WorkspaceLayout::DIVIDER_WIDTH).max(0.),
+                            size.1,
+                        ),
                     ),
                     Axis::Vertical => (
                         (size.0, size.1 * ratio),
-                        (size.0, (size.1 * (1. - ratio) - 5.).max(0.)),
+                        (
+                            size.0,
+                            (size.1 * (1. - ratio) - WorkspaceLayout::DIVIDER_WIDTH).max(0.),
+                        ),
                     ),
                 };
                 first
@@ -265,8 +272,8 @@ impl PaneNode {
                 let a = first.minimum_size(leaf);
                 let b = second.minimum_size(leaf);
                 match axis {
-                    Axis::Horizontal => (a.0 + b.0 + 5., a.1.max(b.1)),
-                    Axis::Vertical => (a.0.max(b.0), a.1 + b.1 + 5.),
+                    Axis::Horizontal => (a.0 + b.0 + WorkspaceLayout::DIVIDER_WIDTH, a.1.max(b.1)),
+                    Axis::Vertical => (a.0.max(b.0), a.1 + b.1 + WorkspaceLayout::DIVIDER_WIDTH),
                 }
             }
         }
@@ -294,8 +301,13 @@ impl PaneNode {
                     Axis::Horizontal => (a.0, b.0),
                     Axis::Vertical => (a.1, b.1),
                 };
-                if extent.is_finite() && extent >= a + b + 5. && value.is_finite() {
-                    *ratio = (value * extent).clamp(a, (extent - b - 5.).max(a)) / extent;
+                if extent.is_finite()
+                    && extent >= a + b + WorkspaceLayout::DIVIDER_WIDTH
+                    && value.is_finite()
+                {
+                    *ratio = (value * extent)
+                        .clamp(a, (extent - b - WorkspaceLayout::DIVIDER_WIDTH).max(a))
+                        / extent;
                 }
             } else {
                 first.set_ratio(target, value, extent, leaf);

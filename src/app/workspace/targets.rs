@@ -1,3 +1,5 @@
+use super::connection_kind::{describe, display_authority, host};
+use crate::app::ui;
 use rustterm::config::{Connection, Profile, SshConfig, Uuid};
 use rustterm::i18n::messages as i18n_key;
 use std::collections::HashMap;
@@ -69,7 +71,104 @@ impl PaneProfile {
 #[derive(Default)]
 pub(super) struct PaneProfiles(HashMap<usize, PaneProfile>);
 
+fn gateway_label(kind: &str, address: &str, username: Option<&str>) -> String {
+    let host = display_authority(address);
+    match username.filter(|name| !name.is_empty()) {
+        Some(user) => format!("{kind} · {user}@{host}"),
+        None => format!("{kind} · {host}"),
+    }
+}
+
+fn route_description(connection: &Connection, tunnel: Option<&SshConfig>) -> String {
+    let mut path = Vec::new();
+    let ssh = match connection {
+        Connection::Ssh(ssh) => Some(ssh),
+        _ => tunnel,
+    };
+    if let Some(vpn) = ssh
+        .and_then(|s| s.vpn.as_ref())
+        .or_else(|| connection.vpn_gateway())
+    {
+        path.push(gateway_label("AnyConnect", &vpn.url, Some(&vpn.username)));
+    }
+    if let Some(ssh) = ssh {
+        path.extend(
+            ssh.jump_hosts
+                .iter()
+                .map(|hop| format!("{}@{}", hop.username, host(&hop.host, hop.port))),
+        );
+    }
+    if let Some(ssh) = tunnel {
+        path.push(gateway_label(
+            "SSH",
+            &host(&ssh.host, ssh.port),
+            Some(&ssh.username),
+        ));
+    }
+    if let Connection::Rdp(rdp) = connection
+        && let Some(gateway) = &rdp.gateway
+    {
+        let account = rdp.gateway_account.as_ref().map(|a| a.username.as_str());
+        path.push(gateway_label("RD Gateway", gateway, account));
+    }
+    let mut destination = describe(connection);
+    let account = match connection {
+        Connection::Mysql(c) | Connection::ClickHouse(c) | Connection::Postgres(c) => {
+            Some(c.username.as_str())
+        }
+        Connection::Redis(c) => c.username.as_deref(),
+        Connection::Elasticsearch(c) => Some(c.username.as_str()),
+        Connection::Pve(c) => Some(c.auth.identity()),
+        _ => None,
+    };
+    if let Some(user) = account.filter(|name| !name.is_empty()) {
+        destination.push_str(" · ");
+        destination.push_str(user);
+    }
+    path.push(destination);
+    ui::escaped_name(&path.join(" → ")).into_owned()
+}
+
 impl PaneProfiles {
+    pub(super) fn replacement<'a>(
+        &self,
+        id: usize,
+        profiles: &'a [Profile],
+    ) -> Option<&'a Profile> {
+        let pane = self.0.get(&id)?;
+        let saved = profiles.iter().find(|item| item.id == pane.opened.id)?;
+        if let Some(route) = saved.connection.ssh_profile() {
+            gateway(profiles, route)?;
+        }
+        pane.change(Some(saved), profiles).map(|_| saved)
+    }
+
+    pub(super) fn compare_routes(
+        &self,
+        id: usize,
+        current: &Profile,
+        profiles: &[Profile],
+    ) -> Option<String> {
+        let pane = self.0.get(&id)?;
+        let route = current
+            .connection
+            .ssh_profile()
+            .and_then(|id| gateway(profiles, id));
+        let before = route_description(&pane.opened.connection, pane.gateway.as_deref());
+        let after = route_description(&current.connection, route);
+        if before == after {
+            return Some(format!(
+                "{after}\n{}",
+                rustterm::i18n::tr(i18n_key::WORKSPACE_TARGET_OPTIONS_CHANGED)
+            ));
+        }
+        Some(rustterm::trf!(
+            i18n_key::WORKSPACE_TARGET_COMPARISON,
+            before = before,
+            after = after
+        ))
+    }
+
     pub(super) fn get(&self, id: &usize) -> Option<&Profile> {
         self.0.get(id).map(|entry| &entry.opened)
     }
@@ -79,6 +178,12 @@ impl PaneProfiles {
             .get(id)
             .filter(|entry| !entry.previous_target)
             .map(|entry| &entry.opened)
+    }
+
+    pub(super) fn saved_target(&self, id: usize) -> bool {
+        self.0
+            .get(&id)
+            .is_some_and(|entry| entry.saved && !entry.previous_target)
     }
 
     pub(super) fn previous_target(&self, id: usize) -> bool {
@@ -125,6 +230,7 @@ impl PaneProfiles {
                 && let Some(profile) = saved
             {
                 entry.opened.name.clone_from(&profile.name);
+                entry.opened.group = profile.group;
             }
         }
     }
@@ -152,5 +258,39 @@ impl PaneProfiles {
             profiles.bind(id, profile, &[]);
         }
         profiles
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustterm::config::{CstpGateway, RdpConfig};
+
+    #[test]
+    fn review_shows_both_gateway_and_desktop_without_private_route_data() {
+        let route = Connection::Rdp(Box::new(RdpConfig {
+            host: "remote.example.org".into(),
+            username: "desktop".into(),
+            gateway: Some("https://gateway.example.org:444/".into()),
+            load_balance_info: Some("private-broker-data".into()),
+            ..Default::default()
+        }));
+        let detail = route_description(&route, None);
+        assert!(detail.contains("gateway.example.org:444"), "{detail}");
+        assert!(detail.contains("desktop@remote.example.org:3389"));
+        assert!(!detail.contains("private-broker-data"));
+
+        let route = Connection::Ssh(SshConfig {
+            host: "build.example.org".into(),
+            vpn: Some(CstpGateway {
+                url: "https://vpn.example.org:8443/team?private-query".into(),
+                username: "operator".into(),
+                credential: None,
+            }),
+            ..Default::default()
+        });
+        let detail = route_description(&route, None);
+        assert!(detail.contains("operator@vpn.example.org:8443"), "{detail}");
+        assert!(!detail.contains("private-query"));
     }
 }

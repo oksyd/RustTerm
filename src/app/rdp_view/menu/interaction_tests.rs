@@ -298,7 +298,10 @@ fn cancelling_the_file_picker_keeps_an_incoming_transfer(app: &mut gpui::TestApp
                 window,
                 cx,
             );
-            assert!(view.receiving_files());
+            assert!(matches!(
+                view.active_transfer(),
+                Some((_, Direction::Download))
+            ));
             revision
         })
     });
@@ -313,11 +316,194 @@ fn cancelling_the_file_picker_keeps_an_incoming_transfer(app: &mut gpui::TestApp
         }
         cx.update(|_, cx| {
             let view = view.read(cx);
-            assert!(view.receiving_files());
+            assert!(matches!(
+                view.active_transfer(),
+                Some((_, Direction::Download))
+            ));
             assert_eq!(view.incoming_files.as_ref().unwrap().offer_id, 7);
             assert_eq!(view.clipboard.revision(), revision);
             assert_eq!(view.window_state.prompts.is_busy(), !cancel);
         });
+    }
+}
+
+fn advance_resize(cx: &mut VisualTestContext, millis: u64) {
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(millis));
+    cx.run_until_parked();
+}
+
+fn begin_resize(view: &Entity<RdpView>, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| {
+        view.handle_event(RdpEvent::DisplayControlReady(true), window, cx);
+        view.config.timeout_secs = 2;
+        view.zoom = Zoom::Dynamic;
+        view.desktop_size = (800, 600);
+        view.set_layout_size(
+            (
+                1600. / view.device_scale,
+                900. / view.device_scale + ui::PANE_HEADER_HEIGHT,
+            ),
+            cx,
+        );
+    });
+}
+
+#[gpui::test]
+fn an_unmatched_resize_stops_waiting_and_the_same_viewport_can_be_requested_again(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    begin_resize(&view, cx);
+    advance_resize(cx, 180);
+    let details = |cx: &VisualTestContext| cx.read(|cx| view.read(cx).display_details());
+    assert!(
+        details(cx).contains(tr(i18n_key::RDP_DISPLAY_WAITING)),
+        "{}",
+        details(cx)
+    );
+    advance_resize(cx, 2100);
+    assert!(!details(cx).contains(tr(i18n_key::RDP_DISPLAY_WAITING)));
+    assert!(details(cx).contains(tr(i18n_key::RDP_DISPLAY_UNANSWERED)));
+    assert!(details(cx).contains("800"));
+    open_menu(&view, cx, Page::Display);
+    run(&view, cx, Action::Dynamic);
+    advance_resize(cx, 180);
+    assert!(details(cx).contains(tr(i18n_key::RDP_DISPLAY_WAITING)));
+    view.update_in(cx, |view, _, _| {
+        view.desktop_size = (1600, 900);
+        view.displays.observed(view.desktop_size);
+    });
+    advance_resize(cx, 2100);
+    assert!(!details(cx).contains(tr(i18n_key::RDP_DISPLAY_WAITING)));
+    assert!(details(cx).contains(tr(i18n_key::RDP_DISPLAY_MATCHED)));
+    assert!(details(cx).contains("1600"));
+}
+
+#[gpui::test]
+fn a_late_intermediate_frame_after_reversing_a_resize_cannot_leave_the_menu_waiting(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    begin_resize(&view, cx);
+    advance_resize(cx, 180);
+    view.update_in(cx, |view, _, cx| {
+        view.set_layout_size(
+            (
+                800. / view.device_scale,
+                600. / view.device_scale + ui::PANE_HEADER_HEIGHT,
+            ),
+            cx,
+        );
+    });
+    advance_resize(cx, 180);
+    view.update_in(cx, |view, _, cx| {
+        view.desktop_size = (1600, 900);
+        view.displays.observed(view.desktop_size);
+        view.request_resize(cx);
+    });
+    advance_resize(cx, 2100);
+    assert!(cx.read(|cx| view.read(cx).can_retry_viewport()));
+}
+
+#[gpui::test]
+fn display_status_does_not_claim_a_match_during_the_resize_delay(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    begin_resize(&view, cx);
+    assert!(cx.read(|cx| {
+        view.read(cx)
+            .display_details()
+            .contains(tr(i18n_key::RDP_DISPLAY_ADJUSTING))
+    }));
+}
+
+#[gpui::test]
+fn late_server_limits_refine_the_timeout_instead_of_interrupting_the_desktop(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    begin_resize(&view, cx);
+    advance_resize(cx, 180);
+    advance_resize(cx, 2100);
+    view.update_in(cx, |view, window, cx| {
+        assert_eq!(
+            view.display_status(),
+            Some(i18n_key::RDP_DISPLAY_UNANSWERED)
+        );
+        view.handle_event(
+            RdpEvent::RequestRejected(rustterm::rdp::RdpError::Limit("server display area")),
+            window,
+            cx,
+        );
+        assert_eq!(view.display_status(), Some(i18n_key::RDP_DISPLAY_LIMITED));
+        assert!(view.error.is_none());
+    });
+}
+
+#[gpui::test]
+fn a_server_display_limit_uses_local_scaling_until_a_late_frame_matches(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    begin_resize(&view, cx);
+    advance_resize(cx, 180);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_event(
+            RdpEvent::RequestRejected(rustterm::rdp::RdpError::Limit("server display area")),
+            window,
+            cx,
+        );
+        assert!(view.error.is_none());
+        assert!(view.can_retry_viewport());
+        assert_eq!(view.display_status(), Some(i18n_key::RDP_DISPLAY_LIMITED));
+        view.desktop_size = (1600, 900);
+        view.displays.observed(view.desktop_size);
+        assert_eq!(view.display_status(), Some(i18n_key::RDP_DISPLAY_MATCHED));
+        assert!(!view.can_retry_viewport());
+    });
+}
+
+#[gpui::test]
+fn disconnect_protects_an_active_file_read_but_not_the_lingering_counter(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::rdp::RdpFileStage;
+    let (view, cx, _session) = connected_desktop(app);
+    let revision = view.update(&mut cx.cx, |view, _| {
+        let revision = view.clipboard.begin();
+        view.clipboard.publish_files(None);
+        revision
+    });
+    for stage in [RdpFileStage::Reading, RdpFileStage::Idle] {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_event(
+                RdpEvent::FileTransfer {
+                    offer_id: revision,
+                    files: 1,
+                    bytes_sent: 512,
+                    stage,
+                },
+                window,
+                cx,
+            );
+            assert!(view.transfer_activity().is_some());
+        });
+        open_menu(&view, cx, Page::Actions);
+        run(&view, cx, Action::Disconnect);
+        if stage == RdpFileStage::Reading {
+            let (_, detail) = cx
+                .cx
+                .pending_prompt()
+                .expect("disconnect would stop the upload");
+            assert!(detail.contains(tr(i18n_key::WORKSPACE_CLOSE_UPLOADS)));
+            cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
+            cx.run_until_parked();
+            cx.read(|cx| assert!(view.read(cx).is_running()));
+        } else {
+            assert!(!cx.cx.has_pending_prompt());
+            cx.read(|cx| assert!(!view.read(cx).is_running()));
+        }
     }
 }
 

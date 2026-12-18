@@ -3,6 +3,7 @@
 
 use rustterm::i18n::messages as i18n_key;
 mod actions;
+mod drop_upload;
 mod listing;
 mod navigation;
 mod picker;
@@ -20,23 +21,24 @@ use crate::app::{
     interaction::PromptGate,
     terminal_view::TerminalView,
     text_input::{InputEvent, TextInput},
-    transfer::{Highlight, Source},
+    transfer::{Direction, Highlight, Source},
     ui::{self, ButtonStyle, Icon, display_name, escaped_name, icon_button, text_button},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, PromptLevel, Render, ScrollStrategy, Subscription,
-    Task, Timer, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+    KeyDownEvent, MouseButton, MouseDownEvent, NavigationDirection, PromptLevel, Render,
+    ScrollStrategy, Subscription, Task, Timer, UniformListScrollHandle, Window, div, prelude::*,
+    px, rgb, uniform_list,
 };
 use rustterm::i18n::tr;
 use rustterm::session::{
-    DownloadLocation, SftpClient, SftpConflictPolicy, SftpEntry, SftpError, SftpTransfer,
-    SftpTransferOutcome, SftpTransferProgress, SftpTransferState, local_transfer_path,
-    sftp_filename_parts,
+    DownloadLocation, SftpClient, SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision,
+    SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome, SftpTransferProgress,
+    SftpTransferState, local_transfer_path, sftp_filename_parts,
 };
 use std::{
     collections::{BTreeSet, VecDeque},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -50,12 +52,6 @@ pub enum FileTransferEvent {
     Close,
     ToggleFollow,
     Updated,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    Upload,
-    Download,
 }
 
 struct TransferRow {
@@ -91,6 +87,9 @@ impl TransferRow {
                     (tr(i18n_key::TERMINAL_QUEUED).to_owned(), ui::colors().muted)
                 }
                 SftpTransferState::Running => (self.progress_text(), ui::colors().accent),
+                SftpTransferState::Conflict(_) => {
+                    (tr(i18n_key::SFTP_CONFLICT).to_owned(), ui::colors().warning)
+                }
                 SftpTransferState::Completed(SftpTransferOutcome::Skipped) => {
                     (tr(i18n_key::SFTP_SKIPPED).to_owned(), ui::colors().muted)
                 }
@@ -178,7 +177,7 @@ impl TransferRow {
                 deferred.extend(pending.iter().cloned().map(|(directory, entry)| {
                     (
                         self.batch,
-                        self.policy,
+                        self.policy.clone(),
                         TransferJob::needs_name(directory, entry),
                     )
                 }));
@@ -293,10 +292,12 @@ pub struct FileTransferView {
     prompts: PromptGate,
     focus: FocusHandle,
     path_input: Entity<TextInput>,
+    path_error: Option<rustterm::i18n::Message>,
     _window_subscriptions: [Subscription; 3],
     _connection_task: Task<()>,
     directory: String,
     pending_directory: Option<String>,
+    drop_target: Option<drop_upload::Target>,
     path_controls: FocusHandle,
     history: navigation::DirectoryHistory,
     search: listing::FileSearch,
@@ -328,7 +329,7 @@ pub struct FileTransferView {
     transfer_scroll: UniformListScrollHandle,
     transfer_page: TransferPage,
     revealed_transfer: Option<Highlight>,
-    conflict_policy: SftpConflictPolicy,
+    apply_conflict: Option<SftpConflict>,
     preview: Option<preview::TextPreview>,
 }
 
@@ -361,9 +362,11 @@ impl FileTransferView {
             prompts,
             focus: cx.focus_handle(),
             path_input,
+            path_error: None,
             _connection_task: connection_task,
             directory,
             pending_directory: None,
+            drop_target: None,
             path_controls,
             history: Default::default(),
             search: listing::FileSearch::new(window, cx),
@@ -395,7 +398,7 @@ impl FileTransferView {
             transfer_scroll: UniformListScrollHandle::default(),
             transfer_page: TransferPage::Queue,
             revealed_transfer: None,
-            conflict_policy: SftpConflictPolicy::Rename,
+            apply_conflict: None,
             preview: None,
         };
         view.open_initial_directory(cx);
@@ -418,6 +421,7 @@ impl FileTransferView {
     }
 
     fn detach_transport(&mut self, cx: &mut Context<Self>) {
+        self.drop_target = None;
         self.generation = self.generation.wrapping_add(1);
         self.listing_task = None;
         self.mutation_task = None;
@@ -466,9 +470,13 @@ impl FileTransferView {
             window,
             |this, _, event, window, cx| match event {
                 InputEvent::Submit => this.submit_path(window, cx),
-                InputEvent::Changed => {}
+                InputEvent::Changed => {
+                    if this.path_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
                 InputEvent::Rejected(message) => {
-                    this.error = Some((*message).into());
+                    this.path_error = Some((*message).into());
                     cx.notify();
                 }
             },
@@ -509,6 +517,7 @@ impl FileTransferView {
     }
 
     pub fn rehost(&mut self, prompts: &PromptGate, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_target = None;
         self.prompts = prompts.clone();
         self.menu = None;
         self.menu_button = None;
@@ -592,6 +601,7 @@ impl FileTransferView {
 
     fn navigate_pending(&mut self, cx: &mut Context<Self>) {
         if self.closed
+            || self.drop_target.is_some()
             || self.loading
             || self.mutating
             || self.prompt_pending
@@ -636,13 +646,7 @@ impl FileTransferView {
 
     pub fn append_close_warnings(&self, warnings: &mut Vec<&'static str>) {
         for direction in self.queue.pending_directions() {
-            let key = match direction {
-                Direction::Upload => i18n_key::WORKSPACE_CLOSE_UPLOADS,
-                Direction::Download => i18n_key::WORKSPACE_CLOSE_DOWNLOADS,
-            };
-            if !warnings.contains(&key) {
-                warnings.push(key);
-            }
+            direction.append_warning(warnings);
         }
         if self.mutating {
             warnings.push(i18n_key::WORKSPACE_CLOSE_FILE_OPERATION);
@@ -675,13 +679,16 @@ impl FileTransferView {
         };
         self.prompt_pending = true;
         let generation = self.generation;
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            tr(i18n_key::WORKSPACE_DISCONNECT_FILE_SESSION),
-            Some(&warnings.into_iter().map(tr).collect::<Vec<_>>().join("\n")),
-            &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::COMMON_DISCONNECT)],
-            cx,
-        );
+        let answer =
+            window.prompt(
+                PromptLevel::Warning,
+                tr(i18n_key::WORKSPACE_DISCONNECT_FILE_SESSION),
+                Some(&self.terminal.read(cx).operation_detail(
+                    &warnings.into_iter().map(tr).collect::<Vec<_>>().join("\n"),
+                )),
+                &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::COMMON_DISCONNECT)],
+                cx,
+            );
         cx.spawn(async move |this, cx| {
             let confirmed = answer.await == Ok(1);
             let _ = this.update(cx, |this, cx| {
@@ -970,7 +977,7 @@ impl FileTransferView {
                 i18n_key::SFTP_DELETE_SELECTED_CONFIRMATION,
                 count = entries.len()
             ),
-            Some(&detail),
+            Some(&self.terminal.read(cx).operation_detail(&detail)),
             &[
                 gpui::PromptButton::cancel(tr(i18n_key::COMMON_CANCEL)),
                 gpui::PromptButton::new(tr(i18n_key::COMMON_DELETE)),
@@ -1084,16 +1091,11 @@ impl FileTransferView {
         cx.notify();
     }
 
-    fn enqueue(
-        &mut self,
-        jobs: Vec<picker::TransferJob>,
-        policy: SftpConflictPolicy,
-        cx: &mut Context<Self>,
-    ) {
+    fn enqueue(&mut self, jobs: Vec<picker::TransferJob>, cx: &mut Context<Self>) {
         if self.closed || !self.client.is_connected() || jobs.is_empty() {
             return;
         }
-        if !self.queue.enqueue(jobs, policy) {
+        if !self.queue.enqueue(jobs, SftpConflictPolicy::ask()) {
             self.error = Some(rustterm::i18n::Message::with_arg(
                 i18n_key::SFTP_QUEUE_FULL,
                 "limit",
@@ -1140,14 +1142,25 @@ impl FileTransferView {
             self.refresh_completed_uploads(cx);
         }
         if changed {
+            if self.apply_conflict.is_some()
+                && self.apply_conflict.as_ref()
+                    != self.pending_conflict().map(|(_, current)| current)
+            {
+                self.apply_conflict = None;
+            }
             cx.emit(FileTransferEvent::Updated);
             cx.notify();
         }
         active
     }
 
+    fn visible_error(&self) -> Option<&rustterm::i18n::Message> {
+        self.path_error.as_ref().or(self.error.as_ref())
+    }
+
     fn refresh_completed_uploads(&mut self, cx: &mut Context<Self>) {
         if self.closed
+            || self.drop_target.is_some()
             || !self.queue.refresh_after_upload
             || self
                 .queue
@@ -1260,10 +1273,24 @@ impl FileTransferView {
                 self.focus(window, cx);
             } else if list_focused && self.history.origin().is_some() {
                 if !event.is_held && !self.loading {
-                    self.return_directory(cx);
+                    self.travel(NavigationDirection::Back, cx);
                 }
             } else if !event.is_held {
                 cx.emit(FileTransferEvent::Hide);
+            }
+        } else if list_focused
+            && modifiers == gpui::Modifiers::alt()
+            && matches!(key, "left" | "right")
+        {
+            if !event.is_held {
+                self.travel(
+                    if key == "left" {
+                        NavigationDirection::Back
+                    } else {
+                        NavigationDirection::Forward
+                    },
+                    cx,
+                );
             }
         } else if (modifiers.control || modifiers.platform) && key == "l" {
             self.begin_path_edit(window, cx);
@@ -1394,53 +1421,6 @@ impl FileTransferView {
             None
         }
     }
-
-    fn render_conflict_policy(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut row = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .text_size(px(11.))
-            .text_color(rgb(ui::colors().muted))
-            .child(tr(i18n_key::SFTP_EXISTING_FILES));
-        for (id, label, policy) in [
-            (
-                "conflict-rename",
-                i18n_key::TERMINAL_RENAME,
-                SftpConflictPolicy::Rename,
-            ),
-            (
-                "conflict-skip",
-                i18n_key::SFTP_SKIP,
-                SftpConflictPolicy::Skip,
-            ),
-            (
-                "conflict-overwrite",
-                i18n_key::SFTP_OVERWRITE,
-                SftpConflictPolicy::Overwrite,
-            ),
-        ] {
-            row = row.child(
-                text_button(id, label, ButtonStyle::Neutral)
-                    .tab_index(0)
-                    .when(self.conflict_policy == policy, |d| {
-                        d.bg(rgb(ui::colors().selected))
-                            .text_color(rgb(ui::colors().accent))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.prompts.is_blocked() {
-                            this.conflict_policy = policy;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        row.into_any_element()
-    }
 }
 
 impl Focusable for FileTransferView {
@@ -1464,6 +1444,9 @@ impl Drop for FileTransferView {
 
 impl Render for FileTransferView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.drop_target.is_some() && (!cx.has_active_drag() || !self.accepts_drop(cx)) {
+            self.end_drag(cx);
+        }
         if self.menu.is_some_and(|menu| !menu.is_current(self)) {
             self.menu = None;
             if self.actions_focus.contains_focused(window, cx) {
@@ -1487,6 +1470,9 @@ impl Render for FileTransferView {
             .flex()
             .items_center()
             .gap_1()
+            .when(self.wide && !editing_path, |bar| {
+                bar.children(self.history_buttons(cx))
+            })
             .child(
                 ui::icon_button_enabled(
                     "remote-parent",
@@ -1571,7 +1557,9 @@ impl Render for FileTransferView {
                     cx.notify();
                 })),
             );
-        let header = self.listing_header(cx);
+        let header = self
+            .drop_header(cx)
+            .unwrap_or_else(|| self.listing_header(cx));
         let mut panel = div()
             .id("sftp-files")
             .child(ui::popup::measure_button(cx, |this, bounds| {
@@ -1589,6 +1577,20 @@ impl Render for FileTransferView {
             .text_color(rgb(ui::colors().text))
             .text_size(px(12.))
             .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| {
+                    this.travel(NavigationDirection::Back, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| {
+                    this.travel(NavigationDirection::Forward, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .capture_key_down(cx.listener(|this, event, window, cx| {
                 if this.search.query.read(cx).focus_handle().is_focused(window) {
                     this.key_down(event, window, cx);
@@ -1692,6 +1694,7 @@ impl Render for FileTransferView {
                 ))
         };
         let generation = self.generation;
+        let listing = self.drop_zone(listing, cx);
         panel = panel.child(header).child(listing.on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1703,10 +1706,11 @@ impl Render for FileTransferView {
         if !self.queue.rows.is_empty() {
             panel = panel.child(self.render_transfers(cx));
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = self.visible_error() {
             panel = panel.child(
                 ui::feedback(error.render(), true)
                     .id("sftp-error")
+                    .debug_selector(|| "sftp-error".into())
                     .max_h(px(96.))
                     .overflow_y_scroll()
                     .map(ui::preserve_scroll_axes)
@@ -1796,7 +1800,9 @@ fn transfer_activity<'a>(states: impl Iterator<Item = &'a SftpTransferState>) ->
                 pending += 1;
                 failed += 1;
             }
-            SftpTransferState::Queued | SftpTransferState::Running => pending += 1,
+            SftpTransferState::Queued
+            | SftpTransferState::Running
+            | SftpTransferState::Conflict(_) => pending += 1,
             SftpTransferState::Completed(_) | SftpTransferState::Cancelled => {}
         }
     }
@@ -1849,6 +1855,34 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn deletion_identifies_the_active_ssh_host_and_remote_files(app: &mut gpui::TestAppContext) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, window, cx| {
+            view.directory = "/var/log".into();
+            view.directory_ready = true;
+            view.loading = false;
+            view.entries = vec![SftpEntry {
+                name: "service.log".into(),
+                path: "/var/log/service.log".into(),
+                is_dir: false,
+                is_symlink: false,
+                size: 0,
+                modified: None,
+            }];
+            view.selected = BTreeSet::from([0]);
+            view.confirm_delete(window, cx);
+        });
+        let (_, detail) = cx.cx.pending_prompt().unwrap();
+        assert!(detail.contains("/var/log") && detail.contains("service.log"));
+        assert!(detail.contains("Files · test@127.0.0.1:"), "{detail}");
+        cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

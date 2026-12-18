@@ -25,7 +25,7 @@ pub(super) enum Upload {
     Serving {
         files: usize,
         bytes_sent: u64,
-        _linger: Option<Task<()>>,
+        linger: Option<Task<()>>,
     },
 }
 
@@ -44,6 +44,18 @@ impl ClipboardState {
         ) {
             self.feedback = None;
         }
+    }
+
+    pub(in crate::app::rdp_view) fn active_upload(&self) -> Option<Source> {
+        // An idle stream keeps its counter visible briefly after the last read.
+        matches!(
+            self.origin,
+            Origin::Files {
+                upload: Upload::Serving { linger: None, .. },
+                ..
+            }
+        )
+        .then_some(Source::RdpSend(self.revision))
     }
 
     pub(in crate::app::rdp_view) fn upload_activity(&self) -> Option<Activity> {
@@ -112,7 +124,7 @@ impl RdpView {
                             if view.clipboard.revision() == offer_id
                                 && let Some(
                                     upload @ Upload::Serving {
-                                        _linger: Some(_), ..
+                                        linger: Some(_), ..
                                     },
                                 ) = view.clipboard.upload_mut()
                             {
@@ -126,7 +138,7 @@ impl RdpView {
                 Upload::Serving {
                     files,
                     bytes_sent,
-                    _linger: linger,
+                    linger,
                 }
             }
         };

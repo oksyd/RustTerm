@@ -13,7 +13,9 @@ impl TransferPage {
 
     fn of(row: &TransferRow) -> Self {
         match row.progress.state {
-            SftpTransferState::Running | SftpTransferState::Queued => Self::Queue,
+            SftpTransferState::Running
+            | SftpTransferState::Queued
+            | SftpTransferState::Conflict(_) => Self::Queue,
             SftpTransferState::Failed(_) => Self::Failed,
             SftpTransferState::Completed(_) | SftpTransferState::Cancelled => Self::History,
         }
@@ -174,11 +176,158 @@ impl FileTransferView {
         cx.notify();
     }
 
-    fn queue_actions_allowed(&self) -> bool {
+    pub(super) fn queue_actions_allowed(&self) -> bool {
         !self.closed
             && !self.prompt_pending
             && !self.prompts.is_busy()
             && !self.prompts.is_blocked()
+    }
+
+    pub(super) fn pending_conflict(&self) -> Option<(&TransferRow, &SftpConflict)> {
+        self.queue
+            .rows
+            .iter()
+            .find_map(|row| match &row.progress.state {
+                SftpTransferState::Conflict(conflict)
+                    if !row.cancel_requested && conflict.is_pending() =>
+                {
+                    Some((row, conflict))
+                }
+                _ => None,
+            })
+    }
+
+    fn render_conflict(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let (row, conflict) = self.pending_conflict()?;
+        let target = escaped_name(&conflict.destination).into_owned();
+        let name = target
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&target)
+            .to_owned();
+        let operation = match row.direction {
+            Direction::Upload => i18n_key::SFTP_CONFLICT_UPLOAD,
+            Direction::Download => i18n_key::SFTP_CONFLICT_DOWNLOAD,
+        };
+        let nested = match (&row.direction, &row.local) {
+            (Direction::Upload, _) => row.remote != conflict.destination.as_ref(),
+            (Direction::Download, LocalTarget::Ready(path)) => {
+                path.to_string_lossy() != conflict.destination.as_ref()
+            }
+            _ => false,
+        };
+        let multiple = nested
+            || self.queue.rows.iter().any(|other| {
+                other.id != row.id && other.batch == row.batch && !finished(&other.progress.state)
+            });
+        let checked = self.apply_conflict.as_ref() == Some(conflict);
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(self.conflict_button(conflict, SftpDecision::KeepBoth, cx))
+            .child(self.conflict_button(conflict, SftpDecision::Skip, cx));
+        actions = match conflict.kind {
+            SftpConflictKind::File => {
+                actions.child(self.conflict_button(conflict, SftpDecision::Replace, cx))
+            }
+            SftpConflictKind::Directory => {
+                actions.child(self.conflict_button(conflict, SftpDecision::Merge, cx))
+            }
+            SftpConflictKind::Incompatible => actions,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .bg(rgb(ui::colors().raised))
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .id("sftp-conflict-target")
+                        .tooltip(ui::hint(target))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(ui::colors().warning))
+                                .child(tr(operation)),
+                        )
+                        .child(div().min_w_0().truncate().child(name)),
+                )
+                .when(multiple, |card| {
+                    let pending = conflict.clone();
+                    card.child(
+                        ui::checkbox("sftp-conflict-apply", i18n_key::SFTP_APPLY_BATCH, checked)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.queue_actions_allowed()
+                                    && view
+                                        .pending_conflict()
+                                        .is_some_and(|(_, current)| *current == pending)
+                                {
+                                    view.apply_conflict = (!checked).then(|| pending.clone());
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .child(actions),
+        )
+    }
+
+    fn conflict_button(
+        &self,
+        conflict: &SftpConflict,
+        choice: SftpDecision,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (id, label, style) = match choice {
+            SftpDecision::KeepBoth => (
+                "sftp-conflict-keep",
+                i18n_key::SFTP_KEEP_BOTH,
+                ButtonStyle::Primary,
+            ),
+            SftpDecision::Skip => (
+                "sftp-conflict-skip",
+                i18n_key::SFTP_SKIP,
+                ButtonStyle::Neutral,
+            ),
+            SftpDecision::Replace => (
+                "sftp-conflict-overwrite",
+                i18n_key::SFTP_OVERWRITE,
+                ButtonStyle::Danger,
+            ),
+            SftpDecision::Merge => (
+                "sftp-conflict-merge",
+                i18n_key::SFTP_MERGE,
+                ButtonStyle::Neutral,
+            ),
+        };
+        let pending = conflict.clone();
+        text_button(id, label, style)
+            .debug_selector(move || id.to_owned())
+            .tab_index(0)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if !view.queue_actions_allowed()
+                    || !view.client.is_connected()
+                    || !view
+                        .pending_conflict()
+                        .is_some_and(|(_, current)| *current == pending)
+                {
+                    return;
+                }
+                let apply = view.apply_conflict.take().as_ref() == Some(&pending);
+                if pending.answer(choice, apply) {
+                    view.poll_transfers(cx);
+                }
+                cx.notify();
+            }))
     }
 
     fn activate_transfer_action(
@@ -223,12 +372,21 @@ impl FileTransferView {
         if !self.queue_actions_allowed() || !self.client.is_connected() || retry.ids().is_empty() {
             return;
         }
-        if !self
+        let mut overwrites = self
             .queue
             .rows
             .iter()
-            .any(|row| row.policy == SftpConflictPolicy::Overwrite && retry.ids().contains(&row.id))
-        {
+            .filter(|row| {
+                retry.ids().contains(&row.id)
+                    && (row.policy == SftpConflictPolicy::Overwrite
+                        || !matches!(retry, Retry::Restart(_))
+                            && row
+                                .transfer
+                                .as_ref()
+                                .is_some_and(SftpTransfer::has_replacements))
+            })
+            .peekable();
+        if overwrites.peek().is_none() {
             self.submit_retry(retry, cx);
             return;
         }
@@ -237,11 +395,22 @@ impl FileTransferView {
         };
         let generation = self.generation;
         self.prompt_pending = true;
-        let detail = rustterm::trf!(i18n_key::SFTP_RETRY_OVERWRITE, count = retry.ids().len());
+        let mut detail = rustterm::trf!(i18n_key::SFTP_RETRY_OVERWRITE, count = retry.ids().len());
+        for row in overwrites.by_ref().take(5) {
+            detail.push_str("\n\n");
+            detail.push_str(&row.path_hint());
+        }
+        let more = overwrites.count();
+        if more > 0 {
+            detail.push_str(&rustterm::trf!(
+                i18n_key::SFTP_ADDITIONAL_ITEM_COUNT,
+                count = more
+            ));
+        }
         let result = window.prompt(
             PromptLevel::Warning,
             tr(retry.label()),
-            Some(&detail),
+            Some(&self.terminal.read(cx).operation_detail(&detail)),
             &[
                 gpui::PromptButton::cancel(tr(i18n_key::COMMON_CANCEL)),
                 gpui::PromptButton::new(tr(i18n_key::COMMON_RETRY)),
@@ -494,6 +663,7 @@ impl FileTransferView {
             .flex_shrink_0()
             .min_w_0()
             .child(self.transfer_header(&pages, count, cx))
+            .children(self.render_conflict(cx))
             .child(
                 div()
                     .relative()

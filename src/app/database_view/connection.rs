@@ -22,9 +22,11 @@ impl DatabaseView {
         });
         let generation = self.generation;
         let tunnel = ssh.map(|ssh| (ssh, self.trust_channel(cx)));
-        let task = cx
-            .background_executor()
-            .spawn(async move { DatabaseClient::connect(config, secret, tunnel).await });
+        let task =
+            cx.background_executor()
+                .spawn(rustterm::connection_progress::Progress::connecting(
+                    DatabaseClient::connect(config, secret, tunnel),
+                ));
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {

@@ -6,7 +6,7 @@ mod display;
 mod navigation;
 mod resources;
 mod session;
-pub(super) use navigation::RdpFormView;
+pub(super) use navigation::{RdpFormView, RdpPage};
 
 use super::super::{column, hint, parse_value, row};
 use super::ProfileForm;

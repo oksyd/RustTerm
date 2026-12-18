@@ -147,6 +147,8 @@ pub struct SshSessionPosition {
 }
 
 impl WorkspaceSnapshot {
+    pub const MAX_PANES: usize = 64;
+
     pub fn is_empty(&self) -> bool {
         self.panes.is_empty()
     }
@@ -182,7 +184,7 @@ impl WorkspaceSnapshot {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        if self.panes.len() > 64
+        if self.panes.len() > Self::MAX_PANES
             || self.windows.iter().enumerate().any(|(index, window)| {
                 window.panels.is_some_and(|panels| !panels.valid())
                     || (index != 0 && window.tabs.is_empty())

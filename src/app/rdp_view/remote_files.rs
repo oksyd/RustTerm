@@ -26,34 +26,44 @@ pub(super) struct Transfer {
     ownership: Option<Task<()>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Pending,
     PublishingPaths,
-    Ready { needs_connection: bool },
+    Local,
+    #[cfg(any(windows, test))]
+    Virtual(watch::Receiver<usize>),
 }
 
 impl Transfer {
     pub(super) fn ready(&self) -> bool {
-        matches!(self.stage, Stage::Ready { .. })
-    }
-
-    pub(super) fn needs_remote_source(&self) -> bool {
-        match self.stage {
-            Stage::Ready { needs_connection } => needs_connection,
-            Stage::Pending | Stage::PublishingPaths => true,
+        match &self.stage {
+            Stage::Local => true,
+            #[cfg(any(windows, test))]
+            Stage::Virtual(readers) => *readers.borrow() == 0,
+            Stage::Pending | Stage::PublishingPaths => false,
         }
     }
 
-    pub(super) fn mark_ready(&mut self, needs_connection: bool) {
-        self.stage = Stage::Ready { needs_connection };
+    pub(super) fn needs_remote_source(&self) -> bool {
+        !matches!(self.stage, Stage::Local)
+    }
+
+    pub(super) fn active(&self) -> bool {
+        // On Windows, publishing the OLE offer alone does not fetch the contents.
+        !(self.ready() || cfg!(windows) && matches!(self.stage, Stage::Pending))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn mark_virtual(&mut self, readers: watch::Receiver<usize>) {
+        self.received = 0;
+        self.stage = Stage::Virtual(readers);
     }
 
     pub fn text(&self) -> String {
         if self.ready() {
             rustterm::trf!(i18n_key::RDP_RECEIVED_FILE_COUNT, files = self.files)
         } else if cfg!(windows) {
-            rustterm::i18n::tr(i18n_key::RDP_FETCHING_REMOTE_CLIPBOARD).to_owned()
+            tr(i18n_key::RDP_CLIPBOARD_LOCAL_READING).to_owned()
         } else {
             rustterm::trf!(
                 i18n_key::RDP_RECEIVING_FILE_COUNT,
@@ -68,7 +78,7 @@ impl Transfer {
 impl Drop for Transfer {
     fn drop(&mut self) {
         if self.needs_remote_source()
-            && self.stage != Stage::PublishingPaths
+            && !matches!(self.stage, Stage::PublishingPaths)
             && let Some(export) = &self.export
         {
             export.cancel();
@@ -105,7 +115,7 @@ impl RdpView {
         }
         if let Some(transfer) = &self.incoming_files {
             // A published virtual file is a clipboard offer, not a background download.
-            if transfer.ready() {
+            if !transfer.active() {
                 return None;
             }
             return Some(Activity {
@@ -425,21 +435,19 @@ impl RdpView {
         });
         let task = cx.spawn(async move |this, cx| {
             let result = publication.await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(transfer) = this
+            let readers = this.update(cx, |this, cx| {
+                let transfer = this
                     .incoming_files
                     .as_mut()
-                    .filter(|t| t.offer_id == offer_id)
-                else {
-                    return;
-                };
+                    .filter(|t| t.offer_id == offer_id)?;
                 match result {
-                    Ok(()) if export.is_current() => {
-                        transfer.mark_ready(true);
+                    Ok(readers) if export.is_current() => {
+                        transfer.mark_virtual(readers.clone());
                         this.clipboard.remote_files(export.cancellation());
                         cx.default_global::<FileClipboard>().current = Some(export);
                         cx.emit(PaneEvent::Activity);
                         cx.notify();
+                        return Some(readers);
                     }
                     result => this.remote_file_error(
                         offer_id,
@@ -447,7 +455,23 @@ impl RdpView {
                         cx,
                     ),
                 }
+                None
             });
+            let Ok(Some(mut readers)) = readers else {
+                return;
+            };
+            // This task belongs to the offer and is dropped with it.
+            while readers.changed().await.is_ok() {
+                if this
+                    .update(cx, |_, cx| {
+                        cx.emit(PaneEvent::Activity);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
         });
         if let Some(transfer) = &mut self.incoming_files {
             transfer.task = Some(task);
@@ -517,7 +541,7 @@ impl RdpView {
                 };
                 match result {
                     Ok(()) if export.is_current() => {
-                        transfer.mark_ready(false);
+                        transfer.stage = Stage::Local;
                         this.clipboard.remote_files(export.cancellation());
                     }
                     result => this.remote_file_error(

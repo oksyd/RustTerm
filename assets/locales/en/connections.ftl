@@ -1,3 +1,18 @@
+connections-review-settings = Review settings
+connections-step-failed = Failed · { $stage }
+connections-step-pending = Connecting · { $stage }
+connections-step-jump = SSH jump host { $hop }
+connections-step-ssh = SSH connection
+connections-step-shell = Shell startup
+connections-step-destination = Target port
+connections-step-service = Target service
+connections-step-database-file = Opening database file
+connections-step-dns = DNS lookup
+connections-step-negotiation = RDP negotiation
+connections-step-tls = TLS handshake
+connections-step-rdp-auth = RDP authentication
+connections-step-session = Desktop startup
+
 connections-a-credential-reference-cannot-have-a-nil-id = A credential reference cannot have a nil ID
 
 connections-a-directory-cannot-be-downloaded-as-a-file = A directory cannot be downloaded as a file

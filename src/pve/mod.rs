@@ -81,6 +81,7 @@ async fn on_runtime<T: Send + 'static>(
 ) -> Result<T> {
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
+    let operation = crate::connection_progress::Progress::inherit(operation);
     let task = runtime()?.spawn(async move {
         tokio::select! {
             biased;

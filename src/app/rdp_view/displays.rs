@@ -11,6 +11,9 @@ pub(super) struct LiveDisplays {
     single_window: bool,
     watch: Option<Task<()>>,
     pending: Option<Pending>,
+    viewport: LastResize,
+    debounce: Option<Task<()>>,
+    response: Option<Task<()>>,
 }
 
 struct Pending {
@@ -23,6 +26,23 @@ struct Pending {
 }
 
 impl LiveDisplays {
+    pub(super) fn cancel_debounce(&mut self) {
+        self.debounce = None;
+    }
+
+    pub(super) fn reset_viewport(&mut self, state: LastResize) {
+        self.cancel_debounce();
+        self.response = None;
+        self.viewport = state;
+    }
+
+    pub(super) fn observed(&mut self, size: (u16, u16)) {
+        self.viewport.observed(size);
+        if matches!(self.viewport, LastResize::Settled) {
+            self.response = None;
+        }
+    }
+
     pub(super) fn switching(&self) -> bool {
         self.pending.is_some()
     }
@@ -42,6 +62,125 @@ fn same_layout(local: &[[i32; 4]], remote: &[[i32; 4]]) -> bool {
 }
 
 impl RdpView {
+    pub(super) fn request_resize(&mut self, cx: &mut Context<Self>) {
+        // Returning to the last sent size must also cancel an intermediate size
+        // still waiting in the debounce timer.
+        self.displays.debounce = None;
+        if self.zoom != Zoom::Dynamic
+            || !self.follows_window()
+            || self.displays.switching()
+            || self.state != State::Connected
+            || !self.visible
+            || self.window_state.is_locked()
+        {
+            return;
+        }
+        let current = self
+            .displays
+            .viewport
+            .current(self.desktop_size, self.desktop_scale);
+        let Some(requested) = resize_request(
+            self.connection_layout(),
+            self.device_scale,
+            self.config.desktop_scale,
+            current,
+        ) else {
+            return;
+        };
+        // Replace a pending resize instead of queueing every pixel of a drag.
+        // This timer exists only while the viewport is actually changing.
+        self.displays.debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.displays.cancel_debounce();
+                if this.visible
+                    && this.zoom == Zoom::Dynamic
+                    && !this.window_state.is_locked()
+                    && this.state == State::Connected
+                    && this.send(RdpCommand::SetDesktopLayout(requested), cx)
+                {
+                    this.watch_viewport(requested.size, cx);
+                    this.desktop_scale = requested.desktop_scale;
+                    this.window_state.record_values(
+                        "rdp-resize-requested",
+                        [
+                            this.index as u64,
+                            u64::from(requested.size.0),
+                            u64::from(requested.size.1),
+                        ],
+                    );
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    // This deadline is presentation-only. A late frame can still fulfill the
+    // request. Never reconnect or send extra display PDUs on a timer.
+    fn watch_viewport(&mut self, size: (u16, u16), cx: &mut Context<Self>) {
+        self.displays.viewport.sent(size, self.desktop_size);
+        self.displays.response = None;
+        if !matches!(self.displays.viewport, LastResize::Requested(_)) {
+            return;
+        }
+        let timeout = Duration::from_secs(self.config.timeout_secs);
+        self.displays.response = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(timeout).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.unmatched_viewport(ResizeIssue::Timeout) {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn unmatched_viewport(&mut self, issue: ResizeIssue) -> bool {
+        let target = match (self.displays.viewport, issue) {
+            (LastResize::Requested(target), _)
+            | (LastResize::Unmatched(target, _), ResizeIssue::Limit) => target,
+            _ => return false,
+        };
+        if target == self.desktop_size {
+            self.displays.observed(target);
+            return false;
+        }
+        self.displays.viewport = LastResize::Unmatched(target, issue);
+        self.displays.response = None;
+        true
+    }
+
+    pub(super) fn can_retry_viewport(&self) -> bool {
+        self.state == State::Connected
+            && self.zoom == Zoom::Dynamic
+            && self.follows_window()
+            && !self.displays.switching()
+            && self.displays.debounce.is_none()
+            && matches!(self.displays.viewport, LastResize::Unmatched(..))
+    }
+
+    pub(super) fn display_status(&self) -> Option<&'static str> {
+        if self.displays.switching() {
+            return Some(i18n_key::RDP_DISPLAY_WAITING);
+        }
+        if self.zoom != Zoom::Dynamic || !self.follows_window() || self.state != State::Connected {
+            return None;
+        }
+        if self.displays.debounce.is_some() {
+            return Some(i18n_key::RDP_DISPLAY_ADJUSTING);
+        }
+        Some(match self.displays.viewport {
+            LastResize::Requested(target) if target != self.desktop_size => {
+                i18n_key::RDP_DISPLAY_WAITING
+            }
+            LastResize::Unmatched(_, ResizeIssue::Limit) => i18n_key::RDP_DISPLAY_LIMITED,
+            LastResize::Unmatched(..) if !self.displays.ready => i18n_key::RDP_DISPLAY_UNAVAILABLE,
+            LastResize::Unmatched(..) => i18n_key::RDP_DISPLAY_UNANSWERED,
+            _ => i18n_key::RDP_DISPLAY_MATCHED,
+        })
+    }
+
     pub(super) fn follows_window(&self) -> bool {
         self.physical_layout.is_none()
             && (self.displays.single_window || self.config.supports_window_resize())
@@ -203,7 +342,7 @@ impl RdpView {
         {
             return;
         }
-        self.resize_task = None;
+        self.displays.cancel_debounce();
         #[cfg(target_os = "linux")]
         self.clear_monitor_windows();
         let timeout = Duration::from_secs(self.config.timeout_secs);
@@ -268,7 +407,7 @@ impl RdpView {
         };
         self.pan = (0., 0.);
         self.restore_pan = None;
-        self.last_resize = LastResize::Settled;
+        self.displays.reset_viewport(LastResize::Settled);
         if matches!(
             self.notice,
             Some(

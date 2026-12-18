@@ -28,6 +28,12 @@ workspace-arguments-json-array = 参数（JSON 数组）
 
 workspace-automatic-reconnect-paused-for-name-reconnect-manually-to-authenticate = 已暂停自动重连 { $name }。请手动重新连接并完成认证。
 workspace-target-changed = 连接目标或隧道已更改。请从连接列表重新打开。
+workspace-target-review = “{ $name }”的连接配置已更改
+workspace-target-comparison =
+    原连接　{ $before }
+    新连接　{ $after }
+workspace-target-options-changed = 连接选项或身份验证设置已更改。
+workspace-open-updated-profile = 使用新配置打开
 workspace-target-removed = 此连接已删除。请重新添加后再连接。
 workspace-previous-target = 原目标
 
@@ -44,6 +50,10 @@ workspace-close-current-pane = 关闭当前分屏
 workspace-close-panes-confirmation = 关闭 { $count } 个分栏？
 
 workspace-close-tab = 关闭标签
+workspace-close-tabs-summary = 关闭 { $total } 个标签？
+workspace-tabs-with-work = 其中 { $count } 个标签有未完成的任务。
+workspace-close-unprotected = 仅关闭其余 { $count } 个标签
+workspace-close-all-targets = 全部关闭
 workspace-disconnect-named-session = 断开「{ $name }」？
 workspace-close-named-session = 关闭「{ $name }」？
 workspace-close-running-sessions = 其中 { $count } 个会话仍在运行。
@@ -78,6 +88,9 @@ workspace-finish-window-dialog = 请先处理目标窗口中的弹窗，再重�
 workspace-session-no-longer-open = 此会话已关闭。
 workspace-connection-unavailable = 此连接已不可用。
 workspace-quick-open-connection = 快速打开连接…
+workspace-pick-again = 原选项已不可用，请重新选择。
+workspace-quick-open-saved = 已保存的连接
+workspace-quick-open-new-ssh = 新建 SSH 会话
 workspace-quick-open-another-ssh = 回车新建 SSH 会话 · 已打开 { $count } 个
 workspace-quick-open-switch-desktop = 回车切到已打开的远程桌面
 workspace-quick-open-switch-session = 回车切到已打开的会话
@@ -287,6 +300,10 @@ workspace-named-pane-count = 工作区：{ $name } · { $count } 个分屏
 workspace-new-group = 新建分组…
 
 workspace-new-local-terminal = 新建本地终端
+workspace-reopen-closed-tab = 重新打开关闭的标签
+workspace-recently-closed = 最近关闭
+workspace-closed-split = { $count } 个分屏
+workspace-closed-tab-unavailable = 标签中的连接已更改或删除，请从连接列表重新打开。
 
 workspace-new-local-workspace-tab-ctrl-shift-t = 新建本地工作区标签 · Ctrl+Shift+T
 
@@ -558,6 +575,8 @@ workspace-auth-required = 此项必填。
 workspace-auth-session-only = 仅用于本次连接。
 
 workspace-zoom-needs-split = 先拆分当前标签页，才能单独放大其中一个窗格。
+workspace-show-notices = 查看全部提示
+workspace-next-pane-needs-split = 分屏后可切换窗格。
 workspace-close-overlay-first = 请先收起覆盖会话的面板。
 workspace-select-terminal = 请先选择终端会话。
 workspace-action-needs-session = 请先打开一个会话。
@@ -578,3 +597,8 @@ workspace-session-alias = 会话别名
 workspace-alias-hint = 仅此会话生效，留空恢复原名。
 
 workspace-alias-invalid = 请输入不超过 64 个字符的单行名称。
+workspace-gateway-outage = SSH 跳板机「{ $name }」连接中断
+workspace-gateway-impact = 影响 { $count } 个会话 · { $services }
+workspace-gateway-retry = 重连受影响会话
+workspace-gateway-pause = 暂停重连
+workspace-gateway-review = 检查跳板机

@@ -140,10 +140,6 @@ impl Workspace {
             .flatten()
     }
 
-    pub(super) fn open_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_all_ports(window, cx);
-    }
-
     pub(super) fn background_port_count(&self) -> usize {
         self.ports
             .registry

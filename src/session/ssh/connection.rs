@@ -2,6 +2,7 @@
 //! direct-tcpip transports. This module never starts a shell or allocates a PTY.
 use crate::session::state::LifecycleEvent;
 
+use crate::connection_progress::{Progress, Step};
 use crate::i18n::messages as i18n_key;
 
 use super::{
@@ -92,6 +93,7 @@ impl Verification {
     }
 }
 pub(super) struct HostVerifier {
+    progress: Progress,
     is_jump: bool,
     host: String,
     port: u16,
@@ -298,6 +300,9 @@ impl client::Handler for HostVerifier {
     }
 
     async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<()> {
+        if !self.verification.stop.is_cancelled() {
+            self.progress.tunnel_lost();
+        }
         if let Ui::Tunnel { closed, .. } | Ui::Forwarding { closed, .. } = &self.verification.ui {
             // Connection completion is separate from user cancellation so an
             // authentication error is not replaced by a cancelled-stage error.
@@ -330,14 +335,18 @@ pub(super) async fn stage<T, E: std::fmt::Display>(
     kind: FailureKind,
     stop: &CancellationToken,
 ) -> SshResult<T> {
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = stop.cancelled() => Err((FailureKind::Network, crate::i18n::tr(i18n_key::CONNECTIONS_CONNECTION_CANCELLED).into())),
+        _ = stop.cancelled() => return Err((FailureKind::Network, crate::i18n::tr(i18n_key::CONNECTIONS_CONNECTION_CANCELLED).into())),
         result = tokio::time::timeout(timeout, future) => match result {
             Ok(Ok(value)) => Ok(value), Ok(Err(error)) => Err((kind, error.to_string())),
             Err(_) => Err((FailureKind::Timeout, crate::i18n::tr(i18n_key::CONNECTIONS_AN_SSH_CONNECTION_STAGE_TIMED_OUT).into())),
         }
+    };
+    if result.is_err() && matches!(kind, FailureKind::Dns | FailureKind::Network) {
+        Progress::ssh_unreachable();
     }
+    result
 }
 
 pub(super) async fn connect_authenticated(
@@ -346,6 +355,7 @@ pub(super) async fn connect_authenticated(
     stop: CancellationToken,
 ) -> SshResult<client::Handle<HostVerifier>> {
     let guard = stop.clone().drop_guard();
+    Step::Ssh.begin();
     if options.jump_hosts.len() > 8 {
         return Err((
             FailureKind::Protocol,
@@ -368,7 +378,9 @@ pub(super) async fn connect_authenticated(
         .map_err(|error| (FailureKind::Protocol, error.to_string()))?;
     let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
     let mut parents: Vec<client::Handle<HostVerifier>> = Vec::new();
-    for hop in &options.jump_hosts {
+    for (index, hop) in options.jump_hosts.iter().enumerate() {
+        let step = Step::Jump(index + 1);
+        step.begin();
         let stream = if let Some(parent) = parents.last() {
             let channel = stage(
                 parent.channel_open_direct_tcpip(&hop.host, u32::from(hop.port), "127.0.0.1", 0),
@@ -438,7 +450,9 @@ pub(super) async fn connect_authenticated(
             )
             .await?,
         );
+        step.passed();
     }
+    Step::Ssh.begin();
     let stream = if let Some(parent) = parents.last() {
         let channel = stage(
             parent.channel_open_direct_tcpip(
@@ -503,6 +517,7 @@ async fn connect_one(
         .await?
         .collect::<Vec<_>>();
         if addresses.is_empty() {
+            Progress::ssh_unreachable();
             return Err((
                 FailureKind::Dns,
                 crate::i18n::tr(i18n_key::CONNECTIONS_THE_HOSTNAME_DID_NOT_RESOLVE_TO_AN_ADDRESS)
@@ -535,6 +550,7 @@ async fn connect_one(
         failure: Mutex::new(None),
     });
     let verifier = HostVerifier {
+        progress: Progress::current(),
         is_jump,
         host: options.host.clone(),
         port: options.port,
@@ -563,6 +579,10 @@ async fn connect_one(
             }
         }
     };
+    if !is_jump {
+        Step::Ssh.passed();
+        Step::SshAuthentication.begin();
+    }
     if let Ui::Terminal(shared) = &verification.ui
         && !shared.transition(LifecycleEvent::WaitingAuthentication)
     {
@@ -657,6 +677,9 @@ async fn connect_one(
             ));
         }
     }
+    if !is_jump {
+        Step::SshAuthentication.passed();
+    }
     guard.disarm();
     Ok(handle)
 }
@@ -678,6 +701,12 @@ impl TunnelConnector {
         self.0.server_identification.get().map(String::as_str)
     }
     pub(crate) async fn open(&self, host: String, port: u16) -> SshResult<DirectTcpStream> {
+        Step::Destination
+            .during(self.open_channel(host, port))
+            .await
+    }
+
+    async fn open_channel(&self, host: String, port: u16) -> SshResult<DirectTcpStream> {
         let host = crate::config::known_hosts::normalize_host(&host)
             .map_err(|e| (FailureKind::Dns, e.to_string()))?;
         if port == 0 {
@@ -1234,6 +1263,7 @@ mod tests {
 
     fn terminal_verifier(shared: &Arc<Shared>) -> HostVerifier {
         HostVerifier {
+            progress: Progress::current(),
             is_jump: false,
             host: "example.test".into(),
             port: 22,
@@ -1246,6 +1276,26 @@ mod tests {
                 waiting: AtomicBool::new(false),
                 failure: Mutex::new(None),
             }),
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_tunnel_reports_remote_disconnect_but_not_local_close() {
+        for cancelled in [true, false] {
+            let shared = Shared::new(&Terminal::new(10, 2, 0));
+            let (progress, path) = Progress::channel();
+            let mut verifier = progress.enter(|| terminal_verifier(&shared));
+            progress.enter(Progress::ready);
+            if cancelled {
+                shared.io_stop.cancel();
+            }
+            client::Handler::disconnected(
+                &mut verifier,
+                client::DisconnectReason::Error(anyhow::anyhow!("connection reset by peer")),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(path.borrow().ssh_outage.is_some(), !cancelled);
         }
     }
 

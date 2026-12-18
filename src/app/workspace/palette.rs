@@ -1,9 +1,11 @@
 use crate::app::workspace::NoticeSource;
 mod history;
+mod quick_open;
 use super::Workspace;
 use super::connection_kind::describe;
+use super::menus::MenuAction;
 use crate::app::forms::SettingsSection;
-use crate::app::pane::{Pane, PaneEvent, SessionTool};
+use crate::app::pane::{Pane, PaneCommand, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
@@ -13,13 +15,13 @@ use gpui::{
     Subscription, Window, div, px, rgb, rgba,
 };
 use history::{HistoryAction, HistoryRecord, history_items};
+use quick_open::{QuickOpenResults, connection_items};
 use rustterm::config::{
     AppConfig, Connection, Group, QuickCommand, QuickOpenOrder, ShortcutAction, Uuid,
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +58,7 @@ pub(super) struct Palette {
     name: Entity<TextInput>,
     command: Entity<TextInput>,
     editing: Option<Option<Uuid>>,
-    selected: usize,
+    selected: Option<usize>,
     scroll: gpui::ScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -69,6 +71,14 @@ struct Item {
 }
 
 impl Item {
+    fn element_id(&self, index: usize) -> gpui::ElementId {
+        match self.action {
+            Action::Connect { id, .. } => id.into(),
+            Action::Switch { pane, .. } => ("palette-session", pane).into(),
+            _ => ("palette-item", index).into(),
+        }
+    }
+
     fn history_record(&self) -> Option<HistoryRecord> {
         match self.action {
             Action::History(record) => Some(record),
@@ -77,156 +87,85 @@ impl Item {
     }
 }
 
-#[derive(Default)]
-struct QuickOpenResults {
-    cached: Option<(String, Rc<[Item]>)>,
-}
-
-impl QuickOpenResults {
-    fn items(&mut self, config: &AppConfig, recent: &[Uuid], query: &str) -> Rc<[Item]> {
-        if let Some((previous, items)) = &self.cached
-            && previous == query
-        {
-            return Rc::clone(items);
-        }
-        let items = Rc::from(connection_items(
-            config,
-            recent,
-            query,
-            PaletteScope::Connections,
-        ));
-        self.cached = Some((query.to_owned(), Rc::clone(&items)));
-        items
-    }
-
-    fn invalidate(&mut self) {
-        self.cached = None;
-    }
-}
-
-fn name_rank(name: &str, query: &str) -> u8 {
-    if name == query {
-        0
-    } else if name.starts_with(query) {
-        1
-    } else if name.contains(query) {
-        2
-    } else {
-        3
-    }
-}
-
-fn connection_items(
-    config: &AppConfig,
-    recent: &[Uuid],
-    query: &str,
-    scope: PaletteScope,
-) -> Vec<Item> {
-    let groups: HashMap<_, _> = Group::tree(&config.groups)
-        .into_iter()
-        .enumerate()
-        .map(|(index, node)| (node.group.id, (index + 1, node.path)))
-        .collect();
-    let query = query.trim().to_lowercase();
-    let words: Vec<_> = query.split_whitespace().collect();
-    let initial_list = scope == PaletteScope::Connections && query.is_empty();
-    let recent: HashMap<_, _> =
-        if initial_list && config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed {
-            recent
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(index, id)| (id, index))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-    let mut matches = Vec::new();
-    for (index, profile) in config.profiles.iter().enumerate() {
-        let mut detail = describe(&profile.connection);
-        let group = profile.group.and_then(|id| groups.get(&id));
-        if let Some((_, path)) = group {
-            detail.push_str(" · ");
-            detail.push_str(path);
-        }
-        let name = profile.name.to_lowercase();
-        let rank = name_rank(&name, &query);
-        if rank == 3 {
-            let fields = detail.to_lowercase();
-            if !words
-                .iter()
-                .all(|word| name.contains(word) || fields.contains(word))
-            {
-                continue;
-            }
-        }
-        matches.push((
-            (
-                rank,
-                recent.get(&profile.id).copied().unwrap_or(usize::MAX),
-                if initial_list {
-                    group.map_or(0, |(index, _)| *index)
-                } else {
-                    0
-                },
-            ),
-            index,
-            profile,
-            detail,
-        ));
-    }
-    matches.sort_by_key(|(rank, ..)| *rank);
-    matches
-        .into_iter()
-        .take(128)
-        .map(|(_, index, profile, detail)| Item {
-            label: profile.name.clone().into(),
-            detail: detail.into(),
-            action: Action::Connect {
-                index,
-                id: profile.id,
-            },
-        })
-        .collect()
-}
 #[derive(Clone)]
 enum Action {
-    Connect { index: usize, id: Uuid },
-    Switch { profile: Uuid, pane: usize },
-    QuickOpen,
-    PasteSaved { run: Uuid, text: String },
-    OpenHistory,
+    Connect {
+        index: usize,
+        id: Uuid,
+    },
+    Switch {
+        profile: Uuid,
+        pane: usize,
+    },
+    Command {
+        action: MenuAction,
+        target: Option<usize>,
+    },
+    PasteSaved {
+        run: Uuid,
+        text: String,
+    },
+    OpenHistory(usize),
     History(HistoryRecord),
     Edit(Uuid),
-    NewTerminal,
-    Settings,
-    Lock,
-    Files,
-    SyncFiles,
-    Forwards,
+    SyncFiles(usize),
     AddCommand,
 }
+impl Action {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::History(a), Self::History(b)) => a.same_execution(*b),
+            (
+                Self::Command {
+                    action: a,
+                    target: ta,
+                },
+                Self::Command {
+                    action: b,
+                    target: tb,
+                },
+            ) => a == b && ta == tb,
+            (
+                Self::Switch {
+                    pane: a,
+                    profile: pa,
+                },
+                Self::Switch {
+                    pane: b,
+                    profile: pb,
+                },
+            ) => a == b && pa == pb,
+            (Self::Connect { id: a, .. }, Self::Connect { id: b, .. })
+            | (Self::Edit(a), Self::Edit(b)) => a == b,
+            (Self::PasteSaved { run: a, text: ta }, Self::PasteSaved { run: b, text: tb }) => {
+                a == b && ta == tb
+            }
+            (Self::OpenHistory(a), Self::OpenHistory(b))
+            | (Self::SyncFiles(a), Self::SyncFiles(b)) => a == b,
+            (Self::AddCommand, Self::AddCommand) => true,
+            _ => false,
+        }
+    }
+}
+
 impl Palette {
     fn display(&mut self, items: &Rc<[Item]>, cx: &App) {
         let query = self.query.read(cx).value();
         if let Some((previous_query, displayed)) = &self.displayed_items
             && previous_query == query
-            && let Some(previous) = displayed.get(self.selected)
-            && let Some(index) =
-                items
-                    .iter()
-                    .position(|item| match (&previous.action, &item.action) {
-                        (Action::History(a), Action::History(b)) => a.same_execution(*b),
-                        (Action::Switch { pane: a, .. }, Action::Switch { pane: b, .. }) => a == b,
-                        (Action::Connect { id: a, .. }, Action::Connect { id: b, .. }) => a == b,
-                        _ => false,
-                    })
-            && index != self.selected
+            && let Some(previous) = self.selected.and_then(|index| displayed.get(index))
         {
-            self.selected = index;
-            self.scroll.scroll_to_item(index);
+            // Never replace a vanished selection with the action now at its index.
+            let selected = items
+                .iter()
+                .position(|item| previous.action.same_target(&item.action));
+            if self.selected != selected
+                && let Some(index) = selected
+            {
+                self.scroll.scroll_to_item(index);
+            }
+            self.selected = selected;
         }
-        self.selected = self.selected.min(items.len().saturating_sub(1));
         self.displayed_items = Some((query.to_owned(), Rc::clone(items)));
     }
 
@@ -279,7 +218,7 @@ impl Palette {
                     match event {
                         InputEvent::Changed => {
                             let panel = &mut this.ui_for_mut(window).palette;
-                            panel.selected = 0;
+                            panel.selected = Some(0);
                             panel.scroll.scroll_to_item(0);
                             cx.notify();
                         }
@@ -312,7 +251,7 @@ impl Palette {
             name,
             command,
             editing: None,
-            selected: 0,
+            selected: Some(0),
             scroll: gpui::ScrollHandle::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -361,7 +300,7 @@ impl Workspace {
                 input.clear(cx);
             }
         });
-        panel.selected = 0;
+        panel.selected = Some(0);
         panel.scroll.scroll_to_item(0);
         panel.query.read(cx).focus(window);
         cx.notify();
@@ -382,7 +321,7 @@ impl Workspace {
             panel.query.read(cx).focus(window);
         }
     }
-    fn open_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.in_workspace_window(self.primary.state.handle, window, cx, |ws, window, cx| {
             ws.open_settings(SettingsSection::General, window, cx)
         });
@@ -454,11 +393,14 @@ impl Workspace {
         {
             return false;
         }
-        match event.keystroke.key.as_str() {
-            "tab" => self.preview_tab_switch(modifiers.shift, window, cx),
-            "j" if modifiers.shift => self.pane_event(&PaneEvent::NextPane, window, cx),
-            "enter" if modifiers.shift => self.pane_event(&PaneEvent::Zoom, window, cx),
-            _ => return false,
+        if event.keystroke.key == "tab" {
+            self.preview_tab_switch(modifiers.shift, window, cx);
+        } else if let Some(command @ (PaneCommand::NextPane | PaneCommand::Zoom)) =
+            PaneCommand::from_key(&event.keystroke)
+        {
+            self.pane_event(&command.event(self.window_focus(window)), window, cx);
+        } else {
+            return false;
         }
         window.prevent_default();
         cx.stop_propagation();
@@ -488,7 +430,6 @@ impl Workspace {
             && !self.input_composing(window, cx)
             && !(ui.palette.is_open() && ui.palette.is_composing(cx))
         {
-            use super::menus::MenuAction;
             let command = match action {
                 ShortcutAction::QuickOpen => MenuAction::QuickOpen,
                 ShortcutAction::Palette => MenuAction::Palette,
@@ -505,9 +446,8 @@ impl Workspace {
                     };
                     // The terminal handles search after its paste, menu and IME checks.
                     if matches!(pane, Pane::Terminal(_))
-                        || !pane.can_search()
+                        || !self.action_enabled(MenuAction::Search, window, cx)
                         || !pane.focus_handle(cx).contains_focused(window, cx)
-                        || self.window_dock(window).overlay
                     {
                         return;
                     }
@@ -634,67 +574,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn picker_sessions(
-        &self,
-        profile: Option<Uuid>,
-    ) -> impl Iterator<Item = (gpui::WindowId, usize, &rustterm::config::Profile, &Pane)> {
-        self.open_sessions()
-            .filter(move |(_, pane, opened, _)| match profile {
-                Some(id) => opened.id == id && !self.pane_profiles.previous_target(*pane),
-                None => matches!(opened.connection, Connection::Ssh(_)),
-            })
-    }
-
-    fn session_items(&self, profile: Option<Uuid>, query: &str, cx: &App) -> Vec<Item> {
-        let query = query.trim().to_lowercase();
-        self.picker_sessions(profile)
-            .filter_map(|(host, pane, opened, view)| {
-                let name = self.session_names.name(pane, &opened.name);
-                let location = tr(if host == self.primary.state.handle.window_id() {
-                    i18n_key::WORKSPACE_MAIN_WINDOW
-                } else {
-                    i18n_key::WORKSPACE_DETACHED_WINDOW
-                });
-                let mut detail = format!(
-                    "{} · {} · {}",
-                    view.status_text(cx),
-                    describe(&opened.connection),
-                    location
-                );
-                if let Some(original) = self.original_name_if_aliased(pane) {
-                    detail.insert_str(0, &format!("{original} · "));
-                }
-                if let Some(path) = self.session_directory(pane, cx) {
-                    detail.push_str(" · ");
-                    detail.push_str(&path);
-                }
-                if profile.is_none() && self.pane_profiles.previous_target(pane) {
-                    detail.push_str(" · ");
-                    detail.push_str(tr(i18n_key::WORKSPACE_PREVIOUS_TARGET));
-                }
-                if !query.is_empty() {
-                    let text = format!("{name} {detail}").to_lowercase();
-                    if !query.split_whitespace().all(|word| text.contains(word)) {
-                        return None;
-                    }
-                }
-                Some(Item {
-                    label: name.into(),
-                    detail: detail.into(),
-                    action: Action::Switch {
-                        profile: opened.id,
-                        pane,
-                    },
-                })
-            })
-            .take(128)
-            .collect()
-    }
-
     fn palette_items(&mut self, window: &Window, cx: &App) -> Rc<[Item]> {
         let panel = &self.ui_for(window).palette;
         let query = panel.query.read(cx).value();
-        let candidates = match panel.scope {
+        match panel.scope {
             PaletteScope::Connections => {
                 let saved = self
                     .detached
@@ -703,87 +586,66 @@ impl Workspace {
                     .palette
                     .quick_open
                     .items(&self.config, self.local.recent.ids(), query);
-                if query.trim().is_empty() {
-                    return saved;
-                }
-                let sessions = self.session_items(None, query, cx);
-                if sessions.is_empty() {
-                    return saved;
-                }
-                Some(saved.iter().cloned().chain(sessions).collect::<Vec<_>>())
+                return self.quick_open_items(saved, query, window, cx);
             }
-            PaletteScope::Sessions(id) => Some(self.session_items(Some(id), query, cx)),
-            PaletteScope::Commands => None,
-        };
-        if let Some(mut items) = candidates {
-            // Session names outrank matches in addresses (":2" also occurs in ":22").
-            // Stable ties keep the saved connection first so Enter can open a new SSH tab.
-            let query = query.trim().to_lowercase();
-            if !query.is_empty() {
-                items.sort_by_cached_key(|item| {
-                    let rank = name_rank(&item.label.to_lowercase(), &query);
-                    if let Action::Switch { pane, .. } = item.action
-                        && let Some(original) = self.original_name_if_aliased(pane)
-                    {
-                        rank.min(name_rank(&original.to_lowercase(), &query))
-                    } else {
-                        rank
-                    }
-                });
+            PaletteScope::Sessions(id) => {
+                return self.session_items(Some(id), query, window, cx).into();
             }
-            items.truncate(128);
-            return items.into();
+            PaletteScope::Commands => {}
         }
         let connections = connection_items(&self.config, &[], query, PaletteScope::Commands);
         let query = query.trim().to_lowercase();
-        let mut items = vec![
-            (
-                i18n_key::WORKSPACE_NEW_LOCAL_TERMINAL,
-                "Ctrl+Shift+T",
-                Action::NewTerminal,
-            ),
-            (
-                i18n_key::WORKSPACE_QUICK_OPEN_CONNECTION,
-                self.config
-                    .settings
-                    .shortcuts
-                    .label(ShortcutAction::QuickOpen),
-                Action::QuickOpen,
-            ),
+        let focused = self.window_focus(window);
+        let mut items = self
+            .palette_commands(window, cx)
+            .into_iter()
+            .map(|(action, label, shortcut)| Item {
+                label: tr(label).into(),
+                detail: shortcut.to_owned().into(),
+                action: Action::Command {
+                    action,
+                    target: action.targets_pane().then_some(focused),
+                },
+            })
+            .collect::<Vec<_>>();
+        for (label, detail, action) in [
             (
                 i18n_key::WORKSPACE_ADD_SAVED_COMMAND,
                 "",
                 Action::AddCommand,
             ),
-            (i18n_key::WORKSPACE_COMMAND_HISTORY, "", Action::OpenHistory),
-            (i18n_key::SFTP_FILE_MANAGER_DIALOG, "", Action::Files),
             (
-                match self.panes.get(&self.window_focus(window)) {
+                i18n_key::WORKSPACE_COMMAND_HISTORY,
+                "",
+                Action::OpenHistory(focused),
+            ),
+            (
+                match self.panes.get(&focused) {
                     Some(Pane::Terminal(terminal)) => terminal.read(cx).sftp_follow().toggle_hint(),
                     _ => i18n_key::WORKSPACE_FOLLOW_TERMINAL_DIRECTORY_IN_SFTP,
                 },
                 "SFTP",
-                Action::SyncFiles,
+                Action::SyncFiles(focused),
             ),
-            (
-                i18n_key::CONNECTIONS_MANAGE_PORT_FORWARDS,
-                "",
-                Action::Forwards,
-            ),
-            (i18n_key::COMMON_SETTINGS_DIALOG, "Ctrl+,", Action::Settings),
-            (
-                i18n_key::SETTINGS_LOCK_RUSTTERM,
-                "Ctrl+Shift+L",
-                Action::Lock,
-            ),
-        ]
-        .into_iter()
-        .map(|(label, detail, action)| Item {
-            label: tr(label).into(),
-            detail: detail.to_owned().into(),
-            action,
-        })
-        .collect::<Vec<_>>();
+        ] {
+            items.push(Item {
+                label: tr(label).into(),
+                detail: detail.to_owned().into(),
+                action,
+            });
+        }
+        let closed = self.recent_tabs();
+        let limit = if query.is_empty() { 1 } else { closed.len() };
+        for (id, title) in closed.take(limit) {
+            items.push(Item {
+                label: tr(i18n_key::WORKSPACE_REOPEN_CLOSED_TAB).into(),
+                detail: title.into(),
+                action: Action::Command {
+                    action: MenuAction::ReopenClosedTab(id),
+                    target: None,
+                },
+            });
+        }
         let terminal_run = match self.panes.get(&self.window_focus(window)) {
             Some(Pane::Terminal(terminal)) => terminal.read(cx).history_run(),
             _ => None,
@@ -850,29 +712,29 @@ impl Workspace {
 
     fn palette_action_available(&self, action: &Action, window: &Window, cx: &App) -> bool {
         match action {
-            Action::Files
-            | Action::SyncFiles
-            | Action::Forwards
-            | Action::PasteSaved { .. }
-            | Action::OpenHistory => {
+            Action::Command { action, target } => {
+                target.is_none_or(|pane| pane == self.window_focus(window))
+                    && self.action_enabled(*action, window, cx)
+            }
+            Action::SyncFiles(_) | Action::PasteSaved { .. } | Action::OpenHistory(_) => {
                 let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window))
                 else {
                     return false;
                 };
                 let terminal = terminal.read(cx);
                 match action {
-                    Action::Files => {
-                        self.files.contains_key(&self.window_focus(window))
-                            || terminal.sftp_client().is_some()
+                    Action::SyncFiles(pane) => {
+                        *pane == self.window_focus(window)
+                            && terminal.sftp_follow().next_choice().is_ok()
                     }
-                    Action::SyncFiles => terminal.sftp_follow().next_choice().is_ok(),
-                    Action::Forwards => terminal.forwarding().is_some(),
                     Action::PasteSaved { run, .. } => {
                         !self.window_dock(window).overlay
                             && terminal.history_actions_allowed(cx)
                             && terminal.can_insert_history_command(*run)
                     }
-                    Action::OpenHistory => terminal.history_actions_allowed(cx),
+                    Action::OpenHistory(pane) => {
+                        *pane == self.window_focus(window) && terminal.history_actions_allowed(cx)
+                    }
                     _ => false,
                 }
             }
@@ -889,7 +751,12 @@ impl Workspace {
             return;
         }
         let items = self.palette_navigation_items(window, cx);
-        let Some(item) = items.get(self.ui_for(window).palette.selected) else {
+        let Some(item) = self
+            .ui_for(window)
+            .palette
+            .selected
+            .and_then(|index| items.get(index))
+        else {
             return;
         };
         self.run_palette_action(item.action.clone(), window, cx);
@@ -1005,12 +872,15 @@ impl Workspace {
             return;
         }
         match action {
-            Action::QuickOpen => {
+            Action::Command {
+                action: MenuAction::QuickOpen,
+                ..
+            } => {
                 self.ui_for(window)
                     .palette
                     .query
                     .update(cx, |input, cx| input.clear(cx));
-                self.toggle_palette(PaletteScope::Connections, window, cx);
+                self.menu_action(MenuAction::QuickOpen, window, cx);
                 return;
             }
             Action::AddCommand => {
@@ -1055,37 +925,12 @@ impl Workspace {
                     });
                 }
             }
-            Action::OpenHistory => self.open_session_tool(SessionTool::Commands, window, cx),
-            Action::NewTerminal => self.pane_event(&PaneEvent::NewTab, window, cx),
-            Action::Files => self.open_session_tool(SessionTool::Files, window, cx),
-            Action::SyncFiles => self.follow_terminal_directory(window, cx),
-            Action::Forwards => self.open_tunnels(window, cx),
-            Action::Lock => self.in_workspace_window(
-                self.primary.state.handle,
-                window,
-                cx,
-                Self::lock_workspace,
-            ),
-            Action::Settings => self.open_general_settings(window, cx),
+            Action::OpenHistory(_) => self.open_session_tool(SessionTool::Commands, window, cx),
+            Action::Command { action, .. } => self.menu_action(action, window, cx),
+            Action::SyncFiles(_) => self.follow_terminal_directory(window, cx),
             _ => {}
         }
         cx.notify();
-    }
-    pub(super) fn open_tunnels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lock_screen.locked || self.modal_in(window).is_some() {
-            return;
-        }
-        if self
-            .pane_profiles
-            .get(&self.window_focus(window))
-            .is_some_and(|profile| {
-                matches!(profile.connection, rustterm::config::Connection::Ssh(_))
-            })
-        {
-            self.open_ports(window, cx);
-        } else {
-            self.open_all_ports(window, cx);
-        }
     }
     pub(super) fn follow_terminal_directory(
         &mut self,
@@ -1119,6 +964,64 @@ impl Workspace {
         }
         cx.notify();
     }
+    fn palette_description(
+        &self,
+        scope: PaletteScope,
+        item: &Item,
+        index: usize,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let connection = scope != PaletteScope::Commands;
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when_some(self.quick_open_icon(scope, item), |row, icon| {
+                row.child(ui::icon(icon).size(px(14.)).flex_shrink_0())
+            })
+            .child(
+                div()
+                    .debug_selector(move || format!("palette-name-{index}"))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(item.label.clone()),
+            )
+            .child(
+                div()
+                    .when(connection, |detail| detail.flex_1().min_w_0())
+                    .when(!connection, |detail| detail.max_w(gpui::relative(0.65)))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(rgb(ui::colors().muted))
+                    .child(item.detail.clone()),
+            )
+            .when(
+                scope == PaletteScope::Connections && self.new_ssh_item(item),
+                |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .text_color(rgb(ui::colors().accent))
+                            .child(tr(i18n_key::WORKSPACE_QUICK_OPEN_NEW_SSH)),
+                    )
+                },
+            )
+            .when_some(item.history_record(), |row, record| {
+                row.child(
+                    self.history_buttons(record, selected, cx)
+                        .when(!selected, |buttons| {
+                            buttons
+                                .opacity(0.)
+                                .group_hover("palette-history-row", |style| style.opacity(1.))
+                        }),
+                )
+            })
+    }
+
     pub(super) fn render_palette(
         &mut self,
         window: &mut Window,
@@ -1203,27 +1106,31 @@ impl Workspace {
             let items = self.palette_items(window, cx);
             self.ui_for_mut(window).palette.display(&items, cx);
             let panel = &self.ui_for(window).palette;
-            let selected_hint = items.get(panel.selected).and_then(|item| {
-                if panel.query.read(cx).validation_message().is_some() {
-                    return None;
-                }
-                if let (PaletteScope::Connections, Action::Connect { index, id }) =
-                    (panel.scope, &item.action)
-                {
-                    let profile = self
-                        .config
-                        .profiles
-                        .get(*index)
-                        .filter(|profile| profile.id == *id)?;
-                    self.profile_open_action(profile, window, cx)
-                        .hint(&profile.connection)
-                } else if matches!(item.action, Action::Switch { .. }) {
-                    Some(tr(i18n_key::WORKSPACE_QUICK_OPEN_SWITCH_SESSION).to_owned())
-                } else {
-                    item.history_record()
-                        .map(|record| tr(record.hint()).to_owned())
-                }
-            });
+            let selected_hint =
+                panel
+                    .selected
+                    .and_then(|index| items.get(index))
+                    .and_then(|item| {
+                        if panel.query.read(cx).validation_message().is_some() {
+                            return None;
+                        }
+                        if let (PaletteScope::Connections, Action::Connect { index, id }) =
+                            (panel.scope, &item.action)
+                        {
+                            let profile = self
+                                .config
+                                .profiles
+                                .get(*index)
+                                .filter(|profile| profile.id == *id)?;
+                            self.profile_open_action(profile, window, cx)
+                                .hint(&profile.connection)
+                        } else if matches!(item.action, Action::Switch { .. }) {
+                            Some(tr(i18n_key::WORKSPACE_QUICK_OPEN_SWITCH_SESSION).to_owned())
+                        } else {
+                            item.history_record()
+                                .map(|record| tr(record.hint()).to_owned())
+                        }
+                    });
             let sessions_only = matches!(panel.scope, PaletteScope::Sessions(_));
             let empty_connections = panel.scope != PaletteScope::Commands && items.is_empty();
             let query = div()
@@ -1239,7 +1146,17 @@ impl Workspace {
                         .child(tr(i18n_key::WORKSPACE_OPEN_SESSIONS))
                 })
                 .child(div().flex_1().min_w_0().child(panel.query.clone()));
-            card = card.child(query).child(
+            card = card.child(query);
+            if panel.selected.is_none() && !items.is_empty() {
+                card = card.child(
+                    div()
+                        .px_3()
+                        .text_size(px(11.))
+                        .text_color(rgb(ui::colors().muted))
+                        .child(tr(i18n_key::WORKSPACE_PICK_AGAIN)),
+                );
+            }
+            card = card.child(
                 div()
                     .id("palette-results")
                     .max_h(px(420.))
@@ -1259,28 +1176,12 @@ impl Workspace {
                     ))
                     .children(items.iter().enumerate().map(|(index, item)| {
                         let rows = Rc::clone(&items);
-                        let selected = index == panel.selected;
+                        let selected = Some(index) == panel.selected;
                         let history = item.history_record();
-                        let description = div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .when(matches!(item.action, Action::Switch { .. }), |row| row.child(ui::icon(ui::Icon::Terminal).size(px(13.))))
-                            .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
-                            .child(
-                                div()
-                                    .max_w(gpui::relative(0.65))
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(ui::colors().muted))
-                                    .child(item.detail.clone()),
-                            )
-                            .when_some(history, |row, record| {
-                                row.child(self.history_buttons(record, selected, cx)
-                                    .when(!selected, |buttons| buttons.opacity(0.).group_hover("palette-history-row", |s| s.opacity(1.))))
-                            });
-                        div()
-                            .id(("palette-item", index))
+                        let section = quick_open::section(panel.scope, &items, index);
+                        let description = self.palette_description(panel.scope, item, index, selected, cx);
+                        let row = div()
+                            .id(item.element_id(index))
                             .tooltip(ui::hint(format!("{}\n{}", item.label, item.detail)))
                             .when(history.is_some(), |row| row.group("palette-history-row"))
                             .px_3()
@@ -1302,11 +1203,14 @@ impl Workspace {
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(item) = rows.get(index) {
-                                    this.ui_for_mut(window).palette.selected = index;
+                                    this.ui_for_mut(window).palette.selected = Some(index);
                                     this.run_palette_action(item.action.clone(), window, cx);
                                     cx.notify();
                                 }
-                            }))
+                            }));
+                        // Keep section labels inside their first result so the scroll
+                        // handle and keyboard selection use the same item indices.
+                        div().children(section).child(row)
                     }))
                     .map(|content| ui::scrollable(content, Some(panel.scroll.clone()))),
             );
@@ -1356,12 +1260,13 @@ impl Workspace {
                 {
                     let count = this.palette_navigation_items(window, cx).len().max(1);
                     let panel = &mut this.ui_for_mut(window).palette;
-                    panel.selected = if event.keystroke.key == "up" {
-                        (panel.selected + count - 1) % count
-                    } else {
-                        (panel.selected + 1) % count
+                    let next = match (event.keystroke.key.as_str(), panel.selected) {
+                        ("up", index) => (index.unwrap_or(0) + count - 1) % count,
+                        (_, Some(index)) => (index + 1) % count,
+                        (_, None) => 0,
                     };
-                    panel.scroll.scroll_to_item(panel.selected);
+                    panel.selected = Some(next);
+                    panel.scroll.scroll_to_item(next);
                     panel
                         .query
                         .update(cx, |input, cx| input.clear_validation_error(cx));
@@ -1380,6 +1285,62 @@ impl Workspace {
 mod shortcut_tests {
     use super::*;
     use gpui::{Keystroke, Modifiers};
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn terminal_tool_commands_do_not_follow_focus_to_another_session(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            ws.toggle_palette(PaletteScope::Commands, window, cx);
+            let history = ws
+                .palette_items(window, cx)
+                .iter()
+                .find(|item| item.label == tr(i18n_key::WORKSPACE_COMMAND_HISTORY))
+                .expect("history of the original terminal")
+                .action
+                .clone();
+            ws.close_palette(window, cx);
+            ws.open_profile(
+                rustterm::config::Profile::local("other", Default::default()),
+                None,
+                window,
+                cx,
+            );
+            ws.toggle_palette(PaletteScope::Commands, window, cx);
+            ws.run_palette_action(history, window, cx);
+            assert!(ws.ui_for(window).palette.is_open());
+            assert!(ws.window_dock(window).tool().is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn shared_actions_in_commands_use_the_invoking_windows_menu_rules(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(px(1500.), px(760.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            ws.toggle_palette(PaletteScope::Commands, window, cx);
+            let items = ws.palette_items(window, cx);
+            let has = |key| items.iter().any(|item| item.label == tr(key));
+            assert!(has(i18n_key::CONNECTIONS_MANAGE_PORT_FORWARDS));
+            assert!(!has(i18n_key::SFTP_FILE_MANAGER_DIALOG));
+            assert!(!has(i18n_key::WORKSPACE_ZOOM_CURRENT_PANE));
+            let split = items
+                .iter()
+                .find(|item| {
+                    item.label == tr(i18n_key::WORKSPACE_DUPLICATE_CONNECTION_TO_THE_RIGHT)
+                })
+                .unwrap();
+            assert_eq!(split.detail.as_ref(), "Ctrl+Shift+D");
+            ws.run_palette_action(split.action.clone(), window, cx);
+            assert!(ws.primary.selected().unwrap().layout.is_split());
+        });
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -1450,8 +1411,11 @@ mod shortcut_tests {
             assert!(panel.is_open());
             assert_eq!(panel.query.read(cx).value(), "desk");
             assert!(panel.query.read(cx).validation_message().is_some());
+            assert!(cx.active_window() == Some(handle));
         });
         drop(permit);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(!owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
@@ -1510,7 +1474,7 @@ mod shortcut_tests {
     }
 
     #[gpui::test]
-    fn blocked_window_keeps_quick_open_query_selection_and_focus_until_retry(
+    fn blocked_window_is_raised_and_keeps_quick_open_query_and_selection_until_retry(
         app: &mut gpui::TestAppContext,
     ) {
         use rustterm::config::{Profile, SshConfig};
@@ -1553,6 +1517,10 @@ mod shortcut_tests {
         cx.run_until_parked();
         let check = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
+                assert!(
+                    cx.active_window() == Some(target),
+                    "reveal the blocking dialog"
+                );
                 let ws = owner.read(cx);
                 let panel = &ws.ui_for(window).palette;
                 assert!(
@@ -1560,7 +1528,7 @@ mod shortcut_tests {
                     "blocked navigation must not dismiss the picker"
                 );
                 assert_eq!(panel.query.read(cx).value(), "build");
-                assert_eq!(panel.selected, 1);
+                assert_eq!(panel.selected, Some(1));
                 assert_eq!(
                     panel.query.read(cx).validation_message().unwrap().render(),
                     tr(i18n_key::WORKSPACE_FINISH_WINDOW_DIALOG)
@@ -1573,13 +1541,25 @@ mod shortcut_tests {
         check(cx);
         let permit = owner.update_in(&mut other, |ws, window, cx| {
             assert!(ws.ui_for(window).palette.is_open());
+            assert!(
+                ws.ui_for(window)
+                    .palette
+                    .query
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            );
             ws.close_palette(window, cx);
             ws.host_state(window).prompts.acquire().unwrap()
         });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         check(cx);
         drop(permit);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(!owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
@@ -1674,10 +1654,10 @@ mod shortcut_tests {
                 2,
                 "different destinations must not fold into one group"
             );
-            let all = ws.session_items(None, "previous.example.org", cx);
+            let all = ws.session_items(None, "previous.example.org", window, cx);
             assert_eq!(all.len(), 1);
             assert!(matches!(all[0].action, Action::Switch { pane, .. } if pane == old));
-            let saved = ws.session_items(Some(profile.id), "", cx);
+            let saved = ws.session_items(Some(profile.id), "", window, cx);
             assert_eq!(saved.len(), 1);
             assert!(matches!(saved[0].action, Action::Switch { pane, .. } if pane == current));
             ws.choose_open_session(profile.id, window, cx);
@@ -1708,11 +1688,99 @@ mod shortcut_tests {
             for term in ["编译", "Test", "/srv/build"] {
                 assert!(tooltip.contains(term));
             }
-            let items = ws.session_items(None, "test 编译 /srv/build", cx);
+            let items = ws.session_items(None, "test 编译 /srv/build", window, cx);
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].label.as_ref(), "编译");
             assert!(items[0].detail.contains("/srv/build"));
             assert!(matches!(items[0].action,Action::Switch{pane,..} if pane==slot.id));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn quick_open_does_not_turn_a_vanished_session_into_a_new_login(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, ssh, [session]) = crate::app::test_ssh::with_output(dir.path(), "Ready");
+        let profile = rustterm::config::Profile::ssh("build", ssh);
+        let id = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.profiles = vec![profile.clone()];
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(profile, Ok(session), slot, window, cx);
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+            slot.id
+        });
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(matches!(
+                ws.palette_navigation_items(window, cx)[0].action,
+                Action::Switch { .. }
+            ));
+            ws.remove_hosted_panes(&[id], window, cx);
+        });
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.primary.ui.palette.is_open());
+            ws.run_palette_selection(window, cx);
+            assert!(ws.primary.ui.palette.is_open());
+            assert!(ws.modal_in(window).is_none());
+            assert_eq!(ws.panes.len(), 1);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn quick_open_prefers_the_live_ssh_group_and_keeps_new_session_explicit(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, ssh, sessions) = crate::app::test_ssh::sessions(dir.path());
+        let org = Group::new("Engineering");
+        let mut project = Group::new("项目");
+        project.parent = Some(org.id);
+        let mut profile = rustterm::config::Profile::ssh("build", ssh);
+        profile.group = Some(project.id);
+        let first = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.groups = vec![org, project];
+            ws.config.profiles = vec![profile.clone()];
+            let panes = sessions.map(|session| {
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile.clone(), Ok(session), slot, window, cx);
+                slot.id
+            });
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+            for query in ["", "build", "engineering 项目 build"] {
+                ws.ui_for(window)
+                    .palette
+                    .query
+                    .update(cx, |input, cx| input.set_value(query, cx));
+                let items = ws.palette_items(window, cx);
+                assert_eq!(items.len(), 3, "open and saved results for {query}");
+                assert!(matches!(items[0].action, Action::Switch { .. }));
+                assert!(matches!(items[1].action, Action::Switch { .. }));
+                assert!(matches!(items[2].action, Action::Connect { id, .. } if id == profile.id));
+            }
+            panes[0]
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("quick-open-sessions").is_some());
+        assert!(cx.debug_bounds("quick-open-saved").is_some());
+        cx.simulate_resize(gpui::size(px(440.), px(590.)));
+        cx.run_until_parked();
+        let name = cx.debug_bounds("palette-name-2").unwrap();
+        assert!(
+            name.size.width >= px(64.),
+            "leave room for the SSH name beside its action and group path: {name:?}"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.focused(), first);
+            assert_eq!(ws.panes.len(), 3);
+            assert!(!ws.primary.ui.palette.is_open());
         });
     }
 
@@ -1789,7 +1857,20 @@ mod shortcut_tests {
                     .update(cx, |input, cx| input.set_value(query, cx));
                 let items = ws.palette_items(window, cx);
                 if query == "example" {
-                    assert!(matches!(items[0].action, Action::Connect { .. }));
+                    assert_eq!(
+                        items
+                            .iter()
+                            .filter(|i| matches!(i.action, Action::Connect { .. }))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        items
+                            .iter()
+                            .filter(|i| matches!(i.action, Action::Switch { .. }))
+                            .count(),
+                        2
+                    );
                 } else {
                     assert!(
                         matches!(items[0].action, Action::Switch { pane, .. } if pane == second),
@@ -1814,7 +1895,7 @@ mod shortcut_tests {
                 .palette
                 .query
                 .update(cx, |input, cx| input.set_value("example:2", cx));
-            let matches = ws.session_items(None, "ssh deploy example:2", cx);
+            let matches = ws.session_items(None, "ssh deploy example:2", window, cx);
             assert_eq!(matches.len(), 1);
             assert!(matches[0].detail.contains("deploy@[2001:db8::8]"));
             let items = ws.palette_items(window, cx);

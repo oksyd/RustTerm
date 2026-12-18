@@ -25,12 +25,18 @@ enum Kind {
     Progress,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeedbackAction {
+    RetryCopy,
+    ShareFolder,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Item {
     source: Source,
     kind: Kind,
     text: String,
-    retry_copy: bool,
+    action: Option<FeedbackAction>,
 }
 
 impl Item {
@@ -39,7 +45,7 @@ impl Item {
             source,
             kind,
             text,
-            retry_copy: false,
+            action: None,
         }
     }
 
@@ -79,15 +85,26 @@ impl RdpView {
             self.clipboard.feedback_text()?,
         );
         // Only repeat a read. A paste or upload may already have taken effect.
-        item.retry_copy = matches!(
-            feedback,
-            Feedback::RemoteEmpty
+        if self.config.clipboard && self.input_enabled() {
+            item.action = match feedback {
+                Feedback::RemoteEmpty
                 | Feedback::Rejected(rustterm::rdp::RdpError::ClipboardUnavailable)
-        ) && matches!(
-            self.clipboard.operation,
-            Some(Operation::Receive(ContentKind::Text | ContentKind::Unknown))
-        ) && self.config.clipboard
-            && self.input_enabled();
+                    if matches!(
+                        self.clipboard.operation,
+                        Some(Operation::Receive(ContentKind::Text | ContentKind::Unknown))
+                    ) =>
+                {
+                    Some(FeedbackAction::RetryCopy)
+                }
+                Feedback::NoFileRead
+                    if self.clipboard.files_ready() && self.can_share_session_folder() =>
+                {
+                    item.text = tr(i18n_key::RDP_CLIPBOARD_NOT_READ_YET).to_owned();
+                    Some(FeedbackAction::ShareFolder)
+                }
+                _ => None,
+            };
+        }
         (self.feedback.hidden_progress.as_ref() != Some(&item)).then_some(item)
     }
 
@@ -205,26 +222,37 @@ impl RdpView {
         if item.kind == Kind::Error {
             row = row.child(ui::copy_error_button(item.text.clone()));
         }
-        if item.retry_copy {
+        if let Some(action) = item.action {
             let expected = item.clone();
-            row = row.child(
-                ui::icon_button(
+            let button = match action {
+                FeedbackAction::RetryCopy => ui::icon_button(
                     ("rdp-retry", self.index),
                     Icon::Refresh,
                     i18n_key::COMMON_RETRY,
                 )
                 .debug_selector(|| "rdp-retry".into())
-                .size(px(22.))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if window.is_window_active()
-                        && this.active_item().as_ref() == Some(&expected)
-                        && !this.window_state.prompts.is_busy()
-                    {
-                        this.focus.focus(window);
-                        this.copy_clipboard(cx);
+                .size(px(22.)),
+                FeedbackAction::ShareFolder => ui::text_button(
+                    ("rdp-share-instead", self.index),
+                    i18n_key::RDP_CLIPBOARD_SHARE_INSTEAD,
+                    ui::ButtonStyle::Neutral,
+                )
+                .debug_selector(|| "rdp-share-instead".into())
+                .h(px(22.))
+                .py_0()
+                .px_1()
+                .text_size(px(11.))
+                .tooltip(ui::hint(tr(i18n_key::RDP_SHARE_SESSION_FOLDER))),
+            };
+            row = row.child(button.on_click(cx.listener(move |this, _, window, cx| {
+                if window.is_window_active() && this.active_item().as_ref() == Some(&expected) {
+                    this.focus.focus(window);
+                    match action {
+                        FeedbackAction::RetryCopy => this.copy_clipboard(cx),
+                        FeedbackAction::ShareFolder => this.choose_session_folder(window, cx),
                     }
-                })),
-            );
+                }
+            })));
         }
         if matches!(item.source, Source::Clipboard(_)) || item.kind != Kind::Progress {
             row = row.child(
@@ -349,7 +377,17 @@ mod tests {
         desktop.update_in(cx, |view, window, cx| {
             assert_ne!(view.clipboard.feedback_text().unwrap(), waiting);
             assert!(view.transfer_activity().is_none());
+            view.update_shared_folders(true, Vec::new(), cx);
+            let share_ready = |view: &RdpView| {
+                view.active_item()
+                    .is_some_and(|item| item.action == Some(super::FeedbackAction::ShareFolder))
+            };
+            assert!(share_ready(view));
+            view.update_shared_folders(false, Vec::new(), cx);
+            assert!(!share_ready(view));
+            view.update_shared_folders(true, Vec::new(), cx);
             view.handle_event(transfer(revision, RdpFileStage::Reading, 0), window, cx);
+            assert!(!share_ready(view));
             assert!(view.clipboard.feedback_text().is_none());
             assert!(view.transfer_activity().unwrap().metric.is_none());
         });
@@ -385,6 +423,59 @@ mod tests {
                 assert!(view.clipboard.files_ready());
             });
         }
+    }
+
+    #[gpui::test]
+    fn unanswered_file_paste_offers_an_explicit_read_only_picker_only_when_supported(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (desktop, cx, _session) = test_support::connected_desktop(app);
+        let revision = desktop.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            window.toggle_fullscreen();
+            view.fullscreen = true;
+            offer_files(view, window, cx, true, RdpClipboardEvent::PasteSent)
+        });
+        cx.run_until_parked();
+        for wait in [600, 3100] {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(wait));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("rdp-share-instead").is_none());
+        }
+        desktop.update_in(cx, |view, window, cx| {
+            assert!(matches!(
+                view.clipboard.feedback,
+                Some(clipboard::Feedback::NoFileRead)
+            ));
+            view.handle_event(
+                RdpEvent::SharedFolders {
+                    enabled: true,
+                    folders: Vec::new(),
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let share = cx
+            .debug_bounds("rdp-share-instead")
+            .expect("share folder in the unanswered paste hint");
+        assert!(cx.debug_bounds("picker-cancel").is_none());
+        cx.simulate_click(share.center(), Default::default());
+        cx.run_until_parked();
+        let cancel = cx
+            .debug_bounds("picker-cancel")
+            .expect("local read-only folder picker");
+        cx.simulate_click(cancel.center(), Default::default());
+        cx.run_until_parked();
+        desktop.read_with(cx, |view, _| {
+            assert!(!view.window_state.prompts.is_busy());
+            assert!(view.clipboard.files_ready());
+            assert_eq!(view.clipboard.revision(), revision);
+            assert!(view.transfer_activity().is_none());
+            assert!(view.config.shared_folders.is_empty());
+        });
     }
 
     #[gpui::test]

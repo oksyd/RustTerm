@@ -1,12 +1,14 @@
 use super::ExportError;
 use rustrdp::{ClipboardFile, MAX_CLIPBOARD_FILE_CHUNK};
 use std::{io::SeekFrom, sync::Arc};
+use tokio::sync::watch;
 
 type ReadRange = dyn Fn(u32, u64, u32) -> Result<Vec<u8>, ExportError> + Send + Sync;
 
 pub(super) struct VirtualFiles {
     pub(super) files: Arc<[ClipboardFile]>,
     read: Arc<ReadRange>,
+    readers: watch::Sender<usize>,
 }
 
 impl VirtualFiles {
@@ -17,7 +19,12 @@ impl VirtualFiles {
         Self {
             files,
             read: Arc::new(read),
+            readers: watch::Sender::new(0),
         }
+    }
+
+    pub(super) fn active_readers(&self) -> watch::Receiver<usize> {
+        self.readers.subscribe()
     }
 
     pub(super) fn stream(&self, index: u32) -> Option<FileStream> {
@@ -28,7 +35,44 @@ impl VirtualFiles {
             name: Arc::from(file.name.as_str()),
             position: 0,
             read: self.read.clone(),
+            activity: Reader::new(self.readers.clone()),
         })
+    }
+}
+
+// Explorer may open or clone a stream just to query its size. Only a read
+// starts a transfer. Keep it active between chunks until EOF, error or release.
+struct Reader {
+    count: watch::Sender<usize>,
+    active: bool,
+}
+
+impl Reader {
+    fn new(count: watch::Sender<usize>) -> Self {
+        Self {
+            count,
+            active: false,
+        }
+    }
+
+    fn set(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.count
+                .send_modify(|n| if active { *n += 1 } else { *n -= 1 });
+        }
+    }
+}
+
+impl Clone for Reader {
+    fn clone(&self) -> Self {
+        Self::new(self.count.clone())
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.set(false);
     }
 }
 
@@ -39,6 +83,7 @@ pub(super) struct FileStream {
     pub(super) name: Arc<str>,
     position: u64,
     read: Arc<ReadRange>,
+    activity: Reader,
 }
 
 impl FileStream {
@@ -48,14 +93,25 @@ impl FileStream {
             SeekFrom::Current(delta) => self.position.checked_add_signed(delta)?,
             SeekFrom::End(delta) => self.size.checked_add_signed(delta)?,
         };
+        if self.position >= self.size {
+            self.activity.set(false);
+        }
         Some(self.position)
     }
 
-    pub(super) fn read(
-        &mut self,
-        count: u32,
-        mut copy: impl FnMut(&[u8]),
-    ) -> Result<u32, ExportError> {
+    pub(super) fn read(&mut self, count: u32, copy: impl FnMut(&[u8])) -> Result<u32, ExportError> {
+        if count == 0 || self.position >= self.size {
+            return Ok(0);
+        }
+        self.activity.set(true);
+        let result = self.read_chunks(count, copy);
+        if result.is_err() || self.position >= self.size {
+            self.activity.set(false);
+        }
+        result
+    }
+
+    fn read_chunks(&mut self, count: u32, mut copy: impl FnMut(&[u8])) -> Result<u32, ExportError> {
         let mut read = 0;
         while read < count && self.position < self.size {
             let length = (self.size - self.position)
@@ -77,6 +133,40 @@ impl FileStream {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn only_streams_that_started_reading_and_still_need_data_protect_the_paste() {
+        let offer = VirtualFiles::new(
+            Arc::from([ClipboardFile {
+                name: "report".into(),
+                size: 4,
+                directory: false,
+            }]),
+            |_, position, length| {
+                if position == 2 {
+                    return Err(ExportError::Changed);
+                }
+                Ok(vec![0; length as usize])
+            },
+        );
+        let active = offer.active_readers();
+        let mut first = offer.stream(0).unwrap();
+        assert_eq!(*active.borrow(), 0);
+        first.read(1, |_| {}).unwrap();
+        let mut second = first.clone();
+        assert_eq!(*active.borrow(), 1);
+        second.read(1, |_| {}).unwrap();
+        assert_eq!(*active.borrow(), 2);
+        assert!(second.read(1, |_| {}).is_err());
+        assert_eq!(*active.borrow(), 1);
+        first.read(3, |_| {}).unwrap();
+        assert_eq!(*active.borrow(), 0);
+        first.seek(SeekFrom::Start(0)).unwrap();
+        first.read(1, |_| {}).unwrap();
+        assert_eq!(*active.borrow(), 1);
+        drop(first);
+        assert_eq!(*active.borrow(), 0);
+    }
 
     #[test]
     fn file_selection_and_seeks_are_lazy_and_cloned_streams_have_separate_offsets() {

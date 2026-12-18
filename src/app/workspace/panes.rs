@@ -424,6 +424,16 @@ impl Workspace {
             return;
         }
         let action = self.profile_open_action(&profile, window, cx);
+        self.apply_profile_open(profile, action, window, cx);
+    }
+
+    pub(super) fn apply_profile_open(
+        &mut self,
+        profile: Profile,
+        action: ProfileOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let result = match action {
             ProfileOpen::Focus(id) | ProfileOpen::Reconnect(id) => {
                 self.switch_session(id, window, cx)
@@ -437,7 +447,7 @@ impl Workspace {
             }
         };
         if !self.finish_navigation(result, window, cx) {
-            return;
+            return false;
         }
         if window.window_handle() == self.primary.state.handle {
             self.sidebar_overlay_requested = false;
@@ -465,6 +475,7 @@ impl Workspace {
                 self.connect_profile(profile, None, window, cx);
             }
         }
+        true
     }
 
     pub(super) fn connect_profile(
@@ -491,40 +502,9 @@ impl Workspace {
             {
                 return;
             }
-            let same_kind = matches!(
-                (&profile.connection, self.panes.get(&target)),
-                (
-                    Connection::Local(_) | Connection::Ssh(_) | Connection::Telnet(_),
-                    Some(Pane::Terminal(_))
-                ) | (Connection::Redis(_), Some(Pane::Redis(_)))
-                    | (Connection::Pve(_), Some(Pane::Pve(_)))
-                    | (Connection::Elasticsearch(_), Some(Pane::Elasticsearch(_)))
-                    | (Connection::Rdp(_), Some(Pane::Rdp(_)))
-                    | (
-                        Connection::Mysql(_)
-                            | Connection::Postgres(_)
-                            | Connection::ClickHouse(_)
-                            | Connection::Sqlite(_),
-                        Some(Pane::Database(_))
-                    )
-            );
-            if same_kind && !self.can_split_target(target, axis, cx) {
-                self.notices.report(
-                    NoticeSource::Session(target),
-                    i18n_key::REDIS_THIS_PANE_IS_TOO_SMALL_TO_SPLIT_ENLARGE_THE_WINDOW.into(),
-                );
-                cx.notify();
-                return;
-            }
-            let (tabs, active) = self.window_tabs(window.window_handle().window_id());
-            if tabs
-                .get(active)
-                .is_some_and(|tab| tab.layout.pane_ids().count() >= PaneNode::MAX_PANES)
-            {
-                self.notices.report(
-                    NoticeSource::Session(target),
-                    i18n_key::WORKSPACE_A_TAB_CAN_CONTAIN_UP_TO_16_PANES_OPEN_A.into(),
-                );
+            if let Some(reason) = self.profile_split_disabled(&profile, axis, window, cx) {
+                self.notices
+                    .report(NoticeSource::Session(target), reason.into());
                 cx.notify();
                 return;
             }
@@ -563,6 +543,23 @@ impl Workspace {
             Placement::Existing => self.finish_reconnect(slot.id, profile, refocus, window, cx),
             Placement::New(split) => self.place_pane(slot.id, profile, split, window, cx),
         }
+    }
+
+    fn split_ssh_directory(&self, slot: PaneSlot, profile: &Profile, cx: &App) -> Option<String> {
+        let Placement::New(Some((source, _))) = slot.placement else {
+            return None;
+        };
+        let opened = self.pane_profiles.current(&source)?;
+        if profile.id != opened.id || !same_ssh_target(&opened.connection, &profile.connection) {
+            return None;
+        }
+        let Pane::Terminal(view) = self.panes.get(&source)? else {
+            return None;
+        };
+        let view = view.read(cx);
+        // A split created from archived output never borrows another run's path.
+        view.resource_session()?;
+        view.live_ssh_directory()
     }
 
     pub(super) fn add_session(
@@ -630,9 +627,9 @@ impl Workspace {
                         pane.reset_search(cx);
                     }
                     pane.reconnect(session, cx);
-                    pane.offer_restore_directory(directory, cx);
                     pane.set_title(title, cx);
                     pane.set_profile(&profile, cx);
+                    pane.offer_restore_directory(directory, cx);
                 });
                 self.finish_reconnect(id, profile, refocus, window, cx);
                 return;
@@ -642,6 +639,7 @@ impl Workspace {
             session
         };
         let refocus = self.reconnect_focus(id, window, cx);
+        let directory = self.split_ssh_directory(slot, &profile, cx);
         let entity = cx.new(|cx| {
             let mut pane = TerminalView::new(
                 id,
@@ -653,6 +651,9 @@ impl Workspace {
                 cx,
             );
             pane.set_profile(&profile, cx);
+            if directory.is_some() {
+                pane.offer_restore_directory(directory, cx);
+            }
             pane
         });
         self.install_pane(id, Pane::Terminal(entity), cx);
@@ -960,6 +961,7 @@ impl Workspace {
         } else {
             self.primary.ui.area
         };
+        let area = self.split_area(secondary.unwrap_or(&self.primary), area);
         let layout = self.fitted_layout(&tabs[tab], area, cx);
         let extent = layout.pane_size(target, area).ok_or(CLOSED)?;
         let ratio = if area == (0., 0.) {
@@ -1074,6 +1076,18 @@ impl Workspace {
         if (self.closing || self.lock_screen.locked) && !matches!(event, PaneEvent::Activity) {
             return;
         }
+        use crate::app::pane::PaneCommand;
+        let layout = match event {
+            PaneEvent::Split(axis) => Some(PaneCommand::Split(*axis)),
+            PaneEvent::NextPane => Some(PaneCommand::NextPane),
+            PaneEvent::Zoom => Some(PaneCommand::Zoom),
+            _ => None,
+        };
+        if let Some(command) = layout
+            && !self.action_enabled(super::menus::MenuAction::Session(command), window, cx)
+        {
+            return;
+        }
         match event {
             PaneEvent::CommandFinished(notice) => {
                 if matches!(self.panes.get(&notice.pane), Some(Pane::Terminal(_))) {
@@ -1141,6 +1155,16 @@ impl Workspace {
             PaneEvent::Tool(tool) => self.toggle_tool(*tool, window, cx),
             PaneEvent::StopReconnect(id) => self.stop_pane_retry(*id, cx),
             PaneEvent::DismissReconnect(id) => self.dismiss_pane_retry(*id, cx),
+            PaneEvent::ReviewConnection(id) => self.review_connection(*id, window, cx),
+            PaneEvent::DisconnectTerminal(id) => {
+                if let Some(Pane::Terminal(view)) = self.panes.get(id) {
+                    let mut warnings = Vec::new();
+                    if let Some(files) = self.files.get(id) {
+                        files.read(cx).append_close_warnings(&mut warnings);
+                    }
+                    view.update(cx, |view, cx| view.request_disconnect(warnings, window, cx));
+                }
+            }
             PaneEvent::Reconnect(id) => {
                 // Ignore stale button events after the tab moved or a new attempt started.
                 if self.pane_window(*id) != Some(window.window_handle())
@@ -1153,7 +1177,8 @@ impl Workspace {
                 {
                     return;
                 }
-                if self.reconnect_container(*id, cx) || self.reject_changed_target(*id, cx) {
+                if self.reconnect_container(*id, cx) || self.review_changed_target(*id, window, cx)
+                {
                     return;
                 }
                 self.reset_reconnect(*id);
@@ -1166,7 +1191,7 @@ impl Workspace {
                 {
                     return;
                 }
-                if self.reject_changed_target(*index, cx) {
+                if self.review_changed_target(*index, window, cx) {
                     return;
                 }
                 let retry = Reconnect::PlainShell {
@@ -1939,6 +1964,62 @@ mod tests {
             cx.update(|window, _| list.is_focused(window)),
             "clicking the file list must leave path editing"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn splitting_ssh_offers_the_source_directory_without_running_a_command(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, config, [first, second]) = crate::app::test_ssh::with_session_outputs(
+            dir.path(),
+            [("/srv/build", "Ready"), ("/home/test", "Ready")],
+            |_| {},
+        );
+        let source = first.current_directory().unwrap();
+        let destination = second.current_directory().unwrap();
+        assert_ne!(source, destination);
+        let profile = Profile::ssh("Build", config);
+        cx.simulate_resize(gpui::size(gpui::px(1520.), gpui::px(780.)));
+        let id = ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(profile.clone(), Ok(first), slot, window, cx);
+            let slot = ws.reserve_pane(None, Some((slot.id, Axis::Horizontal)));
+            let mut other = profile.clone();
+            other.id = rustterm::config::Uuid::new_v4();
+            assert!(ws.split_ssh_directory(slot, &other, cx).is_none());
+            other.id = profile.id;
+            let Connection::Ssh(config) = &mut other.connection else {
+                panic!("expected SSH")
+            };
+            config.username = "another-user".into();
+            assert!(ws.split_ssh_directory(slot, &other, cx).is_none());
+            ws.add_session(profile, Ok(second), slot, window, cx);
+            slot.id
+        });
+        cx.run_until_parked();
+        assert!(!cx.cx.has_pending_prompt());
+        let action = cx
+            .debug_bounds("ssh-restore-directory")
+            .expect("split should offer the source directory");
+        cx.simulate_click(action.center(), Default::default());
+        cx.run_until_parked();
+        let (_, detail) = cx.cx.pending_prompt().unwrap();
+        assert!(detail.contains(&source));
+        cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
+        cx.run_until_parked();
+        // GPUI retains debug bounds across frames. Try the former hit target.
+        cx.simulate_click(action.center(), Default::default());
+        cx.run_until_parked();
+        assert!(!cx.cx.has_pending_prompt());
+        cx.read(|cx| {
+            let Pane::Terminal(view) = &ws.read(cx).panes[&id] else {
+                panic!("terminal")
+            };
+            assert_eq!(view.read(cx).live_ssh_directory(), Some(destination));
+        });
     }
 
     #[cfg(target_os = "linux")]

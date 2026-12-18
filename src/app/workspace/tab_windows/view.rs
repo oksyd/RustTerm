@@ -243,10 +243,8 @@ impl Workspace {
             window.set_window_title(&title);
             *last_title = title;
         }
-        if !window.is_window_active() || immersive {
-            if !window.is_window_active() {
-                self.host_mut(window).history.cancel();
-            }
+        if !window.is_window_active() {
+            self.host_mut(window).history.cancel();
             self.dismiss_menu(window, cx);
         }
         let toolbar = (!immersive).then(|| self.detached_titlebar(window, cx));

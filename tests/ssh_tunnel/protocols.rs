@@ -1,8 +1,9 @@
 use super::*;
 use rustterm::{
     config::{DatabaseConfig, RdpConfig, SqlConfig},
+    connection_progress::{Progress, Step},
     database::{DatabaseClient, DatabaseError},
-    rdp::{RdpClient, RdpError, RdpEvent},
+    rdp::{ConnectionStage, RdpClient, RdpError, RdpEvent},
     session::{Command, Session, SessionState, TelnetOptions},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -97,14 +98,18 @@ async fn telnet_routes_session_and_probe_without_local_dns_or_a_remote_shell() {
             sentinel_secret: None,
             ssh: Some(ssh(&fixture, directory.path())),
         };
-        let outcome = rustterm::connection_probe::test(
-            request,
-            trust,
-            certificates,
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let (attempt, path) = Progress::channel();
+        let outcome = attempt
+            .track(rustterm::connection_probe::test(
+                request,
+                trust,
+                certificates,
+                tokio_util::sync::CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+        assert!(path.borrow().completed.contains(&Step::SshAuthentication));
+        assert!(path.borrow().ready);
         assert_eq!(
             outcome.kind,
             rustterm::connection_probe::ProbeKind::TelnetReachable
@@ -126,18 +131,22 @@ async fn rdp_waits_for_ssh_trust_and_reports_the_tunneled_servers_negotiation_er
             &directory.path().join("hosts.toml"),
             SshAuth::Password("ssh-secret".into()),
         );
-        let mut handle = RdpClient::connect_with_ssh(
-            RdpConfig {
-                host: "rdp.internal.invalid".into(),
-                username: "user".into(),
-                ssh_profile: Some(Uuid::new_v4()),
-                ..Default::default()
-            },
-            Secret::new("rdp-secret".into()),
-            None,
-            Some(ssh),
-        )
-        .unwrap();
+        let (attempt, path) = Progress::channel();
+        let mut handle = attempt
+            .enter(|| {
+                RdpClient::connect_with_ssh(
+                    RdpConfig {
+                        host: "rdp.internal.invalid".into(),
+                        username: "user".into(),
+                        ssh_profile: Some(Uuid::new_v4()),
+                        ..Default::default()
+                    },
+                    Secret::new("rdp-secret".into()),
+                    None,
+                    Some(ssh),
+                )
+            })
+            .unwrap();
         let challenge = loop {
             if let RdpEvent::SshHostKey(challenge) = handle.events.recv().await.unwrap() {
                 break challenge;
@@ -165,6 +174,13 @@ async fn rdp_waits_for_ssh_trust_and_reports_the_tunneled_servers_negotiation_er
             [("rdp.internal.invalid".into(), 3389)]
         );
         assert_eq!(fixture.events.shell_channels.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            path.borrow().current,
+            Some(Step::Rdp(ConnectionStage::Negotiation))
+        );
+        assert!(path.borrow().completed.contains(&Step::SshAuthentication));
+        assert!(path.borrow().completed.contains(&Step::Destination));
+        assert!(!path.borrow().ready);
         handle.close();
     })
     .await
@@ -218,19 +234,23 @@ async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_creds
                 }
             }
         });
-        let mut handle = RdpClient::connect_with_ssh(
-            RdpConfig {
-                host: "desktop.internal.invalid".into(),
-                port: desktop_port,
-                username: "operator".into(),
-                ssh_profile: Some(Uuid::new_v4()),
-                ..Default::default()
-            },
-            Secret::new("secret".into()),
-            None,
-            Some(ssh(&fixture, directory.path())),
-        )
-        .unwrap();
+        let (attempt, path) = Progress::channel();
+        let mut handle = attempt
+            .enter(|| {
+                RdpClient::connect_with_ssh(
+                    RdpConfig {
+                        host: "desktop.internal.invalid".into(),
+                        port: desktop_port,
+                        username: "operator".into(),
+                        ssh_profile: Some(Uuid::new_v4()),
+                        ..Default::default()
+                    },
+                    Secret::new("secret".into()),
+                    None,
+                    Some(ssh(&fixture, directory.path())),
+                )
+            })
+            .unwrap();
         let mut challenged = false;
         let mut accepted = false;
         loop {
@@ -267,6 +287,23 @@ async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_creds
             }
         }
         assert!(challenged && accepted);
+        assert_eq!(
+            path.borrow().current,
+            Some(Step::Rdp(ConnectionStage::Authentication))
+        );
+        assert_eq!(
+            path.borrow()
+                .completed
+                .iter()
+                .filter(|step| **step == Step::Destination)
+                .count(),
+            1
+        );
+        assert!(
+            path.borrow()
+                .completed
+                .contains(&Step::Rdp(ConnectionStage::Tls))
+        );
         server.await.unwrap();
         assert_eq!(
             *fixture.events.destinations.lock().unwrap(),
@@ -342,15 +379,19 @@ async fn remote_protocols_never_fall_back_to_direct_when_the_gateway_rejects_for
                 DatabaseConfig::Postgres(config)
             };
             let (trust, _) = mpsc::channel(1);
+            let (attempt, path) = Progress::channel();
             assert!(
-                DatabaseClient::connect(
-                    config,
-                    Secret::new("secret".into()),
-                    Some((ssh(&fixture, directory.path()), trust))
-                )
-                .await
-                .is_err()
+                attempt
+                    .track(DatabaseClient::connect(
+                        config,
+                        Secret::new("secret".into()),
+                        Some((ssh(&fixture, directory.path()), trust))
+                    ))
+                    .await
+                    .is_err()
             );
+            assert_eq!(path.borrow().current, Some(Step::Destination));
+            assert!(path.borrow().completed.contains(&Step::SshAuthentication));
         }
         assert_eq!(fixture.events.destinations.lock().unwrap().len(), 4);
         assert!(

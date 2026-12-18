@@ -216,20 +216,24 @@ impl PveView {
                 cx,
             )
         });
-        let connect = cx.background_executor().spawn(async move {
-            if let Some(authentication) = launch.authentication {
-                PveClient::connect_with_prompts(
-                    launch.config,
-                    launch.secret,
-                    ssh,
-                    authentication,
-                    certificates,
-                )
-                .await
-            } else {
-                PveClient::connect(launch.config, launch.secret, ssh).await
-            }
-        });
+        let connect =
+            cx.background_executor()
+                .spawn(rustterm::connection_progress::Progress::connecting(
+                    async move {
+                        if let Some(authentication) = launch.authentication {
+                            PveClient::connect_with_prompts(
+                                launch.config,
+                                launch.secret,
+                                ssh,
+                                authentication,
+                                certificates,
+                            )
+                            .await
+                        } else {
+                            PveClient::connect(launch.config, launch.secret, ssh).await
+                        }
+                    },
+                ));
         view.loading = Some(cx.spawn(async move |this, cx| {
             let result = connect.await;
             let _ = this.update(cx, |this, cx| {
@@ -253,6 +257,10 @@ impl PveView {
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
+    pub(in crate::app) fn connection_failed(&self) -> bool {
+        !self.is_running() && self.error.is_some()
+    }
+
     pub(in crate::app) fn is_connecting(&self) -> bool {
         self.loading.is_some() && self.client.is_none() && self.trust.is_none()
     }

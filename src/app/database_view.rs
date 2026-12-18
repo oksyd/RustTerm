@@ -16,7 +16,6 @@ mod values;
 
 use super::{
     interaction::WindowState,
-    layout::Axis,
     pane::PaneEvent,
     text_input::{InputEvent, TextInput},
     ui,
@@ -282,6 +281,10 @@ impl DatabaseView {
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
+    pub(in crate::app) fn connection_failed(&self) -> bool {
+        matches!(self.state, State::Failed)
+    }
+
     pub(in crate::app) fn is_connecting(&self) -> bool {
         matches!(self.state, State::Connecting)
     }
@@ -401,26 +404,14 @@ impl DatabaseView {
         }
     }
 
-    pub fn minimum_size(&self) -> (f32, f32) {
-        (360., 350.)
-    }
+    pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (360., 350.);
+
     pub fn set_layout_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
         if self.viewport_size != size {
             self.viewport_size = size;
             self.update_editor_height(cx);
             self.resize_drag = None;
             cx.notify();
-        }
-    }
-    pub fn can_split(&self, axis: Axis) -> bool {
-        let minimum = self.minimum_size();
-        match axis {
-            Axis::Horizontal => {
-                self.viewport_size.0 >= minimum.0 * 2. + 6. && self.viewport_size.1 >= minimum.1
-            }
-            Axis::Vertical => {
-                self.viewport_size.1 >= minimum.1 * 2. + 6. && self.viewport_size.0 >= minimum.0
-            }
         }
     }
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -1015,15 +1006,12 @@ impl DatabaseView {
             }
         }
         if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform {
-            match key {
-                "t" => cx.emit(PaneEvent::NewTab),
-                "w" => cx.emit(PaneEvent::Close(self.index)),
-                "j" => cx.emit(PaneEvent::NextPane),
-                "d" => cx.emit(PaneEvent::Split(Axis::Horizontal)),
-                "e" => cx.emit(PaneEvent::Split(Axis::Vertical)),
-                "enter" => cx.emit(PaneEvent::Zoom),
-                "c" => self.copy_selection(window, cx),
-                _ => return,
+            if let Some(command) = crate::app::pane::PaneCommand::from_key(&event.keystroke) {
+                cx.emit(command.event(self.index));
+            } else if key == "c" {
+                self.copy_selection(window, cx);
+            } else {
+                return;
             }
         } else if modifiers.control
             && !modifiers.shift

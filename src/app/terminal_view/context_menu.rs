@@ -8,7 +8,7 @@ use rustterm::i18n::messages as i18n_key;
 use rustterm::{i18n::tr, session::Command};
 
 #[derive(Clone, Copy)]
-enum Action {
+pub(in crate::app) enum Action {
     Copy,
     Paste,
     SelectAll,
@@ -102,6 +102,17 @@ impl TerminalView {
             .command_blocks
             .iter()
             .find(|block| block.marker.id == id)
+    }
+
+    pub(in crate::app) fn action_disabled_reason(
+        &self,
+        action: Action,
+        cx: &gpui::App,
+    ) -> Option<&'static str> {
+        if self.chrome_blocked(cx) {
+            return Some(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST);
+        }
+        (!self.context_action_enabled(action)).then(|| self.context_disabled_reason(action))
     }
 
     fn context_disabled_reason(&self, action: Action) -> &'static str {

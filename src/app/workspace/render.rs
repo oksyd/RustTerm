@@ -116,7 +116,11 @@ impl Workspace {
             state.dragging = None;
             self.sync_visibility(cx);
         }
-        self.sync_pane_chrome(window, layout.single, cx);
+        let splits = match layout.single.and_then(|id| self.panes.get(&id)) {
+            Some(Pane::Terminal(_)) | None => self.split_layout(window, cx),
+            Some(_) => None,
+        };
+        self.sync_pane_chrome(window, layout.single, splits.as_ref(), cx);
         self.sync_tool_overlay(
             layout.tool_width.is_some(),
             layout.panels.files_docked,
@@ -131,10 +135,10 @@ impl Workspace {
             _ => None,
         });
         let (tabs, active) = self.window_tabs(window.window_handle().window_id());
-        let node = layout.single.map(PaneNode::Leaf).or_else(|| {
-            tabs.get(active)
-                .map(|tab| self.fitted_layout(tab, layout.area, cx))
-        });
+        let node = layout
+            .single
+            .map(PaneNode::Leaf)
+            .or_else(|| splits.map(|s| s.tree));
         let content =
             node.as_ref()
                 .map(|node| self.render_node(node, layout.area, window, cx))
@@ -177,6 +181,7 @@ impl Workspace {
                     d.child(self.render_pane_switcher(window, cx))
                 })
                 .relative()
+                .children(self.render_gateway_issue(window, cx))
                 .children(header)
                 .child(terminal)
                 .when_some(
@@ -241,7 +246,7 @@ impl gpui::Render for Workspace {
             }
             _ => false,
         };
-        if immersive || lost_trigger {
+        if lost_trigger {
             self.dismiss_menu(window, cx);
         }
         let workspace = self.render_session_area(&surface, window, cx);
@@ -425,6 +430,9 @@ impl Workspace {
             self.sync_visibility(cx);
         }
         if immersive {
+            if !matches!(self.menu_in(window), Some(Menu::Notices(_))) {
+                self.dismiss_menu(window, cx);
+            }
             self.sync_desktop_sessions(window, cx);
         }
         immersive

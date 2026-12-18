@@ -1,6 +1,8 @@
 //! Workspace lifecycle shared by terminal, database and remote desktop panes. Data operations
 //! remain on their concrete views rather than pretending every connection is a PTY.
+mod commands;
 mod pending;
+pub(super) use commands::{LayoutActions, PaneCommand};
 pub(super) use pending::{PendingSession, PendingState};
 
 use super::{
@@ -9,7 +11,7 @@ use super::{
     terminal_view::TerminalView,
 };
 use gpui::{AnyElement, App, Entity, FocusHandle, IntoElement};
-use rustterm::config::Settings;
+use rustterm::config::{Connection, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionTool {
@@ -25,6 +27,7 @@ pub(super) enum RetryProgress {
     Waiting { attempt: u32, seconds: u64 },
     Connecting { attempt: u32 },
     Stopped,
+    TargetChanged,
 }
 
 impl RetryProgress {
@@ -40,6 +43,7 @@ impl RetryProgress {
                 rustterm::trf!(i18n_key::WORKSPACE_RETRY_CONNECTING, attempt = attempt)
             }
             RetryProgress::Stopped => tr(i18n_key::WORKSPACE_RETRY_STOPPED).into(),
+            RetryProgress::TargetChanged => tr(i18n_key::WORKSPACE_PREVIOUS_TARGET).into(),
         }
     }
 }
@@ -57,7 +61,9 @@ pub struct CommandCompletion {
 #[derive(Clone, Debug)]
 pub enum PaneEvent {
     Focused(usize),
+    DisconnectTerminal(usize),
     Reconnect(usize),
+    ReviewConnection(usize),
     StopReconnect(usize),
     DismissReconnect(usize),
     ReconnectPlainShell {
@@ -247,6 +253,18 @@ impl Pane {
         }
     }
 
+    pub(super) fn connection_failed(&self, cx: &App) -> bool {
+        match self {
+            Self::Pending(_) | Self::PveConsole(_) => false,
+            Self::Terminal(view) => view.read(cx).connection_failed(),
+            Self::Redis(view) => view.read(cx).connection_failed(),
+            Self::Database(view) => view.read(cx).connection_failed(),
+            Self::Elasticsearch(view) => view.read(cx).connection_failed(),
+            Self::Pve(view) => view.read(cx).connection_failed(),
+            Self::Rdp(view) => view.read(cx).connection_failed(),
+        }
+    }
+
     pub(super) fn is_connecting(&self, cx: &App) -> bool {
         match self {
             Self::Pending(view) => view.read(cx).scheduled(),
@@ -365,15 +383,34 @@ impl Pane {
         }
     }
 
+    const PVE_MINIMUM_SIZE: (f32, f32) = (400., 240.);
+
+    pub(super) fn initial_minimum_size(connection: &Connection, settings: &Settings) -> (f32, f32) {
+        match connection {
+            Connection::Ssh(_) => TerminalView::initial_minimum_size(true, settings),
+            Connection::Local(_) | Connection::Telnet(_) => {
+                TerminalView::initial_minimum_size(false, settings)
+            }
+            Connection::Redis(_) => RedisView::MINIMUM_SIZE,
+            Connection::Elasticsearch(_) => ElasticsearchView::MINIMUM_SIZE,
+            Connection::Pve(_) => Self::PVE_MINIMUM_SIZE,
+            Connection::Mysql(_)
+            | Connection::ClickHouse(_)
+            | Connection::Postgres(_)
+            | Connection::Sqlite(_) => DatabaseView::MINIMUM_SIZE,
+            Connection::Rdp(_) => RdpView::MINIMUM_SIZE,
+        }
+    }
+
     pub fn minimum_size(&self, cx: &App) -> (f32, f32) {
         match self {
             Self::Pending(_) => (200., 120.),
-            Self::Pve(_) | Self::PveConsole(_) => (400., 240.),
+            Self::Pve(_) | Self::PveConsole(_) => Self::PVE_MINIMUM_SIZE,
             Self::Terminal(view) => view.read(cx).minimum_size(),
-            Self::Redis(view) => view.read(cx).minimum_size(),
-            Self::Elasticsearch(view) => view.read(cx).minimum_size(),
-            Self::Database(view) => view.read(cx).minimum_size(),
-            Self::Rdp(view) => view.read(cx).minimum_size(),
+            Self::Redis(_) => RedisView::MINIMUM_SIZE,
+            Self::Elasticsearch(_) => ElasticsearchView::MINIMUM_SIZE,
+            Self::Database(_) => DatabaseView::MINIMUM_SIZE,
+            Self::Rdp(_) => RdpView::MINIMUM_SIZE,
         }
     }
 
@@ -387,17 +424,6 @@ impl Pane {
             Self::Elasticsearch(_) => (760., minimum.1),
             Self::Database(_) => (super::database_view::BROWSER_MIN_WIDTH, minimum.1),
             Self::Pending(_) | Self::Terminal(_) | Self::Rdp(_) => minimum,
-        }
-    }
-
-    pub fn can_split(&self, axis: Axis, cx: &App) -> bool {
-        match self {
-            Self::Pending(_) | Self::Pve(_) | Self::PveConsole(_) => false,
-            Self::Terminal(view) => view.read(cx).can_split(axis),
-            Self::Redis(view) => view.read(cx).can_split(axis),
-            Self::Elasticsearch(view) => view.read(cx).can_split(axis),
-            Self::Database(view) => view.read(cx).can_split(axis),
-            Self::Rdp(view) => view.read(cx).can_split(axis),
         }
     }
 

@@ -261,6 +261,7 @@ pub(super) async fn connect(
         && !delegated
         && !config.session.public_mode;
     drop(handoff);
+    Step::Rdp(ConnectionStage::SessionSetup).begin();
     framed.set_stage(ConnectionStage::SessionSetup);
     let peripherals = peripherals::Host::prepare(&config, &mut client_config).await?;
     let startup_tunnel_limit = client_config.limits.max_channel_message;
@@ -351,9 +352,11 @@ async fn authenticate(
     tunnel: Option<&Tunnel>,
 ) -> Result<()> {
     if let Some(handoff::Handoff::RdsTls(handoff)) = handoff {
+        Step::Rdp(ConnectionStage::Authentication).begin();
         framed.read_rdstls_capabilities().await?;
         framed.write(&handoff.authentication).await?;
         framed.read_rdstls_result().await?;
+        Step::Rdp(ConnectionStage::Authentication).passed();
     } else {
         nla(
             framed,

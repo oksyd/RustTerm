@@ -149,7 +149,7 @@ impl ElasticsearchClient {
         let stop = CancellationToken::new();
         let guard = stop.clone().drop_guard();
         let result = runtime()?
-            .spawn(async move {
+            .spawn(crate::connection_progress::Progress::inherit(async move {
                 let (config, route) = connection
                     .try_map_ssh(async |(options, trust)| {
                         crate::session::connect_tunnel(options, trust, stop.child_token())
@@ -159,6 +159,7 @@ impl ElasticsearchClient {
                     .await?
                     .into_parts();
                 let tunnel = route.into_option();
+                crate::connection_progress::Step::Service.begin();
                 let authorization = authorization(&config, &secret)?;
                 let mut client = Self {
                     inner: Arc::new(Inner {
@@ -187,7 +188,7 @@ impl ElasticsearchClient {
                 client.indices_api = IndicesApi::for_version(version);
                 client.server_version = Arc::from(version);
                 Ok(client)
-            })
+            }))
             .await
             .map_err(|_| ElasticsearchError::Network)?;
         // The guard must remain armed on cancellation, but not after a successful handshake.

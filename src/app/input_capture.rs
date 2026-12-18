@@ -48,12 +48,17 @@ pub struct InputCapture {
 impl InputCapture {
     /// Request inhibition on the existing native window. The caller must keep
     /// the window alive until this guard has been dropped, including on shutdown.
-    pub fn request(window: &Window, _sender: &RdpSender, _prompts: &PromptGate) -> Result<Self> {
+    pub fn request(
+        window: &Window,
+        _sender: &RdpSender,
+        _prompts: &PromptGate,
+        _cx: &gpui::App,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
-            // GPUI 0.2.2's X11 HasWindowHandle and HasDisplayHandle panic rather
-            // than returning Unavailable. Do not call those traits on X11.
-            if gpui::guess_compositor() != "Wayland" {
+            // GPUI's X11 and test windows panic on raw handle access. Only the
+            // active platform knows which backend actually owns this window.
+            if _cx.compositor_name() != "Wayland" {
                 bail!(rustterm::i18n::Message::new(
                     i18n_key::RDP_EXCLUSIVE_KEYBOARD_CONTROL_REQUIRES_A_NATIVE_WAYLAND_SESSION,
                 ));
@@ -101,7 +106,7 @@ impl InputCapture {
     }
 
     /// Native physical keys held at the last poll, including the initial Enter
-    /// snapshot. The view waits for these to clear before forwarding new input.
+    /// snapshot. Wait for these to clear before switching system shortcut routing.
     pub fn has_held_keys(&self) -> bool {
         #[cfg(target_os = "linux")]
         {

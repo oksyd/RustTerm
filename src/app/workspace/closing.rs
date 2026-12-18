@@ -1,4 +1,4 @@
-use super::{LeaveAction, Workspace};
+use super::{LeaveAction, Tab, Workspace};
 use crate::app::pane::Pane;
 use gpui::{AnyWindowHandle, App, Context, PromptLevel, Window, WindowId};
 use rustterm::config::Connection;
@@ -9,6 +9,52 @@ struct ClosingPane {
     running: bool,
     remote: bool,
     warnings: Vec<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseTarget {
+    Selection,
+    Window,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    Cancel,
+    Unprotected,
+    All,
+}
+
+struct ClosingTab {
+    id: usize,
+    panes: Vec<usize>,
+    protected: bool,
+}
+
+impl ClosingTab {
+    // Only complete tabs are eligible. A warning on either side of a split
+    // protects both sides, including nested splits.
+    fn batch(tabs: &[Tab], ids: &[usize], panes: &[ClosingPane]) -> Vec<Self> {
+        let mut selected = Vec::new();
+        for tab in tabs {
+            let members = tab.layout.leaves();
+            if !members.iter().any(|id| ids.contains(id)) {
+                continue;
+            }
+            if !members.iter().all(|id| ids.contains(id)) {
+                return Vec::new();
+            }
+            let protected = ids
+                .iter()
+                .zip(panes)
+                .any(|(id, pane)| members.contains(id) && !pane.warnings.is_empty());
+            selected.push(Self {
+                id: tab.id,
+                panes: members,
+                protected,
+            });
+        }
+        selected
+    }
 }
 
 pub(super) struct ClosePrompt {
@@ -112,14 +158,50 @@ impl ClosePrompt {
         window: &mut Window,
         cx: &mut App,
     ) -> impl Future<Output = bool> + use<> {
+        let response = self.ask_batch(&[], window, cx);
+        async move { response.await == CloseChoice::All }
+    }
+
+    fn ask_batch(
+        self,
+        batch: &[ClosingTab],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl Future<Output = CloseChoice> + use<> {
+        let total = batch.len();
+        let count = batch.iter().filter(|tab| tab.protected).count();
+        let mut prompt = self;
+        if total > 1 {
+            prompt.title = rustterm::trf!(key::WORKSPACE_CLOSE_TABS_SUMMARY, total = total);
+            prompt.confirm = key::WORKSPACE_CLOSE_ALL_TARGETS;
+        }
+        if total > 1 && count > 0 {
+            let summary = rustterm::trf!(key::WORKSPACE_TABS_WITH_WORK, count = count);
+            prompt.detail = Some(format!(
+                "{summary}\n\n{}",
+                prompt.detail.unwrap_or_default()
+            ));
+        }
+        let partial = (count > 0 && count < total)
+            .then(|| rustterm::trf!(key::WORKSPACE_CLOSE_UNPROTECTED, count = total - count));
+        let mut answers = vec![tr(key::COMMON_CANCEL)];
+        answers.extend(partial.as_deref());
+        let all = answers.len();
+        answers.push(tr(prompt.confirm));
         let response = window.prompt(
             PromptLevel::Warning,
-            &self.title,
-            self.detail.as_deref(),
-            &[tr(key::COMMON_CANCEL), tr(self.confirm)],
+            &prompt.title,
+            prompt.detail.as_deref(),
+            &answers,
             cx,
         );
-        async move { response.await == Ok(1) }
+        async move {
+            match response.await {
+                Ok(index) if index == all => CloseChoice::All,
+                Ok(1) => CloseChoice::Unprotected,
+                _ => CloseChoice::Cancel,
+            }
+        }
     }
 }
 
@@ -142,7 +224,7 @@ impl Workspace {
                 if view.is_container() && view.is_running() {
                     warnings.push(key::DOCKER_CONSOLE_CLOSE_HINT);
                 }
-                warnings.extend(view.active_transfer_warning());
+                view.append_transfer_warnings(&mut warnings);
                 view.display_name().to_owned()
             }
             _ => self
@@ -161,9 +243,9 @@ impl Workspace {
             warnings.push(key::WORKSPACE_CLOSE_UNSAVED_EDITS);
         }
         if let Pane::Rdp(view) = pane
-            && view.read(cx).receiving_files()
+            && let Some((_, direction)) = view.read(cx).active_transfer()
         {
-            warnings.push(key::WORKSPACE_CLOSE_DOWNLOADS);
+            direction.append_warning(&mut warnings);
         }
         if let Some(files) = self.files.get(&id) {
             files.read(cx).append_close_warnings(&mut warnings);
@@ -186,9 +268,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_pane_loss(ids, window, cx, |this, ids, window, cx| {
-            this.remove_hosted_panes(&ids, window, cx);
-        });
+        self.confirm_pane_loss(ids, CloseTarget::Selection, window, cx);
     }
 
     /// The native close button and the title bar use the same transaction.
@@ -224,9 +304,7 @@ impl Workspace {
             }
         }
         let ids = self.window_pane_ids(id).collect();
-        self.confirm_pane_loss(ids, window, cx, move |this, ids, _, cx| {
-            this.schedule_window_close(handle, ids, cx);
-        });
+        self.confirm_pane_loss(ids, CloseTarget::Window, window, cx);
         false
     }
 
@@ -282,33 +360,60 @@ impl Workspace {
     fn confirm_pane_loss(
         &mut self,
         ids: Vec<usize>,
+        target: CloseTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
-        finish: impl FnOnce(&mut Self, Vec<usize>, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if self.confirming_close || self.host_state(window).prompts.is_busy() {
+        if self.closing
+            || self.lock_screen.locked
+            || self.confirming_close
+            || self.host_state(window).prompts.is_busy()
+        {
             return;
         }
-        let panes: Vec<_> = ids
+        let Some(panes) = ids
             .iter()
-            .filter_map(|id| self.closing_pane(*id, cx))
-            .collect();
+            .map(|id| self.closing_pane(*id, cx))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
         let Some(prompt) = ClosePrompt::for_panes(&panes) else {
-            finish(self, ids, window, cx);
+            self.finish_close(ids, target, window, cx);
             return;
         };
         let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
-        let response = prompt.ask(window, cx);
+        let batch = match target {
+            CloseTarget::Window => Vec::new(),
+            CloseTarget::Selection => ClosingTab::batch(&self.host(window).tabs, &ids, &panes),
+        };
+        let response = prompt.ask_batch(&batch, window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let yes = response.await;
+            let choice = response.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     let valid = permit.is_valid();
                     drop(permit);
-                    if yes && valid && !this.closing {
-                        finish(this, ids, window, cx);
+                    if !valid || this.closing {
+                        return;
+                    }
+                    match choice {
+                        CloseChoice::Cancel => {}
+                        CloseChoice::Unprotected => {
+                            let remaining = this.still_unprotected(batch, window, cx);
+                            if !remaining.is_empty() {
+                                this.remove_hosted_panes(&remaining, window, cx);
+                            }
+                        }
+                        CloseChoice::All => {
+                            if this.new_close_risks(&ids, &panes, cx) {
+                                this.confirm_pane_loss(ids, target, window, cx);
+                            } else {
+                                this.finish_close(ids, target, window, cx);
+                            }
+                        }
                     }
                     cx.notify();
                 })
@@ -316,11 +421,202 @@ impl Workspace {
         })
         .detach();
     }
+
+    // Intersect the original choice with complete tabs that are still safe.
+    // A finished transfer must not expand the selection after the user saw it.
+    fn still_unprotected(&self, batch: Vec<ClosingTab>, window: &Window, cx: &App) -> Vec<usize> {
+        let tabs = &self.host(window).tabs;
+        batch
+            .into_iter()
+            .filter(|tab| !tab.protected)
+            .filter(|tab| {
+                tabs.iter().any(|current| {
+                    current.id == tab.id && current.layout.pane_ids().eq(tab.panes.iter().copied())
+                })
+            })
+            .filter(|tab| {
+                tab.panes.iter().all(|&id| {
+                    self.closing_pane(id, cx)
+                        .is_some_and(|pane| pane.warnings.is_empty())
+                })
+            })
+            .flat_map(|tab| tab.panes)
+            .collect()
+    }
+
+    fn new_close_risks(&self, ids: &[usize], original: &[ClosingPane], cx: &App) -> bool {
+        ids.iter().zip(original).any(|(&id, old)| {
+            self.closing_pane(id, cx).is_some_and(|pane| {
+                (!old.running && pane.running)
+                    || pane
+                        .warnings
+                        .iter()
+                        .any(|warning| !old.warnings.contains(warning))
+            })
+        })
+    }
+
+    fn finish_close(
+        &mut self,
+        ids: Vec<usize>,
+        target: CloseTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            CloseTarget::Selection => self.remove_hosted_panes(&ids, window, cx),
+            CloseTarget::Window => self.schedule_window_close(window.window_handle(), ids, cx),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn bulk_close_protects_a_whole_split_with_an_upload(app: &mut gpui::TestAppContext) {
+        use crate::app::layout::Axis;
+        use rustterm::config::Profile;
+        let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (upload, _peer, _request) = crate::app::terminal_view::upload_request();
+        let (first, split) = ws.update_in(cx, |ws, window, cx| {
+            let first = ws.primary.focused();
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(
+                Profile::local("left", Default::default()),
+                Err(anyhow::anyhow!("offline")),
+                slot,
+                window,
+                cx,
+            );
+            let right = ws.reserve_pane(None, Some((slot.id, Axis::Horizontal)));
+            ws.add_session(
+                Profile::local("upload", Default::default()),
+                Ok(upload),
+                right,
+                window,
+                cx,
+            );
+            assert_eq!(ws.primary.tabs.len(), 2);
+            ws.confirm_hosted_close(vec![first, slot.id, right.id], window, cx);
+            (first, [slot.id, right.id])
+        });
+        cx.run_until_parked();
+        let (title, detail) = cx.cx.pending_prompt().expect("batch confirmation");
+        assert_eq!(
+            title,
+            rustterm::trf!(key::WORKSPACE_CLOSE_TABS_SUMMARY, total = 2usize)
+        );
+        assert!(detail.contains(&rustterm::trf!(
+            key::WORKSPACE_TABS_WITH_WORK,
+            count = 1usize
+        )));
+        assert!(detail.contains(tr(key::WORKSPACE_CLOSE_UPLOADS)));
+        cx.cx.simulate_prompt_answer(&rustterm::trf!(
+            key::WORKSPACE_CLOSE_UNPROTECTED,
+            count = 1usize
+        ));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let ws = ws.read(cx);
+            assert!(!ws.panes.contains_key(&first));
+            assert_eq!(ws.primary.tabs.len(), 1);
+            assert_eq!(ws.primary.tabs[0].layout.leaves(), split);
+            assert!(ws.panes[&split[1]].is_running(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn partial_close_skips_work_that_started_after_the_prompt(app: &mut gpui::TestAppContext) {
+        use rustterm::config::Profile;
+        let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (upload, _peer, _request) = crate::app::terminal_view::upload_request();
+        let (next, _other_peer, _other_request) = crate::app::terminal_view::upload_request();
+        let (first, busy, later) = ws.update_in(cx, |ws, window, cx| {
+            let first = ws.primary.focused();
+            let busy = ws.reserve_pane(None, None);
+            ws.add_session(
+                Profile::local("busy", Default::default()),
+                Ok(upload),
+                busy,
+                window,
+                cx,
+            );
+            let later = ws.reserve_pane(None, None);
+            ws.add_session(
+                Profile::local("later", Default::default()),
+                Err(anyhow::anyhow!("offline")),
+                later,
+                window,
+                cx,
+            );
+            ws.confirm_hosted_close(vec![first, busy.id, later.id], window, cx);
+            (first, busy.id, later.id)
+        });
+        cx.run_until_parked();
+        ws.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(Some(later), None);
+            ws.add_session(
+                Profile::local("later", Default::default()),
+                Ok(next),
+                slot,
+                window,
+                cx,
+            );
+        });
+        cx.cx.simulate_prompt_answer(&rustterm::trf!(
+            key::WORKSPACE_CLOSE_UNPROTECTED,
+            count = 2usize
+        ));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let ws = ws.read(cx);
+            assert!(!ws.panes.contains_key(&first));
+            assert!(ws.panes[&busy].is_running(cx));
+            assert!(ws.panes[&later].is_running(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn disconnect_in_the_session_menu_protects_the_same_upload_as_quit(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::menus::MenuAction;
+        use rustterm::config::{LocalConfig, Profile};
+
+        let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (session, _peer, _request) = crate::app::terminal_view::upload_request();
+        let id = ws.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(
+                Profile::local("build", LocalConfig::default()),
+                Ok(session),
+                slot,
+                window,
+                cx,
+            );
+            let id = ws.primary.focused();
+            assert!(
+                ws.exit_prompt(cx)
+                    .unwrap()
+                    .detail
+                    .unwrap()
+                    .contains(tr(key::WORKSPACE_CLOSE_UPLOADS))
+            );
+            ws.menu_action(MenuAction::Disconnect, window, cx);
+            id
+        });
+        cx.run_until_parked();
+        let (_, detail) = cx
+            .cx
+            .pending_prompt()
+            .expect("would stop the active upload");
+        assert!(detail.contains(tr(key::WORKSPACE_CLOSE_UPLOADS)));
+        cx.cx.simulate_prompt_answer(tr(key::COMMON_CANCEL));
+        cx.run_until_parked();
+        cx.read(|cx| assert!(ws.read(cx).panes[&id].is_running(cx)));
+    }
 
     #[test]
     fn quitting_with_only_unsaved_changes_still_reports_the_specific_loss() {

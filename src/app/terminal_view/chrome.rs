@@ -2,7 +2,7 @@ use super::lifecycle::state_label;
 use super::{TerminalKind, TerminalView};
 use crate::app::{
     layout::Axis,
-    pane::{PaneEvent, RetryProgress, SessionTool},
+    pane::{PaneCommand, PaneEvent, RetryProgress, SessionTool},
     ui::{self, Icon},
 };
 use gpui::{
@@ -15,10 +15,8 @@ use rustterm::session::{Session, SessionState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PaneMenuAction {
-    Split(Axis),
-    Zoom,
+    Pane(PaneCommand),
     Disconnect,
-    Close,
     PreviousRun,
     FinalScreen,
     Details,
@@ -162,21 +160,21 @@ impl TerminalView {
         use PaneMenuAction::*;
         let mut items = vec![
             PaneMenuItem {
-                action: Split(Axis::Horizontal),
+                action: Pane(PaneCommand::Split(Axis::Horizontal)),
                 label: i18n_key::TERMINAL_SPLIT_LEFT_RIGHT,
-                shortcut: "Ctrl+Shift+D",
+                shortcut: PaneCommand::Split(Axis::Horizontal).shortcut(),
                 icon: Icon::SplitHorizontal,
             },
             PaneMenuItem {
-                action: Split(Axis::Vertical),
+                action: Pane(PaneCommand::Split(Axis::Vertical)),
                 label: i18n_key::TERMINAL_SPLIT_TOP_BOTTOM,
-                shortcut: "Ctrl+Shift+E",
+                shortcut: PaneCommand::Split(Axis::Vertical).shortcut(),
                 icon: Icon::SplitVertical,
             },
             PaneMenuItem {
-                action: Zoom,
+                action: Pane(PaneCommand::Zoom),
                 label: i18n_key::WORKSPACE_ZOOM_RESTORE_PANE,
-                shortcut: "Ctrl+Shift+Enter",
+                shortcut: PaneCommand::Zoom.shortcut(),
                 icon: Icon::Maximize,
             },
         ];
@@ -274,9 +272,9 @@ impl TerminalView {
             },
         });
         items.push(PaneMenuItem {
-            action: Close,
+            action: Pane(PaneCommand::Close),
             label: i18n_key::TERMINAL_CLOSE_PANE,
-            shortcut: "Ctrl+Shift+W",
+            shortcut: PaneCommand::Close.shortcut(),
             icon: Icon::Close,
         });
         items
@@ -284,7 +282,10 @@ impl TerminalView {
 
     fn menu_disabled_reason(&self, action: PaneMenuAction) -> &'static str {
         match action {
-            PaneMenuAction::Split(_) => i18n_key::TERMINAL_SPLIT_TOO_SMALL,
+            PaneMenuAction::Pane(command) => self
+                .layout_actions
+                .disabled_reason(command)
+                .unwrap_or(i18n_key::WORKSPACE_ACTION_NOT_SUPPORTED),
             PaneMenuAction::RestoreDirectory => i18n_key::TERMINAL_NEEDS_LIVE_INPUT,
             _ if self.show_final_alternate => {
                 i18n_key::TERMINAL_FINAL_ALTERNATE_SCREEN_SNAPSHOT_READ_ONLY
@@ -299,7 +300,7 @@ impl TerminalView {
 
     fn menu_action_enabled(&self, action: PaneMenuAction) -> bool {
         match action {
-            PaneMenuAction::Split(axis) => self.can_split(axis),
+            PaneMenuAction::Pane(command) => self.layout_actions.disabled_reason(command).is_none(),
             PaneMenuAction::PreviousFailedCommand => {
                 !self.show_final_alternate
                     && self
@@ -315,9 +316,7 @@ impl TerminalView {
                         !snapshot.alternate_screen && !snapshot.shell.commands.is_empty()
                     })
             }
-            PaneMenuAction::RestoreDirectory => {
-                self.is_running() && self.viewed_run + 1 == self.runs.len()
-            }
+            PaneMenuAction::RestoreDirectory => self.can_restore_directory(),
             _ => true,
         }
     }
@@ -329,10 +328,8 @@ impl TerminalView {
         self.close_menu(window, cx);
         cx.emit(PaneEvent::Focused(self.index));
         match action {
-            PaneMenuAction::Split(axis) => cx.emit(PaneEvent::Split(axis)),
-            PaneMenuAction::Zoom => cx.emit(PaneEvent::Zoom),
+            PaneMenuAction::Pane(command) => cx.emit(command.event(self.index)),
             PaneMenuAction::Disconnect => self.disconnect_or_reconnect(cx),
-            PaneMenuAction::Close => cx.emit(PaneEvent::Close(self.index)),
             PaneMenuAction::PreviousRun => self.choose_run(
                 if self.viewed_run == 0 {
                     self.runs.len() - 1
@@ -401,7 +398,8 @@ impl TerminalView {
             return None;
         }
         let review = host_key_changed(state.as_ref());
-        let plain = self.refused_shell_run();
+        let changed = progress == Some(RetryProgress::TargetChanged);
+        let plain = self.refused_shell_run().filter(|_| !changed);
         let message = if plain.is_some() {
             tr(i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED).to_owned()
         } else {
@@ -462,7 +460,9 @@ impl TerminalView {
             bar = bar.child(div().flex_shrink_0().child(progress.label()));
         }
         if !self.is_running() && !matches!(progress, Some(RetryProgress::Connecting { .. })) {
-            let label = if plain.is_some() {
+            let label = if changed {
+                i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE
+            } else if plain.is_some() {
                 i18n_key::TERMINAL_RETRY_PLAIN_SHELL
             } else {
                 i18n_key::COMMON_RECONNECT
@@ -517,6 +517,34 @@ impl TerminalView {
             .flex_shrink_0()
             .items_center()
             .gap(px(4.))
+            .when_some(
+                self.previous_directory
+                    .as_ref()
+                    .filter(|_| self.is_ssh() && self.can_restore_directory()),
+                |bar, path| {
+                    let label = tr(i18n_key::TERMINAL_CHANGE_DIRECTORY);
+                    bar.child(
+                        ui::icon_button_enabled(
+                            ("ssh-restore-directory", index),
+                            Icon::Folder,
+                            format!("{label}\n{}", ui::escaped_name(path)),
+                            terminal_visible,
+                        )
+                        .debug_selector(|| "ssh-restore-directory".into())
+                        .when(!self.compact_header, |button| {
+                            button
+                                .w_auto()
+                                .px_2()
+                                .gap_1()
+                                .text_size(px(11.))
+                                .child(label)
+                        })
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.menu_action(PaneMenuAction::RestoreDirectory, window, cx)
+                        })),
+                    )
+                },
+            )
             .when(!self.is_ssh() && !self.is_running(), |d| {
                 d.child(
                     ui::icon_button_enabled(

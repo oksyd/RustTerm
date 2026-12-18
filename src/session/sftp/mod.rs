@@ -5,10 +5,11 @@
 
 use crate::i18n::messages as i18n_key;
 
+mod conflicts;
 mod local_path;
 mod workflows;
+pub use conflicts::{SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision};
 pub use local_path::local_transfer_path;
-pub use workflows::SftpConflictPolicy;
 
 use russh::{Channel, ChannelMsg, client};
 use russh_sftp::{
@@ -137,6 +138,7 @@ impl SftpTransferOutcome {
 pub enum SftpTransferState {
     Queued,
     Running,
+    Conflict(SftpConflict),
     Completed(SftpTransferOutcome),
     Cancelled,
     Failed(String),
@@ -170,14 +172,17 @@ impl SftpTransfer {
     pub fn cancel(&self) {
         self.0.cancel.cancel();
     }
+    pub fn has_replacements(&self) -> bool {
+        self.1.as_ref().is_some_and(|plan| plan.has_replacements())
+    }
     pub fn retry(&self, client: &SftpClient) -> Result<Self, SftpError> {
         if matches!(
             self.progress().state,
-            SftpTransferState::Queued | SftpTransferState::Running
+            SftpTransferState::Queued | SftpTransferState::Running | SftpTransferState::Conflict(_)
         ) {
             return Err(SftpError::Busy);
         }
-        let plan = self.1.clone().ok_or(SftpError::Busy)?;
+        let plan = self.1.as_ref().ok_or(SftpError::Busy)?.for_retry();
         client.start_transfer(PathBuf::new(), String::new(), false, Some(plan))
     }
 }
@@ -1385,6 +1390,226 @@ mod tests {
         }
     }
 
+    async fn next_collision(state: &TransferState) -> SftpConflict {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let SftpTransferState::Conflict(conflict) = &state.progress.lock().unwrap().state
+                    && conflict.is_pending()
+                {
+                    return conflict.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("expected an unanswered conflict")
+    }
+
+    #[tokio::test]
+    async fn collision_choices_are_limited_to_similar_destinations_and_cancel_cleanly() {
+        let policy = SftpConflictPolicy::ask();
+        let state = running_transfer();
+        let (decision, _) = tokio::join!(
+            policy.resolve(SftpConflictKind::File, "notes.txt", &state),
+            async {
+                let conflict = next_collision(&state).await;
+                assert!(!conflict.answer(SftpDecision::Merge, false));
+                assert!(conflict.answer(SftpDecision::Skip, true));
+                assert!(!conflict.answer(SftpDecision::Replace, true));
+            }
+        );
+        assert_eq!(decision.unwrap(), SftpDecision::Skip);
+        let folder = policy.resolve(SftpConflictKind::Directory, "logs", &state);
+        tokio::select! {
+            biased;
+            _ = folder => panic!("skipping files must not discard a complete directory"),
+            prompt = next_collision(&state) => {
+                assert_eq!(prompt.kind, SftpConflictKind::Directory);
+                assert!(!prompt.answer(SftpDecision::Replace, true));
+            }
+        }
+        let state = running_transfer();
+        let next = SftpConflictPolicy::ask();
+        let (result, pending) = tokio::join!(
+            bounded(
+                &state.cancel,
+                Duration::from_secs(3),
+                next.resolve(SftpConflictKind::Incompatible, "link", &state)
+            ),
+            async {
+                let pending = next_collision(&state).await;
+                assert!(!pending.answer(SftpDecision::Replace, true));
+                state.cancel.cancel();
+                pending
+            }
+        );
+        assert!(matches!(result, Err(SftpError::Cancelled)));
+        assert!(!pending.answer(SftpDecision::KeepBoth, false));
+    }
+
+    async fn transfer_session(
+        remote: Arc<MemoryRemote>,
+    ) -> (RawSftpSession, tokio::task::JoinHandle<()>) {
+        let (stream, peer) = tokio::io::duplex(8192);
+        let server = tokio::spawn(russh_sftp::server::run(
+            peer,
+            TestSftp {
+                remote,
+                listed: false,
+            },
+        ));
+        let raw = RawSftpSession::new(stream);
+        raw.init().await.unwrap();
+        (raw, server)
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_collision_decision_does_not_consume_the_scan_timeout() {
+        let remote = Arc::new(MemoryRemote::default());
+        remote
+            .files
+            .lock()
+            .unwrap()
+            .insert("/report.txt".into(), b"old".to_vec());
+        let (raw, server) = transfer_session(remote).await;
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"new").unwrap();
+        let plan = workflows::TransferPlan::new(
+            local,
+            "/report.txt".into(),
+            true,
+            SftpConflictPolicy::ask(),
+        );
+        let state = running_transfer();
+        let budget = Duration::from_millis(250);
+        let (result, accepted) = tokio::join!(plan.prepare(&raw, &state, budget), async {
+            let conflict = next_collision(&state).await;
+            tokio::time::sleep(budget + Duration::from_millis(40)).await;
+            conflict.answer(SftpDecision::KeepBoth, false)
+        });
+        assert!(
+            accepted,
+            "the file decision expired while waiting for the user"
+        );
+        assert!(result.is_ok());
+        raw.close_session().unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_approval_requires_a_regular_file_at_commit_time() {
+        let remote = Arc::new(MemoryRemote::default());
+        let (raw, server) = transfer_session(remote.clone()).await;
+        let (client, _requests) = SftpClient::new(CancellationToken::new());
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("report.txt");
+        std::fs::write(&source, b"new").unwrap();
+        for path in ["/file", "/folder", "/link", "/unknown"] {
+            remote
+                .files
+                .lock()
+                .unwrap()
+                .insert(path.into(), b"old".to_vec());
+            let plan = workflows::TransferPlan::new(
+                source.clone(),
+                path.into(),
+                true,
+                SftpConflictPolicy::ask(),
+            );
+            let state = running_transfer();
+            let (result, ()) = tokio::join!(plan.run(&raw, &client.0, &state), async {
+                let prompt = next_collision(&state).await;
+                assert_eq!(prompt.kind, SftpConflictKind::File);
+                match path {
+                    "/folder" => {
+                        remote.files.lock().unwrap().remove(path);
+                        remote.directories.lock().unwrap().insert(path.into());
+                    }
+                    "/link" => {
+                        remote.files.lock().unwrap().remove(path);
+                        remote
+                            .links
+                            .lock()
+                            .unwrap()
+                            .insert(path.into(), "/file".into());
+                    }
+                    "/unknown" => {
+                        remote.omitted_modes.lock().unwrap().insert(path.into());
+                    }
+                    _ => {}
+                }
+                assert!(prompt.answer(SftpDecision::Replace, false));
+            });
+            assert_eq!(result.is_ok(), path == "/file", "{path}: {result:?}");
+        }
+        {
+            let files = remote.files.lock().unwrap();
+            assert_eq!(files["/file"], b"new");
+            assert_eq!(files["/unknown"], b"old");
+            assert!(!files.contains_key("/link") && !files.contains_key("/folder"));
+        }
+        raw.close_session().unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interactive_downloads_require_file_consent_after_a_folder_merge() {
+        let remote = Arc::new(MemoryRemote::default());
+        remote.directories.lock().unwrap().insert("/docs".into());
+        remote.files.lock().unwrap().extend([
+            ("/docs/a.txt".into(), b"new a".to_vec()),
+            ("/docs/b.txt".into(), b"new b".to_vec()),
+        ]);
+        let (raw, server) = transfer_session(remote).await;
+        let (client, _requests) = SftpClient::new(CancellationToken::new());
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["a.txt", "b.txt"] {
+            std::fs::write(dir.path().join(file), b"old").unwrap();
+        }
+        let state = running_transfer();
+        let plan = workflows::TransferPlan::new(
+            dir.path().to_owned(),
+            "/docs".into(),
+            false,
+            SftpConflictPolicy::ask(),
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(plan.run(&raw, &client.0, &state), async {
+                let folder = next_collision(&state).await;
+                assert_eq!(folder.kind, SftpConflictKind::Directory);
+                assert!(folder.answer(SftpDecision::Merge, true));
+                for _ in 0..2 {
+                    let conflict = next_collision(&state).await;
+                    assert_eq!(conflict.kind, SftpConflictKind::File);
+                    assert_eq!(
+                        std::fs::read(conflict.destination.as_ref()).unwrap(),
+                        b"old"
+                    );
+                    let action = if conflict.destination.ends_with("a.txt") {
+                        SftpDecision::Replace
+                    } else {
+                        SftpDecision::KeepBoth
+                    };
+                    assert!(conflict.answer(action, false));
+                }
+            });
+            result.unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.counts(), (2, 0));
+        assert!(plan.has_replacements());
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"new a");
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(dir.path().join("b (1).txt")).unwrap(),
+            b"new b"
+        );
+        raw.close_session().unwrap();
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn downloads_read_to_eof_despite_zero_or_stale_size_hints() {
         let remote = Arc::new(MemoryRemote::default());
@@ -2225,6 +2450,7 @@ mod tests {
     #[derive(Default)]
     struct MemoryRemote {
         files: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        omitted_modes: Mutex<std::collections::BTreeSet<String>>,
         last_closed: Mutex<Option<String>>,
         reported_sizes: Mutex<std::collections::BTreeMap<String, u64>>,
         directories: Mutex<std::collections::BTreeSet<String>>,
@@ -2377,7 +2603,8 @@ mod tests {
             let attrs = if let Some(bytes) = self.remote.files.lock().unwrap().get(&path) {
                 FileAttributes {
                     size: Some(bytes.len() as u64),
-                    permissions: Some(0o100600),
+                    permissions: (!self.remote.omitted_modes.lock().unwrap().contains(&path))
+                        .then_some(0o100600),
                     mtime: Some(1),
                     ..FileAttributes::empty()
                 }

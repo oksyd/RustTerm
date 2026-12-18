@@ -109,14 +109,45 @@ impl TerminalView {
         ));
     }
 
-    pub fn active_transfer_warning(&self) -> Option<&'static str> {
-        let status = self.runs.last()?.zmodem_status()?;
-        status
-            .is_active()
-            .then_some(match status.progress.direction {
-                ZmodemDirection::Upload => i18n_key::WORKSPACE_CLOSE_UPLOADS,
-                ZmodemDirection::Download => i18n_key::WORKSPACE_CLOSE_DOWNLOADS,
-            })
+    pub(in crate::app) fn append_transfer_warnings(&self, warnings: &mut Vec<&'static str>) {
+        if let Some(status) = self.runs.last().and_then(Session::zmodem_status)
+            && status.is_active()
+        {
+            match status.progress.direction {
+                ZmodemDirection::Upload => transfer::Direction::Upload,
+                ZmodemDirection::Download => transfer::Direction::Download,
+            }
+            .append_warning(warnings);
+        }
+    }
+
+    pub(in crate::app) fn request_disconnect(
+        &mut self,
+        mut warnings: Vec<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_running() || self.chrome_blocked(cx) {
+            return;
+        }
+        self.append_transfer_warnings(&mut warnings);
+        if warnings.is_empty() {
+            self.disconnect(cx);
+            return;
+        }
+        let generation = self.generation;
+        transfer::confirm_disconnect(
+            &self.operation_target(),
+            warnings,
+            &self.window_state.prompts,
+            window,
+            cx,
+            move |view, cx| {
+                if generation == view.generation && view.is_running() {
+                    view.disconnect(cx);
+                }
+            },
+        );
     }
 
     pub(super) fn poll_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -203,7 +234,7 @@ impl TerminalView {
             ZmodemDirection::Upload => Purpose::UploadFiles,
             ZmodemDirection::Download => Purpose::DownloadDirectory,
         };
-        let response = local_picker::pick(purpose, self.display_name(), window, cx);
+        let response = local_picker::pick(purpose, &self.operation_target(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = response.await;
             let _ = this.update(cx, |this, cx| {

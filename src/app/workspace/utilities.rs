@@ -127,18 +127,25 @@ impl Workspace {
         &self,
         window: &Window,
         external_header: Option<usize>,
+        layout: Option<&super::layout::SplitLayout>,
         cx: &mut Context<Self>,
     ) {
-        let (tabs, _) = self.window_tabs(window.window_handle().window_id());
+        let (tabs, active) = self.window_tabs(window.window_handle().window_id());
         let dock = self.window_dock(window);
-        for tab in tabs {
+        for (index, tab) in tabs.iter().enumerate() {
             for id in tab.layout.pane_ids() {
                 let Some(pane) = self.panes.get(&id) else {
                     continue;
                 };
                 pane.set_split_chrome(tab.layout.is_split(), cx);
                 if let Pane::Terminal(terminal) = pane {
+                    let actions = (index == active
+                        && external_header.is_none_or(|visible| id == visible))
+                    .then(|| self.split_actions(layout, id, None, cx));
                     terminal.update(cx, |view, cx| {
+                        if let Some(actions) = actions {
+                            view.set_layout_actions(actions, cx);
+                        }
                         view.set_active_tool(dock.tool_for(id), cx);
                         view.set_header_external(external_header == Some(id), cx);
                     });

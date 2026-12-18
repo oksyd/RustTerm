@@ -18,6 +18,7 @@ pub mod color;
 pub mod config;
 pub mod config_sync;
 pub mod connection_probe;
+pub mod connection_progress;
 mod connection_route;
 pub mod database;
 pub mod docker;

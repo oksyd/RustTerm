@@ -1337,7 +1337,7 @@ impl RdpClient {
             locked,
             capture_transmission,
         };
-        runtime.spawn(async move {
+        runtime.spawn(crate::connection_progress::Progress::inherit(async move {
             let _ = events_tx.send(RdpEvent::Connecting).await;
             let result = tokio::select! {
                 biased;
@@ -1356,7 +1356,7 @@ impl RdpClient {
                 Err(error) => RdpEvent::Failed(error),
             };
             let _ = events_tx.send(event).await;
-        });
+        }));
         Ok(RdpHandle {
             physical_layout,
             ssh_latency,

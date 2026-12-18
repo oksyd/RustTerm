@@ -24,6 +24,7 @@ use super::{
     },
     *,
 };
+use crate::connection_progress::Step;
 use rustrdp::{
     BulkCompression, ClientConfig, ColorDepth, Connector, Event, Input, MouseButton,
     SecurityProtocol, connection::NegotiationResponse,
@@ -393,10 +394,15 @@ fn prepare_command(
     clipboard_request: &mut Option<ClipboardRequest>,
     last_rejection: &mut Option<(Option<u64>, RdpError)>,
 ) -> Option<u64> {
-    // Each explicit clipboard action needs its own result, even when a retry
+    // Each clipboard or layout request needs its own result, even when a retry
     // fails identically. Ordinary input still coalesces capability rejections.
-    if let RdpCommand::Clipboard { revision, .. } = command {
+    if matches!(
+        command,
+        RdpCommand::Clipboard { .. } | RdpCommand::SetDesktopLayout(_)
+    ) {
         *last_rejection = None;
+    }
+    if let RdpCommand::Clipboard { revision, .. } = command {
         let cancelled = clipboard_request
             .take()
             .filter(|request| request.paste.is_some())
@@ -551,8 +557,10 @@ async fn begin_with_request(
     // not multiply the configured timeout by the number of phases.
     let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
     let socket = if let Some(tunnel) = tunnel {
+        Step::Destination.begin();
         connection_step(deadline, ConnectionStage::Connect, tunnel.open(config)).await?
     } else {
+        Step::Rdp(ConnectionStage::Resolve).begin();
         let addresses = connection_step(deadline, ConnectionStage::Resolve, async {
             let addresses: Vec<_> = tokio::net::lookup_host((config.host.as_str(), config.port))
                 .await
@@ -573,6 +581,8 @@ async fn begin_with_request(
             Ok(addresses)
         })
         .await?;
+        Step::Rdp(ConnectionStage::Resolve).passed();
+        Step::Destination.begin();
         let socket = connection_step(deadline, ConnectionStage::Connect, async {
             TcpStream::connect(addresses.as_slice())
                 .await
@@ -585,6 +595,8 @@ async fn begin_with_request(
         super::keepalive::configure(&socket, config.keepalive_secs)?;
         NetworkStream::Tcp(socket)
     };
+    Step::Destination.passed();
+    Step::Rdp(ConnectionStage::Negotiation).begin();
     let mut framed = Framed::new(socket);
     framed.set_stage(ConnectionStage::Negotiation);
     let response = connection_step(deadline, ConnectionStage::Negotiation, async {
@@ -603,6 +615,8 @@ async fn begin_with_request(
     };
     let name = rustls::pki_types::ServerName::try_from(config.host.clone())
         .map_err(|_| RdpError::InvalidConfig)?;
+    Step::Rdp(ConnectionStage::Negotiation).passed();
+    Step::Rdp(ConnectionStage::Tls).begin();
     let stream = connection_step(deadline, ConnectionStage::Tls, async {
         tokio_rustls::TlsConnector::from(tls::config(pin, challenge)?)
             .connect(name, framed.into_stream()?)
@@ -628,6 +642,7 @@ async fn begin_with_request(
         .and_then(|certs| certs.first())
         .ok_or(RdpError::Tls)?;
     let key = tls::public_key(certificate.as_ref())?;
+    Step::Rdp(ConnectionStage::Tls).passed();
     let mut framed = Framed::new(stream);
     framed.set_stage(ConnectionStage::Authentication);
     Ok((framed, negotiation, key))
@@ -658,6 +673,7 @@ async fn nla(
         }
         return Ok(());
     }
+    Step::Rdp(ConnectionStage::Authentication).begin();
     let password_identity = || -> Result<sspi::Credentials> {
         Ok(sspi::AuthIdentity {
             username: sspi::Username::new(&config.username, config.domain.as_deref())
@@ -727,6 +743,7 @@ async fn nla(
         let bytes = framed.read_early_auth().await?;
         check_early_authorization(&bytes)?;
     }
+    Step::Rdp(ConnectionStage::Authentication).passed();
     Ok(())
 }
 
@@ -1282,6 +1299,38 @@ mod tests {
                     Err(mpsc::error::TryRecvError::Empty)
                 ));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn viewport_retries_each_report_the_display_limit_once() {
+        let (events, mut received) = mpsc::channel(4);
+        let mut previous = None;
+        let mut request = None;
+        let mut revision = 0;
+        let resize = RdpCommand::SetDesktopLayout(RdpDesktopLayout {
+            size: (3840, 2160),
+            desktop_scale: 100,
+        });
+        for _ in 0..2 {
+            prepare_command(&resize, &mut revision, &mut request, &mut previous);
+            for _ in 0..2 {
+                notify_rejection(
+                    RdpError::Limit("server display area"),
+                    None,
+                    &events,
+                    &mut previous,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(matches!(
+                received.try_recv(),
+                Ok(RdpEvent::RequestRejected(RdpError::Limit(
+                    "server display area"
+                )))
+            ));
+            assert!(received.is_empty());
         }
     }
 

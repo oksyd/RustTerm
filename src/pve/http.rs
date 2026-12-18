@@ -72,6 +72,7 @@ impl Transport {
             })
             .await?
             .into_parts();
+        crate::connection_progress::Step::Service.begin();
         let route = match (route.into_option(), config.vpn) {
             (Some(tunnel), None) => Route::Ssh(tunnel),
             (None, Some(gateway)) => Route::Vpn(match probe {

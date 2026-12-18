@@ -69,9 +69,11 @@ async fn connect(
             None,
         )
         .await?;
+        crate::connection_progress::Step::Destination.begin();
         let stream = tunnel.open(options.host, options.port).await?;
         return Ok(transport(NetworkStream::Ssh(stream), columns, rows, shared));
     }
+    crate::connection_progress::Step::Destination.begin();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(options.timeout_secs.clamp(1, 600));
     let connect = async {
@@ -227,6 +229,7 @@ fn transport(stream: NetworkStream, columns: u16, rows: u16, shared: Arc<Shared>
             break;
         }
     });
+    crate::connection_progress::Progress::ready();
     shared.transition(LifecycleEvent::Connected);
     Transport {
         output,

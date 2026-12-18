@@ -170,10 +170,11 @@ impl Export {
         &self,
         files: Arc<[rustrdp::ClipboardFile]>,
         read: impl Fn(u32, u64, u32) -> Result<Vec<u8>, ExportError> + Send + Sync + 'static,
-    ) -> Result<(), ExportError> {
-        self.owner.publish(windows::Publication::Files(
-            virtual_files::VirtualFiles::new(files, read),
-        ))
+    ) -> Result<tokio::sync::watch::Receiver<usize>, ExportError> {
+        let files = virtual_files::VirtualFiles::new(files, read);
+        let readers = files.active_readers();
+        self.owner.publish(windows::Publication::Files(files))?;
+        Ok(readers)
     }
 
     /// Publishes all native representations under one selection ownership claim.

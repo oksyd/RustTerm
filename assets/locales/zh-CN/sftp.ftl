@@ -30,12 +30,19 @@ sftp-delete-selected-confirmation = 删除选中的 { $count } 项？
 sftp-directory-transfers-do-not-follow-symbolic-links-or-special-files = 目录传输不跟随符号链接，也不传输特殊文件。
 
 sftp-edit-remote-path = 编辑远程路径（Ctrl+L）
+sftp-back = 后退（Alt+←）
+sftp-forward = 前进（Alt+→）
 
 sftp-close-preview-before-browsing = 关闭文件预览后可继续浏览。
 
 sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = 双击打开 · 输入文件名定位 · F4 预览 · Ctrl/Shift 多选
 
-sftp-existing-files = 遇到已有文件：
+sftp-conflict = 同名冲突
+sftp-keep-both = 保留两者
+sftp-merge = 合并
+sftp-apply-batch = 应用于本批次同类冲突
+sftp-conflict-upload = 远程已有同名项
+sftp-conflict-download = 本机已有同名项
 
 sftp-failed-transfer-count = { $count } 项失败
 sftp-transfer-failed = 失败
@@ -60,7 +67,7 @@ sftp-overwrite = 覆盖
 
 sftp-overwrite-existing-local-file = 替换已有的本机文件？
 
-sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = 覆盖操作不能替换目录、符号链接或特殊文件。
+sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = 仅可覆盖普通文件。
 
 sftp-preview = 预览
 sftp-preview-truncated = 仅显示前 64 KiB。下载文件可查看完整内容。

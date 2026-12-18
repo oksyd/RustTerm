@@ -1,6 +1,7 @@
 //! Native remote desktop pane. Frames are latest-value snapshots, never a queue.
 //! The connection and input protocol remain independent of terminal sessions.
-use super::{interaction::WindowState, layout::Axis, pane::PaneEvent, ui};
+use super::transfer::{self, Direction, Source};
+use super::{interaction::WindowState, pane::PaneEvent, ui};
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Modifiers, Pixels, Point, RenderImage,
     Subscription, Task, Window, prelude::*,
@@ -81,6 +82,12 @@ pub struct RdpLaunch {
     pub secret: RdpSecrets,
 }
 
+struct PendingLaunch {
+    secret: RdpSecrets,
+    ssh: Option<rustterm::session::SshOptions>,
+    progress: rustterm::connection_progress::Progress,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Connecting,
@@ -134,26 +141,35 @@ pub struct DesktopPreview {
     size: (u16, u16),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum LastResize {
+    #[default]
     Settled,
     Requested((u16, u16)),
+    Unmatched((u16, u16), ResizeIssue),
     Cancelled,
+}
+
+#[derive(Clone, Copy)]
+enum ResizeIssue {
+    Timeout,
+    Limit,
 }
 
 impl LastResize {
     fn sent(&mut self, requested: (u16, u16), displayed: (u16, u16)) {
         // A scale-only update need not change framebuffer dimensions. When
         // reversing a pending resize, its intermediate size can still arrive.
-        *self = if requested != displayed || matches!(self, Self::Requested(_)) {
-            Self::Requested(requested)
-        } else {
-            Self::Settled
-        };
+        *self =
+            if requested != displayed || matches!(self, Self::Requested(_) | Self::Unmatched(..)) {
+                Self::Requested(requested)
+            } else {
+                Self::Settled
+            };
     }
 
     fn observed(&mut self, size: (u16, u16)) {
-        if matches!(*self, Self::Requested(target) if target == size) {
+        if matches!(*self, Self::Requested(target) | Self::Unmatched(target, _) if target == size) {
             *self = Self::Settled;
         }
     }
@@ -161,7 +177,7 @@ impl LastResize {
     fn current(self, size: (u16, u16), desktop_scale: u32) -> Option<RdpDesktopLayout> {
         let size = match self {
             Self::Settled => size,
-            Self::Requested(size) => size,
+            Self::Requested(size) | Self::Unmatched(size, _) => size,
             Self::Cancelled => return None,
         };
         Some(RdpDesktopLayout {
@@ -214,7 +230,6 @@ pub struct RdpView {
     device_scale: f32,
     bounds: Option<Bounds<Pixels>>,
     layout_size: (f32, f32),
-    last_resize: LastResize,
     zoom: Zoom,
     pan: (f32, f32),
     restore_pan: Option<(u16, u16)>,
@@ -252,6 +267,7 @@ pub struct RdpView {
     microphone_enabled: bool,
     reconnect_policy: ReconnectPolicy,
     retry: Option<DesktopRetry>,
+    connection_note: Option<crate::app::connection_progress::Note>,
     reconnect_ticket: Option<rustterm::rdp::RdpReconnectTicket>,
     control: control::KeyboardControl,
     relative: relative::RelativeInput,
@@ -269,11 +285,10 @@ pub struct RdpView {
     _subscriptions: Vec<Subscription>,
     _visibility_task: Task<()>,
     event_window: std::rc::Rc<std::cell::Cell<gpui::AnyWindowHandle>>,
-    pending_launch: Option<(RdpSecrets, Option<rustterm::session::SshOptions>)>,
+    pending_launch: Option<PendingLaunch>,
     event_task: Option<Task<()>>,
     frame_task: Option<Task<()>>,
     pointer_task: Option<Task<()>>,
-    resize_task: Option<Task<()>>,
 }
 
 impl EventEmitter<PaneEvent> for RdpView {}
@@ -350,7 +365,6 @@ impl RdpView {
             cursor: cursor::CursorOverlay::default(),
             bounds: None,
             layout_size: (0., 0.),
-            last_resize: LastResize::Settled,
             zoom: launch
                 .view
                 .map(|view| view.mode)
@@ -397,6 +411,7 @@ impl RdpView {
             microphone_enabled: launch.config.audio_input,
             reconnect_policy: ReconnectPolicy::Manual,
             retry: None,
+            connection_note: None,
             reconnect_ticket: launch.reconnect,
             control: control::KeyboardControl::Released,
             relative: Default::default(),
@@ -418,7 +433,6 @@ impl RdpView {
             event_task: None,
             frame_task: None,
             pointer_task: None,
-            resize_task: None,
         };
         view.connect_after_layout(launch.secret, launch.ssh, window, cx);
         if locked {
@@ -478,7 +492,7 @@ impl RdpView {
                 // Opening our menu has already released all remote input. Keep
                 // its return destination only while this menu owns the focus.
                 if this.menu.is_none() || !this.menu_focus.is_focused(window) {
-                    this.release_control(cx);
+                    this.suspend_control(cx);
                 }
                 this.physical_buttons.clear();
                 // Window deactivation also emits blur; keep pending copies when
@@ -508,7 +522,7 @@ impl RdpView {
                         this.focus.focus(window);
                     }
                     this.menu = None;
-                    this.release_control(cx);
+                    this.suspend_control(cx);
                     this.physical_buttons.clear();
                 } else {
                     // Let Wayland deliver the new selection offer before reading
@@ -617,8 +631,10 @@ impl RdpView {
             .rehost(window, state, self.config.remote_app.is_none(), cx);
         (self._subscriptions, self._visibility_task) =
             Self::bind_window(&self.focus, &self.menu_focus, state, window, cx);
-        if let Some((secret, ssh)) = self.pending_launch.take() {
-            self.connect_after_layout(secret, ssh, window, cx);
+        if let Some(pending) = self.pending_launch.take() {
+            pending
+                .progress
+                .enter(|| self.connect_after_layout(pending.secret, pending.ssh, window, cx));
         }
         self.sync_display_updates();
         self.sync_monitor_watch(cx);
@@ -651,6 +667,10 @@ impl RdpView {
     pub fn prompts_for_password(&self, target: &RdpConfig) -> bool {
         self.reconnect_policy
             .prompts_for_password(&self.config, target)
+    }
+
+    pub(in crate::app) fn connection_failed(&self) -> bool {
+        self.state == State::Failed
     }
 
     pub(in crate::app) fn is_connecting(&self) -> bool {
@@ -733,17 +753,7 @@ impl RdpView {
         }
     }
 
-    pub fn minimum_size(&self) -> (f32, f32) {
-        (320., ui::PANE_HEADER_HEIGHT + 160.)
-    }
-
-    pub fn can_split(&self, axis: Axis) -> bool {
-        let minimum = self.minimum_size();
-        match axis {
-            Axis::Horizontal => self.layout_size.0 >= minimum.0 * 2. + 4.,
-            Axis::Vertical => self.layout_size.1 >= minimum.1 * 2. + 4.,
-        }
-    }
+    pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (320., ui::PANE_HEADER_HEIGHT + 160.);
 
     pub fn manually_muted(&self) -> bool {
         self.audio_muted
@@ -793,8 +803,8 @@ impl RdpView {
                 self.invalidate_frame_acknowledgements();
                 self.menu = None;
                 self.cancel_clipboard_export();
-                self.release_control(cx);
-                self.resize_task = None;
+                self.suspend_control(cx);
+                self.displays.cancel_debounce();
             } else {
                 self.request_resize(cx);
             }
@@ -827,7 +837,9 @@ impl RdpView {
                 },
                 cx,
             );
-            self.resize_task = None;
+            self.displays.cancel_debounce();
+        } else {
+            self.request_resize(cx);
         }
         self.sync_audio_mute(cx);
         cx.notify();
@@ -845,17 +857,54 @@ impl RdpView {
         self.event_task = None;
         self.frame_task = None;
         self.pointer_task = None;
-        self.resize_task = None;
         self.frames = None;
         // on_release_in removes the texture with access to the current window.
         cx.notify();
     }
 
-    pub fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn active_transfer(&self) -> Option<(Source, Direction)> {
+        if self.closed || self.state != State::Connected {
+            return None;
+        }
+        if let Some(download) = &self.incoming_files
+            && download.active()
+        {
+            return Some((Source::RdpReceive(download.offer_id), Direction::Download));
+        }
+        self.clipboard
+            .active_upload()
+            .map(|source| (source, Direction::Upload))
+    }
+
+    pub fn request_disconnect_or_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, direction)) = self.active_transfer() else {
+            self.disconnect_or_reconnect(cx);
+            return;
+        };
+        let mut warnings = Vec::new();
+        direction.append_warning(&mut warnings);
+        transfer::confirm_disconnect(
+            &ui::display_name(&self.title),
+            warnings,
+            &self.window_state.prompts,
+            window,
+            cx,
+            move |view, cx| {
+                if view.is_running()
+                    && view
+                        .active_transfer()
+                        .is_none_or(|(current, _)| current == source)
+                {
+                    view.disconnect_or_reconnect(cx);
+                }
+            },
+        );
+    }
+
+    pub(in crate::app) fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
         if self.is_running() {
             self.close_application_windows(cx);
             self.disconnect();
-            self.resize_task = None;
             cx.emit(PaneEvent::Activity);
             cx.notify();
         } else if self.can_retry_now() {
@@ -1033,12 +1082,6 @@ impl RdpView {
         self.config.remote_app.is_none()
     }
 
-    pub fn receiving_files(&self) -> bool {
-        self.incoming_files
-            .as_ref()
-            .is_some_and(|transfer| !transfer.ready())
-    }
-
     pub fn view_state(&self) -> RdpViewState {
         let pan = self.restore_pan.unwrap_or_else(|| {
             let limits = self
@@ -1080,56 +1123,6 @@ impl RdpView {
         }
         self.pan.0 = self.pan.0.clamp(0., limits.0);
         self.pan.1 = self.pan.1.clamp(0., limits.1);
-    }
-
-    fn request_resize(&mut self, cx: &mut Context<Self>) {
-        // Returning to the last sent size must also cancel an intermediate size
-        // still waiting in the debounce timer.
-        self.resize_task = None;
-        if self.zoom != Zoom::Dynamic
-            || !self.follows_window()
-            || self.displays.switching()
-            || self.state != State::Connected
-            || !self.visible
-            || self.window_state.is_locked()
-        {
-            return;
-        }
-        let current = self
-            .last_resize
-            .current(self.desktop_size, self.desktop_scale);
-        let Some(requested) = resize_request(
-            self.connection_layout(),
-            self.device_scale,
-            self.config.desktop_scale,
-            current,
-        ) else {
-            return;
-        };
-        // Replace a pending resize instead of queueing every pixel of a drag.
-        // This timer exists only while the viewport is actually changing.
-        self.resize_task = Some(cx.spawn(async move |this, cx| {
-            gpui::Timer::after(std::time::Duration::from_millis(120)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.visible
-                    && this.zoom == Zoom::Dynamic
-                    && !this.window_state.is_locked()
-                    && this.state == State::Connected
-                    && this.send(RdpCommand::SetDesktopLayout(requested), cx)
-                {
-                    this.last_resize.sent(requested.size, this.desktop_size);
-                    this.desktop_scale = requested.desktop_scale;
-                    this.window_state.record_values(
-                        "rdp-resize-requested",
-                        [
-                            this.index as u64,
-                            u64::from(requested.size.0),
-                            u64::from(requested.size.1),
-                        ],
-                    );
-                }
-            });
-        }));
     }
 }
 

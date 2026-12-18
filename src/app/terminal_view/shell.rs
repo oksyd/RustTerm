@@ -85,11 +85,29 @@ impl TerminalView {
 
     pub fn offer_restore_directory(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         self.previous_directory = path
-            .filter(|_| !self.production_protected())
+            .filter(|_| !self.production_protected() && !self.configured_production)
+            .filter(|path| self.current_directory().as_ref() != Some(path))
             .filter(|path| {
                 path.starts_with('/') && path.len() <= 4096 && !path.chars().any(char::is_control)
             });
         cx.notify();
+    }
+
+    pub(super) fn can_restore_directory(&self) -> bool {
+        self.previous_directory.is_some()
+            && !self.production_protected()
+            && !self.configured_production
+            && self.viewed_run + 1 == self.runs.len()
+            && !self.show_final_alternate
+            && self.runs.last().is_some_and(|run| {
+                run.state() == rustterm::session::SessionState::Connected && !run.is_read_only()
+            })
+            && self.snapshot.as_ref().is_none_or(|snapshot| {
+                !snapshot.alternate_screen
+                    && (snapshot.shell.shell.is_none() || snapshot.shell.at_prompt)
+                    && snapshot.shell.interaction
+                        != rustterm::terminal::ShellInteraction::HistorySearch
+            })
     }
 
     pub(super) fn restore_previous_directory(
@@ -97,15 +115,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.production_protected()
-            || self.chrome_blocked(cx)
-            || !self.is_running()
-            || self.viewed_run + 1 != self.runs.len()
-            || self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.alternate_screen)
-        {
+        if !self.can_restore_directory() || self.chrome_blocked(cx) {
             return;
         }
         let Some(path) = self.previous_directory.clone() else {
@@ -135,7 +145,7 @@ impl TerminalView {
         let response = window.prompt(
             PromptLevel::Info,
             tr(i18n_key::TERMINAL_RESTORE_DIRECTORY_CONFIRMATION),
-            Some(&detail),
+            Some(&self.operation_detail(&detail)),
             &buttons,
             cx,
         );
@@ -144,12 +154,14 @@ impl TerminalView {
             let _ = this.update(cx, |this, cx| {
                 let valid = permit.is_valid()
                     && this.generation == generation
-                    && this.is_running()
-                    && this.viewed_run + 1 == this.runs.len();
+                    && this.previous_directory.as_ref() == Some(&path)
+                    && this.can_restore_directory();
                 drop(permit);
                 if !valid {
                     return;
                 }
+                this.previous_directory = None;
+                cx.notify();
                 let shell = match (known, choice) {
                     (Some(shell), Some(1)) => shell,
                     (None, Some(1)) => "bash",
@@ -278,9 +290,9 @@ impl TerminalView {
         let response = window.prompt(
             PromptLevel::Info,
             tr(i18n_key::TERMINAL_ENABLE_INTEGRATION_IN_THE_CURRENT_SHELL),
-            Some(tr(
+            Some(&self.operation_detail(tr(
                 i18n_key::TERMINAL_RUN_THIS_ONLY_AT_A_SHELL_PROMPT_CHOOSE_THE_SHELL,
-            )),
+            ))),
             &[tr(i18n_key::COMMON_CANCEL), "Bash", "Zsh", "Fish"],
             cx,
         );

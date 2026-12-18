@@ -106,6 +106,27 @@ fn is_modifier(key: &str) -> bool {
     )
 }
 
+// Wayland uses Xwayland for non-text formats. A headless GPUI clipboard
+// belongs to the app even if the process inherited a desktop's DISPLAY.
+#[cfg(target_os = "linux")]
+fn has_x11_clipboard(cx: &App) -> bool {
+    matches!(cx.compositor_name(), "X11" | "Wayland")
+}
+
+fn read_native_clipboard(
+    cx: &App,
+    cancel: Arc<AtomicBool>,
+    files: bool,
+    sequence: Option<u32>,
+) -> Task<file_clipboard::SelectionRead> {
+    #[cfg(target_os = "linux")]
+    if !has_x11_clipboard(cx) {
+        return Task::ready(Err(file_clipboard::ReadError::Unavailable));
+    }
+    cx.background_executor()
+        .spawn(async move { file_clipboard::read(cancel, files, sequence) })
+}
+
 fn clipboard_text(item: Option<ClipboardItem>) -> ClipboardRead {
     let Some(item) = item else {
         return Ok(None);
@@ -467,22 +488,9 @@ impl RdpView {
         }
         // Local workspace shortcuts are available only after releasing control.
         if !self.captures_keyboard() && mods.control && !mods.alt && !mods.platform {
-            let local = if mods.shift {
-                match key.key.as_str() {
-                    "t" => Some(PaneEvent::NewTab),
-                    "w" => Some(PaneEvent::Close(self.index)),
-                    "d" => Some(PaneEvent::Split(Axis::Horizontal)),
-                    "e" => Some(PaneEvent::Split(Axis::Vertical)),
-                    "j" => Some(PaneEvent::NextPane),
-                    "enter" | "return" => Some(PaneEvent::Zoom),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(local) = local {
+            if let Some(command) = crate::app::pane::PaneCommand::from_key(key) {
                 self.release_input();
-                cx.emit(local);
+                cx.emit(command.event(self.index));
                 window.prevent_default();
                 cx.stop_propagation();
                 return;
@@ -928,9 +936,7 @@ impl RdpView {
         let cancel = Arc::new(AtomicBool::new(false));
         let read_cancel = cancel.clone();
         let completion_cancel = cancel.clone();
-        let pending = cx
-            .background_executor()
-            .spawn(async move { file_clipboard::read(read_cancel, files_enabled, sequence) });
+        let pending = read_native_clipboard(cx, read_cancel, files_enabled, sequence);
         self.clipboard.feedback = Some(Feedback::ReadingFiles);
         let application = self.applications.active;
         #[cfg(windows)]
@@ -1291,6 +1297,10 @@ impl RdpView {
         if self.auxiliary_keyboard_focused() {
             self.clipboard.guard_auxiliary_text();
         }
+        #[cfg(target_os = "linux")]
+        if !has_x11_clipboard(cx) {
+            return Task::ready(Err(file_clipboard::export::ExportError::Unavailable));
+        }
         cx.background_executor()
             .spawn(async move { file_clipboard::export::Snapshot::capture_at(sequence) })
     }
@@ -1333,7 +1343,7 @@ impl RdpView {
         if self.clipboard.has_export()
             && !self.clipboard.auxiliary_text_guarded()
             && !self.auxiliary_keyboard_focused()
-            && ((window.is_window_active() || application_active) || is_x11())
+            && ((window.is_window_active() || application_active) || cx.compositor_name() == "X11")
             && self
                 .clipboard
                 .local_changed_since_copy(&self.read_clipboard(cx))
@@ -1367,7 +1377,7 @@ impl RdpView {
             || self.window_state.prompts.is_busy()
             || !(application_active
                 || self.desktop_clipboard_focused(window)
-                || (is_x11() && self.focus.is_focused(window)))
+                || (cx.compositor_name() == "X11" && self.focus.is_focused(window)))
             || !self.clipboard.export_ready()
             || self.content_publication.is_some()
             || self.clipboard.auxiliary_text_guarded()

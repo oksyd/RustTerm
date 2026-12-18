@@ -195,10 +195,15 @@ impl RdpView {
         folders: Vec<(u32, RdpSharedFolder)>,
         cx: &mut Context<Self>,
     ) {
+        let could_share = self.can_share_session_folder();
         self.shares.enabled = enabled && self.config.remote_app.is_none();
         self.shares.folders = folders;
         if !self.shares.enabled {
             self.shares.selecting = false;
+        }
+        if could_share != self.can_share_session_folder() {
+            cx.emit(PaneEvent::Activity);
+            cx.notify();
         }
         if self.menu.is_some() {
             // A held key must never remove a different drive after a list change.
@@ -213,8 +218,15 @@ impl RdpView {
         }
     }
 
-    fn choose_session_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn can_share_session_folder(&self) -> bool {
+        self.menu_action_enabled(Action::ShareFolder)
+    }
+
+    pub(super) fn choose_session_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::app::local_picker::{self, Purpose};
+        if !self.can_share_session_folder() || !self.input_enabled() {
+            return;
+        }
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
@@ -229,7 +241,7 @@ impl RdpView {
                 if std::mem::take(&mut this.shares.selecting)
                     && valid
                     && this.input_enabled()
-                    && this.menu_action_enabled(Action::ShareFolder)
+                    && this.can_share_session_folder()
                     && let Some(path) = paths.and_then(|mut paths| paths.pop())
                 {
                     this.send(RdpCommand::ShareFolder(path), cx);
@@ -316,6 +328,7 @@ impl RdpView {
 
     pub(super) fn display_label(&self) -> &'static str {
         match self.zoom {
+            Zoom::Dynamic if self.can_retry_viewport() => i18n_key::RDP_DISPLAY_SCALED_SHORT,
             Zoom::Dynamic => i18n_key::RDP_DISPLAY_AUTO_SHORT,
             Zoom::Fit => i18n_key::RDP_DISPLAY_FIT_SHORT,
             Zoom::Actual => i18n_key::RDP_DISPLAY_ACTUAL_SHORT,
@@ -344,12 +357,9 @@ impl RdpView {
             height = self.desktop_size.1,
             scale = format!("{scale:.0}")
         );
-        if self.displays.switching()
-            || (self.zoom == Zoom::Dynamic
-                && matches!(self.last_resize, LastResize::Requested(size) if size != self.desktop_size))
-        {
+        if let Some(status) = self.display_status() {
             text.push('\n');
-            text.push_str(tr(i18n_key::RDP_DISPLAY_WAITING));
+            text.push_str(tr(status));
         }
         text
     }
@@ -601,7 +611,7 @@ impl RdpView {
                         || self
                             .incoming_files
                             .as_ref()
-                            .is_some_and(|transfer| !transfer.ready()))
+                            .is_some_and(|transfer| transfer.active()))
             }
             Action::MuteAudio => self.state == State::Connected && self.config.audio_output.local(),
             Action::Microphone => self.state == State::Connected && self.config.audio_input,
@@ -700,8 +710,8 @@ impl RdpView {
                     Action::Fit => Zoom::Fit,
                     _ => Zoom::Actual,
                 };
-                if self.zoom != zoom {
-                    self.last_resize = LastResize::Cancelled;
+                if self.zoom != zoom || self.can_retry_viewport() {
+                    self.displays.reset_viewport(LastResize::Cancelled);
                 }
                 self.zoom = zoom;
                 self.pan = (0., 0.);
@@ -735,7 +745,7 @@ impl RdpView {
             Action::KeyboardHelp => {
                 self.notice = Some(i18n_key::RDP_CONTROL_CLIPBOARD_HELP);
             }
-            Action::Disconnect => self.disconnect_or_reconnect(cx),
+            Action::Disconnect => self.request_disconnect_or_reconnect(window, cx),
         }
         cx.emit(PaneEvent::Activity);
         cx.notify();
@@ -937,6 +947,9 @@ impl RdpView {
                             Icon::Desktop
                         },
                     ),
+                    Action::Dynamic if self.can_retry_viewport() => {
+                        (i18n_key::RDP_DISPLAY_RETRY, Icon::Refresh)
+                    }
                     Action::Dynamic => (
                         i18n_key::RDP_DISPLAY_DYNAMIC,
                         if self.zoom == Zoom::Dynamic {

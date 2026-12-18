@@ -1,8 +1,60 @@
 //! Read-only transfer summaries. The protocol views own their jobs and controls.
-use crate::app::{file_transfer::format_bytes, ui::Icon};
-use gpui::{Context, Task};
+use crate::app::{file_transfer::format_bytes, interaction::PromptGate, ui::Icon};
+use gpui::{Context, PromptLevel, Task, Window};
 use rustterm::config::Uuid;
+use rustterm::i18n::{messages as key, tr};
 use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Direction {
+    Upload,
+    Download,
+}
+
+impl Direction {
+    pub fn append_warning(self, warnings: &mut Vec<&'static str>) {
+        let warning = match self {
+            Self::Upload => key::WORKSPACE_CLOSE_UPLOADS,
+            Self::Download => key::WORKSPACE_CLOSE_DOWNLOADS,
+        };
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+}
+
+/// Only an explicit disconnect with work at risk needs an extra confirmation.
+pub(super) fn confirm_disconnect<V: 'static>(
+    name: &str,
+    warnings: Vec<&'static str>,
+    gate: &PromptGate,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    finish: impl FnOnce(&mut V, &mut Context<V>) + 'static,
+) {
+    let Some(permit) = gate.acquire() else {
+        return;
+    };
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &rustterm::trf!(key::WORKSPACE_DISCONNECT_NAMED_SESSION, name = name),
+        Some(&warnings.into_iter().map(tr).collect::<Vec<_>>().join("\n")),
+        &[tr(key::COMMON_CANCEL), tr(key::COMMON_DISCONNECT)],
+        cx,
+    );
+    cx.spawn(async move |this, cx| {
+        let yes = answer.await == Ok(1);
+        let _ = this.update(cx, |this, cx| {
+            let valid = permit.is_valid();
+            drop(permit);
+            if yes && valid {
+                finish(this, cx);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {

@@ -31,7 +31,7 @@ impl KeyboardState {
     pub(super) fn acquire(&mut self, _host: &WindowState, _window: &Window) {
         #[cfg(target_os = "linux")]
         {
-            self.observer = Some(_host.keyboard_source.acquire(_window));
+            self.observer = Some(_host.keyboard_source.control(_window));
         }
     }
 
@@ -71,7 +71,7 @@ impl KeyboardState {
         #[cfg(target_os = "linux")]
         {
             self.observer
-                .get_or_insert_with(|| _host.keyboard_source.acquire(_window))
+                .get_or_insert_with(|| _host.keyboard_source.observe(_window))
                 .snapshot()
         }
         #[cfg(windows)]
@@ -143,15 +143,8 @@ impl RdpView {
             && self.pressed_buttons.is_empty()
             && (acquiring || !self.physical_modifiers.modified())
             && self.preedit.is_empty();
-        if !idle
-            && !self
-                .keyboard
-                .initial
-                .as_ref()
-                .is_some_and(|waiter| !waiter.is_closed())
-        {
-            return true;
-        }
+        // Drain native focus events even during a held click or composition.
+        // Only sending an unsolicited lock update requires an idle keyboard.
         let snapshot = self.keyboard.snapshot(&self.window_state, window);
         if let Some(locks) = snapshot {
             // A key may already be held in the UI while its make is behind the

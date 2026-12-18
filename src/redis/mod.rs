@@ -415,6 +415,7 @@ impl RedisClient {
         let (queue, receive) = mpsc::channel(QUEUE_CAPACITY);
         let (send, connected) = oneshot::channel();
         let worker_stop = stop.clone();
+        let attempt = crate::connection_progress::Progress::current();
         runtime()?.spawn(async move {
             let open = async {
                 let tunnel = match route {
@@ -425,6 +426,7 @@ impl RedisClient {
                             .map_err(|(kind, _)| ssh_error(kind))?,
                     ),
                 };
+                crate::connection_progress::Step::Service.begin();
                 tokio::time::timeout(
                     timeout,
                     router::Connection::open(config, secret, sentinel_secret, tunnel),
@@ -435,7 +437,7 @@ impl RedisClient {
             let opened = tokio::select! {
                 biased;
                 _ = worker_stop.cancelled() => Err(RedisError::Disconnected),
-                result = open => result,
+                result = attempt.track(open) => result,
             };
             match opened {
                 Ok(connection) => {

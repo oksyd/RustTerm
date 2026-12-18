@@ -1,4 +1,5 @@
 use rustterm::i18n::messages as i18n_key;
+mod availability;
 mod render;
 mod tabs;
 
@@ -6,7 +7,7 @@ use super::sidebar::LibraryItem;
 use super::{Modal, Workspace};
 use crate::app::forms::{Fields, ProfileKind, SettingsSection};
 use crate::app::layout::Axis;
-use crate::app::pane::{Pane, PaneEvent, SessionTool};
+use crate::app::pane::{Pane, PaneCommand, PaneEvent, SessionTool};
 use crate::app::ui;
 use gpui::{App, Context, KeyDownEvent, Pixels, Window};
 use rustterm::config::{Connection, Profile, Uuid};
@@ -18,14 +19,30 @@ pub(super) enum Menu {
     View,
     Session,
     Help,
-    NewConnection,
+    Child(ChildMenu),
     ConnectionType,
     Tabs(gpui::WindowId),
     Transfers(gpui::WindowId),
+    Notices(gpui::WindowId),
     Create,
     Profile(Uuid),
     Group(Uuid),
     Tab(tabs::TabMenu),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildMenu {
+    NewConnection,
+    RecentlyClosed(Option<tabs::TabMenu>),
+}
+
+impl ChildMenu {
+    fn parent(self) -> Menu {
+        match self {
+            Self::NewConnection | Self::RecentlyClosed(None) => Menu::File,
+            Self::RecentlyClosed(Some(context)) => Menu::Tab(context),
+        }
+    }
 }
 pub(super) const APPLICATION_MENUS: [(Menu, &str); 5] = [
     (Menu::File, i18n_key::COMMON_FILE),
@@ -39,11 +56,13 @@ pub(super) enum MenuAction {
     FilterType(Option<super::connection_kind::ConnectionKind>),
     ActivateTab(usize),
     ShowTransfers(super::transfers::TransferTarget),
+    ShowNotice { id: u64, pane: Option<usize> },
     Palette,
     QuickOpen,
     Forwards,
-    NewTerminal,
-    NewConnection,
+    Session(PaneCommand),
+    ReopenClosedTab(usize),
+    OpenChild(ChildMenu),
     NewLocal,
     NewSsh,
     NewTelnet,
@@ -71,17 +90,12 @@ pub(super) enum MenuAction {
     Search,
     Files,
     Filter,
-    SplitHorizontal,
-    SplitVertical,
-    NextPane,
     NextTab,
     Sidebar,
-    Zoom,
     LineNumbers,
     LineTimestamps,
     Highlight,
     Disconnect,
-    Close,
     Trust,
     Help,
     EditProfile,
@@ -104,6 +118,30 @@ struct MenuItem {
     action: MenuAction,
 }
 impl MenuItem {
+    const fn session(label: &'static str, command: PaneCommand) -> Self {
+        Self::new(label, "", MenuAction::Session(command))
+    }
+
+    fn binding<'a>(
+        &self,
+        config: &'a rustterm::config::Settings,
+        pane: Option<&Pane>,
+        cx: &App,
+    ) -> &'a str {
+        use rustterm::config::ShortcutAction;
+        match self.action {
+            MenuAction::Session(command) => command.shortcut(),
+            MenuAction::Palette => config.shortcuts.label(ShortcutAction::Palette),
+            MenuAction::QuickOpen => config.shortcuts.label(ShortcutAction::QuickOpen),
+            MenuAction::Sidebar => config.shortcuts.label(ShortcutAction::Sidebar),
+            MenuAction::Search => config.shortcuts.label(ShortcutAction::Search),
+            MenuAction::Disconnect if matches!(pane, Some(Pane::Terminal(view)) if !view.read(cx).is_running()) => {
+                "Ctrl+Shift+R"
+            }
+            _ => self.shortcut,
+        }
+    }
+
     const fn new(label: &'static str, shortcut: &'static str, action: MenuAction) -> Self {
         Self {
             label: std::borrow::Cow::Borrowed(label),
@@ -113,14 +151,29 @@ impl MenuItem {
     }
 }
 const BUTTON_MENUS: [Menu; 2] = [Menu::Create, Menu::ConnectionType];
-const TAB_BUTTON_INDEX: usize = APPLICATION_MENUS.len() + BUTTON_MENUS.len();
-const TRANSFER_BUTTON_INDEX: usize = TAB_BUTTON_INDEX + 1;
-pub(super) const MENU_BUTTON_COUNT: usize = TRANSFER_BUTTON_INDEX + 1;
+// Only the open window-local menu measures its trigger.
+const WINDOW_BUTTON_INDEX: usize = APPLICATION_MENUS.len() + BUTTON_MENUS.len();
+pub(super) const MENU_BUTTON_COUNT: usize = WINDOW_BUTTON_INDEX + 1;
 
 impl Menu {
+    fn root(self) -> Self {
+        match self {
+            Self::Child(child) => child.parent(),
+            other => other,
+        }
+    }
+
+    fn host_id(self) -> Option<gpui::WindowId> {
+        match self {
+            Self::Tabs(id) | Self::Transfers(id) | Self::Notices(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub(super) fn category(self) -> Option<Self> {
         match self {
-            Self::File | Self::NewConnection => Some(Self::File),
+            Self::Child(child) => child.parent().category(),
+            Self::File => Some(Self::File),
             Self::Edit | Self::View | Self::Session | Self::Help => Some(self),
             Self::Create
             | Self::Profile(_)
@@ -128,7 +181,8 @@ impl Menu {
             | Self::Tab(_)
             | Self::ConnectionType
             | Self::Tabs(_)
-            | Self::Transfers(_) => None,
+            | Self::Transfers(_)
+            | Self::Notices(_) => None,
         }
     }
 
@@ -140,11 +194,8 @@ impl Menu {
     }
 
     fn button_index(self) -> Option<usize> {
-        if matches!(self, Menu::Transfers(_)) {
-            return Some(TRANSFER_BUTTON_INDEX);
-        }
-        if matches!(self, Menu::Tabs(_)) {
-            return Some(TAB_BUTTON_INDEX);
+        if self.host_id().is_some() {
+            return Some(WINDOW_BUTTON_INDEX);
         }
         self.category_index().or_else(|| {
             BUTTON_MENUS
@@ -157,17 +208,24 @@ impl Menu {
     fn items(self) -> &'static [MenuItem] {
         use MenuAction::*;
         match self {
-            Self::ConnectionType | Self::Tabs(_) | Self::Transfers(_) => &[],
+            Self::ConnectionType
+            | Self::Tabs(_)
+            | Self::Transfers(_)
+            | Self::Notices(_)
+            | Self::Child(ChildMenu::RecentlyClosed(_)) => &[],
             Self::Tab(menu) => menu.items(),
             Self::File => {
                 const {
                     &[
-                        MenuItem::new(
+                        MenuItem::session(
                             i18n_key::WORKSPACE_NEW_LOCAL_TERMINAL,
-                            "Ctrl+Shift+T",
-                            NewTerminal,
+                            PaneCommand::NewTab,
                         ),
-                        MenuItem::new(i18n_key::COMMON_NEW_CONNECTION, "", NewConnection),
+                        MenuItem::new(
+                            i18n_key::COMMON_NEW_CONNECTION,
+                            "",
+                            OpenChild(ChildMenu::NewConnection),
+                        ),
                         MenuItem::new(i18n_key::WORKSPACE_QUICK_OPEN_CONNECTION, "", QuickOpen),
                         MenuItem::new(i18n_key::RDP_FILE_IMPORT, "", ImportRdp),
                         MenuItem::new(i18n_key::WORKSPACE_NEW_GROUP, "", NewGroup),
@@ -192,22 +250,16 @@ impl Menu {
                 const {
                     &[
                         MenuItem::new(i18n_key::WORKSPACE_SHOW_CONNECTION_SIDEBAR, "", Sidebar),
-                        MenuItem::new(
-                            i18n_key::WORKSPACE_ZOOM_CURRENT_PANE,
-                            "Ctrl+Shift+Enter",
-                            Zoom,
-                        ),
-                        MenuItem::new(
+                        MenuItem::session(i18n_key::WORKSPACE_ZOOM_CURRENT_PANE, PaneCommand::Zoom),
+                        MenuItem::session(
                             i18n_key::WORKSPACE_DUPLICATE_CONNECTION_TO_THE_RIGHT,
-                            "Ctrl+Shift+D",
-                            SplitHorizontal,
+                            PaneCommand::Split(Axis::Horizontal),
                         ),
-                        MenuItem::new(
+                        MenuItem::session(
                             i18n_key::WORKSPACE_DUPLICATE_CONNECTION_BELOW,
-                            "Ctrl+Shift+E",
-                            SplitVertical,
+                            PaneCommand::Split(Axis::Vertical),
                         ),
-                        MenuItem::new(i18n_key::WORKSPACE_NEXT_PANE, "Ctrl+Shift+J", NextPane),
+                        MenuItem::session(i18n_key::WORKSPACE_NEXT_PANE, PaneCommand::NextPane),
                         MenuItem::new(i18n_key::WORKSPACE_NEXT_TAB, "Ctrl+Tab", NextTab),
                         MenuItem::new(i18n_key::WORKSPACE_SHOW_LINE_NUMBERS, "", LineNumbers),
                         MenuItem::new(
@@ -229,10 +281,9 @@ impl Menu {
                             "",
                             Disconnect,
                         ),
-                        MenuItem::new(
+                        MenuItem::session(
                             i18n_key::WORKSPACE_CLOSE_CURRENT_PANE,
-                            "Ctrl+Shift+W",
-                            Close,
+                            PaneCommand::Close,
                         ),
                         MenuItem::new(i18n_key::WORKSPACE_MANAGE_TRUSTED_HOSTS, "", Trust),
                         MenuItem::new(i18n_key::WORKSPACE_NEW_GROUP, "", NewGroup),
@@ -247,7 +298,7 @@ impl Menu {
                     ]
                 }
             }
-            Self::NewConnection => {
+            Self::Child(ChildMenu::NewConnection) => {
                 let items = Self::Create.items();
                 &items[..items.len() - 1]
             }
@@ -316,8 +367,86 @@ impl Menu {
 }
 
 impl Workspace {
+    pub(super) fn palette_commands(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<(MenuAction, &'static str, &str)> {
+        use MenuAction::*;
+        let pane = self.panes.get(&self.window_focus(window));
+        [Menu::File, Menu::Edit, Menu::View, Menu::Session]
+            .into_iter()
+            .flat_map(Menu::items)
+            .filter(|item| {
+                matches!(
+                    item.action,
+                    QuickOpen
+                        | Settings
+                        | Lock
+                        | Search
+                        | Files
+                        | Forwards
+                        | Session(
+                            PaneCommand::NewTab
+                                | PaneCommand::Split(_)
+                                | PaneCommand::Zoom
+                                | PaneCommand::NextPane
+                        )
+                )
+            })
+            .map(|item| {
+                (
+                    item.action,
+                    item.label.as_ref(),
+                    item.binding(&self.config.settings, pane, cx),
+                )
+            })
+            .collect()
+    }
+
     fn menu_items(&self, menu: Menu, cx: &App) -> Vec<MenuItem> {
         match menu {
+            Menu::File | Menu::Tab(_) => {
+                let mut items = menu.items().to_vec();
+                if let Some((id, _)) = self.last_closed_tab() {
+                    let index = items
+                        .iter()
+                        .position(|item| item.action == MenuAction::ImportRdp)
+                        .unwrap_or(items.len());
+                    items.insert(
+                        index,
+                        MenuItem::new(
+                            i18n_key::WORKSPACE_REOPEN_CLOSED_TAB,
+                            "",
+                            MenuAction::ReopenClosedTab(id),
+                        ),
+                    );
+                    if self.recent_tabs().len() > 1 {
+                        let tab = if let Menu::Tab(context) = menu {
+                            Some(context)
+                        } else {
+                            None
+                        };
+                        items.insert(
+                            index + 1,
+                            MenuItem::new(
+                                i18n_key::WORKSPACE_RECENTLY_CLOSED,
+                                "",
+                                MenuAction::OpenChild(ChildMenu::RecentlyClosed(tab)),
+                            ),
+                        );
+                    }
+                }
+                items
+            }
+            Menu::Child(ChildMenu::RecentlyClosed(_)) => self
+                .recent_tabs()
+                .map(|(id, label)| MenuItem {
+                    label: label.into(),
+                    shortcut: "",
+                    action: MenuAction::ReopenClosedTab(id),
+                })
+                .collect(),
             Menu::ConnectionType => std::iter::once(MenuItem::new(
                 i18n_key::WORKSPACE_ALL_TYPES,
                 "",
@@ -331,6 +460,14 @@ impl Workspace {
                     }),
             )
             .collect(),
+            Menu::Notices(host) => self
+                .notice_entries(host)
+                .map(|(id, pane, caption)| MenuItem {
+                    label: caption.into(),
+                    shortcut: "",
+                    action: MenuAction::ShowNotice { id, pane },
+                })
+                .collect(),
             Menu::Transfers(host) => self
                 .background_transfers(host, cx)
                 .into_iter()
@@ -435,20 +572,17 @@ impl Workspace {
 
     pub(super) fn menu_button_bounds(&self, menu: Menu, cx: &Context<Self>) -> gpui::Canvas<()> {
         ui::popup::measure_button(cx, move |this, bounds| {
-            let state = match menu {
-                Menu::Tabs(id) | Menu::Transfers(id)
-                    if id != this.primary.state.handle.window_id() =>
-                {
-                    let Some(host) = this.detached.get_mut(&id) else {
-                        return false;
-                    };
-                    &mut host.ui.menu
+            let state = if let Some(id) = menu.host_id() {
+                let Some(host) = this.host_by_id_mut(id) else {
+                    return false;
+                };
+                if host.ui.menu.open != Some(menu) {
+                    return false;
                 }
-                _ => &mut this.primary.ui.menu,
+                &mut host.ui.menu
+            } else {
+                &mut this.primary.ui.menu
             };
-            if matches!(menu, Menu::Tabs(_) | Menu::Transfers(_)) && state.open != Some(menu) {
-                return false;
-            }
             let Some(index) = menu.button_index() else {
                 return false;
             };
@@ -471,22 +605,21 @@ impl Workspace {
         }
     }
 
-    pub(super) fn return_to_parent_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.primary.ui.menu.open != Some(Menu::NewConnection) {
+    fn return_to_parent_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Menu::Child(child)) = self.menu_in(window) else {
             return;
-        }
-        self.primary.ui.menu.open = Some(Menu::File);
-        self.primary.ui.menu.index = Menu::File
-            .items()
+        };
+        let parent = child.parent();
+        let index = self
+            .menu_items(parent, cx)
             .iter()
-            .position(|item| item.action == MenuAction::NewConnection)
-            .expect("File contains the new connection submenu");
-        self.primary
-            .ui
-            .menu
-            .scroll
-            .scroll_to_item(self.primary.ui.menu.index);
-        self.primary.ui.menu.focus.focus(window);
+            .position(|item| item.action == MenuAction::OpenChild(child))
+            .unwrap_or_default();
+        let state = &mut self.ui_for_mut(window).menu;
+        state.open = Some(parent);
+        state.select(index, MenuAction::OpenChild(child));
+        state.scroll.scroll_to_item(index);
+        state.focus.focus(window);
         cx.notify();
     }
 
@@ -545,7 +678,7 @@ impl Workspace {
                 self.remember_popup_focus(window, cx);
             }
             self.release_rdp_control(cx);
-            if matches!(menu, Menu::Tabs(_) | Menu::Transfers(_))
+            if menu.host_id().is_some()
                 && let Some(index) = menu.button_index()
             {
                 self.ui_for_mut(window).menu.button_bounds[index] = None;
@@ -567,21 +700,63 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn align_transfer_menu(&mut self, items: &[MenuItem], window: &mut Window, cx: &App) -> bool {
+    fn align_live_menu(
+        &mut self,
+        menu: Menu,
+        items: &[MenuItem],
+        window: &mut Window,
+        cx: &App,
+    ) -> bool {
+        let minimum = match menu {
+            Menu::Transfers(_) => 1,
+            Menu::Notices(_) | Menu::Child(ChildMenu::RecentlyClosed(_)) => 2,
+            _ => return true,
+        };
         let state = &mut self.ui_for_mut(window).menu;
-        if let Some(target) = state.transfer
-            && let Some(index) = items
-                .iter()
-                .position(|item| item.action == MenuAction::ShowTransfers(target))
+        if items.len() >= minimum
+            && let Some(action) = state.tracked
+            && let Some(index) = items.iter().position(|item| item.action == action)
         {
             if state.index != index {
                 state.index = index;
-                state.scroll.scroll_to_item(index);
+                state.scroll_for(menu).scroll_to_item(index);
             }
             return true;
         }
         self.dismiss_menu(window, cx);
         false
+    }
+
+    fn dismiss_list_item(
+        &mut self,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let MenuAction::ShowNotice { id, .. } = action else {
+            return;
+        };
+        let menu = Menu::Notices(window.window_handle().window_id());
+        if self.menu_in(window) != Some(menu) || !self.action_enabled(action, window, cx) {
+            return;
+        }
+        let items = self.menu_items(menu, cx);
+        let Some(index) = items.iter().position(|item| item.action == action) else {
+            return;
+        };
+        self.notices.dismiss(id);
+        let state = &mut self.ui_for_mut(window).menu;
+        if items.len() <= 2 {
+            self.dismiss_menu(window, cx);
+        } else if state.tracked == Some(action) {
+            // Only a deliberate dismissal may transfer selection to a neighbour.
+            if let Some(next) = items.get(index + 1) {
+                state.select(index, next.action);
+            } else if let Some(previous) = index.checked_sub(1) {
+                state.select(previous, items[previous].action);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn menu_key(
@@ -601,7 +776,7 @@ impl Workspace {
             return false;
         }
         let items = self.menu_items(menu, cx);
-        if matches!(menu, Menu::Transfers(_)) && !self.align_transfer_menu(&items, window, cx) {
+        if !self.align_live_menu(menu, &items, window, cx) {
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();
@@ -617,7 +792,7 @@ impl Workspace {
             .map(|item| self.action_enabled(item.action, window, cx))
             .collect();
         match event.keystroke.key.as_str() {
-            "escape" | "left" if menu == Menu::NewConnection => {
+            "escape" | "left" if matches!(menu, Menu::Child(_)) => {
                 self.return_to_parent_menu(window, cx);
             }
             "escape" => {
@@ -633,12 +808,10 @@ impl Workspace {
                 }
             }
             "right"
-                if items
-                    .get(self.ui_for(window).menu.index)
-                    .map(|item| item.action)
-                    == Some(MenuAction::NewConnection) =>
+                if let Some(item) = items.get(self.ui_for(window).menu.index)
+                    && matches!(item.action, MenuAction::OpenChild(_)) =>
             {
-                self.menu_action(MenuAction::NewConnection, window, cx);
+                self.menu_action(item.action, window, cx);
             }
             "left" | "right" => {
                 if let Some(index) = menu.category_index() {
@@ -671,135 +844,13 @@ impl Workspace {
             _ => {}
         }
         if let Some(menu) = self.ui_for(window).menu.open {
-            if menu == Menu::NewConnection {
-                self.ui_for(window)
-                    .menu
-                    .submenu_scroll
-                    .scroll_to_item(self.ui_for(window).menu.index);
-            } else {
-                self.ui_for(window)
-                    .menu
-                    .scroll
-                    .scroll_to_item(self.ui_for(window).menu.index);
-            }
+            let state = &self.ui_for(window).menu;
+            state.scroll_for(menu).scroll_to_item(state.index);
         }
         cx.stop_propagation();
         window.prevent_default();
         cx.notify();
         true
-    }
-    fn action_enabled(&self, action: MenuAction, window: &Window, cx: &App) -> bool {
-        if self.lock_screen.locked {
-            return false;
-        }
-        use MenuAction::*;
-        if action.is_tab_action() {
-            return self.tab_action_enabled(action, window, cx);
-        }
-        if matches!(action, NewSubgroup | EditGroup | DeleteGroup | GroupToRoot) {
-            return self
-                .primary
-                .ui
-                .menu
-                .open
-                .and_then(|menu| match menu {
-                    Menu::Group(id) => Some(id),
-                    _ => None,
-                })
-                .and_then(|id| self.config.groups.iter().find(|g| g.id == id))
-                .is_some_and(|g| action != GroupToRoot || g.parent.is_some());
-        }
-        if action == ExportRdp {
-            return self
-                .primary
-                .ui
-                .menu
-                .open
-                .and_then(|menu| menu.profile(&self.config.profiles))
-                .is_some_and(|p| matches!(p.connection, Connection::Rdp(_)));
-        }
-        if matches!(action, NewConnection) {
-            return self.application_menu() == Some(Menu::File);
-        }
-        let focused = self.window_focus(window);
-        let pane = self.panes.get(&focused);
-        let overlay = self.window_dock(window).overlay;
-        if matches!(
-            action,
-            EditProfile | OpenProfile | OpenProfileRight | OpenProfileBelow | DeleteProfile
-        ) {
-            return self
-                .primary
-                .ui
-                .menu
-                .open
-                .and_then(|menu| menu.profile(&self.config.profiles))
-                .is_some()
-                && (!matches!(action, OpenProfileRight | OpenProfileBelow)
-                    || (!overlay && pane.is_some()));
-        }
-        // Utility overlays cover pane content; workspace navigation stays available.
-        if overlay
-            && matches!(
-                action,
-                Copy | Paste
-                    | Search
-                    | SplitHorizontal
-                    | SplitVertical
-                    | Zoom
-                    | LineNumbers
-                    | LineTimestamps
-                    | Highlight
-                    | Disconnect
-                    | Close
-            )
-        {
-            return false;
-        }
-        if matches!(action, Files) {
-            return self.files.contains_key(&focused)
-                || pane.is_some_and(
-                    |p| matches!(p, Pane::Terminal(view) if view.read(cx).sftp_client().is_some()),
-                );
-        }
-        if matches!(action, Forwards) {
-            return true;
-        }
-        if matches!(action, Copy | Paste) {
-            return match pane {
-                Some(Pane::Terminal(view)) => {
-                    let view = view.read(cx);
-                    view.history_actions_allowed(cx)
-                        && (matches!(action, Copy)
-                            || view
-                                .history_run()
-                                .is_some_and(|run| view.can_insert_history_command(run)))
-                }
-                Some(Pane::Database(_) | Pane::Elasticsearch(_)) => true,
-                _ => false,
-            };
-        }
-        if matches!(action, LineNumbers | LineTimestamps | Highlight) {
-            return matches!(pane, Some(Pane::Terminal(_)));
-        }
-        if matches!(action, Search) {
-            return pane.is_some_and(Pane::can_search);
-        }
-        if matches!(action, Zoom) {
-            let (tab, zoomed) = self.window_selection(window);
-            return zoomed.is_some() || tab.is_some_and(|tab| tab.layout.is_split());
-        }
-        !matches!(
-            action,
-            Copy | Paste
-                | Search
-                | SplitHorizontal
-                | SplitVertical
-                | NextPane
-                | Disconnect
-                | Close
-                | Zoom
-        ) || pane.is_some()
     }
     pub(super) fn menu_action(
         &mut self,
@@ -816,12 +867,16 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if matches!(action, MenuAction::NewConnection) {
-            if self.ui_for(window).menu.open != Some(Menu::NewConnection) {
-                self.ui_for_mut(window).menu.open = Some(Menu::NewConnection);
-                self.ui_for_mut(window).menu.index = 0;
-                self.ui_for(window).menu.submenu_scroll.scroll_to_item(0);
-                self.ui_for(window).menu.focus.focus(window);
+        if let MenuAction::OpenChild(child) = action {
+            let menu = Menu::Child(child);
+            if self.menu_in(window) != Some(menu)
+                && let Some(first) = self.menu_items(menu, cx).first()
+            {
+                let state = &mut self.ui_for_mut(window).menu;
+                state.open = Some(menu);
+                state.select(0, first.action);
+                state.submenu_scroll.scroll_to_item(0);
+                state.focus.focus(window);
                 cx.notify();
             }
             return;
@@ -839,7 +894,10 @@ impl Workspace {
             .and_then(|menu| menu.profile(&self.config.profiles))
             .cloned();
         use MenuAction::*;
-        if matches!(action, Copy | Paste | Search | Disconnect | Close | Zoom) {
+        if matches!(
+            action,
+            Copy | Paste | Search | Disconnect | Session(PaneCommand::Close | PaneCommand::Zoom)
+        ) {
             self.restore_focus(window, cx);
         }
         let focused = self.window_focus(window);
@@ -852,32 +910,22 @@ impl Workspace {
                 cx.notify();
             }
             ShowTransfers(id) => self.show_transfers(id, window, cx),
+            ShowNotice { id, .. } => self.reveal_notice(id, window, cx),
             ActivateTab(id) => self.select_hosted_tab(id, window, cx),
             NewTabSession | SessionAlias | SetTabPinned(_) | CloseTab | CloseOtherTabs
             | CloseTabsToRight | CloseTabGroup => {
                 return;
             }
-            NewConnection => self.toggle_menu(Menu::NewConnection, window, cx),
+            OpenChild(_) => return,
             Palette => self.toggle_palette(super::palette::PaletteScope::Commands, window, cx),
             QuickOpen => self.toggle_palette(super::palette::PaletteScope::Connections, window, cx),
-            Forwards => self.open_tunnels(window, cx),
+            Forwards => self.open_all_ports(window, cx),
             EditProfile | OpenProfile | OpenProfileRight | OpenProfileBelow | DeleteProfile => {
                 let Some(profile) = profile else { return };
                 match action {
                     EditProfile => {
-                        let kind = match &profile.connection {
-                            Connection::Local(_) => ProfileKind::Local,
-                            Connection::Ssh(_) => ProfileKind::Ssh,
-                            Connection::Telnet(_) => ProfileKind::Telnet,
-                            Connection::Redis(_) => ProfileKind::Redis,
-                            Connection::Pve(_) => ProfileKind::Pve,
-                            Connection::Elasticsearch(_) => ProfileKind::Elasticsearch,
-                            Connection::Mysql(_) => ProfileKind::Mysql,
-                            Connection::ClickHouse(_) => ProfileKind::ClickHouse,
-                            Connection::Postgres(_) => ProfileKind::Postgres,
-                            Connection::Sqlite(_) => ProfileKind::Sqlite,
-                            Connection::Rdp(_) => ProfileKind::Rdp,
-                        };
+                        let kind = super::connection_kind::ConnectionKind::of(&profile.connection)
+                            .profile_kind();
                         self.edit_profile(Some(profile), kind, window, cx);
                     }
                     OpenProfile => self.open_or_focus_profile(profile, window, cx),
@@ -891,7 +939,8 @@ impl Workspace {
                     _ => return,
                 }
             }
-            NewTerminal => self.pane_event(&PaneEvent::NewTab, window, cx),
+            Session(command) => self.pane_event(&command.event(focused), window, cx),
+            ReopenClosedTab(id) => self.reopen_closed_tab(id, window, cx),
             NewLocal => self.edit_profile(None, ProfileKind::Local, window, cx),
             NewSsh => self.edit_profile(None, ProfileKind::Ssh, window, cx),
             NewTelnet => self.edit_profile(None, ProfileKind::Telnet, window, cx),
@@ -924,9 +973,14 @@ impl Workspace {
                     self.save(cx);
                 }
             }
-            Settings => self.open_settings(SettingsSection::General, window, cx),
+            Settings => self.open_general_settings(window, cx),
             Updates => self.open_settings(SettingsSection::Updates, window, cx),
-            Lock => self.lock_workspace(window, cx),
+            Lock => self.in_workspace_window(
+                self.primary.state.handle,
+                window,
+                cx,
+                Self::lock_workspace,
+            ),
             Quit => {
                 self.request_exit(window, cx);
             }
@@ -939,11 +993,7 @@ impl Workspace {
             Copy | Paste | Disconnect => match self.panes.get(&focused) {
                 Some(Pane::Pending(view)) => {
                     if matches!(action, Disconnect) && !view.read(cx).scheduled() {
-                        self.pane_event(
-                            &crate::app::pane::PaneEvent::Reconnect(focused),
-                            window,
-                            cx,
-                        );
+                        self.pane_event(&PaneEvent::Reconnect(focused), window, cx);
                     }
                 }
                 Some(Pane::Terminal(pane)) => pane.update(cx, |p, cx| match action {
@@ -977,7 +1027,7 @@ impl Workspace {
                 }),
                 Some(Pane::Rdp(pane)) => {
                     if matches!(action, Disconnect) {
-                        pane.update(cx, |p, cx| p.disconnect_or_reconnect(cx));
+                        pane.update(cx, |p, cx| p.request_disconnect_or_reconnect(window, cx));
                     }
                 }
                 None => {}
@@ -989,10 +1039,6 @@ impl Workspace {
                 self.session_filter.read(cx).focus(window);
             }
             Sidebar => self.toggle_sidebar(window, cx),
-            Zoom => self.toggle_zoom(window, cx),
-            SplitHorizontal => self.split(Axis::Horizontal, window, cx),
-            SplitVertical => self.split(Axis::Vertical, window, cx),
-            NextPane => self.pane_event(&PaneEvent::NextPane, window, cx),
             NextTab => {
                 self.preview_tab_switch(false, window, cx);
                 self.commit_tab_switch(window, cx);
@@ -1010,7 +1056,6 @@ impl Workspace {
                 }
                 self.save(cx);
             }
-            Close => self.confirm_hosted_close(vec![focused], window, cx),
             Trust => self.open_trust(window, cx),
             Help => {
                 self.remember_popup_focus(window, cx);
@@ -1024,6 +1069,127 @@ impl Workspace {
 mod tests {
     use super::*;
     use rustterm::config::LocalConfig;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn shared_actions_explain_empty_copy_and_block_zoom_behind_tools(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(760.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(
+                ws.action_disabled_reason(MenuAction::Copy, window, cx),
+                Some(i18n_key::TERMINAL_NO_SELECTION)
+            );
+            ws.split(Axis::Horizontal, window, cx);
+            assert!(ws.primary.selected().unwrap().layout.is_split());
+            ws.primary.dock.overlay = true;
+            ws.pane_event(&PaneEvent::Zoom, window, cx);
+            assert!(ws.primary.zoomed.is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn shared_actions_respect_pane_space_and_count(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(410.), gpui::px(560.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(!ws.action_enabled(
+                MenuAction::Session(PaneCommand::Split(Axis::Horizontal)),
+                window,
+                cx
+            ));
+            assert!(!ws.action_enabled(MenuAction::Session(PaneCommand::NextPane), window, cx));
+            assert!(!ws.action_enabled(MenuAction::Session(PaneCommand::Zoom), window, cx));
+            ws.menu_action(
+                MenuAction::Session(PaneCommand::Split(Axis::Horizontal)),
+                window,
+                cx,
+            );
+            assert!(ws.notices.latest().is_none());
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(880.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.action_enabled(
+                MenuAction::Session(PaneCommand::Split(Axis::Horizontal)),
+                window,
+                cx
+            ));
+            ws.menu_action(
+                MenuAction::Session(PaneCommand::Split(Axis::Horizontal)),
+                window,
+                cx,
+            );
+            assert!(ws.action_enabled(MenuAction::Session(PaneCommand::NextPane), window, cx));
+            assert!(ws.action_enabled(MenuAction::Session(PaneCommand::Zoom), window, cx));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn split_availability_and_placement_agree_at_the_exact_divider_width(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(500.), gpui::px(610.)));
+        cx.run_until_parked();
+        let exact = owner.update_in(cx, |ws, window, cx| {
+            let minimum = ws.panes[&ws.window_focus(window)].minimum_size(cx).0;
+            let border = f32::from(window.viewport_size().width) - ws.primary.ui.area.0;
+            border + minimum * 2. + crate::app::layout::WorkspaceLayout::DIVIDER_WIDTH
+        });
+        let split = MenuAction::Session(PaneCommand::Split(Axis::Horizontal));
+        for (width, fits) in [(exact - 1., false), (exact, true)] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(610.)));
+            cx.run_until_parked();
+            owner.update_in(cx, |ws, window, cx| {
+                assert_eq!(ws.action_enabled(split, window, cx), fits, "{width}");
+                ws.menu_action(split, window, cx);
+                assert_eq!(ws.primary.selected().unwrap().layout.is_split(), fits);
+                assert!(ws.notices.latest().is_none());
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn removed_target_blocks_duplication_but_not_an_explicit_new_neighbour(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(660.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let id = ws.window_focus(window);
+            let old = ws.pane_profiles.get(&id).unwrap().clone();
+            ws.pane_profiles.bind(id, old.clone(), &[old]);
+            ws.pane_profiles.refresh(&[]);
+            let right = Axis::Horizontal;
+            assert_eq!(
+                ws.action_disabled_reason(
+                    MenuAction::Session(PaneCommand::Split(right)),
+                    window,
+                    cx
+                ),
+                Some(i18n_key::WORKSPACE_TARGET_REMOVED)
+            );
+            let other = Profile::local(
+                "Another",
+                LocalConfig {
+                    shell: "/bin/true".into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(ws.profile_split_disabled(&other, right, window, cx), None);
+            ws.connect_profile(other, Some(right), window, cx);
+            assert!(ws.primary.selected().unwrap().layout.is_split());
+        });
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

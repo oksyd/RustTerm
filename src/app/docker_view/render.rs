@@ -590,8 +590,8 @@ impl DockerView {
             .into_any_element()
     }
     fn log_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.log_rows.clone();
-        let width = self.log_width;
+        let rows = self.log_viewport.rows.clone();
+        let width = self.log_viewport.width;
         let count = rows.len();
         let list = uniform_list(
             "docker-log-lines",
@@ -599,23 +599,24 @@ impl DockerView {
             cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
                 range
                     .map(|i| {
+                        let (_, line) = &rows[i];
                         div()
-                            .h(px(22.))
+                            .h(px(logs::LINE_HEIGHT))
                             .px_3()
                             .text_size(px(12.))
                             .font_family(ui::MONOSPACE_FONT)
-                            .text_color(rgb(if rows[i].stderr {
+                            .text_color(rgb(if line.stderr {
                                 ui::colors().warning
                             } else {
                                 ui::colors().text
                             }))
-                            .child(rows[i].text.clone())
+                            .child(line.text.clone())
                             .into_any_element()
                     })
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.log_scroll.clone())
+        .track_scroll(self.log_viewport.vertical.clone())
         .w(px(width))
         .h_full();
         let mut body = div()
@@ -658,12 +659,9 @@ impl DockerView {
                             Icon::ChevronDown,
                             key::DOCKER_SCROLL_BOTTOM,
                         )
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.log_follow = true;
-                            this.log_scroll.scroll_to_item(
-                                count.saturating_sub(1),
-                                gpui::ScrollStrategy::Bottom,
-                            );
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.log_viewport.latest();
+                            cx.notify();
                         })),
                     ),
             )
@@ -678,8 +676,7 @@ impl DockerView {
                     .child(
                         div()
                             .id("docker-log-horizontal")
-                            .track_scroll(&self.log_horizontal)
-                            .on_scroll_wheel(cx.listener(|this, _, _, _| this.log_follow = false))
+                            .track_scroll(&self.log_viewport.horizontal)
                             .size_full()
                             .overflow_x_scroll()
                             .map(ui::preserve_scroll_axes)
@@ -687,8 +684,8 @@ impl DockerView {
                     )
                     .child(ui::scrollbars(
                         "docker-log-bars",
-                        Some(self.log_horizontal.clone()),
-                        Some(self.log_scroll.0.borrow().base_handle.clone()),
+                        Some(self.log_viewport.horizontal.clone()),
+                        Some(self.log_viewport.vertical.0.borrow().base_handle.clone()),
                     )),
             )
             .child(

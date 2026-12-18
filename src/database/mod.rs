@@ -307,6 +307,7 @@ impl DatabaseClient {
         let worker_transaction = transaction.clone();
         let monitor_timeout =
             Duration::from_secs(config.server().map_or(10, |c| c.timeout_secs).clamp(1, 30));
+        let attempt = crate::connection_progress::Progress::current();
         runtime()?.spawn(async move {
             let guard = worker_stop.clone().drop_guard();
             let query_timeout = Duration::from_secs(config.query_timeout_secs());
@@ -322,6 +323,12 @@ impl DatabaseClient {
                     ),
                     crate::connection_route::Route::Direct => None,
                 };
+                let step = if matches!(config, DatabaseConfig::Sqlite(_)) {
+                    crate::connection_progress::Step::DatabaseFile
+                } else {
+                    crate::connection_progress::Step::Service
+                };
+                step.begin();
                 tokio::time::timeout(
                     connection_timeout,
                     Connection::open(config, secret, tunnel, opening_stop.clone()),
@@ -332,7 +339,7 @@ impl DatabaseClient {
             let opened = tokio::select! {
                 biased;
                 _ = worker_stop.cancelled() => Err(DatabaseError::Cancelled),
-                result = open => result,
+                result = attempt.track(open) => result,
             };
             match opened {
                 Ok(connection) => {

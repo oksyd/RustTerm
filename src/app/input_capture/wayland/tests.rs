@@ -8,6 +8,8 @@ use std::{
 };
 use wayland_client::protocol::wl_compositor;
 
+mod text_input;
+
 #[test]
 fn surface_lease_rejects_overlap_and_releases_on_drop() {
     let first = SurfaceLease::acquire(1, 2).unwrap();
@@ -56,6 +58,23 @@ fn event(stream: &mut UnixStream, object: u32, opcode: u16, payload: &[u8]) {
     stream.write_all(&bytes).unwrap();
 }
 
+fn request(stream: &mut UnixStream) -> (u32, u16, Vec<u8>) {
+    let mut header = [0; 8];
+    stream.read_exact(&mut header).unwrap();
+    let size = (word(&header, 1) >> 16) as usize;
+    assert!((8..=4096).contains(&size));
+    let mut payload = vec![0; size - 8];
+    stream.read_exact(&mut payload).unwrap();
+    (word(&header, 0), word(&header, 1) as u16, payload)
+}
+
+fn global(stream: &mut UnixStream, registry: u32, name: u32, interface: &str, version: u32) {
+    let mut global = words(&[name]);
+    global.extend(string(interface));
+    global.extend(words(&[version]));
+    event(stream, registry, 0, &global);
+}
+
 enum ServerCommand {
     Keys(Vec<(u32, bool)>, mpsc::Sender<()>),
     Finish { revoke: bool },
@@ -75,14 +94,7 @@ fn mock_server(
     let mut keyboard = 0;
     let mut destroyed = Vec::new();
     loop {
-        let mut header = [0; 8];
-        stream.read_exact(&mut header).unwrap();
-        let object = word(&header, 0);
-        let opcode = word(&header, 1) as u16;
-        let size = (word(&header, 1) >> 16) as usize;
-        assert!((8..=4096).contains(&size));
-        let mut payload = vec![0; size - 8];
-        stream.read_exact(&mut payload).unwrap();
+        let (object, opcode, payload) = request(&mut stream);
         match (objects[&object], opcode) {
             ("wl_display", 1) => {
                 let registry = word(&payload, 0);
@@ -95,10 +107,7 @@ fn mock_server(
                     if purpose == Purpose::ObserveLocks && name == 3 {
                         continue;
                     }
-                    let mut global = words(&[name]);
-                    global.extend(string(interface));
-                    global.extend(words(&[version]));
-                    event(&mut stream, registry, 0, &global);
+                    global(&mut stream, registry, name, interface, version);
                 }
             }
             ("wl_display", 0) => {
@@ -281,6 +290,7 @@ fn send_keys(
 fn foreign_keyboard(
     client: UnixStream,
     purpose: Purpose,
+    desktop: &str,
 ) -> (
     Connection,
     EventQueue<Original>,
@@ -299,6 +309,7 @@ fn foreign_keyboard(
             NonNull::new(original.backend().display_ptr().cast()).unwrap(),
             NonNull::new(surface.id().as_ptr().cast()).unwrap(),
             purpose,
+            desktop,
         )
     }
     .unwrap();
@@ -312,7 +323,7 @@ fn focused_locks_arrive_without_requesting_an_inhibitor() {
     let server =
         thread::spawn(move || mock_server(server, commands, vec![], Purpose::ObserveLocks));
     let (original, mut queue, _surface, mut observer) =
-        foreign_keyboard(client, Purpose::ObserveLocks);
+        foreign_keyboard(client, Purpose::ObserveLocks, "ubuntu:GNOME");
     assert!(observer.needs_lock_dispatch());
     assert_eq!(observer.keyboard_locks(), None);
     for (caps_lock, num_lock) in [(true, false), (false, true)] {
@@ -336,10 +347,10 @@ fn focused_locks_arrive_without_requesting_an_inhibitor() {
             }
         );
         if caps_lock {
-            observer.set_observing_locks(false);
+            observer.set_keyboard_mode(KeyboardMode::Inactive);
             assert!(!observer.needs_lock_dispatch());
             assert_eq!(observer.keyboard_locks(), None);
-            observer.set_observing_locks(true);
+            observer.set_keyboard_mode(KeyboardMode::Observe);
             assert!(observer.needs_lock_dispatch());
             assert_eq!(observer.keyboard_locks(), None);
         }
@@ -368,7 +379,7 @@ fn protocol_lifecycle(
         mock_server(server, request, initially_held, Purpose::InhibitShortcuts)
     });
     let (original, mut queue, surface, mut capture) =
-        foreign_keyboard(client, Purpose::InhibitShortcuts);
+        foreign_keyboard(client, Purpose::InhibitShortcuts, "ubuntu:GNOME");
     assert_eq!(capture.state.status, CaptureStatus::Pending);
     drive_until(&original, &mut queue, &mut capture, CaptureStatus::Active);
     assert!(

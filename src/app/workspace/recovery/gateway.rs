@@ -1,0 +1,380 @@
+//! Group only explicit SSH transport failures on the same saved route.
+//! Never infer an outage from localised error messages or target login failures.
+use super::super::connection_kind::ConnectionKind;
+use super::{StoppedRetry, Workspace};
+use crate::app::{pane::PaneEvent, ui};
+use gpui::{App, Context, Div, Window, div, prelude::*, px, rgb};
+use rustterm::{
+    config::Uuid,
+    connection_progress::{SshOutage, Step},
+    i18n::messages as key,
+};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet, VecDeque},
+    time::Instant,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Gateway {
+    profile: Uuid,
+    failure: SshOutage,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Issue {
+    gateway: Gateway,
+    members: Vec<usize>,
+    epoch: u64,
+}
+
+/// Only the explicit group action may queue an interactive reconnect. A failed
+/// first hop or cancelled login must not prompt for every other session.
+pub(super) struct Batch {
+    gateway: Gateway,
+    pub(super) current: usize,
+    waiting: VecDeque<usize>,
+    epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Pause,
+    Retry,
+    Review,
+}
+
+impl Workspace {
+    fn ssh_route(&self, id: usize) -> Option<Uuid> {
+        self.pane_profiles.current(&id)?.connection.ssh_profile()
+    }
+
+    fn failed_gateway(&self, id: usize, cx: &App) -> Option<Gateway> {
+        let failure = self.pane_ui.get(&id)?.attempt.as_ref()?.ssh_outage()?;
+        let profile = self.ssh_route(id)?;
+        if self.panes.get(&id)?.is_running(cx)
+            || self
+                .pane_profiles
+                .change(id, &self.config.profiles)
+                .is_some()
+        {
+            return None;
+        }
+        Some(Gateway { profile, failure })
+    }
+
+    pub(in crate::app::workspace) fn gateway_issue_step(
+        &self,
+        id: usize,
+        cx: &App,
+    ) -> Option<Step> {
+        Some(match self.failed_gateway(id, cx)?.failure {
+            SshOutage::Gateway => Step::Ssh,
+            SshOutage::Jump(index) => Step::Jump(index),
+        })
+    }
+
+    pub(in crate::app::workspace) fn grouped_gateway(&self, id: usize, cx: &App) -> bool {
+        self.failed_gateway(id, cx).is_some_and(|gateway| {
+            self.panes
+                .keys()
+                .any(|&other| other != id && self.failed_gateway(other, cx) == Some(gateway))
+        })
+    }
+
+    fn gateway_issue(&self, id: usize, cx: &App) -> Option<Issue> {
+        let gateway = self.failed_gateway(id, cx)?;
+        let mut members: Vec<_> = self
+            .panes
+            .keys()
+            .copied()
+            .filter(|&other| self.failed_gateway(other, cx) == Some(gateway))
+            .collect();
+        members.sort_unstable();
+        (members.len() > 1).then(|| Issue {
+            gateway,
+            members,
+            epoch: self.primary.state.prompts.lock_epoch(),
+        })
+    }
+
+    fn gateway_impact(&self, issue: &Issue) -> String {
+        let protocols = issue
+            .members
+            .iter()
+            .filter_map(|id| self.pane_profiles.current(id))
+            .map(|profile| ConnectionKind::of(&profile.connection))
+            .collect::<Vec<_>>();
+        let services = ConnectionKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let count = protocols
+                    .iter()
+                    .filter(|&&protocol| protocol == kind)
+                    .count();
+                (count > 0).then(|| format!("{} × {count}", kind.label()))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        rustterm::trf!(
+            key::WORKSPACE_GATEWAY_IMPACT,
+            count = issue.members.len(),
+            services = services
+        )
+    }
+
+    /// Use one of the already eligible sessions as the probe. Non-retryable
+    /// sessions (in particular SQL editors) never enter the automatic queue.
+    pub(super) fn gateway_waiters(&mut self, cx: &App) -> HashSet<usize> {
+        let mut routes = HashMap::<Gateway, Vec<usize>>::new();
+        for &id in self.panes.keys() {
+            if let Some(key) = self.failed_gateway(id, cx)
+                && !self.recovery.stopped.contains_key(&id)
+                && self.may_auto_reconnect(id, cx)
+            {
+                routes.entry(key).or_default().push(id);
+            }
+        }
+        let mut waiting = HashSet::new();
+        for (key, ids) in routes {
+            // The active probe has a new attempt, so it no longer appears in
+            // the failed group while negotiating with the SSH server.
+            if self.panes.iter().any(|(&id, pane)| {
+                self.ssh_route(id) == Some(key.profile) && pane.is_connecting(cx)
+            }) {
+                waiting.extend(ids);
+                continue;
+            }
+            let Some(&leader) = ids.iter().min_by_key(|&&id| {
+                let attempts = self
+                    .recovery
+                    .retries
+                    .get(&id)
+                    .map_or(0, |retry| retry.attempts);
+                (Reverse(attempts), id)
+            }) else {
+                continue;
+            };
+            if self
+                .recovery
+                .retries
+                .get(&leader)
+                .is_some_and(|retry| retry.attempts >= super::MAX_RETRIES)
+            {
+                for id in ids {
+                    self.recovery.stop_reconnect(id, StoppedRetry::Summary);
+                }
+            } else {
+                waiting.extend(ids.into_iter().filter(|&id| id != leader));
+            }
+        }
+        self.recovery.retries.retain(|id, _| !waiting.contains(id));
+        waiting
+    }
+
+    pub(in crate::app::workspace) fn render_gateway_issue(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let id = self.host(window).focused();
+        let issue = self.gateway_issue(id, cx)?;
+        let route = self
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.id == issue.gateway.profile)?;
+        let title = rustterm::trf!(
+            key::WORKSPACE_GATEWAY_OUTAGE,
+            name = ui::display_name(&route.name)
+        );
+        let mut impact = self.gateway_impact(&issue);
+        if let Some(progress) = issue.members.iter().find_map(|&member| {
+            self.recovery.retries.get(&member)?;
+            self.recovery.progress(member, Instant::now())
+        }) {
+            impact.push_str(" · ");
+            impact.push_str(&progress.label());
+        }
+        let running = self
+            .recovery
+            .gateway_retries
+            .iter()
+            .any(|batch| batch.gateway == issue.gateway);
+        let can_pause = running
+            || (self.config.settings.auto_reconnect
+                && issue.members.iter().any(|&id| {
+                    !self.recovery.stopped.contains_key(&id) && self.may_auto_reconnect(id, cx)
+                }));
+        let button = |name: &'static str, label, action, style| {
+            let issue = issue.clone();
+            ui::text_button(name, label, style)
+                .debug_selector(move || name.into())
+                .tab_index(0)
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    if ws.host(window).focused() == id
+                        && ws.gateway_issue(id, cx).as_ref() == Some(&issue)
+                        && !ws.closing
+                        && !ws.lock_screen.locked
+                        && !ws.retry_window_busy(id, window, cx)
+                    {
+                        ws.gateway_action(id, &issue, action, window, cx);
+                    }
+                }))
+        };
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(6.))
+                .text_size(px(12.))
+                .bg(rgb(ui::colors().raised))
+                .border_b_1()
+                .border_color(rgb(ui::colors().border))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .child(div().truncate().child(title))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(rgb(ui::colors().muted))
+                                .child(impact),
+                        ),
+                )
+                .child(button(
+                    "gateway-review",
+                    key::WORKSPACE_GATEWAY_REVIEW,
+                    Action::Review,
+                    ui::ButtonStyle::Neutral,
+                ))
+                .when(can_pause, |d| {
+                    d.child(button(
+                        "gateway-pause",
+                        key::WORKSPACE_GATEWAY_PAUSE,
+                        Action::Pause,
+                        ui::ButtonStyle::Neutral,
+                    ))
+                })
+                .when(!running, |d| {
+                    d.child(button(
+                        "gateway-retry",
+                        key::WORKSPACE_GATEWAY_RETRY,
+                        Action::Retry,
+                        ui::ButtonStyle::Primary,
+                    ))
+                }),
+        )
+    }
+
+    fn gateway_action(
+        &mut self,
+        id: usize,
+        issue: &Issue,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(action, Action::Review) {
+            self.review_connection(id, window, cx);
+            return;
+        }
+        for &member in &issue.members {
+            self.recovery.stop_reconnect(member, StoppedRetry::Summary);
+        }
+        self.recovery
+            .gateway_retries
+            .retain(|batch| batch.gateway != issue.gateway);
+        if matches!(action, Action::Retry) {
+            self.recovery.gateway_retries.push(Batch {
+                gateway: issue.gateway,
+                current: id,
+                waiting: issue
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|&other| other != id)
+                    .collect(),
+                epoch: issue.epoch,
+            });
+            self.pane_event(&PaneEvent::Reconnect(id), window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn advance_gateway_retries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for batch in std::mem::take(&mut self.recovery.gateway_retries) {
+            self.advance_gateway_retry(batch, window, cx);
+        }
+    }
+
+    fn advance_gateway_retry(
+        &mut self,
+        mut batch: Batch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = batch.current;
+        if batch.epoch != self.primary.state.prompts.lock_epoch()
+            || self.ssh_route(id) != Some(batch.gateway.profile)
+            || self
+                .pane_profiles
+                .change(id, &self.config.profiles)
+                .is_some()
+        {
+            return;
+        }
+        if self.retry_window_busy(id, window, cx)
+            || self
+                .panes
+                .get(&id)
+                .is_some_and(|pane| pane.is_connecting(cx))
+        {
+            self.recovery.gateway_retries.push(batch);
+            return;
+        }
+        let reached = self
+            .pane_ui
+            .get(&id)
+            .and_then(|ui| ui.attempt.as_ref())
+            .is_some_and(|attempt| attempt.gateway_reached());
+        if !reached {
+            cx.notify();
+            return;
+        }
+        while let Some(&next) = batch.waiting.front() {
+            if self.failed_gateway(next, cx) != Some(batch.gateway) {
+                batch.waiting.pop_front();
+                continue;
+            }
+            if self.retry_window_busy(next, window, cx) {
+                self.recovery.gateway_retries.push(batch);
+                return;
+            }
+            batch.waiting.pop_front();
+            let gateway = batch.gateway;
+            batch.current = next;
+            self.recovery.gateway_retries.push(batch);
+            self.in_pane_window(next, window, cx, move |ws, window, cx| {
+                if ws
+                    .recovery
+                    .gateway_retries
+                    .iter()
+                    .any(|batch| batch.current == next)
+                    && ws.failed_gateway(next, cx) == Some(gateway)
+                {
+                    ws.pane_event(&PaneEvent::Reconnect(next), window, cx);
+                }
+            });
+            return;
+        }
+        cx.notify();
+    }
+}

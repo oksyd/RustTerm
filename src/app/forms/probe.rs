@@ -1,4 +1,7 @@
-use crate::app::ui;
+use crate::app::{
+    connection_progress::{Attempt, Note},
+    ui,
+};
 use gpui::Task;
 use rustterm::{
     connection_probe::{ProbeKind, ProbeOutcome},
@@ -19,6 +22,7 @@ pub(crate) struct ProfileTest {
     status: TestStatus,
     cancel: CancellationToken,
     _task: Task<()>,
+    attempt: Attempt,
 }
 
 enum TestStatus {
@@ -33,6 +37,7 @@ impl ProfileTest {
         scope: ProbeScope,
         cancel: CancellationToken,
         task: Task<()>,
+        attempt: Attempt,
     ) -> Self {
         Self {
             id,
@@ -40,6 +45,7 @@ impl ProfileTest {
             status: TestStatus::Running,
             cancel,
             _task: task,
+            attempt,
         }
     }
 
@@ -56,6 +62,10 @@ impl ProfileTest {
 
     pub(crate) fn failed(&self) -> bool {
         matches!(self.status, TestStatus::Failed(_))
+    }
+
+    pub(crate) fn note(&self, cx: &gpui::App) -> Option<Note> {
+        self.attempt.note(self.failed(), cx)
     }
 
     pub(crate) fn color(&self) -> u32 {

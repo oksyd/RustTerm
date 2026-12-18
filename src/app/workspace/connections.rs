@@ -122,6 +122,24 @@ impl super::window_ui::DialogState {
     }
 }
 impl Workspace {
+    pub(super) fn can_add_panes(
+        &mut self,
+        count: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.panes.len() + count <= rustterm::config::WorkspaceSnapshot::MAX_PANES {
+            return true;
+        }
+        self.notices.report_in(
+            window,
+            NoticeSource::Workspace,
+            i18n_key::WORKSPACE_THE_LIMIT_OF_64_RUNNING_PANES_HAS_BEEN_REACHED.into(),
+        );
+        cx.notify();
+        false
+    }
+
     pub(super) fn remember_server_certificate(
         &mut self,
         index: usize,
@@ -302,7 +320,12 @@ impl Workspace {
         } else {
             None
         };
-        match &profile.connection {
+        let id = slot.id;
+        let (progress, attempt) = (!matches!(profile.connection, Connection::Local(_)))
+            .then(|| crate::app::connection_progress::Attempt::start(cx))
+            .unzip();
+        let progress = progress.unwrap_or_default();
+        progress.enter(|| match &profile.connection {
             Connection::Ssh(config) => {
                 let options = self.ssh_options(config, &value, profile.id, mode, authentication);
                 let session =
@@ -387,6 +410,9 @@ impl Workspace {
                 let session = self.local_session(local);
                 self.add_session(profile, session, slot, window, cx);
             }
+        });
+        if attempt.is_some() && self.panes.contains_key(&id) {
+            self.pane_ui.entry(id).or_default().attempt = attempt;
         }
     }
 
@@ -490,13 +516,7 @@ impl Workspace {
         {
             return;
         }
-        if self.panes.len() >= 64 && reconnect.is_none() {
-            self.notices.report_in(
-                window,
-                NoticeSource::Workspace,
-                i18n_key::WORKSPACE_THE_LIMIT_OF_64_RUNNING_PANES_HAS_BEEN_REACHED.into(),
-            );
-            cx.notify();
+        if reconnect.is_none() && !self.can_add_panes(1, window, cx) {
             return;
         }
         if no_login_form(&profile.connection) {
@@ -1222,6 +1242,9 @@ impl Workspace {
         .detach();
     }
 }
+
+#[cfg(test)]
+mod diagnosis_tests;
 
 #[cfg(test)]
 mod tests {

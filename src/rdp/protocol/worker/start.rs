@@ -109,6 +109,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             None
         };
         session.resume_input();
+        crate::connection_progress::Progress::ready();
         events
             .send(RdpEvent::Connected)
             .await

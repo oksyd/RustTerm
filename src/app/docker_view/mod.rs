@@ -1,8 +1,12 @@
+mod logs;
 mod render;
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
 use crate::app::{
     interaction::WindowState,
     resource_monitor::{MonitorInterest, ResourceMonitor, ResourceRegistry},
     resource_view::{ResourceEvent, ResourceView},
+    terminal_view::TerminalView,
     text_input::{InputEvent, TextInput},
 };
 use gpui::{
@@ -47,6 +51,7 @@ struct ContainerMonitor {
 }
 pub struct DockerView {
     session: Uuid,
+    terminal: Entity<TerminalView>,
     client: DockerClient,
     window_state: WindowState,
     focus: FocusHandle,
@@ -70,14 +75,10 @@ pub struct DockerView {
     stats: Option<ContainerMonitor>,
     logs: LogBuffer,
     log_paused: bool,
-    log_follow: bool,
-    log_rows: std::sync::Arc<Vec<rustterm::docker::LogLine>>,
-    log_width: f32,
-    log_horizontal: gpui::ScrollHandle,
+    log_viewport: logs::LogViewport,
     log_ended: bool,
     log_error: Option<String>,
     list_scroll: gpui::ListState,
-    log_scroll: gpui::UniformListScrollHandle,
     shell: Shell,
     error: Option<String>,
     notice: Option<&'static str>,
@@ -93,6 +94,7 @@ impl EventEmitter<DockerEvent> for DockerView {}
 impl DockerView {
     pub fn new(
         session: Uuid,
+        terminal: Entity<TerminalView>,
         client: DockerClient,
         registry: ResourceRegistry,
         window_state: WindowState,
@@ -120,6 +122,7 @@ impl DockerView {
         ];
         Self {
             session,
+            terminal,
             client,
             window_state,
             focus: cx.focus_handle(),
@@ -143,14 +146,10 @@ impl DockerView {
             registry,
             logs: LogBuffer::default(),
             log_paused: false,
-            log_follow: true,
-            log_rows: Default::default(),
-            log_width: 400.,
-            log_horizontal: gpui::ScrollHandle::new(),
+            log_viewport: Default::default(),
             log_ended: false,
             log_error: None,
             list_scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(120.)),
-            log_scroll: Default::default(),
             shell: Shell::Sh,
             error: None,
             notice: None,
@@ -438,7 +437,7 @@ impl DockerView {
                             this.details = details;
                             if this.selected.is_some() && this.details.is_none() {
                                 this.selected = None;
-                                this.log_task = None;
+                                this.reset_logs(cx);
                                 this.page = Page::Details;
                             }
                         }
@@ -461,7 +460,7 @@ impl DockerView {
             return;
         }
         self.request = None;
-        self.log_task = None;
+        self.reset_logs(cx);
         if let Some(id) = &id {
             self.list_cursor = Some(id.clone());
         } else {
@@ -471,10 +470,6 @@ impl DockerView {
         self.details = None;
         self.stats = None;
         self.page = Page::Details;
-        self.logs.clear();
-        self.filter_logs(cx);
-        self.log_ended = false;
-        self.log_error = None;
         self.error = None;
         self.notice = None;
         if self.selected.is_some() {
@@ -506,8 +501,7 @@ impl DockerView {
                 self.rows.clear();
                 self.selected = None;
                 self.details = None;
-                self.logs.clear();
-                self.filter_logs(cx);
+                self.reset_logs(cx);
                 self.page = Page::Details;
                 self.failed = false;
                 self.error = None;
@@ -566,27 +560,20 @@ impl DockerView {
             });
         }));
     }
+    fn reset_logs(&mut self, cx: &mut Context<Self>) {
+        self.log_task = None;
+        self.log_paused = false;
+        self.log_ended = false;
+        self.log_error = None;
+        self.logs.clear();
+        self.log_search
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.log_viewport = Default::default();
+    }
+
     fn filter_logs(&mut self, cx: &App) {
-        let filter = self.log_search.read(cx).value().to_lowercase();
-        let rows: Vec<_> = self
-            .logs
-            .lines()
-            .filter(|line| line.text.to_lowercase().contains(&filter))
-            .cloned()
-            .collect();
-        self.log_width = rows
-            .iter()
-            .map(|line| line.text.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(50) as f32
-            * 8.
-            + 24.;
-        if self.log_follow && !rows.is_empty() {
-            self.log_scroll
-                .scroll_to_item(rows.len() - 1, gpui::ScrollStrategy::Bottom);
-        }
-        self.log_rows = std::sync::Arc::new(rows);
+        self.log_viewport
+            .update(&self.logs, self.log_search.read(cx).value());
     }
 
     fn toggle_logs(&mut self, cx: &mut Context<Self>) {
@@ -607,7 +594,7 @@ impl DockerView {
         }
         let Some(details) = &self.details else { return };
         let id = details.id.clone();
-        let name = details.name.trim_start_matches('/').to_owned();
+        let name = crate::app::ui::display_name(details.name.trim_start_matches('/'));
         if action == Action::Start && !self.client.protection().is_production() {
             self.execute(id, action, cx);
             return;
@@ -622,7 +609,12 @@ impl DockerView {
                 action = tr(action_label(action)),
                 name = name
             ),
-            Some(tr(key::DOCKER_CONFIRM_DETAIL)),
+            Some(
+                &self
+                    .terminal
+                    .read(cx)
+                    .operation_detail(tr(key::DOCKER_CONFIRM_DETAIL)),
+            ),
             &[tr(key::DOCKER_CANCEL), tr(action_label(action))],
             cx,
         );

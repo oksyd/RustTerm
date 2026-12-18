@@ -129,7 +129,7 @@ fn take_tab(tabs: &mut Vec<Tab>, active: &mut usize, id: usize) -> Option<Tab> {
     Some(tab)
 }
 
-fn insert_tab(tabs: &mut Vec<Tab>, tab: Tab, before: Option<usize>) -> usize {
+pub(super) fn insert_tab(tabs: &mut Vec<Tab>, tab: Tab, before: Option<usize>) -> usize {
     let prefix = tabs.iter().take_while(|t| t.pinned).count();
     let index = before
         .and_then(|id| tabs.iter().position(|t| t.id == id))
@@ -191,6 +191,7 @@ impl Workspace {
             return false;
         };
         self.dismiss_modal(cx);
+        self.remember_closed_tabs(self.primary.state.handle.window_id(), closing, cx);
         self.delete_pane_resources(closing, cx);
         self.notices
             .forget_window(self.primary.state.handle.window_id());
@@ -733,6 +734,7 @@ impl Workspace {
             return;
         }
         let order = self.config.settings.tab_switch_order;
+        self.remember_closed_tabs(host_id, ids, cx);
         self.host_mut(window).remove_panes(ids, order);
         self.delete_pane_resources(ids, cx);
         let host = self.host(window);

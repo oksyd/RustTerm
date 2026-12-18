@@ -112,13 +112,11 @@ pub(super) fn sequence() -> Option<u32> {
     }
 }
 
+pub(super) type SelectionRead = Result<(Option<SelectionData>, Option<u32>), ReadError>;
+
 /// Call on a background executor. No selection data is cached between paste gestures.
 /// Xwayland can provide the same X11 clipboard bridge in a Wayland session.
-pub(super) fn read(
-    cancel: Arc<AtomicBool>,
-    files: bool,
-    _sequence: Option<u32>,
-) -> Result<(Option<SelectionData>, Option<u32>), ReadError> {
+pub(super) fn read(cancel: Arc<AtomicBool>, files: bool, _sequence: Option<u32>) -> SelectionRead {
     if cancel.load(Ordering::Relaxed) {
         return Err(ReadError::Cancelled);
     }

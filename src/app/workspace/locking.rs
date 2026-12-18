@@ -666,7 +666,13 @@ impl Workspace {
                                         && (covered || !view.keeps_control_on_press(event))
                                 };
                                 if release {
-                                    view.update(cx, |view, cx| view.release_control(cx));
+                                    view.update(cx, |view, cx| {
+                                        if covered {
+                                            view.release_control(cx);
+                                        } else {
+                                            view.suspend_control(cx);
+                                        }
+                                    });
                                 }
                             }
                         }
