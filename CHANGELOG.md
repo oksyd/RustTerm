@@ -3,6 +3,10 @@
 ### 🚀 Features
 
 - Improve multi-window navigation, session recovery, and transfers
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.46
 ## [0.1.45] - 2026-12-16
 
 ### 🐛 Bug Fixes
