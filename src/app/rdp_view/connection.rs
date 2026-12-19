@@ -212,9 +212,7 @@ impl RdpView {
                         }
                         this.refresh_application_frames(cx);
                         if this.surface_visible() {
-                            if this.frames.as_ref().is_some_and(|frames| {
-                                render::frame_needs_redraw(frames, metadata_changed)
-                            }) {
+                            if this.should_redraw_desktop(metadata_changed, cx) {
                                 cx.notify();
                             }
                         } else if !this.unread {

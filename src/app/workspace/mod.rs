@@ -213,6 +213,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::app::ui::RenderPolicy::install(window, cx);
         crate::app::window_frame::WindowFrame::new(window).configure(window);
         set_language(config.settings.language);
         Session::set_global_history_budget(config.settings.global_history_bytes);

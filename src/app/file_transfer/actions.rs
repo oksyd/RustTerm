@@ -221,8 +221,13 @@ impl FileTransferView {
             })
     }
 
-    pub(super) fn render_file_actions(&self, menu: FileMenu, cx: &mut Context<Self>) -> AnyElement {
-        let surface = ui::popup::surface("file-actions-menu")
+    pub(super) fn render_file_actions(
+        &self,
+        menu: FileMenu,
+        rendering: ui::RenderPolicy,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let surface = ui::popup::surface(rendering, "file-actions-menu")
             .track_focus(&self.actions_focus)
             .tab_group()
             .min_h_0()

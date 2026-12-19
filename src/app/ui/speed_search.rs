@@ -19,6 +19,7 @@ pub(crate) fn active(query: &Entity<TextInput>, window: &Window, cx: &App) -> bo
 }
 
 pub(crate) fn field(
+    rendering: ui::RenderPolicy,
     query: &Entity<TextInput>,
     active: bool,
     position: usize,
@@ -44,7 +45,7 @@ pub(crate) fn field(
                     ui::colors().accent
                 }))
                 .bg(rgb(ui::colors().input))
-                .shadow_md()
+                .when(rendering.shadows(), |field| field.shadow_md())
                 .occlude()
         })
         .when(!active, |d| {

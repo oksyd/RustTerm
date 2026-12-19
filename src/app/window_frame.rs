@@ -100,7 +100,16 @@ impl WindowFrame {
             .rounded_br(self.corners.bottom_right)
     }
 
-    pub fn wrap(&self, content: impl IntoElement, window: &Window) -> AnyElement {
+    fn draws_shadow(&self, rendering: ui::RenderPolicy) -> bool {
+        self.client && !self.tiling.is_tiled() && rendering.shadows()
+    }
+
+    pub fn wrap(
+        &self,
+        content: impl IntoElement,
+        window: &Window,
+        rendering: ui::RenderPolicy,
+    ) -> AnyElement {
         let outer_radius = |inner: Pixels| {
             if inner > px(0.) {
                 inner + px(BORDER_WIDTH)
@@ -120,7 +129,7 @@ impl WindowFrame {
             .rounded_tr(outer_radius(self.corners.top_right))
             .rounded_bl(outer_radius(self.corners.bottom_left))
             .rounded_br(outer_radius(self.corners.bottom_right))
-            .when(self.client && !self.tiling.is_tiled(), |d| {
+            .when(self.draws_shadow(rendering), |d| {
                 d.shadow(vec![BoxShadow {
                     color: rgba(if window.is_window_active() {
                         0x00000050
@@ -239,6 +248,23 @@ impl WindowFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_rendering_keeps_the_resize_inset_without_a_full_window_shadow() {
+        let frame = WindowFrame::from_decorations(
+            Decorations::Client {
+                tiling: Tiling::default(),
+            },
+            false,
+        );
+        assert!(frame.draws_shadow(ui::RenderPolicy::Standard));
+        assert!(!frame.draws_shadow(ui::RenderPolicy::Software));
+        assert_eq!(frame.resize_handles().len(), 8);
+        assert_eq!(
+            frame.content_bounds(size(px(800.), px(600.))).origin,
+            point(px(11.), px(11.))
+        );
+    }
 
     #[test]
     fn geometry_excludes_only_exposed_edges() {

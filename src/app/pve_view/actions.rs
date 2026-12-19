@@ -271,7 +271,7 @@ impl PveView {
     pub(super) fn guest_menu(&self, menu: Menu, cx: &mut Context<Self>) -> Option<AnyElement> {
         let vm = self.selected_vm().filter(|vm| self.is_selected(vm.id))?;
         let id = vm.id;
-        let mut list = ui::popup::surface("pve-guest-menu")
+        let mut list = ui::popup::surface(self.window_state.rendering(cx), "pve-guest-menu")
             .w(px(218.))
             .max_h(px(232.))
             .overflow_y_scroll()

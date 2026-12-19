@@ -276,7 +276,11 @@ impl TextInput {
             .collect()
     }
 
-    pub(super) fn render_sql_completions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_sql_completions(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let completion = self.sql.as_ref()?.completion.as_ref()?;
         let bounds = self.bounds?;
         let line = self
@@ -302,7 +306,10 @@ impl TextInput {
                 .border_1()
                 .border_color(rgb(ui::colors().border))
                 .rounded(px(4.))
-                .shadow_md()
+                .when(
+                    ui::RenderPolicy::for_window(window, cx).shadows(),
+                    |popup| popup.shadow_md(),
+                )
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();

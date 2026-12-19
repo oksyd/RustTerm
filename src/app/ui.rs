@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod popup;
 mod preferences;
 pub mod prompt;
+mod rendering;
 mod scroll_area;
 mod scrollbar;
 pub(crate) mod speed_search;
@@ -18,6 +19,7 @@ pub use components::{
     feedback, form_row, panel_header, setting_row, toggle_row, toggle_row_enabled,
 };
 pub use preferences::{disclosure, preferences_item, preferences_layout, preferences_navigation};
+pub(crate) use rendering::RenderPolicy;
 pub use theme::{Colors, colors, file_icon_theme, is_light_theme, set_file_icon_theme, set_theme};
 
 pub use scroll_area::scrollable;

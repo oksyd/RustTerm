@@ -526,7 +526,7 @@ impl DatabaseView {
             ),
         );
         let popup =
-            ui::popup::surface("database-object-menu")
+            ui::popup::surface(self.window_state.rendering(cx), "database-object-menu")
                 .absolute()
                 .left(bounds.left())
                 .top(bounds.top())

@@ -167,13 +167,14 @@ impl CommandHistoryView {
         cx.stop_propagation();
     }
 
-    pub(super) fn render_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let menu = self.menu?;
         let bounds = self.bounds?;
         let width = (bounds.size.width - px(8.)).clamp(px(1.), px(280.));
         let height = (bounds.size.height - px(8.)).clamp(px(1.), px(130.));
         let position = ui::popup::fit(menu.position, gpui::size(width, height), bounds).origin;
-        let popup = ui::popup::surface("command-context-menu")
+        let rendering = ui::RenderPolicy::for_window(window, cx);
+        let popup = ui::popup::surface(rendering, "command-context-menu")
             .w(width).max_h(height)
             .overflow_y_scroll()
             .map(ui::preserve_scroll_axes)

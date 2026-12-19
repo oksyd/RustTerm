@@ -1091,7 +1091,7 @@ impl Render for TextInput {
             InputSize::Normal => 5.,
             InputSize::Large => 10.,
         };
-        let completions = self.render_sql_completions(cx);
+        let completions = self.render_sql_completions(window, cx);
         let field = div()
             .relative()
             .w_full()

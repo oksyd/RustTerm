@@ -40,6 +40,37 @@ enum TilePaint {
     Image(Arc<RenderImage>),
 }
 
+const DESKTOP_BACKGROUND: u32 = 0x151619;
+
+// The RDP desktop is opaque. A software rasterizer would otherwise shade the
+// entire viewport twice, even when the image covers every pixel.
+fn desktop_background(
+    viewport: Bounds<Pixels>,
+    desktop: Bounds<Pixels>,
+) -> impl Iterator<Item = Bounds<Pixels>> {
+    let mut image = viewport.intersect(&desktop);
+    if image.is_empty() {
+        image = Bounds::new(viewport.origin, Default::default());
+    }
+    [
+        Bounds::from_corners(viewport.origin, point(viewport.right(), image.top())),
+        Bounds::from_corners(
+            point(viewport.left(), image.bottom()),
+            viewport.bottom_right(),
+        ),
+        Bounds::from_corners(
+            point(viewport.left(), image.top()),
+            point(image.left(), image.bottom()),
+        ),
+        Bounds::from_corners(
+            point(image.right(), image.top()),
+            point(viewport.right(), image.bottom()),
+        ),
+    ]
+    .into_iter()
+    .filter(|rect| !rect.is_empty())
+}
+
 fn opaque_fill(pixels: &[u8]) -> Option<gpui::Rgba> {
     let [blue, green, red, 255, rest @ ..] = pixels else {
         return None;
@@ -48,7 +79,18 @@ fn opaque_fill(pixels: &[u8]) -> Option<gpui::Rgba> {
     (rest == &pixels[..rest.len()]).then(|| rgb(u32::from_be_bytes([0, *red, *green, *blue])))
 }
 
+#[cfg(all(test, not(windows)))]
+thread_local! {
+    static SOURCE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TileImage {
+    fn same_source(&self, tile: &Arc<RdpTile>) -> bool {
+        #[cfg(all(test, not(windows)))]
+        SOURCE_CHECKS.update(|count| count + 1);
+        std::ptr::eq(self.source.as_ptr(), Arc::as_ptr(tile))
+    }
+
     fn new(source: &Arc<RdpTile>, revision: u64) -> Result<Self, rustterm::rdp::RdpError> {
         validate_tile(source)?;
         Ok(Self {
@@ -249,28 +291,30 @@ impl TileImage {
 }
 
 impl DesktopImages {
-    fn visible_tiles(
-        &mut self,
+    fn visible_tile_indices(
         desktop: Bounds<Pixels>,
         visible: Bounds<Pixels>,
         dimensions: (u16, u16),
         device_scale: f32,
-    ) -> impl Iterator<Item = &mut TileImage> {
+    ) -> impl Iterator<Item = usize> {
         let span = |clip: Range<Pixels>, origin: Pixels, length: Pixels, pixels: u16| {
             if clip.is_empty() {
                 return 0..0;
             }
+            let count = usize::from(pixels.div_ceil(RDP_TILE_SIZE));
             if clip.start <= origin && clip.end >= origin + length {
-                return 0..usize::from(pixels.div_ceil(RDP_TILE_SIZE));
+                return 0..count;
             }
             // tile_bounds snaps edges to device pixels. Include one physical
-            // pixel on either side; prepare_visible applies the exact clip.
+            // pixel on either side, then apply the exact clip at the tile.
             let margin = px(1. / device_scale);
             let tile = |position: Pixels| {
                 f32::from(position - origin) / f32::from(length) * f32::from(pixels)
                     / f32::from(RDP_TILE_SIZE)
             };
-            tile(clip.start - margin).floor() as usize..tile(clip.end + margin).ceil() as usize
+            let start = tile(clip.start - margin).floor() as usize;
+            let end = tile(clip.end + margin).ceil() as usize;
+            start.min(count)..end.min(count)
         };
         let columns = span(
             visible.left()..visible.right(),
@@ -284,12 +328,11 @@ impl DesktopImages {
             desktop.size.height,
             dimensions.1,
         );
-        let stride = usize::from(dimensions.0.div_ceil(RDP_TILE_SIZE)).max(1);
-        self.tiles
-            .chunks_mut(stride)
-            .take(rows.end)
-            .skip(rows.start)
-            .flat_map(move |row| row.iter_mut().take(columns.end).skip(columns.start))
+        let stride = usize::from(dimensions.0.div_ceil(RDP_TILE_SIZE));
+        rows.flat_map(move |row| {
+            let offset = row * stride;
+            offset + columns.start..offset + columns.end
+        })
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -315,7 +358,7 @@ impl DesktopImages {
         }
         for (index, tile) in tiles.iter().enumerate() {
             if let Some(current) = self.tiles.get_mut(index) {
-                if std::ptr::eq(current.source.as_ptr(), Arc::as_ptr(tile)) {
+                if current.same_source(tile) {
                     continue;
                 }
                 // An intermediate frame can change a tile and the newest one
@@ -461,6 +504,8 @@ impl Render for RdpView {
             });
         let entity = cx.entity();
         let paint_entity = entity.clone();
+        let paint_desktop = self.config.remote_app.is_none() && self.surface_visible();
+        let avoid_overdraw = self.window_state.rendering(cx).avoid_overdraw();
         let mut body = div()
             .id(("rdp-desktop", index))
             .relative()
@@ -468,9 +513,11 @@ impl Render for RdpView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(0x151619))
+            .when(!avoid_overdraw || !paint_desktop, |d| {
+                d.bg(rgb(DESKTOP_BACKGROUND))
+            })
             .cursor(CursorStyle::Arrow);
-        if self.config.remote_app.is_none() && self.surface_visible() {
+        if paint_desktop {
             for &(local, button) in input::DESKTOP_MOUSE_BUTTONS {
                 body = body
                     .on_mouse_down(
@@ -621,7 +668,7 @@ impl Render for RdpView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(ui::colors().bg))
+            .when(!avoid_overdraw, |d| d.bg(rgb(ui::colors().bg)))
             .text_color(rgb(ui::colors().text))
             .text_size(px(13.))
             .track_focus(&self.focus)
@@ -819,11 +866,20 @@ impl RdpView {
     fn paint_desktop(&mut self, viewport: Bounds<Pixels>, window: &mut Window, cx: &Context<Self>) {
         #[cfg(any(windows, target_os = "linux"))]
         self.sync_touch_surface(viewport, window);
+        let avoid_overdraw = self.window_state.rendering(cx).avoid_overdraw();
         if self.images.is_empty() || !self.surface_visible() {
+            if avoid_overdraw {
+                window.paint_quad(gpui::fill(viewport, rgb(DESKTOP_BACKGROUND)));
+            }
             self.invalidate_frame_acknowledgements();
             return;
         }
         let desktop = self.visible_desktop_bounds(viewport);
+        if avoid_overdraw {
+            for rect in desktop_background(viewport, desktop) {
+                window.paint_quad(gpui::fill(rect, rgb(DESKTOP_BACKGROUND)));
+            }
+        }
         let visible = desktop.intersect(&viewport);
         let device_scale = window.scale_factor();
         let native = self.native_desktop_pixels(viewport, self.image_size, device_scale);
@@ -836,10 +892,13 @@ impl RdpView {
         let mut painted_revision = None;
         let mut painted = false;
         window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
-            for tile in self
-                .images
-                .visible_tiles(desktop, visible, self.image_size, device_scale)
+            for index in
+                DesktopImages::visible_tile_indices(desktop, visible, self.image_size, device_scale)
             {
+                let Some(tile) = self.images.tiles.get_mut(index) else {
+                    errors += 1;
+                    continue;
+                };
                 if !native {
                     tile.restore_full_texture(&mut retired);
                 }
@@ -860,7 +919,14 @@ impl RdpView {
                         upload_bytes += bytes as u64;
                     }
                     Ok(None) => {}
-                    Err(_) => errors += 1,
+                    Err(_) => {
+                        if avoid_overdraw {
+                            let area =
+                                tile_bounds(tile.region, desktop, self.image_size, device_scale);
+                            window.paint_quad(gpui::fill(area, rgb(DESKTOP_BACKGROUND)));
+                        }
+                        errors += 1;
+                    }
                 }
             }
         });
@@ -898,13 +964,68 @@ impl RdpView {
         if !self.closed
             && self.surface_visible()
             && self.has_live_desktop()
-            && self
-                .frames
-                .as_ref()
-                .is_some_and(|frames| frame_needs_redraw(frames, false))
+            && self.should_redraw_desktop(false, cx)
         {
             cx.notify();
         }
+    }
+
+    pub(super) fn should_redraw_desktop(&self, metadata_changed: bool, cx: &gpui::App) -> bool {
+        let Some(frames) = &self.frames else {
+            return false;
+        };
+        frame_needs_redraw(frames, metadata_changed)
+            && (metadata_changed
+                || !self.window_state.rendering(cx).avoid_overdraw()
+                || !self.defer_offscreen_frame(frames))
+    }
+
+    fn defer_offscreen_frame(&self, frames: &watch::Receiver<Option<Arc<RdpFrame>>>) -> bool {
+        if self.zoom != Zoom::Actual || !self.has_live_desktop() || self.config.remote_app.is_some()
+        {
+            return false;
+        }
+        // A second monitor can be displaying tiles outside this viewport.
+        #[cfg(target_os = "linux")]
+        if self.monitor_windows.is_some() {
+            return false;
+        }
+        let (Some(viewport), Some(sender)) = (self.bounds, &self.sender) else {
+            return false;
+        };
+        let desktop = self.visible_desktop_bounds(viewport);
+        let visible = desktop.intersect(&viewport);
+        if visible == desktop || visible.is_empty() {
+            return false;
+        }
+        // Each publication is a complete snapshot. Compare tile identities
+        // against the last paint, so panning can sample all intervening edits.
+        RdpFrame::defer_if(frames, sender, |frame| {
+            self.image_size == (frame.width, frame.height)
+                && self.images.tiles.len() == frame.tiles.len()
+                && self.hide_local_pointer == self.frame_hides_pointer(frame)
+                && DesktopImages::visible_tile_indices(
+                    desktop,
+                    visible,
+                    self.image_size,
+                    self.device_scale,
+                )
+                .all(|index| {
+                    let Some((old, new)) = self.images.tiles.get(index).zip(frame.tiles.get(index))
+                    else {
+                        return false;
+                    };
+                    old.same_source(new)
+                        || !tile_bounds(old.region, desktop, self.image_size, self.device_scale)
+                            .intersects(&visible)
+                })
+        })
+    }
+
+    fn frame_hides_pointer(&self, frame: &RdpFrame) -> bool {
+        self.cursor
+            .hides_platform_cursor()
+            .unwrap_or(frame.hide_local_pointer)
     }
 
     fn acknowledge_consumed_frame(&mut self) {
@@ -984,10 +1105,7 @@ impl RdpView {
         self.image_size = (frame.width, frame.height);
         self.stale_desktop = false;
         self.image_acknowledgement = frame.acknowledgement.clone();
-        self.hide_local_pointer = self
-            .cursor
-            .hides_platform_cursor()
-            .unwrap_or(frame.hide_local_pointer);
+        self.hide_local_pointer = self.frame_hides_pointer(&frame);
         self.cursor.frame(frame.clone());
         retire_images(window, retired);
         self.performance.prepared(&frame, started.elapsed());
@@ -1079,7 +1197,7 @@ fn monitor_desktop_bounds(
     )
 }
 
-pub(super) fn frame_needs_redraw(
+fn frame_needs_redraw(
     frames: &watch::Receiver<Option<Arc<RdpFrame>>>,
     metadata_changed: bool,
 ) -> bool {
@@ -1401,6 +1519,40 @@ pub(super) fn map_position(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn software_desktop_background_covers_only_the_exposed_pixels() {
+        use gpui::{Bounds, point, px, size};
+        let rect = |x, y, w, h| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let viewport = rect(3., 5., 12., 8.);
+        for desktop in [
+            viewport,
+            rect(3., 7., 12., 4.),
+            rect(6., 5., 6., 8.),
+            rect(4., 6., 8., 5.),
+            rect(-1., -2., 22., 20.),
+            rect(1., 8., 8., 10.),
+            rect(18., 8., 3., 3.),
+        ] {
+            let margins = super::desktop_background(viewport, desktop).collect::<Vec<_>>();
+            assert!(
+                margins
+                    .iter()
+                    .all(|r| !r.is_empty() && r.intersect(&viewport) == *r)
+            );
+            for y in 5..13 {
+                for x in 3..15 {
+                    let pixel = point(px(x as f32 + 0.5), px(y as f32 + 0.5));
+                    let layers = margins.iter().filter(|r| r.contains(&pixel)).count();
+                    assert_eq!(
+                        layers,
+                        usize::from(!desktop.contains(&pixel)),
+                        "{desktop:?} at {pixel:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn selected_monitor_uses_the_same_offset_for_pixels_and_pointer() {
@@ -1463,6 +1615,95 @@ mod tests {
             acknowledgement: None,
             hide_local_pointer,
         })
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn software_desktop_defers_offscreen_tiles_until_pan_and_wakes_for_visible_damage(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use futures_util::{FutureExt, StreamExt};
+        let (view, cx, connection) = super::super::test_support::connected_desktop(app);
+        let tile = |x, shade| {
+            Arc::new(RdpTile {
+                x,
+                y: 0,
+                width: RDP_TILE_SIZE,
+                height: 2,
+                pixels: [shade, 0, 0, 255].repeat(usize::from(RDP_TILE_SIZE) * 2),
+            })
+        };
+        let columns = 8;
+        let send = |sequence, left, right| {
+            let mut image = frame(sequence, false);
+            let source = Arc::get_mut(&mut image).unwrap();
+            source.width = RDP_TILE_SIZE * columns;
+            source.height = 2;
+            source.tiles = vec![left, right];
+            source
+                .tiles
+                .extend((2..columns).map(|x| tile(x * RDP_TILE_SIZE, sequence)));
+            connection.frames.send_replace(Some(image));
+        };
+        let left = tile(0, 10);
+        let right = tile(RDP_TILE_SIZE, 42);
+        let scale = cx.update(|window, _| window.scale_factor());
+        cx.simulate_resize(size(px(f32::from(RDP_TILE_SIZE) / scale), px(200.)));
+        send(2, left.clone(), tile(RDP_TILE_SIZE, 20));
+        view.update(&mut cx.cx, |view, cx| {
+            view.desktop_size = (RDP_TILE_SIZE * columns, 2);
+            view.zoom = Zoom::Actual;
+            view.pan = (0., 0.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let images = &view.read(cx).images;
+            assert_eq!(images.sequence, Some(2));
+            assert!(matches!(images.tiles[1].sprite, TileSprite::Pending(_)));
+        });
+        let mut notifications = cx.cx.notifications(&view);
+        send(3, left.clone(), right.clone());
+        cx.update(|window, cx| {
+            assert!(
+                view.read(cx).should_redraw_desktop(false, cx),
+                "hardware path"
+            );
+            ui::RenderPolicy::mark_software(window, cx);
+        });
+        view.update(&mut cx.cx, |view, cx| {
+            assert!(
+                view.should_redraw_desktop(true, cx),
+                "desktop metadata changed"
+            );
+            SOURCE_CHECKS.set(0);
+            view.redraw_if_frame_ready(cx);
+            let checked = SOURCE_CHECKS.get();
+            assert!(
+                (1..=2).contains(&checked),
+                "checked {checked} tiles for a one-tile viewport"
+            );
+        });
+        assert!(
+            notifications.next().now_or_never().is_none(),
+            "offscreen damage redrew the window"
+        );
+        view.update(&mut cx.cx, |view, cx| {
+            view.pan = (f32::from(RDP_TILE_SIZE), 0.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let images = &view.read(cx).images;
+            assert_eq!(images.sequence, Some(3));
+            assert!(matches!(images.tiles[1].sprite, TileSprite::Ready(TilePaint::Solid(color)) if color == rgb(42)));
+        });
+        let mut after_pan = cx.cx.notifications(&view);
+        send(4, left, tile(RDP_TILE_SIZE, 56));
+        view.update(&mut cx.cx, |view, cx| view.redraw_if_frame_ready(cx));
+        assert_eq!(after_pan.next().now_or_never(), Some(Some(())));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).images.sequence, Some(4)));
     }
 
     // GPUI's test window has no HWND for the native Windows input hook.
@@ -1640,12 +1881,13 @@ mod tests {
                 .map(|tile| tile.region)
                 .collect();
             let mut visited = 0;
-            let painted: Vec<_> = images
-                .visible_tiles(desktop, visible, dimensions, scale)
-                .inspect(|_| visited += 1)
-                .filter(|tile| intersects(tile))
-                .map(|tile| tile.region)
-                .collect();
+            let painted: Vec<_> =
+                DesktopImages::visible_tile_indices(desktop, visible, dimensions, scale)
+                    .map(|i| &images.tiles[i])
+                    .inspect(|_| visited += 1)
+                    .filter(|tile| intersects(tile))
+                    .map(|tile| tile.region)
+                    .collect();
             assert!(!expected.is_empty());
             assert_eq!(painted, expected);
             if zoom == Zoom::Actual {

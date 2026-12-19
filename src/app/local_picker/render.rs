@@ -166,7 +166,11 @@ impl Picker {
             .child(contents)
     }
 
-    fn places_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn places_menu(
+        &self,
+        rendering: ui::RenderPolicy,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let panel = self.panel_bounds?;
         let trigger = self.locations_button?;
         let area = ui::popup::at_button(
@@ -178,7 +182,7 @@ impl Picker {
             panel,
             false,
         );
-        let mut menu = ui::popup::surface("picker-places-menu")
+        let mut menu = ui::popup::surface(rendering, "picker-places-menu")
             .debug_selector(|| "picker-places-menu".into())
             .absolute()
             .left(area.left() - panel.left())
@@ -578,7 +582,8 @@ impl Render for Picker {
                     ),
             )
             .child(self.address(cx));
-        let panel = ui::dialog_surface()
+        let rendering = ui::RenderPolicy::for_window(window, cx);
+        let panel = ui::dialog_surface(rendering)
             .relative()
             .w(px(width))
             .h(px(height))
@@ -608,7 +613,7 @@ impl Render for Picker {
                         cx.notify();
                     }),
                 ))
-                .children(self.places_menu(cx))
+                .children(self.places_menu(rendering, cx))
             });
         div()
             .id("local-picker")

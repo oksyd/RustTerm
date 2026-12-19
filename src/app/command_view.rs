@@ -445,7 +445,7 @@ impl Render for CommandHistoryView {
                     }
                 });
             }, |_, _, _, _| {}).absolute().inset_0())
-            .children(self.render_menu(cx))
+            .children(self.render_menu(window, cx))
             .when(self.selection_expired, |d| {
                 d.child(div().p_3().text_color(rgb(ui::colors().muted)).child(tr(
                     i18n_key::TERMINAL_THE_SELECTED_COMMAND_IS_NO_LONGER_RETAINED_SELECT_ANOTHER_COMMAND,

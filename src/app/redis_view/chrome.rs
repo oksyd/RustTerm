@@ -531,7 +531,7 @@ impl RedisView {
                 px(actions.len() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING),
             ),
         );
-        let popup = ui::popup::surface("redis-actions-popup")
+        let popup = ui::popup::surface(self.window_state.rendering(cx), "redis-actions-popup")
             .absolute()
             .left(bounds.origin.x)
             .top(bounds.origin.y)

@@ -143,7 +143,9 @@ impl TerminalView {
             .border_1()
             .border_color(rgb(ui::colors().border))
             .bg(rgb(ui::colors().raised))
-            .shadow_lg()
+            .when(self.window_state.rendering(cx).shadows(), |card| {
+                card.shadow_lg()
+            })
             .child(content);
         Some(
             div()

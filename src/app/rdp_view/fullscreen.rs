@@ -489,7 +489,9 @@ impl RdpView {
             .border_t_0()
             .border_color(rgb(ui::colors().border))
             .rounded_b(px(6.))
-            .shadow_sm()
+            .when(self.window_state.rendering(cx).shadows(), |bar| {
+                bar.shadow_sm()
+            })
             .on_children_prepainted(move |children, _, cx| {
                 if let [_, title, ..] = children.as_slice() {
                     let _ = view.update(cx, |this, _| this.toolbar_position.handle_bounds = *title);

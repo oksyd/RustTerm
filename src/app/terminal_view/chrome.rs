@@ -760,7 +760,8 @@ impl TerminalView {
                 px(items.len() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING),
             ),
         );
-        let mut popup = ui::popup::surface(("pane-menu", self.index))
+        let rendering = self.window_state.rendering(cx);
+        let mut popup = ui::popup::surface(rendering, ("pane-menu", self.index))
             .debug_selector(|| "terminal-menu-popup".into())
             .absolute()
             .left(bounds.origin.x)

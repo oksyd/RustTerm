@@ -133,11 +133,14 @@ impl Workspace {
         let pane = self.panes.get(&self.window_focus(window));
         let active = state.open == Some(menu);
         let scroll = state.scroll_for(menu);
-        let mut popup = ui::popup::surface(if child {
-            "connection-submenu"
-        } else {
-            "workspace-menu"
-        })
+        let mut popup = ui::popup::surface(
+            ui::RenderPolicy::for_window(window, cx),
+            if child {
+                "connection-submenu"
+            } else {
+                "workspace-menu"
+            },
+        )
         .debug_selector(|| "workspace-popup".into())
         .absolute()
         .left(bounds.left() - content.left())

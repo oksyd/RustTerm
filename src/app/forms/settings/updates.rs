@@ -29,9 +29,9 @@ impl Action {
 }
 
 impl SettingsForm {
-    pub(super) fn updates_page(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn updates_page(&self, rendering: ui::RenderPolicy, cx: &Context<Self>) -> Div {
         column()
-            .child(self.update_summary(cx))
+            .child(self.update_summary(rendering, cx))
             .child(section_heading(i18n_key::UPDATES_PREFERENCES))
             .child(
                 toggle(
@@ -67,7 +67,7 @@ impl SettingsForm {
             .child(self.update_proxy_row(cx))
     }
 
-    fn update_summary(&self, cx: &Context<Self>) -> Div {
+    fn update_summary(&self, rendering: ui::RenderPolicy, cx: &Context<Self>) -> Div {
         let updates = self.updates.read(cx);
         let action = Action::current(updates);
         let restart_blocked =
@@ -92,7 +92,7 @@ impl SettingsForm {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title),
             )
-            .child(status_line(updates));
+            .child(status_line(updates, rendering));
         let summary = div()
             .flex()
             .flex_wrap()
@@ -308,7 +308,7 @@ fn release_history() -> gpui::Stateful<Div> {
         .on_click(|_, _, cx| cx.open_url(update::RELEASES_URL))
 }
 
-fn status_line(updates: &Updates) -> Div {
+fn status_line(updates: &Updates, rendering: ui::RenderPolicy) -> Div {
     let palette = ui::colors();
     let row = div()
         .flex()
@@ -326,9 +326,13 @@ fn status_line(updates: &Updates) -> Div {
         Status::Current | Status::Installed | Status::Ready
     ) {
         row.child(ui::icon(Icon::Check).text_color(rgb(palette.success)))
-    } else if updates.busy() && !matches!(updates.status, Status::Downloading { .. }) {
+    } else if rendering.animations()
+        && updates.busy()
+        && !matches!(updates.status, Status::Downloading { .. })
+    {
         row.child(
             ui::icon(Icon::Refresh)
+                .debug_selector(|| "update-spinner".into())
                 .text_color(rgb(palette.accent))
                 .with_animation(
                     "update-spinner",
@@ -464,6 +468,25 @@ mod tests {
                     form.select_section(SettingsSection::Updates, window, cx)
                 });
             });
+        }
+    }
+
+    #[gpui::test]
+    fn software_rendering_does_not_animate_an_update_check(app: &mut TestAppContext) {
+        for software in [true, false] {
+            let (form, cx) = updates_page(app);
+            if software {
+                cx.update(|window, cx| ui::RenderPolicy::mark_software(window, cx));
+            }
+            form.update(&mut cx.cx, |form, cx| {
+                form.updates.update(cx, |updates, cx| {
+                    updates.status = Status::Checking;
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("update-spinner").is_some(), !software);
+            assert!(cx.debug_bounds("auto-check-updates").is_some());
         }
     }
 

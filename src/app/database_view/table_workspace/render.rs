@@ -255,7 +255,9 @@ impl DatabaseView {
                             .bg(rgb(ui::colors().surface))
                             .border_l_1()
                             .border_color(rgb(ui::colors().border))
-                            .shadow_md()
+                            .when(self.window_state.rendering(cx).shadows(), |panel| {
+                                panel.shadow_md()
+                            })
                             .occlude()
                             .flex()
                             .flex_col()
@@ -431,7 +433,9 @@ impl DatabaseView {
                 .bg(rgb(ui::colors().raised))
                 .border_1()
                 .border_color(rgb(ui::colors().border))
-                .shadow_md()
+                .when(self.window_state.rendering(cx).shadows(), |panel| {
+                    panel.shadow_md()
+                })
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {

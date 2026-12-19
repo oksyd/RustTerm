@@ -1444,6 +1444,7 @@ impl Drop for FileTransferView {
 
 impl Render for FileTransferView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rendering = ui::RenderPolicy::for_window(window, cx);
         if self.drop_target.is_some() && (!cx.has_active_drag() || !self.accepts_drop(cx)) {
             self.end_drag(cx);
         }
@@ -1528,6 +1529,7 @@ impl Render for FileTransferView {
                 .on_click(cx.listener(|this, _, _, cx| this.refresh_directory(cx))),
             )
             .child(ui::speed_search::field(
+                rendering,
                 &self.search.query,
                 active_search,
                 match_number,
@@ -1615,7 +1617,7 @@ impl Render for FileTransferView {
             return panel
                 .child(self.render_preview(cx))
                 .when_some(self.menu, |p, menu| {
-                    p.child(self.render_file_actions(menu, cx))
+                    p.child(self.render_file_actions(menu, rendering, cx))
                 });
         }
         if let Some(editor) = &self.editor {
@@ -1752,7 +1754,7 @@ impl Render for FileTransferView {
                     })),
             )
             .when_some(self.menu, |p, menu| {
-                p.child(self.render_file_actions(menu, cx))
+                p.child(self.render_file_actions(menu, rendering, cx))
             })
     }
 }

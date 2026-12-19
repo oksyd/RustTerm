@@ -250,7 +250,8 @@ impl TerminalView {
             ACTIONS.len() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING,
         );
         let position = ui::popup::fit(position, gpui::size(px(width), px(height)), bounds).origin;
-        let mut popup = ui::popup::surface(("terminal-context-menu", self.index))
+        let rendering = self.window_state.rendering(cx);
+        let mut popup = ui::popup::surface(rendering, ("terminal-context-menu", self.index))
             .w(px(width))
             .max_h(px(height))
             .overflow_y_scroll()

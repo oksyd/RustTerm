@@ -75,6 +75,23 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn detached_window_detects_its_own_renderer(app: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(directory.path().into())).unwrap();
+        use crate::app::ui::RenderPolicy;
+        let owner = app.add_empty_window().update(|window, cx| {
+            RenderPolicy::mark_software(window, cx);
+            WindowState::new(window, &paths)
+        });
+        app.add_empty_window().update(|window, cx| {
+            RenderPolicy::install(window, cx);
+            let detached = owner.for_window(window);
+            assert_eq!(detached.rendering(cx), RenderPolicy::Standard);
+            assert_eq!(owner.rendering(cx), RenderPolicy::Software);
+        });
+    }
+
+    #[gpui::test]
     fn restoring_a_visible_window_keeps_content_hidden_until_unlock(
         app: &mut gpui::TestAppContext,
     ) {
@@ -200,6 +217,10 @@ pub struct WindowState {
     pub rdp_directories: rustterm::rdp::RdpDirectories,
 }
 impl WindowState {
+    pub fn rendering(&self, cx: &gpui::App) -> super::ui::RenderPolicy {
+        super::ui::RenderPolicy::for_handle(self.handle, cx)
+    }
+
     pub fn for_window(&self, window: &mut gpui::Window) -> Self {
         Self {
             handle: window.window_handle(),

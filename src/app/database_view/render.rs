@@ -146,7 +146,9 @@ impl Render for DatabaseView {
                                 .border_color(rgb(ui::colors().border))
                                 .text_size(px(11.))
                                 .text_color(rgb(ui::colors().success))
-                                .shadow_sm()
+                                .when(self.window_state.rendering(cx).shadows(), |panel| {
+                                    panel.shadow_sm()
+                                })
                                 .occlude()
                                 .child(message.render()),
                         )

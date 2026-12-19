@@ -207,6 +207,7 @@ impl gpui::Render for Workspace {
             self.dismiss_menu(window, cx);
         }
         let frame = WindowFrame::new(window);
+        let rendering = ui::RenderPolicy::for_window(window, cx);
         frame.configure(window);
         self.sync_session_panels(window, cx);
         #[cfg(any(windows, target_os = "linux"))]
@@ -225,7 +226,7 @@ impl gpui::Render for Workspace {
         }
         if self.lock_screen.locked {
             self.command_notices.clear();
-            return frame.wrap(self.render_locked(window, cx), window);
+            return frame.wrap(self.render_locked(window, cx), window, rendering);
         }
         self.schedule_git_sync(cx);
         self.schedule_workspace_persistence(cx);
@@ -367,7 +368,7 @@ impl gpui::Render for Workspace {
         if let Some(prompt) = self.probe_authentication(cx) {
             root = root.child(prompt.clone());
         }
-        frame.wrap(root, window)
+        frame.wrap(root, window, rendering)
     }
 }
 
@@ -378,6 +379,14 @@ impl Workspace {
         frame: &WindowFrame,
         cx: &Context<Self>,
     ) -> gpui::Div {
+        let host = self.host(window);
+        // The window chrome, dock and these panes each paint their own
+        // opaque surface. Keep the backdrop for empty and mixed layouts.
+        let mut panes = host.visible_ids().peekable();
+        let paint_background = !host.state.rendering(cx).avoid_overdraw()
+            || panes.peek().is_none()
+            || panes
+                .any(|id| !matches!(self.panes.get(&id), Some(Pane::Terminal(_) | Pane::Rdp(_))));
         div()
             .track_focus(&self.ui_for(window).root)
             .on_modifiers_changed(cx.listener(
@@ -402,7 +411,7 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(ui::colors().bg))
+            .when(paint_background, |root| root.bg(rgb(ui::colors().bg)))
             .map(|d| frame.rounded(d))
             .overflow_hidden()
             .text_color(rgb(ui::colors().text))
@@ -589,5 +598,42 @@ impl Workspace {
             );
         }
         workspace
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn software_terminal_only_paints_one_opaque_background(app: &mut gpui::TestAppContext) {
+        let (_directory, workspace, cx) =
+            super::super::test_support::workspace(app, Default::default());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let frame = WindowFrame::new(window);
+            assert!(matches!(
+                workspace.panes.get(&workspace.primary.focused()),
+                Some(Pane::Terminal(_))
+            ));
+            let fills_window = |workspace: &Workspace, window: &Window, cx: &Context<Workspace>| {
+                workspace
+                    .session_root(window, &frame, cx)
+                    .style()
+                    .background
+                    .is_some()
+            };
+            assert!(fills_window(workspace, window, cx));
+            ui::RenderPolicy::mark_software(window, cx);
+            assert!(!fills_window(workspace, window, cx));
+            workspace.split(crate::app::layout::Axis::Horizontal, window, cx);
+            assert_eq!(workspace.primary.visible_ids().count(), 2);
+            assert!(!fills_window(workspace, window, cx), "split terminals");
+            let tabs = std::mem::take(&mut workspace.primary.tabs);
+            assert!(
+                fills_window(workspace, window, cx),
+                "the empty state still needs its background"
+            );
+            workspace.primary.tabs = tabs;
+        });
     }
 }

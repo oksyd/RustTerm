@@ -871,7 +871,9 @@ impl RdpView {
             .border_1()
             .border_color(rgb(ui::colors().border))
             .rounded(px(3.))
-            .shadow_md()
+            .when(self.window_state.rendering(cx).shadows(), |menu| {
+                menu.shadow_md()
+            })
             .cursor(CursorStyle::Arrow)
             .occlude()
             .overflow_y_scroll()

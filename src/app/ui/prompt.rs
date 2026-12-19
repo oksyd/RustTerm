@@ -574,7 +574,7 @@ impl Render for Dialog {
             .on_mouse_up(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
-                super::dialog_surface()
+                super::dialog_surface(super::RenderPolicy::for_window(window, cx))
                     .w(px(width))
                     .max_h(px(height))
                     .child(scrollable(body, Some(self.scroll.clone())))

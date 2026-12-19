@@ -54,6 +54,7 @@ impl Workspace {
             .position(|&index| Some(rows[index].item) == self.library_selection)
             .map_or(0, |index| index + 1);
         ui::speed_search::field(
+            ui::RenderPolicy::for_window(window, cx),
             &self.library_search.query,
             active,
             position,

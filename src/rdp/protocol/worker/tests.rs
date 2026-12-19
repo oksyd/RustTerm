@@ -1203,6 +1203,7 @@ async fn an_unclaimed_desktop_slot_shows_the_last_complete_frame_without_another
     worker.process_packet(packet(1, 42), None).await.unwrap();
     notifications.changed().await.unwrap();
     let slot = notifications.borrow().as_ref().unwrap().sequence;
+    assert!(!RdpFrame::defer_if(&displayed, &renderer, |_| false));
     worker.process_packet(packet(2, 99), None).await.unwrap();
     // The second output has already awaited changed(). Its first draw must
     // claim the same snapshot the main output will paint, even if a newer RDP
@@ -1251,6 +1252,7 @@ async fn an_unclaimed_desktop_slot_shows_the_last_complete_frame_without_another
     let start = Arc::new(std::sync::Barrier::new(2));
     let draw = tokio::task::spawn_blocking({
         let start = start.clone();
+        let renderer = renderer.clone();
         move || {
             start.wait();
             RdpFrame::take_latest(&mut displayed, Some(&renderer)).unwrap()
@@ -1271,6 +1273,24 @@ async fn an_unclaimed_desktop_slot_shows_the_last_complete_frame_without_another
             51
         }
     );
+
+    // No draw is pending after a publication only changed offscreen tiles.
+    // A local pan can still sample it, and a later change must wake the view.
+    let mut viewport = notifications.clone();
+    worker.graphics.clock = FrameClock::new(interval, Instant::now());
+    worker.process_packet(packet(7, 31), None).await.unwrap();
+    notifications.borrow_and_update();
+    assert!(RdpFrame::defer_if(&viewport, &renderer, |frame| frame
+        .tiles[0]
+        .pixels[0]
+        == 31));
+    assert!(viewport.has_changed().unwrap());
+    worker.graphics.clock = FrameClock::new(interval, Instant::now());
+    worker.process_packet(packet(8, 41), None).await.unwrap();
+    assert!(notifications.has_changed().unwrap());
+    let newest = RdpFrame::take_latest(&mut viewport, Some(&renderer)).unwrap();
+    assert_eq!(newest.tiles[0].pixels[0], 41);
+    assert!(!RdpFrame::defer_if(&viewport, &renderer, |_| true));
     worker.input_worker.finish(&mut commands).await.unwrap();
 }
 
@@ -1314,6 +1334,9 @@ async fn hidden_desktops_remote_apps_and_legacy_receipts_keep_the_published_fram
             worker.publish_frame().await.unwrap();
         }
         let baseline = displayed.borrow().clone().unwrap();
+        if legacy {
+            assert!(!RdpFrame::defer_if(&displayed, &renderer, |_| true));
+        }
         renderer.set_desktop_renderer_visible(visible);
         // Move the last 30 Hz slot into the future so a descheduled runner
         // cannot accidentally reach the next deadline between these packets.

@@ -416,7 +416,9 @@ impl Render for SettingsForm {
             SettingsSection::Terminal => self.terminal(cx),
             SettingsSection::Security => self.security(cx),
             SettingsSection::Sync => self.sync_page(cx),
-            SettingsSection::Updates => self.updates_page(cx),
+            SettingsSection::Updates => {
+                self.updates_page(ui::RenderPolicy::for_window(window, cx), cx)
+            }
         };
         let navigation =
             ui::preferences_navigation(compact).children(SettingsSection::ALL.into_iter().map(

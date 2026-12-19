@@ -298,7 +298,7 @@ impl Render for AuthPrompt {
             );
         }
         let (title, identity) = challenge_heading(challenge);
-        let card = ui::dialog_surface()
+        let card = ui::dialog_surface(ui::RenderPolicy::for_window(window, cx))
             .id("authentication-card")
             .w(px(ui::metrics::AUTH_DIALOG_WIDTH))
             .max_w_full()

@@ -103,7 +103,7 @@ pub fn auth_heading(title: impl Into<gpui::SharedString>, identity: String) -> D
         )
 }
 
-pub fn dialog_surface() -> Div {
+pub fn dialog_surface(rendering: super::RenderPolicy) -> Div {
     div()
         .flex()
         .flex_col()
@@ -116,7 +116,7 @@ pub fn dialog_surface() -> Div {
         .border_1()
         .border_color(rgb(colors().border))
         .rounded(px(metrics::DIALOG_RADIUS))
-        .shadow_lg()
+        .when(rendering.shadows(), |panel| panel.shadow_lg())
 }
 
 pub fn empty_state(glyph: Icon, message: impl IntoElement) -> Div {

@@ -343,6 +343,45 @@ pub struct RdpFrame {
 }
 
 impl RdpFrame {
+    /// Releases an offscreen publication without consuming its pixels. The
+    /// next paint can still sample it, and later frames wake the renderer.
+    pub fn defer_if(
+        frames: &watch::Receiver<Option<Arc<Self>>>,
+        renderer: &RdpSender,
+        defer: impl FnOnce(&Self) -> bool,
+    ) -> bool {
+        let sample = {
+            let latest = frames.borrow();
+            let Some(frame) = latest.as_ref() else {
+                return false;
+            };
+            if !latest.has_changed()
+                || frame
+                    .acknowledgement
+                    .as_ref()
+                    .is_some_and(|token| token.requires_presentation())
+            {
+                return false;
+            }
+            Arc::clone(frame)
+        };
+        // Compare tiles without blocking publication of a newer snapshot.
+        if !defer(&sample) {
+            return false;
+        }
+        // In-place replacements reuse both the sequence and watch version.
+        // Keep the read lock only through the identity check and slot release.
+        let current = frames.borrow();
+        if !current
+            .as_ref()
+            .is_some_and(|frame| Arc::ptr_eq(frame, &sample))
+        {
+            return false;
+        }
+        sample.release_slot(renderer);
+        true
+    }
+
     /// Samples the newest frame for a draw. A visible desktop renderer claims
     /// its slot while holding the watch read lock so later frames cannot replace it.
     pub fn take_latest(
@@ -370,16 +409,20 @@ impl RdpFrame {
 
     fn claim(frame: &Arc<Self>, renderer: Option<&RdpSender>) -> Arc<Self> {
         if let Some(renderer) = renderer {
-            let mut presentation = renderer
-                .control
-                .presentation
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if presentation.unclaimed == Some(frame.sequence) {
-                presentation.unclaimed = None;
-            }
+            frame.release_slot(renderer);
         }
         frame.clone()
+    }
+
+    fn release_slot(&self, renderer: &RdpSender) {
+        let mut presentation = renderer
+            .control
+            .presentation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if presentation.unclaimed == Some(self.sequence) {
+            presentation.unclaimed = None;
+        }
     }
 }
 
@@ -1592,6 +1635,43 @@ mod tests {
             },
             receive,
         )
+    }
+
+    #[test]
+    fn visibility_check_allows_in_place_replacement_and_keeps_the_new_draw() {
+        let (renderer, _commands) = sender();
+        let frame = || Arc::new(super::frames::FrameSnapshot::default().frame(None));
+        let (tx, mut view) = watch::channel(None);
+        let replacement = frame();
+        tx.send_replace(Some(frame()));
+        let mut notifications = view.clone();
+        notifications.borrow_and_update();
+        std::thread::scope(|scope| {
+            let deferred = RdpFrame::defer_if(&view, &renderer, |sample| {
+                let (done, ready) = std::sync::mpsc::channel();
+                let replacement = &replacement;
+                let tx = &tx;
+                scope.spawn(move || {
+                    tx.send_if_modified(|current| {
+                        *current = Some(replacement.clone());
+                        false // The producer reuses the same sequence and watch version.
+                    });
+                    let _ = done.send(());
+                });
+                ready
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .expect("the visibility check blocked the graphics producer");
+                assert_eq!(sample.sequence, replacement.sequence);
+                true
+            });
+            assert!(
+                !deferred,
+                "a replacement requires a fresh visibility decision"
+            );
+        });
+        assert!(!notifications.has_changed().unwrap());
+        let painted = RdpFrame::take_latest(&mut view, Some(&renderer)).unwrap();
+        assert!(Arc::ptr_eq(&painted, &replacement));
     }
 
     #[test]

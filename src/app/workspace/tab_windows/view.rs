@@ -20,6 +20,7 @@ impl DetachedWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        ui::RenderPolicy::install(window, cx);
         WindowFrame::new(window).configure(window);
         let weak = owner.downgrade();
         let id = window.window_handle().window_id();
@@ -203,6 +204,7 @@ impl Workspace {
     ) -> AnyElement {
         let id = window.window_handle().window_id();
         let frame = WindowFrame::new(window);
+        let rendering = ui::RenderPolicy::for_window(window, cx);
         frame.configure(window);
         if self.lock_screen.locked {
             if last_title != "RustTerm" {
@@ -227,7 +229,7 @@ impl Workspace {
                         let _ = main.update(cx, |_, w, _| w.activate_window());
                     }),
                 );
-            return frame.wrap(mask, window);
+            return frame.wrap(mask, window, rendering);
         }
         self.bind_modal(window, cx);
         self.sync_session_panels(window, cx);
@@ -263,6 +265,6 @@ impl Workspace {
                     && self.active_authentication(window, cx).is_none(),
                 |root| root.child(self.render_palette(window, cx)),
             );
-        frame.wrap(root, window)
+        frame.wrap(root, window, rendering)
     }
 }

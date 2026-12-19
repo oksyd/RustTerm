@@ -383,7 +383,7 @@ impl Workspace {
                     title.to_owned()
                 })
         };
-        let mut card = ui::dialog_surface()
+        let mut card = ui::dialog_surface(ui::RenderPolicy::for_window(window, cx))
             .when_some(settings_offset, |card, offset| {
                 card.debug_selector(|| "settings-dialog".into())
                     .relative()

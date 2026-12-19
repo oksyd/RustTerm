@@ -105,7 +105,7 @@ pub fn fit(
     )
 }
 
-pub fn surface(id: impl Into<ElementId>) -> Stateful<Div> {
+pub fn surface(rendering: super::RenderPolicy, id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -118,7 +118,7 @@ pub fn surface(id: impl Into<ElementId>) -> Stateful<Div> {
         .border_1()
         .border_color(rgb(colors().border))
         .rounded(px(metrics::POPUP_RADIUS))
-        .shadow_md()
+        .when(rendering.shadows(), |menu| menu.shadow_md())
         .occlude()
         .on_any_mouse_down(|_, window, cx| {
             window.prevent_default();

@@ -120,7 +120,7 @@ impl DatabaseView {
                 px(2. * ui::metrics::ROW + 2. * ui::popup::PADDING),
             ),
         );
-        let popup = ui::popup::surface("database-actions-popup")
+        let popup = ui::popup::surface(self.window_state.rendering(cx), "database-actions-popup")
             .absolute()
             .left(bounds.origin.x)
             .top(bounds.origin.y)

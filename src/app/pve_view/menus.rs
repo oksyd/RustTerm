@@ -166,7 +166,7 @@ impl PveView {
                     .enumerate()
                     .map(|(i, node)| self.facet_row(i + states.len(), Facet::Node(node), cx)),
             );
-        ui::popup::surface("pve-filter-menu")
+        ui::popup::surface(self.window_state.rendering(cx), "pve-filter-menu")
             .w(px(280.))
             .tab_group()
             .child(
