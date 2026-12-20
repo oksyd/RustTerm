@@ -1,3 +1,17 @@
+## [0.1.48] - 2026-12-20
+
+### ⚡ Performance
+
+- Reduce software rendering overhead across the UI and RDP
+
+### ⚙️ Miscellaneous Tasks
+
+- *(docs)* Update
+## [0.1.47] - 2026-12-18
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.47
 ## [0.1.46] - 2026-12-17
 
 ### 🚀 Features
