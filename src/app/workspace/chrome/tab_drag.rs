@@ -148,8 +148,10 @@ pub(in crate::app::workspace) fn draggable_pane(
             let strip = targets.strips.get(&window.window_handle().window_id())?;
             let workspace = strip.owner.upgrade()?;
             let ws = workspace.read(cx);
-            let (tab, _) = ws.window_selection(window);
-            let tab = tab.filter(|tab| tab.layout.is_split() && tab.layout.contains(pane))?;
+            let tab = ws
+                .host(window)
+                .selected()
+                .filter(|tab| tab.layout.is_split() && tab.layout.contains(pane))?;
             Some((
                 strip.owner.clone(),
                 tab.id,

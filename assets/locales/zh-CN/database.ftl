@@ -81,7 +81,7 @@ database-database-connection-test-succeeded = 数据库连接测试成功。
 
 database-database-created-at-path-open-it-to-use-this-file = 数据库已创建于 { $path }。请打开该文件以使用数据库。
 
-database-database-created-cancelling-this-connection-does-not-delete-the-file = 数据库已创建。取消此连接不会删除该文件。
+database-database-created-cancelling-this-connection-does-not-delete-the-file = 已创建 { $name }。取消此连接不会删除该文件。
 
 database-database-file = 数据库文件
 
@@ -129,7 +129,7 @@ database-export-csv = 导出 CSV
 
 database-filter-loaded-rows = 筛选已加载的行…
 
-database-filter-tables-or-schemas = 筛选表或模式…
+database-filter-tables-or-schemas = 搜索表、视图或 Schema…
 
 database-filter-value = 筛选值
 
@@ -178,6 +178,18 @@ database-postgresql-opens-one-database-per-connection-leave-blank-to-use = Postg
 database-previous-page = 上一页
 
 database-previous-query = 上一条查询
+
+database-previous-results = 上次结果
+
+database-restored-table = 上次连接的快照，刷新可查看当前数据。
+
+database-restored-draft = 上次连接的草稿只读，请核对当前数据后再丢弃。
+
+database-unconfirmed-changes = 提交结果未知，请先核对数据库，再丢弃本地草稿。
+
+database-view-current-data = 查看当前数据
+
+database-draft = 草稿
 
 database-query-cancelled-and-connection-closed-submitted-writes-may-have-completed = 已取消查询并关闭连接。已提交的写入可能已经完成，重试前请先确认。
 
@@ -415,13 +427,9 @@ database-sqlite-file-hint = 查看数据库文件、页大小和日志模式。
 
 database-sqlite-check-hint = 准备检查数据库文件的完整性。
 
-database-ch-overview = 浏览分析数据、表引擎及分区。
 
-database-pg-overview = 按 Schema 浏览表、视图、索引和约束。
 
-database-my-overview = 浏览数据表、存储引擎及关系数据。
 
-database-sqlite-overview = 浏览本地数据库文件及其中的对象。
 
 database-query-templates = 探索数据库
 
@@ -445,7 +453,6 @@ database-query-ready = 开始查询
 
 database-query-ready-hint = 在上方编写 SQL，按 Ctrl+Enter 执行。
 
-database-editor-resize = 拖动调整 SQL 编辑区高度
 
 database-results-only = 展开结果区
 
@@ -481,6 +488,10 @@ database-sessions-refresh-now = 刷新会话（F5）
 
 database-sessions-hide-sleep = 隐藏 Sleep
 
+database-sessions-clear-filters = 清空筛选（Esc）
+database-sessions-all-users = 全部用户
+database-sessions-own-user = 仅当前账号
+database-sessions-unknown-scope = 范围未确认
 database-sessions-all-visible = 具有 PROCESS 权限，可查看所有用户的会话。
 
 database-sessions-own-visible = 仅显示当前账号的会话；查看其他用户需要 PROCESS 权限。
@@ -517,7 +528,20 @@ database-sessions-close-sql = 关闭 SQL 详情
 
 database-sessions-no-sql = 此会话当前没有 SQL 语句。
 database-select-row-first = 请先选择一行。
-database-no-pending-changes = 没有待提交的更改。
 database-no-active-filter = 当前没有已应用的筛选条件。
 database-apply = 应用
 database-monitor-busy = 请等待会话列表刷新完成。
+database-find-or-enter-database = 搜索或输入数据库名…
+database-no-matching-databases = 没有匹配的数据库。
+database-clear-object-filter = 清除对象筛选
+database-empty-objects = 此数据库中没有表或视图。
+
+database-copy-row = 复制整行（TSV）
+database-row-copied = 已按 TSV 格式复制整行。
+database-matching-rows = 已加载 { $loaded } 行，匹配 { $shown } 行
+database-server-filter = 筛选
+database-data = 数据
+database-columns = 列
+database-indexes = 索引
+database-run = 执行
+database-page-elapsed = { $elapsed } 毫秒

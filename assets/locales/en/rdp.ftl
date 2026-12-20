@@ -30,7 +30,8 @@ rdp-clarity = Clarity
 
 rdp-clear-certificate-trust = Clear certificate trust
 
-rdp-click-the-remote-desktop-to-take-control = Click the remote desktop to take control
+rdp-click-the-remote-desktop-to-take-control = The first click takes control without clicking on the remote desktop.
+rdp-resume-on-left-press = A plain left click or drag goes directly to the remote desktop.
 
 rdp-clipboard-text-cannot-contain-nul-characters = Clipboard text cannot contain NUL characters
 
@@ -266,7 +267,7 @@ rdp-receiving-file-count =
        *[other] Receiving { $files } files · { $received } / { $total }
     }
 
-rdp-release-control-first-ctrl-shift-wheel-pans-at-100-add = Release control first. Ctrl+Shift+wheel pans at 100%; add Alt to pan horizontally.
+rdp-release-control-first-ctrl-shift-wheel-pans-at-100-add = At 100%, release control and scroll to pan. Ctrl+Shift+wheel pans vertically. Add Alt to pan horizontally.
 
 rdp-release-held-keys-then-click-the-remote-desktop-to-take = Release held keys, then click the remote desktop to take control.
 
@@ -497,7 +498,8 @@ rdp-clipboard-files = Files
 
 rdp-clipboard-unavailable-detail = Remote clipboard data is unavailable. It may be empty, unsupported or refused by the server.
 
-rdp-keyboard-local = Keyboard: local
+rdp-keyboard-local = Click to take control
+rdp-keyboard-suspended = Click acts remotely
 
 rdp-keyboard-remote = Remote · Ctrl+Alt releases
 

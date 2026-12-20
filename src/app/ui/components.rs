@@ -21,7 +21,7 @@ pub fn panel_header() -> Div {
 pub fn dock_toolbar() -> Div {
     div()
         .min_w_0()
-        .h(px(40.))
+        .h(px(metrics::DOCK_TOOLBAR))
         .flex_shrink_0()
         .px_3()
         .flex()

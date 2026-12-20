@@ -10,10 +10,31 @@ use view::DetachedWindow;
 #[cfg(test)]
 mod tests;
 
+impl Tab {
+    pub(super) fn single(id: usize, pane: usize, title: String) -> Self {
+        Self {
+            id,
+            title,
+            pinned: false,
+            layout: PaneNode::Leaf(pane),
+            focused: pane,
+            zoomed: false,
+        }
+    }
+
+    fn reconcile_after_removal(&mut self) {
+        if !self.layout.is_split() || !self.layout.contains(self.focused) {
+            self.zoomed = false;
+            if let Some(first) = self.layout.pane_ids().next() {
+                self.focused = first;
+            }
+        }
+    }
+}
+
 pub(super) struct SessionWindow {
     pub(super) tabs: Vec<Tab>,
     pub(super) active: usize,
-    pub(super) zoomed: Option<usize>,
     pub(super) immersive: bool,
     pub(super) history: tab_history::TabHistory,
     pub(super) collapsed_tab_groups: HashSet<Uuid>,
@@ -35,7 +56,6 @@ impl SessionWindow {
             state,
             tabs: Vec::new(),
             active: 0,
-            zoomed: None,
             immersive: false,
             history: tab_history::TabHistory::default(),
             collapsed_tab_groups: HashSet::new(),
@@ -57,11 +77,7 @@ impl SessionWindow {
 
     pub(super) fn single_pane(&self, immersive: bool, compact: bool) -> Option<usize> {
         let tab = self.selected()?;
-        if immersive || compact || !tab.layout.is_split() {
-            Some(tab.focused)
-        } else {
-            self.zoomed
-        }
+        (immersive || compact || tab.zoomed || !tab.layout.is_split()).then_some(tab.focused)
     }
 
     pub(super) fn visible_ids(&self) -> impl Iterator<Item = usize> + '_ {
@@ -81,9 +97,7 @@ impl SessionWindow {
                 tab.layout = ids
                     .iter()
                     .try_fold(tab.layout, |node, id| node.remove(*id))?;
-                if !tab.layout.contains(tab.focused) {
-                    tab.focused = tab.layout.pane_ids().next()?;
-                }
+                tab.reconcile_after_removal();
                 Some(tab)
             })
             .collect();
@@ -104,12 +118,6 @@ impl SessionWindow {
             .unwrap_or(0);
         self.ui.split_bounds.clear();
         self.ui.dragging = None;
-        if self
-            .zoomed
-            .is_some_and(|id| self.selected().is_none_or(|t| !t.layout.contains(id)))
-        {
-            self.zoomed = None;
-        }
         if let Some(tab) = self.tabs.get(self.active) {
             self.history.visit(tab.id);
         } else {
@@ -281,11 +289,6 @@ impl Workspace {
 
     pub(super) fn window_focus(&self, window: &Window) -> usize {
         self.host(window).focused()
-    }
-
-    pub(super) fn window_selection(&self, window: &Window) -> (Option<&Tab>, Option<usize>) {
-        let host = self.host(window);
-        (host.selected(), host.zoomed)
     }
 
     pub(super) fn host_of_tab(&self, id: usize) -> Option<AnyWindowHandle> {
@@ -641,7 +644,6 @@ impl Workspace {
             .history
             .sync_open(target.tabs.iter().map(|tab| tab.id));
         if select {
-            target.zoomed = None;
             target.history.visit(id);
             target.ui.split_bounds.clear();
             target.ui.dragging = None;
@@ -652,16 +654,8 @@ impl Workspace {
         }
         target.regroup(profiles, select);
         if main == source_id || main == destination {
-            let title = self
-                .primary
-                .tabs
-                .get(self.primary.active)
-                .map(|t| self.workspace_tab_title(t));
             let _ = with_window(self.primary.state.handle, window, cx, |w, _| {
-                w.set_window_title(&title.map_or_else(
-                    || "RustTerm".to_owned(),
-                    |name| format!("{name} — RustTerm"),
-                ));
+                self.sync_session_title(w);
             });
         }
         if source_id != destination {

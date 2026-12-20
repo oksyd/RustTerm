@@ -1,8 +1,138 @@
-use super::{ProfileDraft, SshAuthentication, display_text, preserve_text, preserved_path};
-use crate::app::forms::parse_value;
+use super::{
+    ProfileDraft, ProfileForm, ProfileKind, SshAuthentication, display_text, preserve_text,
+    preserved_path,
+};
+use crate::app::forms::{field_error, parse_value};
+use gpui::{Entity, px, size};
+use rustterm::config::{ElasticsearchConfig, Profile, RedisConfig, RedisTopology};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{config::Uuid, i18n::tr};
 use std::path::PathBuf;
+
+fn database_form(
+    app: &mut gpui::TestAppContext,
+    kind: ProfileKind,
+    profile: Option<Profile>,
+) -> (Entity<ProfileForm>, &mut gpui::VisualTestContext) {
+    app.add_window_view(|_, cx| {
+        ProfileForm::new(profile, kind, vec![], vec![], None, Default::default(), cx)
+    })
+}
+
+#[gpui::test]
+fn redis_cluster_uses_zero_without_erasing_the_single_node_database(
+    app: &mut gpui::TestAppContext,
+) {
+    let profile = Profile::redis(
+        "cache",
+        RedisConfig {
+            database: 7,
+            ..Default::default()
+        },
+    );
+    let (form, cx) = database_form(app, ProfileKind::Redis, Some(profile));
+    cx.simulate_resize(size(px(960.), px(700.)));
+    form.update_in(cx, |form, _, cx| {
+        form.fields
+            .field(i18n_key::REDIS_SENTINEL_SERVICE_NAME)
+            .update(cx, |input, cx| input.set_value("primary", cx));
+    });
+    cx.run_until_parked();
+    for (choice, topology, database) in [
+        (i18n_key::REDIS_CLUSTER, RedisTopology::Cluster, 0),
+        (i18n_key::REDIS_SENTINEL, RedisTopology::Sentinel, 7),
+        (i18n_key::REDIS_CLUSTER, RedisTopology::Cluster, 0),
+        (i18n_key::REDIS_STANDALONE, RedisTopology::Standalone, 7),
+    ] {
+        let bounds = cx.debug_bounds(choice).expect("topology choice");
+        cx.simulate_click(bounds.center(), Default::default());
+        form.read_with(cx, |form, cx| {
+            let config = form.redis_config(&[], cx).unwrap();
+            assert_eq!(config.topology, topology);
+            assert_eq!(config.database, database);
+        });
+    }
+}
+
+#[gpui::test]
+fn elasticsearch_http_omits_the_ca_and_https_restores_the_draft(app: &mut gpui::TestAppContext) {
+    let original = Profile::elasticsearch(
+        "search",
+        ElasticsearchConfig {
+            endpoint: "https://example.invalid:9200".into(),
+            ca_file: Some("node-ca.pem".into()),
+            ..Default::default()
+        },
+    );
+    let (form, cx) = database_form(app, ProfileKind::Elasticsearch, Some(original));
+    for (url, tls) in [
+        ("http://example.invalid:9200", false),
+        ("HTTPS://example.invalid:9200", true),
+    ] {
+        form.update_in(cx, |form, window, cx| {
+            form.select_page(false, window, cx);
+            form.fields
+                .field(i18n_key::ES_ENDPOINT)
+                .update(cx, |input, cx| input.set_value(url, cx));
+            form.select_page(true, window, cx);
+            let config = form.elasticsearch_config(&[], cx).unwrap();
+            assert_eq!(config.ca_file, tls.then(|| PathBuf::from("node-ca.pem")));
+            assert_eq!(
+                form.inputs(cx)
+                    .contains(form.fields.field(i18n_key::ES_CA_FILE)),
+                tls
+            );
+            form.focus(window, cx);
+            let ca_error = field_error(i18n_key::ES_CA_FILE, i18n_key::ES_INVALID_CA);
+            assert_eq!(form.reveal_validation_error(&ca_error, window, cx), tls);
+            assert!(form.advanced);
+            let first = if tls {
+                i18n_key::ES_CA_FILE
+            } else {
+                i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS
+            };
+            assert!(
+                form.fields
+                    .field(first)
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn sqlite_feedback_applies_only_to_the_selected_file(app: &mut gpui::TestAppContext) {
+    let (form, cx) = database_form(app, ProfileKind::Sqlite, None);
+    for error in [false, true] {
+        form.update_in(cx, |form, _, cx| {
+            if error {
+                form.sqlite_error =
+                    Some(i18n_key::DATABASE_CHOOSE_AN_ABSOLUTE_LOCAL_SQLITE_FILE_PATH.into());
+            } else {
+                form.sqlite_notice = Some(rustterm::msg!(
+                    i18n_key::DATABASE_DATABASE_CREATED_CANCELLING_THIS_CONNECTION_DOES_NOT_DELETE_THE_FILE,
+                    name = "first.db"
+                ));
+            }
+            form.fields
+                .field(i18n_key::COMMON_NAME)
+                .update(cx, |input, cx| input.insert_text("name", cx));
+        });
+        cx.run_until_parked();
+        form.update_in(cx, |form, _, cx| {
+            assert!(form.sqlite_error.is_some() || form.sqlite_notice.is_some());
+            form.fields
+                .field(i18n_key::DATABASE_DATABASE_FILE)
+                .update(cx, |input, cx| input.insert_text("other.db", cx));
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert!(form.sqlite_error.is_none() && form.sqlite_notice.is_none());
+        });
+    }
+}
 
 #[test]
 fn raw_drafts_detect_invalid_text_hidden_fields_and_empty_rows() {

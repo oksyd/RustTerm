@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 impl Workspace {
     pub(super) fn cancel_profile_test(&self, cx: &mut Context<Self>) {
-        if let Some(Modal::Profile(form)) = &self.primary.ui.dialog.modal
+        if let Some(Modal::Profile { form, .. }) = &self.primary.ui.dialog.modal
             && form.read(cx).test.is_some()
         {
             form.update(cx, |form, cx| {
@@ -37,7 +37,7 @@ impl Workspace {
     fn profile_test_current(&self, id: usize, cx: &App) -> bool {
         !self.closing
             && !self.primary.state.is_locked()
-            && matches!(&self.primary.ui.dialog.modal, Some(Modal::Profile(form)) if form.read(cx).test.as_ref()
+            && matches!(&self.primary.ui.dialog.modal, Some(Modal::Profile { form, .. }) if form.read(cx).test.as_ref()
                 .is_some_and(|test| test.id == id && test.is_running()))
     }
 
@@ -56,7 +56,7 @@ impl Workspace {
         {
             return;
         }
-        let Some(Modal::Profile(form)) = self.primary.ui.dialog.modal.as_ref() else {
+        let Some(Modal::Profile { form, .. }) = self.primary.ui.dialog.modal.as_ref() else {
             return;
         };
         let form = form.clone();
@@ -84,7 +84,8 @@ impl Workspace {
                             .then(|| (this.primary.state.clone(), true))
                     },
                     move |this, challenge, cx| {
-                        let Some(Modal::Profile(form)) = &this.primary.ui.dialog.modal else {
+                        let Some(Modal::Profile { form, .. }) = &this.primary.ui.dialog.modal
+                        else {
                             return false;
                         };
                         form.update(cx, |form, cx| {
@@ -132,7 +133,7 @@ impl Workspace {
                     result = &mut test => {
                         let _ = this.update(cx, |this, cx| {
                             if !this.profile_test_current(id, cx) { return; }
-                            if let Some(Modal::Profile(form)) = &this.primary.ui.dialog.modal {
+                            if let Some(Modal::Profile { form, .. }) = &this.primary.ui.dialog.modal {
                                 form.update(cx, |form, cx| {
                                     if let Some(test) = &mut form.test {
                                         test.finish(result, started.elapsed());

@@ -1,6 +1,7 @@
 //! Transient feedback for one launch. No timers or subscriptions survive a retry.
 use gpui::{App, Context, Task};
 use rustterm::{
+    config::Uuid,
     connection_progress::{Path, Progress, SshOutage, Step},
     i18n::{messages as key, tr},
     rdp::ConnectionStage,
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub(super) struct Attempt {
+    pub id: Uuid,
     path: watch::Receiver<Path>,
     visible_at: Instant,
     _watch: Task<()>,
@@ -45,6 +47,7 @@ impl Attempt {
         (
             progress,
             Self {
+                id: Uuid::new_v4(),
                 path,
                 visible_at,
                 _watch: task,

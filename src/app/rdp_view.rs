@@ -231,8 +231,8 @@ pub struct RdpView {
     bounds: Option<Bounds<Pixels>>,
     layout_size: (f32, f32),
     zoom: Zoom,
-    pan: (f32, f32),
-    restore_pan: Option<(u16, u16)>,
+    pan: ViewportPan,
+    pan_save: Option<Task<()>>,
     toolbar_pinned: bool,
     toolbar_metrics: bool,
     toolbar_position: fullscreen::ToolbarPosition,
@@ -376,8 +376,8 @@ impl RdpView {
                         Zoom::Fit
                     }
                 }),
-            pan: (0., 0.),
-            restore_pan: launch.view.map(|view| view.pan),
+            pan: ViewportPan::from_saved(preferences.pan),
+            pan_save: None,
             toolbar_pinned: preferences.toolbar_pinned,
             toolbar_metrics: preferences.toolbar_metrics,
             toolbar_position: fullscreen::ToolbarPosition::default(),
@@ -795,6 +795,7 @@ impl RdpView {
                 self.sync_audio_mute(cx);
             }
             if !visible {
+                self.flush_pending_view(cx);
                 #[cfg(target_os = "linux")]
                 self.clear_monitor_windows();
                 self.desktop_sessions = Vec::new();
@@ -850,6 +851,7 @@ impl RdpView {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.flush_pending_view(cx);
         self.pending_launch = None;
         self.close_application_windows(cx);
         self.disconnect();
@@ -1083,64 +1085,104 @@ impl RdpView {
     }
 
     pub fn view_state(&self) -> RdpViewState {
-        let pan = self.restore_pan.unwrap_or_else(|| {
-            let limits = self
-                .bounds
-                .map(|b| pan_limits(b.size, self.desktop_size, self.device_scale))
-                .unwrap_or_default();
-            (
-                normalized_pan(self.pan.0, limits.0),
-                normalized_pan(self.pan.1, limits.1),
-            )
-        });
         RdpViewState {
             mode: self.zoom,
-            pan,
+            pan: self.pan.saved(),
             toolbar_pinned: self.toolbar_pinned,
             toolbar_metrics: self.toolbar_metrics,
         }
     }
 
-    fn display_changed(&self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn take_pending_view(&mut self) -> Option<RdpViewState> {
+        self.pan_save.take().map(|_| self.view_state())
+    }
+
+    fn flush_pending_view(&mut self, cx: &mut Context<Self>) {
+        if self.pan_save.is_some() {
+            self.save_view(cx);
+        }
+    }
+
+    fn display_changed(&mut self, cx: &mut Context<Self>) {
+        self.save_view(cx);
+        cx.notify();
+    }
+
+    fn save_view(&mut self, cx: &mut Context<Self>) {
+        self.pan_save = None;
         cx.emit(PaneEvent::RdpViewChanged {
             index: self.index,
             view: self.view_state(),
         });
+    }
+
+    fn pan_changed(&mut self, cx: &mut Context<Self>) {
+        // Repaint every movement, but save the configuration once the gesture stops.
+        self.pan_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |view, cx| view.save_view(cx));
+        }));
         cx.notify();
     }
 
-    fn clamp_pan(&mut self, bounds: Bounds<Pixels>) {
-        let limits = pan_limits(bounds.size, self.desktop_size, self.device_scale);
-        if !self.stale_desktop
-            && self.state == State::Connected
-            && !self.images.is_empty()
-            && let Some((x, y)) = self.restore_pan.take()
-        {
-            self.pan = (
-                f32::from(x) / f32::from(u16::MAX) * limits.0,
-                f32::from(y) / f32::from(u16::MAX) * limits.1,
-            );
+    fn pan_limits(&self, viewport: Bounds<Pixels>) -> (f32, f32) {
+        if self.zoom != Zoom::Actual {
+            return (0., 0.);
         }
-        self.pan.0 = self.pan.0.clamp(0., limits.0);
-        self.pan.1 = self.pan.1.clamp(0., limits.1);
+        // A resize announcement can precede its frame. Use the same extent as painting
+        // and pointer hit testing, including the one-point minimum for a tiny pane.
+        let overflow = |pixels: u16, extent: Pixels| {
+            (f32::from(pixels) - f32::from(extent).max(1.) * self.device_scale).max(0.)
+        };
+        (
+            overflow(self.image_size.0, viewport.size.width),
+            overflow(self.image_size.1, viewport.size.height),
+        )
+    }
+
+    fn pan_offset(&self, viewport: Bounds<Pixels>) -> (f32, f32) {
+        let (width, height) = self.pan_limits(viewport);
+        (self.pan.x * width, self.pan.y * height)
     }
 }
 
-fn normalized_pan(position: f32, limit: f32) -> u16 {
-    if limit <= 0. {
-        0
-    } else {
-        (position / limit * f32::from(u16::MAX))
-            .round()
-            .clamp(0., f32::from(u16::MAX)) as u16
-    }
+// Retain each axis as a fraction of its overflow, even when a larger viewport
+// temporarily fits the desktop. Quantize only when persisting the view.
+#[derive(Default)]
+struct ViewportPan {
+    x: f32,
+    y: f32,
 }
 
-fn pan_limits(viewport: gpui::Size<Pixels>, desktop: (u16, u16), scale: f32) -> (f32, f32) {
-    (
-        (f32::from(desktop.0) - f32::from(viewport.width) * scale).max(0.),
-        (f32::from(desktop.1) - f32::from(viewport.height) * scale).max(0.),
-    )
+impl ViewportPan {
+    fn from_saved((x, y): (u16, u16)) -> Self {
+        Self {
+            x: f32::from(x) / f32::from(u16::MAX),
+            y: f32::from(y) / f32::from(u16::MAX),
+        }
+    }
+
+    fn saved(&self) -> (u16, u16) {
+        let encode = |fraction: f32| (fraction * f32::from(u16::MAX)).round() as u16;
+        (encode(self.x), encode(self.y))
+    }
+
+    fn scroll(&mut self, delta: (f32, f32), limits: (f32, f32)) -> bool {
+        let shift = |fraction: f32, distance: f32, limit: f32| {
+            if limit > 0. && distance.is_finite() {
+                (fraction - distance / limit).clamp(0., 1.)
+            } else {
+                fraction
+            }
+        };
+        let x = shift(self.x, delta.0, limits.0);
+        let y = shift(self.y, delta.1, limits.1);
+        let changed = (x, y) != (self.x, self.y);
+        (self.x, self.y) = (x, y);
+        changed
+    }
 }
 
 fn desktop_updates_allowed(window_visible: bool, pane_visible: bool, unread: bool) -> bool {

@@ -1,13 +1,27 @@
 //! Native Redis workspace. Network requests are explicit, bounded and asynchronous;
 //! the view never polls a database while idle or hands Redis traffic to a PTY.
 
-use rustterm::i18n::messages as i18n_key;
+mod browser;
 mod chrome;
+mod collection;
 mod connection;
+mod console;
+mod database;
+mod detail;
+mod dock;
 mod editing;
+mod editor;
+mod interaction;
+mod json;
+mod layout;
+mod lookup;
 mod operations;
 mod render;
+mod tabs;
 mod value;
+
+use layout::Layout;
+use rustterm::i18n::messages as i18n_key;
 
 use crate::app::{
     interaction::WindowState,
@@ -23,13 +37,14 @@ use gpui::{
 use rustterm::{
     config::{RedisConfig, Secret, Settings},
     i18n::{Message, tr},
-    redis::{KeyData, KeyInfo, KeyPage, KeyType, PageRequest, RedisClient, RedisError, RedisValue},
+    redis::{
+        CommandEffect, KeyData, KeyInfo, KeyPage, KeyType, PageRequest, RedisClient, RedisError,
+        RedisValue,
+    },
     session::SshOptions,
 };
 use std::{future::Future, time::Duration};
 
-const MAX_CONSOLE_BYTES: usize = 128 * 1024;
-const MAX_COMMAND_HISTORY: usize = 64;
 pub const BROWSER_MIN_WIDTH: f32 = 680.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,21 +90,22 @@ impl DataKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RedisMenu {
-    Section,
+    Type,
     Pane,
     Key,
+    Database,
     Entry,
 }
 
 enum EditAction {
     Create(DataKind),
     Rename,
-    Ttl,
+    Ttl(i64),
     String,
-    Hash(Option<Vec<u8>>),
+    Hash(Option<(Vec<u8>, Vec<u8>)>),
     List(Option<(u64, Vec<u8>)>),
     Set,
-    ZSet(Option<Vec<u8>>),
+    ZSet(Option<(Vec<u8>, Vec<u8>)>),
     Stream,
 }
 
@@ -110,17 +126,16 @@ enum Navigation {
 
 #[derive(Clone, Copy)]
 enum ScanIntent {
+    Filter(Option<KeyType>),
     Refresh,
-    Navigate,
+    Append,
     Database(u32),
 }
 
 enum Completion {
     Scan {
-        page: KeyPage,
-        cursor: u64,
+        page: Result<KeyPage, RedisError>,
         pattern: Vec<u8>,
-        history: Vec<u64>,
         intent: ScanIntent,
     },
     Inspect {
@@ -129,6 +144,7 @@ enum Completion {
         page: PageRequest,
         history: Vec<PageRequest>,
     },
+    Review(KeyInfo),
     Mutation {
         key: Option<Vec<u8>>,
         accepted: bool,
@@ -140,7 +156,7 @@ enum Completion {
         detail_page: PageRequest,
     },
     Console {
-        result: Result<RedisValue, RedisError>,
+        result: Result<(RedisValue, CommandEffect), RedisError>,
         revision: usize,
     },
 }
@@ -163,6 +179,7 @@ pub struct RedisLaunch {
 
 enum ViewError {
     Message(&'static str),
+    DatabaseRejected(u32),
     Backend(RedisError),
 }
 
@@ -170,9 +187,11 @@ impl ViewError {
     fn render(&self) -> String {
         match self {
             Self::Message(message) => tr(message).to_owned(),
-            Self::Backend(error) => {
-                rustterm::trf!(i18n_key::REDIS_REDIS_ERROR, error = error.to_string())
-            }
+            Self::Backend(error) => error.to_string(),
+            Self::DatabaseRejected(database) => rustterm::trf!(
+                i18n_key::REDIS_DATABASE_REJECTED,
+                database = database.to_string()
+            ),
         }
     }
 }
@@ -198,47 +217,26 @@ pub struct RedisView {
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     database_input: Entity<TextInput>,
-    filter_input: Entity<TextInput>,
-    command_input: Entity<TextInput>,
-    command_revision: usize,
-    command_history: Vec<String>,
-    command_history_index: Option<usize>,
-    command_history_draft: String,
+    lookup: lookup::KeyLookup,
+    console: console::Console,
     database: u32,
-    keys: Vec<Vec<u8>>,
-    scan_cursor: u64,
-    scan_next: u64,
-    scan_history: Vec<u64>,
-    scan_pattern: Vec<u8>,
-    scanned: bool,
-    selected_key: Option<Vec<u8>>,
-    info: Option<KeyInfo>,
-    detail_page: PageRequest,
-    detail_history: Vec<PageRequest>,
-    selected_row: Option<usize>,
-    navigation: Navigation,
-    editor: Option<Editor>,
-    console_open: bool,
-    console_height: f32,
-    resizing_console: bool,
+    recent_databases: Vec<u32>,
+    scan: browser::Scan,
+    doc: tabs::Document,
+    tabs: tabs::Tabs,
+    // One value request at a time. This is the newest selection, which can
+    // change while the read is in flight without growing the network queue.
+    reading: Option<Vec<u8>>,
+    workspace: layout::Workspace,
+    tool_focus: FocusHandle,
+    key_focus: FocusHandle,
+    ttl_tick: Option<Task<()>>,
     menu: Option<RedisMenu>,
     menu_position: Option<gpui::Point<Pixels>>,
-    menu_buttons: [Option<Bounds<Pixels>>; 3],
+    menu_buttons: [Option<Bounds<Pixels>>; RedisMenu::Entry as usize + 1],
     menu_index: usize,
     menu_scroll: gpui::ScrollHandle,
     menu_return_focus: Option<FocusHandle>,
-    compact: bool,
-    viewport_size: (f32, f32),
-    browser_open: bool,
-    browser_collapsed: bool,
-    browser_width: f32,
-    resizing_browser: bool,
-    raw_preview: value::Preview,
-    json_preview: Option<value::Preview>,
-    preview_scroll: UniformListScrollHandle,
-    preview_json: bool,
-    console_output: String,
-    console_scroll: gpui::ScrollHandle,
     error: Option<ViewError>,
     notice: Option<Message>,
     success_notice: Option<Message>,
@@ -249,8 +247,6 @@ pub struct RedisView {
     task: Option<Task<()>>,
     connection_watch: Option<Task<()>>,
     trust_task: Option<Task<()>>,
-    key_scroll: UniformListScrollHandle,
-    row_scroll: UniformListScrollHandle,
     bounds: Option<Bounds<Pixels>>,
     visible: bool,
     unread: bool,
@@ -279,22 +275,44 @@ impl RedisView {
 
     fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._subscriptions = vec![
-            cx.subscribe_in(&self.database_input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.change_database(cx);
-                }
+            cx.on_focus_in(&self.key_focus, window, |this, _, _| {
+                this.workspace.prefer_key()
             }),
-            cx.subscribe_in(&self.filter_input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.search(cx);
-                }
+            cx.on_focus_in(&self.tool_focus, window, |this, _, _| {
+                this.workspace.prefer_tool()
             }),
             cx.subscribe_in(
-                &self.command_input,
+                &self.database_input,
+                window,
+                |this, input, event, window, cx| match event {
+                    InputEvent::Submit => this.change_database(window, cx),
+                    InputEvent::Changed => cx.notify(),
+                    InputEvent::Rejected(message) => {
+                        input.update(cx, |input, cx| {
+                            input.set_validation_error((*message).into(), cx)
+                        });
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &self.lookup.input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::Submit => this.search(window, cx),
+                    InputEvent::Changed => cx.notify(),
+                    InputEvent::Rejected(message) => {
+                        this.error = Some((*message).into());
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &self.console.input,
                 window,
                 |this, _, event, _, cx| match event {
                     InputEvent::Changed => {
-                        this.command_revision = this.command_revision.wrapping_add(1);
+                        this.console.revision = this.console.revision.wrapping_add(1);
                     }
                     InputEvent::Submit => this.execute(cx),
                     InputEvent::Rejected(message) => {
@@ -331,8 +349,6 @@ impl RedisView {
             &config.database.to_string(),
             cx,
         );
-        let filter_input = input(i18n_key::REDIS_FILTER_KEYS_E_G_USER, "*", cx);
-        let command_input = input(i18n_key::REDIS_REDIS_COMMAND_E_G_GET_USER_1, "", cx);
         let focus = cx.focus_handle();
         let mut view = Self {
             ops: operations::Operations::new(cx),
@@ -340,6 +356,9 @@ impl RedisView {
             title,
             pane_close_visible: false,
             database: config.database,
+            doc: tabs::Document::new(0, config.database),
+            tabs: tabs::Tabs::default(),
+            recent_databases: Vec::new(),
             config,
             ssh_route,
             client: None,
@@ -350,46 +369,20 @@ impl RedisView {
             focus,
             _subscriptions: Vec::new(),
             database_input,
-            filter_input,
-            command_input,
-            command_revision: 0,
-            command_history: Vec::new(),
-            command_history_index: None,
-            command_history_draft: String::new(),
-            keys: Vec::new(),
-            scan_cursor: 0,
-            scan_next: 0,
-            scan_history: Vec::new(),
-            scan_pattern: b"*".to_vec(),
-            scanned: false,
-            selected_key: None,
-            info: None,
-            detail_page: PageRequest::default(),
-            detail_history: Vec::new(),
-            selected_row: None,
-            navigation: Navigation::Keys,
-            editor: None,
-            console_open: false,
-            console_height: 180.,
-            resizing_console: false,
+            lookup: lookup::KeyLookup::new(cx),
+            console: console::Console::new(cx),
+            scan: browser::Scan::default(),
+            reading: None,
+            workspace: layout::Workspace::default(),
+            tool_focus: cx.focus_handle(),
+            key_focus: cx.focus_handle(),
+            ttl_tick: None,
             menu: None,
             menu_position: None,
-            menu_buttons: [None; 3],
+            menu_buttons: [None; RedisMenu::Entry as usize + 1],
             menu_index: 0,
             menu_scroll: gpui::ScrollHandle::new(),
             menu_return_focus: None,
-            compact: true,
-            viewport_size: (0., 0.),
-            browser_open: false,
-            browser_collapsed: false,
-            browser_width: 244.,
-            resizing_browser: false,
-            raw_preview: value::Preview::default(),
-            json_preview: None,
-            preview_scroll: UniformListScrollHandle::default(),
-            preview_json: true,
-            console_output: String::new(),
-            console_scroll: gpui::ScrollHandle::new(),
             error: None,
             notice: None,
             success_notice: None,
@@ -400,8 +393,6 @@ impl RedisView {
             task: None,
             connection_watch: None,
             trust_task: None,
-            key_scroll: UniformListScrollHandle::default(),
-            row_scroll: UniformListScrollHandle::default(),
             bounds: None,
             visible: true,
             unread: false,
@@ -438,18 +429,28 @@ impl RedisView {
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
-        self.editor.is_some()
+        self.tabs
+            .documents(&self.doc)
+            .any(|doc| doc.editor.is_some())
     }
 
     pub fn status_text(&self) -> String {
-        tr(match self.state {
+        let label = match self.state {
             ConnectionState::Connecting => i18n_key::COMMON_CONNECTING_PROGRESS,
             ConnectionState::WaitingHostKey => i18n_key::TERMINAL_WAITING_FOR_HOST_CONFIRMATION,
-            ConnectionState::Connected => i18n_key::COMMON_CONNECTED,
+            ConnectionState::Connected => {
+                let mut status =
+                    format!("{} · DB {}", tr(i18n_key::COMMON_CONNECTED), self.database);
+                if let Some(version) = &self.ops.server_version {
+                    status.push_str(" · v");
+                    status.push_str(version);
+                }
+                return status;
+            }
             ConnectionState::Disconnected => i18n_key::COMMON_DISCONNECTED,
             ConnectionState::Failed => i18n_key::REDIS_CONNECTION_FAILED,
-        })
-        .to_owned()
+        };
+        tr(label).to_owned()
     }
 
     pub fn status_color(&self) -> u32 {
@@ -493,27 +494,35 @@ impl RedisView {
         }
     }
 
-    pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (360., ui::PANE_HEADER_HEIGHT + 180.);
+    pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (360., dock::HEADER + dock::STRIP + 190.);
 
     /// Workspace supplies the size before this entity renders. Prepaint bounds
     /// are reserved for pointer coordinates and must not drive responsive state.
     pub fn set_layout_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
         let size = (size.0.max(0.), size.1.max(0.));
-        if self.viewport_size != size {
-            self.viewport_size = size;
-            self.compact = size.0 < BROWSER_MIN_WIDTH;
+        if self.workspace.size != size {
+            self.workspace.size = size;
+            self.reveal_tab();
             cx.notify();
         }
     }
 
     pub fn input_composing(&self, cx: &App) -> bool {
-        self.ops.pattern.read(cx).is_composing()
+        self.active_report_filter()
+            .is_some_and(|filter| filter.read(cx).is_composing())
+            || self.ops.pattern.read(cx).is_composing()
             || self.ops.channel.read(cx).is_composing()
             || self.ops.payload.read(cx).is_composing()
             || self.database_input.read(cx).is_composing()
-            || self.filter_input.read(cx).is_composing()
-            || self.command_input.read(cx).is_composing()
-            || self.editor.as_ref().is_some_and(|editor| {
+            || self.lookup.input.read(cx).is_composing()
+            || self
+                .doc
+                .entry_filter
+                .as_ref()
+                .is_some_and(|filter| filter.input.read(cx).is_composing())
+            || self.console.input.read(cx).is_composing()
+            || self.console.find_composing(cx)
+            || self.doc.editor.as_ref().is_some_and(|editor| {
                 editor.name.read(cx).is_composing()
                     || editor.value.read(cx).is_composing()
                     || editor.extra.read(cx).is_composing()
@@ -526,14 +535,19 @@ impl RedisView {
             &self.ops.channel,
             &self.ops.payload,
             &self.database_input,
-            &self.filter_input,
-            &self.command_input,
+            &self.lookup.input,
+            &self.console.input,
         ] {
             input.update(cx, |_, cx| cx.notify());
         }
-        if let Some(editor) = &self.editor {
-            for input in [&editor.name, &editor.value, &editor.extra] {
-                input.update(cx, |_, cx| cx.notify());
+        for doc in self.tabs.documents(&self.doc) {
+            if let Some(filter) = &doc.entry_filter {
+                filter.input.update(cx, |_, cx| cx.notify());
+            }
+            if let Some(editor) = &doc.editor {
+                for input in [&editor.name, &editor.value, &editor.extra] {
+                    input.update(cx, |_, cx| cx.notify());
+                }
             }
         }
         cx.notify();
@@ -554,10 +568,14 @@ impl RedisView {
 
     pub fn save_position(&self, position: &mut rustterm::config::PanePosition) {
         position.database = Some(self.database);
-        position.key_pattern = String::from_utf8(self.scan_pattern.clone())
+        position.key_pattern = String::from_utf8(self.scan.pattern.clone())
             .ok()
             .filter(|p| p.len() <= 4096);
-        position.selected_key = self.selected_key.clone().filter(|key| key.len() <= 4096);
+        position.selected_key = self
+            .pending_key()
+            .or(self.doc.selected_key.as_deref())
+            .filter(|key| key.len() <= 4096)
+            .map(<[u8]>::to_vec);
     }
     pub fn restore_position(
         &mut self,
@@ -576,13 +594,12 @@ impl RedisView {
             input.set_value(self.database.to_string(), cx)
         });
         if let Some(pattern) = &position.key_pattern {
-            self.scan_pattern = pattern.as_bytes().to_vec();
-            self.filter_input
-                .update(cx, |input, cx| input.set_value(pattern, cx));
+            self.restore_filter(pattern, cx);
         }
-        self.selected_key = position.selected_key.clone();
+        self.doc.database = self.database;
+        self.doc.selected_key = position.selected_key.clone();
         if self.state == ConnectionState::Connected {
-            self.reload(self.selected_key.clone(), cx);
+            self.reload(self.doc.selected_key.clone(), cx);
         }
         cx.notify();
     }
@@ -616,7 +633,6 @@ impl RedisView {
             .as_ref()
             .map(|ssh| format!("{}:{}", ssh.host, ssh.port));
         self.config = launch.config;
-        self.config.database = self.database;
         self.manual_disconnect = false;
         self.retryable_failure = true;
         self.state = ConnectionState::Connecting;
@@ -626,7 +642,7 @@ impl RedisView {
     }
 
     pub fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
-        if self.is_running() && self.editor.is_some() {
+        if self.is_running() && self.has_unsaved_changes() {
             self.error =
                 Some(i18n_key::REDIS_SAVE_OR_CANCEL_THE_CURRENT_EDIT_BEFORE_NAVIGATING.into());
             cx.notify();
@@ -637,21 +653,6 @@ impl RedisView {
         } else {
             cx.emit(PaneEvent::Reconnect(self.index));
         }
-    }
-
-    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() {
-            self.error =
-                Some(i18n_key::REDIS_SAVE_OR_CANCEL_THE_CURRENT_EDIT_BEFORE_NAVIGATING.into());
-            cx.notify();
-            return;
-        }
-        self.ops.section = operations::Section::Keys;
-        self.console_open = false;
-        self.browser_open = true;
-        self.browser_collapsed = false;
-        self.filter_input.read(cx).focus(window);
-        cx.notify();
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
@@ -666,6 +667,11 @@ impl RedisView {
         self.connection_watch = None;
         self.trust_task = None;
         self.busy = None;
+        if self.reading.take().is_some() && self.doc.info.is_none() && !self.doc.pinned {
+            self.clear_detail();
+        }
+        self.tabs.clear_switch();
+        self.tabs.invalidate(&mut self.doc, |_| true);
         self.set_editor_read_only(false, cx);
         self.state = ConnectionState::Disconnected;
         cx.emit(PaneEvent::Activity);
@@ -698,17 +704,46 @@ impl RedisView {
         }));
     }
 
-    fn available(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.closed || self.busy.is_some() || self.native_pending || !self.is_running() {
-            return false;
+    fn request_blocker(&self) -> Option<&'static str> {
+        if self.busy.is_some() {
+            Some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_REDIS_REQUEST_TO_FINISH)
+        } else {
+            self.connection_blocker()
         }
-        if self.editor.is_some() {
+    }
+
+    fn connection_blocker(&self) -> Option<&'static str> {
+        if self.native_pending {
+            Some(i18n_key::COMMON_CLOSE_THE_CURRENT_DIALOG_TO_CONTINUE)
+        } else if self.state != ConnectionState::Connected || self.closed {
+            Some(i18n_key::COMMON_CONNECT_TO_REDIS_TO_USE_THIS_ACTION)
+        } else {
+            None
+        }
+    }
+
+    fn disabled_reason(&self) -> Option<&'static str> {
+        self.refresh_blocker().or_else(|| {
+            (self.doc.stale && self.doc.info.is_some())
+                .then_some(i18n_key::REDIS_RELOAD_KEY_BEFORE_EDIT)
+        })
+    }
+
+    fn refresh_blocker(&self) -> Option<&'static str> {
+        self.request_blocker().or(self
+            .doc
+            .editor
+            .as_ref()
+            .map(|_| i18n_key::REDIS_SAVE_OR_CANCEL_THE_CURRENT_EDIT_BEFORE_NAVIGATING))
+    }
+
+    fn available(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.doc.editor.is_some() && self.request_blocker().is_none() {
             self.error =
                 Some(i18n_key::REDIS_SAVE_OR_CANCEL_THE_CURRENT_EDIT_BEFORE_NAVIGATING.into());
             cx.notify();
-            return false;
         }
-        true
+        self.disabled_reason().is_none() && !self.window_state.is_locked()
     }
 
     fn start(
@@ -718,7 +753,6 @@ impl RedisView {
         cx: &mut Context<Self>,
     ) {
         self.busy = Some(label);
-        self.set_editor_read_only(true, cx);
         self.error = None;
         self.notice = None;
         self.clear_success();
@@ -791,29 +825,12 @@ impl RedisView {
     fn complete(&mut self, result: Completion, cx: &mut Context<Self>) {
         match result {
             Completion::Scan {
-                mut page,
-                cursor,
+                page,
                 pattern,
-                history,
                 intent,
             } => {
-                if let ScanIntent::Database(database) = intent {
-                    self.database = database;
-                    self.clear_detail();
-                } else if pattern != self.scan_pattern {
-                    self.clear_detail();
-                }
-                page.keys.sort();
-                page.keys.dedup();
-                self.keys = page.keys;
-                self.scan_cursor = cursor;
-                self.scan_next = page.next_cursor;
-                self.scan_pattern = pattern;
-                self.scan_history = history;
-                self.scanned = true;
-                if !matches!(intent, ScanIntent::Refresh) {
-                    self.key_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                }
+                self.finish_scan(page, pattern, intent, cx);
+                self.tabs.clear_switch();
             }
             Completion::Inspect {
                 info,
@@ -821,21 +838,9 @@ impl RedisView {
                 page,
                 history,
             } => {
-                let info = match info {
-                    Ok(info) => info,
-                    Err(error) => {
-                        // A context menu opened for this pending selection must
-                        // never fall back to actions on the previously read key.
-                        self.menu = None;
-                        self.menu_position = None;
-                        self.menu_return_focus = None;
-                        self.fail(error, cx);
-                        return;
-                    }
-                };
-                self.update_detail(key, info, page, history);
-                self.browser_open = false;
+                self.finish_inspect(info, key, page, history, cx);
             }
+            Completion::Review(info) => self.finish_review(info),
             Completion::Mutation {
                 key,
                 accepted,
@@ -845,81 +850,60 @@ impl RedisView {
                     self.error = Some(rejection.into());
                     return;
                 }
-                self.editor = None;
-                self.reload(key, cx);
+                self.finish_mutation(key, cx);
                 self.show_success(i18n_key::REDIS_CHANGES_SAVED, cx);
             }
             Completion::Reload {
-                mut page,
+                page,
                 detail,
                 detail_page,
             } => {
-                page.keys.sort();
-                page.keys.dedup();
-                self.keys = page.keys;
-                self.scan_next = page.next_cursor;
-                self.scanned = true;
+                self.scan.replace(page);
                 if let Some((key, info)) = detail {
-                    let history = if self.selected_key.as_ref() == Some(&key) {
-                        self.detail_history.clone()
+                    let history = if self.doc.selected_key.as_ref() == Some(&key) {
+                        self.doc.detail_history.clone()
                     } else {
-                        self.browser_open = false;
+                        self.workspace.show_content();
                         Vec::new()
                     };
                     self.update_detail(key, info, detail_page, history);
-                } else {
+                } else if self.doc.editor.is_none() {
                     self.clear_detail();
                 }
             }
             Completion::Console { result, revision } => {
-                let result = match result {
+                let (result, effect) = match result {
                     Ok(result) => result,
                     Err(error) => {
-                        append_console(&mut self.console_output, &error.to_string());
-                        self.console_scroll.scroll_to_bottom();
+                        self.console.append(&error.to_string());
                         self.fail(error, cx);
                         return;
                     }
                 };
-                append_console(&mut self.console_output, &format_reply(&result));
-                self.console_scroll.scroll_to_bottom();
+                self.console.append(&console::format_reply(&result));
                 // Retyping the same command is still a new draft.
-                if self.command_revision == revision {
-                    self.command_input.update(cx, |input, cx| {
+                if self.console.revision == revision {
+                    self.console.input.update(cx, |input, cx| {
                         if !input.is_composing() {
                             input.clear(cx);
                         }
                     });
                 }
-                self.reload(self.selected_key.clone(), cx);
+                self.apply_console_changes(effect, cx);
             }
         }
     }
 
     fn cache_preview(&mut self) {
-        self.raw_preview = self
-            .info
-            .as_ref()
-            .and_then(|info| match &info.data {
-                KeyData::String(bytes) => Some(value::Preview::new(value::full_preview(bytes))),
-                _ => None,
-            })
-            .unwrap_or_default();
-        self.json_preview = self
-            .info
-            .as_ref()
-            .and_then(|info| value::json_preview(info, &self.detail_page))
-            .map(value::Preview::new);
+        self.doc.details = value::Details::new(
+            self.doc.selected_key.as_deref(),
+            self.doc.info.as_ref(),
+            &self.doc.detail_page,
+        );
     }
 
     fn clear_detail(&mut self) {
-        self.selected_key = None;
-        self.info = None;
-        self.detail_page = PageRequest::default();
-        self.detail_history.clear();
-        self.selected_row = None;
-        self.navigation = Navigation::Keys;
-        self.cache_preview();
+        self.doc = tabs::Document::new(self.doc.id, self.database);
     }
 
     fn update_detail(
@@ -929,46 +913,56 @@ impl RedisView {
         page: PageRequest,
         history: Vec<PageRequest>,
     ) {
-        let same_page = self.selected_key.as_ref() == Some(&key)
-            && self.detail_page == page
-            && self.info.as_ref().is_some_and(|old| old.kind == info.kind);
-        self.selected_row = if same_page {
-            self.info
+        let same_key = self.doc.selected_key.as_ref() == Some(&key)
+            && self
+                .doc
+                .info
                 .as_ref()
-                .and_then(|old| retained_row(&old.data, &info.data, self.selected_row?))
+                .is_some_and(|old| old.kind == info.kind);
+        let same_page = same_key && self.doc.detail_page == page;
+        self.doc.selected_row = if same_page {
+            self.doc
+                .info
+                .as_ref()
+                .and_then(|old| retained_row(&old.data, &info.data, self.doc.selected_row?))
         } else {
             None
         };
-        self.selected_key = Some(key);
-        self.info = Some(info);
-        self.detail_page = page;
-        self.detail_history = history;
+        self.doc.database = self.database;
+        self.doc.stale = false;
+        self.scan.record_type(&key, info.kind);
+        self.doc.selected_key = Some(key);
+        self.doc.ttl_read_at = std::time::Instant::now();
+        self.doc.info = Some(info);
+        self.doc.detail_page = page;
+        self.doc.detail_history = history;
         self.cache_preview();
+        self.refresh_entry_filter(same_key);
         if !same_page {
-            self.preview_scroll
+            self.doc
+                .preview_scroll
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
-            self.row_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.doc.row_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
     }
 
-    /// A write is already committed before this read-only refresh starts. A
-    /// refresh failure never leaves its editor available for an accidental retry.
     fn reload(&mut self, key: Option<Vec<u8>>, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let database = self.database;
-        let cursor = self.scan_cursor;
-        let pattern = self.scan_pattern.clone();
-        let detail_page = if key.as_ref() == self.selected_key.as_ref() {
-            self.detail_page.clone()
+        let key = key.filter(|_| self.doc.editor.is_none());
+        let pattern = self.scan.pattern.clone();
+        let kind = self.scan.kind;
+        let detail_page = if key.as_ref() == self.doc.selected_key.as_ref() {
+            self.doc.detail_page.clone()
         } else {
             PageRequest::default()
         };
         self.start(
             i18n_key::REDIS_REFRESHING_REDIS_DATA,
             async move {
-                let page = client.scan(database, cursor, &pattern).await?;
+                let page = client.scan_with_type(database, 0, &pattern, kind).await?;
                 let detail = if let Some(key) = key {
                     let info = client.inspect(database, &key, detail_page.clone()).await?;
                     Some((key, info))
@@ -985,123 +979,9 @@ impl RedisView {
         );
     }
 
-    fn change_database(&mut self, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        let Ok(database) = self.database_input.read(cx).value().trim().parse::<u32>() else {
-            self.error = Some(i18n_key::REDIS_ENTER_A_NONNEGATIVE_DATABASE_NUMBER.into());
-            cx.notify();
-            return;
-        };
-        if database == self.database {
-            self.refresh_keys(cx);
-        } else {
-            self.scan(
-                0,
-                self.scan_pattern.clone(),
-                Vec::new(),
-                ScanIntent::Database(database),
-                cx,
-            );
-        }
-    }
-
-    fn search(&mut self, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        let pattern = self.filter_input.read(cx).value().as_bytes().to_vec();
-        if pattern == self.scan_pattern {
-            self.refresh_keys(cx);
-        } else {
-            self.scan(0, pattern, Vec::new(), ScanIntent::Navigate, cx);
-        }
-    }
-
-    pub(super) fn refresh_keys(&mut self, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        self.scan(
-            self.scan_cursor,
-            self.scan_pattern.clone(),
-            self.scan_history.clone(),
-            ScanIntent::Refresh,
-            cx,
-        );
-    }
-
-    fn scan(
-        &mut self,
-        cursor: u64,
-        pattern: Vec<u8>,
-        history: Vec<u64>,
-        intent: ScanIntent,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let database = match intent {
-            ScanIntent::Database(database) => database,
-            _ => self.database,
-        };
-        self.start(
-            i18n_key::REDIS_SCANNING_KEYS,
-            async move {
-                let page = client.scan(database, cursor, &pattern).await?;
-                Ok(Completion::Scan {
-                    page,
-                    cursor,
-                    pattern,
-                    history,
-                    intent,
-                })
-            },
-            cx,
-        );
-    }
-
-    fn page_keys(&mut self, next: bool, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        let mut history = self.scan_history.clone();
-        let cursor = if next {
-            if self.scan_next == 0 {
-                return;
-            }
-            history.push(self.scan_cursor);
-            self.scan_next
-        } else {
-            let Some(cursor) = history.pop() else { return };
-            cursor
-        };
-        self.scan(
-            cursor,
-            self.scan_pattern.clone(),
-            history,
-            ScanIntent::Navigate,
-            cx,
-        );
-    }
-
-    fn select_key(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        let Some(key) = self.keys.get(index).cloned() else {
-            return;
-        };
-        self.focus.focus(window);
-        self.navigation = Navigation::Keys;
-        if self.selected_key.as_ref() == Some(&key) && self.info.is_some() {
-            self.browser_open = false;
-            cx.notify();
-            return;
-        }
-        self.inspect(key, PageRequest::default(), Vec::new(), cx);
+    fn pending_key(&self) -> Option<&[u8]> {
+        self.reading.as_ref()?;
+        self.doc.selected_key.as_deref()
     }
 
     fn inspect(
@@ -1115,6 +995,7 @@ impl RedisView {
             return;
         };
         let database = self.database;
+        self.reading = Some(key.clone());
         self.start(
             i18n_key::REDIS_READING_VALUE,
             async move {
@@ -1130,15 +1011,47 @@ impl RedisView {
         );
     }
 
-    fn refresh_value(&mut self, cx: &mut Context<Self>) {
-        if !self.available(cx) {
+    fn finish_inspect(
+        &mut self,
+        info: Result<KeyInfo, RedisError>,
+        key: Vec<u8>,
+        page: PageRequest,
+        history: Vec<PageRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reading.take().is_some()
+            && (self.doc.selected_key.as_ref() != Some(&key) || self.doc.editor.is_some())
+        {
+            self.load_document(false, cx);
             return;
         }
-        if let Some(key) = self.selected_key.clone() {
+        let info = match info {
+            Ok(info) => info,
+            Err(error) => {
+                // A context menu opened for this pending selection must
+                // never fall back to actions on the previously read key.
+                self.menu = None;
+                self.menu_position = None;
+                self.menu_return_focus = None;
+                self.fail(error, cx);
+                return;
+            }
+        };
+        self.update_detail(key, info, page, history);
+        if self.workspace.prefers_browser() && !self.key_group_focused() {
+            self.workspace.show_content();
+        }
+    }
+
+    fn refresh_value(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_blocker().is_some() || self.window_state.is_locked() {
+            return;
+        }
+        if let Some(key) = self.doc.selected_key.clone() {
             self.inspect(
                 key,
-                self.detail_page.clone(),
-                self.detail_history.clone(),
+                self.doc.detail_page.clone(),
+                self.doc.detail_history.clone(),
                 cx,
             );
         }
@@ -1148,98 +1061,21 @@ impl RedisView {
         if !self.available(cx) {
             return;
         }
-        let Some(key) = self.selected_key.clone() else {
+        let Some(key) = self.doc.selected_key.clone() else {
             return;
         };
-        let mut history = self.detail_history.clone();
+        let mut history = self.doc.detail_history.clone();
         let page = if next {
-            let Some(page) = self.info.as_ref().and_then(|info| info.next.clone()) else {
+            let Some(page) = self.doc.info.as_ref().and_then(|info| info.next.clone()) else {
                 return;
             };
-            history.push(self.detail_page.clone());
+            history.push(self.doc.detail_page.clone());
             page
         } else {
             let Some(page) = history.pop() else { return };
             page
         };
         self.inspect(key, page, history, cx);
-    }
-
-    fn execute(&mut self, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        let command = self.command_input.read(cx).value().to_owned();
-        if command.trim().is_empty() {
-            return;
-        }
-        append_console(
-            &mut self.console_output,
-            &format!("{} {} › {command}", tr(i18n_key::REDIS_DB), self.database),
-        );
-        self.console_scroll.scroll_to_bottom();
-        self.remember_command(&command);
-        let args = match rustterm::redis::parse_command(&command) {
-            Ok(args) => args,
-            Err(error) => {
-                append_console(&mut self.console_output, &error.to_string());
-                self.fail(error, cx);
-                return;
-            }
-        };
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let database = self.database;
-        let revision = self.command_revision;
-        self.start(
-            i18n_key::REDIS_RUNNING_COMMAND,
-            async move {
-                let result = client.command(database, args).await;
-                Ok(Completion::Console { result, revision })
-            },
-            cx,
-        );
-    }
-
-    fn remember_command(&mut self, command: &str) {
-        if self
-            .command_history
-            .last()
-            .is_none_or(|last| last != command)
-        {
-            self.command_history.push(command.to_owned());
-            let mut bytes = self.command_history.iter().map(String::len).sum::<usize>();
-            while self.command_history.len() > MAX_COMMAND_HISTORY || bytes > MAX_CONSOLE_BYTES {
-                bytes -= self.command_history.remove(0).len();
-            }
-        }
-        self.command_history_index = None;
-        self.command_history_draft.clear();
-    }
-
-    fn recall_command(&mut self, previous: bool, cx: &mut Context<Self>) {
-        if self.command_history.is_empty() {
-            return;
-        }
-        let next = match (self.command_history_index, previous) {
-            (None, true) => {
-                self.command_history_draft = self.command_input.read(cx).value().to_owned();
-                Some(self.command_history.len() - 1)
-            }
-            (Some(index), true) => Some(index.saturating_sub(1)),
-            (Some(index), false) if index + 1 < self.command_history.len() => Some(index + 1),
-            (Some(_), false) => None,
-            (None, false) => return,
-        };
-        self.command_history_index = next;
-        let command = next
-            .map(|index| &self.command_history[index])
-            .unwrap_or(&self.command_history_draft);
-        self.command_input
-            .update(cx, |input, cx| input.set_value(command, cx));
-        self.command_revision = self.command_revision.wrapping_add(1);
-        cx.notify();
     }
 
     fn mutate(
@@ -1253,10 +1089,19 @@ impl RedisView {
         if self.busy.is_some() || self.native_pending || self.closed {
             return;
         }
+        if key
+            .as_deref()
+            .is_some_and(|name| self.has_other_draft(name))
+        {
+            self.error = Some(i18n_key::REDIS_KEY_HAS_DRAFT.into());
+            cx.notify();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         let database = self.database;
+        self.set_editor_read_only(true, cx);
         self.start(
             i18n_key::WORKSPACE_SAVING_CHANGES,
             async move {
@@ -1276,126 +1121,6 @@ impl RedisView {
             },
             cx,
         );
-    }
-
-    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.window_state.is_locked() || self.input_composing(cx) {
-            return;
-        }
-        if self.menu.is_some() {
-            self.menu_key_down(event, window, cx);
-            return;
-        }
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform {
-            if let Some(command) = crate::app::pane::PaneCommand::from_key(&event.keystroke) {
-                cx.emit(command.event(self.index));
-            } else {
-                return;
-            }
-        } else if modifiers.control
-            && !modifiers.shift
-            && !modifiers.alt
-            && !modifiers.platform
-            && key == "s"
-            && self.editor.is_some()
-        {
-            self.save_editor(cx);
-        } else if key == "f5" {
-            if self.ops.section == operations::Section::Keys {
-                self.refresh_keys(cx);
-            } else if self.ops.section != operations::Section::PubSub {
-                self.refresh_operations(cx);
-            }
-        } else if key == "enter"
-            && self.ops.section == operations::Section::PubSub
-            && self.ops.payload.read(cx).focus_handle().is_focused(window)
-        {
-            self.publish_message(cx);
-        } else if key == "escape" && self.editor.is_some() && self.busy.is_none() {
-            self.cancel_editor(window, cx);
-        } else if self
-            .command_input
-            .read(cx)
-            .focus_handle()
-            .is_focused(window)
-            && matches!(key, "up" | "down")
-            && !modifiers.control
-            && !modifiers.shift
-            && !modifiers.alt
-            && !modifiers.platform
-        {
-            self.recall_command(key == "up", cx);
-        } else if self.ops.section == operations::Section::Keys
-            && self.focus.is_focused(window)
-            && matches!(key, "enter" | "f2" | "delete")
-            && !modifiers.control
-            && !modifiers.shift
-            && !modifiers.alt
-            && !modifiers.platform
-        {
-            match (self.navigation, key) {
-                (Navigation::Values, "enter" | "f2") if self.entry_editable() => {
-                    self.edit_value(false, window, cx);
-                }
-                (Navigation::Values, "delete") if self.entry_removable() => {
-                    self.delete_row(window, cx);
-                }
-                (Navigation::Keys, "f2") => self.rename_key(window, cx),
-                (Navigation::Keys, "delete") => self.delete_key(window, cx),
-                _ => return,
-            }
-        } else if self.ops.section == operations::Section::Keys
-            && self.focus.is_focused(window)
-            && matches!(key, "up" | "down" | "home" | "end")
-            && !modifiers.control
-            && !modifiers.alt
-        {
-            if !self.available(cx) {
-                return;
-            }
-            let (count, current) = match self.navigation {
-                Navigation::Keys => (
-                    self.keys.len(),
-                    self.selected_key
-                        .as_ref()
-                        .and_then(|key| self.keys.iter().position(|item| item == key)),
-                ),
-                Navigation::Values => (
-                    self.info
-                        .as_ref()
-                        .map_or(0, |info| render::row_count(&info.data)),
-                    self.selected_row,
-                ),
-            };
-            if count == 0 {
-                return;
-            }
-            let index = match key {
-                "up" => current.unwrap_or(1).saturating_sub(1),
-                "down" => current.map_or(0, |index| (index + 1).min(count - 1)),
-                "home" => 0,
-                _ => count - 1,
-            };
-            match self.navigation {
-                Navigation::Keys => {
-                    self.key_scroll
-                        .scroll_to_item(index, ScrollStrategy::Center);
-                    self.select_key(index, window, cx);
-                }
-                Navigation::Values => {
-                    self.selected_row = Some(index);
-                    self.row_scroll
-                        .scroll_to_item(index, ScrollStrategy::Center);
-                    cx.notify();
-                }
-            }
-        } else {
-            return;
-        }
-        cx.stop_propagation();
-        window.prevent_default();
     }
 }
 
@@ -1431,20 +1156,6 @@ fn retained_row(previous: &KeyData, current: &KeyData, row: usize) -> Option<usi
     }
 }
 
-fn append_console(output: &mut String, entry: &str) {
-    if !output.is_empty() {
-        output.push('\n');
-    }
-    output.push_str(entry);
-    if output.len() > MAX_CONSOLE_BYTES {
-        let mut start = output.len() - MAX_CONSOLE_BYTES;
-        while !output.is_char_boundary(start) {
-            start += 1;
-        }
-        output.drain(..start);
-    }
-}
-
 fn input(placeholder: &'static str, value: &str, cx: &mut Context<RedisView>) -> Entity<TextInput> {
     cx.new(|cx| {
         let mut input = TextInput::new(placeholder, false, cx);
@@ -1454,35 +1165,521 @@ fn input(placeholder: &'static str, value: &str, cx: &mut Context<RedisView>) ->
     })
 }
 
-fn format_reply(value: &RedisValue) -> String {
-    fn append(value: &RedisValue, depth: usize, output: &mut String) {
-        if output.len() >= MAX_CONSOLE_BYTES || depth > 12 {
-            return;
-        }
-        match value {
-            RedisValue::Nil => output.push_str("(nil)"),
-            RedisValue::Integer(number) => output.push_str(&number.to_string()),
-            RedisValue::Bytes(bytes) => output.push_str(&value::preview(bytes)),
-            RedisValue::Array(values) => {
-                for (index, value) in values.iter().enumerate() {
-                    if output.len() >= MAX_CONSOLE_BYTES {
-                        output.push_str("\n…");
-                        break;
-                    }
-                    output.push_str(&format!("\n{}{}) ", "  ".repeat(depth), index + 1));
-                    append(value, depth + 1, output);
-                }
-            }
-        }
-    }
-    let mut output = String::new();
-    append(value, 0, &mut output);
-    output
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn redis_pane(
+        app: &mut gpui::TestAppContext,
+    ) -> (Entity<RedisView>, &mut gpui::VisualTestContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().join("config"))).unwrap();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            RedisView::new(
+                1,
+                "Cache".into(),
+                RedisLaunch {
+                    config: RedisConfig {
+                        host: "127.0.0.1".into(),
+                        port: 0,
+                        ..Default::default()
+                    },
+                    secret: None,
+                    sentinel_secret: None,
+                    ssh: None,
+                },
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        view.update_in(cx, |view, _, cx| view.disconnect(cx));
+        (view, cx)
+    }
+
+    fn with_browser(
+        app: &mut gpui::TestAppContext,
+        check: impl FnOnce(&mut RedisView, &mut Window, &mut Context<RedisView>),
+    ) {
+        let (view, cx) = redis_pane(app);
+        view.update_in(cx, check);
+    }
+
+    pub(super) fn delayed_redis() -> (RedisClient, std::net::TcpStream) {
+        // The socket accepts a connection but withholds the first TYPE response.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(RedisClient::connect(
+                RedisConfig {
+                    host: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                    timeout_secs: 1,
+                    ..Default::default()
+                },
+                None,
+            ))
+            .unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        (client, socket)
+    }
+
+    #[gpui::test]
+    fn opening_the_console_during_a_key_edit_preserves_the_draft(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.set_layout_size((960., 590.), cx);
+            view.state = ConnectionState::Connected;
+            view.update_detail(
+                b"user:1".to_vec(),
+                KeyInfo {
+                    kind: KeyType::String,
+                    length: 5,
+                    ttl_ms: -1,
+                    data: KeyData::String(b"first".to_vec()),
+                    next: None,
+                },
+                PageRequest::default(),
+                vec![],
+            );
+            view.edit_value(false, window, cx);
+            view.doc
+                .editor
+                .as_ref()
+                .unwrap()
+                .value
+                .update(cx, |input, cx| input.set_value("new draft", cx));
+            view.select_section(operations::Section::Console, window, cx);
+            assert!(
+                view.console
+                    .input
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            );
+            assert!(view.has_unsaved_changes());
+            view.select_section(operations::Section::Keys, window, cx);
+            assert_eq!(
+                view.doc.editor.as_ref().unwrap().value.read(cx).value(),
+                "new draft"
+            );
+            view.open_search(window, cx);
+            assert!(view.lookup.input.read(cx).focus_handle().is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn tool_dock_sits_below_keys_and_keeps_the_browser_full_height(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        cx.simulate_resize(gpui::size(gpui::px(950.), gpui::px(580.)));
+        view.update_in(cx, |view, window, cx| {
+            view.state = ConnectionState::Connected;
+            view.set_layout_size((950., 580.), cx);
+            view.update_detail(
+                b"demo".to_vec(),
+                KeyInfo {
+                    kind: KeyType::String,
+                    data: KeyData::String(b"abc".to_vec()),
+                    ttl_ms: -1,
+                    length: 3,
+                    next: None,
+                },
+                PageRequest::default(),
+                vec![],
+            );
+            view.select_section(operations::Section::Console, window, cx);
+        });
+        cx.run_until_parked();
+        let dock = cx.debug_bounds("redis-tool-strip").expect("tool strip");
+        let keys = cx
+            .debug_bounds("redis-key-panel")
+            .expect("visible key pane");
+        let console = cx.debug_bounds("redis-console-panel").expect("console");
+        assert!(keys.bottom() <= dock.top());
+        assert!(dock.bottom() <= console.top());
+        assert!(keys.size.height >= gpui::px(210.));
+        let strip = cx.debug_bounds("redis-workspace-tabs").expect("tab strip");
+        let tree = cx.debug_bounds("redis-lookup-mode").expect("key search");
+        assert!(tree.right() < strip.left());
+        assert!(tree.right() < console.left());
+        let hide = cx.debug_bounds("redis-collapse-tools").unwrap();
+        cx.simulate_click(hide.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(!view.tool_visible()));
+        let expanded = cx.debug_bounds("redis-key-panel").unwrap();
+        assert!(expanded.size.height >= keys.size.height + console.size.height);
+        let show = cx.debug_bounds("redis-tool-console").unwrap();
+        cx.simulate_click(show.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.tool_visible()));
+        assert_eq!(
+            cx.debug_bounds("redis-key-panel").unwrap().size.height,
+            keys.size.height
+        );
+    }
+
+    #[gpui::test]
+    fn failed_switch_keeps_the_active_database_and_identifies_the_rejected_target(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_browser(app, |view, _, cx| {
+            view.state = ConnectionState::Connected;
+            view.complete(
+                Completion::Scan {
+                    page: Err(RedisError::Server),
+                    pattern: b"*".to_vec(),
+                    intent: ScanIntent::Database(1234),
+                },
+                cx,
+            );
+            assert_eq!(view.database, 0);
+            assert!(view.error.as_ref().unwrap().render().contains("1234"));
+            assert!(view.status_text().contains("DB 0"));
+        });
+    }
+
+    #[gpui::test]
+    fn fast_key_navigation_preserves_the_last_selection_while_reading(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (client, _socket) = delayed_redis();
+        with_browser(app, |view, window, cx| {
+            view.client = Some(client);
+            view.state = ConnectionState::Connected;
+            view.scan.replace(KeyPage {
+                keys: vec![b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()],
+                next_cursor: 0,
+            });
+            for _ in 0..3 {
+                view.move_key_selection("down", window, cx);
+            }
+            let mut position = rustterm::config::PanePosition::default();
+            view.save_position(&mut position);
+            assert_eq!(position.selected_key.as_deref(), Some(b"gamma".as_slice()));
+            assert!(!view.enabled(), "writes still need a confirmed key");
+            view.disconnect(cx);
+            view.save_position(&mut position);
+            assert!(position.selected_key.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn exact_jump_does_not_replace_the_current_scan_or_its_filter(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(gpui::size(gpui::px(940.), gpui::px(520.)));
+        view.update_in(cx, |view, _, cx| {
+            view.set_layout_size((940., 520.), cx);
+            view.state = ConnectionState::Connected;
+            view.restore_filter("users:*", cx);
+            view.scan.replace(KeyPage {
+                keys: vec![],
+                next_cursor: 17,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let toggle = cx
+            .debug_bounds("redis-lookup-mode")
+            .expect("exact key switch");
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.simulate_input("cancel");
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.scan.next(), 17);
+            assert_eq!(view.lookup.input.read(cx).value(), "users:*");
+            assert_eq!(view.scan.pattern, b"users:*");
+            assert!(view.busy.is_none());
+        });
+        let (client, mut socket) = delayed_redis();
+        view.update_in(cx, |view, _, cx| {
+            view.client = Some(client);
+            // A key missing on the previous lookup could now exist.
+            view.update_detail(
+                b" x*[a] ".to_vec(),
+                KeyInfo {
+                    kind: KeyType::Missing,
+                    ttl_ms: -2,
+                    length: 0,
+                    data: KeyData::Missing,
+                    next: None,
+                },
+                PageRequest::default(),
+                Vec::new(),
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string(" x*[a] ".into()));
+        });
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.simulate_keystrokes("ctrl-v enter");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.pending_key(), Some(b" x*[a] ".as_slice()));
+            assert_eq!(view.scan.next(), 17);
+            assert_eq!(view.lookup.input.read(cx).value(), "users:*");
+        });
+        let request = redis::Parser::new().parse_value(&mut socket).unwrap();
+        assert_eq!(
+            request,
+            redis::Value::Array(vec![
+                redis::Value::BulkString(b"TYPE".to_vec()),
+                redis::Value::BulkString(b" x*[a] ".to_vec()),
+            ])
+        );
+    }
+
+    #[gpui::test]
+    fn string_controls_match_the_contents_of_the_current_page(app: &mut gpui::TestAppContext) {
+        for (bytes, json, edit) in [
+            (&b"{\"a\":true}"[..], true, true),
+            (b"plain text", false, true),
+            (b"\xff", false, false),
+        ] {
+            let (view, cx) = redis_pane(app);
+            view.update_in(cx, |view, _, cx| {
+                view.set_layout_size((900., 600.), cx);
+                view.update_detail(
+                    b"key".to_vec(),
+                    KeyInfo {
+                        kind: KeyType::String,
+                        data: KeyData::String(bytes.to_vec()),
+                        ttl_ms: -1,
+                        length: bytes.len() as u64,
+                        next: None,
+                    },
+                    PageRequest::default(),
+                    vec![],
+                );
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("redis-preview-json").is_some(),
+                json,
+                "unexpected format controls for {bytes:?}"
+            );
+            assert_eq!(
+                cx.debug_bounds("redis-edit-value").is_some(),
+                edit,
+                "unexpected edit control for {bytes:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn refreshing_a_value_keeps_the_browser_collapsed(app: &mut gpui::TestAppContext) {
+        with_browser(app, |view, _, cx| {
+            view.set_layout_size((1000., 600.), cx);
+            view.workspace.set_browser(false);
+            view.complete(
+                Completion::Inspect {
+                    info: Ok(KeyInfo {
+                        kind: KeyType::List,
+                        ttl_ms: -1,
+                        length: 1,
+                        data: KeyData::List(vec![b"job".to_vec()]),
+                        next: None,
+                    }),
+                    key: b"queue".to_vec(),
+                    page: PageRequest::default(),
+                    history: vec![],
+                },
+                cx,
+            );
+            assert!(view.layout() == Layout::Detail);
+        });
+    }
+
+    #[gpui::test]
+    fn fullscreen_console_does_not_rename_a_hidden_key(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.set_layout_size((540., 310.), cx);
+            view.state = ConnectionState::Connected;
+            view.update_detail(
+                b"demo".to_vec(),
+                KeyInfo {
+                    kind: KeyType::String,
+                    data: KeyData::String(vec![]),
+                    ttl_ms: -1,
+                    length: 0,
+                    next: None,
+                },
+                PageRequest::default(),
+                vec![],
+            );
+            view.select_section(operations::Section::Console, window, cx);
+            view.focus.focus(window);
+        });
+        cx.simulate_keystrokes("f2");
+        view.read_with(cx, |view, _| assert!(!view.has_unsaved_changes()));
+        view.update_in(cx, |view, window, cx| {
+            view.select_section(operations::Section::Keys, window, cx)
+        });
+        cx.simulate_keystrokes("f2");
+        view.read_with(cx, |view, _| assert!(view.has_unsaved_changes()));
+    }
+
+    #[gpui::test]
+    fn empty_scans_offer_only_an_action_that_can_produce_results(app: &mut gpui::TestAppContext) {
+        for (width, pattern, next, action) in [
+            (960., "*", 0, "redis-empty-create"),
+            (360., "a:*", 0, "redis-empty-clear"),
+            (720., "a:*", 42, "redis-empty-continue"),
+        ] {
+            let (view, cx) = redis_pane(app);
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(450.)));
+            view.update_in(cx, |view, _, cx| {
+                view.set_layout_size((width, 450.), cx);
+                view.state = ConnectionState::Connected;
+                view.restore_filter(pattern, cx);
+                view.scan.replace(KeyPage {
+                    keys: vec![],
+                    next_cursor: next,
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let button = cx.debug_bounds(action).expect(action);
+            assert!(button.size.width > gpui::px(24.));
+            if action == "redis-empty-create" {
+                cx.simulate_click(button.center(), Default::default());
+                view.read_with(cx, |view, _| assert!(view.has_unsaved_changes()));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn interrupted_edit_offers_reconnect_without_losing_the_draft(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.set_layout_size((760., 380.), cx);
+            view.state = ConnectionState::Connected;
+            view.create_key(window, cx);
+            let editor = view.doc.editor.as_ref().unwrap();
+            editor
+                .name
+                .update(cx, |name, cx| name.set_value("draft", cx));
+            view.disconnect(cx);
+        });
+        cx.run_until_parked();
+        let retry = cx
+            .debug_bounds("redis-reconnect-edit")
+            .expect("the draft needs a way to reconnect");
+        cx.simulate_click(retry.center(), Default::default());
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.doc.editor.as_ref().unwrap().name.read(cx).value(),
+                "draft"
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn short_editor_keeps_save_and_cancel_visible(app: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        let (view, cx) = redis_pane(app);
+        let (width, height) = RedisView::MINIMUM_SIZE;
+        cx.simulate_resize(size(px(width), px(height)));
+        view.update_in(cx, |view, window, cx| {
+            view.set_layout_size((width, height), cx);
+            view.state = ConnectionState::Connected;
+            view.create_key(window, cx);
+            view.set_edit_kind(DataKind::Hash, cx);
+        });
+        cx.run_until_parked();
+        let save = cx.debug_bounds("redis-save-edit").unwrap();
+        let cancel = cx.debug_bounds("redis-cancel-edit").unwrap();
+        assert!(cancel.right() < save.left());
+        assert!(save.bottom() <= px(height) && save.right() <= px(width));
+        cx.simulate_click(cancel.center(), Default::default());
+        view.read_with(cx, |view, _| assert!(view.doc.editor.is_none()));
+    }
+
+    #[gpui::test]
+    fn list_index_and_value_columns_align_and_leave_room_for_data(app: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        let (view, cx) = redis_pane(app);
+        for width in [360., 680., 1120.] {
+            cx.simulate_resize(size(px(width), px(520.)));
+            view.update_in(cx, |view, _, cx| {
+                view.set_layout_size((width, 520.), cx);
+                view.update_detail(
+                    b"jobs".to_vec(),
+                    KeyInfo {
+                        kind: KeyType::List,
+                        data: KeyData::List(vec![b"report.pdf".to_vec()]),
+                        ttl_ms: 999,
+                        length: 201,
+                        next: None,
+                    },
+                    PageRequest {
+                        offset: 200,
+                        ..Default::default()
+                    },
+                    vec![PageRequest::default()],
+                );
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let column = cx.debug_bounds("redis-column-value").unwrap();
+            let value = cx.debug_bounds("redis-cell-value").unwrap();
+            assert!((column.left() - value.left()).abs() <= px(1.));
+            assert!((column.right() - value.right()).abs() <= px(1.));
+            assert!(
+                value.size.width > px(208.),
+                "insufficient space for a list value at {width}: {value:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn key_search_replaces_the_current_filter_and_leaves_all_keys_blank(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_browser(app, |view, window, cx| {
+            for pattern in ["user:*", "*"] {
+                view.restore_position(
+                    &rustterm::config::PanePosition {
+                        key_pattern: Some(pattern.into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                view.open_search(window, cx);
+                let input = view.lookup.input.read(cx);
+                if pattern == "*" {
+                    assert!(input.value().is_empty());
+                } else {
+                    assert_eq!(input.selected_text(), Some(pattern));
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn loading_more_keys_keeps_the_current_document(app: &mut gpui::TestAppContext) {
+        with_browser(app, |view, _, cx| {
+            view.doc.selected_key = Some(b"old".to_vec());
+            view.complete(
+                Completion::Scan {
+                    page: Ok(KeyPage {
+                        keys: vec![b"new".to_vec()],
+                        next_cursor: 0,
+                    }),
+                    pattern: view.scan.pattern.clone(),
+                    intent: ScanIntent::Append,
+                },
+                cx,
+            );
+            let mut position = rustterm::config::PanePosition::default();
+            view.save_position(&mut position);
+            assert_eq!(position.selected_key.as_deref(), Some(b"old".as_slice()));
+        });
+    }
 
     #[test]
     fn selection_tracks_collection_identity_after_reordering() {
@@ -1506,19 +1703,5 @@ mod tests {
         assert_eq!(retained_row(&before, &before, 1), Some(1));
         assert_eq!(retained_row(&before, &shifted, 1), None);
         assert_eq!(retained_row(&before, &KeyData::List(Vec::new()), 1), None);
-    }
-
-    #[test]
-    fn console_retains_recent_output_with_a_utf8_safe_limit() {
-        let mut output = String::new();
-        append_console(&mut output, "DB 0 › GET key");
-        append_console(&mut output, "value");
-        assert_eq!(output, "DB 0 › GET key\nvalue");
-        append_console(&mut output, &"中".repeat(MAX_CONSOLE_BYTES));
-        assert!(output.len() <= MAX_CONSOLE_BYTES);
-        assert!(output.chars().all(|ch| ch == '中'));
-        append_console(&mut output, "DB 0 › PING\nPONG");
-        assert!(output.len() <= MAX_CONSOLE_BYTES);
-        assert!(output.ends_with("DB 0 › PING\nPONG"));
     }
 }

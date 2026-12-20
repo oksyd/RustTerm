@@ -19,6 +19,18 @@ use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
 
 use super::menus::APPLICATION_MENUS;
+
+impl Tab {
+    fn additional_panes(&self) -> Option<String> {
+        self.layout.is_split().then(|| {
+            rustterm::trf!(
+                i18n_key::WORKSPACE_ADDITIONAL_TAB_COUNT,
+                count = self.layout.pane_ids().count().saturating_sub(1)
+            )
+        })
+    }
+}
+
 fn pane_icon(pane: Option<&Pane>, cx: &App) -> Icon {
     match pane {
         Some(Pane::Redis(_)) => Icon::Redis,
@@ -472,33 +484,25 @@ impl Workspace {
         actions
     }
     pub(super) fn workspace_tab_title(&self, tab: &Tab) -> String {
-        let names: Vec<_> = tab
-            .layout
-            .leaves()
-            .into_iter()
-            .map(|id| {
-                self.pane_display_name(id)
-                    .unwrap_or_else(|| tab.title.clone())
-            })
-            .collect();
-        if names.is_empty() {
-            return tab.title.clone();
+        let mut title = self
+            .pane_display_name(tab.focused)
+            .unwrap_or_else(|| tab.title.clone());
+        if let Some(count) = tab.additional_panes() {
+            title.push(' ');
+            title.push_str(&count);
         }
-        let title = names
-            .iter()
-            .take(2)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(" / ");
-        if names.len() > 2 {
-            rustterm::trf!(
-                i18n_key::WORKSPACE_ADDITIONAL_TAB_COUNT,
-                title = title,
-                count = names.len() - 2
-            )
-        } else {
-            title
+        title
+    }
+
+    pub(super) fn sync_session_title(&self, window: &mut Window) {
+        if self.lock_screen.locked {
+            return;
         }
+        let title = self.host(window).selected().map_or_else(
+            || "RustTerm".to_owned(),
+            |tab| format!("{} — RustTerm", self.workspace_tab_title(tab)),
+        );
+        window.set_window_title(&title);
     }
     /// Clip the profile name independently so the live SSH session number stays visible.
     pub(super) fn session_label(&self, id: usize, fallback: &str) -> Div {
@@ -535,33 +539,39 @@ impl Workspace {
             })
     }
 
-    fn workspace_tab_label(&self, tab: &Tab, cx: &gpui::App) -> AnyElement {
-        let leaves = tab.layout.leaves();
-        let mut label = div()
+    pub(super) fn pane_protected(&self, id: usize, cx: &App) -> bool {
+        matches!(self.panes.get(&id), Some(Pane::Terminal(view)) if view.read(cx).production_protected())
+    }
+
+    pub(super) fn workspace_tab_label(&self, tab: &Tab, show_protection: bool) -> AnyElement {
+        self.session_label(tab.focused, &tab.title)
             .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .overflow_hidden();
-        for (index, id) in leaves.iter().take(2).enumerate() {
-            if index > 0 {
-                label = label.child(div().flex_shrink_0().child(" / "));
-            }
-            let protected = matches!(self.panes.get(id), Some(crate::app::pane::Pane::Terminal(view)) if view.read(cx).production_protected());
-            label = label.child(
-                self.session_label(*id, &tab.title)
-                    .flex_1()
-                    .when(protected, |label| label.child(ui::production_badge())),
-            );
+            .when(show_protection, |label| label.child(ui::production_badge()))
+            .when_some(tab.additional_panes(), |label, count| {
+                label.child(
+                    div()
+                        .flex_shrink_0()
+                        .ml(px(5.))
+                        .text_color(rgb(ui::colors().muted))
+                        .child(count),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn tab_hint(
+        id: usize,
+        fallback: String,
+        cx: &Context<Self>,
+    ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + use<> {
+        let owner = cx.weak_entity();
+        move |_, cx| {
+            let text = owner
+                .upgrade()
+                .and_then(|owner| owner.read(cx).tab_tooltip(id, cx))
+                .unwrap_or_else(|| fallback.clone());
+            cx.new(|_| ui::Tooltip(text)).into()
         }
-        if leaves.len() > 2 {
-            label = label.child(div().flex_shrink_0().child(rustterm::trf!(
-                i18n_key::WORKSPACE_ADDITIONAL_TAB_COUNT,
-                title = "",
-                count = leaves.len() - 2
-            )));
-        }
-        label.into_any_element()
     }
 
     /// Shell paths may change without a tab repaint. Query them only on hover.
@@ -582,9 +592,16 @@ impl Workspace {
                     line.push_str(&super::connection_kind::describe(&profile.connection));
                 }
             }
+            if self.pane_protected(pane, cx) {
+                line.push_str(" · ");
+                line.push_str(tr(i18n_key::CONNECTIONS_PRODUCTION));
+            }
             if let Some(path) = self.session_directory(pane, cx) {
                 line.push_str(" · ");
                 line.push_str(&path);
+            }
+            if tab.layout.is_split() {
+                line.insert_str(0, if pane == tab.focused { "› " } else { "   " });
             }
             lines.push(line);
         }
@@ -592,11 +609,8 @@ impl Workspace {
         Some(if lines.len() == 1 {
             rustterm::trf!(i18n_key::WORKSPACE_WORKSPACE_NAME, name = name)
         } else {
-            rustterm::trf!(
-                i18n_key::WORKSPACE_NAMED_PANE_COUNT,
-                name = name,
-                count = lines.len()
-            )
+            let count = rustterm::trf!(i18n_key::WORKSPACE_PANE_COUNT, count = lines.len());
+            format!("{count}\n{name}")
         })
     }
 
@@ -611,18 +625,18 @@ impl Workspace {
         let leaves = tab.layout.leaves();
         let close_ids = leaves.clone();
         let activity = self.tab_activity_color(&leaves, cx);
-        let glyph = if leaves.len() > 1 {
+        let protected = self.pane_protected(tab.focused, cx);
+        let glyph = if tab.layout.is_split() && protected {
+            Icon::Shield
+        } else if tab.layout.is_split() {
             Icon::SplitHorizontal
         } else {
-            leaves
-                .first()
-                .and_then(|id| self.pane_profiles.get(id))
+            self.pane_profiles
+                .get(&tab.focused)
                 .map(|profile| Icon::for_connection(&profile.connection))
-                .unwrap_or_else(|| pane_icon(leaves.first().and_then(|id| self.panes.get(id)), cx))
+                .unwrap_or_else(|| pane_icon(self.panes.get(&tab.focused), cx))
         };
         let title = self.workspace_tab_title(tab);
-        let owner = cx.weak_entity();
-        let fallback = title.clone();
         let element = div()
             .id(("tab", id))
             .group("workspace-tab")
@@ -660,18 +674,19 @@ impl Workspace {
                 ui::colors().muted
             }))
             .hover(|s| s.bg(rgb(ui::colors().hover)))
-            .tooltip(move |_, cx| {
-                let text = owner
-                    .upgrade()
-                    .and_then(|owner| owner.read(cx).tab_tooltip(id, cx))
-                    .unwrap_or_else(|| fallback.clone());
-                cx.new(|_| ui::Tooltip(text)).into()
-            })
-            .child(icon(glyph).when(
-                active && matches!(glyph, Icon::Terminal | Icon::Ssh | Icon::SplitHorizontal),
-                |icon| icon.text_color(rgb(ui::colors().accent)),
-            ))
-            .child(self.workspace_tab_label(tab, cx))
+            .tooltip(Self::tab_hint(id, title.clone(), cx))
+            .child(
+                icon(glyph)
+                    .when(matches!(glyph, Icon::Shield), |icon| {
+                        icon.text_color(rgb(ui::colors().warning))
+                    })
+                    .when(
+                        active
+                            && matches!(glyph, Icon::Terminal | Icon::Ssh | Icon::SplitHorizontal),
+                        |icon| icon.text_color(rgb(ui::colors().accent)),
+                    ),
+            )
+            .child(self.workspace_tab_label(tab, protected && !tab.layout.is_split()))
             .when_some(activity, |d, color| {
                 d.child(
                     div()

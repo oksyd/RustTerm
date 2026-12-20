@@ -1087,7 +1087,7 @@ mod tests {
             assert!(ws.primary.selected().unwrap().layout.is_split());
             ws.primary.dock.overlay = true;
             ws.pane_event(&PaneEvent::Zoom, window, cx);
-            assert!(ws.primary.zoomed.is_none());
+            assert!(!ws.primary.selected().unwrap().zoomed);
         });
     }
 
@@ -1215,7 +1215,7 @@ mod tests {
         assert!(cx.debug_bounds("ui-tooltip").is_some());
         cx.simulate_click(button.center(), Default::default());
         owner.read_with(cx, |ws, _| {
-            assert!(ws.primary.zoomed.is_none());
+            assert!(!ws.primary.selected().unwrap().zoomed);
             assert_eq!(ws.primary.ui.menu.open, Some(Menu::View));
         });
     }

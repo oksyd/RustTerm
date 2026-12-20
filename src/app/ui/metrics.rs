@@ -6,6 +6,7 @@ pub const CONTROL: f32 = 28.;
 pub const CONTROL_COMPACT: f32 = 24.;
 pub const INPUT: f32 = 32.;
 pub const ROW: f32 = 30.;
+pub const DOCK_TOOLBAR: f32 = 40.;
 pub const GAP: f32 = 8.;
 pub const INSET: f32 = 12.;
 pub const SECTION: f32 = 16.;

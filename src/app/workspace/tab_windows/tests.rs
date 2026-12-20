@@ -464,10 +464,7 @@ fn closing_an_empty_original_window_keeps_the_other_window_and_its_sessions(
         assert!(!ws.closing);
         assert_eq!(ws.window_focus(window), active);
         assert!(ws.primary.state.handle == host);
-        assert_eq!(
-            ws.window_selection(window).0.unwrap().layout.leaves(),
-            panes
-        );
+        assert_eq!(ws.host(window).selected().unwrap().layout.leaves(), panes);
         let Pane::Terminal(view) = &ws.panes[&active] else {
             panic!("terminal")
         };
@@ -632,13 +629,15 @@ fn session_actions_use_the_invoking_windows_overlay_and_split(app: &mut gpui::Te
         );
         assert!(ws.detached[&id].tabs[0].layout.is_split());
         ws.menu_action(MenuAction::Session(PaneCommand::Zoom), window, cx);
-        assert_eq!(ws.detached[&id].zoomed, Some(ws.window_focus(window)));
-        assert!(ws.primary.zoomed.is_none());
+        assert_eq!(
+            ws.detached[&id].single_pane(false, false),
+            Some(ws.window_focus(window))
+        );
         assert!(ws.primary.tabs.is_empty());
         ws.primary.dock.overlay = false;
         ws.detached.get_mut(&id).unwrap().dock.overlay = true;
         ws.menu_action(MenuAction::Session(PaneCommand::Zoom), window, cx);
-        assert!(ws.detached[&id].zoomed.is_some());
+        assert!(ws.detached[&id].selected().unwrap().zoomed);
     });
 }
 
@@ -1805,6 +1804,87 @@ fn a_pending_file_result_follows_the_session_when_its_window_is_closed(
     reply.send("preview").unwrap();
     cx.run_until_parked();
     assert_eq!(result.get(), Some(("preview", main)));
+}
+
+#[gpui::test]
+fn split_zoom_follows_its_tab_until_the_focused_pane_closes(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, 4);
+    cx.simulate_resize(size(px(1580.), px(900.)));
+    owner.update_in(cx, |ws, window, cx| {
+        let panes = ws.primary.tabs[0].layout.leaves();
+        let tab = ws.primary.tabs[0].id;
+        let main = window.window_handle().window_id();
+        ws.focus_pane(panes[2], window, cx);
+        ws.toggle_zoom(window, cx);
+        assert_eq!(ws.primary.visible_ids().collect::<Vec<_>>(), [panes[2]]);
+        ws.open_profile(
+            Profile::local("Other", LocalConfig::default()),
+            None,
+            window,
+            cx,
+        );
+        ws.split(Axis::Horizontal, window, cx);
+        assert_eq!(ws.primary.visible_ids().count(), 2);
+        let other = ws.primary.focused();
+        assert_eq!(ws.primary.single_pane(false, true), Some(other));
+        assert_eq!(ws.primary.single_pane(true, false), Some(other));
+        assert_eq!(ws.primary.single_pane(false, false), None);
+        ws.toggle_zoom(window, cx);
+        ws.set_active(0, window, cx);
+        assert_eq!(ws.primary.visible_ids().collect::<Vec<_>>(), [panes[2]]);
+        ws.move_dragged_tab(tab, None, None, window, cx);
+        let detached = ws.tab_host_for_pane(panes[2]).unwrap();
+        assert_eq!(
+            ws.detached[&detached].visible_ids().collect::<Vec<_>>(),
+            [panes[2]]
+        );
+        assert_eq!(ws.primary.visible_ids().collect::<Vec<_>>(), [other]);
+        ws.move_dragged_tab(tab, Some(main), None, window, cx);
+        assert_eq!(ws.primary.visible_ids().collect::<Vec<_>>(), [panes[2]]);
+        ws.remove_hosted_panes(&[panes[2]], window, cx);
+        assert_eq!(
+            ws.primary.visible_ids().collect::<Vec<_>>(),
+            [panes[0], panes[1], panes[3]]
+        );
+    });
+}
+
+#[gpui::test]
+fn split_title_tracks_the_focused_session_and_keeps_the_full_tooltip(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, cx) = workspace(app, 4);
+    owner.update_in(cx, |ws, window, cx| {
+        let profile = Profile::ssh("Build", Default::default());
+        let panes = ws.primary.tabs[0].layout.leaves();
+        for &id in &panes {
+            ws.pane_profiles
+                .bind(id, profile.clone(), &ws.config.profiles);
+            ws.session_names.assign(id, &profile, None);
+        }
+        ws.session_names.set_alias(panes[3], "Logs");
+        for (id, name) in [(panes[2], "Build:3"), (panes[3], "Logs")] {
+            ws.focus_pane(id, window, cx);
+            let tab = ws.primary.selected().unwrap();
+            let tooltip = ws.tab_tooltip(tab.id, cx).unwrap();
+            assert_eq!(
+                tooltip.lines().next().unwrap(),
+                rustterm::trf!(i18n_key::WORKSPACE_PANE_COUNT, count = 4)
+            );
+            let focused: Vec<_> = tooltip
+                .lines()
+                .filter_map(|line| line.strip_prefix("› "))
+                .collect();
+            assert_eq!(focused.len(), 1, "{tooltip}");
+            assert!(focused[0].starts_with(name), "{tooltip}");
+            assert_eq!(ws.workspace_tab_title(tab), format!("{name} +3"));
+            for expected in ["Build:2", "Build:3", "Logs"] {
+                assert!(tooltip.contains(expected), "{tooltip}");
+            }
+        }
+        ws.pane_event(&crate::app::pane::PaneEvent::Focused(panes[1]), window, cx);
+    });
+    assert_eq!(cx.window_title().as_deref(), Some("Build:2 +3 — RustTerm"));
 }
 
 #[gpui::test]

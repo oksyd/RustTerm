@@ -4,6 +4,13 @@ use rustterm::i18n::messages as i18n_key;
 use table_workspace::TableWorkspace;
 mod drafts;
 
+/// A grid interaction belongs to one query tab and one version of its results.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct GridId {
+    document: u64,
+    revision: usize,
+}
+
 pub(super) struct Document {
     pub id: u64,
     pub title: Message,
@@ -13,12 +20,13 @@ pub(super) struct Document {
     pub row_limit: Entity<TextInput>,
     pub result_filter: Entity<TextInput>,
     pub output: Option<Arc<QueryOutput>>,
+    pub output_editor_revision: Option<usize>,
     pub result_index: usize,
     pub result_revision: usize,
     pub visible_rows: Vec<usize>,
     pub sort: Option<(usize, bool)>,
     pub selected_cell: Option<(usize, usize)>,
-    pub column_widths: Vec<Vec<f32>>,
+    pub column_widths: Vec<Vec<sizing::ColumnWidth>>,
     pub value_view: Option<ValueView>,
     pub result_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
@@ -28,6 +36,8 @@ pub(super) struct Document {
     pub editor_dirty: bool,
     pub editor_revision: usize,
     pub editor_open: bool,
+    pub search_open: bool,
+    saved_results: std::collections::BTreeMap<usize, ResultState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -72,6 +82,7 @@ impl Document {
             row_limit,
             result_filter,
             output: None,
+            output_editor_revision: None,
             result_index: 0,
             result_revision: 0,
             visible_rows: Vec::new(),
@@ -87,6 +98,8 @@ impl Document {
             editor_dirty: false,
             editor_revision: 0,
             editor_open: true,
+            search_open: false,
+            saved_results: Default::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -161,15 +174,46 @@ impl Document {
         }
     }
 
+    pub fn grid_id(&self) -> GridId {
+        GridId {
+            document: self.id,
+            revision: self.result_revision,
+        }
+    }
+
     pub fn current_result(&self) -> Option<&ResultSet> {
         self.output.as_ref()?.results.get(self.result_index)
     }
 
-    pub fn install_output(&mut self, output: QueryOutput, cx: &App) {
+    pub fn install_output(&mut self, output: QueryOutput, cx: &mut Context<DatabaseView>) {
+        self.install_output_at_revision(output, self.editor_revision, cx);
+    }
+
+    pub fn install_output_at_revision(
+        &mut self,
+        output: QueryOutput,
+        revision: usize,
+        cx: &mut Context<DatabaseView>,
+    ) {
+        self.saved_results.clear();
+        if self.table.is_none() {
+            self.output_editor_revision = Some(revision);
+            self.search_open = false;
+            self.result_filter.update(cx, |input, cx| input.clear(cx));
+        }
         self.column_widths = output
             .results
             .iter()
-            .map(|result| vec![sizing::DEFAULT_COLUMN_WIDTH; result.columns.len()])
+            .enumerate()
+            .map(|(index, result)| {
+                let previous = self
+                    .output
+                    .as_ref()
+                    .and_then(|old| old.results.get(index))
+                    .filter(|old| old.columns == result.columns)
+                    .and_then(|_| self.column_widths.get(index));
+                sizing::initial_widths(result, previous.map(Vec::as_slice))
+            })
             .collect();
         self.output = Some(Arc::new(output));
         self.result_index = 0;
@@ -180,6 +224,26 @@ impl Document {
         self.value_view = None;
         self.horizontal_scroll.set_offset(gpui::Point::default());
         self.filter_rows(cx);
+    }
+
+    pub fn switch_result(&mut self, index: usize, cx: &mut Context<DatabaseView>) {
+        if index == self.result_index
+            || self
+                .output
+                .as_ref()
+                .is_none_or(|out| index >= out.results.len())
+        {
+            return;
+        }
+        let state = ResultState::take(self, cx);
+        self.saved_results.insert(self.result_index, state);
+        self.result_index = index;
+        self.result_revision += 1;
+        if let Some(state) = self.saved_results.remove(&index) {
+            state.restore(self, cx);
+        } else {
+            self.filter_rows(cx);
+        }
     }
 
     pub fn filter_rows(&mut self, cx: &App) {
@@ -209,6 +273,51 @@ impl Document {
             .unwrap_or(0);
         self.result_scroll
             .scroll_to_item(visible, gpui::ScrollStrategy::Top);
+    }
+}
+
+/// Search, selection and both scroll axes belong to one result, even within a script.
+#[derive(Clone)]
+pub(super) struct ResultState {
+    visible_rows: Vec<usize>,
+    sort: Option<(usize, bool)>,
+    selected_cell: Option<(usize, usize)>,
+    result_scroll: gpui::UniformListScrollHandle,
+    horizontal_scroll: gpui::ScrollHandle,
+    filter: String,
+    search_open: bool,
+}
+
+impl ResultState {
+    pub(super) fn take(document: &mut Document, cx: &mut Context<DatabaseView>) -> Self {
+        let filter = document.result_filter.read(cx).value().to_owned();
+        document
+            .result_filter
+            .update(cx, |input, cx| input.clear(cx));
+        document.value_view = None;
+        Self {
+            visible_rows: std::mem::take(&mut document.visible_rows),
+            sort: document.sort.take(),
+            selected_cell: document.selected_cell.take(),
+            result_scroll: std::mem::take(&mut document.result_scroll),
+            horizontal_scroll: std::mem::replace(
+                &mut document.horizontal_scroll,
+                gpui::ScrollHandle::new(),
+            ),
+            search_open: std::mem::take(&mut document.search_open),
+            filter,
+        }
+    }
+    pub(super) fn restore(self, document: &mut Document, cx: &mut Context<DatabaseView>) {
+        document.visible_rows = self.visible_rows;
+        document.sort = self.sort;
+        document.selected_cell = self.selected_cell;
+        document.result_scroll = self.result_scroll;
+        document.horizontal_scroll = self.horizontal_scroll;
+        document.search_open = self.search_open;
+        document
+            .result_filter
+            .update(cx, |input, cx| input.set_value(self.filter, cx));
     }
 }
 
@@ -242,7 +351,6 @@ impl DatabaseView {
         if !self.interactive() {
             return;
         }
-        self.results_only = false;
         let id = self.next_document_id;
         self.next_document_id += 1;
         let document = Document::new(
@@ -272,17 +380,18 @@ impl DatabaseView {
         self.pause_monitor();
         let document = &self.documents[index];
         self.active_document = index;
+        self.document_scroll.scroll_to_item(index);
         self.page = WorkspacePage::Document;
         self.object_menu = None;
         self.selected_table = document.table.as_ref().map(|state| state.info.clone());
+        self.reveal_selected_table();
+        let document = &self.documents[index];
         self.resize_drag = None;
         self.success_notice = None;
         self.success_task = None;
         self.notice = None;
-        if self.viewport_size.0 < BROWSER_MIN_WIDTH {
-            self.browser_open = false;
-        }
-        if self.results_only || !document.focus(window, cx) {
+        self.sidebar.show_document();
+        if !document.focus(window, cx) {
             self.focus.focus(window);
         }
         let unloaded = document
@@ -306,52 +415,83 @@ impl DatabaseView {
             return;
         };
         if self.documents[index].dirty() {
-            let Some(permit) = self.window_state.prompts.acquire() else {
-                return;
-            };
-            let version = self.documents[index].discard_version(cx);
-            let generation = self.generation;
-            let focus = window.focused(cx);
-            self.native_pending = true;
-            let answer = window.prompt(
-                gpui::PromptLevel::Warning,
-                tr(i18n_key::DATABASE_DISCARD_THIS_PAGE_S_CHANGES),
-                None,
-                &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::COMMON_DISCARD)],
-                cx,
-            );
-            cx.spawn_in(window, async move |this, cx| {
-                let discard = answer.await == Ok(1);
-                let _ = this.update_in(cx, |this, window, cx| {
-                    let valid = permit.is_valid();
-                    drop(permit);
-                    this.native_pending = false;
-                    if this.closed || this.generation != generation || !valid || !this.interactive()
-                    {
-                        cx.notify();
-                        return;
-                    }
-                    if discard
-                        && this.running_document != Some(id)
-                        && let Some(index) = this.document_index(id)
-                        && this.documents[index].discard_version(cx) == version
-                    {
+            self.confirm_discard(index, true, window, cx);
+        } else {
+            self.remove_document(index, window, cx);
+        }
+    }
+
+    pub(super) fn discard_active_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .table_workspace()
+            .is_some_and(TableWorkspace::archived_draft)
+        {
+            self.close_document(self.documents[self.active_document].id, window, cx);
+        } else if self.available()
+            && self.finish_cell_edit_first(cx)
+            && self
+                .table_workspace()
+                .is_some_and(TableWorkspace::has_local_edit)
+        {
+            self.confirm_discard(self.active_document, false, window, cx);
+        }
+    }
+
+    fn confirm_discard(
+        &mut self,
+        index: usize,
+        close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.documents[index].id;
+        let Some(permit) = self.window_state.prompts.acquire() else {
+            return;
+        };
+        let version = self.documents[index].discard_version(cx);
+        let generation = self.generation;
+        let focus = window.focused(cx);
+        self.native_pending = true;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            tr(i18n_key::DATABASE_DISCARD_THIS_PAGE_S_CHANGES),
+            None,
+            &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::COMMON_DISCARD)],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let discard = answer.await == Ok(1);
+            let _ = this.update_in(cx, |this, window, cx| {
+                let valid = permit.is_valid();
+                drop(permit);
+                this.native_pending = false;
+                if this.closed || this.generation != generation || !valid || !this.interactive() {
+                    cx.notify();
+                    return;
+                }
+                if discard
+                    && this.running_document != Some(id)
+                    && let Some(index) = this.document_index(id)
+                    && this.documents[index].discard_version(cx) == version
+                {
+                    if close {
                         let background = index != this.active_document;
                         this.remove_document(index, window, cx);
                         if background && let Some(focus) = focus {
                             focus.focus(window);
                         }
-                    } else if let Some(focus) = focus {
-                        focus.focus(window);
+                    } else if this.active_document == index {
+                        this.discard_table_changes(cx);
+                        this.focus.focus(window);
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
-            cx.notify();
-        } else {
-            self.remove_document(index, window, cx);
-        }
+                } else if let Some(focus) = focus {
+                    focus.focus(window);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn remove_document(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -422,7 +562,93 @@ impl DatabaseView {
         }
     }
 
+    fn document_tab(
+        &self,
+        index: usize,
+        document: &Document,
+        qualify: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = document.id;
+        let hint = document
+            .table
+            .as_ref()
+            .map(|table| format!("{}.{}", table.info.schema, table.info.name))
+            .unwrap_or_else(|| document.title.render());
+        let title = if qualify {
+            hint.clone()
+        } else {
+            document.title.render()
+        };
+        let active = index == self.active_document && self.page == WorkspacePage::Document;
+        crate::app::data_workspace::tab(("database-document", id), active)
+            .debug_selector(move || format!("database-document-{id}"))
+            .max_w(px(240.))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, window, cx| {
+                    this.close_document(id, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(ui::icon(match document.table.as_ref() {
+                Some(table) if dialect::is_view(&table.info) => ui::Icon::View,
+                Some(_) => ui::Icon::Table,
+                None => ui::Icon::Terminal,
+            }))
+            .tooltip(ui::hint(hint))
+            .child(div().truncate().child(title))
+            .when(document.dirty(), |d| {
+                let mark = if self.running_document != Some(id)
+                    && document
+                        .table
+                        .as_ref()
+                        .is_some_and(TableWorkspace::archived_draft)
+                {
+                    tr(i18n_key::DATABASE_DRAFT)
+                } else {
+                    "•"
+                };
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(ui::colors().warning))
+                        .child(mark),
+                )
+            })
+            .when(self.running_document == Some(id), |d| {
+                d.child(div().text_color(rgb(ui::colors().muted)).child("…"))
+            })
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.select_document(index, window, cx)),
+            )
+            .child(
+                ui::icon_button_with_reason(
+                    ("close-database-document", id),
+                    ui::Icon::Close,
+                    i18n_key::DATABASE_CLOSE_PAGE,
+                    (self.running_document == Some(id)).then_some(
+                        i18n_key::COMMON_WAIT_FOR_THE_CURRENT_DATABASE_REQUEST_OR_CANCEL_IT,
+                    ),
+                )
+                .size(px(22.))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_document(id, window, cx);
+                    cx.stop_propagation();
+                })),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_documents(&self, cx: &Context<Self>) -> AnyElement {
+        let mut names = std::collections::HashMap::new();
+        for table in self.documents.iter().filter_map(|doc| doc.table.as_ref()) {
+            *names.entry(table.info.name.as_str()).or_insert(0usize) += 1;
+        }
         div()
             .id("database-documents")
             .h(px(38.))
@@ -435,94 +661,20 @@ impl DatabaseView {
             .child(self.render_overview_tab(cx))
             .children(self.render_sessions_tab(cx))
             .child(
-                div()
-                    .id("database-document-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_x_scroll()
-                    .map(ui::preserve_scroll_axes)
-                    .flex()
-                    .children(self.documents.iter().enumerate().map(|(index, document)| {
-                        let id = document.id;
-                        let qualified = document
-                            .table
-                            .as_ref()
-                            .map(|table| format!("{}.{}", table.info.schema, table.info.name));
-                        let same_name = document.table.as_ref().is_some_and(|table| {
-                            self.documents.iter().any(|other| {
-                                other.id != id
-                                    && other
-                                        .table
-                                        .as_ref()
-                                        .is_some_and(|other| other.info.name == table.info.name)
-                            })
+                crate::app::data_workspace::strip(
+                    "database-document-scroll",
+                    &self.document_scroll,
+                )
+                .children(self.documents.iter().enumerate().map(
+                    |(index, document)| {
+                        let qualify = document.table.as_ref().is_some_and(|t| {
+                            names
+                                .get(t.info.name.as_str())
+                                .is_some_and(|&count| count > 1)
                         });
-                        let title = if same_name {
-                            qualified.clone().unwrap()
-                        } else {
-                            document.title.render()
-                        };
-                        let hint = qualified.unwrap_or_else(|| title.clone());
-                        div()
-                            .id(("database-document", id))
-                            .tab_index(0)
-                            .h_full()
-                            .max_w(px(240.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .border_r_1()
-                            .border_color(rgb(ui::colors().border))
-                            .cursor_pointer()
-                            .when(
-                                index == self.active_document
-                                    && self.page == WorkspacePage::Document,
-                                |d| {
-                                    d.bg(rgb(ui::colors().bg))
-                                        .text_color(rgb(ui::colors().accent))
-                                },
-                            )
-                            .hover(|s| s.bg(rgb(ui::colors().hover)))
-                            .child(ui::icon(match document.table.as_ref() {
-                                Some(table) if dialect::is_view(&table.info) => ui::Icon::View,
-                                Some(_) => ui::Icon::Table,
-                                None => ui::Icon::Terminal,
-                            }))
-                            .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(hint.clone())).into())
-                            .child(div().truncate().child(title))
-                            .when(document.dirty(), |d| {
-                                d.child(div().text_color(rgb(ui::colors().warning)).child("•"))
-                            })
-                            .when(self.running_document == Some(id), |d| {
-                                d.child(div().text_color(rgb(ui::colors().muted)).child("…"))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_document(index, window, cx)
-                            }))
-                            .child(
-                                ui::icon_button_with_reason(
-                                    ("close-database-document", id),
-                                    ui::Icon::Close,
-                                    i18n_key::DATABASE_CLOSE_PAGE,
-                                    (self.running_document == Some(id)).then_some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_DATABASE_REQUEST_OR_CANCEL_IT),
-                                )
-                                .size(px(22.))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.close_document(id, window, cx);
-                                        cx.stop_propagation();
-                                    },
-                                )),
-                            )
-                    }))
-                    .map(|content| ui::scrollable(content, None)),
+                        self.document_tab(index, document, qualify, cx)
+                    },
+                )),
             )
             .child(
                 ui::icon_button(

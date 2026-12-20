@@ -1,6 +1,9 @@
+mod browser;
 mod render;
 mod response;
-use response::PreparedResponse;
+mod results;
+#[cfg(test)]
+mod tests;
 
 use super::{
     interaction::WindowState,
@@ -12,21 +15,27 @@ use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent,
     Subscription, Task, Window,
 };
+use response::PreparedResponse;
+use results::{Results, Target};
 use rustterm::{
     config::{ElasticsearchConfig, Secret, Settings},
-    elasticsearch::{DEFAULT_QUERY, ElasticsearchClient, Index, Request},
+    elasticsearch::{
+        DEFAULT_QUERY, ElasticsearchClient, ElasticsearchError, Index, MAX_QUERY_BYTES, Request,
+    },
     i18n::{Message, messages as msg, tr},
     session::{HostKeyChallenge, SshOptions},
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::collections::VecDeque;
 use tokio::sync::mpsc;
+
+const HISTORY_ITEMS: usize = 50;
 
 pub struct ElasticsearchLaunch {
     pub config: ElasticsearchConfig,
     pub secret: Secret,
     pub ssh: Option<SshOptions>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Query {
     index: Option<String>,
     body: String,
@@ -35,6 +44,7 @@ struct Query {
 pub struct Draft {
     query: Query,
     history: VecDeque<Query>,
+    drafts: VecDeque<Query>,
 }
 
 pub struct ElasticsearchView {
@@ -45,6 +55,9 @@ pub struct ElasticsearchView {
     focus: FocusHandle,
     query: Entity<TextInput>,
     filter: Entity<TextInput>,
+    history_filter: Entity<TextInput>,
+    index_scroll: gpui::UniformListScrollHandle,
+    history_scroll: gpui::UniformListScrollHandle,
     client: Option<ElasticsearchClient>,
     task: Option<Task<()>>,
     trust_task: Option<Task<()>>,
@@ -56,11 +69,14 @@ pub struct ElasticsearchView {
     indices_truncated: bool,
     selected: Option<String>,
     history: VecDeque<Query>,
+    drafts: VecDeque<Query>,
     history_open: bool,
-    browser_open: bool,
-    json: Arc<String>,
-    lines: Vec<gpui::SharedString>,
-    response_status: Option<(u16, u128)>,
+    browser_cursor: Option<usize>,
+    sidebar: crate::app::data_workspace::Sidebar,
+    results: Results,
+    editor_open: bool,
+    editor_height: Option<f32>,
+    divider_offset: Option<f32>,
     visible: bool,
     unread: bool,
     closed: bool,
@@ -86,13 +102,27 @@ impl ElasticsearchView {
             cx.on_focus_in(&self.focus, window, |this, _, cx| {
                 cx.emit(PaneEvent::Focused(this.index))
             }),
-            cx.subscribe(&self.filter, |_, _, _, cx| cx.notify()),
+            cx.subscribe(&self.filter, |this, _, _, cx| {
+                this.browser_cursor = None;
+                this.index_scroll = Default::default();
+                cx.notify();
+            }),
+            cx.subscribe(&self.history_filter, |this, _, _, cx| {
+                this.browser_cursor = None;
+                this.history_scroll = Default::default();
+                cx.notify();
+            }),
             cx.subscribe(&self.query, |this, _, event, cx| {
+                if matches!(event, InputEvent::Changed) {
+                    this.results.set_error(Target::Search, None);
+                    cx.notify();
+                }
                 if matches!(event, InputEvent::Submit) {
-                    this.run(false, cx);
+                    this.run(Target::Search, cx);
                 }
                 if let InputEvent::Rejected(message) = event {
-                    this.error = Some((*message).into());
+                    this.results
+                        .set_error(Target::Search, Some((*message).into()));
                     cx.notify();
                 }
             }),
@@ -113,11 +143,8 @@ impl ElasticsearchView {
             input.set_value(DEFAULT_QUERY, cx);
             input
         });
-        let filter = cx.new(|cx| {
-            let mut input = TextInput::new(msg::ES_FILTER, false, cx);
-            input.set_compact(true, cx);
-            input
-        });
+        let filter = cx.new(|cx| TextInput::new(msg::ES_FILTER, false, cx));
+        let history_filter = cx.new(|cx| TextInput::new(msg::ES_FILTER_HISTORY, false, cx));
         let focus = cx.focus_handle();
         let mut view = Self {
             index,
@@ -127,6 +154,9 @@ impl ElasticsearchView {
             focus,
             query,
             filter,
+            history_filter,
+            index_scroll: Default::default(),
+            history_scroll: Default::default(),
             client: None,
             task: None,
             trust_task: None,
@@ -138,11 +168,14 @@ impl ElasticsearchView {
             indices_truncated: false,
             selected: None,
             history: VecDeque::new(),
+            drafts: VecDeque::new(),
             history_open: false,
-            browser_open: true,
-            json: Arc::new(String::new()),
-            lines: Vec::new(),
-            response_status: None,
+            browser_cursor: None,
+            sidebar: Default::default(),
+            results: Results::default(),
+            editor_open: true,
+            editor_height: None,
+            divider_offset: None,
             visible: true,
             unread: false,
             closed: false,
@@ -218,10 +251,17 @@ impl ElasticsearchView {
         self.unread
     }
     pub fn has_unsaved_changes(&self, cx: &App) -> bool {
+        !self.drafts.is_empty() || self.editor_has_draft(cx)
+    }
+
+    fn editor_has_draft(&self, cx: &App) -> bool {
         let body = self.query.read(cx).value();
         body != DEFAULT_QUERY
             && !body.trim().is_empty()
-            && !self.history.iter().any(|query| query.body == body)
+            && !self
+                .history
+                .iter()
+                .any(|query| query.index == self.selected && query.body == body)
     }
     pub fn diagnostic_state(&self) -> &'static str {
         if self.connecting {
@@ -247,7 +287,7 @@ impl ElasticsearchView {
         .into()
     }
     pub fn status_color(&self) -> u32 {
-        if self.error.is_some() {
+        if self.error.is_some() && self.client.is_none() {
             ui::colors().danger
         } else if self.client.is_some() {
             ui::colors().success
@@ -259,13 +299,37 @@ impl ElasticsearchView {
         format!("Elasticsearch · {}", self.config.endpoint)
     }
     pub fn input_composing(&self, cx: &App) -> bool {
-        self.query.read(cx).is_composing() || self.filter.read(cx).is_composing()
+        self.query.read(cx).is_composing()
+            || self.filter.read(cx).is_composing()
+            || self.history_filter.read(cx).is_composing()
     }
     pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (400., 400.);
+
+    fn visible_editor_height(&self) -> f32 {
+        let height = self.viewport_size.1;
+        let auto = (height * 0.30).clamp(88., 380.).round();
+        super::data_workspace::editor_height(self.editor_height.unwrap_or(auto), height)
+    }
+
+    fn update_editor_height(&self, cx: &mut Context<Self>) {
+        let height = self.visible_editor_height();
+        self.query
+            .update(cx, |query, cx| query.set_multiline_height(height, cx));
+    }
+
+    fn browser_open(&self) -> bool {
+        self.sidebar.visible(self.compact())
+    }
+
+    fn set_browser_open(&mut self, open: bool) {
+        self.sidebar.set_open(open, self.compact());
+    }
 
     pub fn set_layout_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
         if self.viewport_size != size {
             self.viewport_size = size;
+            self.divider_offset = None;
+            self.update_editor_height(cx);
             cx.notify();
         }
     }
@@ -280,6 +344,7 @@ impl ElasticsearchView {
             return;
         }
         self.visible = visible;
+        self.divider_offset = None;
         if visible {
             self.unread = false;
         }
@@ -313,13 +378,18 @@ impl ElasticsearchView {
             cx.emit(PaneEvent::Reconnect(self.index));
         }
     }
+    fn editor_query(&self, cx: &App) -> Query {
+        Query {
+            index: self.selected.clone(),
+            body: self.query.read(cx).value().to_owned(),
+        }
+    }
+
     pub fn draft(&self, cx: &App) -> Draft {
         Draft {
-            query: Query {
-                index: self.selected.clone(),
-                body: self.query.read(cx).value().to_owned(),
-            },
+            query: self.editor_query(cx),
             history: self.history.clone(),
+            drafts: self.drafts.clone(),
         }
     }
     pub fn restore_draft(&mut self, draft: Draft, cx: &mut Context<Self>) {
@@ -327,14 +397,14 @@ impl ElasticsearchView {
         self.query
             .update(cx, |input, cx| input.set_value(draft.query.body, cx));
         self.history = draft.history;
+        self.drafts = draft.drafts;
     }
-    pub fn copy_json(&self, cx: &mut Context<Self>) {
-        if !self.window_state.is_locked() && !self.json.is_empty() {
-            crate::app::clipboard::write(cx, ClipboardItem::new_string(self.json.as_ref().clone()));
-        }
-    }
-    pub fn focus_query(&self, window: &mut Window, cx: &App) {
+    fn focus_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.show_document();
+        self.results.target = Target::Search;
+        self.editor_open = true;
         self.query.read(cx).focus(window);
+        cx.notify();
     }
     pub fn paste_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_state.is_locked()
@@ -346,17 +416,16 @@ impl ElasticsearchView {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.query
                 .update(cx, |input, cx| input.insert_text(&text, cx));
-            if self.viewport_size.0 < 760. {
-                self.browser_open = false;
-            }
             self.focus_query(window, cx);
-            cx.notify();
         }
     }
     pub fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.browser_open = true;
-        self.history_open = false;
-        self.filter.read(cx).focus(window);
+        self.set_browser_open(true);
+        self.browser_cursor = None;
+        self.browser_filter().update(cx, |input, cx| {
+            input.focus(window);
+            input.select_all(cx);
+        });
         cx.notify();
     }
 
@@ -364,7 +433,9 @@ impl ElasticsearchView {
         if !self.available() {
             return;
         }
-        let client = self.client.clone().unwrap();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         self.error = None;
         let task = cx
             .background_executor()
@@ -378,6 +449,7 @@ impl ElasticsearchView {
                 this.task = None;
                 match result {
                     Ok(list) => {
+                        this.browser_cursor = None;
                         this.indices = list.indices;
                         this.indices_truncated = list.truncated;
                     }
@@ -390,41 +462,75 @@ impl ElasticsearchView {
         cx.notify();
     }
 
-    fn run(&mut self, mapping: bool, cx: &mut Context<Self>) {
+    fn remember(&mut self, query: Query) {
+        self.drafts.retain(|entry| entry != &query);
+        self.history.retain(|entry| entry != &query);
+        self.history.push_front(query);
+        let mut bytes = 0;
+        let keep = self
+            .history
+            .iter()
+            .take(HISTORY_ITEMS)
+            .take_while(|item| {
+                bytes += item.body.len();
+                bytes <= 256 * 1024
+            })
+            .count();
+        self.history.truncate(keep);
+        self.browser_cursor = None;
+        self.history_scroll = Default::default();
+    }
+
+    fn format_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_state.is_locked()
+            || self.window_state.prompts.is_blocked()
+            || self.input_composing(cx)
+        {
+            return;
+        }
+        let body = self.query.read(cx).value();
+        let formatted = rustterm::elasticsearch::validate_query(body)
+            .ok()
+            .and_then(|_| super::json_view::pretty_json(body, MAX_QUERY_BYTES, MAX_QUERY_BYTES));
+        if let Some(formatted) = formatted {
+            self.query
+                .update(cx, |input, cx| input.set_value(formatted, cx));
+            self.focus_query(window, cx);
+            self.results.set_error(Target::Search, None);
+        } else {
+            self.results.set_error(
+                Target::Search,
+                Some(Message::from_error(ElasticsearchError::InvalidQuery)),
+            );
+        }
+        cx.notify();
+    }
+
+    fn run(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.sidebar.show_document();
         if !self.available() || self.input_composing(cx) {
             return;
         }
-        let query = Query {
-            index: self.selected.clone(),
-            body: self.query.read(cx).value().to_owned(),
-        };
-        if !mapping && let Err(error) = rustterm::elasticsearch::validate_query(&query.body) {
-            self.error = Some(Message::from_error(error));
-            cx.notify();
+        let Some(client) = self.client.clone() else {
             return;
-        }
-        let request = if mapping {
-            Request::Mapping(query.index.clone())
-        } else {
+        };
+        let query = (target == Target::Search).then(|| self.editor_query(cx));
+        let request = if let Some(query) = &query {
+            if let Err(error) = rustterm::elasticsearch::validate_query(&query.body) {
+                self.results
+                    .set_error(target, Some(Message::from_error(error)));
+                cx.notify();
+                return;
+            }
+            self.remember(query.clone());
             Request::Search {
                 index: query.index.clone(),
                 body: query.body.clone(),
             }
+        } else {
+            Request::Mapping(self.selected.clone())
         };
-        if !mapping {
-            self.history.push_front(query);
-            while self.history.len() > 50
-                || self
-                    .history
-                    .iter()
-                    .map(|query| query.body.len())
-                    .sum::<usize>()
-                    > 256 * 1024
-            {
-                self.history.pop_back();
-            }
-        }
-        let client = self.client.clone().unwrap();
+        self.results.begin(target);
         self.error = None;
         let task = cx.background_executor().spawn(async move {
             client
@@ -439,9 +545,12 @@ impl ElasticsearchView {
                     return;
                 }
                 this.task = None;
+                this.results.pending = None;
                 match result {
-                    Ok(response) => this.show_response(response),
-                    Err(error) => this.error = Some(Message::from_error(error)),
+                    Ok(response) => this.results.show_response(query, response),
+                    Err(error) => this
+                        .results
+                        .set_error(target, Some(Message::from_error(error))),
                 }
                 if !this.visible {
                     this.unread = true;
@@ -452,14 +561,9 @@ impl ElasticsearchView {
         }));
         cx.notify();
     }
-
-    fn show_response(&mut self, response: PreparedResponse) {
-        self.response_status = Some(response.status);
-        self.lines = response.lines;
-        self.json = response.json;
-    }
     fn cancel(&mut self, cx: &mut Context<Self>) {
         self.task = None;
+        self.results.pending = None;
         self.connecting = false;
         self.waiting_host_key = false;
         self.trust_task = None;
@@ -467,21 +571,38 @@ impl ElasticsearchView {
         cx.notify();
     }
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.window_state.is_locked() || self.input_composing(cx) {
+        if self.window_state.is_locked()
+            || self.window_state.prompts.is_blocked()
+            || self.input_composing(cx)
+        {
             return;
         }
-        if event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && event.keystroke.key == "enter"
-        {
-            self.run(false, cx);
-            window.prevent_default();
-            cx.stop_propagation();
-        } else if event.keystroke.key == "escape" && self.task.is_some() {
+        if event.keystroke.key == "escape" && self.task.is_some() {
             self.cancel(cx);
-            window.prevent_default();
-            cx.stop_propagation();
+        } else {
+            let modifiers = event.keystroke.modifiers;
+            if event.keystroke.key != "enter"
+                || !modifiers.control
+                || modifiers.alt
+                || modifiers.shift
+            {
+                return;
+            }
+            if self.browser_open()
+                && (self.compact()
+                    || self.filter.read(cx).focus_handle().is_focused(window)
+                    || self
+                        .history_filter
+                        .read(cx)
+                        .focus_handle()
+                        .is_focused(window))
+            {
+                return;
+            }
+            self.run(self.results.target, cx);
         }
+        window.prevent_default();
+        cx.stop_propagation();
     }
 
     fn trust_channel(&mut self, cx: &mut Context<Self>) -> mpsc::Sender<HostKeyChallenge> {

@@ -57,17 +57,21 @@ impl Workspace {
             return false;
         }
         let mut snapshot = self.local.snapshot.clone();
+        let mut skipped = SkippedPanes::default();
+        let panes = skipped.resolve(snapshot.panes.drain(..), &self.config.profiles);
+        if let Some(message) = skipped.message() {
+            self.notices
+                .report_in(window, NoticeSource::Workspace, message);
+        }
         let mut mapping = HashMap::new();
-        for (index, position) in snapshot.panes.drain(..).enumerate() {
-            let Some(profile) = profile_at_position(&position, &self.config.profiles) else {
-                continue;
-            };
+        for pane in panes {
             let id = self.id();
-            self.install_pending(id, profile, position, cx);
-            mapping.insert(index, id);
+            self.install_pending(id, pane.profile, pane.position, cx);
+            mapping.insert(pane.index, id);
         }
         if mapping.is_empty() {
-            return false;
+            // A changed local launch command must not run as the fallback profile.
+            return true;
         }
         self.restore_layout(snapshot, &mapping, window, cx);
         let pending: Vec<_> = self

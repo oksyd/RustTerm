@@ -70,7 +70,7 @@ pub struct TextInput {
     multiline: bool,
     multiline_height: f32,
     literal: bool,
-    show_line_endings: bool,
+    terminal_paste: bool,
     reveal_cursor: bool,
     anchor: usize,
     cursor: usize,
@@ -114,7 +114,7 @@ impl TextInput {
             multiline: false,
             multiline_height: 180.,
             literal: false,
-            show_line_endings: false,
+            terminal_paste: false,
             reveal_cursor: true,
             anchor: 0,
             cursor: 0,
@@ -358,13 +358,13 @@ impl TextInput {
     fn password_masked(&self) -> bool {
         self.password && !self.password_revealed
     }
-    /// Literal data rejects unsupported control characters instead of normalizing them.
-    /// Set this before assigning a value; ordinary form fields keep their existing policy.
-    pub fn set_show_line_endings(&mut self, show: bool, cx: &mut Context<Self>) {
-        self.show_line_endings = show;
-        cx.notify();
+    pub fn set_terminal_paste(&mut self, cx: &mut Context<Self>) {
+        self.set_literal(true, cx);
+        self.terminal_paste = true;
     }
 
+    /// Literal data rejects unsupported control characters instead of normalizing them.
+    /// Set this before assigning a value; ordinary form fields keep their existing policy.
     pub fn set_literal(&mut self, multiline: bool, cx: &mut Context<Self>) {
         self.literal = true;
         self.multiline = multiline && !self.password;
@@ -386,7 +386,10 @@ impl TextInput {
     }
 
     fn prepare(&self, text: &str) -> Option<Zeroizing<String>> {
-        if self.literal {
+        if self.terminal_paste && text.contains('\r') {
+            let text = normalize_line_endings(text);
+            supports_literal_text(&text, true).then(|| Zeroizing::new(text))
+        } else if self.literal {
             literal_text(text, self.multiline)
         } else {
             Some(prepare_text(text, self.password))
@@ -433,6 +436,16 @@ impl TextInput {
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) -> bool {
+        self.apply_edit(range, text, false, cx)
+    }
+
+    fn apply_edit(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        preedit: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.read_only {
             return false;
         }
@@ -476,8 +489,11 @@ impl TextInput {
                 range.is_empty() && text.chars().count() == 1 && !text.contains('\n'),
             );
         }
+        // Neither a cancelled preedit nor an empty deletion corrects a rejected edit.
+        if !preedit && self.validation_error.is_some() && next != self.value() {
+            self.validation_error = None;
+        }
         self.content = Zeroizing::new(next); // The replaced allocation is cleared before release.
-        self.validation_error = None;
         self.cursor = range.start + text.len();
         self.anchor = self.cursor;
         self.reveal_cursor = true;
@@ -844,14 +860,7 @@ impl TextInput {
         let width = self
             .layout
             .iter()
-            .map(|line| {
-                line.shaped.width
-                    + if self.show_line_endings {
-                        px(16.)
-                    } else {
-                        px(0.)
-                    }
-            })
+            .map(|line| line.shaped.width + if self.terminal_paste { px(16.) } else { px(0.) })
             .max()
             .unwrap_or(px(0.));
         (width + px(3.) - bounds.size.width).max(px(0.))
@@ -984,7 +993,7 @@ impl TextInput {
                     ));
                 }
                 let _ = line.shaped.paint(origin, height, window, cx);
-                if self.show_line_endings
+                if self.terminal_paste
                     && self.multiline
                     && self.content.as_bytes().get(line.range.end) == Some(&b'\n')
                 {
@@ -1416,7 +1425,7 @@ impl EntityInputHandler for TextInput {
             ));
         }
         let start = range.start;
-        if self.replace(range, text, cx) {
+        if self.apply_edit(range, text, true, cx) {
             self.marked = Some(start..start + text.len());
             if let Some(selected) = selected {
                 let selected = from_utf16(text, selected);
@@ -1469,6 +1478,17 @@ fn scrolled_offset(current: Pixels, delta: Pixels, limit: Pixels) -> Pixels {
     } else {
         (current - delta).clamp(px(0.), limit)
     }
+}
+
+pub(super) fn normalize_line_endings(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut chunks = text.split('\r');
+    normalized.push_str(chunks.next().unwrap_or_default());
+    for chunk in chunks {
+        normalized.push('\n');
+        normalized.push_str(chunk.strip_prefix('\n').unwrap_or(chunk));
+    }
+    normalized
 }
 
 fn supports_literal_text(text: &str, multiline: bool) -> bool {

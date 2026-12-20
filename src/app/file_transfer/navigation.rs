@@ -155,6 +155,22 @@ impl FileTransferView {
         self.navigate_requested(requested, ListingTarget::RevealPath(None), cx);
     }
 
+    pub(super) fn reveal_upload(
+        &mut self,
+        directory: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        // Select a folder upload in its parent just like a single file.
+        self.navigate_requested(
+            directory,
+            ListingTarget::Directory {
+                selected: Some(name),
+            },
+            cx,
+        );
+    }
+
     fn navigate_requested(
         &mut self,
         requested: String,
@@ -598,15 +614,139 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             cx.run_until_parked();
-            if !files.read_with(cx, |files, _| files.loading) {
+            if !files.read_with(cx, |files, _| files.loading || files.mutating) {
                 return;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "SFTP listing timed out"
+                "SFTP file operation timed out"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn rejected_folder_names_remain_editable_and_success_selects_the_result(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        finish_listing(&files, cx);
+        files.update_in(cx, |view, _, cx| view.navigate("/data".into(), cx));
+        finish_listing(&files, cx);
+        for (rename, corrected) in [(false, "releases"), (true, "archives")] {
+            files.update_in(cx, |view, window, cx| view.begin_name(rename, window, cx));
+            cx.simulate_input("unsent");
+            cx.simulate_keystrokes("ctrl-a");
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                    "x".repeat(rustterm::session::MAX_INPUT_BYTES + 1),
+                ))
+            });
+            cx.simulate_keystrokes("ctrl-v");
+            files.update_in(cx, |view, window, cx| {
+                view.submit_name(window, cx);
+                assert!(
+                    !view.mutating,
+                    "rejected edits must not submit the previous name"
+                );
+            });
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input("report.txt");
+            cx.simulate_keystrokes("enter");
+            finish_listing(&files, cx);
+            files.update_in(cx, |view, window, cx| {
+                assert!(view.visible_error().is_some());
+                let input = view
+                    .editor
+                    .as_ref()
+                    .expect("keep the rejected name")
+                    .input
+                    .read(cx);
+                assert_eq!(input.value(), "report.txt");
+                assert!(!input.is_read_only());
+                assert!(input.focus_handle().is_focused(window));
+            });
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(corrected);
+            files.update_in(cx, |view, window, cx| {
+                assert!(view.visible_error().is_none());
+                view.submit_name(window, cx);
+                view.submit_name(window, cx);
+                view.cancel_name(window, cx);
+                assert!(view.editor.as_ref().unwrap().input.read(cx).is_read_only());
+            });
+            finish_listing(&files, cx);
+            files.update_in(cx, |view, window, cx| {
+                assert!(view.visible_error().is_none());
+                assert!(view.editor.is_none());
+                assert_eq!(view.selected_entries()[0].name, corrected);
+                assert!(view.search.query.read(cx).focus_handle().is_focused(window));
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn upload_history_reveals_the_final_name_without_refreshing_an_unrelated_directory(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        fn finish_upload(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestContext) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while files.update_in(cx, |view, _, cx| view.poll_transfers(cx)) {
+                assert!(std::time::Instant::now() < deadline, "upload timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            finish_listing(files, cx);
+        }
+
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        finish_listing(&files, cx);
+        let source = dir.path().join("report.txt");
+        std::fs::create_dir(&source).unwrap();
+        let generation = files.update_in(cx, |view, _, cx| {
+            let job = TransferJob {
+                name: "report.txt".into(),
+                local: LocalTarget::Ready(source),
+                remote: "/data/report.txt".into(),
+                direction: Direction::Upload,
+            };
+            assert!(view.queue.enqueue(vec![job], SftpConflictPolicy::Rename));
+            view.drive_queue(cx);
+            view.generation
+        });
+        finish_upload(&files, cx);
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.queue.rows[0].displayed_name(), "report.txt (1)");
+            assert_eq!(view.directory, "/srv/build");
+            assert_eq!(
+                view.generation, generation,
+                "unrelated directory was refreshed"
+            );
+        });
+        let reveal = cx
+            .debug_bounds("show-upload-0")
+            .expect("show the uploaded item");
+        cx.simulate_click(reveal.center(), Default::default());
+        finish_listing(&files, cx);
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        files.update_in(cx, |view, window, cx| {
+            assert_eq!(view.directory, "/data");
+            assert_eq!(view.selected_entries()[0].name, "report.txt (1)");
+            view.terminal.read(cx).focus_handle().focus(window);
+            view.enqueue_upload(view.directory.clone(), &[other], cx);
+        });
+        finish_upload(&files, cx);
+        files.update_in(cx, |view, window, cx| {
+            assert!(view.entries.iter().any(|entry| entry.name == "other"));
+            assert_eq!(view.selected_entries()[0].name, "report.txt (1)");
+            assert!(view.terminal.read(cx).focus_handle().is_focused(window));
+        });
     }
 
     #[cfg(target_os = "linux")]

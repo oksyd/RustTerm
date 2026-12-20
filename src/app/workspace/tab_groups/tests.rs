@@ -1,18 +1,12 @@
 use super::*;
-use crate::app::layout::{Axis, PaneNode};
+use crate::app::layout::Axis;
 use rustterm::config::Profile;
 
 fn fixture(profiles: &[Profile]) -> (Vec<Tab>, PaneProfiles) {
     let tabs = profiles
         .iter()
         .enumerate()
-        .map(|(i, profile)| Tab {
-            id: i + 1,
-            title: profile.name.clone(),
-            pinned: false,
-            layout: PaneNode::Leaf(i + 1),
-            focused: i + 1,
-        })
+        .map(|(i, profile)| Tab::single(i + 1, i + 1, profile.name.clone()))
         .collect();
     let profiles = PaneProfiles::from_entries(
         profiles
@@ -172,13 +166,7 @@ fn groups_appear_on_second_tab_and_disappear_when_only_one_remains() {
     assert_eq!(groups[0].profile, None);
     assert_eq!(groups[0].tabs, [1]);
     profiles.bind(4, a.clone(), &[]);
-    tabs.push(Tab {
-        id: 4,
-        title: a.name.clone(),
-        pinned: false,
-        layout: PaneNode::Leaf(4),
-        focused: 4,
-    });
+    tabs.push(Tab::single(4, 4, a.name.clone()));
     let groups = group_tabs(&tabs, &profiles);
     apply_order(&mut tabs, &groups);
     assert_eq!(ids(&tabs), vec![1, 4, 2]);

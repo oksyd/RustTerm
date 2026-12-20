@@ -136,7 +136,7 @@ fn failed_tunneled_desktop_opens_the_gateway_that_failed(app: &mut gpui::TestApp
     cx.simulate_click(review.center(), Default::default());
     cx.run_until_parked();
     owner.read_with(cx, |ws, cx| {
-        let Some(Modal::Profile(form)) = &ws.primary.ui.dialog.modal else {
+        let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
             panic!("expected gateway editor")
         };
         assert_eq!(form.read(cx).original.as_ref().unwrap().id, route.id);
@@ -283,7 +283,7 @@ fn same_ssh_gateway_failure_is_actionable_once_across_a_desktop_and_database(
     cx.simulate_click(review.center(), Default::default());
     cx.run_until_parked();
     owner.read_with(cx, |ws, cx| {
-        let Some(Modal::Profile(form)) = &ws.primary.ui.dialog.modal else {
+        let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
             panic!("gateway editor")
         };
         assert_eq!(form.read(cx).original.as_ref().unwrap().id, route.id);
@@ -319,7 +319,7 @@ fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::Te
     let editor = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.edit_profile(Some(profile), ProfileKind::Telnet, window, cx);
-        let Some(Modal::Profile(form)) = &ws.primary.ui.dialog.modal else {
+        let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
             panic!()
         };
         form.clone()
@@ -342,7 +342,7 @@ fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::Te
     cx.simulate_click(review.center(), Default::default());
     cx.run_until_parked();
     owner.update_in(cx, |ws, window, cx| {
-        let Some(Modal::Profile(form)) = &ws.primary.ui.dialog.modal else {
+        let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
             panic!()
         };
         assert_eq!(form, &editor);
@@ -353,8 +353,15 @@ fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::Te
     });
 }
 
-#[gpui::test]
-fn successful_retry_replaces_the_failed_attempt(app: &mut gpui::TestAppContext) {
+fn failed_telnet(
+    app: &mut gpui::TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Entity<Workspace>,
+    &mut gpui::VisualTestContext,
+    usize,
+    tokio::net::TcpSocket,
+) {
     let (socket, port) = unavailable_port();
     let profile = Profile::telnet(
         "Server",
@@ -374,6 +381,82 @@ fn successful_retry_replaces_the_failed_attempt(app: &mut gpui::TestAppContext) 
     await_result(cx, |cx| {
         owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
     });
+    (_dir, owner, cx, id, socket)
+}
+
+#[gpui::test]
+fn leaving_diagnosis_or_locking_the_workspace_revokes_the_retry(app: &mut gpui::TestAppContext) {
+    use crate::app::forms::ProfileKind;
+    let (_dir, owner, cx, id, _socket) = failed_telnet(app);
+    owner.update_in(cx, |ws, window, cx| {
+        ws.review_connection(id, window, cx);
+        assert!(ws.retry_on_save(cx).is_some());
+        ws.primary.state.set_locked(true);
+        ws.primary.state.set_locked(false);
+        assert!(ws.retry_on_save(cx).is_none());
+        ws.dismiss_modal(cx);
+        let profile = ws.profile_for_pane(id, cx).unwrap();
+        ws.edit_profile(Some(profile), ProfileKind::Telnet, window, cx);
+        assert!(ws.retry_on_save(cx).is_none());
+        ws.save_modal(window, cx);
+    });
+    await_result(cx, |cx| owner.read_with(cx, |ws, _| !ws.modal_saving));
+    owner.read_with(cx, |ws, cx| {
+        assert!(ws.primary.ui.dialog.modal.is_none());
+        assert!(ws.panes[&id].connection_failed(cx));
+        assert_eq!(ws.primary.tabs.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn an_old_diagnosis_cannot_retry_a_later_failure_in_the_same_pane(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx, id, _socket) = failed_telnet(app);
+    let old = owner.update_in(cx, |ws, window, cx| {
+        ws.review_connection(id, window, cx);
+        let marker = ws.retry_on_save(cx).unwrap();
+        ws.dismiss_modal(cx);
+        let profile = ws.profile_for_pane(id, cx).unwrap();
+        ws.open_profile(profile, Some(id), window, cx);
+        marker
+    });
+    await_result(cx, |cx| {
+        owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
+    });
+    owner.update_in(cx, |ws, window, cx| {
+        ws.retry_after_save(old, window, cx);
+        assert!(ws.panes[&id].connection_failed(cx));
+        assert!(ws.primary.ui.dialog.modal.is_none());
+        assert_eq!(ws.primary.tabs.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn saving_a_changed_destination_requires_review_before_retry(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx, id, _socket) = failed_telnet(app);
+    let (_other, port) = unavailable_port();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.review_connection(id, window, cx);
+        let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
+            panic!("profile editor")
+        };
+        form.read(cx).inputs(cx)[1].update(cx, |field, cx| field.set_value(port.to_string(), cx));
+        ws.save_modal(window, cx);
+    });
+    await_result(cx, |cx| owner.read_with(cx, |ws, _| !ws.modal_saving));
+    let (_, detail) = cx.cx.pending_prompt().expect("review changed destination");
+    assert!(detail.contains(&port.to_string()));
+    cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.primary.focused(), id);
+        assert!(ws.panes[&id].connection_failed(cx));
+        assert_eq!(ws.primary.tabs.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn saving_a_diagnosis_retries_only_the_original_failed_pane(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx, id, socket) = failed_telnet(app);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()
@@ -386,8 +469,15 @@ fn successful_retry_replaces_the_failed_attempt(app: &mut gpui::TestAppContext) 
         let note = ws.connection_note(id, cx).unwrap();
         assert_eq!(note.current, Step::Destination);
         assert!(note.can_review);
-        ws.open_profile(profile, Some(id), window, cx);
+        ws.review_connection(id, window, cx);
+        ws.save_modal(window, cx);
+    });
+    await_result(cx, |cx| owner.read_with(cx, |ws, _| !ws.modal_saving));
+    owner.read_with(cx, |ws, cx| {
+        assert!(ws.primary.ui.dialog.modal.is_none());
         assert!(ws.connection_note(id, cx).is_none());
+        assert_eq!(ws.primary.tabs.len(), 2);
+        assert_eq!(ws.primary.focused(), id);
     });
     await_result(cx, |cx| {
         owner.read_with(cx, |ws, cx| {

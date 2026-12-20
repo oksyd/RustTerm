@@ -30,7 +30,8 @@ rdp-clarity = 清晰优先
 
 rdp-clear-certificate-trust = 清除证书信任
 
-rdp-click-the-remote-desktop-to-take-control = 点击远程桌面以控制
+rdp-click-the-remote-desktop-to-take-control = 首次单击仅接管控制，不会点击远程桌面上的内容。
+rdp-resume-on-left-press = 不按修饰键时，首次左键单击或拖动会直接操作远程桌面。
 
 rdp-clipboard-text-cannot-contain-nul-characters = 剪贴板文本不能包含 NUL 字符
 
@@ -258,7 +259,7 @@ rdp-received-file-count = { $files } 个文件已就绪，可在本机文件管�
 
 rdp-receiving-file-count = 正在接收 { $files } 个文件 · { $received } / { $total }
 
-rdp-release-control-first-ctrl-shift-wheel-pans-at-100-add = 先释放控制。100% 显示时，Ctrl+Shift+滚轮平移桌面；再按住 Alt 可水平平移。
+rdp-release-control-first-ctrl-shift-wheel-pans-at-100-add = 100% 显示时，释放控制后可用滚轮或双指滑动平移桌面。Ctrl+Shift+滚轮纵向平移，再按住 Alt 可横向平移。
 
 rdp-release-held-keys-then-click-the-remote-desktop-to-take = 请先松开按键，再点击远程桌面取得控制权。
 
@@ -485,7 +486,8 @@ rdp-clipboard-files = 文件
 
 rdp-clipboard-unavailable-detail = 远程剪贴板数据不可用，可能为空、格式不支持或被服务端拒绝。
 
-rdp-keyboard-local = 键盘：本地
+rdp-keyboard-local = 单击接管控制
+rdp-keyboard-suspended = 左键直接操作
 
 rdp-keyboard-remote = 远程 · Ctrl+Alt 释放
 

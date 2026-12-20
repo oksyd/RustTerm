@@ -149,11 +149,10 @@ impl Workspace {
         node
     }
     pub(super) fn preferred_content_width(&self, window: &Window, cx: &App) -> f32 {
-        let (tab, zoomed) = self.window_selection(window);
-        if let Some(pane) = zoomed.and_then(|id| self.panes.get(&id)) {
-            return pane.preferred_size(cx).0;
-        }
-        tab.map_or(360., |tab| {
+        self.host(window).selected().map_or(360., |tab| {
+            if tab.zoomed {
+                return self.panes[&tab.focused].preferred_size(cx).0;
+            }
             tab.layout
                 .minimum_size(&|id| self.panes[&id].preferred_size(cx))
                 .0
@@ -301,14 +300,8 @@ impl Workspace {
         };
         let index = index.min(host.tabs.len().saturating_sub(1));
         let changed = host.active != index;
-        if changed {
-            host.zoomed = None;
-        }
         if let Some(tab) = host.tabs.get_mut(index) {
             if let Some(focus) = pane {
-                if host.zoomed.is_some() {
-                    host.zoomed = Some(focus);
-                }
                 tab.focused = focus;
             }
             host.history.visit(tab.id);
@@ -319,13 +312,10 @@ impl Workspace {
         if self.lock_screen.locked {
             return;
         }
+        self.sync_session_title(window);
         if let Some(tab) = self.host(window).selected() {
-            window.set_window_title(&format!("{} — RustTerm", self.workspace_tab_title(tab)));
-            let focused = tab.focused;
-            self.acknowledge_command(focused);
+            self.acknowledge_command(tab.focused);
             self.activate_pane(window, cx);
-        } else {
-            window.set_window_title("RustTerm");
         }
     }
 
@@ -393,10 +383,11 @@ impl Workspace {
             return;
         }
         let host = self.host_mut(window);
-        host.zoomed = host
-            .selected()
-            .filter(|tab| host.zoomed.is_none() && tab.layout.is_split())
-            .map(|tab| tab.focused);
+        if let Some(tab) = host.tabs.get_mut(host.active)
+            && tab.layout.is_split()
+        {
+            tab.zoomed = !tab.zoomed;
+        }
         self.sync_visibility(cx);
         self.restore_focus(window, cx);
         cx.notify();
@@ -682,8 +673,8 @@ impl Workspace {
                 .min_h_0()
                 .child(self.panes[id].element(size, cx))
                 .when(
-                    self.window_selection(window)
-                        .0
+                    self.host(window)
+                        .selected()
                         .is_some_and(|tab| tab.layout.is_split()),
                     |leaf| leaf.child(super::chrome::tab_drag::pane_site(*id, self, window, cx)),
                 )

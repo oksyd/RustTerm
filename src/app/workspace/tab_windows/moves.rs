@@ -91,31 +91,19 @@ impl Workspace {
         let (tabs, _) = self.window_tabs(source);
         let tab = tabs.iter().find(|t| t.id == drag.tab())?;
         let (incoming, remainder) = match drag {
-            Dragged::Tab(_) => (
-                Tab {
-                    id: tab.id,
-                    title: tab.title.clone(),
-                    layout: tab.layout.clone(),
-                    focused: tab.focused,
-                    pinned: tab.pinned,
-                },
-                None,
-            ),
+            Dragged::Tab(_) => (tab.clone(), None),
             Dragged::Pane { pane, .. } => {
                 if !tab.layout.is_split() || !tab.layout.contains(pane) {
                     return None;
                 }
                 let remaining = tab.layout.clone().remove(pane)?;
                 (
-                    Tab {
-                        id: self.next_id,
-                        title: self
-                            .pane_display_name(pane)
+                    Tab::single(
+                        self.next_id,
+                        pane,
+                        self.pane_display_name(pane)
                             .unwrap_or_else(|| tab.title.clone()),
-                        layout: PaneNode::Leaf(pane),
-                        focused: pane,
-                        pinned: false,
-                    },
+                    ),
                     Some(remaining),
                 )
             }
@@ -138,7 +126,7 @@ impl Workspace {
                 if !target.layout.contains(pane)
                     || plan.incoming.layout.contains(pane)
                     || target_host.ui.compact
-                    || target_host.zoomed.is_some()
+                    || target.zoomed
                     || target_host.immersive
                 {
                     return None;
@@ -221,11 +209,7 @@ impl MovePlan {
         if let Some(layout) = &self.remainder {
             if let Some(tab) = tabs.iter_mut().find(|t| t.id == source) {
                 tab.layout = layout.clone();
-                if !layout.contains(tab.focused)
-                    && let Some(first) = layout.pane_ids().next()
-                {
-                    tab.focused = first;
-                }
+                tab.reconcile_after_removal();
             }
         } else {
             take_tab(tabs, active, source);

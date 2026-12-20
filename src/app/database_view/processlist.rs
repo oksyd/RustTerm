@@ -53,7 +53,7 @@ impl MonitorState {
                     if matches!(event, InputEvent::Changed)
                         && let Some(monitor) = &mut this.monitor
                     {
-                        monitor.filter(cx);
+                        monitor.filter_changed(cx);
                         cx.notify();
                     }
                 })
@@ -104,6 +104,26 @@ impl MonitorState {
         self.refresh_secs = draft.refresh_secs;
         self.sort = draft.sort;
     }
+    fn filtered(&self, cx: &App) -> bool {
+        !self.search.read(cx).value().is_empty() || !self.database.read(cx).value().is_empty()
+    }
+    fn filter_changed(&mut self, cx: &App) {
+        self.filter(cx);
+        if let Some(index) = self.selected_index() {
+            self.scroll
+                .scroll_to_item(index, gpui::ScrollStrategy::Center);
+        } else if !self.rows.is_empty() {
+            self.scroll
+                .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+        }
+    }
+    fn selected_index(&self) -> Option<usize> {
+        let id = self.selected?;
+        let processes = &self.snapshot.as_ref()?.processes;
+        self.rows
+            .iter()
+            .position(|&i| processes.get(i).is_some_and(|p| p.id == id))
+    }
     fn filter(&mut self, cx: &App) {
         self.rows = self
             .snapshot
@@ -118,26 +138,27 @@ impl MonitorState {
                 )
             })
             .unwrap_or_default();
-        if let Some(id) = self.selected
-            && !self.rows.iter().any(|&i| {
-                self.snapshot
-                    .as_ref()
-                    .and_then(|s| s.processes.get(i))
-                    .is_some_and(|p| p.id == id)
-            })
-        {
+        if self.selected_index().is_none() {
             self.selected = None;
             self.preview = None;
         }
     }
+    fn select_visible(&mut self, index: usize) {
+        let Some(process) = visible_process(self.snapshot.as_ref(), &self.rows, index) else {
+            return;
+        };
+        self.select(process.id);
+        self.scroll
+            .scroll_to_item(index, gpui::ScrollStrategy::Center);
+    }
     fn select(&mut self, id: u64) {
-        self.selected = Some(id);
+        let same_session = self.selected.replace(id) == Some(id);
         let sql = self
             .snapshot
             .as_ref()
             .and_then(|s| s.processes.iter().find(|p| p.id == id))
             .and_then(|p| p.sql.as_deref());
-        if sql == self.preview.as_ref().map(|v| v.sql.as_str()) {
+        if same_session && sql == self.preview.as_ref().map(|v| v.sql.as_str()) {
             return;
         }
         self.preview = sql.map(|sql| {
@@ -303,6 +324,20 @@ impl DatabaseView {
         }));
         cx.notify();
     }
+    fn clear_session_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interactive() || self.input_composing(cx) {
+            return;
+        }
+        let Some(monitor) = &mut self.monitor else {
+            return;
+        };
+        for input in [&monitor.search, &monitor.database] {
+            input.update(cx, |input, cx| input.set_value("", cx));
+        }
+        monitor.filter_changed(cx);
+        monitor.search.read(cx).focus(window);
+        cx.notify();
+    }
     pub(super) fn monitor_key(
         &mut self,
         event: &KeyDownEvent,
@@ -322,7 +357,22 @@ impl DatabaseView {
             return true;
         }
         if modifiers.control && !modifiers.alt && !modifiers.platform && key == "f" {
-            monitor.search.read(cx).focus(window);
+            monitor.search.update(cx, |input, cx| {
+                input.focus(window);
+                input.select_all(cx);
+            });
+            return true;
+        }
+        if key == "escape"
+            && [&monitor.search, &monitor.database]
+                .iter()
+                .any(|input| input.read(cx).focus_handle().is_focused(window))
+        {
+            if monitor.filtered(cx) {
+                self.clear_session_filters(window, cx);
+            } else {
+                self.focus.focus(window);
+            }
             return true;
         }
         if !self.focus.is_focused(window) {
@@ -346,29 +396,12 @@ impl DatabaseView {
             && matches!(key, "up" | "down")
             && !monitor.rows.is_empty()
         {
-            let Some(snapshot) = &monitor.snapshot else {
-                return false;
-            };
-            let processes = &snapshot.processes;
-            let current = monitor.selected.and_then(|id| {
-                monitor
-                    .rows
-                    .iter()
-                    .position(|&i| processes.get(i).is_some_and(|p| p.id == id))
-            });
-            let next = match (current, key) {
+            let next = match (monitor.selected_index(), key) {
                 (Some(i), "up") => i.saturating_sub(1),
                 (Some(i), _) => (i + 1).min(monitor.rows.len() - 1),
                 _ => 0,
             };
-            let Some(process) = visible_process(Some(snapshot), &monitor.rows, next) else {
-                return false;
-            };
-            let id = process.id;
-            monitor.select(id);
-            monitor
-                .scroll
-                .scroll_to_item(next, gpui::ScrollStrategy::Center);
+            monitor.select_visible(next);
             cx.notify();
             return true;
         }
@@ -443,6 +476,136 @@ fn filtered_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{px, size};
+
+    fn session_pane(
+        app: &mut gpui::TestAppContext,
+    ) -> (Entity<DatabaseView>, &mut gpui::VisualTestContext) {
+        let (view, cx) = super::super::tests::database_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.config = DatabaseConfig::Mysql(rustterm::config::SqlConfig::mysql());
+            let mut monitor = MonitorState::new(cx);
+            monitor.snapshot = Some(Snapshot {
+                processes: vec![
+                    process(55, 91, "Query", Some("orders")),
+                    process(78, 15, "Query", Some("billing")),
+                    process(89, 6, "Sleep", None),
+                ],
+                visibility: rustterm::database::processlist::Visibility::Own,
+                truncated: false,
+                elapsed: Duration::ZERO,
+            });
+            monitor.updated = Some("12:34:56".into());
+            monitor.filter(cx);
+            monitor.select(55);
+            view.monitor = Some(monitor);
+            view.page = WorkspacePage::Sessions;
+            view.focus.focus(window);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn narrow_sessions_keep_refresh_filters_selection_and_sql_controls_in_view(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = session_pane(app);
+        for (width, height) in [(360., 350.), (480., 360.), (600., 390.), (960., 540.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            view.update_in(cx, |view, _, cx| view.set_layout_size((width, height), cx));
+            cx.run_until_parked();
+            let mut bounds = |id| cx.debug_bounds(id).expect(id);
+            let refresh = bounds("sessions-refresh");
+            for id in [
+                "session-interval-0",
+                "session-interval-2",
+                "session-interval-5",
+                "session-interval-10",
+            ] {
+                assert!(
+                    (bounds(id).center().y - refresh.center().y).abs() < px(2.),
+                    "{id} wrapped at {width}"
+                );
+            }
+            for id in [
+                "sessions-search",
+                "sessions-database",
+                "sessions-hide-sleep",
+                "session-column-7",
+                "copy-session-sql",
+                "close-session-sql",
+            ] {
+                let rect = bounds(id);
+                assert!(
+                    rect.left() >= px(0.)
+                        && rect.right() <= px(width)
+                        && rect.bottom() <= px(height),
+                    "{id} at {width}: {rect:?}"
+                );
+            }
+            let row = bounds("session-row-0");
+            let copy = bounds("copy-session-sql");
+            assert!(
+                row.bottom() <= copy.top(),
+                "selected process covered at {width}: row={row:?}, copy={copy:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn escape_in_the_filter_clears_it_without_dismissing_the_selected_query(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = session_pane(app);
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("55");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.monitor.as_ref().unwrap().rows, [0]);
+        });
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |view, cx| {
+            let monitor = view.monitor.as_ref().unwrap();
+            assert!(!monitor.filtered(cx));
+            assert_eq!(monitor.rows, [0, 1]);
+            assert_eq!(monitor.selected, Some(55));
+            assert!(monitor.preview.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn clearing_session_filters_restores_the_snapshot_and_preserves_sleep_visibility(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = session_pane(app);
+        cx.simulate_resize(size(px(360.), px(350.)));
+        view.update_in(cx, |view, _, cx| {
+            view.set_layout_size((360., 350.), cx);
+            let monitor = view.monitor.as_mut().unwrap();
+            monitor
+                .search
+                .update(cx, |input, cx| input.set_value("absent", cx));
+            monitor
+                .database
+                .update(cx, |input, cx| input.set_value("unknown", cx));
+            monitor.filter(cx);
+            assert!(monitor.rows.is_empty());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let clear = cx.debug_bounds("sessions-clear").expect("clear filters");
+        cx.simulate_click(clear.center(), Default::default());
+        view.read_with(cx, |view, cx| {
+            let monitor = view.monitor.as_ref().unwrap();
+            assert!(monitor.search.read(cx).value().is_empty());
+            assert!(monitor.database.read(cx).value().is_empty());
+            assert_eq!(monitor.rows, [0, 1]);
+            assert!(monitor.hide_sleep && !monitor.busy);
+            assert!(monitor.selected.is_none() && monitor.preview.is_none());
+        });
+    }
+
     #[test]
     fn expired_process_rows_do_not_access_a_replaced_snapshot() {
         let snapshot = Snapshot {

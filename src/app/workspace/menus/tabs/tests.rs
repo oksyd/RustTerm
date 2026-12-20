@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::layout::{Axis, PaneNode};
+use crate::app::layout::Axis;
 
 #[cfg(target_os = "linux")]
 #[gpui::test]
@@ -40,13 +40,7 @@ fn duplicating_or_splitting_a_tab_never_opens_an_edited_destination(
 }
 
 fn tab(id: usize, pane: usize) -> Tab {
-    Tab {
-        id,
-        title: "same name".into(),
-        pinned: false,
-        layout: PaneNode::Leaf(pane),
-        focused: pane,
-    }
+    Tab::single(id, pane, "same name".into())
 }
 
 #[test]

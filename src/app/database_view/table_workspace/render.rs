@@ -11,74 +11,17 @@ impl DatabaseView {
         let Some(table) = self.table_workspace() else {
             return div().into_any_element();
         };
-        let edit_blocker = self.table_edit_blocker().or(table
-            .editing()
-            .then_some(i18n_key::DATABASE_STAGE_OR_CANCEL_THE_CURRENT_CELL_EDIT_FIRST));
-        let no_changes = table
-            .changes
-            .is_empty()
-            .then_some(i18n_key::DATABASE_NO_PENDING_CHANGES);
-        let table_name = format!("{} / {}", table.info.schema, table.info.name);
-        let toolbar = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
+        let toolbar = ui::dock_toolbar()
+            .px_2()
+            .h(px(36.))
             .border_b_1()
             .border_color(rgb(ui::colors().border))
             .child(
                 div()
-                    .px_3()
-                    .h(px(36.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        ui::icon(if super::super::dialect::is_view(&table.info) {
-                            Icon::View
-                        } else {
-                            Icon::Table
-                        })
-                        .text_color(rgb(self.engine_color())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .id("table-name")
-                            .tooltip(ui::hint(table_name.clone()))
-                            .child(table_name),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(ui::colors().muted))
-                            .child(table.info.kind.clone()),
-                    )
-                    .child(
-                        ui::icon_button_with_reason(
-                            "refresh-table",
-                            Icon::Refresh,
-                            i18n_key::DATABASE_REFRESH_TABLE,
-                            self.table_reload_blocker(table),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_active_table(cx))),
-                    )
-                    .when(self.busy.is_some(), |d| {
-                        d.child(
-                            ui::icon_button(
-                                "cancel-table-query",
-                                Icon::Stop,
-                                i18n_key::DATABASE_CANCEL_QUERY,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx))),
-                        )
-                    }),
-            )
-            .child(
-                div()
                     .id("table-section-tabs")
-                    .h(px(34.))
+                    .h_full()
+                    .min_w_0()
+                    .flex_1()
                     .flex()
                     .overflow_x_scroll()
                     .map(ui::preserve_scroll_axes)
@@ -90,7 +33,7 @@ impl DatabaseView {
                                 div()
                                     .id(("table-section", index))
                                     .h_full()
-                                    .px_3()
+                                    .px_2()
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
@@ -115,6 +58,15 @@ impl DatabaseView {
                             }),
                     )
                     .map(|d| ui::scrollable(d, None)),
+            )
+            .child(
+                ui::icon_button_with_reason(
+                    "refresh-table",
+                    Icon::Refresh,
+                    i18n_key::DATABASE_REFRESH_TABLE,
+                    self.table_refresh_blocker(table),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_active_table(cx))),
             );
         let mut body = div()
             .relative()
@@ -123,114 +75,68 @@ impl DatabaseView {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(toolbar)
-            .when(self.supports_transactions(), |d| {
-                d.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .child(self.render_transaction(cx)),
-                )
-            });
-        if table.section == TableAction::Data {
-            body = body.child(self.render_table_filter(cx));
-            let selected = self.documents[self.active_document].selected_cell;
-            let deleted = selected.is_some_and(|(row, _)| {
-                matches!(table.changes.get(&row), Some(RowChange::Delete { .. }))
-            });
-            if table
-                .schema
-                .as_ref()
-                .is_some_and(|schema| schema.editable())
-            {
-                body = body.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(
+            .child(toolbar);
+        if let Some(warning) = table.snapshot_warning()
+            && self.running_document != Some(self.documents[self.active_document].id)
+        {
+            body = body.child(
+                div()
+                    .id("table-snapshot-warning")
+                    .debug_selector(|| "table-snapshot-warning".into())
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(rgb(ui::colors().warning))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(tr(warning)),
+                    )
+                    .when(table.archived_draft(), |bar| {
+                        bar.child(
                             super::super::render::action(
-                                "table-add-row",
-                                i18n_key::DATABASE_ADD_ROW,
-                                edit_blocker,
+                                "table-compare-current",
+                                i18n_key::DATABASE_VIEW_CURRENT_DATA,
+                                self.request_blocker(),
                                 ButtonStyle::Neutral,
                             )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.add_table_row(window, cx)),
-                            ),
-                        )
-                        .child(
-                            super::super::render::action(
-                                "table-delete-row",
-                                if deleted {
-                                    i18n_key::DATABASE_RESTORE_ROW
-                                } else {
-                                    i18n_key::DATABASE_DELETE_ROW
+                            .debug_selector(|| "table-compare-current".into())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    if this.available() && !this.input_composing(cx) {
+                                        this.selected_table =
+                                            this.table_workspace().map(|table| table.info.clone());
+                                        this.table_action(TableAction::Data, cx);
+                                        this.focus.focus(window);
+                                    }
                                 },
-                                edit_blocker.or(selected
-                                    .is_none()
-                                    .then_some(i18n_key::DATABASE_SELECT_ROW_FIRST)),
-                                ButtonStyle::Neutral,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.delete_table_row(cx))),
+                            )),
                         )
-                        .child(div().flex_1())
-                        .when(!table.changes.is_empty(), |bar| {
-                            bar.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(ui::colors().warning))
-                                    .child(rustterm::trf!(
-                                        i18n_key::DATABASE_PENDING_ROW_COUNT,
-                                        count = table.changes.len()
-                                    )),
-                            )
-                        })
-                        .child(
-                            super::super::render::action(
-                                "table-discard",
-                                i18n_key::COMMON_DISCARD,
-                                self.request_blocker().or(no_changes),
-                                ButtonStyle::Neutral,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.discard_table_changes(cx))),
-                        )
-                        .child(
-                            super::super::render::action(
-                                "table-review",
-                                i18n_key::DATABASE_REVIEW_CHANGES,
-                                edit_blocker.or(no_changes),
-                                ButtonStyle::Primary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.review_table_changes(cx))),
-                        ),
-                );
-            }
-            let reason = if matches!(&self.config, DatabaseConfig::Sqlite(config) if config.read_only)
-            {
-                Some(i18n_key::COMMON_READ_ONLY_BADGE)
-            } else {
-                table
-                    .schema
-                    .as_ref()
-                    .and_then(|schema| schema.read_only_reason)
-            };
-            if let Some(reason) = reason {
-                body = body.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_size(px(11.))
-                        .text_color(rgb(ui::colors().muted))
-                        .child(tr(reason)),
-                );
+                    }),
+            );
+        }
+        if table.section == TableAction::Data && !table.review {
+            body = body.child(self.data_actions(table, cx));
+            if table.archived_draft() {
+                if let Some(edit) = table.edit.as_ref().filter(|edit| edit.expanded) {
+                    body = body.child(
+                        div()
+                            .id("table-draft-cell")
+                            .max_h(px(128.))
+                            .overflow_y_scroll()
+                            .map(ui::preserve_scroll_axes)
+                            .child(edit.input.clone())
+                            .map(|content| ui::scrollable(content, None)),
+                    );
+                }
+            } else if table.filter_open {
+                body = body.child(self.render_table_filter(table, cx));
             }
         }
         if table.review {
@@ -243,7 +149,8 @@ impl DatabaseView {
             });
             if table.section == TableAction::Data {
                 body = body.child(self.render_table_pagination(cx));
-                if table.edit.as_ref().is_some_and(|edit| edit.expanded) {
+                if !table.archived_draft() && table.edit.as_ref().is_some_and(|edit| edit.expanded)
+                {
                     body = body.child(
                         div()
                             .absolute()
@@ -267,212 +174,163 @@ impl DatabaseView {
                 }
             }
         }
-        body.children(self.render_filter_picker(cx))
-            .into_any_element()
+        body.into_any_element()
     }
 
-    fn table_reload_blocker(&self, table: &TableWorkspace) -> Option<&'static str> {
-        self.request_blocker().or(table
-            .has_local_edit()
-            .then_some(i18n_key::DATABASE_SUBMIT_OR_DISCARD_PENDING_CHANGES_BEFORE_RELOADING_DATA))
-    }
-
-    fn render_table_filter(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(table) = self.table_workspace() else {
-            return div().into_any_element();
-        };
-        let unavailable = self.table_reload_blocker(table).or(table
-            .schema
-            .is_none()
-            .then_some(i18n_key::DATABASE_LOADING_TABLE_DATA));
-        let enabled = unavailable.is_none();
-        let column = table
-            .schema
-            .as_ref()
-            .and_then(|schema| schema.columns.get(table.filter_column))
-            .map(|column| column.name.clone())
-            .unwrap_or_else(|| tr(i18n_key::DATABASE_COLUMN).into());
-        div()
-            .px_2()
-            .py_1()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .id("filter-column")
-                    .w(px(142.))
-                    .h(px(30.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .rounded_sm()
-                    .bg(rgb(ui::colors().hover))
-                    .when(enabled, |field| {
-                        field
-                            .cursor_pointer()
-                            .tab_index(0)
-                            .tooltip(ui::hint(column.clone()))
-                    })
-                    .when_some(unavailable, |field, reason| {
-                        field.opacity(0.4).tooltip(ui::hint(tr(reason)))
-                    })
-                    .child(div().min_w_0().truncate().child(column))
-                    .child(ui::icon(Icon::ChevronDown))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if enabled && this.available() {
-                            let Some(table) = this.table_workspace_mut() else {
-                                return;
-                            };
-                            table.picker = if table.picker == Some(Picker::Column) {
-                                None
-                            } else {
-                                Some(Picker::Column)
-                            };
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                div()
-                    .id("filter-operator")
-                    .w(px(106.))
-                    .h(px(30.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .rounded_sm()
-                    .bg(rgb(ui::colors().hover))
-                    .when(enabled, |field| field.cursor_pointer().tab_index(0))
-                    .when_some(unavailable, |field, reason| {
-                        field.opacity(0.4).tooltip(ui::hint(tr(reason)))
-                    })
-                    .child(tr(table.filter_operator.label()))
-                    .child(ui::icon(Icon::ChevronDown))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if enabled && this.available() {
-                            let Some(table) = this.table_workspace_mut() else {
-                                return;
-                            };
-                            table.picker = if table.picker == Some(Picker::Operator) {
-                                None
-                            } else {
-                                Some(Picker::Operator)
-                            };
-                            cx.notify();
-                        }
-                    })),
-            )
-            .when(table.filter_operator.needs_value(), |row| {
-                row.child(
+    fn data_actions(&self, table: &TableWorkspace, cx: &Context<Self>) -> gpui::Div {
+        if table.archived_draft() {
+            return ui::dock_toolbar()
+                .h(px(36.))
+                .px_2()
+                .child(
+                    ui::icon_button("table-discard", Icon::Close, i18n_key::COMMON_DISCARD)
+                        .debug_selector(|| "table-discard".into())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.discard_active_changes(window, cx)
+                        })),
+                )
+                .child(
                     div()
                         .flex_1()
-                        .min_w(px(100.))
-                        .child(table.filter_input.clone()),
+                        .min_w_0()
+                        .truncate()
+                        .when(!table.changes.is_empty(), |d| {
+                            d.child(rustterm::trf!(
+                                i18n_key::DATABASE_PENDING_ROW_COUNT,
+                                count = table.changes.len()
+                            ))
+                        }),
                 )
-            })
-            .child(
-                super::super::render::action(
-                    "apply-server-filter",
-                    i18n_key::DATABASE_APPLY_FILTER,
-                    unavailable,
-                    ButtonStyle::Neutral,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.apply_table_filter(cx))),
+                .child(self.result_tools(cx));
+        }
+        let selected = self.documents[self.active_document].selected_cell;
+        let deleted = selected.is_some_and(|(row, _)| {
+            matches!(table.changes.get(&row), Some(PendingRow::Delete { .. }))
+        });
+        let editing = table
+            .editing()
+            .then_some(i18n_key::DATABASE_STAGE_OR_CANCEL_THE_CURRENT_CELL_EDIT_FIRST);
+        let blocked = self.table_edit_blocker().or(editing);
+        let compact = self.document_width() < 650.;
+        let filter = table.request.filter.is_some();
+        let mut bar = ui::dock_toolbar().h(px(36.)).px_2().gap(px(3.)).child(
+            ui::choice_button(
+                "table-toggle-filter",
+                i18n_key::DATABASE_SERVER_FILTER,
+                table.filter_open || filter,
+                true,
             )
-            .child(
-                ui::icon_button_with_reason(
-                    "clear-server-filter",
-                    Icon::Close,
-                    i18n_key::WORKSPACE_CLEAR_FILTER,
-                    unavailable.or(table
-                        .request
-                        .filter
-                        .is_none()
-                        .then_some(i18n_key::DATABASE_NO_ACTIVE_FILTER)),
+            .debug_selector(|| "table-toggle-filter".into())
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !this.interactive() || this.input_composing(cx) {
+                    return;
+                }
+                if let Some(table) = this.table_workspace_mut() {
+                    table.filter_open = !table.filter_open;
+                    table.picker = None;
+                    if table.filter_open && table.filter_operator.needs_value() {
+                        table.filter_input.read(cx).focus(window);
+                    } else {
+                        this.focus.focus(window);
+                    }
+                    cx.notify();
+                }
+            })),
+        );
+        if table.schema.as_ref().is_some_and(|s| s.editable())
+            && !matches!(&self.config, DatabaseConfig::Sqlite(c) if c.read_only)
+        {
+            bar = bar
+                .child(
+                    ui::icon_button_with_reason(
+                        "table-add-row",
+                        Icon::Plus,
+                        i18n_key::DATABASE_ADD_ROW,
+                        blocked,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.add_table_row(window, cx))),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.clear_table_filter(cx))),
-            )
-            .into_any_element()
+                .child(
+                    ui::icon_button_with_reason(
+                        "table-delete-row",
+                        if deleted { Icon::Restore } else { Icon::Trash },
+                        if deleted {
+                            i18n_key::DATABASE_RESTORE_ROW
+                        } else {
+                            i18n_key::DATABASE_DELETE_ROW
+                        },
+                        blocked.or(selected
+                            .is_none()
+                            .then_some(i18n_key::DATABASE_SELECT_ROW_FIRST)),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.delete_table_row(cx))),
+                );
+        } else if let Some(reason) = table.schema.as_ref().and_then(|s| s.read_only_reason) {
+            bar = bar.child(
+                div()
+                    .id("table-readonly")
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(ui::colors().muted))
+                    .tooltip(ui::hint(tr(reason)))
+                    .child(tr(i18n_key::COMMON_READ_ONLY_BADGE)),
+            );
+        }
+        if !table.changes.is_empty() {
+            let count = rustterm::trf!(
+                i18n_key::DATABASE_PENDING_ROW_COUNT,
+                count = table.changes.len()
+            );
+            bar = bar
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(ui::colors().warning))
+                        .child(count),
+                )
+                .child(
+                    ui::icon_button_with_reason(
+                        "table-discard",
+                        Icon::Close,
+                        i18n_key::COMMON_DISCARD,
+                        self.request_blocker().or(editing),
+                    )
+                    .debug_selector(|| "table-discard".into())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.discard_active_changes(window, cx)),
+                    ),
+                )
+                .child(
+                    super::super::render::action(
+                        "table-review",
+                        i18n_key::DATABASE_REVIEW_CHANGES,
+                        blocked,
+                        ButtonStyle::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.review_table_changes(cx))),
+                );
+        } else {
+            bar = bar.child(div().flex_1());
+        }
+        if table.page.is_some() && (table.changes.is_empty() || !compact) {
+            bar = bar.child(self.result_tools(cx));
+        }
+        bar
     }
 
-    fn render_filter_picker(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let table = self.table_workspace()?;
-        let picker = table.picker?;
-        let choices: Vec<String> = match picker {
-            Picker::Column => table
-                .schema
-                .as_ref()?
-                .columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect(),
-            Picker::Operator => FilterOperator::ALL
-                .iter()
-                .map(|operator| operator.label().into())
-                .collect(),
-        };
-        Some(
-            div()
-                .id("table-filter-picker")
-                .absolute()
-                .top(px(if self.supports_transactions() {
-                    144.
-                } else {
-                    106.
-                }))
-                .left(px(if picker == Picker::Column { 8. } else { 154. }))
-                .w(px(240.))
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .map(ui::preserve_scroll_axes)
-                .bg(rgb(ui::colors().raised))
-                .border_1()
-                .border_color(rgb(ui::colors().border))
-                .when(self.window_state.rendering(cx).shadows(), |panel| {
-                    panel.shadow_md()
-                })
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    if let Some(table) = this.documents[this.active_document].table.as_mut() {
-                        table.picker = None;
-                        cx.notify();
-                    }
-                }))
-                .children(choices.into_iter().enumerate().map(|(index, label)| {
-                    div()
-                        .id(("table-filter-choice", index))
-                        .px_2()
-                        .py_1()
-                        .cursor_pointer()
-                        .tab_index(0)
-                        .hover(|style| style.bg(rgb(ui::colors().hover)))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.available() {
-                                return;
-                            }
-                            let Some(table) = this.table_workspace_mut() else {
-                                return;
-                            };
-                            match picker {
-                                Picker::Column => table.filter_column = index,
-                                Picker::Operator => {
-                                    table.filter_operator = FilterOperator::ALL[index]
-                                }
-                            }
-                            table.picker = None;
-                            cx.notify();
-                        }))
-                }))
-                .map(|content| ui::scrollable(content, None))
-                .into_any_element(),
-        )
+    fn table_refresh_blocker(&self, table: &TableWorkspace) -> Option<&'static str> {
+        self.request_blocker().or(table.has_local_edit().then_some(
+            table.snapshot_warning().unwrap_or(
+                i18n_key::DATABASE_SUBMIT_OR_DISCARD_PENDING_CHANGES_BEFORE_RELOADING_DATA,
+            ),
+        ))
+    }
+
+    pub(super) fn table_reload_blocker(&self, table: &TableWorkspace) -> Option<&'static str> {
+        self.table_refresh_blocker(table)
+            .or(table.snapshot_warning())
     }
 
     fn render_table_pagination(&self, cx: &Context<Self>) -> AnyElement {
@@ -483,6 +341,7 @@ impl DatabaseView {
         let offset = table.page.as_ref().map_or(0, |page| page.offset);
         let count = table.page.as_ref().map_or(0, |page| page.result.rows.len());
         div()
+            .debug_selector(|| "table-pagination".into())
             .px_2()
             .py_1()
             .flex_shrink_0()
@@ -519,13 +378,24 @@ impl DatabaseView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.table_page_step(true, cx))),
             )
-            .child(div().flex_1())
             .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(ui::colors().muted))
-                    .child(tr(i18n_key::DATABASE_ROWS_PER_PAGE)),
+                if let (Some(result), Some(output)) = (
+                    self.current_result(),
+                    self.documents[self.active_document].output.as_ref(),
+                ) {
+                    self.result_status(result, output, cx)
+                } else {
+                    div().flex_1()
+                },
             )
+            .when(self.document_width() >= 570., |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(ui::colors().muted))
+                        .child(tr(i18n_key::DATABASE_ROWS_PER_PAGE)),
+                )
+            })
             .child(
                 div()
                     .w(px(64.))
@@ -563,7 +433,10 @@ impl DatabaseView {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let table = self.table_workspace()?;
-        let edit = table.edit.as_ref().filter(|edit| !edit.expanded)?;
+        let edit = table
+            .edit
+            .as_ref()
+            .filter(|edit| !edit.expanded && !table.archived_draft())?;
         let column = &table.schema.as_ref()?.columns[edit.column];
         Some(
             div()
@@ -576,7 +449,10 @@ impl DatabaseView {
                         (
                             CellMode::Default,
                             "DEFAULT",
-                            matches!(table.changes.get(&edit.row), Some(RowChange::Insert { .. })),
+                            matches!(
+                                table.changes.get(&edit.row),
+                                Some(PendingRow::Insert { .. })
+                            ),
                         ),
                     ]
                     .into_iter()
@@ -656,7 +532,7 @@ impl DatabaseView {
                             *mode != CellMode::Default
                                 || matches!(
                                     table.changes.get(&edit.row),
-                                    Some(RowChange::Insert { .. })
+                                    Some(PendingRow::Insert { .. })
                                 )
                         })
                         .enumerate()
@@ -752,9 +628,9 @@ impl DatabaseView {
         let mut rows = Vec::new();
         for (row, change) in &table.changes {
             let label = match change {
-                RowChange::Insert { .. } => i18n_key::DATABASE_INSERT_ROW,
-                RowChange::Update { .. } => i18n_key::DATABASE_UPDATE_ROW,
-                RowChange::Delete { .. } => i18n_key::DATABASE_DELETE_ROW,
+                PendingRow::Insert { .. } => i18n_key::DATABASE_INSERT_ROW,
+                PendingRow::Update { .. } => i18n_key::DATABASE_UPDATE_ROW,
+                PendingRow::Delete { .. } => i18n_key::DATABASE_DELETE_ROW,
             };
             let mut item = div()
                 .py_2()
@@ -766,10 +642,10 @@ impl DatabaseView {
                     row + 1
                 )));
             match change {
-                RowChange::Insert { values } | RowChange::Update { values, .. } => {
+                PendingRow::Insert { values } | PendingRow::Update { values, .. } => {
                     for (column, value) in values {
                         let before = match change {
-                            RowChange::Update { original, .. } => super::super::render::preview(
+                            PendingRow::Update { original, .. } => super::super::render::preview(
                                 schema.display_cell(&original[*column]).as_deref(),
                                 200,
                             ),
@@ -793,7 +669,7 @@ impl DatabaseView {
                         );
                     }
                 }
-                RowChange::Delete { original } => {
+                PendingRow::Delete { original, .. } => {
                     for column in schema.primary_key() {
                         item = item.child(div().text_size(px(12.)).child(format!(
                             "{} = {}",

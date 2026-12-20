@@ -21,7 +21,7 @@ impl super::window_ui::DialogState {
             Some(Modal::Auth {
                 auto_connect: true, ..
             }) => Vec::new(),
-            Some(Modal::Profile(form)) => form.read(cx).inputs(cx),
+            Some(Modal::Profile { form, .. }) => form.read(cx).inputs(cx),
             Some(Modal::Settings(form)) => form.read(cx).inputs(cx),
             Some(Modal::Group { fields, .. }) => fields.inputs(),
             Some(Modal::SessionAlias { input, .. }) => vec![input.clone()],
@@ -219,7 +219,7 @@ impl Workspace {
 
     pub(super) fn modal_dirty(&self, cx: &App) -> bool {
         match &self.primary.ui.dialog.modal {
-            Some(Modal::Profile(form)) => form.read(cx).is_dirty(cx),
+            Some(Modal::Profile { form, .. }) => form.read(cx).is_dirty(cx),
             Some(Modal::Settings(form)) => {
                 form.read(cx).is_dirty(cx) || form.read(cx).has_sync_edits(cx)
             }
@@ -283,7 +283,7 @@ impl Workspace {
         }
         if window.window_handle() == self.primary.state.handle && self.modal_observer.is_none() {
             self.modal_observer = match &self.ui_for(window).dialog.modal {
-                Some(Modal::Profile(form)) => {
+                Some(Modal::Profile { form, .. }) => {
                     let mut stamp = form.read(cx).change_stamp(cx);
                     Some(cx.observe(form, move |this, form, cx| {
                         let current = form.read(cx).change_stamp(cx);
@@ -309,7 +309,7 @@ impl Workspace {
         dialog.subscriptions.clear();
         let scroll = match &dialog.modal {
             Some(Modal::Settings(form)) => form.read(cx).scroll_handle(),
-            Some(Modal::Profile(form)) => form
+            Some(Modal::Profile { form, .. }) => form
                 .read(cx)
                 .scroll_handle()
                 .unwrap_or_else(|| dialog.scroll.clone()),
@@ -326,7 +326,7 @@ impl Workspace {
                             let invalid=!super::session_names::SessionNames::valid_alias(input.read(cx).value());
                             this.ui_for_mut(window).dialog.error=invalid.then(||i18n_key::WORKSPACE_ALIAS_INVALID.into());
                         }
-                        if matches!(&this.ui_for(window).dialog.modal, Some(Modal::Profile(form)) if form.read(cx).test_affected_by_edit(Some(input))) {
+                        if matches!(&this.ui_for(window).dialog.modal, Some(Modal::Profile { form, .. }) if form.read(cx).test_affected_by_edit(Some(input))) {
                             this.cancel_profile_test(cx);
                         }
                         // Manual edits revoke autofill, including typing and
@@ -382,7 +382,7 @@ impl Workspace {
             Some(Modal::SessionAlias { input, .. }) => {
                 super::session_names::SessionNames::valid_alias(input.read(cx).value())
             }
-            Some(Modal::Profile(_) | Modal::Group { .. }) => true,
+            Some(Modal::Profile { .. } | Modal::Group { .. }) => true,
             _ => false,
         }
     }
@@ -453,7 +453,7 @@ impl Workspace {
             },
         ));
         form.read(cx).focus(window, cx);
-        self.primary.ui.dialog.modal = Some(Modal::Profile(form));
+        self.primary.ui.dialog.modal = Some(Modal::Profile { form, retry: None });
         cx.notify();
     }
     pub(super) fn request_leave_modal(
@@ -563,6 +563,7 @@ impl Workspace {
         self.dismiss_window_modal(window, cx);
         self.restore_popup_focus(window, cx);
         match action {
+            LeaveAction::Retry(retry) => self.retry_after_save(retry, window, cx),
             LeaveAction::Exit => {
                 self.request_exit(window, cx);
             }
@@ -576,7 +577,7 @@ impl Workspace {
     fn edited_config(&self, cx: &App) -> anyhow::Result<AppConfig> {
         let mut config = self.config.clone();
         match &self.primary.ui.dialog.modal {
-            Some(Modal::Profile(form)) => {
+            Some(Modal::Profile { form, .. }) => {
                 let profile = form.read(cx).profile(&self.config.profiles, cx)?;
                 apply_profile(&mut config, profile);
             }
@@ -644,11 +645,8 @@ impl Workspace {
                 let value = input.read(cx).value().to_owned();
                 self.session_names.set_alias(pane, &value);
                 self.refresh_session_name(pane, cx);
-                if let Some(tab) = self.window_selection(window).0
-                    && tab.layout.contains(pane)
-                {
-                    window
-                        .set_window_title(&format!("{} — RustTerm", self.workspace_tab_title(tab)));
+                if self.window_focus(window) == pane {
+                    self.sync_session_title(window);
                 }
             }
             self.finish_leaving_modal(LeaveAction::CloseModal, window, cx);
@@ -663,6 +661,9 @@ impl Workspace {
             Some(Modal::Settings(form)) if form.read(cx).continue_sync_after_save(cx) => {
                 LeaveAction::ContinueSync
             }
+            Some(Modal::Profile { .. }) => self
+                .retry_on_save(cx)
+                .map_or(LeaveAction::CloseModal, LeaveAction::Retry),
             _ => LeaveAction::CloseModal,
         };
         self.save_modal_then(action, window, cx);
@@ -685,7 +686,7 @@ impl Workspace {
             .edited_config(cx)
             .and_then(|_| match &self.primary.ui.dialog.modal {
                 Some(Modal::Settings(form)) => Ok((form.read(cx).lock_change(cx)?, None)),
-                Some(Modal::Profile(form)) => {
+                Some(Modal::Profile { form, .. }) => {
                     let form = form.read(cx);
                     Ok((
                         None,
@@ -703,7 +704,7 @@ impl Workspace {
             Ok(change) => change,
             Err(error) => {
                 let shown = match &self.primary.ui.dialog.modal {
-                    Some(Modal::Profile(form)) => form.update(cx, |form, cx| {
+                    Some(Modal::Profile { form, .. }) => form.update(cx, |form, cx| {
                         form.reveal_validation_error(&error, window, cx)
                     }),
                     Some(Modal::Settings(form)) => form.update(cx, |form, cx| {

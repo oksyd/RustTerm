@@ -15,9 +15,13 @@ pub(super) async fn perform(
             Ok(Response::Subscription(connection.subscribe(pattern).await?))
         }
         Operation::Command(args) => Ok(Response::Value(value(connection.query(args).await?)?)),
-        Operation::Scan { cursor, pattern } => {
-            Ok(Response::Keys(connection.scan(cursor, pattern).await?))
-        }
+        Operation::Scan {
+            cursor,
+            pattern,
+            kind,
+        } => Ok(Response::Keys(
+            connection.scan(cursor, pattern, kind).await?,
+        )),
         Operation::Inspect { key, page } => {
             Ok(Response::Key(inspect(connection, &key, page).await?))
         }
@@ -25,16 +29,7 @@ pub(super) async fn perform(
 }
 
 async fn inspect(connection: &mut Connection, key: &[u8], page: PageRequest) -> Result<KeyInfo> {
-    let kind = match bytes(connection.query(command("TYPE", key)).await?)?.as_slice() {
-        b"none" => KeyType::Missing,
-        b"string" => KeyType::String,
-        b"hash" => KeyType::Hash,
-        b"list" => KeyType::List,
-        b"set" => KeyType::Set,
-        b"zset" => KeyType::ZSet,
-        b"stream" => KeyType::Stream,
-        _ => KeyType::Unsupported,
-    };
+    let kind = KeyType::from_type_reply(&bytes(connection.query(command("TYPE", key)).await?)?);
     let ttl_ms = if kind == KeyType::Missing {
         -2
     } else {

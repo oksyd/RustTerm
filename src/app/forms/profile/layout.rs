@@ -25,7 +25,7 @@ impl ProfileForm {
                 }
                 inputs
             } else {
-                self.advanced_field_inputs(&self.advanced_fields())
+                self.advanced_field_inputs(&self.advanced_fields(cx))
             };
             if let Some(editor) = &self.forward_editor {
                 inputs.extend(editor.read(cx).inputs());
@@ -99,17 +99,20 @@ impl ProfileForm {
         }
     }
 
-    pub(super) fn advanced_fields(&self) -> Vec<&'static str> {
+    pub(super) fn advanced_fields(&self, cx: &App) -> Vec<&'static str> {
         match self.kind {
             ProfileKind::Ssh => SSH_ADVANCED.to_vec(),
             ProfileKind::Sqlite => vec![key::DATABASE_QUERY_TIMEOUT_SECONDS],
             ProfileKind::Pve => vec![key::PVE_CA_FILE, key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS],
-            ProfileKind::Elasticsearch => vec![
+            ProfileKind::Elasticsearch if self.elasticsearch_uses_ca(cx) => vec![
                 key::ES_CA_FILE,
                 key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
                 key::DATABASE_QUERY_TIMEOUT_SECONDS,
             ],
-            ProfileKind::Mysql | ProfileKind::Postgres | ProfileKind::ClickHouse => vec![
+            ProfileKind::Elasticsearch
+            | ProfileKind::Mysql
+            | ProfileKind::Postgres
+            | ProfileKind::ClickHouse => vec![
                 key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
                 key::DATABASE_QUERY_TIMEOUT_SECONDS,
             ],
@@ -192,7 +195,7 @@ impl ProfileForm {
         column()
             .gap(px(16.))
             .when(tunneled, |body| body.child(self.tunnel_picker(cx)))
-            .child(self.fields.selected_rows(&self.advanced_fields()))
+            .child(self.fields.selected_rows(&self.advanced_fields(cx)))
             .into_any_element()
     }
 

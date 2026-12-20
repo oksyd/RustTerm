@@ -9,8 +9,59 @@ pub const SAVE_STRING_SCRIPT: &str = "if redis.call('GET', KEYS[1]) ~= ARGV[1] t
 /// Compare the displayed list element before replacing its index. Reject a
 /// changed value, missing index, expired key, or different key type.
 pub const SAVE_LIST_SCRIPT: &str = "if redis.call('TYPE', KEYS[1]).ok ~= 'list' then return 0 end if redis.call('LINDEX', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end redis.call('LSET', KEYS[1], ARGV[1], ARGV[3]) return 1";
+/// Compare raw bytes, including empty values. A missing entry returns false
+/// from Redis and can never match a string argument.
+pub const SAVE_HASH_SCRIPT: &str = "if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then return 0 end if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end redis.call('HSET', KEYS[1], ARGV[1], ARGV[3]) return 1";
+/// ZSCAN and ZSCORE supply the original score in Redis's own representation.
+pub const SAVE_ZSET_SCRIPT: &str = "if redis.call('TYPE', KEYS[1]).ok ~= 'zset' then return 0 end if redis.call('ZSCORE', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end redis.call('ZADD', KEYS[1], 'XX', ARGV[3], ARGV[1]) return 1";
 
-pub(super) fn validate(args: &[Vec<u8>]) -> Result<()> {
+/// A successful console command may invalidate a key, remove keys, or
+/// rename one. Arguments holding values must never invalidate other tabs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandEffect {
+    None,
+    Change(Vec<u8>),
+    Delete(std::collections::HashSet<Vec<u8>>),
+    Rename { from: Vec<u8>, to: Vec<u8> },
+}
+
+impl CommandEffect {
+    pub fn affects(&self, key: &[u8]) -> bool {
+        match self {
+            Self::None => false,
+            Self::Change(changed) => changed == key,
+            Self::Delete(removed) => removed.contains(key),
+            Self::Rename { from, to } => from == key || to == key,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    Read,
+    Write(usize),
+    Delete,
+    Rename,
+}
+
+impl Access {
+    pub(super) fn effect(self, args: &[Vec<u8>]) -> CommandEffect {
+        match (self, args) {
+            (Self::Write(index), _) => args
+                .get(index)
+                .cloned()
+                .map_or(CommandEffect::None, CommandEffect::Change),
+            (Self::Delete, [_, keys @ ..]) => CommandEffect::Delete(keys.iter().cloned().collect()),
+            (Self::Rename, [_, from, to]) if from != to => CommandEffect::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            _ => CommandEffect::None,
+        }
+    }
+}
+
+pub(super) fn validate(args: &[Vec<u8>]) -> Result<Access> {
     if args.is_empty() || args.len() > MAX_ARGUMENTS {
         return Err(RedisError::InvalidCommand);
     }
@@ -26,10 +77,15 @@ pub(super) fn validate(args: &[Vec<u8>]) -> Result<()> {
         .to_ascii_uppercase();
     if name == "EVAL" {
         if args.len() == 6 && args[1] == SAVE_STRING_SCRIPT.as_bytes() && args[2] == b"1" {
-            return Ok(());
+            return Ok(Access::Write(3));
         }
-        if args.len() == 7 && args[1] == SAVE_LIST_SCRIPT.as_bytes() && args[2] == b"1" {
-            return Ok(());
+        if args.len() == 7
+            && args[2] == b"1"
+            && [SAVE_LIST_SCRIPT, SAVE_HASH_SCRIPT, SAVE_ZSET_SCRIPT]
+                .iter()
+                .any(|script| args[1] == script.as_bytes())
+        {
+            return Ok(Access::Write(3));
         }
         if args.len() >= 6
             && args[1] == CREATE_SCRIPT.as_bytes()
@@ -38,94 +94,27 @@ pub(super) fn validate(args: &[Vec<u8>]) -> Result<()> {
                 .iter()
                 .any(|name| args[4].eq_ignore_ascii_case(name.as_bytes()))
         {
-            return Ok(());
+            return Ok(Access::Write(3));
         }
         return Err(RedisError::UnsupportedCommand);
     }
     // No transactions, subscriptions, blocking commands, arbitrary scripts,
     // server administration or connection-state changes. SELECT is actor-owned.
-    if !matches!(
-        name.as_str(),
-        "PING"
-            | "ECHO"
-            | "INFO"
-            | "TIME"
-            | "DBSIZE"
-            | "EXISTS"
-            | "TYPE"
-            | "GET"
-            | "GETRANGE"
-            | "STRLEN"
-            | "MGET"
-            | "SET"
-            | "SETNX"
-            | "SETEX"
-            | "PSETEX"
-            | "APPEND"
-            | "SETRANGE"
-            | "INCR"
-            | "INCRBY"
-            | "INCRBYFLOAT"
-            | "DECR"
-            | "DECRBY"
-            | "DEL"
-            | "UNLINK"
-            | "RENAME"
-            | "RENAMENX"
-            | "TTL"
-            | "PTTL"
-            | "EXPIRE"
-            | "PEXPIRE"
-            | "EXPIREAT"
-            | "PEXPIREAT"
-            | "PERSIST"
-            | "SCAN"
-            | "HGET"
-            | "HMGET"
-            | "HLEN"
-            | "HEXISTS"
-            | "HSTRLEN"
-            | "HSCAN"
-            | "HSET"
-            | "HSETNX"
-            | "HDEL"
-            | "HINCRBY"
-            | "HINCRBYFLOAT"
-            | "LLEN"
-            | "LINDEX"
-            | "LRANGE"
-            | "LPUSH"
-            | "RPUSH"
-            | "LSET"
-            | "LREM"
-            | "LTRIM"
-            | "LPOP"
-            | "RPOP"
-            | "SCARD"
-            | "SISMEMBER"
-            | "SSCAN"
-            | "SADD"
-            | "SREM"
-            | "ZCARD"
-            | "ZSCORE"
-            | "ZRANK"
-            | "ZREVRANK"
-            | "ZSCAN"
-            | "ZRANGE"
-            | "ZREVRANGE"
-            | "ZADD"
-            | "ZREM"
-            | "ZINCRBY"
-            | "XLEN"
-            | "XRANGE"
-            | "XREVRANGE"
-            | "XADD"
-            | "XDEL"
-            | "XTRIM"
-    ) {
-        return Err(RedisError::UnsupportedCommand);
+    match name.as_str() {
+        "PING" | "ECHO" | "INFO" | "TIME" | "DBSIZE" | "EXISTS" | "TYPE" | "GET" | "GETRANGE"
+        | "STRLEN" | "MGET" | "TTL" | "PTTL" | "SCAN" | "HGET" | "HMGET" | "HLEN" | "HEXISTS"
+        | "HSTRLEN" | "HSCAN" | "LLEN" | "LINDEX" | "LRANGE" | "SCARD" | "SISMEMBER" | "SSCAN"
+        | "ZCARD" | "ZSCORE" | "ZRANK" | "ZREVRANK" | "ZSCAN" | "ZRANGE" | "ZREVRANGE" | "XLEN"
+        | "XRANGE" | "XREVRANGE" => Ok(Access::Read),
+        "DEL" | "UNLINK" => Ok(Access::Delete),
+        "RENAME" | "RENAMENX" => Ok(Access::Rename),
+        "SET" | "SETNX" | "SETEX" | "PSETEX" | "APPEND" | "SETRANGE" | "INCR" | "INCRBY"
+        | "INCRBYFLOAT" | "DECR" | "DECRBY" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT"
+        | "PERSIST" | "HSET" | "HSETNX" | "HDEL" | "HINCRBY" | "HINCRBYFLOAT" | "LPUSH"
+        | "RPUSH" | "LSET" | "LREM" | "LTRIM" | "LPOP" | "RPOP" | "SADD" | "SREM" | "ZADD"
+        | "ZREM" | "ZINCRBY" | "XADD" | "XDEL" | "XTRIM" => Ok(Access::Write(1)),
+        _ => Err(RedisError::UnsupportedCommand),
     }
-    Ok(())
 }
 
 /// Redis CLI arguments: double quotes decode escapes (including binary `\xHH`),
@@ -251,6 +240,21 @@ pub fn display_bytes(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn console_writes_track_keys_without_including_values_or_fields() {
+        let effect = |command| {
+            let args = parse_command(command).unwrap();
+            validate(&args).unwrap().effect(&args)
+        };
+        assert_eq!(effect("mGet a b"), CommandEffect::None);
+        assert_eq!(effect("HSET a b c"), CommandEffect::Change(b"a".to_vec()));
+        assert_eq!(effect("rename a a"), CommandEffect::None);
+        let rename = effect("rename a b");
+        assert!(rename.affects(b"a") && rename.affects(b"b") && !rename.affects(b"c"));
+        let delete = effect(r#"UNLINK a "\xff""#);
+        assert!(delete.affects(b"a") && delete.affects(&[255]) && !delete.affects(b"b"));
+    }
+
+    #[test]
     fn quoted_arguments_preserve_empty_unicode_and_binary() {
         assert_eq!(
             parse_command(r#"SET 'a b' """#).unwrap(),
@@ -335,26 +339,28 @@ mod tests {
     }
 
     #[test]
-    fn list_compare_and_set_cannot_escape_its_single_key_and_fixed_script() {
-        let command = vec![
-            b"EVAL".to_vec(),
-            SAVE_LIST_SCRIPT.as_bytes().to_vec(),
-            b"1".to_vec(),
-            b"key\0binary".to_vec(),
-            b"42".to_vec(),
-            b"old\0value".to_vec(),
-            b"new\0value".to_vec(),
-        ];
-        assert!(validate(&command).is_ok());
-        assert_eq!(validate(&command[..6]), Err(RedisError::UnsupportedCommand));
-        let mut changed = command.clone();
-        changed.push(b"extra".to_vec());
-        assert_eq!(validate(&changed), Err(RedisError::UnsupportedCommand));
-        changed = command.clone();
-        changed[2] = b"2".to_vec();
-        assert_eq!(validate(&changed), Err(RedisError::UnsupportedCommand));
-        changed = command;
-        changed[1].extend_from_slice(b" return redis.call('FLUSHALL')");
-        assert_eq!(validate(&changed), Err(RedisError::UnsupportedCommand));
+    fn collection_edits_require_a_single_key_and_fixed_script() {
+        for script in [SAVE_LIST_SCRIPT, SAVE_HASH_SCRIPT, SAVE_ZSET_SCRIPT] {
+            let command = vec![
+                b"EVAL".to_vec(),
+                script.as_bytes().to_vec(),
+                b"1".to_vec(),
+                b"key\0binary".to_vec(),
+                b"42".to_vec(),
+                b"old\0value".to_vec(),
+                b"new\0value".to_vec(),
+            ];
+            assert!(validate(&command).is_ok());
+            assert_eq!(validate(&command[..6]), Err(RedisError::UnsupportedCommand));
+            let mut changed = command.clone();
+            changed.push(b"extra".to_vec());
+            assert_eq!(validate(&changed), Err(RedisError::UnsupportedCommand));
+            changed = command.clone();
+            changed[2] = b"2".to_vec();
+            assert_eq!(validate(&changed), Err(RedisError::UnsupportedCommand));
+            changed = command;
+            changed[1].extend_from_slice(b" return redis.call('FLUSHALL')");
+            assert_eq!(validate(&changed), Err(RedisError::UnsupportedCommand));
+        }
     }
 }

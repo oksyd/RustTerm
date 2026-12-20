@@ -12,6 +12,7 @@ sftp-additional-item-count =
 
 sftp-queue = Transfers
 sftp-history = History
+sftp-show-upload = Show in remote folder
 sftp-dismiss-failure = Dismiss failed transfer
 sftp-retry-failed = Retry failed transfers
 sftp-retry-overwrite =

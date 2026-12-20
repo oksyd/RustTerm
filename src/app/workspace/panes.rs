@@ -11,7 +11,7 @@ use crate::app::redis_view::{RedisLaunch, RedisView};
 use crate::app::terminal_view::TerminalView;
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Window};
-use rustterm::config::{Connection, LocalConfig, Profile, SqlEngine};
+use rustterm::config::{Connection, LocalConfig, Profile, RdpViewState, SqlEngine};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
 use rustterm::session::{LocalOptions, Session};
@@ -116,7 +116,7 @@ impl Workspace {
             self.files_subscriptions.remove(&id);
             self.command_views.remove(&id);
             self.command_subscriptions.remove(&id);
-            previous.close(cx);
+            self.close_removed_pane(id, previous, cx);
         }
     }
 
@@ -875,9 +875,7 @@ impl Workspace {
         }
         self.sync_visibility(cx);
         if !self.lock_screen.locked && window.window_handle() == self.primary.state.handle {
-            if let Some(tab) = self.primary.tabs.get(self.primary.active) {
-                window.set_window_title(&format!("{} — RustTerm", self.workspace_tab_title(tab)));
-            }
+            self.sync_session_title(window);
             if self.primary.focused() == id
                 && self.modal_in(window).is_none()
                 && !self.ui_for(window).palette.is_open()
@@ -910,7 +908,7 @@ impl Workspace {
         };
         self.notices.report(source, error.into());
         if let Some(pane) = self.panes.remove(&id) {
-            pane.close(cx);
+            self.close_removed_pane(id, pane, cx);
         }
         self.subscriptions.remove(&id);
         self.session_auth.remove(&id);
@@ -980,11 +978,11 @@ impl Workspace {
         let tabs = host_id
             .and_then(|id| self.detached.get_mut(&id))
             .map_or(&mut self.primary.tabs, |host| &mut host.tabs);
-        tabs[tab]
-            .layout
-            .split(target, id, split_id, axis, ratio)
-            .then_some(tab)
-            .ok_or(CLOSED)
+        if !tabs[tab].layout.split(target, id, split_id, axis, ratio) {
+            return Err(CLOSED);
+        }
+        tabs[tab].zoomed = false;
+        Ok(tab)
     }
 
     pub(super) fn open_hosted_tab(
@@ -995,16 +993,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let id = self.id();
-        let tab = Tab {
-            id,
-            title,
-            pinned: false,
-            layout: PaneNode::Leaf(pane),
-            focused: pane,
-        };
-        let host = self.host_mut(window);
-        host.tabs.push(tab);
-        host.zoomed = None;
+        self.host_mut(window)
+            .tabs
+            .push(Tab::single(id, pane, title));
         self.select_hosted_tab(id, window, cx);
     }
 
@@ -1037,15 +1028,10 @@ impl Workspace {
         self.pane_profiles.bind(id, profile, &self.config.profiles);
         self.refresh_session_name(id, cx);
         if let Some(index) = destination {
-            if let Some(host) = self
-                .tab_host_for_pane(id)
-                .and_then(|which| self.detached.get_mut(&which))
-            {
-                host.zoomed = None;
+            if self.tab_host_for_pane(id).is_some() {
                 self.bind_detached_pane(id, window, cx);
                 self.focus_pane(id, window, cx);
             } else {
-                self.primary.zoomed = None;
                 self.primary.tabs[index].focused = id;
                 self.set_active(index, window, cx);
             }
@@ -1116,7 +1102,10 @@ impl Workspace {
                     && let Some(tab) = tabs.get_mut(*active)
                     && tab.layout.contains(*id)
                 {
-                    tab.focused = *id;
+                    if tab.focused != *id {
+                        tab.focused = *id;
+                        self.sync_session_title(window);
+                    }
                     self.acknowledge_command(*id);
                     if let Some(prompt) = self.active_authentication(window, cx) {
                         prompt.read(cx).focus(window, cx);
@@ -1236,16 +1225,7 @@ impl Workspace {
                 }
             }
             PaneEvent::RdpViewChanged { index, view } => {
-                if let Some(profile) = self.pane_profiles.get(index)
-                    && matches!(profile.connection, Connection::Rdp(_))
-                    && self
-                        .pane_profiles
-                        .change(*index, &self.config.profiles)
-                        .is_none()
-                    && self.config.rdp_views.insert(profile.id, *view) != Some(*view)
-                {
-                    self.save(cx);
-                }
+                self.save_rdp_view(*index, *view, cx);
             }
             PaneEvent::RdpCertificateTrusted { index, fingerprint }
             | PaneEvent::PveCertificateTrusted { index, fingerprint } => {
@@ -1272,6 +1252,29 @@ impl Workspace {
             self.connect_profile(profile, Some(axis), window, cx);
         }
     }
+    fn save_rdp_view(&mut self, index: usize, view: RdpViewState, cx: &mut Context<Self>) {
+        if let Some(profile) = self.pane_profiles.get(&index)
+            && matches!(profile.connection, Connection::Rdp(_))
+            && self
+                .pane_profiles
+                .change(index, &self.config.profiles)
+                .is_none()
+            && self.config.rdp_views.insert(profile.id, view) != Some(view)
+        {
+            self.save(cx);
+        }
+    }
+
+    fn close_removed_pane(&mut self, id: usize, pane: Pane, cx: &mut Context<Self>) {
+        // A removed pane loses its event subscription before queued events run.
+        if let Pane::Rdp(desktop) = &pane
+            && let Some(view) = desktop.update(cx, |view, _| view.take_pending_view())
+        {
+            self.save_rdp_view(id, view, cx);
+        }
+        pane.close(cx);
+    }
+
     pub(super) fn delete_pane_resources(&mut self, ids: &[usize], cx: &mut Context<Self>) {
         for id in ids {
             self.notices.resolve(NoticeSource::Session(*id));
@@ -1282,7 +1285,7 @@ impl Workspace {
             self.files.remove(id);
             self.files_subscriptions.remove(id);
             if let Some(pane) = self.panes.remove(id) {
-                pane.close(cx);
+                self.close_removed_pane(*id, pane, cx);
             }
             self.subscriptions.remove(id);
             self.pane_profiles.remove(id);

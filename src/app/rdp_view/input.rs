@@ -749,6 +749,40 @@ impl RdpView {
         });
     }
 
+    fn pan_desktop(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        if self.zoom != Zoom::Actual
+            || !self.has_desktop()
+            || !self.input_enabled()
+            || self.relative.enabled
+            || self.toolbar_position.is_pressed()
+        {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.monitor_windows.is_some() {
+            return;
+        }
+        let Some(bounds) = self.bounds else {
+            return;
+        };
+        let modifiers = event.modifiers;
+        let (dx, dy) = if modifiers.control && modifiers.shift {
+            local_pan_delta(event.delta, modifiers.alt)
+        } else if matches!(self.control, control::KeyboardControl::Released)
+            && !modifiers.modified()
+        {
+            let delta = event.delta.pixel_delta(px(40.));
+            (f32::from(delta.x), f32::from(delta.y))
+        } else {
+            return;
+        };
+        let delta = (dx * self.device_scale, dy * self.device_scale);
+        if self.pan.scroll(delta, self.pan_limits(bounds)) {
+            self.pan_changed(cx);
+        }
+        cx.stop_propagation();
+    }
+
     pub(super) fn scroll(
         &mut self,
         event: &ScrollWheelEvent,
@@ -762,24 +796,10 @@ impl RdpView {
         {
             self.release_gesture.reset();
         }
-        if !self.captures_keyboard()
-            && self.zoom == Zoom::Actual
-            && event.modifiers.control
-            && event.modifiers.shift
-        {
-            // A deliberate local gesture makes every part of a large desktop
-            // reachable without stealing ordinary remote wheel events.
-            self.release_input();
-            let (dx, dy) = local_pan_delta(event.delta, event.modifiers.alt);
-            if let Some(bounds) = self.bounds {
-                self.pan.0 -= dx * self.device_scale;
-                self.pan.1 -= dy * self.device_scale;
-                self.restore_pan = None;
-                self.clamp_pan(bounds);
-                self.display_changed(cx);
-                cx.notify();
+        if !self.captures_keyboard() {
+            if window.is_window_active() {
+                self.pan_desktop(event, cx);
             }
-            cx.stop_propagation();
             return;
         }
         if !self.remote_input_enabled() {

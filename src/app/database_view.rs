@@ -3,6 +3,7 @@ mod connection;
 mod dialect;
 mod documents;
 mod explorer;
+mod grid_menu;
 mod keyboard;
 mod overview;
 mod processlist;
@@ -11,6 +12,8 @@ mod render;
 mod results;
 mod sizing;
 mod table_workspace;
+#[cfg(test)]
+mod tests;
 mod transaction;
 mod values;
 
@@ -106,29 +109,29 @@ pub struct DatabaseView {
     table_filter: Entity<TextInput>,
     databases: Vec<String>,
     database_open: bool,
-    database_scroll: gpui::UniformListScrollHandle,
+    database_picker: explorer::DatabasePicker,
     tables: Vec<TableInfo>,
-    visible_tables: Vec<usize>,
+    navigation: explorer::Navigation,
     selected_table: Option<TableInfo>,
     documents: Vec<Document>,
     active_document: usize,
     next_document_id: u64,
     running_document: Option<u64>,
     resize_drag: Option<ResizeDrag>,
+    document_scroll: gpui::ScrollHandle,
     table_scroll: gpui::UniformListScrollHandle,
     viewport_size: (f32, f32),
-    browser_open: bool,
+    sidebar: crate::app::data_workspace::Sidebar,
     browser_width: f32,
     page: WorkspacePage,
     monitor: Option<processlist::MonitorState>,
     object_rows: Vec<explorer::ObjectRow>,
     collapsed_objects: std::collections::BTreeSet<explorer::GroupKey>,
     object_menu: Option<explorer::ObjectMenu>,
+    grid_menu: Option<grid_menu::GridMenu>,
     menu_scroll: gpui::ScrollHandle,
     pane_origin: gpui::Point<gpui::Pixels>,
-    editor_height: f32,
-    results_only: bool,
-    result_search_open: bool,
+    editor_height: Option<f32>,
 }
 
 impl EventEmitter<PaneEvent> for DatabaseView {}
@@ -152,16 +155,24 @@ impl DatabaseView {
 
     fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._subscriptions = vec![
-            cx.subscribe_in(&self.database_input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.change_database(cx);
-                }
-            }),
-            cx.subscribe(&self.table_filter, |this, _, event, cx| {
-                if matches!(event, InputEvent::Changed) {
-                    this.filter_tables(cx);
-                }
-            }),
+            cx.subscribe_in(
+                &self.database_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::Changed => this.filter_databases(cx),
+                    InputEvent::Submit => this.change_database(window, cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &self.table_filter,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::Changed => this.filter_objects(true, cx),
+                    InputEvent::Submit => this.submit_filter(window, cx),
+                    _ => {}
+                },
+            ),
             cx.on_focus_in(&self.focus, window, |this, _, cx| {
                 this.unread = false;
                 cx.emit(PaneEvent::Focused(this.index));
@@ -195,7 +206,7 @@ impl DatabaseView {
             | DatabaseConfig::ClickHouse(config) => config.database.as_str(),
             DatabaseConfig::Sqlite(_) => "main",
         };
-        let database_input = make(i18n_key::DATABASE_DATABASE_NAME, database, cx);
+        let database_input = make(i18n_key::DATABASE_FIND_OR_ENTER_DATABASE, database, cx);
         let table_filter = make(i18n_key::DATABASE_FILTER_TABLES_OR_SCHEMAS, "", cx);
         let focus = cx.focus_handle();
         let ssh_route = ssh.as_ref().map(|ssh| format!("{}:{}", ssh.host, ssh.port));
@@ -238,31 +249,32 @@ impl DatabaseView {
             table_filter,
             databases: Vec::new(),
             database_open: false,
-            database_scroll: gpui::UniformListScrollHandle::default(),
+            database_picker: explorer::DatabasePicker::default(),
             tables: Vec::new(),
-            visible_tables: Vec::new(),
+            navigation: explorer::Navigation::new(cx.focus_handle()),
             selected_table: None,
             documents: vec![document],
             active_document: 0,
             next_document_id: 2,
             running_document: None,
             resize_drag: None,
+            document_scroll: gpui::ScrollHandle::default(),
             table_scroll: gpui::UniformListScrollHandle::default(),
             viewport_size: (960., 640.),
-            browser_open: true,
+            sidebar: Default::default(),
             browser_width: 240.,
             page: WorkspacePage::Overview,
             monitor,
             object_rows: Vec::new(),
             collapsed_objects: Default::default(),
             object_menu: None,
+            grid_menu: None,
             menu_scroll: gpui::ScrollHandle::new(),
             pane_origin: Default::default(),
-            editor_height: 220.,
-            results_only: false,
-            result_search_open: false,
+            editor_height: None,
         };
         this.bind_window(window, cx);
+        this.update_editor_height(cx);
         this.connect(secret, ssh, cx);
         this
     }
@@ -406,15 +418,29 @@ impl DatabaseView {
 
     pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (360., 350.);
 
+    fn browser_open(&self) -> bool {
+        self.sidebar
+            .visible(self.viewport_size.0 < BROWSER_MIN_WIDTH)
+    }
+
+    fn set_browser_open(&mut self, open: bool) {
+        self.sidebar
+            .set_open(open, self.viewport_size.0 < BROWSER_MIN_WIDTH);
+    }
+
     pub fn set_layout_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
         if self.viewport_size != size {
             self.viewport_size = size;
+            self.document_scroll.scroll_to_item(self.active_document);
             self.update_editor_height(cx);
             self.resize_drag = None;
             cx.notify();
         }
     }
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible || self.window_state.is_locked() {
+            self.grid_menu = None;
+        }
         if self.window_state.is_locked() {
             self.documents[self.active_document].value_view = None;
         }
@@ -429,6 +455,7 @@ impl DatabaseView {
                 self.unread = false;
             } else {
                 self.menu_open = false;
+                self.database_open = false;
                 self.object_menu = None;
                 self.menu_return_focus = None;
                 self.resize_drag = None;
@@ -439,7 +466,7 @@ impl DatabaseView {
         }
     }
     pub fn apply_settings(&mut self, _: &Settings, cx: &mut Context<Self>) {
-        self.rebuild_object_tree(cx);
+        self.rebuild_object_tree();
         for input in [
             &self.documents[self.active_document].sql_input,
             &self.database_input,
@@ -492,39 +519,23 @@ impl DatabaseView {
             cx.emit(PaneEvent::Reconnect(self.index));
         }
     }
-    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.interactive() {
-            return;
-        }
-        self.browser_open = true;
-        self.table_filter.read(cx).focus(window);
-        cx.notify();
-    }
     pub fn paste_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.interactive() || self.input_composing(cx) {
+        if !self.visible || !self.interactive() || self.input_composing(cx) || self.menu_visible() {
             return;
         }
         if self.page != WorkspacePage::Document {
             self.new_query(window, cx);
         }
-        self.results_only = false;
         if self.table_workspace().is_some() {
             self.paste_cell(window, cx);
             return;
         }
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.documents[self.active_document].value_view = None;
-            self.documents[self.active_document]
-                .sql_input
-                .update(cx, |input, cx| input.insert_text(&text, cx));
-            self.documents[self.active_document]
-                .sql_input
-                .read(cx)
-                .focus(window);
-            if self.viewport_size.0 < BROWSER_MIN_WIDTH {
-                self.browser_open = false;
-            }
-            self.documents[self.active_document].editor_open = true;
+        if self.query_editor_visible()
+            && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+        {
+            let input = &self.documents[self.active_document].sql_input;
+            input.update(cx, |input, cx| input.insert_text(&text, cx));
+            input.read(cx).focus(window);
             cx.notify();
         }
     }
@@ -575,13 +586,8 @@ impl DatabaseView {
         self.request_blocker().is_none()
     }
     fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.grid_menu = None;
         self.close_monitor();
-        if self.busy == Some(i18n_key::DATABASE_SUBMITTING_CHANGES)
-            && let Some(index) = self.running_document.and_then(|id| self.document_index(id))
-            && let Some(table) = &mut self.documents[index].table
-        {
-            table.mark_submission_uncertain();
-        }
         self.generation += 1;
         self.documents[self.active_document].value_view = None;
         self.resize_drag = None;
@@ -621,24 +627,6 @@ impl DatabaseView {
             .ok()
             .filter(|limit| (1..=MAX_ROWS).contains(limit))
             .ok_or(i18n_key::DATABASE_ENTER_A_RESULT_ROW_LIMIT_FROM_1_TO_10000)
-    }
-    fn filter_tables(&mut self, cx: &mut Context<Self>) {
-        let filter = self.table_filter.read(cx).value().to_lowercase();
-        self.visible_tables = self
-            .tables
-            .iter()
-            .enumerate()
-            .filter(|(_, table)| {
-                format!("{}.{}", table.schema, table.name)
-                    .to_lowercase()
-                    .contains(&filter)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        self.rebuild_object_tree(cx);
-        self.table_scroll
-            .scroll_to_item(0, gpui::ScrollStrategy::Top);
-        cx.notify();
     }
     fn refresh_browser(&mut self, cx: &mut Context<Self>) {
         if !self.available() {
@@ -691,55 +679,30 @@ impl DatabaseView {
         }));
         cx.notify();
     }
-    fn change_database(&mut self, cx: &mut Context<Self>) {
-        if !self.available() || self.input_composing(cx) {
-            return;
-        }
-        let mut config = match &self.config {
-            DatabaseConfig::Mysql(config)
-            | DatabaseConfig::Postgres(config)
-            | DatabaseConfig::ClickHouse(config) => config.clone(),
-            DatabaseConfig::Sqlite(_) => return,
-        };
-        let database = self.database_input.read(cx).value().to_owned();
-        if database == config.database {
-            self.database_open = false;
-            cx.notify();
-            return;
-        }
-        if self.documents.iter().any(|document| {
-            document
-                .table
-                .as_ref()
-                .is_some_and(table_workspace::TableWorkspace::has_local_edit)
-        }) {
-            self.error = Some(
-                i18n_key::DATABASE_SUBMIT_OR_DISCARD_TABLE_EDITS_BEFORE_SWITCHING_DATABASES.into(),
-            );
-            cx.notify();
-            return;
-        }
-        if self.client.as_ref().is_some_and(|client| {
-            client.transaction_status() != rustterm::database::TransactionStatus::Idle
-        }) {
-            self.error = Some(
-                i18n_key::DATABASE_RESOLVE_THE_ACTIVE_TRANSACTION_BEFORE_SWITCHING_DATABASES.into(),
-            );
-            cx.notify();
-            return;
-        }
-        config.database = database.clone();
-        if let Err(error) = config.validate() {
-            self.error = Some(Message::from_error(error));
-            cx.notify();
-            return;
-        }
-        self.database_open = false;
-        cx.emit(PaneEvent::DatabaseChanged {
-            index: self.index,
-            database,
-        });
+    fn document_visible(&self) -> bool {
+        self.visible
+            && self.page == WorkspacePage::Document
+            && (!self.browser_open() || self.viewport_size.0 >= BROWSER_MIN_WIDTH)
     }
+
+    fn menu_visible(&self) -> bool {
+        self.menu_open
+            || self.database_open
+            || self.object_menu.is_some()
+            || self.grid_menu.is_some()
+    }
+
+    fn document_actions_visible(&self) -> bool {
+        self.document_visible()
+            && !self.menu_visible()
+            && self.documents[self.active_document].value_view.is_none()
+    }
+
+    fn query_editor_visible(&self) -> bool {
+        let document = &self.documents[self.active_document];
+        self.document_actions_visible() && document.table.is_none() && document.editor_open
+    }
+
     fn run_sql(&mut self, cx: &mut Context<Self>) {
         self.run_sql_mode(false, cx);
     }
@@ -749,15 +712,10 @@ impl DatabaseView {
     }
 
     fn run_sql_mode(&mut self, entire_script: bool, cx: &mut Context<Self>) {
-        if self.page != WorkspacePage::Document {
+        if !self.available() || !self.query_editor_visible() || self.input_composing(cx) {
             return;
         }
-        if !self.available()
-            || self.input_composing(cx)
-            || self.documents[self.active_document].table.is_some()
-        {
-            return;
-        }
+        self.documents[self.active_document].output_editor_revision = None;
         let input = self.documents[self.active_document].sql_input.read(cx);
         let sql = if entire_script {
             Ok(input.value())
@@ -806,6 +764,7 @@ impl DatabaseView {
         };
         let document = &mut self.documents[self.active_document];
         let id = document.id;
+        let revision = document.editor_revision;
         document.error = None;
         document.value_view = None;
         self.busy = Some(i18n_key::DATABASE_RUNNING_SQL);
@@ -829,7 +788,9 @@ impl DatabaseView {
                 this.running_document = None;
                 if let Some(index) = this.document_index(id) {
                     match result {
-                        Ok(output) => this.documents[index].install_output(output, cx),
+                        Ok(output) => {
+                            this.documents[index].install_output_at_revision(output, revision, cx);
+                        }
                         Err(error) => {
                             this.documents[index].error = Some(Message::from_error(error))
                         }
@@ -930,9 +891,7 @@ impl DatabaseView {
                 })
         };
         self.documents[self.active_document].editor_open = true;
-        if self.viewport_size.0 < BROWSER_MIN_WIDTH {
-            self.browser_open = false;
-        }
+        self.sidebar.show_document();
         self.documents[self.active_document].history_index = next;
         let sql = next
             .map(|index| self.documents[self.active_document].history[index].clone())
@@ -945,6 +904,10 @@ impl DatabaseView {
         cx.notify();
     }
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grid_menu.is_some() {
+            self.grid_menu_key(event, window, cx);
+            return;
+        }
         if self.object_menu.is_some() {
             self.object_menu_key_down(event, window, cx);
             return;
@@ -956,12 +919,28 @@ impl DatabaseView {
         if !self.interactive() || self.input_composing(cx) {
             return;
         }
+        if self.database_open {
+            self.database_key(event, window, cx);
+            return;
+        }
+        if self.filter_picker_key(event, window, cx) || self.explorer_key_down(event, window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if self.page == WorkspacePage::Document
+        if self.document_visible() && key == "escape" && self.dismiss_table_overlay(window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.document_visible()
             && key == "escape"
-            && self.dismiss_table_overlay(window, cx)
+            && self.documents[self.active_document].search_open
+            && self.documents[self.active_document].value_view.is_none()
         {
+            self.toggle_result_search(window, cx);
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -992,14 +971,7 @@ impl DatabaseView {
                     && !modifiers.shift
                     && self.scroll_value(key, cx)
             };
-            // The viewer owns text/navigation keys, while pane and workspace
-            // shortcuts keep their normal behavior. Never submit its hidden editor.
-            let hidden_submit = modifiers.control
-                && !modifiers.shift
-                && !modifiers.alt
-                && !modifiers.platform
-                && key == "enter";
-            if handled || hidden_submit {
+            if handled {
                 window.prevent_default();
                 cx.stop_propagation();
                 return;
@@ -1014,13 +986,6 @@ impl DatabaseView {
                 return;
             }
         } else if modifiers.control
-            && !modifiers.shift
-            && !modifiers.alt
-            && !modifiers.platform
-            && key == "enter"
-        {
-            self.run_sql(cx);
-        } else if modifiers.control
             && !modifiers.alt
             && !modifiers.platform
             && matches!(key, "pageup" | "pagedown")
@@ -1033,7 +998,7 @@ impl DatabaseView {
             };
             self.select_document(index, window, cx);
         } else if key == "f5" {
-            if self.page == WorkspacePage::Document && self.table_workspace().is_some() {
+            if self.document_visible() && self.table_workspace().is_some() {
                 self.refresh_active_table(cx);
             } else {
                 self.refresh_browser(cx);

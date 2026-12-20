@@ -1,13 +1,49 @@
-use super::{CellMode, CellValue, RowChange};
+use super::{CellMode, CellValue};
 use rustterm::database::DatabaseError;
+use rustterm::database::table::RowChange;
 use std::collections::BTreeMap;
 
+type Assignments = Vec<(usize, CellValue)>;
+
+/// A staged deletion can be undone. Only its original identity is ever sent to SQL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PendingRow {
+    Insert {
+        values: Assignments,
+    },
+    Update {
+        original: Vec<CellValue>,
+        values: Assignments,
+    },
+    Delete {
+        original: Vec<CellValue>,
+        suspended: Assignments,
+    },
+}
+
+impl PendingRow {
+    pub(super) fn command(&self) -> RowChange {
+        match self {
+            Self::Insert { values } => RowChange::Insert {
+                values: values.clone(),
+            },
+            Self::Update { original, values } => RowChange::Update {
+                original: original.clone(),
+                values: values.clone(),
+            },
+            Self::Delete { original, .. } => RowChange::Delete {
+                original: original.clone(),
+            },
+        }
+    }
+}
+
 pub(super) fn initial_mode(
-    change: Option<&RowChange>,
+    change: Option<&PendingRow>,
     column: usize,
     value: Option<&str>,
 ) -> CellMode {
-    if matches!(change, Some(RowChange::Insert { values }) if !values.iter().any(|(index, _)| *index == column))
+    if matches!(change, Some(PendingRow::Insert { values }) if !values.iter().any(|(index, _)| *index == column))
     {
         CellMode::Default
     } else if value.is_none() {
@@ -18,12 +54,14 @@ pub(super) fn initial_mode(
 }
 
 pub(super) fn current_value<'a>(
-    change: Option<&'a RowChange>,
+    change: Option<&'a PendingRow>,
     original: Option<&'a [CellValue]>,
     column: usize,
 ) -> Option<&'a CellValue> {
     let assignments = match change {
-        Some(RowChange::Insert { values } | RowChange::Update { values, .. }) => values.as_slice(),
+        Some(PendingRow::Insert { values } | PendingRow::Update { values, .. }) => {
+            values.as_slice()
+        }
         _ => &[],
     };
     assignments
@@ -35,36 +73,36 @@ pub(super) fn current_value<'a>(
 
 /// None means omit an inserted field, while Some(Null) writes SQL NULL.
 pub(super) fn stage_value(
-    changes: &mut BTreeMap<usize, RowChange>,
+    changes: &mut BTreeMap<usize, PendingRow>,
     originals: &[Vec<CellValue>],
     row: usize,
     column: usize,
     value: Option<CellValue>,
 ) -> Result<(), DatabaseError> {
     let Some(value) = value else {
-        let Some(RowChange::Insert { values }) = changes.get_mut(&row) else {
+        let Some(PendingRow::Insert { values }) = changes.get_mut(&row) else {
             return Err(DatabaseError::InvalidTableEdit);
         };
         values.retain(|(index, _)| *index != column);
         return Ok(());
     };
-    if let Some(RowChange::Insert { values }) = changes.get_mut(&row) {
+    if let Some(PendingRow::Insert { values }) = changes.get_mut(&row) {
         values.retain(|(index, _)| *index != column);
         values.push((column, value));
         return Ok(());
     }
-    if matches!(changes.get(&row), Some(RowChange::Delete { .. })) {
+    if matches!(changes.get(&row), Some(PendingRow::Delete { .. })) {
         return Err(DatabaseError::InvalidTableEdit);
     }
     let original = originals.get(row).ok_or(DatabaseError::InvalidTableEdit)?;
     let previous = original
         .get(column)
         .ok_or(DatabaseError::InvalidTableEdit)?;
-    let change = changes.entry(row).or_insert_with(|| RowChange::Update {
+    let change = changes.entry(row).or_insert_with(|| PendingRow::Update {
         original: original.clone(),
         values: Vec::new(),
     });
-    let RowChange::Update { values, .. } = change else {
+    let PendingRow::Update { values, .. } = change else {
         return Err(DatabaseError::InvalidTableEdit);
     };
     values.retain(|(index, _)| *index != column);
@@ -80,15 +118,15 @@ pub(super) fn stage_value(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DeleteEffect {
     RemoveInserted,
-    ShowOriginal,
+    RefreshRow,
 }
 
 pub(super) fn toggle_delete(
-    changes: &mut BTreeMap<usize, RowChange>,
+    changes: &mut BTreeMap<usize, PendingRow>,
     originals: &[Vec<CellValue>],
     row: usize,
 ) -> Result<DeleteEffect, DatabaseError> {
-    if matches!(changes.get(&row), Some(RowChange::Insert { .. })) {
+    if matches!(changes.get(&row), Some(PendingRow::Insert { .. })) {
         changes.remove(&row);
         *changes = std::mem::take(changes)
             .into_iter()
@@ -97,17 +135,41 @@ pub(super) fn toggle_delete(
         return Ok(DeleteEffect::RemoveInserted);
     }
     let original = originals.get(row).ok_or(DatabaseError::InvalidTableEdit)?;
-    if matches!(changes.get(&row), Some(RowChange::Delete { .. })) {
-        changes.remove(&row);
-    } else {
-        changes.insert(
-            row,
-            RowChange::Delete {
-                original: original.clone(),
-            },
-        );
+    match changes.remove(&row) {
+        Some(PendingRow::Delete {
+            original,
+            suspended,
+        }) => {
+            if !suspended.is_empty() {
+                changes.insert(
+                    row,
+                    PendingRow::Update {
+                        original,
+                        values: suspended,
+                    },
+                );
+            }
+        }
+        Some(PendingRow::Update { original, values }) => {
+            changes.insert(
+                row,
+                PendingRow::Delete {
+                    original,
+                    suspended: values,
+                },
+            );
+        }
+        _ => {
+            changes.insert(
+                row,
+                PendingRow::Delete {
+                    original: original.clone(),
+                    suspended: Vec::new(),
+                },
+            );
+        }
     }
-    Ok(DeleteEffect::ShowOriginal)
+    Ok(DeleteEffect::RefreshRow)
 }
 
 #[cfg(test)]
@@ -148,7 +210,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             changes.get(&0),
-            Some(&RowChange::Update {
+            Some(&PendingRow::Update {
                 original: originals[0].clone(),
                 values: vec![(2, CellValue::Text(String::new()))],
             })
@@ -159,13 +221,13 @@ mod tests {
 
     #[test]
     fn inserted_default_null_and_empty_string_are_distinct() {
-        let mut changes = BTreeMap::from([(0, RowChange::Insert { values: Vec::new() })]);
+        let mut changes = BTreeMap::from([(0, PendingRow::Insert { values: Vec::new() })]);
         assert!(initial_mode(changes.get(&0), 1, None) == CellMode::Default);
         stage_value(&mut changes, &[], 0, 1, Some(CellValue::Null)).unwrap();
         assert!(initial_mode(changes.get(&0), 1, None) == CellMode::Null);
         assert_eq!(
             changes.get(&0),
-            Some(&RowChange::Insert {
+            Some(&PendingRow::Insert {
                 values: vec![(1, CellValue::Null)]
             })
         );
@@ -185,7 +247,7 @@ mod tests {
         stage_value(&mut changes, &[], 0, 1, None).unwrap();
         assert_eq!(
             changes.get(&0),
-            Some(&RowChange::Insert { values: Vec::new() })
+            Some(&PendingRow::Insert { values: Vec::new() })
         );
         assert!(initial_mode(changes.get(&0), 1, None) == CellMode::Default);
     }
@@ -207,31 +269,37 @@ mod tests {
         .unwrap();
         assert_eq!(
             toggle_delete(&mut changes, &originals, 0).unwrap(),
-            DeleteEffect::ShowOriginal
+            DeleteEffect::RefreshRow
         );
         assert_eq!(
-            changes.get(&0),
-            Some(&RowChange::Delete {
+            changes.get(&0).map(PendingRow::command),
+            Some(RowChange::Delete {
                 original: originals[0].clone()
             })
         );
         assert!(stage_value(&mut changes, &originals, 0, 1, Some(CellValue::Null)).is_err());
         assert_eq!(
             toggle_delete(&mut changes, &originals, 0).unwrap(),
-            DeleteEffect::ShowOriginal
+            DeleteEffect::RefreshRow
         );
-        assert!(changes.is_empty());
+        assert_eq!(
+            changes[&0].command(),
+            RowChange::Update {
+                original: originals[0].clone(),
+                values: vec![(0, CellValue::Integer("2".into()))],
+            }
+        );
         assert_eq!(originals[0][0], CellValue::Integer("1".into()));
     }
 
     #[test]
     fn removing_an_inserted_row_reindexes_later_drafts_without_changing_originals() {
         let originals = vec![vec![CellValue::Integer("1".into())]];
-        let pending = RowChange::Insert {
+        let pending = PendingRow::Insert {
             values: vec![(0, CellValue::Integer("3".into()))],
         };
         let mut changes = BTreeMap::from([
-            (1, RowChange::Insert { values: Vec::new() }),
+            (1, PendingRow::Insert { values: Vec::new() }),
             (2, pending.clone()),
         ]);
         assert_eq!(

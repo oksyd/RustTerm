@@ -15,7 +15,7 @@ impl Render for DatabaseView {
             self.documents[self.active_document].error.clone()
         };
         let compact = self.viewport_size.0 < BROWSER_MIN_WIDTH;
-        let browser = self.browser_open && self.page != WorkspacePage::Sessions;
+        let browser = self.browser_open() && self.page != WorkspacePage::Sessions;
         let mut body = div().flex_1().min_w_0().min_h_0().flex();
         if browser {
             body = body.child(self.render_browser(compact, cx));
@@ -156,7 +156,10 @@ impl Render for DatabaseView {
                 },
             )
             .children(self.render_menu(cx))
+            .children(self.render_database_picker(cx))
             .children(self.render_object_menu(cx))
+            .children(self.render_filter_picker(cx))
+            .children(self.render_grid_menu(cx))
             .child(
                 gpui::canvas(
                     move |bounds, _, cx| {
@@ -173,6 +176,14 @@ impl Render for DatabaseView {
 }
 
 impl DatabaseView {
+    pub(super) fn document_width(&self) -> f32 {
+        if self.browser_open() && self.viewport_size.0 >= BROWSER_MIN_WIDTH {
+            self.viewport_size.0 - self.browser_width() - 5.
+        } else {
+            self.viewport_size.0
+        }
+    }
+
     fn render_header(&self, cx: &Context<Self>) -> Div {
         let address = match &self.config {
             DatabaseConfig::Mysql(config)
@@ -197,19 +208,45 @@ impl DatabaseView {
             }
             DatabaseConfig::Sqlite(config) => config.path.display().to_string(),
         };
+        let compact = self.viewport_size.0 < 560.;
+        let title = if compact {
+            match &self.config {
+                DatabaseConfig::Sqlite(config) => config
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&address)
+                    .to_owned(),
+                _ => self.config.server().map_or_else(
+                    || address.clone(),
+                    |c| {
+                        if c.database.is_empty() {
+                            c.host.clone()
+                        } else {
+                            c.database.clone()
+                        }
+                    },
+                ),
+            }
+        } else {
+            address.clone()
+        };
         crate::app::pane::header(self.index, self.pane_close_visible)
             .min_w_0()
+            .when(compact, |d| d.px_1().gap_1())
             .child(
                 ui::icon(Icon::for_sql_engine(self.engine())).text_color(rgb(self.engine_color())),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_2()
-                    .text_size(px(11.))
-                    .text_color(rgb(self.engine_color()))
-                    .child(self.engine().label()),
-            )
+            .when(!compact, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .text_size(px(11.))
+                        .text_color(rgb(self.engine_color()))
+                        .child(self.engine().label()),
+                )
+            })
             .child(
                 div()
                     .id("database-identity")
@@ -217,25 +254,29 @@ impl DatabaseView {
                     .min_w_0()
                     .px_1()
                     .truncate()
-                    .child(address.clone())
-                    .tooltip({
-                        let address = address.clone();
-                        move |_, cx| cx.new(|_| ui::Tooltip(address.clone())).into()
-                    }),
+                    .child(title)
+                    .tooltip(ui::hint(address.clone())),
             )
-            .child(
-                ui::icon_button("database-copy-address", Icon::Copy, i18n_key::COMMON_COPY)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        crate::app::clipboard::write(cx, ClipboardItem::new_string(address.clone()))
-                    })),
-            )
+            .when(!compact || !self.has_pending_transaction(), |d| {
+                d.child(
+                    ui::icon_button("database-copy-address", Icon::Copy, i18n_key::COMMON_COPY)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::app::clipboard::write(
+                                cx,
+                                ClipboardItem::new_string(address.clone()),
+                            )
+                        })),
+                )
+            })
             .when_some(
                 match &self.config {
-                    DatabaseConfig::Sqlite(config) => Some(if config.read_only {
-                        i18n_key::COMMON_READ_ONLY_BADGE
-                    } else {
-                        i18n_key::DATABASE_READ_WRITE
-                    }),
+                    DatabaseConfig::Sqlite(config) if config.read_only || !compact => {
+                        Some(if config.read_only {
+                            i18n_key::COMMON_READ_ONLY_BADGE
+                        } else {
+                            i18n_key::DATABASE_READ_WRITE
+                        })
+                    }
                     _ => None,
                 },
                 |header, mode| {
@@ -249,54 +290,43 @@ impl DatabaseView {
                     )
                 },
             )
+            .when(
+                self.document_visible()
+                    && self.supports_transactions()
+                    && self
+                        .client
+                        .as_ref()
+                        .is_some_and(DatabaseClient::is_connected),
+                |d| d.child(self.render_transaction(cx)),
+            )
+            .when(self.running_document.is_some(), |d| {
+                d.child(
+                    ui::icon_button(
+                        "database-cancel",
+                        Icon::Stop,
+                        i18n_key::DATABASE_CANCEL_QUERY,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx))),
+                )
+            })
             .child(
-                ui::text_button(
+                ui::icon_button(
                     "database-browser-toggle",
-                    i18n_key::COMMON_BROWSE,
-                    ButtonStyle::Neutral,
+                    Icon::Sidebar,
+                    i18n_key::DATABASE_TOGGLE_DATABASE_BROWSER,
                 )
                 .tab_index(0)
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .when(
-                    self.browser_open && self.page != WorkspacePage::Sessions,
+                    self.browser_open() && self.page != WorkspacePage::Sessions,
                     |button| {
                         button
                             .bg(rgb(ui::colors().selected))
                             .text_color(rgb(ui::colors().accent))
                     },
                 )
-                .tooltip(|_, cx| {
-                    cx.new(|_| {
-                        ui::Tooltip(tr(i18n_key::DATABASE_TOGGLE_DATABASE_BROWSER).to_owned())
-                    })
-                    .into()
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.interactive() {
-                        if this.page == WorkspacePage::Sessions {
-                            this.pause_monitor();
-                            this.page = WorkspacePage::Overview;
-                            this.browser_open = true;
-                        } else {
-                            this.browser_open = !this.browser_open;
-                        }
-                        if this.browser_open {
-                            this.table_filter.read(cx).focus(window);
-                        } else if this.page == WorkspacePage::Document
-                            && !this.results_only
-                            && this.documents[this.active_document].editor_open
-                        {
-                            this.documents[this.active_document]
-                                .sql_input
-                                .read(cx)
-                                .focus(window);
-                        } else {
-                            this.focus.focus(window);
-                        }
-                        cx.notify();
-                    }
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_browser(window, cx))),
             )
             .child(
                 ui::icon_button(
@@ -326,13 +356,16 @@ impl DatabaseView {
                         i18n_key::TERMINAL_CLOSE_PANE_CTRL_SHIFT_W,
                     )
                     .tab_index(0)
+                    .debug_selector(|| "database-close".into())
                     .on_click(cx.listener(|this, _, _, cx| cx.emit(PaneEvent::Close(this.index)))),
                 )
             })
     }
 
     pub(super) fn render_results(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(result) = self.current_result() else {
+        let document = &self.documents[self.active_document];
+        let (Some(output), Some(result)) = (document.output.as_deref(), self.current_result())
+        else {
             return div()
                 .flex_1()
                 .min_h_0()
@@ -361,11 +394,6 @@ impl DatabaseView {
                 )
                 .into_any_element();
         };
-        let output = self.documents[self.active_document]
-            .output
-            .as_ref()
-            .unwrap();
-        let revision = self.documents[self.active_document].result_revision;
         let mut results = div()
             .flex_1()
             .min_h_0()
@@ -412,86 +440,54 @@ impl DatabaseView {
                     .map(|d| ui::scrollable(d, None)),
             );
         }
-        let document = &self.documents[self.active_document];
-        let filtered = !document.result_filter.read(cx).value().is_empty();
-        results = results
-            .child(
-                div()
-                    .h(px(38.))
+        let data = self
+            .table_workspace()
+            .is_some_and(|t| t.section == TableAction::Data);
+        if !data {
+            results = results.child(
+                ui::dock_toolbar()
+                    .h(px(36.))
                     .px_2()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                    .when(
+                        document.table.is_none()
+                            && document.output_editor_revision != Some(document.editor_revision),
+                        |bar| {
+                            bar.child(
+                                div()
+                                    .debug_selector(|| "database-previous-results".into())
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(ui::colors().warning))
+                                    .child(tr(i18n_key::DATABASE_PREVIOUS_RESULTS)),
+                            )
+                        },
+                    )
+                    .child(self.result_status(result, output, cx))
+                    .when(!result.columns.is_empty(), |d| {
+                        d.child(self.result_tools(cx))
+                    }),
+            );
+        }
+        if document.search_open && !result.columns.is_empty() {
+            results = results.child(
+                ui::dock_toolbar()
+                    .h(px(36.))
+                    .px_2()
+                    .child(ui::icon(Icon::Search))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(rgb(ui::colors().muted))
-                            .child(if result.columns.is_empty() {
-                                rustterm::trf!(
-                                    i18n_key::DATABASE_AFFECTED_STATUS,
-                                    rows = result.affected_rows,
-                                    elapsed = output.elapsed.as_millis()
-                                )
-                            } else {
-                                rustterm::trf!(
-                                    i18n_key::DATABASE_QUERY_STATUS,
-                                    rows = document.visible_rows.len(),
-                                    elapsed = output.elapsed.as_millis()
-                                )
-                            })
-                            .when(result.truncated, |d| {
-                                d.child(format!(" · {}", tr(i18n_key::DATABASE_RESULT_TRUNCATED)))
-                            }),
+                            .child(document.result_filter.clone()),
                     )
                     .child(
-                        ui::icon_button(
-                            "database-find-result",
-                            Icon::Search,
-                            i18n_key::DATABASE_FIND_IN_LOADED_ROWS,
-                        )
-                        .when(filtered, |b| b.text_color(rgb(ui::colors().accent)))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.result_search_open = !this.result_search_open;
-                            if this.result_search_open {
-                                this.documents[this.active_document]
-                                    .result_filter
-                                    .read(cx)
-                                    .focus(window);
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ui::icon_button(
-                            "database-copy",
-                            Icon::Copy,
-                            i18n_key::DATABASE_COPY_DISPLAYED_RESULT_AS_TSV,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_result(cx))),
-                    )
-                    .child(
-                        action(
-                            "database-export",
-                            i18n_key::DATABASE_EXPORT_CSV,
-                            self.interactive_blocker(),
-                            ButtonStyle::Neutral,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
+                        ui::icon_button("close-result-search", Icon::Close, i18n_key::COMMON_CLOSE)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_result_search(window, cx)
+                            })),
                     ),
-            )
-            .when(self.result_search_open || filtered, |d| {
-                d.child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .flex_shrink_0()
-                        .child(document.result_filter.clone()),
-                )
-            });
+            );
+        }
         if result.columns.is_empty() {
             return results
                 .child(
@@ -503,98 +499,13 @@ impl DatabaseView {
                 )
                 .into_any_element();
         }
-        let width = self.result_width();
-        let header = div()
-            .w(px(width))
-            .h(px(28.))
-            .flex_shrink_0()
-            .flex()
-            .bg(rgb(ui::colors().raised))
-            .children(result.columns.iter().enumerate().map(|(column, name)| {
-                let sort = self
-                    .table_workspace()
-                    .filter(|table| table.section == TableAction::Data)
-                    .and_then(|table| {
-                        table
-                            .request
-                            .order
-                            .map(|order| (order.column, order.descending))
-                    })
-                    .or(self.documents[self.active_document].sort);
-                let suffix = match sort {
-                    Some((selected, false)) if selected == column => " ↑",
-                    Some((selected, true)) if selected == column => " ↓",
-                    _ => "",
-                };
-                div()
-                    .id(("database-column", column))
-                    .relative()
-                    .w(px(self.column_width(column)))
-                    .h_full()
-                    .flex_shrink_0()
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .border_r_1()
-                    .border_color(rgb(ui::colors().border))
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .hover(|style| style.bg(rgb(ui::colors().hover)))
-                    .tooltip({
-                        let name = name.clone();
-                        move |_, cx| cx.new(|_| ui::Tooltip(name.clone())).into()
-                    })
-                    .child(div().truncate().child(format!("{name}{suffix}")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.documents[this.active_document].result_revision == revision {
-                            this.sort_rows(column, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id(("database-column-resize", column))
-                            .absolute()
-                            .right_0()
-                            .top_0()
-                            .w(px(6.))
-                            .h_full()
-                            .cursor(CursorStyle::ResizeLeftRight)
-                            .hover(|style| style.bg(rgb(ui::colors().accent)))
-                            .tooltip(|_, cx| {
-                                cx.new(|_| {
-                                    ui::Tooltip(
-                                        tr(i18n_key::COMMON_DRAG_TO_RESIZE_DOUBLE_CLICK_TO_FIT_COLUMN).into(),
-                                    )
-                                })
-                                .into()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(
-                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                        if this.interactive()
-                                            && this.documents[this.active_document].result_revision
-                                                == revision
-                                        {
-                                            if event.click_count == 2 {
-                                                this.resize_drag = None;
-                                                this.fit_column(column, window, cx);
-                                            } else {
-                                                this.resize_drag = Some(ResizeDrag {
-                                                    target: sizing::ResizeTarget::Column(column),
-                                                    start_x: f32::from(event.position.x),
-                                                    width: this.column_width(column),
-                                                });
-                                            }
-                                        }
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    },
-                                ),
-                            )
-                            .on_click(|_, _, cx| cx.stop_propagation()),
-                    )
-            }));
+        let layout = sizing::GridLayout::new(
+            &document.column_widths[document.result_index],
+            -f32::from(document.horizontal_scroll.offset().x),
+            self.document_width() - ui::SCROLLBAR_WIDTH,
+        );
+        let width = layout.width;
+        let header = self.grid_header(result, &layout, cx);
         let table = div()
             .w(px(width))
             .h_full()
@@ -606,9 +517,9 @@ impl DatabaseView {
                 uniform_list(
                     "database-result-rows",
                     self.documents[self.active_document].visible_rows.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                         range
-                            .map(|row| this.render_result_row(row, cx))
+                            .map(|row| this.render_result_row(row, &layout, cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -656,100 +567,250 @@ impl DatabaseView {
                     ),
                 )),
         );
-        if let Some((row, column)) = self.documents[self.active_document].selected_cell
-            && let Some(cell) = result.rows.get(row).and_then(|row| row.get(column))
-        {
+        if let Some(modes) = self.render_inline_modes(cx) {
             results = results.child(
-                div()
-                    .max_h(px(76.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(rgb(ui::colors().border))
+                ui::dock_toolbar()
+                    .h(px(36.))
+                    .px_2()
+                    .child(modes)
+                    .child(div().flex_1())
                     .child(
-                        div()
-                            .id("database-selected-value")
-                            .flex_1()
-                            .min_w_0()
-                            .max_h(px(60.))
-                            .overflow_y_scroll()
-                            .map(ui::preserve_scroll_axes)
-                            .font_family(ui::MONOSPACE_FONT)
-                            .whitespace_normal()
-                            .child(self.cell_preview(row, column, cell.as_deref()))
-                            .map(|content| ui::scrollable(content, None)),
-                    )
-                    .children(self.render_inline_modes(cx))
-                    .when(
-                        (self.can_edit_inline_cell(row, column)
-                            || (self.is_binary_cell(row, column)
-                                && self.can_edit_cell(row, column)))
-                            && self.inline_edit_cell().is_none(),
-                        |bar| {
-                            bar.child(
-                                ui::icon_button_with_reason(
-                                    "database-edit-cell",
-                                    Icon::Edit,
-                                    i18n_key::DATABASE_EDIT_VALUE_F2,
-                                    self.request_blocker(),
-                                )
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.edit_cell(window, cx)),
-                                ),
-                            )
-                        },
-                    )
-                    .child(
-                        ui::icon_button_with_reason(
-                            "database-open-value",
+                        ui::icon_button(
+                            "database-expand-edit",
                             Icon::Maximize,
-                            if self.opens_value_viewer(row, column) {
-                                i18n_key::COMMON_VIEW_FULL_VALUE
-                            } else {
-                                i18n_key::DATABASE_EXPANDED_EDITOR_SHIFT_ENTER
-                            },
-                            self.interactive_blocker(),
+                            i18n_key::DATABASE_EXPANDED_EDITOR_SHIFT_ENTER,
                         )
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if this.opens_value_viewer(row, column) {
-                                    this.open_value(window, cx);
-                                } else {
-                                    this.expand_cell_editor(window, cx);
-                                }
-                            },
-                        )),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.expand_cell_editor(window, cx)),
+                        ),
                     )
                     .child(
-                        ui::icon_button_with_reason(
-                            "database-copy-cell",
-                            Icon::Copy,
-                            i18n_key::DATABASE_COPY_CELL,
-                            self.interactive_blocker(),
+                        ui::icon_button(
+                            "database-cancel-cell",
+                            Icon::Close,
+                            i18n_key::COMMON_CANCEL,
                         )
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_cell(cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.cancel_cell_edit(window, cx)),
+                        ),
+                    )
+                    .child(
+                        ui::styled_icon_button(
+                            "database-stage-cell",
+                            Icon::Check,
+                            i18n_key::DATABASE_STAGE_CHANGE,
+                            ButtonStyle::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.stage_cell(window, cx);
+                        })),
                     ),
             );
         }
         results.into_any_element()
     }
 
-    fn render_result_row(&self, visible_index: usize, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn result_status(&self, result: &ResultSet, output: &QueryOutput, cx: &App) -> Div {
+        let doc = &self.documents[self.active_document];
+        let elapsed = output.elapsed.as_millis();
+        let text = if result.columns.is_empty() {
+            rustterm::trf!(
+                i18n_key::DATABASE_AFFECTED_STATUS,
+                rows = result.affected_rows,
+                elapsed = elapsed
+            )
+        } else if !doc.result_filter.read(cx).value().is_empty() {
+            rustterm::trf!(
+                i18n_key::DATABASE_MATCHING_ROWS,
+                shown = doc.visible_rows.len(),
+                loaded = result.rows.len()
+            )
+        } else if self
+            .table_workspace()
+            .is_some_and(|table| table.section == TableAction::Data)
+        {
+            rustterm::trf!(i18n_key::DATABASE_PAGE_ELAPSED, elapsed = elapsed)
+        } else {
+            rustterm::trf!(
+                i18n_key::DATABASE_QUERY_STATUS,
+                rows = doc.visible_rows.len(),
+                elapsed = elapsed
+            )
+        };
+        div()
+            .debug_selector(|| "database-result-status".into())
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(11.))
+            .text_color(rgb(ui::colors().muted))
+            .child(text)
+            .when(result.truncated, |d| {
+                d.child(format!(" · {}", tr(i18n_key::DATABASE_RESULT_TRUNCATED)))
+            })
+    }
+
+    pub(super) fn result_tools(&self, cx: &Context<Self>) -> Div {
+        let doc = &self.documents[self.active_document];
+        let labels = self.document_width() >= 490.;
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(2.))
+            .when(
+                doc.selected_cell.is_some() && !self.table_workspace().is_some_and(|t| t.editing()),
+                |bar| {
+                    bar.child(
+                        ui::icon_button(
+                            "database-open-value",
+                            Icon::Maximize,
+                            i18n_key::COMMON_VIEW_FULL_VALUE,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.open_value(window, cx))),
+                    )
+                    .child(
+                        ui::icon_button(
+                            "database-copy-cell",
+                            Icon::Copy,
+                            i18n_key::DATABASE_COPY_CELL,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_cell(cx))),
+                    )
+                },
+            )
+            .child(
+                ui::icon_button(
+                    "database-find-result",
+                    Icon::Search,
+                    i18n_key::DATABASE_FIND_IN_LOADED_ROWS,
+                )
+                .debug_selector(|| "database-find-result".into())
+                .when(doc.search_open, |d| d.bg(rgb(ui::colors().selected)))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_result_search(window, cx))),
+            )
+            .child(
+                ui::icon_button(
+                    "database-copy",
+                    if labels { Icon::Copy } else { Icon::Table },
+                    i18n_key::DATABASE_COPY_DISPLAYED_RESULT_AS_TSV,
+                )
+                .when(labels, |d| {
+                    d.w(px(58.)).gap_1().text_size(px(11.)).child("TSV")
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.copy_result(cx))),
+            )
+            .child(
+                ui::icon_button_with_reason(
+                    "database-export",
+                    Icon::Download,
+                    i18n_key::DATABASE_EXPORT_CSV,
+                    self.interactive_blocker(),
+                )
+                .when(labels, |d| {
+                    d.w(px(58.)).gap_1().text_size(px(11.)).child("CSV")
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
+            )
+    }
+
+    fn grid_header(
+        &self,
+        result: &ResultSet,
+        layout: &sizing::GridLayout,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let grid = self.documents[self.active_document].grid_id();
+        let sort = self
+            .table_workspace()
+            .filter(|table| table.section == TableAction::Data)
+            .and_then(|table| {
+                table
+                    .request
+                    .order
+                    .map(|order| (order.column, order.descending))
+            })
+            .or(self.documents[self.active_document].sort);
+        div()
+            .w(px(layout.width))
+            .h(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .bg(rgb(ui::colors().raised))
+            .pl(px(layout.inset))
+            .children(layout.cells(&result.columns).map(|(column, name)| {
+                let suffix = match sort {
+                    Some((selected, false)) if selected == column => " ↑",
+                    Some((selected, true)) if selected == column => " ↓",
+                    _ => "",
+                };
+                div()
+                    .id(("database-column", column))
+                    .relative()
+                    .w(px(self.column_width(column)))
+                    .h_full()
+                    .flex_shrink_0()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .border_r_1()
+                    .border_color(rgb(ui::colors().border))
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .hover(|style| style.bg(rgb(ui::colors().hover)))
+                    .tooltip(ui::hint(name.clone()))
+                    .child(div().truncate().child(format!("{name}{suffix}")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.documents[this.active_document].grid_id() == grid {
+                            this.sort_rows(column, cx);
+                        }
+                    }))
+                    .child(Self::resize_handle(grid, column, cx))
+            }))
+    }
+
+    fn resize_handle(grid: documents::GridId, column: usize, cx: &Context<Self>) -> Stateful<Div> {
+        div()
+            .id(("database-column-resize", column))
+            .absolute()
+            .right_0()
+            .top_0()
+            .w(px(6.))
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(rgb(ui::colors().accent)))
+            .tooltip(ui::hint(tr(
+                i18n_key::COMMON_DRAG_TO_RESIZE_DOUBLE_CLICK_TO_FIT_COLUMN,
+            )))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.interactive() && this.documents[this.active_document].grid_id() == grid
+                    {
+                        if event.click_count == 2 {
+                            this.resize_drag = None;
+                            this.fit_column(column, window, cx);
+                        } else {
+                            this.resize_drag = Some(ResizeDrag {
+                                target: sizing::ResizeTarget::Column { grid, column },
+                                start_x: f32::from(event.position.x),
+                                width: this.column_width(column),
+                            });
+                        }
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(|_, _, cx| cx.stop_propagation())
+    }
+
+    fn render_result_row(
+        &self,
+        visible_index: usize,
+        layout: &sizing::GridLayout,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let Some(result) = self.current_result() else {
             return div().into_any_element();
         };
@@ -762,17 +823,18 @@ impl DatabaseView {
         let Some(row) = result.rows.get(row_index) else {
             return div().into_any_element();
         };
-        let revision = self.documents[self.active_document].result_revision;
+        let grid = self.documents[self.active_document].grid_id();
         div()
-            .w(px(self.result_width()))
-            .h(px(30.))
+            .w(px(layout.width))
+            .pl(px(layout.inset))
+            .h(px(sizing::ROW_HEIGHT))
             .flex()
             .bg(rgb(if visible_index.is_multiple_of(2) {
                 ui::colors().bg
             } else {
                 ui::colors().surface
             }))
-            .children(row.iter().enumerate().map(|(column, cell)| {
+            .children(layout.cells(row).map(|(column, cell)| {
                 if let Some(input) = self.inline_cell_input(row_index, column) {
                     return div()
                         .id((
@@ -788,6 +850,7 @@ impl DatabaseView {
                 }
                 div()
                     .id(("database-cell", row_index * result.columns.len() + column))
+                    .debug_selector(move || format!("database-cell-{row_index}-{column}"))
                     .w(px(self.column_width(column)))
                     .h_full()
                     .flex_shrink_0()
@@ -814,10 +877,23 @@ impl DatabaseView {
                         window.prevent_default();
                         cx.stop_propagation();
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            let doc = &this.documents[this.active_document];
+                            if doc.grid_id() == grid
+                                && this.select_grid_cell(row_index, column, window, cx)
+                            {
+                                this.open_grid_menu(event.position, window, cx);
+                            }
+                        }),
+                    )
                     .on_click(
                         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             if this.interactive()
-                                && this.documents[this.active_document].result_revision == revision
+                                && this.documents[this.active_document].grid_id() == grid
                             {
                                 if !this.select_grid_cell(row_index, column, window, cx) {
                                     return;

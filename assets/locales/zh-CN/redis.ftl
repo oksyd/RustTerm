@@ -6,6 +6,8 @@ redis-add-an-ssh-profile-first-to-connect-through-a-tunnel = 要通过隧道连�
 
 redis-add-entry = 添加条目
 
+redis-entry-already-exists = 字段或成员已存在，未更改原值。
+
 redis-add-redis-connection = 添加 Redis 连接…
 
 redis-additional-redis-nodes = 其他 Redis 节点
@@ -15,7 +17,8 @@ redis-additional-seed-nodes-host-port-separated-by-commas = 其他种子节点�
 
 redis-authentication-is-skipped-only-when-both-username-and-password-are = 仅当用户名和密码都为空时跳过认证。填写 ACL 用户名后，即使密码为空也会认证该用户。可在连接设置中启用 TLS。
 
-redis-batch-count = 本批 { $count } 个
+redis-back-to-pattern = 返回模式匹配 · Esc
+
 
 redis-binary = 二进制
 
@@ -27,11 +30,19 @@ redis-browse-data-visually-or-open-the-redis-console-below = 通过图形界面�
 
 redis-changes-saved = 更改已保存。
 
+redis-safe-write-rejected = Redis 拒绝了原子写入。安全保存需要服务器支持 EVAL，并允许执行脚本中的命令。
+
+redis-channel = 频道
+
 redis-channel-pattern = 频道匹配模式
 
 redis-clear = 清空
 
+redis-clear-filter = 清除筛选
+
 redis-cluster = 集群
+
+redis-command = 命令
 
 redis-command-history = ↑ / ↓ 调用命令历史
 
@@ -43,7 +54,6 @@ redis-connection-failed = 连接失败
 
 redis-connections-and-transfers-will-close-unsaved-data-edits-and-pane = 连接和传输将关闭，未保存的数据编辑和分栏历史将丢弃。已提交的操作无法撤销。
 
-redis-continue-scan = 继续扫描
 
 redis-copy-key-name = 复制键名
 
@@ -63,9 +73,13 @@ redis-could-not-unlock-or-read-the-redis-ssh-private-key = 无法解密或读取
 
 redis-create-key = 创建键
 
+redis-database-empty = 当前数据库为空
+
 redis-database-index = 数据库编号
 
 redis-database-number = 数据库编号
+
+redis-database-rejected = 无法打开 DB { $database }，请检查数据库编号和访问权限。
 
 redis-db = DB
 
@@ -81,17 +95,16 @@ redis-deployment = 部署模式
 
 redis-direct-connection = 直连
 
+redis-duration = 耗时
+
 redis-edit-entry = 编辑条目
 
-redis-edit-redis-data = 编辑 Redis 数据
 
 redis-edit-value = 编辑值
 
 redis-enter-a-finite-numeric-score = 请输入有限的数值分数。
 
 redis-enter-a-json-string-including-quotes-use-n-for-a = 请输入带引号的 JSON 字符串，用 \n 表示换行。
-
-redis-enter-a-nonnegative-database-number = 请输入非负的数据库编号。
 
 redis-enter-inserts-a-newline-ctrl-enter-saves = Enter 换行，Ctrl+Enter 保存。
 
@@ -103,7 +116,10 @@ redis-entry-id = 条目 ID
 
 redis-escaped-text = 转义文本
 
-redis-expired-or-missing = 已过期或不存在
+redis-exact = 精确
+
+redis-exact-key = 完整键名
+
 
 redis-field = 字段
 
@@ -119,7 +135,11 @@ redis-fields = 字段
 
 redis-filter-keys-e-g-user = 筛选键，例如 user:*
 
-redis-formatted-preview = 格式化预览
+redis-find-metric = 筛选指标或值
+redis-find-query = 筛选命令、ID 或时间
+redis-filter-page = 在本页查找
+
+redis-group-keys = 按冒号分组
 
 redis-host-and-port-identify-sentinel-sentinel-credentials-are-entered-separately = 主机和端口对应 Sentinel。连接时单独输入 Sentinel 凭据。
 
@@ -133,9 +153,10 @@ redis-invalid-redis-connection-settings = Redis 连接设置无效
 
 redis-invalid-response = 响应无效
 
-redis-json = JSON
 
 redis-json-strings-preserve-newlines-and-control-characters-example-hello-nworld = JSON 字符串保留换行和控制字符，例如："hello\nworld"。
+
+redis-jump-to-key = 按完整键名直接打开 · 回车
 
 redis-key = 键名
 
@@ -161,9 +182,13 @@ redis-message = 消息
 
 redis-message-published-subscriber-count = 消息已发布给 { $count } 个订阅者
 
-redis-missing = 不存在
+redis-used-memory = 已用内存
+redis-connected-clients = 客户端
+redis-ops-per-second = 每秒操作数
+redis-last-snapshot = 上次刷新成功时间
+redis-metric = 指标
 
-redis-most-recent-100-slow-queries-duration-in-microseconds = 最近 100 条慢查询 · 耗时单位为微秒
+redis-missing = 不存在
 
 redis-no-entries-in-this-page = 本页没有条目。
 
@@ -171,13 +196,17 @@ redis-no-expiry = 永不过期
 
 redis-no-keys-in-this-batch = 此批次没有键。
 
-redis-no-matches-in-this-batch-continue-scanning = 此批次没有匹配项，请继续扫描。
+redis-no-matches-on-page = 本页没有匹配项
+
+redis-no-matching-keys = 没有匹配的键
 
 redis-no-results = 没有结果
 
 redis-no-value-is-being-edited = 当前没有正在编辑的值。
 
 redis-page-copied = 已复制当前页。
+
+redis-page-number = 第 { $page } 页
 
 redis-pages-reflect-live-data-concurrent-writes-may-change-results = 分页展示实时数据，并发写入可能改变结果。
 
@@ -189,9 +218,6 @@ redis-publish = 发布
 
 redis-publish-channel = 发布频道
 
-redis-raw-preview = 原始值预览
-
-redis-raw-value = 原始值
 
 redis-reading-value = 正在读取值…
 
@@ -201,7 +227,6 @@ redis-redis-acl-username = Redis ACL 用户名
 
 redis-redis-authentication-failed = Redis 认证失败
 
-redis-redis-cli = Redis CLI
 
 redis-redis-cluster-redirected-the-request = Redis 集群重定向了请求
 
@@ -213,11 +238,9 @@ redis-redis-connection-closed-reconnect-to-continue = Redis 连接已关闭，�
 
 redis-redis-connection-timeout-must-be-between-1-and-600-seconds = Redis 连接超时必须在 1 到 600 秒之间
 
-redis-redis-console = Redis 控制台
+redis-redis-console = 控制台
 
 redis-redis-database-index-must-be-between-0-and-2147483647 = Redis 数据库编号必须在 0 到 2147483647 之间
-
-redis-redis-error = Redis：{ $error }
 
 redis-redis-host-and-port-are-reached-from-the-ssh-server = Redis 主机和端口从 SSH 服务器一侧访问；TLS 仍验证 Redis 目标主机名。
 
@@ -245,10 +268,11 @@ redis-redis-tls-verification-or-handshake-failed = Redis TLS 证书验证或握�
 
 redis-redis-topology-discovery-failed-check-the-seed-nodes-and-permissions = Redis 拓扑发现失败；请检查种子节点与权限
 
-redis-redis-views = Redis 视图
-
 redis-refresh-keys = 刷新键
 
+redis-reload-key-before-edit = 请先刷新键再编辑。
+redis-review-draft = 请先刷新再保存，草稿会保留。
+redis-draft-key-changed = 键已过期或类型已改变。取消编辑前可先复制草稿。
 redis-refresh-value = 刷新值
 
 redis-refreshing-redis-data = 正在刷新 Redis 数据…
@@ -273,7 +297,7 @@ redis-seconds-1-removes-expiry = 秒数（-1 表示永不过期）
 
 redis-select-a-key-first = 请先选择一个键。
 
-redis-select-a-key-to-inspect-its-value = 选择一个键以查看其值。
+redis-select-a-key-to-inspect-its-value = 选择键查看内容
 
 redis-selected-entry = 选中条目
 
@@ -289,6 +313,8 @@ redis-server-status = 服务器状态
 
 redis-set-ttl = 设置过期时间
 
+redis-show-flat-keys = 平铺显示键
+
 redis-show-keys = 显示键列表
 
 redis-show-value = 显示值
@@ -303,11 +329,11 @@ redis-ssh-tunnel-via-name-user-host-port = SSH 隧道经由 { $name }：{ $user 
 
 redis-standalone = 单机
 
-redis-status-of-the-connected-redis-node = 当前连接的 Redis 节点状态
-
 redis-stop-subscription = 停止订阅
 
 redis-subscribe = 订阅
+
+redis-switch-database = 切换数据库 · 回车确认
 
 redis-text = 文本
 
@@ -343,7 +369,7 @@ redis-this-change-cannot-be-undone = 此操作无法撤销。
 
 redis-this-command-uses-keys-in-different-redis-cluster-slots = 此命令使用了不同 Redis 集群槽位中的键
 
-redis-this-key-has-expired-or-was-deleted = 此键已过期或已被删除。
+redis-this-key-has-expired-or-was-deleted = 未找到此键，可能已过期或被删除。
 
 redis-this-pane-is-too-small-to-split-enlarge-the-window = 此分栏空间不足。请增大窗口，或在新标签页打开连接。
 
@@ -357,6 +383,8 @@ redis-this-text-contains-control-characters-use-escaped-text-to-preserve = 文�
 
 redis-this-value-is-paged-only-a-complete-value-can-be = 此值正在分页展示，只有完整的值才能编辑。
 
+redis-time = 时间
+
 redis-tls = TLS
 
 redis-tls-connection = TLS 连接
@@ -367,7 +395,7 @@ redis-toggle-key-browser = 显示或收起键列表
 
 redis-toggle-pane-zoom-ctrl-shift-enter = 放大或还原分区 · Ctrl+Shift+Enter
 
-redis-toggle-redis-console = 显示或收起 Redis 控制台
+
 
 redis-ttl-is-too-large = 过期时间过大。
 
@@ -393,3 +421,20 @@ redis-verify-the-ssh-tunnel-host-key = 验证 SSH 隧道主机密钥
 
 redis-via-ssh-host = 经 SSH { $host }
 redis-no-messages = 尚未收到消息。
+redis-load-more = 加载更多
+redis-key-browser-limit = 已达加载上限，请缩小筛选范围。
+redis-discard-draft = 放弃此标签中未保存的修改？
+redis-overview = 概览
+redis-key-has-draft = 另一个标签中的此键有未保存的更改。
+redis-keep-preview = 双击保留此标签
+redis-key-gestures = 单击预览 · 双击保留标签
+redis-add-field = 添加字段
+redis-entry-actions = 条目操作
+redis-ttl-check = 刷新 TTL
+redis-all-key-types = 全部类型
+redis-key-type = 类型
+redis-scan-type-rejected = 服务器拒绝了类型筛选，需 Redis 6 或更高版本。
+redis-collapse-tools = 收起面板
+redis-maximize-tools = 最大化面板
+redis-restore-tools = 还原面板
+redis-resize-tools = 拖动调整高度 · 双击还原

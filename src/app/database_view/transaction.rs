@@ -73,27 +73,40 @@ impl DatabaseView {
             TransactionStatus::Unknown => i18n_key::DATABASE_TRANSACTION_STATE_UNKNOWN,
         };
         let unavailable = self.request_blocker();
+        let compact = self.viewport_size.0 < 680.;
+        let color = match state {
+            TransactionStatus::Idle => ui::colors().muted,
+            TransactionStatus::Active => ui::colors().accent,
+            _ => ui::colors().warning,
+        };
         div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap_1()
-            .px_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(rgb(match state {
-                        TransactionStatus::Idle => ui::colors().muted,
-                        TransactionStatus::Active => ui::colors().accent,
-                        _ => ui::colors().warning,
-                    }))
-                    .id("transaction-status")
-                    .tooltip(ui::hint(tr(label)))
-                    .child(tr(label)),
-            )
+            .when(!compact || state != TransactionStatus::Idle, |bar| {
+                bar.child(
+                    div()
+                        .id("transaction-status")
+                        .min_w_0()
+                        .max_w(px(190.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(rgb(color))
+                        .tooltip(ui::hint(tr(label)))
+                        .when(!compact, |d| d.child(tr(label)))
+                        .when(compact, |d| {
+                            d.child(
+                                ui::icon(if state == TransactionStatus::Active {
+                                    ui::Icon::Pulse
+                                } else {
+                                    ui::Icon::Warning
+                                })
+                                .text_color(rgb(color)),
+                            )
+                        }),
+                )
+            })
             .when(state == TransactionStatus::Idle, |bar| {
                 bar.child(
                     render::action(
@@ -102,6 +115,7 @@ impl DatabaseView {
                         unavailable,
                         ui::ButtonStyle::Neutral,
                     )
+                    .when(compact, |d| d.px_1())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.transaction_action(TransactionAction::Begin, cx)
                     })),
@@ -115,6 +129,7 @@ impl DatabaseView {
                         unavailable.or((state != TransactionStatus::Active).then_some(label)),
                         ui::ButtonStyle::Neutral,
                     )
+                    .when(compact, |d| d.px_1())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.transaction_action(TransactionAction::Commit, cx)
                     })),
@@ -128,6 +143,8 @@ impl DatabaseView {
                         unavailable,
                         ui::ButtonStyle::Neutral,
                     )
+                    .debug_selector(|| "rollback-transaction".into())
+                    .when(compact, |d| d.px_1())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.transaction_action(TransactionAction::Rollback, cx)
                     })),

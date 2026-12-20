@@ -1,19 +1,41 @@
 use super::*;
-use gpui::{AnyElement, CursorStyle, MouseButton, div, prelude::*, px, rgb};
+use gpui::{AnyElement, div, prelude::*, px, rgb};
 use ui::{ButtonStyle, Icon};
 
 impl DatabaseView {
-    pub(super) fn editor_max_height(&self) -> f32 {
-        (self.viewport_size.1 - 290.).max(100.)
+    pub(super) fn visible_editor_height(&self) -> f32 {
+        let auto = (self.viewport_size.1 * 0.25).round().clamp(100., 180.);
+        crate::app::data_workspace::editor_height(
+            self.editor_height.unwrap_or(auto),
+            self.viewport_size.1,
+        )
     }
+
     pub(super) fn update_editor_height(&mut self, cx: &mut Context<Self>) {
-        let height = self.editor_height.clamp(100., self.editor_max_height());
-        for document in &self.documents {
+        let height = self.visible_editor_height();
+        for document in self.documents.iter().filter(|doc| doc.table.is_none()) {
             document
                 .sql_input
                 .update(cx, |input, cx| input.set_multiline_height(height, cx));
         }
     }
+    pub(super) fn start_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let blank = self.documents.iter().position(|doc| {
+            doc.table.is_none()
+                && doc.editor_open
+                && doc.output.is_none()
+                && doc.history.is_empty()
+                && doc.error.is_none()
+                && !doc.dirty()
+                && doc.sql_input.read(cx).value().is_empty()
+        });
+        if let Some(index) = blank {
+            self.select_document(index, window, cx);
+        } else {
+            self.new_query(window, cx);
+        }
+    }
+
     pub(super) fn open_query_text(
         &mut self,
         sql: String,
@@ -23,8 +45,7 @@ impl DatabaseView {
         if !self.interactive() {
             return;
         }
-        self.new_query(window, cx);
-        self.results_only = false;
+        self.start_query(window, cx);
         self.documents[self.active_document]
             .sql_input
             .update(cx, |input, cx| input.set_value(sql, cx));
@@ -44,85 +65,117 @@ impl DatabaseView {
         if document.table.is_some() {
             return self.render_table_workspace(cx);
         }
-        let toolbar = div()
+        let width = self.document_width();
+        let toolbar = ui::dock_toolbar()
             .px_2()
-            .py_1()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(
-                render::action(
-                    "database-run",
-                    i18n_key::DATABASE_RUN_STATEMENT,
-                    self.request_blocker(),
-                    ButtonStyle::Primary,
-                )
-                .when(self.available(), |button| {
-                    button.tooltip(ui::hint(tr(
-                        i18n_key::DATABASE_EXECUTE_SELECTION_OR_STATEMENT_AT_CURSOR_CTRL_ENTER,
-                    )))
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.run_sql(cx))),
-            )
-            .child(
-                render::action(
-                    "database-run-script",
-                    i18n_key::DATABASE_RUN_SCRIPT,
-                    self.request_blocker(),
-                    ButtonStyle::Neutral,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.run_script(cx))),
-            )
-            .when(self.busy.is_some(), |bar| {
-                bar.child(
-                    ui::icon_button(
-                        "database-cancel",
-                        Icon::Stop,
-                        i18n_key::DATABASE_CANCEL_QUERY,
+            .when(document.editor_open, |d| {
+                d.child(
+                    render::action(
+                        "database-run",
+                        if width < 456. {
+                            i18n_key::DATABASE_RUN
+                        } else {
+                            i18n_key::DATABASE_RUN_STATEMENT
+                        },
+                        self.request_blocker(),
+                        ButtonStyle::Primary,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx))),
+                    .debug_selector(|| "database-run".into())
+                    .when(self.available(), |button| {
+                        button.tooltip(ui::hint(tr(
+                            i18n_key::DATABASE_EXECUTE_SELECTION_OR_STATEMENT_AT_CURSOR_CTRL_ENTER,
+                        )))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.run_sql(cx))),
                 )
+                .child(
+                    render::action(
+                        "database-run-script",
+                        i18n_key::DATABASE_RUN_SCRIPT,
+                        self.request_blocker(),
+                        ButtonStyle::Neutral,
+                    )
+                    .debug_selector(|| "database-run-script".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.run_script(cx))),
+                )
+                .when(!document.history.is_empty(), |d| {
+                    d.child(
+                        ui::icon_button_with_reason(
+                            "query-history-previous",
+                            Icon::ChevronUp,
+                            i18n_key::DATABASE_PREVIOUS_QUERY,
+                            self.interactive_blocker()
+                                .or((document.history_index == Some(0))
+                                    .then_some(i18n_key::COMMON_NO_PREVIOUS_QUERY)),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.recall(true, cx))),
+                    )
+                    .child(
+                        ui::icon_button_with_reason(
+                            "query-history-next",
+                            Icon::ChevronDown,
+                            i18n_key::DATABASE_NEXT_QUERY,
+                            self.interactive_blocker().or(document
+                                .history_index
+                                .is_none()
+                                .then_some(i18n_key::COMMON_NO_NEXT_QUERY)),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.recall(false, cx))),
+                    )
+                })
+            })
+            .when(!document.editor_open, |d| {
+                d.child(tr(i18n_key::DATABASE_QUERY_RESULTS))
             })
             .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(ui::colors().muted))
-                    .child(tr(i18n_key::DATABASE_ROW_LIMIT)),
-            )
-            .child(div().w(px(64.)).child(document.row_limit.clone()))
-            .child(
-                ui::icon_button(
-                    "database-expand-results",
-                    if self.results_only {
-                        Icon::Restore
-                    } else {
-                        Icon::Maximize
-                    },
-                    if self.results_only {
-                        i18n_key::DATABASE_SHOW_EDITOR
-                    } else {
-                        i18n_key::DATABASE_RESULTS_ONLY
-                    },
+            .when(document.editor_open, |d| {
+                d.when(width >= 456., |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(ui::colors().muted))
+                            .child(tr(i18n_key::DATABASE_ROW_LIMIT)),
+                    )
+                })
+                .child(
+                    div()
+                        .id("query-limit")
+                        .w(px(64.))
+                        .tooltip(ui::hint(tr(i18n_key::DATABASE_ROW_LIMIT)))
+                        .child(document.row_limit.clone()),
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if !this.interactive() {
-                        return;
-                    }
-                    this.results_only = !this.results_only;
-                    if this.results_only {
-                        this.focus.focus(window);
-                    } else {
-                        this.documents[this.active_document]
-                            .sql_input
-                            .read(cx)
-                            .focus(window);
-                    }
-                    cx.notify();
-                })),
-            );
+            })
+            .when(document.output.is_some() || !document.editor_open, |d| {
+                d.child(
+                    ui::icon_button(
+                        "database-expand-results",
+                        if document.editor_open {
+                            Icon::Maximize
+                        } else {
+                            Icon::Restore
+                        },
+                        if document.editor_open {
+                            i18n_key::DATABASE_RESULTS_ONLY
+                        } else {
+                            i18n_key::DATABASE_SHOW_EDITOR
+                        },
+                    )
+                    .debug_selector(|| "database-toggle-results".into())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.interactive() || this.input_composing(cx) {
+                            return;
+                        }
+                        let doc = &mut this.documents[this.active_document];
+                        doc.editor_open = !doc.editor_open;
+                        if doc.editor_open {
+                            doc.sql_input.read(cx).focus(window);
+                        } else {
+                            this.focus.focus(window);
+                        }
+                        cx.notify();
+                    })),
+                )
+            });
         div()
             .flex_1()
             .min_w_0()
@@ -130,82 +183,28 @@ impl DatabaseView {
             .flex()
             .flex_col()
             .child(toolbar)
-            .when(!self.results_only, |d| {
-                d.child(document.sql_input.clone())
-                    .child(
-                        div()
-                            .px_2()
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .bg(rgb(ui::colors().surface))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(self.engine_color()))
-                                    .child(self.engine().label()),
-                            )
-                            .child(
-                                ui::icon_button_with_reason(
-                                    "query-history-previous",
-                                    Icon::ChevronUp,
-                                    i18n_key::DATABASE_PREVIOUS_QUERY,
-                                    self.interactive_blocker().or(document
-                                        .history
-                                        .is_empty()
-                                        .then_some(i18n_key::COMMON_NO_PREVIOUS_QUERY)),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.recall(true, cx))),
-                            )
-                            .child(
-                                ui::icon_button_with_reason(
-                                    "query-history-next",
-                                    Icon::ChevronDown,
-                                    i18n_key::DATABASE_NEXT_QUERY,
-                                    self.interactive_blocker().or(document
-                                        .history_index
-                                        .is_none()
-                                        .then_some(i18n_key::COMMON_NO_NEXT_QUERY)),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.recall(false, cx))),
-                            )
-                            .child(div().flex_1())
-                            .when(self.supports_transactions(), |bar| {
-                                bar.child(self.render_transaction(cx))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("database-editor-divider")
-                            .h(px(5.))
-                            .w_full()
-                            .flex_shrink_0()
-                            .bg(rgb(ui::colors().border))
-                            .cursor(CursorStyle::ResizeUpDown)
-                            .hover(|s| s.bg(rgb(ui::colors().accent)))
-                            .tooltip(|_, cx| {
-                                cx.new(|_| ui::Tooltip(tr(i18n_key::DATABASE_EDITOR_RESIZE).into()))
-                                    .into()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                                    if this.interactive() {
-                                        this.resize_drag = Some(ResizeDrag {
-                                            target: sizing::ResizeTarget::Editor,
-                                            start_x: f32::from(event.position.y),
-                                            width: this
-                                                .editor_height
-                                                .clamp(100., this.editor_max_height()),
-                                        });
-                                    }
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    )
+            .when(document.editor_open, |d| {
+                d.child(document.sql_input.clone()).child(
+                    crate::app::data_workspace::editor_divider(
+                        "database-editor-divider",
+                        cx,
+                        |this, position, cx| {
+                            if !this.interactive() {
+                                return;
+                            }
+                            this.resize_drag = position.map(|start| ResizeDrag {
+                                target: sizing::ResizeTarget::Editor,
+                                start_x: start,
+                                width: this.visible_editor_height(),
+                            });
+                            if position.is_none() {
+                                this.editor_height = None;
+                                this.update_editor_height(cx);
+                                cx.notify();
+                            }
+                        },
+                    ),
+                )
             })
             .child(self.render_results(cx))
             .into_any_element()

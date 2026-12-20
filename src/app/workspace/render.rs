@@ -71,11 +71,10 @@ impl Workspace {
         if !immersive {
             height -= ui::TITLE_HEIGHT + ui::STATUS_HEIGHT;
         }
-        let (tab, zoomed) = self.window_selection(window);
+        let host = self.host(window);
         let compact = !immersive
-            && zoomed.is_none()
-            && tab.is_some_and(|tab| {
-                if !tab.layout.is_split() {
+            && host.selected().is_some_and(|tab| {
+                if tab.zoomed || !tab.layout.is_split() {
                     return false;
                 }
                 let minimum = tab
@@ -83,7 +82,7 @@ impl Workspace {
                     .minimum_size(&|id| self.panes[&id].minimum_size(cx));
                 available < minimum.0 || height < minimum.1
             });
-        let single = self.host(window).single_pane(immersive, compact);
+        let single = host.single_pane(immersive, compact);
         if compact {
             height -= ui::TITLE_HEIGHT;
         }

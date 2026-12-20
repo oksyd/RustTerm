@@ -1171,9 +1171,9 @@ impl TerminalView {
         self.send_input(command, false, cx);
     }
 
-    pub(super) fn send_confirmed_paste(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(super) fn send_confirmed_paste(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         self.flush_motion(cx);
-        self.send_input(Command::Paste(text), true, cx);
+        self.send_input(Command::Paste(text), true, cx)
     }
 
     pub(super) fn send_input(
@@ -1237,12 +1237,17 @@ impl TerminalView {
             };
             let accepted = result.is_ok();
             if let Err(error) = result {
-                self.error = Some(rustterm::i18n::Message::with_arg(
+                let message = rustterm::i18n::Message::with_arg(
                     i18n_key::TERMINAL_INPUT_WAS_NOT_ACCEPTED_ERROR,
                     "error",
                     rustterm::i18n::Message::from_error(error),
-                ));
-                cx.emit(PaneEvent::Activity);
+                );
+                if confirmed && let Some(preview) = &mut self.paste_preview {
+                    preview.send_error = Some(message);
+                } else {
+                    self.error = Some(message);
+                    cx.emit(PaneEvent::Activity);
+                }
                 cx.notify();
             } else if self.error.take().is_some() {
                 cx.emit(PaneEvent::Activity);

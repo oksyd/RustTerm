@@ -64,12 +64,28 @@ impl ProfileForm {
     }
 
     pub(super) fn redis_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        use rustterm::config::RedisTopology;
+        let choices = [
+            (RedisTopology::Standalone, i18n_key::REDIS_STANDALONE),
+            (RedisTopology::Cluster, i18n_key::REDIS_CLUSTER),
+            (RedisTopology::Sentinel, i18n_key::REDIS_SENTINEL),
+        ]
+        .map(|(topology, label)| {
+            ui::choice_button(label, label, self.redis_topology == topology, true)
+                .debug_selector(move || label.into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.native_pending || this.prompts.is_blocked() {
+                        return;
+                    }
+                    // Cluster forces DB 0 only in the submitted configuration.
+                    this.redis_topology = topology;
+                    cx.notify();
+                }))
+        });
         column()
-            .child(row(i18n_key::REDIS_DEPLOYMENT, div().flex().flex_wrap().gap_2().children([
-                (RedisTopology::Standalone, i18n_key::REDIS_STANDALONE), (RedisTopology::Cluster, i18n_key::REDIS_CLUSTER), (RedisTopology::Sentinel, i18n_key::REDIS_SENTINEL)
-            ].into_iter().map(|(topology, label)| ui::choice_button(label, label, self.redis_topology == topology, true)
-                .tab_index(0).on_click(cx.listener(move |this, _, _, cx| { if this.native_pending || this.prompts.is_blocked() {return;} this.redis_topology = topology; if topology == RedisTopology::Cluster { this.fields.field(i18n_key::REDIS_DATABASE_INDEX).update(cx, |input, cx| input.set_value("0", cx)); } cx.notify(); }))))))
+            .child(row(
+                i18n_key::REDIS_DEPLOYMENT,
+                div().flex().flex_wrap().gap_2().children(choices),
+            ))
             .child(self.host_port())
             .when(self.redis_topology != RedisTopology::Standalone, |body| body.child(self.fields.selected_rows(&[i18n_key::REDIS_ADDITIONAL_REDIS_NODES])).child(hint(i18n_key::REDIS_ADDITIONAL_SEED_NODES_HOST_PORT_SEPARATED_BY_COMMAS)))
             .when(self.redis_topology == RedisTopology::Sentinel, |body| body.child(self.fields.selected_rows(&[i18n_key::REDIS_SENTINEL_SERVICE_NAME, i18n_key::REDIS_SENTINEL_USERNAME])).child(hint(i18n_key::REDIS_HOST_AND_PORT_IDENTIFY_SENTINEL_SENTINEL_CREDENTIALS_ARE_ENTERED_SEPARATELY)))

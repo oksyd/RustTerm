@@ -164,7 +164,10 @@ impl ProfileForm {
                             .field(i18n_key::DATABASE_DATABASE_FILE)
                             .update(cx, |input, cx| input.set_value(path.to_string_lossy(), cx));
                         this.sqlite_read_only = false;
-                        this.sqlite_notice = Some(Message::new(i18n_key::DATABASE_DATABASE_CREATED_CANCELLING_THIS_CONNECTION_DOES_NOT_DELETE_THE_FILE));
+                        this.sqlite_notice = Some(rustterm::msg!(
+                            i18n_key::DATABASE_DATABASE_CREATED_CANCELLING_THIS_CONNECTION_DOES_NOT_DELETE_THE_FILE,
+                            name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+                        ));
                     }
                     Some(Ok(())) => {
                         // A completed create remains a real file even if locking

@@ -12,13 +12,12 @@ pub struct DatabaseDraft {
     selected_table: Option<TableInfo>,
     table_filter: String,
     table_scroll: gpui::UniformListScrollHandle,
-    browser_open: bool,
+    sidebar: crate::app::data_workspace::Sidebar,
     browser_width: f32,
     page: WorkspacePage,
     monitor: Option<super::super::processlist::MonitorDraft>,
     collapsed_objects: std::collections::BTreeSet<super::super::explorer::GroupKey>,
-    editor_height: f32,
-    results_only: bool,
+    editor_height: Option<f32>,
 }
 
 struct DocumentDraft {
@@ -35,7 +34,7 @@ struct DocumentDraft {
     visible_rows: Vec<usize>,
     sort: Option<(usize, bool)>,
     selected_cell: Option<(usize, usize)>,
-    column_widths: Vec<Vec<f32>>,
+    column_widths: Vec<Vec<sizing::ColumnWidth>>,
     value_view: Option<ValueView>,
     result_scroll: gpui::UniformListScrollHandle,
     horizontal_scroll: gpui::ScrollHandle,
@@ -45,6 +44,8 @@ struct DocumentDraft {
     editor_dirty: bool,
     editor_revision: usize,
     editor_open: bool,
+    search_open: bool,
+    saved_results: std::collections::BTreeMap<usize, ResultState>,
 }
 
 impl DocumentDraft {
@@ -73,6 +74,8 @@ impl DocumentDraft {
             editor_dirty: document.editor_dirty,
             editor_revision: document.editor_revision,
             editor_open: document.editor_open,
+            search_open: document.search_open,
+            saved_results: document.saved_results.clone(),
         }
     }
 
@@ -91,6 +94,7 @@ impl DocumentDraft {
             result_filter: self.result_filter,
             error: self.error,
             output: self.output,
+            output_editor_revision: None,
             result_index: self.result_index,
             result_revision: self.result_revision + 1,
             visible_rows: self.visible_rows,
@@ -106,10 +110,15 @@ impl DocumentDraft {
             editor_dirty: self.editor_dirty,
             editor_revision: self.editor_revision,
             editor_open: self.editor_open,
+            search_open: self.search_open,
+            saved_results: self.saved_results,
             _subscriptions: subscriptions,
         };
         if !same_target {
             document.output = None;
+            document.saved_results.clear();
+            document.search_open = false;
+            document.editor_open = true;
             document.error = None;
             document.result_index = 0;
             document.visible_rows.clear();
@@ -140,13 +149,12 @@ impl DatabaseView {
             selected_table: self.selected_table.clone(),
             table_filter: self.table_filter.read(cx).value().to_owned(),
             table_scroll: self.table_scroll.clone(),
-            browser_open: self.browser_open,
+            sidebar: self.sidebar,
             browser_width: self.browser_width,
             page: self.page,
             monitor: self.monitor.as_ref().map(|monitor| monitor.draft(cx)),
             collapsed_objects: self.collapsed_objects.clone(),
             editor_height: self.editor_height,
-            results_only: self.results_only,
         }
     }
 
@@ -170,7 +178,7 @@ impl DatabaseView {
                 .unwrap_or(0)
                 + 1,
         );
-        self.browser_open = draft.browser_open;
+        self.sidebar = draft.sidebar;
         self.browser_width = draft.browser_width;
         self.page = if draft.page == WorkspacePage::Sessions && self.monitor.is_none() {
             WorkspacePage::Overview
@@ -183,7 +191,6 @@ impl DatabaseView {
             monitor.restore(draft, cx);
         }
         self.editor_height = draft.editor_height;
-        self.results_only = draft.results_only;
         self.collapsed_objects = draft.collapsed_objects;
         self.update_editor_height(cx);
         if same_target {

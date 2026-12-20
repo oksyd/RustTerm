@@ -2,6 +2,7 @@
 use super::*;
 use crate::app::workspace::{
     connection_kind::ConnectionKind, panes::ProfileOpen, tab_windows::insert_tab,
+    targets::TargetChange,
 };
 
 const CLOSED_TAB_LIMIT: usize = 12;
@@ -14,6 +15,7 @@ pub(super) struct ClosedTab {
     following: Vec<usize>,
     tab: SavedTab,
     panes: Vec<PanePosition>,
+    skipped: SkippedPanes,
 }
 
 impl Workspace {
@@ -33,9 +35,18 @@ impl Workspace {
         }
         let (positions, panes) =
             self.snapshot_positions(tab.layout.pane_ids(), &self.config.profiles, cx);
-        // A split with an ephemeral console cannot be restored as a whole.
-        if panes.len() != tab.layout.pane_ids().count() {
-            return None;
+        // Never retain an obsolete target. Count stale positions for the confirmation,
+        // but continue to exclude splits containing ephemeral consoles.
+        let mut skipped = SkippedPanes::default();
+        for id in tab
+            .layout
+            .pane_ids()
+            .filter(|id| !positions.contains_key(id))
+        {
+            match self.pane_profiles.change(id, &self.config.profiles)? {
+                TargetChange::Deleted => skipped.missing += 1,
+                TargetChange::Edited => skipped.changed += 1,
+            }
         }
         Some(ClosedTab {
             id: tab.id,
@@ -47,6 +58,7 @@ impl Workspace {
             following: order[order.iter().position(|id| *id == tab.id)? + 1..].to_vec(),
             tab: tab.saved(&positions)?,
             panes,
+            skipped,
         })
     }
 
@@ -103,9 +115,9 @@ impl Workspace {
     ) -> impl ExactSizeIterator<Item = (usize, String)> + '_ {
         self.recovery.closed.iter().rev().map(|entry| {
             let title = &entry.tab.title;
-            let caption = if entry.panes.len() > 1 {
-                let split =
-                    rustterm::trf!(i18n_key::WORKSPACE_CLOSED_SPLIT, count = entry.panes.len());
+            let count = entry.panes.len() + entry.skipped.missing + entry.skipped.changed;
+            let caption = if count > 1 {
+                let split = rustterm::trf!(i18n_key::WORKSPACE_CLOSED_SPLIT, count = count);
                 format!("{title} · {split}")
             } else if let Some(kind) = entry.kind {
                 format!("{title} · {}", kind.label())
@@ -119,6 +131,16 @@ impl Workspace {
     pub(in crate::app::workspace) fn reopen_closed_tab(
         &mut self,
         id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reopen_with_consent(id, None, window, cx);
+    }
+
+    fn reopen_with_consent(
+        &mut self,
+        id: usize,
+        approved: Option<&[usize]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -139,23 +161,31 @@ impl Workspace {
         else {
             return;
         };
-        // Resolve the entire tree before allocating any view or loading credentials.
-        let Some(profiles) = entry
-            .panes
-            .iter()
-            .map(|position| profile_at_position(position, &self.config.profiles))
-            .collect::<Option<Vec<_>>>()
-        else {
-            self.recovery.closed.remove(index);
-            self.notices.report_in(
-                window,
-                NoticeSource::Workspace,
-                i18n_key::WORKSPACE_CLOSED_TAB_UNAVAILABLE.into(),
-            );
-            cx.notify();
+        // Keep the original indices even if the first leaf of a split has disappeared.
+        let mut skipped = entry.skipped;
+        let panes = skipped.resolve(entry.panes.iter().cloned(), &self.config.profiles);
+        if let Some(approved) = approved {
+            if !panes.iter().map(|p| p.index).eq(approved.iter().copied()) {
+                self.notices.report_in(
+                    window,
+                    NoticeSource::Workspace,
+                    i18n_key::WORKSPACE_CLOSED_TAB_UNAVAILABLE.into(),
+                );
+                cx.notify();
+                return;
+            }
+        } else if let Some(skipped) = skipped.message() {
+            if panes.is_empty() {
+                self.recovery.closed.remove(index);
+                self.notices
+                    .report_in(window, NoticeSource::Workspace, skipped);
+                cx.notify();
+            } else {
+                self.confirm_partial_reopen(id, &panes, skipped, window, cx);
+            }
             return;
-        };
-        if let [profile] = profiles.as_slice()
+        }
+        if let [RestorablePane { profile, .. }] = panes.as_slice()
             && !matches!(
                 profile.connection,
                 Connection::Ssh(_) | Connection::Local(_)
@@ -168,27 +198,78 @@ impl Workspace {
             }
             return;
         }
-        if self.can_add_panes(profiles.len(), window, cx)
+        if self.can_add_panes(panes.len(), window, cx)
             && let Some(entry) = self.recovery.closed.remove(index)
         {
-            self.restore_closed_tab(entry, profiles, window, cx);
+            self.restore_closed_tab(entry, panes, window, cx);
         }
+    }
+
+    fn confirm_partial_reopen(
+        &self,
+        id: usize,
+        panes: &[RestorablePane],
+        skipped: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
+            return;
+        };
+        let indices: Vec<_> = panes.iter().map(|pane| pane.index).collect();
+        let names = panes
+            .iter()
+            .map(|pane| pane.profile.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let detail = format!("{}\n\n{}", skipped.render(), ui::display_name(&names));
+        let title = rustterm::trf!(i18n_key::WORKSPACE_RESTORE_PARTIAL, count = panes.len());
+        let response = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &[
+                tr(i18n_key::COMMON_CANCEL),
+                tr(i18n_key::WORKSPACE_RESTORE_UNCHANGED),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if response.await == Ok(1) {
+                let _ = this.update_in(cx, |ws, window, cx| {
+                    if permit.is_valid() {
+                        drop(permit);
+                        ws.reopen_with_consent(id, Some(&indices), window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn restore_closed_tab(
         &mut self,
         entry: ClosedTab,
-        profiles: Vec<Profile>,
+        panes: Vec<RestorablePane>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ids: Vec<_> = profiles.iter().map(|_| self.id()).collect();
-        let mapping = ids.iter().copied().enumerate().collect();
-        let Some(tab) = self.rebuild_tab(entry.tab, &mapping) else {
+        let ids: Vec<_> = panes.iter().map(|_| self.id()).collect();
+        let mapping = panes
+            .iter()
+            .map(|p| p.index)
+            .zip(ids.iter().copied())
+            .collect();
+        let partial =
+            entry.panes.len() != panes.len() || entry.skipped.missing + entry.skipped.changed > 0;
+        let Some(mut tab) = self.rebuild_tab(entry.tab, &mapping) else {
             return;
         };
-        for ((&id, profile), position) in ids.iter().zip(profiles).zip(entry.panes) {
-            self.install_pending(id, profile, position, cx);
+        for (&id, pane) in ids.iter().zip(panes) {
+            if partial && tab.focused == id {
+                tab.title.clone_from(&pane.profile.name);
+            }
+            self.install_pending(id, pane.profile, pane.position, cx);
         }
         // The reopened tab has a fresh identity. Keep it as a placement anchor
         // for earlier tabs without reusing any old menu or pane event targets.
@@ -202,7 +283,6 @@ impl Workspace {
             }
         }
         let host = self.host_mut(window);
-        host.zoomed = None;
         let before = entry
             .following
             .into_iter()

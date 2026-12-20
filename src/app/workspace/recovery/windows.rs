@@ -123,6 +123,7 @@ impl Workspace {
             title: tab.title,
             pinned: tab.pinned,
             focused,
+            zoomed: false,
             layout,
         })
     }

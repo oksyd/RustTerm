@@ -6,6 +6,8 @@ redis-add-an-ssh-profile-first-to-connect-through-a-tunnel = Add an SSH profile 
 
 redis-add-entry = Add entry
 
+redis-entry-already-exists = This field or member already exists. No changes were made.
+
 redis-add-redis-connection = Add Redis connection…
 
 redis-additional-redis-nodes = Additional Redis nodes
@@ -15,7 +17,8 @@ redis-additional-seed-nodes-host-port-separated-by-commas = Additional seed node
 
 redis-authentication-is-skipped-only-when-both-username-and-password-are = Authentication is skipped only when both username and password are blank. A named ACL user is authenticated even with an empty password. TLS can be enabled in connection settings.
 
-redis-batch-count = { $count } in this batch
+redis-back-to-pattern = Back to pattern matching · Esc
+
 
 redis-binary = Binary
 
@@ -27,11 +30,19 @@ redis-browse-data-visually-or-open-the-redis-console-below = Browse data visuall
 
 redis-changes-saved = Changes saved.
 
+redis-safe-write-rejected = Redis rejected the atomic write. Saving safely requires EVAL and permission to run the commands in the script.
+
+redis-channel = Channel
+
 redis-channel-pattern = Channel pattern
 
 redis-clear = Clear
 
+redis-clear-filter = Clear filter
+
 redis-cluster = Cluster
+
+redis-command = Command
 
 redis-command-history = ↑ / ↓ command history
 
@@ -43,7 +54,6 @@ redis-connection-failed = Connection failed
 
 redis-connections-and-transfers-will-close-unsaved-data-edits-and-pane = Connections and transfers will close. Unsaved data edits and pane history will be discarded. Submitted operations cannot be undone.
 
-redis-continue-scan = Continue scan
 
 redis-copy-key-name = Copy key name
 
@@ -63,9 +73,13 @@ redis-could-not-unlock-or-read-the-redis-ssh-private-key = Could not unlock or r
 
 redis-create-key = Create key
 
+redis-database-empty = This database is empty
+
 redis-database-index = Database index
 
 redis-database-number = Database number
+
+redis-database-rejected = Could not open DB { $database }. Check the database number and permissions.
 
 redis-db = DB
 
@@ -81,17 +95,16 @@ redis-deployment = Deployment
 
 redis-direct-connection = Direct connection
 
+redis-duration = Duration
+
 redis-edit-entry = Edit entry
 
-redis-edit-redis-data = Edit Redis data
 
 redis-edit-value = Edit value
 
 redis-enter-a-finite-numeric-score = Enter a finite numeric score.
 
 redis-enter-a-json-string-including-quotes-use-n-for-a = Enter a JSON string, including quotes. Use \n for a newline.
-
-redis-enter-a-nonnegative-database-number = Enter a nonnegative database number.
 
 redis-enter-inserts-a-newline-ctrl-enter-saves = Enter inserts a newline; Ctrl+Enter saves.
 
@@ -107,7 +120,10 @@ redis-entry-id = Entry ID
 
 redis-escaped-text = Escaped text
 
-redis-expired-or-missing = Expired or missing
+redis-exact = Exact
+
+redis-exact-key = Full key name
+
 
 redis-field = Field
 
@@ -127,7 +143,11 @@ redis-fields = Fields
 
 redis-filter-keys-e-g-user = Filter keys, e.g. user:*
 
-redis-formatted-preview = Formatted preview
+redis-find-metric = Find metrics or values
+redis-find-query = Find commands, IDs or times
+redis-filter-page = Find on this page
+
+redis-group-keys = Group keys by colon
 
 redis-host-and-port-identify-sentinel-sentinel-credentials-are-entered-separately = Host and port identify Sentinel. Sentinel credentials are entered separately when connecting.
 
@@ -141,9 +161,10 @@ redis-invalid-redis-connection-settings = Invalid Redis connection settings
 
 redis-invalid-response = Invalid response
 
-redis-json = JSON
 
 redis-json-strings-preserve-newlines-and-control-characters-example-hello-nworld = JSON strings preserve newlines and control characters. Example: "hello\nworld".
+
+redis-jump-to-key = Open an exact key without scanning · Enter
 
 redis-key = Key
 
@@ -177,9 +198,13 @@ redis-message-published-subscriber-count =
        *[other] Message published to { $count } subscribers
     }
 
-redis-missing = Missing
+redis-used-memory = Memory used
+redis-connected-clients = Clients
+redis-ops-per-second = Ops/sec
+redis-last-snapshot = Last successful refresh
+redis-metric = Metric
 
-redis-most-recent-100-slow-queries-duration-in-microseconds = Most recent 100 slow queries · duration in microseconds
+redis-missing = Missing
 
 redis-no-entries-in-this-page = No entries in this page.
 
@@ -187,13 +212,17 @@ redis-no-expiry = No expiry
 
 redis-no-keys-in-this-batch = No keys in this batch.
 
-redis-no-matches-in-this-batch-continue-scanning = No matches in this batch. Continue scanning.
+redis-no-matches-on-page = No matches on this page
+
+redis-no-matching-keys = No keys match this filter
 
 redis-no-results = No results
 
 redis-no-value-is-being-edited = No value is being edited.
 
 redis-page-copied = Page copied.
+
+redis-page-number = Page { $page }
 
 redis-pages-reflect-live-data-concurrent-writes-may-change-results = Pages reflect live data; concurrent writes may change results.
 
@@ -205,9 +234,6 @@ redis-publish = Publish
 
 redis-publish-channel = Publish channel
 
-redis-raw-preview = Raw preview
-
-redis-raw-value = Raw value
 
 redis-reading-value = Reading value…
 
@@ -217,7 +243,6 @@ redis-redis-acl-username = Redis ACL username
 
 redis-redis-authentication-failed = Redis authentication failed
 
-redis-redis-cli = Redis CLI
 
 redis-redis-cluster-redirected-the-request = Redis cluster redirected the request
 
@@ -229,11 +254,9 @@ redis-redis-connection-closed-reconnect-to-continue = Redis connection closed. R
 
 redis-redis-connection-timeout-must-be-between-1-and-600-seconds = Redis connection timeout must be between 1 and 600 seconds
 
-redis-redis-console = Redis console
+redis-redis-console = Console
 
 redis-redis-database-index-must-be-between-0-and-2147483647 = Redis database index must be between 0 and 2147483647
-
-redis-redis-error = Redis: { $error }
 
 redis-redis-host-and-port-are-reached-from-the-ssh-server = Redis host and port are reached from the SSH server. TLS still verifies the Redis hostname.
 
@@ -261,10 +284,11 @@ redis-redis-tls-verification-or-handshake-failed = Redis TLS verification or han
 
 redis-redis-topology-discovery-failed-check-the-seed-nodes-and-permissions = Redis topology discovery failed; check the seed nodes and permissions
 
-redis-redis-views = Redis views
-
 redis-refresh-keys = Refresh keys
 
+redis-reload-key-before-edit = Refresh the key before editing.
+redis-review-draft = Refresh before saving. Your draft will be kept.
+redis-draft-key-changed = The key expired or changed type. Copy the draft before cancelling.
 redis-refresh-value = Refresh value
 
 redis-refreshing-redis-data = Refreshing Redis data…
@@ -289,7 +313,7 @@ redis-seconds-1-removes-expiry = Seconds (-1 removes expiry)
 
 redis-select-a-key-first = Select a key first.
 
-redis-select-a-key-to-inspect-its-value = Select a key to inspect its value.
+redis-select-a-key-to-inspect-its-value = Select a key to view its data
 
 redis-selected-entry = Selected entry
 
@@ -305,6 +329,8 @@ redis-server-status = Server status
 
 redis-set-ttl = Set TTL
 
+redis-show-flat-keys = Show flat key list
+
 redis-show-keys = Show keys
 
 redis-show-value = Show value
@@ -319,11 +345,11 @@ redis-ssh-tunnel-via-name-user-host-port = SSH tunnel via { $name }: { $user }@{
 
 redis-standalone = Standalone
 
-redis-status-of-the-connected-redis-node = Status of the connected Redis node
-
 redis-stop-subscription = Stop subscription
 
 redis-subscribe = Subscribe
+
+redis-switch-database = Switch database · Enter to apply
 
 redis-text = Text
 
@@ -359,7 +385,7 @@ redis-this-change-cannot-be-undone = This change cannot be undone.
 
 redis-this-command-uses-keys-in-different-redis-cluster-slots = This command uses keys in different Redis Cluster slots
 
-redis-this-key-has-expired-or-was-deleted = This key has expired or was deleted.
+redis-this-key-has-expired-or-was-deleted = Key not found. It may have expired or been deleted.
 
 redis-this-pane-is-too-small-to-split-enlarge-the-window = This pane is too small to split. Enlarge the window or open the connection in a new tab.
 
@@ -373,6 +399,8 @@ redis-this-text-contains-control-characters-use-escaped-text-to-preserve = This 
 
 redis-this-value-is-paged-only-a-complete-value-can-be = This value is paged. Only a complete value can be edited.
 
+redis-time = Time
+
 redis-tls = TLS
 
 redis-tls-connection = TLS connection
@@ -383,7 +411,7 @@ redis-toggle-key-browser = Toggle key browser
 
 redis-toggle-pane-zoom-ctrl-shift-enter = Toggle pane zoom · Ctrl+Shift+Enter
 
-redis-toggle-redis-console = Toggle Redis console
+
 
 redis-ttl-is-too-large = TTL is too large.
 
@@ -409,3 +437,20 @@ redis-verify-the-ssh-tunnel-host-key = Verify the SSH tunnel host key
 
 redis-via-ssh-host = via SSH { $host }
 redis-no-messages = No messages have arrived yet.
+redis-load-more = Load more
+redis-key-browser-limit = Limit reached. Narrow the filter.
+redis-discard-draft = Discard unsaved changes in this tab?
+redis-overview = Overview
+redis-key-has-draft = This key has unsaved changes in another tab.
+redis-keep-preview = Double-click to keep this tab open
+redis-key-gestures = Click to preview · Double-click to keep a tab open
+redis-add-field = Add field
+redis-entry-actions = Entry actions
+redis-ttl-check = Refresh TTL
+redis-all-key-types = All types
+redis-key-type = Type
+redis-scan-type-rejected = Type filter rejected. Requires Redis 6 or later.
+redis-collapse-tools = Collapse panel
+redis-maximize-tools = Maximize panel
+redis-restore-tools = Restore panel
+redis-resize-tools = Drag to resize · Double-click to reset

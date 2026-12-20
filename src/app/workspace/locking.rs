@@ -334,7 +334,7 @@ impl Workspace {
         if let Some(Modal::Settings(form)) = &self.primary.ui.dialog.modal {
             form.update(cx, |form, cx| form.clear_lock_secrets(cx));
         }
-        if let Some(Modal::Profile(form)) = &self.primary.ui.dialog.modal {
+        if let Some(Modal::Profile { form, .. }) = &self.primary.ui.dialog.modal {
             form.update(cx, |form, cx| form.clear_sensitive(cx));
         }
         self.sidebar_overlay_requested = false;

@@ -1067,6 +1067,61 @@ fn profile_revision(profile: &Profile, profiles: &[Profile]) -> Option<Uuid> {
     Some(Uuid::new_v5(&profile.id, &bytes))
 }
 
+struct RestorablePane {
+    index: usize,
+    profile: Profile,
+    position: PanePosition,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SkippedPanes {
+    missing: usize,
+    changed: usize,
+}
+
+impl SkippedPanes {
+    fn resolve(
+        &mut self,
+        positions: impl IntoIterator<Item = PanePosition>,
+        profiles: &[Profile],
+    ) -> Vec<RestorablePane> {
+        let mut panes = Vec::new();
+        for (index, position) in positions.into_iter().enumerate() {
+            if let Some(profile) = profile_at_position(&position, profiles) {
+                panes.push(RestorablePane {
+                    index,
+                    profile,
+                    position,
+                });
+            } else if profiles.iter().any(|p| p.id == position.profile) {
+                self.changed += 1;
+            } else {
+                self.missing += 1;
+            }
+        }
+        panes
+    }
+
+    fn message(self) -> Option<Message> {
+        match (self.missing, self.changed) {
+            (0, 0) => None,
+            (count, 0) => Some(rustterm::msg!(
+                i18n_key::WORKSPACE_RESTORE_MISSING,
+                count = count
+            )),
+            (0, count) => Some(rustterm::msg!(
+                i18n_key::WORKSPACE_RESTORE_CHANGED,
+                count = count
+            )),
+            (missing, changed) => Some(rustterm::msg!(
+                i18n_key::WORKSPACE_RESTORE_SKIPPED,
+                missing = missing,
+                changed = changed
+            )),
+        }
+    }
+}
+
 pub(super) fn profile_at_position(
     position: &PanePosition,
     profiles: &[Profile],
@@ -2022,6 +2077,45 @@ mod tests {
             assert_eq!(ws.primary.tabs.len(), 2);
             assert_eq!(ws.primary.active, 0);
             assert!(matches!(ws.modal_in(window), Some(Modal::Auth { .. })));
+        });
+    }
+
+    #[gpui::test]
+    fn startup_reports_changed_and_missing_panes_even_if_none_are_left(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (mut config, state) = startup_layout(
+            &[
+                Profile::local("Removed", LocalConfig::default()),
+                Profile::local("Changed", LocalConfig::default()),
+            ],
+            0,
+        );
+        config.profiles.retain(|p| p.name != "Removed");
+        let changed = config
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == "Changed")
+            .unwrap();
+        changed.connection = Connection::Local(LocalConfig {
+            shell: "modified-shell.invalid".into(),
+            ..Default::default()
+        });
+        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+        owner.update_in(cx, |ws, _, _| {
+            assert_eq!(
+                ws.notices.latest(),
+                Some(&rustterm::msg!(
+                    i18n_key::WORKSPACE_RESTORE_SKIPPED,
+                    missing = 1usize,
+                    changed = 1usize
+                ))
+            );
+            assert!(ws.recovery.restoring.is_none());
+            assert!(
+                ws.panes.is_empty(),
+                "do not launch a fallback profile from the changed configuration"
+            );
         });
     }
 

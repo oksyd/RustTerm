@@ -343,7 +343,7 @@ impl RdpView {
                     bounds,
                     self.desktop_size,
                     self.zoom,
-                    self.pan,
+                    self.pan_offset(bounds),
                     self.device_scale,
                 );
                 f32::from(desktop.size.width) / f32::from(self.desktop_size.0.max(1))
@@ -664,7 +664,6 @@ impl RdpView {
         if action == Action::ToolbarMetrics {
             self.toolbar_metrics = !self.toolbar_metrics;
             self.display_changed(cx);
-            cx.notify();
             return;
         }
         let restore = !matches!(
@@ -714,8 +713,6 @@ impl RdpView {
                     self.displays.reset_viewport(LastResize::Cancelled);
                 }
                 self.zoom = zoom;
-                self.pan = (0., 0.);
-                self.restore_pan = None;
                 self.display_changed(cx);
                 self.request_resize(cx);
             }

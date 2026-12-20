@@ -62,6 +62,52 @@ fn accept(listener: TcpListener) -> TcpStream {
 }
 
 #[test]
+fn scan_type_applies_to_every_page_and_rejection_does_not_fetch_unfiltered_keys() {
+    let (listener, config) = mock_listener();
+    let server = thread::spawn(move || {
+        let mut socket = accept(listener);
+        let mut parser = redis::Parser::new();
+        for (cursor, kind, reply) in [
+            ("0", "hash", "*2\r\n$1\r\n5\r\n*0\r\n"),
+            ("5", "hash", "*2\r\n$1\r\n0\r\n*1\r\n$3\r\nk:1\r\n"),
+            ("0", "stream", "-ERR syntax error\r\n"),
+            ("0", "", "*2\r\n$1\r\n0\r\n*0\r\n"),
+        ] {
+            let mut expected = args(&[
+                b"SCAN",
+                cursor.as_bytes(),
+                b"MATCH",
+                b"k:*",
+                b"COUNT",
+                b"100",
+            ]);
+            if !kind.is_empty() {
+                expected.extend(args(&[b"TYPE", kind.as_bytes()]));
+            }
+            assert_eq!(read_command(&mut parser, &mut socket), Some(expected));
+            socket.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let client = block_on(RedisClient::connect(config, None)).unwrap();
+    let scan = |cursor, kind| block_on(client.scan_with_type(0, cursor, b"k:*", Some(kind)));
+    assert_eq!(scan(0, KeyType::Missing), Err(RedisError::InvalidCommand));
+    assert_eq!(
+        scan(0, KeyType::Unsupported),
+        Err(RedisError::InvalidCommand)
+    );
+    let page = scan(0, KeyType::Hash).unwrap();
+    assert!(page.keys.is_empty());
+    assert_eq!(
+        scan(page.next_cursor, KeyType::Hash).unwrap().keys,
+        [b"k:1".to_vec()]
+    );
+    assert_eq!(scan(0, KeyType::Stream), Err(RedisError::Server));
+    assert!(block_on(client.scan(0, 0, b"k:*")).unwrap().keys.is_empty());
+    client.close();
+    server.join().unwrap();
+}
+
+#[test]
 fn mock_auth_database_scan_and_binary_responses_use_one_connection() {
     let (listener, config) = mock_listener();
     let commands = Arc::new(Mutex::new(Vec::new()));
@@ -131,6 +177,38 @@ fn explicit_acl_user_without_secret_sends_empty_password_auth() {
     let client = block_on(RedisClient::connect(config, None)).unwrap();
     client.close();
     server.join().unwrap();
+}
+
+#[test]
+fn rejected_atomic_edits_report_the_requirement_without_retrying_a_plain_write() {
+    for reply in [
+        b"-NOPERM EVAL is not allowed\r\n".as_slice(),
+        b"-ERR unknown command 'eval'\r\n".as_slice(),
+    ] {
+        let (listener, config) = mock_listener();
+        let server = thread::spawn(move || {
+            let mut socket = accept(listener);
+            let mut parser = redis::Parser::new();
+            assert_eq!(read_command(&mut parser, &mut socket).unwrap()[0], b"EVAL");
+            socket.write_all(reply).unwrap();
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).unwrap(), 0);
+        });
+        let client = block_on(RedisClient::connect(config, None)).unwrap();
+        let edit = args(&[
+            b"EVAL",
+            SAVE_LIST_SCRIPT.as_bytes(),
+            b"1",
+            b"list",
+            b"0",
+            b"before",
+            b"after",
+        ]);
+        let error = block_on(client.command(0, edit)).unwrap_err();
+        client.close();
+        server.join().unwrap();
+        assert_eq!(error.diagnostic_code(), "redis-error-safe-write-rejected");
+    }
 }
 
 #[test]
@@ -329,6 +407,54 @@ fn redis_live_smoke() {
         .ttl_ms;
     assert!(ttl > 0 && ttl <= 5000);
     command(0, args(&[b"HSET", &keys[1], b"field", b"edited"]));
+    // Simulate another client replacing or deleting the exact field/member
+    // after the editor took a snapshot. A stale write must never recreate it.
+    for (script, key, get, del, old, new) in [
+        (
+            SAVE_HASH_SCRIPT,
+            &keys[1],
+            b"HGET".as_slice(),
+            b"HDEL".as_slice(),
+            b"".as_slice(),
+            b"v\0\xff".as_slice(),
+        ),
+        (
+            SAVE_ZSET_SCRIPT,
+            &keys[4],
+            b"ZSCORE".as_slice(),
+            b"ZREM".as_slice(),
+            b"2.25".as_slice(),
+            b"3.5".as_slice(),
+        ),
+    ] {
+        let field = b"m\0\xff";
+        if script == SAVE_HASH_SCRIPT {
+            command(0, args(&[b"HSET", key, field, old]));
+        } else {
+            command(0, args(&[b"ZADD", key, old, field]));
+        }
+        let replace = |key: &[u8], original: &[u8]| {
+            command(
+                0,
+                args(&[b"EVAL", script.as_bytes(), b"1", key, field, original, new]),
+            )
+        };
+        assert_eq!(replace(key, old), RedisValue::Integer(1));
+        assert_eq!(replace(key, old), RedisValue::Integer(0));
+        assert_eq!(
+            command(0, args(&[get, key, field])),
+            RedisValue::Bytes(new.to_vec())
+        );
+        assert_eq!(command(0, args(&[del, key, field])), RedisValue::Integer(1));
+        assert_eq!(replace(key, new), RedisValue::Integer(0));
+        assert_eq!(command(0, args(&[get, key, field])), RedisValue::Nil);
+        assert_eq!(replace(&keys[2], old), RedisValue::Integer(0));
+        assert_eq!(replace(&keys[6], old), RedisValue::Integer(0));
+        assert_eq!(
+            command(0, args(&[b"EXISTS", &keys[6]])),
+            RedisValue::Integer(0)
+        );
+    }
     let save_list = |key: &[u8], index: &[u8], original: &[u8]| {
         args(&[
             b"EVAL",

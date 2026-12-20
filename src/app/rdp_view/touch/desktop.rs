@@ -265,7 +265,7 @@ impl RdpView {
                 viewport,
                 image_size: self.image_size,
                 zoom: self.zoom,
-                pan: self.pan,
+                pan: self.pan_offset(viewport),
                 scale: window.scale_factor(),
                 toolbar: self
                     .fullscreen

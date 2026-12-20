@@ -283,6 +283,190 @@ fn release(cx: &mut VisualTestContext, key: &str) {
     });
 }
 
+#[gpui::test]
+fn actual_viewport_pans_both_axes_only_after_release(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    view.update_in(cx, |view, window, cx| {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(32.), px(24.)));
+        view.bounds = Some(bounds);
+        view.desktop_size = view.image_size;
+        view.device_scale = 2.;
+        view.zoom = Zoom::Actual;
+        view.release_control(cx);
+        let wheel = gpui::ScrollWheelEvent {
+            position: bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(-5.), px(-3.))),
+            ..Default::default()
+        };
+        view.scroll(&wheel, window, cx);
+        assert_eq!(view.remote_position(bounds.origin, false), Some((10, 6)));
+        view.scroll(
+            &gpui::ScrollWheelEvent {
+                delta: gpui::ScrollDelta::Lines(point(0., -3.)),
+                ..wheel.clone()
+            },
+            window,
+            cx,
+        );
+        assert_eq!(view.remote_position(bounds.origin, false), Some((10, 48)));
+        view.control = control::KeyboardControl::Suspended;
+        view.scroll(&wheel, window, cx);
+        assert_eq!(view.remote_position(bounds.origin, false), Some((10, 48)));
+        view.control = control::KeyboardControl::LocalShortcuts;
+        view.scroll(&wheel, window, cx);
+        assert_eq!(view.remote_position(bounds.origin, false), Some((10, 48)));
+        view.release_control(cx);
+        view.relative.enabled = true;
+        view.scroll(&wheel, window, cx);
+        assert_eq!(view.remote_position(bounds.origin, false), Some((10, 48)));
+        view.relative.enabled = false;
+        view.scroll(
+            &gpui::ScrollWheelEvent {
+                modifiers: Modifiers::control() | Modifiers::shift() | Modifiers::alt(),
+                ..wheel
+            },
+            window,
+            cx,
+        );
+        assert_eq!(view.remote_position(bounds.origin, false), Some((16, 48)));
+    });
+}
+
+#[gpui::test]
+fn actual_viewport_saves_one_position_after_continuous_scrolling(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    let mut events = cx.cx.events(&view);
+    let mut saved_positions = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                PaneEvent::RdpViewChanged { view, .. } => Some(view.pan),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let scroll = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(64.), px(48.)));
+            view.bounds = Some(bounds);
+            view.device_scale = 1.;
+            view.zoom = Zoom::Actual;
+            view.release_control(cx);
+            let wheel = gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(-2.), px(-3.))),
+                ..Default::default()
+            };
+            for _ in 0..8 {
+                view.scroll(&wheel, window, cx);
+            }
+            (
+                view.remote_position(bounds.origin, false),
+                view.view_state().pan,
+            )
+        })
+    };
+    let (origin, expected) = scroll(cx);
+    assert_eq!(origin, Some((16, 24)));
+    assert!(saved_positions().is_empty());
+    advance_resize(cx, 500);
+    assert_eq!(saved_positions(), vec![expected]);
+    let (origin, last) = scroll(cx);
+    assert_eq!(origin, Some((32, 48)));
+    view.update(&mut cx.cx, |view, cx| {
+        assert_eq!(view.take_pending_view().unwrap().pan, last);
+        view.close(cx);
+    });
+    advance_resize(cx, 500);
+    assert!(saved_positions().is_empty());
+}
+
+#[gpui::test]
+fn actual_viewport_keeps_the_viewed_region_across_display_choices(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    view.update_in(cx, |view, window, cx| {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(64.), px(48.)));
+        view.bounds = Some(bounds);
+        view.desktop_size = view.image_size;
+        view.device_scale = 1.;
+        view.zoom = Zoom::Actual;
+        view.release_control(cx);
+        view.scroll(
+            &gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(-52.), px(-31.))),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        let saved = view.view_state().pan;
+        for action in [Action::Fit, Action::Actual, Action::Actual] {
+            view.toggle_menu(Page::Display, window, cx);
+            view.run_menu_action(action, window, cx);
+            assert_eq!(view.view_state().pan, saved);
+            if action == Action::Actual {
+                assert_eq!(view.remote_position(bounds.origin, false), Some((52, 31)));
+            }
+        }
+    });
+}
+
+#[gpui::test]
+fn actual_viewport_tracks_the_painted_size_and_preserves_axes_that_temporarily_fit(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _connection) = connected_desktop(app);
+    view.update_in(cx, |view, window, cx| {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(64.), px(48.)));
+        view.desktop_size = (1920, 1080); // New layout announced before its first frame.
+        view.device_scale = 1.;
+        view.zoom = Zoom::Actual;
+        view.release_control(cx);
+        let edge = gpui::ScrollWheelEvent {
+            position: bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(-500.), px(-500.))),
+            ..Default::default()
+        };
+        view.bounds = Some(bounds);
+        view.scroll(&edge, window, cx);
+        assert_eq!(view.view_state().pan, (u16::MAX, u16::MAX));
+        let wide = Bounds::new(bounds.origin, size(px(200.), px(48.)));
+        view.bounds = Some(wide);
+        view.scroll(
+            &gpui::ScrollWheelEvent {
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(20.))),
+                ..edge
+            },
+            window,
+            cx,
+        );
+        view.bounds = Some(bounds);
+        assert_eq!(view.remote_position(bounds.origin, false), Some((64, 28)));
+    });
+}
+
+#[gpui::test]
+fn control_hint_keeps_the_fullscreen_title_and_controls_in_place(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    cx.update(|window, cx| {
+        window.toggle_fullscreen();
+        view.update(cx, |view, cx| {
+            view.toolbar_pinned = true;
+            cx.notify();
+        });
+    });
+    let title = cx.debug_bounds("rdp-session-title").unwrap();
+    let exit = cx.debug_bounds("rdp-exit-fullscreen").unwrap();
+    let hint = cx.debug_bounds("rdp-control-hint").unwrap();
+    assert_eq!(hint.intersect(&title), hint);
+    take_control(&view, cx);
+    view.update(&mut cx.cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-control-hint").is_none());
+    assert_eq!(cx.debug_bounds("rdp-session-title").unwrap(), title);
+    assert_eq!(cx.debug_bounds("rdp-exit-fullscreen").unwrap(), exit);
+}
+
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn cancelling_the_file_picker_keeps_an_incoming_transfer(app: &mut gpui::TestAppContext) {

@@ -3,6 +3,7 @@ mod auth_prompt;
 mod clipboard;
 mod command_view;
 mod connection_progress;
+mod data_workspace;
 mod database_view;
 mod diagnostics;
 mod docker_view;
@@ -14,6 +15,7 @@ mod input_capture;
 #[cfg(windows)]
 mod instance_activation;
 mod interaction;
+mod json_view;
 mod layout;
 mod local_picker;
 mod pane;

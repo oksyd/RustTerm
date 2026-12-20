@@ -43,6 +43,20 @@ struct PowerTask {
     _task: Task<()>,
 }
 
+#[derive(Clone)]
+enum PowerIssue {
+    Unconfirmed(Message),
+    Failed(Message),
+}
+
+impl PowerIssue {
+    fn render(&self) -> String {
+        match self {
+            Self::Unconfirmed(message) | Self::Failed(message) => message.render(),
+        }
+    }
+}
+
 impl PowerTask {
     fn description(vm: &Vm, action: PowerAction) -> Message {
         let action = Message::new(match action {
@@ -63,6 +77,16 @@ impl PowerTask {
             operation = self.description.clone(),
             reason = reason
         )
+    }
+
+    fn issue(&self, error: PveError) -> PowerIssue {
+        let unconfirmed = matches!(error, PveError::Unconfirmed);
+        let message = self.error(Message::from_error(error));
+        if unconfirmed {
+            PowerIssue::Unconfirmed(message)
+        } else {
+            PowerIssue::Failed(message)
+        }
     }
 }
 
@@ -88,6 +112,7 @@ pub struct PveView {
     client: Option<Arc<PveClient>>,
     vms: Vec<Vm>,
     visible_rows: Vec<usize>,
+    order: filter::Order,
     selected: Option<u32>,
     node: Option<String>,
     state: Option<VmStatus>,
@@ -102,7 +127,7 @@ pub struct PveView {
     power: Option<PowerTask>,
     poll: Option<Task<()>>,
     error: Option<Message>,
-    operation_error: Option<Message>,
+    operation_error: Option<PowerIssue>,
     visible: bool,
     layout: PanelLayout,
     show_close: bool,
@@ -166,6 +191,7 @@ impl PveView {
             client: None,
             vms: Vec::new(),
             visible_rows: Vec::new(),
+            order: filter::Order::default(),
             selected: None,
             node: None,
             state: None,
@@ -325,16 +351,34 @@ impl PveView {
         }
         cx.notify();
     }
+    // A submitted task lives on the server. Carry only its notice across a
+    // reconnect, never the request or the polling task.
+    fn unconfirmed_operation(&self) -> Option<PowerIssue> {
+        if let Some(task) = &self.power {
+            return Some(task.issue(PveError::Unconfirmed));
+        }
+        self.operation_error
+            .as_ref()
+            .filter(|issue| matches!(issue, PowerIssue::Unconfirmed(_)))
+            .cloned()
+    }
+
+    pub(in crate::app) fn restore_power_notice(&mut self, previous: &Self) {
+        if self.config.same_auth_identity(&previous.config) {
+            self.operation_error = previous.unconfirmed_operation();
+        }
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.trust = None;
         self.loading = None;
         self.acl = None;
+        self.operation_error = self.unconfirmed_operation();
         self.power = None;
         self.poll = None;
         self.client = None;
         self.clear_inventory(cx);
         self.error = None;
-        self.operation_error = None;
         cx.emit(PaneEvent::Activity);
         cx.notify();
     }
@@ -441,7 +485,7 @@ impl PveView {
             self.poll = None;
             self.loading = None;
             if let Some(task) = self.power.take() {
-                self.operation_error = Some(task.error(Message::from_error(PveError::Unconfirmed)));
+                self.operation_error = Some(task.issue(PveError::Unconfirmed));
             }
             self.clear_inventory(cx);
             cx.emit(PaneEvent::Activity);
@@ -467,6 +511,7 @@ impl PveView {
             self.node.as_deref(),
             self.state,
         );
+        self.order.apply(&mut self.visible_rows, &self.vms);
         if self.selected_row().is_none() {
             self.select(self.visible_rows.first().map(|&row| self.vms[row].id), cx);
         }
@@ -676,9 +721,7 @@ impl PveView {
                         this.error = this.error.take().map(|reason| task.error(reason));
                     }
                     other => {
-                        this.operation_error = other
-                            .err()
-                            .map(|error| task.error(Message::from_error(error)));
+                        this.operation_error = other.err().map(|error| task.issue(error));
                         if this.client.is_some() {
                             this.update_inventory(inventory, cx);
                         }
@@ -886,6 +929,98 @@ fn a_refresh_failure_keeps_the_selected_guest_until_a_new_snapshot_or_access_rev
                 "an empty successful snapshot is authoritative"
             );
         })
+    });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[gpui::test]
+fn disconnect_during_power_control_keeps_the_unconfirmed_operation_until_acknowledged(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = inventory_test_view(app);
+    view.update(&mut cx.cx, |view, cx| {
+        let vm = Vm {
+            id: 105,
+            name: "build".into(),
+            node: "node".into(),
+            status: VmStatus::Running,
+            cpus: 2,
+            max_memory: 1024,
+        };
+        view.loading = Some(cx.spawn(async |_, _| std::future::pending().await));
+        view.power = Some(PowerTask {
+            description: PowerTask::description(&vm, PowerAction::Stop),
+            _task: cx.spawn(async |_, _| std::future::pending().await),
+        });
+        cx.notify();
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let disconnect = cx.debug_bounds("pve-session-control").unwrap().center();
+    cx.simulate_click(disconnect, Default::default());
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(!view.is_running() && view.power_feedback().is_none());
+        let notice = view
+            .operation_error
+            .as_ref()
+            .expect("disconnect lost the pending task")
+            .render();
+        assert!(notice.contains(tr(msg::PVE_STOP)));
+        assert!(notice.contains("build (VM 105)"));
+        assert!(notice.contains(tr(msg::PVE_API_TASK_UNCONFIRMED)));
+    });
+    let mut events = cx.cx.events(&view);
+    let reconnect = cx.debug_bounds("pve-session-control").unwrap().center();
+    cx.simulate_click(reconnect, Default::default());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, PaneEvent::Reconnect(7)))
+    );
+    view.update(&mut cx.cx, |view, cx| {
+        view.update_inventory(Ok(vec![]), cx);
+        assert!(view.operation_error.is_some() && view.power.is_none());
+    });
+    cx.run_until_parked();
+    let dismiss = cx
+        .debug_bounds("pve-dismiss-power-notice")
+        .unwrap()
+        .center();
+    cx.simulate_click(dismiss, Default::default());
+    view.read_with(cx, |view, _| assert!(view.operation_error.is_none()));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[gpui::test]
+fn reconnect_carries_only_the_warning_for_the_same_pve_identity(app: &mut gpui::TestAppContext) {
+    let (previous, _) = inventory_test_view(app);
+    let (current, cx) = inventory_test_view(app);
+    previous.update(&mut cx.cx, |previous, cx| {
+        previous.power = Some(PowerTask {
+            description: rustterm::msg!(
+                msg::PVE_GUEST_OPERATION,
+                action = Message::new(msg::PVE_START),
+                vm = "web (VM 111)"
+            ),
+            _task: cx.spawn(async |_, _| std::future::pending().await),
+        });
+        previous.close(cx);
+    });
+    current.update(&mut cx.cx, |current, cx| {
+        let previous = previous.read(cx);
+        let original = current.config.clone();
+        current.config.endpoint = "https://other.example:8006".into();
+        current.restore_power_notice(previous);
+        assert!(current.operation_error.is_none());
+        current.config = original.clone();
+        current.config.auth = rustterm::config::PveAuth::Password("other@pam".into());
+        current.restore_power_notice(previous);
+        assert!(current.operation_error.is_none());
+        current.config = original;
+        current.restore_power_notice(previous);
+        current.update_inventory(Ok(vec![]), cx);
+        let notice = current.operation_error.as_ref().unwrap().render();
+        assert!(notice.contains("web (VM 111)") && notice.contains(tr(msg::PVE_START)));
+        assert!(current.power.is_none());
     });
 }
 

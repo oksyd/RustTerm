@@ -311,7 +311,35 @@ impl RdpView {
                     cx.stop_propagation();
                 }),
             )
-            .child(div().min_w_0().truncate().child(self.title.clone()))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .truncate()
+                            .line_height(px(14.))
+                            .child(self.title.clone()),
+                    )
+                    .when(
+                        !self.captures_keyboard()
+                            && self.input_enabled()
+                            && self.has_live_desktop(),
+                        |label| {
+                            label.child(
+                                div()
+                                    .debug_selector(|| "rdp-control-hint".into())
+                                    .truncate()
+                                    .text_color(rgb(ui::colors().muted))
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .child(tr(self.control_badge())),
+                            )
+                        },
+                    ),
+            )
             .when(can_switch, |title| {
                 title
                     .tab_index(0)

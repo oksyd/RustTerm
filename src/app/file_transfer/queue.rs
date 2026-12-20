@@ -110,7 +110,7 @@ pub(super) struct TransferQueue {
     deferred_downloads: VecDeque<(usize, SftpConflictPolicy, TransferJob)>,
     next_transfer: usize,
     pub(super) summary_batch: Option<usize>,
-    pub(super) refresh_after_upload: bool,
+    pub(super) uploaded_directories: BTreeSet<String>,
 }
 
 impl TransferQueue {
@@ -205,8 +205,8 @@ impl TransferQueue {
                     row.retry = None;
                     let progress = transfer.progress();
                     row.transfer = Some(transfer);
-                    self.refresh_after_upload |=
-                        row.update_progress(progress, &mut self.deferred_downloads);
+                    self.uploaded_directories
+                        .extend(row.update_progress(progress, &mut self.deferred_downloads));
                     slots -= 1;
                 }
                 // Another channel may still be releasing its permit. Keep the item queued
@@ -231,8 +231,8 @@ impl TransferQueue {
             if let Some(transfer) = &row.transfer {
                 let progress = transfer.progress();
                 if progress != row.progress {
-                    self.refresh_after_upload |=
-                        row.update_progress(progress, &mut self.deferred_downloads);
+                    self.uploaded_directories
+                        .extend(row.update_progress(progress, &mut self.deferred_downloads));
                     changed = true;
                 }
             }

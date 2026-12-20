@@ -7,7 +7,11 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.interactive() || self.input_composing(cx) || !self.cell_edit_focused(window, cx) {
+        if !self.interactive()
+            || !self.document_actions_visible()
+            || self.input_composing(cx)
+            || !self.cell_edit_focused(window, cx)
+        {
             return;
         }
         let modifiers = event.keystroke.modifiers;
@@ -70,15 +74,26 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.page != WorkspacePage::Document
-            || self.object_menu.is_some()
+        if !self.document_actions_visible()
+            || self
+                .table_workspace()
+                .is_some_and(|table| !table.grid_visible())
             || !self.focus.is_focused(window)
-            || self.documents[self.active_document].value_view.is_some()
         {
             return false;
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if key == "c"
+            && modifiers.control
+            && !modifiers.shift
+            && !modifiers.alt
+            && !modifiers.platform
+            && self.documents[self.active_document].selected_cell.is_some()
+        {
+            self.copy_cell(cx);
+            return true;
+        }
         if modifiers.control || modifiers.alt || modifiers.platform {
             return false;
         }
@@ -124,6 +139,17 @@ impl DatabaseView {
             .position(|index| *index == row)
             .unwrap_or(0);
         let last = document.visible_rows.len() - 1;
+        let page = || {
+            let height = document
+                .result_scroll
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size
+                .height;
+            (f32::from(height) / sizing::ROW_HEIGHT).floor().max(1.) as usize
+        };
         let (visible, column) = match key {
             "up" => (visible.saturating_sub(1), column),
             "down" => ((visible + 1).min(last), column),
@@ -131,8 +157,8 @@ impl DatabaseView {
             "right" => (visible, (column + 1).min(columns - 1)),
             "home" => (visible, 0),
             "end" => (visible, columns - 1),
-            "pageup" => (visible.saturating_sub(20), column),
-            "pagedown" => ((visible + 20).min(last), column),
+            "pageup" => (visible.saturating_sub(page()), column),
+            "pagedown" => ((visible + page()).min(last), column),
             _ => return false,
         };
         let row = document.visible_rows[visible];
@@ -151,8 +177,11 @@ impl DatabaseView {
             .result_scroll
             .scroll_to_item(visible, gpui::ScrollStrategy::Center);
         let widths = &document.column_widths[document.result_index];
-        let left: f32 = widths[..column].iter().sum();
-        let width = widths[column];
+        let left: f32 = widths[..column]
+            .iter()
+            .map(sizing::ColumnWidth::pixels)
+            .sum();
+        let width = widths[column].pixels();
         let viewport = f32::from(document.horizontal_scroll.bounds().size.width);
         let mut offset = document.horizontal_scroll.offset();
         let scroll = -f32::from(offset.x);

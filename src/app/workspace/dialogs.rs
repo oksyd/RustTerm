@@ -177,7 +177,7 @@ impl Workspace {
                     .into_any_element(),
                 None,
             ),
-            Modal::Profile(form) => (
+            Modal::Profile { form, .. } => (
                 if form.read(cx).original.is_some() {
                     tr(i18n_key::WORKSPACE_EDIT_SESSION)
                 } else {
@@ -196,7 +196,11 @@ impl Workspace {
                     }
                 },
                 form.clone().into_any_element(),
-                Some(tr(i18n_key::COMMON_SAVE)),
+                Some(tr(if self.retry_on_save(cx).is_some() {
+                    i18n_key::WORKSPACE_SAVE_AND_RETRY
+                } else {
+                    i18n_key::COMMON_SAVE
+                })),
             ),
             Modal::Settings(form) => (
                 tr(i18n_key::COMMON_SETTINGS),
@@ -283,12 +287,12 @@ impl Workspace {
         let settings = matches!(modal, Modal::Settings(_));
         let settings_offset =
             settings.then(|| SettingsPosition::constrained(self.settings_position.offset, window));
-        let profile = matches!(modal, Modal::Profile(_));
+        let profile = matches!(modal, Modal::Profile { .. });
         let preferences = settings || profile;
         let settings_dirty = settings && save_label.is_some() && !self.save_failed;
         let sync_pending =
             matches!(modal, Modal::Settings(form) if form.read(cx).has_sync_edits(cx));
-        let profile_status = if let Modal::Profile(form) = modal {
+        let profile_status = if let Modal::Profile { form, .. } = modal {
             let form = form.read(cx);
             (form.original.is_some() && form.is_dirty(cx)).then(|| {
                 form.has_desktop_edits(cx)
@@ -371,7 +375,7 @@ impl Workspace {
                         .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_settings_drag))
                 })
                 .when(profile, |header| {
-                    if let Modal::Profile(form) = modal {
+                    if let Modal::Profile { form, .. } = modal {
                         header.child(ui::icon(form.read(cx).kind.icon()).size(px(18.)))
                     } else {
                         header
@@ -431,7 +435,7 @@ impl Workspace {
             );
         }
         let test = match modal {
-            Modal::Profile(form) => form.read(cx).test.as_ref(),
+            Modal::Profile { form, .. } => form.read(cx).test.as_ref(),
             _ => None,
         };
         let running = test.filter(|test| test.is_running()).map(|t| t.scope);
@@ -464,7 +468,8 @@ impl Workspace {
                         .tab_index(0)
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                if let Some(Modal::Profile(form)) = &this.primary.ui.dialog.modal
+                                if let Some(Modal::Profile { form, .. }) =
+                                    &this.primary.ui.dialog.modal
                                     && form
                                         .read(cx)
                                         .test
@@ -512,11 +517,11 @@ impl Workspace {
                                 .when(sync_pending && !settings_dirty, |status| status.child(tr(i18n_key::SYNC_PENDING))),
                         ))
                 })
-                .when(matches!(modal, Modal::Profile(form) if form.read(cx).kind != ProfileKind::Local), |footer| {
+                .when(matches!(modal, Modal::Profile { form, .. } if form.read(cx).kind != ProfileKind::Local), |footer| {
                     footer
                         .child(ui::text_button_with_reason("test-profile", if running == Some(ProbeScope::Destination) {
                             tr(i18n_key::CONNECTIONS_CANCEL_TEST)
-                        } else if matches!(modal, Modal::Profile(form) if form.read(cx).kind == ProfileKind::Sqlite) {
+                        } else if matches!(modal, Modal::Profile { form, .. } if form.read(cx).kind == ProfileKind::Sqlite) {
                             tr(i18n_key::DATABASE_CHECK_DATABASE_ACCESS)
                         } else {
                             tr(i18n_key::CONNECTIONS_TEST_CONNECTION)

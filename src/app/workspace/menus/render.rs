@@ -243,7 +243,7 @@ impl Workspace {
                 MenuAction::Highlight => self.config.settings.highlight,
                 MenuAction::Sidebar => self.sidebar_visible,
                 MenuAction::Session(super::PaneCommand::Zoom) => {
-                    self.window_selection(window).1.is_some()
+                    self.host(window).selected().is_some_and(|tab| tab.zoomed)
                 }
                 _ => false,
             };
@@ -255,8 +255,9 @@ impl Workspace {
                         |row| row.debug_selector(|| "menu-zoom".into()),
                     )
                     .when_some(disabled, |row, reason| row.tooltip(ui::hint(tr(reason))))
-                    .when(dynamic_label && enabled, |row| {
-                        row.tooltip(ui::hint(caption.clone()))
+                    .when(dynamic_label && enabled, |row| match tab {
+                        Some(tab) => row.tooltip(Self::tab_hint(tab.id, caption.clone(), cx)),
+                        None => row.tooltip(ui::hint(caption.clone())),
                     })
                     .h(px(ROW_HEIGHT))
                     .px_3()
@@ -323,7 +324,17 @@ impl Workspace {
                                 )
                             }),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(caption))
+                    .child(match tab {
+                        Some(tab) => {
+                            self.workspace_tab_label(tab, self.pane_protected(tab.focused, cx))
+                        }
+                        None => div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(caption)
+                            .into_any_element(),
+                    })
                     .when(submenu, |d| d.child(icon(Icon::ChevronRight).size(px(12.))))
                     .when(tab.is_some_and(|tab| tab.pinned), |d| {
                         d.child(

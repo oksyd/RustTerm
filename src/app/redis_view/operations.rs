@@ -1,11 +1,15 @@
 use super::*;
-use crate::app::ui::{ButtonStyle, text_button_with_reason};
-use gpui::{AnyElement, div, prelude::*, px, rgb, uniform_list};
-use rustterm::i18n::messages as i18n_key;
+use rows::{Messages, Row, operation_rows};
+
+mod report;
+use report::Report;
+mod rows;
+mod view;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Section {
     Keys,
+    Console,
     Server,
     SlowLog,
     PubSub,
@@ -14,6 +18,7 @@ pub(super) enum Section {
 impl Section {
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::Console => i18n_key::REDIS_REDIS_CONSOLE,
             Self::Keys => i18n_key::REDIS_KEYS,
             Self::Server => i18n_key::REDIS_SERVER_STATUS,
             Self::SlowLog => i18n_key::REDIS_SLOW_QUERIES,
@@ -22,60 +27,99 @@ impl Section {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubscriptionStatus {
+    Idle,
+    Connecting,
+    Listening,
+}
+
 pub(super) struct Operations {
-    pub section: Section,
-    rows: Vec<Message>,
-    messages: std::collections::VecDeque<String>,
-    message_bytes: usize,
+    server: Report,
+    slow: Report,
+    pub server_version: Option<gpui::SharedString>,
+    messages: Messages,
     pub pattern: Entity<TextInput>,
     pub channel: Entity<TextInput>,
     pub payload: Entity<TextInput>,
-    scroll: UniformListScrollHandle,
-    task: Option<Task<()>>,
+    publishing: Option<Task<()>>,
     subscription: Option<Task<()>>,
-    subscribed: bool,
-    subscribing: bool,
-    busy: bool,
+    status: SubscriptionStatus,
 }
 impl Operations {
     pub fn new(cx: &mut Context<RedisView>) -> Self {
         Self {
-            section: Section::Keys,
-            rows: Vec::new(),
-            messages: std::collections::VecDeque::new(),
-            message_bytes: 0,
+            server: Report::default(),
+            slow: Report::default(),
+            server_version: None,
+            messages: Messages::default(),
             pattern: input(i18n_key::REDIS_CHANNEL_PATTERN, "*", cx),
             channel: input(i18n_key::REDIS_PUBLISH_CHANNEL, "", cx),
             payload: input(i18n_key::REDIS_MESSAGE, "", cx),
-            scroll: UniformListScrollHandle::default(),
-            task: None,
+            publishing: None,
             subscription: None,
-            subscribed: false,
-            subscribing: false,
-            busy: false,
+            status: SubscriptionStatus::Idle,
         }
     }
+    pub(super) fn subscribed(&self) -> bool {
+        self.status != SubscriptionStatus::Idle
+    }
+
+    fn report_mut(&mut self, section: Section) -> &mut Report {
+        if section == Section::SlowLog {
+            &mut self.slow
+        } else {
+            &mut self.server
+        }
+    }
+
+    fn set_report(&mut self, section: Section, value: RedisValue) {
+        self.report_mut(section)
+            .install(operation_rows(section, value));
+        // Reuse an explicitly requested INFO report. Browsing keys needs no
+        // additional permission or startup round trip.
+        if section == Section::Server {
+            self.server_version = self.server.rows.iter().find_map(|row| match row {
+                Row::Metric(name, version)
+                    if name == "redis_version"
+                        && !version.is_empty()
+                        && version.len() <= 32
+                        && version
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b)) =>
+                {
+                    Some(version.clone())
+                }
+                _ => None,
+            });
+        }
+    }
+
     pub fn disconnect(&mut self) {
-        self.task = None;
+        self.server_version = None;
+        self.server = Report::default();
+        self.slow = Report::default();
+        self.publishing = None;
         self.subscription = None;
-        self.subscribed = false;
-        self.subscribing = false;
-        self.busy = false;
+        self.status = SubscriptionStatus::Idle;
     }
 }
 impl RedisView {
-    pub(super) fn disabled_reason(&self) -> Option<&'static str> {
-        if self.busy.is_some() {
-            Some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_REDIS_REQUEST_TO_FINISH)
-        } else if self.native_pending {
-            Some(i18n_key::COMMON_CLOSE_THE_CURRENT_DIALOG_TO_CONTINUE)
-        } else if self.editor.is_some() {
-            Some(i18n_key::REDIS_SAVE_OR_CANCEL_THE_CURRENT_EDIT_BEFORE_NAVIGATING)
-        } else if self.state != ConnectionState::Connected {
-            Some(i18n_key::COMMON_CONNECT_TO_REDIS_TO_USE_THIS_ACTION)
+    fn report(&self) -> &Report {
+        if self.workspace.selected() == Section::SlowLog {
+            &self.ops.slow
         } else {
-            None
+            &self.ops.server
         }
+    }
+    pub(super) fn active_report_filter(&self) -> Option<&Entity<TextInput>> {
+        match self.workspace.selected() {
+            Section::Server | Section::SlowLog => self.report().filter.as_ref(),
+            _ => None,
+        }
+    }
+    pub(super) fn clear_report_filter(&mut self, cx: &mut Context<Self>) {
+        self.ops.report_mut(self.workspace.selected()).clear(cx);
     }
 
     pub(super) fn can_select_section(&self) -> bool {
@@ -83,10 +127,11 @@ impl RedisView {
     }
 
     pub(super) fn section_blocker(&self) -> Option<&'static str> {
-        self.disabled_reason()
+        self.request_blocker()
             .or(self
                 .ops
-                .busy
+                .publishing
+                .is_some()
                 .then_some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_REDIS_REQUEST_TO_FINISH))
             .or(self
                 .window_state
@@ -100,31 +145,48 @@ impl RedisView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_state.is_locked() || self.ops.busy || !self.available(cx) {
+        if !self.can_switch_tab() {
             return;
         }
-        self.ops.section = section;
-        if section == Section::PubSub {
-            self.ops.pattern.read(cx).focus(window);
-        } else {
-            self.focus.focus(window);
+        self.workspace.select(section);
+        self.error = None;
+        self.clear_success();
+        match section {
+            Section::Console => self.console.input.read(cx).focus(window),
+            Section::PubSub if self.ops.status == SubscriptionStatus::Idle => {
+                self.ops.pattern.read(cx).focus(window)
+            }
+            Section::Keys => self.focus.focus(window),
+            _ => self.tool_focus.focus(window),
         }
-        self.ops.rows.clear();
         if matches!(section, Section::Server | Section::SlowLog) {
-            self.refresh_operations(cx);
+            let report = self.ops.report_mut(section);
+            report.ensure_filter(section, cx);
+            if !report.loaded() {
+                self.refresh_operations(cx);
+            } else if let Some(error) = report.error.clone() {
+                self.error = Some(ViewError::Backend(error));
+            }
         }
+        if section == Section::Keys {
+            self.load_document(false, cx);
+        }
+        self.reveal_tab();
         cx.notify();
     }
 
     pub(super) fn refresh_operations(&mut self, cx: &mut Context<Self>) {
-        if self.window_state.is_locked() || self.ops.busy {
+        if !matches!(
+            self.workspace.selected(),
+            Section::Server | Section::SlowLog
+        ) || self.report_blocker().is_some()
+        {
             return;
         }
         let Some(client) = self.client.clone() else {
             return;
         };
-        let section = self.ops.section;
-        self.ops.busy = true;
+        let section = self.workspace.selected();
         let generation = self.generation;
         let task = cx.background_executor().spawn(async move {
             if section == Section::SlowLog {
@@ -135,20 +197,28 @@ impl RedisView {
                     .await
             }
         });
-        self.ops.task = Some(cx.spawn(async move |this, cx| {
+        self.ops.report_mut(section).pending = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation || this.closed {
                     return;
                 }
-                this.ops.busy = false;
+                let report = this.ops.report_mut(section);
+                report.pending = None;
+                let active = this.workspace.selected() == section;
                 match result {
-                    Ok(value) if this.ops.section == section => {
-                        this.ops.rows = operation_rows(section, value);
-                        this.error = None;
+                    Ok(value) => {
+                        this.ops.set_report(section, value);
+                        if active {
+                            this.error = None;
+                        }
                     }
-                    Ok(_) => {}
-                    Err(error) => this.fail(error, cx),
+                    Err(error) => {
+                        this.ops.report_mut(section).error = Some(error.clone());
+                        if active || this.client.as_ref().is_some_and(RedisClient::is_closed) {
+                            this.fail(error, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -157,30 +227,31 @@ impl RedisView {
     }
 
     fn toggle_subscription(&mut self, cx: &mut Context<Self>) {
-        if self.window_state.is_locked() || self.ops.subscribing {
+        if self.window_state.is_locked() || self.ops.status == SubscriptionStatus::Connecting {
             return;
         }
-        if self.ops.subscribed {
+        if self.ops.status == SubscriptionStatus::Listening {
             self.ops.subscription = None;
-            self.ops.subscribed = false;
+            self.ops.status = SubscriptionStatus::Idle;
             cx.notify();
             return;
         }
-        self.ops.subscription = None;
+        if self.request_blocker().is_some() || self.ops.pattern.read(cx).is_composing() {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         let pattern = self.ops.pattern.read(cx).value().to_owned();
         let generation = self.generation;
-        self.ops.subscribing = true;
+        self.ops.status = SubscriptionStatus::Connecting;
         self.ops.subscription = Some(cx.spawn(async move |this, cx| {
             let mut subscription = match client.subscribe(pattern).await {
                 Ok(subscription) => subscription,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         if this.generation == generation {
-                            this.ops.subscribed = false;
-                            this.ops.subscribing = false;
+                            this.ops.status = SubscriptionStatus::Idle;
                             this.fail(error, cx);
                         }
                     });
@@ -192,8 +263,7 @@ impl RedisView {
                     if this.generation != generation || this.closed {
                         return false;
                     }
-                    this.ops.subscribing = false;
-                    this.ops.subscribed = true;
+                    this.ops.status = SubscriptionStatus::Listening;
                     cx.notify();
                     true
                 })
@@ -210,26 +280,16 @@ impl RedisView {
                         }
                         match message {
                             Ok(message) => {
-                                let row = format!(
-                                    "{}  {}",
-                                    rustterm::redis::display_bytes(&message.channel),
-                                    message_preview(&message.payload)
-                                );
-                                this.ops.message_bytes += row.len();
-                                this.ops.messages.push_back(row);
-                                while this.ops.messages.len() > 500
-                                    || this.ops.message_bytes > 128 * 1024
+                                this.ops.messages.push(message);
+                                if this.workspace.selected() == Section::PubSub
+                                    && this.visible
+                                    && !this.window_state.is_locked()
                                 {
-                                    if let Some(row) = this.ops.messages.pop_front() {
-                                        this.ops.message_bytes -= row.len();
-                                    }
-                                }
-                                if this.visible && !this.window_state.is_locked() {
                                     cx.notify();
                                 }
                             }
                             Err(error) => {
-                                this.ops.subscribed = false;
+                                this.ops.status = SubscriptionStatus::Idle;
                                 this.error = Some(ViewError::Backend(error));
                                 cx.notify();
                             }
@@ -243,7 +303,7 @@ impl RedisView {
             }
             let _ = this.update(cx, |this, cx| {
                 if this.generation == generation {
-                    this.ops.subscribed = false;
+                    this.ops.status = SubscriptionStatus::Idle;
                     cx.notify();
                 }
             });
@@ -252,10 +312,7 @@ impl RedisView {
     }
 
     pub(super) fn publish_message(&mut self, cx: &mut Context<Self>) {
-        if self.window_state.is_locked()
-            || self.ops.busy
-            || self.ops.payload.read(cx).is_composing()
-        {
+        if self.section_blocker().is_some() || self.input_composing(cx) {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -263,15 +320,14 @@ impl RedisView {
         };
         let channel = self.ops.channel.read(cx).value().as_bytes().to_vec();
         let payload = self.ops.payload.read(cx).value().as_bytes().to_vec();
-        self.ops.busy = true;
         let generation = self.generation;
-        self.ops.task = Some(cx.spawn(async move |this, cx| {
+        self.ops.publishing = Some(cx.spawn(async move |this, cx| {
             let result = client.publish(channel, payload).await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation || this.closed {
                     return;
                 }
-                this.ops.busy = false;
+                this.ops.publishing = None;
                 match result {
                     Ok(RedisValue::Integer(count)) if count >= 0 => this.show_success(
                         Message::with_arg(
@@ -289,207 +345,113 @@ impl RedisView {
         }));
         cx.notify();
     }
+}
 
-    pub(super) fn render_operations(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pubsub = self.ops.section == Section::PubSub;
-        let mut toolbar = div().flex().items_center().gap_2().p_2().flex_shrink_0();
-        if pubsub {
-            toolbar = toolbar
-                .child(div().flex_1().child(self.ops.pattern.clone()))
-                .child(
-                    text_button_with_reason(
-                        "redis-subscribe",
-                        if self.ops.subscribing {
-                            i18n_key::COMMON_CONNECTING_PROGRESS
-                        } else if self.ops.subscribed {
-                            i18n_key::REDIS_STOP_SUBSCRIPTION
-                        } else {
-                            i18n_key::REDIS_SUBSCRIBE
-                        },
-                        ButtonStyle::Neutral,
-                        if self.ops.subscribing {
-                            Some(i18n_key::COMMON_CONNECTING_PROGRESS)
-                        } else if self.ops.subscribed {
-                            None
-                        } else {
-                            self.disabled_reason()
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_subscription(cx))),
-                )
-                .child(
-                    text_button_with_reason(
-                        "clear-messages",
-                        i18n_key::REDIS_CLEAR,
-                        ButtonStyle::Neutral,
-                        self.ops
-                            .messages
-                            .is_empty()
-                            .then_some(i18n_key::REDIS_NO_MESSAGES),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.window_state.is_locked() {
-                            return;
-                        }
-                        this.ops.messages.clear();
-                        this.ops.message_bytes = 0;
-                        cx.notify();
-                    })),
-                );
-        } else {
-            toolbar = toolbar
-                .child(div().flex_1().text_color(rgb(ui::colors().muted)).child(tr(
-                    if self.ops.section == Section::Server {
-                        i18n_key::REDIS_STATUS_OF_THE_CONNECTED_REDIS_NODE
-                    } else {
-                        i18n_key::REDIS_MOST_RECENT_100_SLOW_QUERIES_DURATION_IN_MICROSECONDS
-                    },
-                )))
-                .child(
-                    text_button_with_reason(
-                        "refresh-redis-status",
-                        if self.ops.busy {
-                            i18n_key::COMMON_LOADING
-                        } else {
-                            i18n_key::COMMON_REFRESH
-                        },
-                        ButtonStyle::Neutral,
-                        self.section_blocker(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_operations(cx))),
-                );
-        }
-        let count = if pubsub {
-            self.ops.messages.len()
-        } else {
-            self.ops.rows.len()
+#[cfg(test)]
+mod tests {
+    use super::super::tests::redis_pane;
+    use super::*;
+
+    #[gpui::test]
+    fn status_uses_the_last_server_report_only_for_its_connection(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        view.update_in(cx, |view, _, cx| {
+            view.state = ConnectionState::Connected;
+            view.ops.set_report(
+                Section::Server,
+                RedisValue::Bytes(b"# Server\r\nredis_version:8.0.5\r\n".to_vec()),
+            );
+            view.ops
+                .set_report(Section::SlowLog, RedisValue::Array(vec![]));
+            assert!(view.status_text().contains("8.0.5"));
+            view.disconnect(cx);
+            view.state = ConnectionState::Connected;
+            assert!(!view.status_text().contains("8.0.5"));
+        });
+    }
+
+    #[gpui::test]
+    fn server_metrics_can_be_found_and_copied_without_changing_the_key_search(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = redis_pane(app);
+        cx.simulate_resize(gpui::size(gpui::px(430.), gpui::px(410.)));
+        let report = |memory| {
+            let text = format!(
+                "# Server\r\nredis_version:8.0.5\r\n# Memory\r\nused_memory_human:{memory}K\r\n"
+            );
+            RedisValue::Bytes(text.into_bytes())
         };
-        let list = uniform_list(
-            "redis-operations-list",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, _| {
-                range
-                    .map(|index| {
-                        div()
-                            .h(px(25.))
-                            .px_3()
-                            .text_size(px(12.))
-                            .font_family(ui::MONOSPACE_FONT)
-                            .overflow_hidden()
-                            .child(
-                                if pubsub {
-                                    this.ops.messages.get(index).cloned()
-                                } else {
-                                    this.ops.rows.get(index).map(Message::render)
-                                }
-                                .unwrap_or_default(),
-                            )
-                    })
-                    .collect()
-            }),
-        )
-        .map(ui::preserve_scroll_axes)
-        .track_scroll(self.ops.scroll.clone())
-        .flex_1()
-        .min_h_0();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(toolbar)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .pr(px(ui::SCROLLBAR_WIDTH))
-                    .child(list)
-                    .child(ui::scrollbars(
-                        "redis-operations-bars",
-                        None,
-                        Some(self.ops.scroll.0.borrow().base_handle.clone()),
-                    )),
-            )
-            .when(pubsub, |body| {
-                body.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .p_2()
-                        .child(div().w(px(150.)).child(self.ops.channel.clone()))
-                        .child(div().flex_1().child(self.ops.payload.clone()))
-                        .child(
-                            text_button_with_reason(
-                                "publish-message",
-                                i18n_key::REDIS_PUBLISH,
-                                ButtonStyle::Primary,
-                                self.section_blocker(),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.publish_message(cx))),
-                        ),
-                )
-            })
-            .into_any_element()
+        view.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.state = ConnectionState::Connected;
+            view.set_layout_size((430., 410.), cx);
+            view.restore_filter("shop:*", cx);
+            view.ops.set_report(Section::Server, report(10));
+            view.select_section(Section::Server, window, cx);
+        });
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"));
+            assert!(bounds.left() >= gpui::px(0.) && bounds.right() <= gpui::px(430.));
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        };
+        let verify_copy = |cx: &mut gpui::VisualTestContext, expected: &str| {
+            click(cx, "redis-copy-report-1");
+            view.update(cx, |_, cx| {
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some(expected)
+                );
+            });
+        };
+        click(cx, "redis-report-filter");
+        cx.simulate_input("HUMAN");
+        cx.run_until_parked();
+        verify_copy(cx, "10K");
+        view.update_in(cx, |view, window, cx| {
+            view.select_section(Section::SlowLog, window, cx);
+            view.select_section(Section::Server, window, cx);
+            view.ops.set_report(Section::Server, report(20));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        verify_copy(cx, "20K");
+        click(cx, "redis-report-clear");
+        verify_copy(cx, "8.0.5");
+        view.update_in(cx, |view, window, cx| view.open_search(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("HUMAN");
+        cx.run_until_parked();
+        verify_copy(cx, "20K");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.lookup.input.read(cx).value(), "shop:*")
+        });
     }
-}
 
-fn operation_rows(section: Section, value: RedisValue) -> Vec<Message> {
-    if section == Section::Server
-        && let RedisValue::Bytes(bytes) = value
-    {
-        let text = String::from_utf8_lossy(&bytes);
-        return text
-            .lines()
-            .filter(|line| !line.is_empty())
-            .take(2048)
-            .map(|line| line.replace(':', "    ").into())
-            .collect();
+    #[gpui::test]
+    fn selecting_server_while_inspecting_a_key_starts_its_own_read(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        let (client, _server) = super::super::tests::delayed_redis();
+        view.update_in(cx, |view, window, cx| {
+            view.state = ConnectionState::Connected;
+            view.client = Some(client);
+            view.open_key(b"user".to_vec(), true, window, cx);
+            assert!(view.reading.is_some());
+            view.select_section(Section::Server, window, cx);
+            assert!(
+                view.ops.server.pending.is_some(),
+                "server tab stayed empty during key inspection"
+            );
+            view.select_section(Section::SlowLog, window, cx);
+            assert!(view.ops.slow.pending.is_some());
+            view.disconnect(cx);
+            assert!(view.ops.slow.pending.is_none() && view.ops.server.pending.is_none());
+        });
     }
-    let RedisValue::Array(entries) = value else {
-        return vec![i18n_key::REDIS_NO_RESULTS.into()];
-    };
-    entries
-        .into_iter()
-        .take(100)
-        .map(|entry| {
-            let RedisValue::Array(fields) = entry else {
-                return i18n_key::REDIS_INVALID_RESPONSE.into();
-            };
-            if fields.len() < 4 {
-                return i18n_key::REDIS_INVALID_RESPONSE.into();
-            }
-            let command = match &fields[3] {
-                RedisValue::Array(args) => {
-                    args.iter().map(format_reply).collect::<Vec<_>>().join(" ")
-                }
-                value => format_reply(value),
-            };
-            format!(
-                "#{}  {}  {} µs  {}",
-                format_reply(&fields[0]),
-                format_reply(&fields[1]),
-                format_reply(&fields[2]),
-                command
-            )
-            .into()
-        })
-        .collect()
-}
-
-fn message_preview(bytes: &[u8]) -> String {
-    let mut end = bytes.len().min(4096);
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-    }
-    let mut preview = rustterm::redis::display_bytes(&bytes[..end]);
-    if end < bytes.len() {
-        preview.push('…');
-    }
-    preview
 }

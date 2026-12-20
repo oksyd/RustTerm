@@ -598,7 +598,6 @@ impl Render for RdpView {
                                         window.request_animation_frame();
                                     }
                                 }
-                                this.clamp_pan(bounds);
                                 this.desktop_has_cursor(cx)
                                     .then(|| this.visible_desktop_bounds(bounds).intersect(&bounds))
                             });
@@ -692,7 +691,13 @@ impl RdpView {
         dimensions: (u16, u16),
         scale: f32,
     ) -> bool {
-        let desktop = desktop_device_bounds(bounds, dimensions, self.zoom, self.pan, scale);
+        let desktop = desktop_device_bounds(
+            bounds,
+            dimensions,
+            self.zoom,
+            self.pan_offset(bounds),
+            scale,
+        );
         #[cfg(target_os = "linux")]
         let desktop = self.monitor_region().map_or(desktop, |rect| {
             monitor_desktop_bounds(bounds, rect, dimensions, scale).to_device_pixels(scale)
@@ -1133,7 +1138,7 @@ impl RdpView {
             viewport,
             self.image_size,
             self.zoom,
-            self.pan,
+            self.pan_offset(viewport),
             self.device_scale,
         )
     }
@@ -1169,7 +1174,7 @@ impl RdpView {
             viewport,
             self.image_size,
             self.zoom,
-            self.pan,
+            self.pan_offset(viewport),
             self.device_scale,
             clamp,
         )
@@ -1653,7 +1658,6 @@ mod tests {
         view.update(&mut cx.cx, |view, cx| {
             view.desktop_size = (RDP_TILE_SIZE * columns, 2);
             view.zoom = Zoom::Actual;
-            view.pan = (0., 0.);
             cx.notify();
         });
         cx.run_until_parked();
@@ -1689,7 +1693,8 @@ mod tests {
             "offscreen damage redrew the window"
         );
         view.update(&mut cx.cx, |view, cx| {
-            view.pan = (f32::from(RDP_TILE_SIZE), 0.);
+            let limits = view.pan_limits(view.bounds.unwrap());
+            assert!(view.pan.scroll((-f32::from(RDP_TILE_SIZE), 0.), limits));
             cx.notify();
         });
         cx.run_until_parked();

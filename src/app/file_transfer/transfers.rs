@@ -91,12 +91,14 @@ enum TransferAction {
     Restart,
     Details,
     Dismiss,
+    ShowUpload,
 }
 
 impl TransferRow {
     /// Use the same decision at paint time and when a queued click arrives.
-    fn actions(&self, connected: bool) -> impl Iterator<Item = TransferAction> {
+    fn actions(&self, view: &FileTransferView, cx: &App) -> impl Iterator<Item = TransferAction> {
         use TransferAction::*;
+        let connected = view.client.is_connected();
         let waiting = self.waiting_for_name();
         let failed = matches!(self.progress.state, SftpTransferState::Failed(_));
         let retry =
@@ -110,6 +112,11 @@ impl TransferRow {
             retry.then_some(Restart),
             failed.then_some(Details),
             failed.then_some(Dismiss),
+            (self.uploaded_name().is_some()
+                && view.unavailable_reason(false).is_none()
+                && !view.editing_path(cx)
+                && !view.input_composing(cx))
+            .then_some(ShowUpload),
         ]
         .into_iter()
         .flatten()
@@ -142,6 +149,7 @@ impl TransferAction {
                 Icon::Close,
                 i18n_key::SFTP_DISMISS_FAILURE,
             ),
+            Self::ShowUpload => ("show-upload", Icon::Folder, i18n_key::SFTP_SHOW_UPLOAD),
         };
         icon_button((name, id), icon, label)
             .debug_selector(move || format!("{name}-{id}"))
@@ -343,10 +351,7 @@ impl FileTransferView {
         let Some(row) = self.queue.rows.iter().find(|row| row.id == id) else {
             return;
         };
-        if !row
-            .actions(self.client.is_connected())
-            .any(|available| available == action)
-        {
+        if !row.actions(self, cx).any(|available| available == action) {
             return;
         }
         match action {
@@ -360,6 +365,11 @@ impl FileTransferView {
             TransferAction::Resume => self.retry_transfer(Retry::Resume(id), window, cx),
             TransferAction::Restart => self.retry_transfer(Retry::Restart(id), window, cx),
             TransferAction::Details => self.show_transfer_error(id, window, cx),
+            TransferAction::ShowUpload => self.reveal_upload(
+                remote_parent(&row.remote),
+                row.displayed_name().to_owned(),
+                cx,
+            ),
             TransferAction::Dismiss => {
                 self.queue.dismiss_failed(id);
                 cx.emit(FileTransferEvent::Updated);
@@ -752,10 +762,7 @@ impl FileTransferView {
                     cx,
                 ))
             })
-            .children(
-                row.actions(self.client.is_connected())
-                    .map(|action| action.button(id, cx)),
-            )
+            .children(row.actions(self, cx).map(|action| action.button(id, cx)))
             .into_any_element()
     }
 }

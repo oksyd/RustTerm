@@ -40,6 +40,11 @@ pub(super) fn initial_fields(
 }
 
 impl ProfileForm {
+    pub(super) fn elasticsearch_uses_ca(&self, cx: &App) -> bool {
+        let endpoint = self.fields.field(msg::ES_ENDPOINT).read(cx).value();
+        url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "https")
+    }
+
     pub(super) fn elasticsearch_config(
         &self,
         profiles: &[Profile],
@@ -54,7 +59,11 @@ impl ProfileForm {
             } else {
                 String::new()
             },
-            ca_file: (!get(msg::ES_CA_FILE).is_empty()).then(|| get(msg::ES_CA_FILE).into()),
+            ca_file: self
+                .elasticsearch_uses_ca(cx)
+                .then(|| get(msg::ES_CA_FILE))
+                .filter(|path| !path.is_empty())
+                .map(Into::into),
             timeout_secs: parse_value(
                 msg::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
                 &get(msg::WORKSPACE_CONNECTION_TIMEOUT_SECONDS),

@@ -122,12 +122,6 @@ impl PveView {
         if total == 0 {
             return toolbar.child(heading);
         }
-        let facet_count = usize::from(self.node.is_some()) + usize::from(self.state.is_some());
-        let label = if facet_count > 0 {
-            format!("{} ({facet_count})", tr(msg::PVE_FILTERS))
-        } else {
-            tr(msg::PVE_FILTERS).to_owned()
-        };
         let controls = div()
             .flex()
             .items_center()
@@ -145,7 +139,7 @@ impl PveView {
             .child(
                 self.menu_trigger(
                     Menu::Filters,
-                    ui::text_button_control("pve-filters", label, ButtonStyle::Neutral, true)
+                    ui::text_button("pve-filters", msg::PVE_FILTERS, ButtonStyle::Neutral)
                         .flex_none()
                         .debug_selector(|| "pve-filters".into())
                         .child(ui::icon(Icon::ChevronDown).size(px(12.)))
@@ -155,11 +149,93 @@ impl PveView {
                     cx,
                 ),
             );
+        let active = self.node.is_some() || self.state.is_some();
         toolbar
             .when(self.compact(), |bar| bar.flex_col())
             .when(!self.compact(), |bar| bar.items_center())
-            .child(heading)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(heading)
+                    .when(self.compact() && active, |d| d.child(self.filter_tags(cx))),
+            )
             .child(controls)
+            .when(!self.compact() && active, |bar| {
+                bar.child(self.filter_tags(cx))
+            })
+    }
+
+    fn filter_tags(&self, cx: &Context<Self>) -> Div {
+        let tag = |id: &'static str, text: String| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .min_w_0()
+                .max_w(px(136.))
+                .h(px(23.))
+                .px_1()
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .bg(rgb(ui::colors().selected))
+                .text_color(rgb(ui::colors().accent))
+                .hover(|s| s.text_color(rgb(ui::colors().text)))
+                .text_xs()
+                .tooltip(ui::hint(text.clone()))
+                .child(div().min_w_0().truncate().child(text))
+                .child(ui::icon(Icon::Close).size(px(12.)).flex_none())
+        };
+        div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap_1()
+            .when_some(self.node.as_ref(), |d, node| {
+                d.child(tag("pve-remove-node", node.clone()).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.node = None;
+                        this.filter_changed(cx);
+                    },
+                )))
+            })
+            .when_some(self.state, |d, state| {
+                d.child(
+                    tag("pve-remove-state", inventory::state_label(state).into()).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state = None;
+                            this.filter_changed(cx);
+                        }),
+                    ),
+                )
+            })
+    }
+
+    fn search_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input_composing(cx) || event.keystroke.modifiers.modified() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" if !self.search.read(cx).value().is_empty() => {
+                self.search.update(cx, |input, cx| input.clear(cx));
+                self.filter_changed(cx);
+            }
+            "escape" | "down" if !self.visible_rows.is_empty() => {
+                self.inventory_focus.focus(window)
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        window.prevent_default();
     }
 
     fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -344,13 +420,42 @@ impl Render for PveView {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.menu.is_some() {
                     this.menu_key_down(event, window, cx);
+                } else if this.search.read(cx).focus_handle().is_focused(window) {
+                    this.search_key_down(event, window, cx);
                 } else if this.inventory_focus.is_focused(window) || this.focus.is_focused(window) {
                     this.inventory_key_down(event, window, cx);
                 }
             }))
             .child(self.connection_header(cx));
-        for error in [&self.error, &self.operation_error].into_iter().flatten() {
+        if let Some(error) = &self.error {
             panel = panel.child(ui::feedback(ui::copyable_error(error.render()), true));
+        }
+        if let Some(issue) = &self.operation_error {
+            let message = issue.render();
+            panel = panel.child(
+                ui::feedback(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .gap_1()
+                        .child(ui::copyable_error(message).flex_1())
+                        .child(
+                            ui::icon_button(
+                                "pve-dismiss-power-notice",
+                                Icon::Close,
+                                msg::COMMON_CLOSE,
+                            )
+                            .debug_selector(|| "pve-dismiss-power-notice".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.operation_error = None;
+                                cx.notify();
+                            })),
+                        ),
+                    true,
+                )
+                .id("pve-power-notice"),
+            );
         }
         if let Some(message) = self.power_feedback() {
             panel = panel.child(ui::feedback(message, false));

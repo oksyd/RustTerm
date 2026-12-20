@@ -1,35 +1,34 @@
 mod changes;
 mod editing;
+mod filter;
 mod render;
 pub(super) mod snapshot;
+#[cfg(test)]
+mod tests;
 
 use super::*;
+use changes::PendingRow;
 use rustterm::database::table::{
-    CellValue, ColumnFilter, FilterOperator, PageRequest, RowChange, SortOrder, TablePage,
-    TableSchema,
+    CellValue, ColumnFilter, FilterOperator, PageRequest, SortOrder, TablePage, TableSchema,
 };
 use rustterm::i18n::messages as i18n_key;
 use std::collections::{BTreeMap, HashMap};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Picker {
-    Column,
-    Operator,
-}
 
 pub(super) struct TableWorkspace {
     pub info: TableInfo,
     pub schema: Option<TableSchema>,
     pub page: Option<TablePage>,
     pub request: PageRequest,
-    pub changes: BTreeMap<usize, RowChange>,
+    changes: BTreeMap<usize, PendingRow>,
     submission_uncertain: bool,
+    previous_connection: bool,
     pub section: TableAction,
     sections: HashMap<TableAction, GridSnapshot>,
     filter_input: Entity<TextInput>,
     filter_column: usize,
     filter_operator: FilterOperator,
-    picker: Option<Picker>,
+    picker: Option<filter::Picker>,
+    filter_open: bool,
     edit: Option<CellEdit>,
     edit_subscription: Option<Subscription>,
     review: bool,
@@ -57,50 +56,25 @@ enum CellMode {
 struct GridSnapshot {
     output: Option<Arc<QueryOutput>>,
     result_index: usize,
-    visible_rows: Vec<usize>,
-    sort: Option<(usize, bool)>,
-    selected_cell: Option<(usize, usize)>,
-    column_widths: Vec<Vec<f32>>,
-    result_scroll: gpui::UniformListScrollHandle,
-    horizontal_scroll: gpui::ScrollHandle,
-    filter: String,
+    column_widths: Vec<Vec<sizing::ColumnWidth>>,
+    state: documents::ResultState,
 }
 
 impl GridSnapshot {
     fn take(document: &mut Document, cx: &mut Context<DatabaseView>) -> Self {
-        let filter = document.result_filter.read(cx).value().to_owned();
-        document
-            .result_filter
-            .update(cx, |input, cx| input.clear(cx));
-        document.value_view = None;
         Self {
             output: document.output.take(),
             result_index: std::mem::take(&mut document.result_index),
-            visible_rows: std::mem::take(&mut document.visible_rows),
-            sort: document.sort.take(),
-            selected_cell: document.selected_cell.take(),
             column_widths: std::mem::take(&mut document.column_widths),
-            result_scroll: std::mem::take(&mut document.result_scroll),
-            horizontal_scroll: std::mem::replace(
-                &mut document.horizontal_scroll,
-                gpui::ScrollHandle::new(),
-            ),
-            filter,
+            state: documents::ResultState::take(document, cx),
         }
     }
 
     fn restore(self, document: &mut Document, cx: &mut Context<DatabaseView>) {
         document.output = self.output;
         document.result_index = self.result_index;
-        document.visible_rows = self.visible_rows;
-        document.sort = self.sort;
-        document.selected_cell = self.selected_cell;
         document.column_widths = self.column_widths;
-        document.result_scroll = self.result_scroll;
-        document.horizontal_scroll = self.horizontal_scroll;
-        document
-            .result_filter
-            .update(cx, |input, cx| input.set_value(self.filter, cx));
+        self.state.restore(document, cx);
     }
 }
 
@@ -110,9 +84,28 @@ impl TableWorkspace {
         changes::current_value(self.changes.get(&row), original.map(Vec::as_slice), column)
     }
 
-    pub(super) fn mark_submission_uncertain(&mut self) {
-        self.submission_uncertain = true;
+    fn snapshot_warning(&self) -> Option<&'static str> {
+        if self.submission_uncertain {
+            Some(i18n_key::DATABASE_UNCONFIRMED_CHANGES)
+        } else if self.previous_connection && self.has_local_edit() {
+            Some(i18n_key::DATABASE_RESTORED_DRAFT)
+        } else if self.previous_connection {
+            Some(i18n_key::DATABASE_RESTORED_TABLE)
+        } else {
+            None
+        }
     }
+
+    pub(super) fn archived_draft(&self) -> bool {
+        self.submission_uncertain || self.previous_connection && self.has_local_edit()
+    }
+
+    pub(super) fn grid_visible(&self) -> bool {
+        !self.review
+            && self.picker.is_none()
+            && !matches!(self.section, TableAction::Details | TableAction::Definition)
+    }
+
     pub(super) fn editing(&self) -> bool {
         self.edit.is_some()
     }
@@ -138,7 +131,11 @@ impl TableWorkspace {
     }
 
     fn new(info: TableInfo, id: u64, cx: &mut Context<DatabaseView>) -> Self {
-        let filter_input = cx.new(|cx| TextInput::new(i18n_key::DATABASE_FILTER_VALUE, false, cx));
+        let filter_input = cx.new(|cx| {
+            let mut input = TextInput::new(i18n_key::DATABASE_FILTER_VALUE, false, cx);
+            input.set_compact(true, cx);
+            input
+        });
         let subscription = cx.subscribe(&filter_input, move |this, _, event, cx| {
             if matches!(event, InputEvent::Submit) && this.documents[this.active_document].id == id
             {
@@ -152,12 +149,14 @@ impl TableWorkspace {
             request: PageRequest::default(),
             changes: BTreeMap::new(),
             submission_uncertain: false,
+            previous_connection: false,
             section: TableAction::Data,
             sections: HashMap::new(),
             filter_input,
             filter_column: 0,
             filter_operator: FilterOperator::Equals,
             picker: None,
+            filter_open: false,
             edit: None,
             edit_subscription: None,
             review: false,
@@ -178,6 +177,13 @@ impl DatabaseView {
         };
         if !table.changes.is_empty() {
             return;
+        }
+        if table.previous_connection {
+            document.output = None;
+            document.visible_rows.clear();
+            document.selected_cell = None;
+            document.value_view = None;
+            table.previous_connection = false;
         }
         table.invalidate();
         table.schema = None;
@@ -217,6 +223,10 @@ impl DatabaseView {
         let Some(table) = self.documents[self.active_document].table.as_mut() else {
             return false;
         };
+        if table.archived_draft() && table.editing() && table.picker.is_none() {
+            self.cancel_cell_edit(window, cx);
+            return true;
+        }
         let dismissed = if table.picker.take().is_some() || table.edit.take().is_some() {
             true
         } else if table.review {
@@ -252,11 +262,11 @@ impl DatabaseView {
         let Some(info) = self.selected_table.clone() else {
             return;
         };
-        let index = if let Some(index) = self
-            .documents
-            .iter()
-            .position(|doc| doc.table.as_ref().is_some_and(|table| table.info == info))
-        {
+        let index = if let Some(index) = self.documents.iter().position(|doc| {
+            doc.table
+                .as_ref()
+                .is_some_and(|table| table.info == info && !table.archived_draft())
+        }) {
             index
         } else {
             if !self.available() {
@@ -275,11 +285,20 @@ impl DatabaseView {
             self.documents.len() - 1
         };
         self.active_document = index;
+        self.document_scroll.scroll_to_item(index);
+        self.reveal_selected_table();
         self.pause_monitor();
         self.page = WorkspacePage::Document;
         self.object_menu = None;
-        if self.viewport_size.0 < BROWSER_MIN_WIDTH {
-            self.browser_open = false;
+        self.sidebar.show_document();
+        if self.available()
+            && let Some(table) = self.table_workspace_mut()
+            && table.previous_connection
+            && !table.has_local_edit()
+        {
+            table.section = action;
+            self.refresh_active_table(cx);
+            return;
         }
         self.select_table_section(action, cx);
     }
@@ -386,6 +405,11 @@ impl DatabaseView {
         }
         let document = &self.documents[self.active_document];
         let Some(table) = &document.table else { return };
+        if table.previous_connection {
+            self.documents[self.active_document].error = table.snapshot_warning().map(Into::into);
+            cx.notify();
+            return;
+        }
         if !table.changes.is_empty() {
             self.documents[self.active_document].error = Some(
                 i18n_key::DATABASE_SUBMIT_OR_DISCARD_PENDING_CHANGES_BEFORE_RELOADING_DATA.into(),
@@ -451,12 +475,15 @@ impl DatabaseView {
     }
 
     fn apply_table_filter(&mut self, cx: &mut Context<Self>) {
-        if self.input_composing(cx) {
+        if !self.document_actions_visible() || self.input_composing(cx) {
             return;
         }
         let Some(table) = self.table_workspace() else {
             return;
         };
+        if !table.filter_open || table.section != TableAction::Data || !table.grid_visible() {
+            return;
+        }
         let Some(schema) = &table.schema else { return };
         let Some(column) = schema.columns.get(table.filter_column) else {
             return;

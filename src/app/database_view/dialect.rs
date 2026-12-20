@@ -9,10 +9,10 @@ impl TableAction {
     pub(super) fn label(self, engine: SqlEngine) -> &'static str {
         match self {
             Self::Details => i18n_key::DATABASE_OBJECT_DETAILS,
-            Self::Data => "Data",
-            Self::Columns => "Columns",
+            Self::Data => i18n_key::DATABASE_DATA,
+            Self::Columns => i18n_key::DATABASE_COLUMNS,
             Self::Indexes if engine == SqlEngine::ClickHouse => i18n_key::DATABASE_SKIP_INDEXES,
-            Self::Indexes => "Indexes",
+            Self::Indexes => i18n_key::DATABASE_INDEXES,
             Self::Constraints if engine == SqlEngine::Sqlite => i18n_key::DATABASE_FOREIGN_KEYS,
             Self::Constraints => i18n_key::DATABASE_CONSTRAINTS,
             Self::Parts => i18n_key::DATABASE_PARTS,

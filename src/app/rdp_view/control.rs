@@ -223,6 +223,10 @@ impl RdpView {
         self.acquire_control(None, window, cx);
     }
 
+    fn resumes_on_left_press(&self) -> bool {
+        matches!(self.control, KeyboardControl::Suspended) && !self.relative.enabled
+    }
+
     pub(super) fn accept_desktop_press(
         &mut self,
         button: RdpMouseButton,
@@ -234,10 +238,8 @@ impl RdpView {
         if self.captures_keyboard() {
             return true;
         }
-        let resume = matches!(self.control, KeyboardControl::Suspended)
-            && button == RdpMouseButton::Left
-            && !modifiers.modified()
-            && !self.relative.enabled;
+        let resume =
+            self.resumes_on_left_press() && button == RdpMouseButton::Left && !modifiers.modified();
         self.track_pointer_button(button, true);
         self.request_control(window, cx);
         resume && self.remote_input_enabled()
@@ -400,6 +402,9 @@ impl RdpView {
 
     pub(super) fn control_badge(&self) -> &'static str {
         match self.control {
+            KeyboardControl::Suspended if self.resumes_on_left_press() => {
+                i18n_key::RDP_KEYBOARD_SUSPENDED
+            }
             KeyboardControl::Released | KeyboardControl::Suspended => i18n_key::RDP_KEYBOARD_LOCAL,
             KeyboardControl::LocalShortcuts => i18n_key::RDP_LOCAL_SHORTCUTS,
             KeyboardControl::Active(_) => i18n_key::RDP_KEYBOARD_REMOTE,
@@ -411,6 +416,9 @@ impl RdpView {
 
     pub(super) fn control_status(&self) -> (&'static str, u32) {
         match &self.control {
+            KeyboardControl::Suspended if self.resumes_on_left_press() => {
+                (i18n_key::RDP_RESUME_ON_LEFT_PRESS, ui::colors().muted)
+            }
             KeyboardControl::Released | KeyboardControl::Suspended => (
                 i18n_key::RDP_CLICK_THE_REMOTE_DESKTOP_TO_TAKE_CONTROL,
                 ui::colors().muted,
@@ -449,6 +457,20 @@ impl RdpView {
 mod tests {
     use super::*;
     use crate::app::input_capture::release_gesture::ReleaseGesture;
+
+    #[gpui::test]
+    fn control_hint_distinguishes_takeover_from_a_click_sent_to_the_desktop(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _connection) = super::super::test_support::connected_desktop(app);
+        view.update(&mut cx.cx, |view, cx| {
+            view.release_control(cx);
+            let takeover = view.control_badge();
+            view.control = KeyboardControl::LocalShortcuts;
+            view.suspend_control(cx);
+            assert_ne!(view.control_badge(), takeover);
+        });
+    }
 
     #[cfg(not(windows))]
     #[gpui::test]

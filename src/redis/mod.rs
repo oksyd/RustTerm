@@ -11,8 +11,8 @@ mod transport;
 
 use crate::config::{RedisConfig, Secret};
 pub use console::{
-    CREATE_SCRIPT, SAVE_LIST_SCRIPT, SAVE_STRING_SCRIPT, display_bytes, editable_text,
-    parse_command,
+    CREATE_SCRIPT, CommandEffect, SAVE_HASH_SCRIPT, SAVE_LIST_SCRIPT, SAVE_STRING_SCRIPT,
+    SAVE_ZSET_SCRIPT, display_bytes, editable_text, parse_command,
 };
 use std::{
     sync::{Arc, OnceLock},
@@ -79,6 +79,8 @@ pub enum RedisError {
     Authentication,
     #[error("{}", crate::i18n::tr(i18n_key::REDIS_REDIS_PERMISSION_DENIED))]
     Permission,
+    #[error("{}", crate::i18n::tr(i18n_key::REDIS_SAFE_WRITE_REJECTED))]
+    SafeWriteRejected,
     #[error(
         "{}",
         crate::i18n::tr(i18n_key::REDIS_THE_REDIS_KEY_HAS_A_DIFFERENT_TYPE_REFRESH_IT_BEFORE)
@@ -188,6 +190,7 @@ impl RedisError {
             Self::Tls => "redis-error-tls",
             Self::Authentication => "redis-error-authentication",
             Self::Permission => "redis-error-permission",
+            Self::SafeWriteRejected => "redis-error-safe-write-rejected",
             Self::WrongType => "redis-error-wrong-type",
             Self::Server => "redis-error-server",
             Self::UnsupportedCommand => "redis-error-unsupported-command",
@@ -227,6 +230,40 @@ pub enum KeyType {
     Stream,
     Unsupported,
 }
+
+impl KeyType {
+    // TYPE replies and the optional SCAN TYPE argument share these wire names.
+    const TYPES: [(Self, &'static [u8]); 6] = [
+        (Self::String, b"string"),
+        (Self::Hash, b"hash"),
+        (Self::List, b"list"),
+        (Self::Set, b"set"),
+        (Self::ZSet, b"zset"),
+        (Self::Stream, b"stream"),
+    ];
+
+    pub fn scannable() -> impl Iterator<Item = Self> {
+        Self::TYPES.into_iter().map(|(kind, _)| kind)
+    }
+
+    fn from_type_reply(name: &[u8]) -> Self {
+        if name == b"none" {
+            return Self::Missing;
+        }
+        Self::TYPES
+            .into_iter()
+            .find_map(|(kind, wire)| (name == wire).then_some(kind))
+            .unwrap_or(Self::Unsupported)
+    }
+
+    fn scan_argument(self) -> Result<&'static [u8]> {
+        Self::TYPES
+            .into_iter()
+            .find_map(|(kind, wire)| (self == kind).then_some(wire))
+            .ok_or(RedisError::InvalidCommand)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageRequest {
     pub cursor: u64,
@@ -296,8 +333,15 @@ impl Drop for Inner {
 pub struct RedisClient(Arc<Inner>);
 enum Operation {
     Subscribe(String),
-    Scan { cursor: u64, pattern: Vec<u8> },
-    Inspect { key: Vec<u8>, page: PageRequest },
+    Scan {
+        cursor: u64,
+        pattern: Vec<u8>,
+        kind: Option<&'static [u8]>,
+    },
+    Inspect {
+        key: Vec<u8>,
+        page: PageRequest,
+    },
     Command(Vec<Vec<u8>>),
 }
 enum Response {
@@ -472,6 +516,18 @@ impl RedisClient {
         self.0.stop.cancelled().await;
     }
     pub async fn scan(&self, database: u32, cursor: u64, pattern: &[u8]) -> Result<KeyPage> {
+        self.scan_with_type(database, cursor, pattern, None).await
+    }
+
+    /// Filter on the server when requested (Redis 6+). Do not silently fall
+    /// back to an unfiltered scan if a server rejects the TYPE option.
+    pub async fn scan_with_type(
+        &self,
+        database: u32,
+        cursor: u64,
+        pattern: &[u8],
+        kind: Option<KeyType>,
+    ) -> Result<KeyPage> {
         check_bytes(pattern)?;
         match self
             .request(
@@ -479,6 +535,7 @@ impl RedisClient {
                 Operation::Scan {
                     cursor,
                     pattern: pattern.to_vec(),
+                    kind: kind.map(KeyType::scan_argument).transpose()?,
                 },
             )
             .await?
@@ -508,9 +565,34 @@ impl RedisClient {
     }
     pub async fn command(&self, database: u32, args: Vec<Vec<u8>>) -> Result<RedisValue> {
         console::validate(&args)?;
-        match self.request(database, Operation::Command(args)).await? {
-            Response::Value(value) => Ok(value),
-            _ => Err(RedisError::Protocol),
+        self.send_command(database, args).await
+    }
+
+    pub async fn command_with_effect(
+        &self,
+        database: u32,
+        args: Vec<Vec<u8>>,
+    ) -> Result<(RedisValue, CommandEffect)> {
+        let effect = console::validate(&args)?.effect(&args);
+        let result = self.send_command(database, args).await?;
+        // RENAMENX leaves both keys untouched when the target exists.
+        if matches!(effect, CommandEffect::Rename { .. })
+            && matches!(result, RedisValue::Integer(0))
+        {
+            return Ok((result, CommandEffect::None));
+        }
+        Ok((result, effect))
+    }
+
+    async fn send_command(&self, database: u32, args: Vec<Vec<u8>>) -> Result<RedisValue> {
+        let atomic = args[0].eq_ignore_ascii_case(b"EVAL");
+        match self.request(database, Operation::Command(args)).await {
+            Ok(Response::Value(value)) => Ok(value),
+            Ok(_) => Err(RedisError::Protocol),
+            Err(RedisError::Permission | RedisError::Server) if atomic => {
+                Err(RedisError::SafeWriteRejected)
+            }
+            Err(error) => Err(error),
         }
     }
     async fn request(&self, database: u32, operation: Operation) -> Result<Response> {

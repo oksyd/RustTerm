@@ -477,17 +477,20 @@ impl ProfileForm {
         }
         // Parent summaries and the suggested name follow edits without changing
         // the stored draft or overwriting a name supplied by the user.
-        for (_label, input) in &form.fields.0 {
-            #[cfg(feature = "rdp-enterprise")]
-            let label = *_label;
+        for (field, input) in &form.fields.0 {
+            let label = *field;
             form.input_subscriptions
-                .push(cx.subscribe(input, move |_this, _, event, cx| {
+                .push(cx.subscribe(input, move |this, _, event, cx| {
                     if matches!(event, crate::app::text_input::InputEvent::Changed) {
+                        if label == i18n_key::DATABASE_DATABASE_FILE {
+                            this.sqlite_error = None;
+                            this.sqlite_notice = None;
+                        }
                         #[cfg(feature = "rdp-enterprise")]
                         if matches!(label, i18n_key::RDP_GATEWAY | i18n_key::RDP_GATEWAY_USER)
-                            || label == i18n_key::RDP_KDC && _this.rdp.gateway_uses_kdc()
+                            || label == i18n_key::RDP_KDC && this.rdp.gateway_uses_kdc()
                         {
-                            _this.clear_gateway_password(cx);
+                            this.clear_gateway_password(cx);
                         }
                         cx.notify();
                     }

@@ -57,12 +57,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[derive(Clone)]
 struct Tab {
     id: usize,
     title: String,
     pinned: bool,
     layout: PaneNode,
     focused: usize,
+    zoomed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -92,7 +94,10 @@ enum Modal {
         pane: usize,
         input: Entity<TextInput>,
     },
-    Profile(Entity<ProfileForm>),
+    Profile {
+        form: Entity<ProfileForm>,
+        retry: Option<diagnosis::ReviewedAttempt>,
+    },
     Settings(Entity<SettingsForm>),
     Group {
         editing: Option<Uuid>,
@@ -136,6 +141,7 @@ enum LeaveAction {
     CloseModal,
     CloseWindow,
     ContinueSync,
+    Retry(diagnosis::ReviewedAttempt),
     Exit,
 }
 

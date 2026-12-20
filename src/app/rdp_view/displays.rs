@@ -397,6 +397,7 @@ impl RdpView {
         let Some(pending) = self.displays.pending.take() else {
             return;
         };
+        self.flush_pending_view(cx);
         self.desktop_scale = pending.desktop.desktop_scale;
         self.displays.single_window = pending.local.is_none() && pending.expected.len() == 1;
         self.physical_layout = pending.local;
@@ -405,8 +406,7 @@ impl RdpView {
             (false, Zoom::Actual) => Zoom::Actual,
             _ => Zoom::Fit,
         };
-        self.pan = (0., 0.);
-        self.restore_pan = None;
+        self.pan = ViewportPan::default();
         self.displays.reset_viewport(LastResize::Settled);
         if matches!(
             self.notice,

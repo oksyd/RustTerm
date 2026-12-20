@@ -158,7 +158,7 @@ impl TransferRow {
         &mut self,
         mut progress: SftpTransferProgress,
         deferred: &mut VecDeque<(usize, SftpConflictPolicy, TransferJob)>,
-    ) -> bool {
+    ) -> Option<String> {
         // A stopped SSH transport also cancels the worker's token. Only an
         // explicit user cancellation should disappear from the failure list.
         if !self.cancel_requested && matches!(progress.state, SftpTransferState::Cancelled) {
@@ -183,11 +183,6 @@ impl TransferRow {
                 }));
             }
         }
-        let uploaded = self.direction == Direction::Upload
-            && matches!(
-                progress.state,
-                SftpTransferState::Completed(SftpTransferOutcome::Transferred { .. })
-            );
         if matches!(progress.state, SftpTransferState::Completed(_)) {
             self.download_location = self
                 .transfer
@@ -197,7 +192,18 @@ impl TransferRow {
             self.transfer = None;
         }
         self.progress = progress;
-        uploaded
+        self.uploaded_name().map(|_| remote_parent(&self.remote))
+    }
+
+    fn uploaded_name(&self) -> Option<&str> {
+        match &self.progress.state {
+            SftpTransferState::Completed(SftpTransferOutcome::Transferred { name, .. })
+                if self.direction == Direction::Upload =>
+            {
+                Some(name)
+            }
+            _ => None,
+        }
     }
 
     fn path_hint(&self) -> String {
@@ -211,8 +217,8 @@ impl TransferRow {
             DownloadLocation::path,
         );
         let renamed;
-        let remote = if self.direction == Direction::Upload && self.displayed_name() != self.name {
-            renamed = remote_join(&remote_parent(&self.remote), self.displayed_name());
+        let remote = if let Some(name) = self.uploaded_name().filter(|name| *name != self.name) {
+            renamed = remote_join(&remote_parent(&self.remote), name);
             &renamed
         } else {
             &self.remote
@@ -509,10 +515,18 @@ impl FileTransferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        cx.subscribe_in(input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::Submit) {
-                this.submit_name(window, cx);
+        cx.subscribe_in(input, window, |this, input, event, window, cx| {
+            match event {
+                InputEvent::Submit => return this.submit_name(window, cx),
+                InputEvent::Rejected(message) => {
+                    input.update(cx, |input, cx| {
+                        input.set_validation_error((*message).into(), cx)
+                    });
+                }
+                InputEvent::Changed => {}
             }
+            this.error = None;
+            cx.notify();
         })
     }
 
@@ -650,8 +664,7 @@ impl FileTransferView {
         }
         if self.mutating {
             warnings.push(i18n_key::WORKSPACE_CLOSE_FILE_OPERATION);
-        }
-        if self.editor.is_some() {
+        } else if self.editor.is_some() {
             warnings.push(i18n_key::WORKSPACE_CLOSE_FILENAME);
         }
     }
@@ -731,7 +744,7 @@ impl FileTransferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.loading || self.mutating || generation != self.generation {
+        if generation != self.generation || self.unavailable_reason(true).is_some() {
             return;
         }
         self.clear_file_search(cx);
@@ -794,7 +807,7 @@ impl FileTransferView {
     }
 
     fn open_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closed || self.loading || self.mutating || self.prompt_pending {
+        if self.unavailable_reason(true).is_some() {
             return;
         }
         let Some(entry) = self.entries.get(index).cloned() else {
@@ -803,7 +816,6 @@ impl FileTransferView {
         self.focus(window, cx);
         if entry.is_symlink {
             self.generation = self.generation.wrapping_add(1);
-            self.editor = None;
             let client = self.client.clone();
             let task = cx.background_executor().spawn(async move {
                 client
@@ -833,12 +845,7 @@ impl FileTransferView {
     }
 
     fn begin_name(&mut self, rename: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.client.is_connected()
-            || !self.directory_ready
-            || self.loading
-            || self.mutating
-            || self.prompt_pending
-        {
+        if self.unavailable_reason(true).is_some() {
             return;
         }
         let action = if rename {
@@ -891,10 +898,11 @@ impl FileTransferView {
         let Some(editor) = &self.editor else {
             return;
         };
-        if editor.input.read(cx).is_composing() {
+        let input = editor.input.read(cx);
+        if input.is_composing() || input.validation_message().is_some() {
             return;
         }
-        let name = editor.input.read(cx).value().to_owned();
+        let name = input.value().to_owned();
         let operation = match &editor.action {
             NameAction::Download { id, .. } => {
                 self.submit_download_name(*id, &name, window, cx);
@@ -919,13 +927,19 @@ impl FileTransferView {
                 new: remote_join(directory, &name),
             },
         };
-        self.editor = None;
-        self.focus(window, cx);
+        editor
+            .input
+            .update(cx, |input, cx| input.set_read_only(true, cx));
+        editor.input.read(cx).focus(window);
         self.mutate(operation, cx);
     }
 
     fn cancel_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutating {
+            return;
+        }
         self.editor = None;
+        self.error = None;
         self.focus(window, cx);
         self.refresh_completed_uploads(cx);
         cx.notify();
@@ -1014,19 +1028,21 @@ impl FileTransferView {
         let client = self.client.clone();
         let task = cx.background_executor().spawn(async move {
             match operation {
-                Mutation::CreateDirectory(path) => {
-                    client.mkdir(&path).await.map(|()| None).map_err(|error| {
+                Mutation::CreateDirectory(path) => client
+                    .mkdir(&path)
+                    .await
+                    .map(|()| Some(path))
+                    .map_err(|error| {
                         rustterm::i18n::Message::with_arg(
                             i18n_key::SFTP_COULD_NOT_CREATE_FOLDER_ERROR,
                             "error",
                             rustterm::i18n::Message::from_error(error),
                         )
-                    })
-                }
+                    }),
                 Mutation::Rename { old, new } => client
                     .rename(&old, &new)
                     .await
-                    .map(|()| new.rsplit('/').next().map(str::to_owned))
+                    .map(|()| Some(new))
                     .map_err(|error| {
                         rustterm::i18n::Message::with_arg(
                             i18n_key::SFTP_COULD_NOT_RENAME_ITEM_ERROR,
@@ -1068,26 +1084,53 @@ impl FileTransferView {
                 }
             }
         });
-        self.mutation_task = Some(cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.mutating = false;
-                if this.closed {
-                    return;
-                }
-                match result {
-                    Ok(selected) => {
-                        this.refresh_directory_selecting(selected, cx);
-                        this.notice = Some(i18n_key::TERMINAL_FILE_OPERATION_COMPLETED.into())
+        let view = cx.weak_entity();
+        let generation = self.generation;
+        self.mutation_task = Some(TerminalView::complete_in_current_window(
+            &self.terminal,
+            task,
+            cx,
+            move |result, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if !this.closed && this.generation == generation {
+                        this.finish_mutation(result, window, cx);
                     }
-                    Err(error) => {
-                        this.refresh_directory(cx);
-                        this.error = Some(error);
-                    }
+                });
+            },
+        ));
+        cx.notify();
+    }
+
+    fn finish_mutation(
+        &mut self,
+        result: Result<Option<String>, rustterm::i18n::Message>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mutating = false;
+        match result {
+            Ok(path) => {
+                if let Some(editor) = self.editor.take()
+                    && editor.input.read(cx).focus_handle().is_focused(window)
+                {
+                    self.focus(window, cx);
                 }
-                cx.notify();
-            });
-        }));
+                let selected = path.and_then(|path| path.rsplit('/').next().map(str::to_owned));
+                self.refresh_directory_selecting(selected, cx);
+                self.notice = Some(i18n_key::TERMINAL_FILE_OPERATION_COMPLETED.into());
+            }
+            Err(error) => {
+                if let Some(editor) = &self.editor {
+                    editor
+                        .input
+                        .update(cx, |input, cx| input.set_read_only(false, cx));
+                } else {
+                    // A multi-item delete can partially succeed.
+                    self.refresh_directory(cx);
+                }
+                self.error = Some(error);
+            }
+        }
         cx.notify();
     }
 
@@ -1161,7 +1204,7 @@ impl FileTransferView {
     fn refresh_completed_uploads(&mut self, cx: &mut Context<Self>) {
         if self.closed
             || self.drop_target.is_some()
-            || !self.queue.refresh_after_upload
+            || self.queue.uploaded_directories.is_empty()
             || self
                 .queue
                 .active_transfers()
@@ -1175,7 +1218,9 @@ impl FileTransferView {
         {
             return;
         }
-        self.queue.refresh_after_upload = false;
+        if !std::mem::take(&mut self.queue.uploaded_directories).contains(&self.directory) {
+            return;
+        }
         let error = self.error.take();
         let notice = self.notice.take();
         self.refresh_directory(cx);
@@ -1623,7 +1668,8 @@ impl Render for FileTransferView {
         if let Some(editor) = &self.editor {
             panel = panel.child(
                 div()
-                    .h(px(36.))
+                    .min_h(px(36.))
+                    .py(px(4.))
                     .flex_shrink_0()
                     .px(px(10.))
                     .flex()
@@ -1637,16 +1683,22 @@ impl Render for FileTransferView {
                     })
                     .child(div().flex_1().min_w_0().child(editor.input.clone()))
                     .child(
-                        text_button("commit-name", i18n_key::COMMON_OK, ButtonStyle::Primary)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.submit_name(window, cx)),
-                            ),
+                        ui::text_button_enabled(
+                            "commit-name",
+                            i18n_key::COMMON_OK,
+                            ButtonStyle::Primary,
+                            !self.mutating && editor.input.read(cx).validation_message().is_none(),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.submit_name(window, cx))),
                     )
                     .child(
-                        text_button("cancel-name", i18n_key::COMMON_CANCEL, ButtonStyle::Neutral)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.cancel_name(window, cx)),
-                            ),
+                        ui::text_button_enabled(
+                            "cancel-name",
+                            i18n_key::COMMON_CANCEL,
+                            ButtonStyle::Neutral,
+                            !self.mutating,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.cancel_name(window, cx))),
                     ),
             );
         }

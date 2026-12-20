@@ -228,6 +228,8 @@ terminal-pane-actions-shift-f10 = Pane actions · Shift+F10
 terminal-parent-folder = Parent folder · Alt+↑
 
 terminal-paste-into-target = Paste into { $target }?
+terminal-paste-edit-too-large = Text unchanged. Edit the preview or paste up to 64 KiB.
+terminal-paste-edit-unsupported = Text unchanged. Edit the preview or paste text without control characters.
 
 terminal-paste-not-sent-a-single-paste-is-limited-to-64 = Paste not sent: a single paste is limited to 64 KiB
 

@@ -15,7 +15,8 @@ impl RedisView {
         ssh: Option<SshOptions>,
         cx: &mut Context<Self>,
     ) {
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        config.database = self.database;
         self.busy = Some(i18n_key::COMMON_CONNECTING_PROGRESS);
         let generation = self.generation;
         let tunnel = ssh.map(|ssh| (ssh, self.trust_channel(cx)));
@@ -42,7 +43,7 @@ impl RedisView {
                         this.state = ConnectionState::Connected;
                         this.manual_disconnect = false;
                         this.retryable_failure = true;
-                        this.reload(this.selected_key.clone(), cx);
+                        this.reload(this.doc.selected_key.clone(), cx);
                     }
                     Err(error) => {
                         this.state = ConnectionState::Failed;

@@ -1,7 +1,20 @@
 use super::{Modal, Workspace, connection_kind::ConnectionKind};
-use crate::app::connection_progress::{Note, gateway_step};
+use crate::app::{
+    connection_progress::{Note, gateway_step},
+    pane::PaneEvent,
+};
 use gpui::{App, Context, Window};
-use rustterm::{config::Profile, connection_progress::Step};
+use rustterm::{
+    config::{Profile, Uuid},
+    connection_progress::Step,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReviewedAttempt {
+    pane: usize,
+    attempt: Uuid,
+    lock_epoch: u64,
+}
 
 impl Workspace {
     pub(super) fn connection_note(&self, id: usize, cx: &App) -> Option<Note> {
@@ -40,6 +53,47 @@ impl Workspace {
         })
     }
 
+    fn failed_attempt(&self, pane: usize, cx: &App) -> Option<ReviewedAttempt> {
+        let attempt = self.pane_ui.get(&pane)?.attempt.as_ref()?;
+        self.panes
+            .get(&pane)?
+            .connection_failed(cx)
+            .then(|| ReviewedAttempt {
+                pane,
+                attempt: attempt.id,
+                lock_epoch: self.primary.state.prompts.lock_epoch(),
+            })
+    }
+
+    pub(super) fn retry_on_save(&self, cx: &App) -> Option<ReviewedAttempt> {
+        let Modal::Profile {
+            retry: Some(retry), ..
+        } = self.primary.ui.dialog.modal.as_ref()?
+        else {
+            return None;
+        };
+        self.failed_attempt(retry.pane, cx)
+            .filter(|current| current == retry)
+    }
+
+    pub(super) fn retry_after_save(
+        &mut self,
+        retry: ReviewedAttempt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = retry.pane;
+        self.in_pane_window(id, window, cx, move |ws, window, cx| {
+            if ws.failed_attempt(id, cx) == Some(retry)
+                && !ws.input_composing(window, cx)
+                && ws.switch_session(id, window, cx).is_ok()
+            {
+                // A new destination or tunnel still needs the normal manual review.
+                ws.pane_event(&PaneEvent::Reconnect(id), window, cx);
+            }
+        });
+    }
+
     pub(super) fn review_connection(
         &mut self,
         id: usize,
@@ -47,6 +101,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(step) = self.review_step(id, cx) else {
+            return;
+        };
+        let Some(retry) = self.failed_attempt(id, cx) else {
             return;
         };
         self.in_workspace_window(
@@ -59,6 +116,7 @@ impl Workspace {
                     || ws.primary.ui.blocks_session_change()
                     || ws.active_authentication(window, cx).is_some()
                     || ws.input_composing(window, cx)
+                    || ws.failed_attempt(id, cx) != Some(retry)
                     || ws.review_step(id, cx) != Some(step)
                 {
                     return;
@@ -68,7 +126,12 @@ impl Workspace {
                 };
                 let kind = ConnectionKind::of(&profile.connection).profile_kind();
                 ws.edit_profile(Some(profile), kind, window, cx);
-                if let Some(Modal::Profile(form)) = &ws.primary.ui.dialog.modal {
+                if let Some(Modal::Profile {
+                    form,
+                    retry: pending,
+                }) = &mut ws.primary.ui.dialog.modal
+                {
+                    *pending = Some(retry);
                     form.update(cx, |form, cx| form.review_step(step, window, cx));
                 }
             },

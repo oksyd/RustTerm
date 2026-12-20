@@ -37,7 +37,7 @@ impl ProfileForm {
             }
             _ => i18n_key::WORKSPACE_HOST,
         };
-        self.reveal_field_page(field);
+        self.reveal_field_page(field, cx);
         if let Some((_, input)) = self.fields.0.iter().find(|(label, _)| *label == field) {
             input.read(cx).focus(window);
         } else {
@@ -46,11 +46,11 @@ impl ProfileForm {
         cx.notify();
     }
 
-    fn reveal_field_page(&mut self, field: &'static str) {
+    fn reveal_field_page(&mut self, field: &'static str, cx: &gpui::App) {
         if self.kind == ProfileKind::Rdp {
             self.reveal_rdp_field(field);
         } else {
-            self.advanced = self.advanced_fields().contains(&field) || Self::is_vpn_field(field);
+            self.advanced = self.advanced_fields(cx).contains(&field) || Self::is_vpn_field(field);
         }
     }
 
@@ -89,6 +89,12 @@ impl ProfileForm {
         let Some((field, message)) = validation_details(error) else {
             return false;
         };
+        if field == i18n_key::ES_CA_FILE
+            && self.kind == ProfileKind::Elasticsearch
+            && !self.elasticsearch_uses_ca(cx)
+        {
+            return false;
+        }
         let input = match field {
             i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE => {
                 self.credentials.input.clone()
@@ -116,7 +122,7 @@ impl ProfileForm {
         self.rdp_view
             .gateway_password
             .update(cx, |field, cx| field.clear_validation_error(cx));
-        self.reveal_field_page(field);
+        self.reveal_field_page(field, cx);
         input.update(cx, |input, cx| input.set_validation_error(message, cx));
         input.read(cx).focus(window);
         cx.notify();

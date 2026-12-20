@@ -1,7 +1,13 @@
+mod navigation;
+mod picker;
+
+pub(super) use navigation::Navigation;
+pub(super) use picker::DatabasePicker;
+
 use super::*;
 use gpui::{AnyElement, MouseButton, Pixels, Point, div, prelude::*, px, rgb, uniform_list};
 use std::collections::{BTreeMap, BTreeSet};
-use ui::{ButtonStyle, Icon};
+use ui::Icon;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum GroupKey {
@@ -33,7 +39,6 @@ fn object_rows(
     visible: &[usize],
     grouped: bool,
     collapsed: &BTreeSet<GroupKey>,
-    filtering: bool,
 ) -> Vec<ObjectRow> {
     let mut schemas = BTreeMap::<&str, [Vec<usize>; 2]>::new();
     for &i in visible {
@@ -46,7 +51,7 @@ fn object_rows(
     for (schema, mut kinds) in schemas {
         if grouped {
             let key = GroupKey::Schema(schema.into());
-            let expanded = filtering || !collapsed.contains(&key);
+            let expanded = !collapsed.contains(&key);
             rows.push(ObjectRow::Group {
                 key,
                 label: schema.into(),
@@ -64,7 +69,7 @@ fn object_rows(
             }
             items.sort_by(|a, b| tables[*a].name.cmp(&tables[*b].name));
             let key = GroupKey::Kind(schema.into(), kind == 1);
-            let expanded = filtering || !collapsed.contains(&key);
+            let expanded = !collapsed.contains(&key);
             rows.push(ObjectRow::Group {
                 key,
                 label: tr(if kind == 1 {
@@ -89,16 +94,74 @@ fn object_rows(
 }
 
 impl DatabaseView {
-    pub(super) fn rebuild_object_tree(&mut self, cx: &App) {
-        self.object_rows = object_rows(
-            &self.tables,
-            &self.visible_tables,
-            matches!(self.engine(), SqlEngine::Postgres | SqlEngine::Sqlite),
-            &self.collapsed_objects,
-            !self.table_filter.read(cx).value().is_empty(),
-        );
+    pub(in crate::app::database_view) fn toggle_browser(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.interactive() || self.input_composing(cx) {
+            return;
+        }
+        if self.page == WorkspacePage::Sessions || !self.browser_open() {
+            self.open_search(window, cx);
+            return;
+        }
+        self.set_browser_open(false);
+        self.database_open = false;
+        self.object_menu = None;
+        let document = &self.documents[self.active_document];
+        if self.page == WorkspacePage::Document
+            && document.editor_open
+            && document.value_view.is_none()
+        {
+            document.sql_input.read(cx).focus(window);
+        } else {
+            self.focus.focus(window);
+        }
+        cx.notify();
     }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interactive() || self.input_composing(cx) {
+            return;
+        }
+        if self.page == WorkspacePage::Sessions {
+            self.pause_monitor();
+            self.page = WorkspacePage::Overview;
+        }
+        self.set_browser_open(true);
+        self.database_open = false;
+        self.object_menu = None;
+        self.grid_menu = None;
+        self.menu_open = false;
+        self.menu_return_focus = None;
+        self.table_filter.update(cx, |input, cx| {
+            input.focus(window);
+            input.select_all(cx);
+        });
+        cx.notify();
+    }
+
+    fn clear_object_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interactive() || self.input_composing(cx) {
+            return;
+        }
+        self.table_filter.update(cx, |input, cx| {
+            input.set_value("", cx);
+            input.focus(window);
+        });
+        self.filter_objects(true, cx);
+    }
+
+    fn open_object(&mut self, section: TableAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.table_action(section, cx);
+        if !self.browser_open() {
+            self.focus.focus(window);
+        }
+    }
+
     pub(super) fn render_browser(&self, compact: bool, cx: &Context<Self>) -> AnyElement {
+        let filtering = !self.table_filter.read(cx).value().is_empty();
         let mut browser = div()
             .min_h_0()
             .min_w_0()
@@ -109,115 +172,76 @@ impl DatabaseView {
             .when(!compact, |b| b.w(px(self.browser_width())).flex_shrink_0())
             .child(
                 div()
-                    .h(px(38.))
-                    .px_3()
+                    .h(px(40.))
+                    .px_2()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_color(rgb(ui::colors().muted))
-                            .text_size(px(11.))
-                            .flex_1()
-                            .child(tr(i18n_key::DATABASE_OBJECTS)),
-                    )
+                    .gap_1()
+                    .child(self.render_database_selector(cx))
                     .child(
                         ui::icon_button_with_reason(
                             "database-refresh",
                             Icon::Refresh,
-                            i18n_key::DATABASE_REFRESH_TABLE,
+                            i18n_key::DATABASE_REFRESH_DATABASE_OBJECTS,
                             self.request_blocker(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_browser(cx))),
-                    ),
+                    )
+                    .when(compact, |d| {
+                        d.child(
+                            ui::icon_button(
+                                "database-hide-browser",
+                                Icon::ChevronRight,
+                                i18n_key::DATABASE_TOGGLE_DATABASE_BROWSER,
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_browser(window, cx)),
+                            ),
+                        )
+                    }),
             )
             .child(
-                div().px_2().pb_2().child(
-                    div()
-                        .id("database-selector")
-                        .h(px(32.))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(rgb(ui::colors().border))
-                        .bg(rgb(ui::colors().bg))
-                        .when(self.engine() != SqlEngine::Sqlite, |d| {
-                            d.cursor_pointer()
-                                .tab_index(0)
-                                .hover(|s| s.bg(rgb(ui::colors().hover)))
-                        })
-                        .tooltip(ui::hint(self.database().to_owned()))
-                        .child(ui::icon(Icon::Database).text_color(rgb(self.engine_color())))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(self.database().to_owned()),
-                        )
-                        .when(self.engine() != SqlEngine::Sqlite, |d| {
-                            d.child(ui::icon(Icon::ChevronDown))
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.available() && this.engine() != SqlEngine::Sqlite {
-                                this.database_open = !this.database_open;
-                                cx.notify();
-                            }
-                        })),
-                ),
-            );
-        if self.database_open {
-            browser = browser
-                .child(
-                    div()
-                        .px_2()
-                        .pb_2()
-                        .flex()
-                        .gap_1()
-                        .child(div().flex_1().min_w_0().child(self.database_input.clone()))
-                        .child(
-                            render::action(
-                                "database-go",
-                                i18n_key::COMMON_GO,
-                                self.request_blocker(),
-                                ButtonStyle::Neutral,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.change_database(cx))),
-                        ),
-                )
-                .child(
-                    uniform_list(
-                        "database-choices",
-                        self.databases.len(),
-                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|index| this.render_database_choice(index, cx))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .h(px((self.databases.len() as f32 * 28.).min(140.)))
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .pb_2()
                     .flex_shrink_0()
-                    .track_scroll(self.database_scroll.clone()),
-                );
-        }
-        browser = browser.child(div().px_2().pb_2().child(self.table_filter.clone()));
+                    .child(div().flex_1().min_w_0().child(self.table_filter.clone()))
+                    .when(filtering, |d| {
+                        d.child(
+                            ui::icon_button(
+                                "database-clear-object-filter",
+                                Icon::Close,
+                                i18n_key::DATABASE_CLEAR_OBJECT_FILTER,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.clear_object_filter(window, cx),
+                            )),
+                        )
+                    }),
+            );
         if self.object_rows.is_empty() {
             browser = browser.child(
                 div()
                     .flex_1()
                     .p_3()
                     .text_color(rgb(ui::colors().muted))
-                    .child(tr(if self.busy.is_some() {
-                        i18n_key::DATABASE_LOADING_DATABASE_OBJECTS
-                    } else if self.state == State::Connected {
-                        i18n_key::DATABASE_NO_MATCHING_TABLES_OR_VIEWS
-                    } else {
-                        i18n_key::DATABASE_CONNECT_TO_BROWSE_DATABASE_OBJECTS
-                    })),
+                    .child(tr(
+                        if self.busy == Some(i18n_key::DATABASE_LOADING_DATABASE_OBJECTS) {
+                            i18n_key::DATABASE_LOADING_DATABASE_OBJECTS
+                        } else if self.state != State::Connected {
+                            i18n_key::DATABASE_CONNECT_TO_BROWSE_DATABASE_OBJECTS
+                        } else if filtering {
+                            i18n_key::DATABASE_NO_MATCHING_TABLES_OR_VIEWS
+                        } else if self.database().is_empty() {
+                            i18n_key::DATABASE_CHOOSE_DATABASE
+                        } else {
+                            i18n_key::DATABASE_EMPTY_OBJECTS
+                        },
+                    )),
             );
         } else {
             browser = browser.child(
@@ -228,6 +252,8 @@ impl DatabaseView {
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .id("database-tree-focus")
+                    .track_focus(&self.navigation.focus)
                     .pr(px(ui::SCROLLBAR_WIDTH))
                     .child(
                         uniform_list(
@@ -252,77 +278,97 @@ impl DatabaseView {
                     )),
             );
         }
+        let count = if filtering {
+            format!("{} / {}", self.navigation.visible.len(), self.tables.len())
+        } else {
+            self.tables.len().to_string()
+        };
         browser
             .child(
                 div()
+                    .id("database-object-count")
                     .px_3()
-                    .py_2()
+                    .h(px(29.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(rgb(ui::colors().border))
-                    .text_size(px(10.))
+                    .text_size(px(11.))
                     .text_color(rgb(ui::colors().muted))
-                    .child(tr(i18n_key::DATABASE_OBJECT_HINT)),
+                    .tooltip(ui::hint(tr(i18n_key::DATABASE_OBJECT_HINT)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .child(tr(i18n_key::DATABASE_TABLES_AND_VIEWS)),
+                    )
+                    .child(count),
             )
             .into_any_element()
     }
 
     fn render_object_row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+        let row = &self.object_rows[index];
+        let selected = self.object_selected(row);
+        let indent = 8. + row.depth() as f32 * 14.;
         let base = div()
             .id(("object-row", index))
-            .h(px(30.))
+            .h(px(ui::metrics::ROW))
             .w_full()
             .min_w_0()
             .pr_2()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(6.))
             .cursor_pointer()
-            .tab_index(0)
-            .hover(|s| s.bg(rgb(ui::colors().hover)))
-            .focus(|s| s.bg(rgb(ui::colors().selected)));
-        match &self.object_rows[index] {
+            .border_l_2()
+            .border_color(rgb(if selected {
+                ui::colors().accent
+            } else {
+                ui::colors().surface
+            }))
+            .when(selected, |row| row.bg(rgb(ui::colors().selected)))
+            .when(!selected, |row| {
+                row.hover(|s| s.bg(rgb(ui::colors().hover)))
+            });
+        match row {
             ObjectRow::Group {
                 key,
                 label,
                 count,
-                depth,
                 expanded,
+                ..
             } => {
                 let key = key.clone();
-                base.pl(px(10. + *depth as f32 * 14.))
+                base.pl(px(indent))
                     .text_color(rgb(ui::colors().muted))
-                    .child(ui::icon(if *expanded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    }))
+                    .child(
+                        ui::icon(if *expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        })
+                        .size(px(12.)),
+                    )
+                    .child(ui::icon(Icon::Folder).text_color(rgb(self.engine_color())))
                     .tooltip(ui::hint(label.clone()))
                     .child(div().flex_1().truncate().child(label.clone()))
                     .child(div().text_size(px(10.)).child(count.to_string()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.interactive() {
-                            return;
-                        }
-                        if !this.collapsed_objects.remove(&key) {
-                            this.collapsed_objects.insert(key.clone());
-                        }
-                        this.rebuild_object_tree(cx);
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_group(key.clone(), window, cx);
                     }))
                     .into_any_element()
             }
             ObjectRow::Object {
-                index: table_index,
-                depth,
+                index: table_index, ..
             } => {
                 let table = self.tables[*table_index].clone();
                 let context_table = table.clone();
                 let hint = format!("{}.{}\n{}", table.schema, table.name, table.kind);
-                base.pl(px(10. + *depth as f32 * 14.))
-                    .when(self.selected_table.as_ref() == Some(&table), |r| {
-                        r.bg(rgb(ui::colors().selected))
-                    })
+                // Keep the same 12 px disclosure slot and 6 px gap as a folder.
+                base.pl(px(indent + 18.))
                     .child(
                         ui::icon(if dialect::is_view(&table) {
                             Icon::View
@@ -333,23 +379,29 @@ impl DatabaseView {
                     )
                     .child(div().flex_1().truncate().child(table.name.clone()))
                     .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(hint.clone())).into())
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                        if !this.interactive() {
-                            return;
-                        }
-                        this.selected_table = Some(table.clone());
-                        this.object_menu = None;
-                        if event.click_count() == 2 {
-                            this.table_action(TableAction::Data, cx);
-                        }
-                        cx.notify();
-                    }))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            if !this.interactive() {
+                                return;
+                            }
+                            this.navigation.group = None;
+                            this.navigation.focus.focus(window);
+                            this.selected_table = Some(table.clone());
+                            this.object_menu = None;
+                            if event.click_count() == 2 || this.viewport_size.0 < BROWSER_MIN_WIDTH
+                            {
+                                this.open_object(TableAction::Data, window, cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                             if !this.interactive() {
                                 return;
                             }
+                            this.navigation.group = None;
                             this.selected_table = Some(context_table.clone());
                             if this.object_menu.is_none() && !this.menu_open {
                                 this.menu_return_focus = window.focused(cx);
@@ -376,32 +428,6 @@ impl DatabaseView {
         }
     }
 
-    fn render_database_choice(&self, index: usize, cx: &Context<Self>) -> AnyElement {
-        let name = self.databases[index].clone();
-        div()
-            .id(("database-choice", index))
-            .h(px(28.))
-            .px_3()
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .tab_index(0)
-            .hover(|s| s.bg(rgb(ui::colors().hover)))
-            .when(name == self.database(), |r| {
-                r.bg(rgb(ui::colors().selected))
-            })
-            .tooltip(ui::hint(name.clone()))
-            .child(div().truncate().child(name.clone()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.available() {
-                    this.database_input
-                        .update(cx, |input, cx| input.set_value(name.clone(), cx));
-                    this.change_database(cx);
-                }
-            }))
-            .into_any_element()
-    }
-
     fn activate_object_menu(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.interactive() {
             return;
@@ -413,7 +439,9 @@ impl DatabaseView {
         if index >= actions.len() + 2 || (index < actions.len() && !self.available()) {
             return;
         }
-        let menu = self.object_menu.take().expect("menu checked above");
+        let Some(menu) = self.object_menu.take() else {
+            return;
+        };
         self.menu_return_focus
             .take()
             .unwrap_or_else(|| self.focus.clone())
@@ -421,7 +449,7 @@ impl DatabaseView {
         if let Some(&section) = actions.get(index) {
             if self.available() {
                 self.selected_table = Some(menu.table);
-                self.table_action(section, cx);
+                self.open_object(section, window, cx);
             }
         } else {
             let qualified = format!(
@@ -577,7 +605,79 @@ impl DatabaseView {
 }
 #[cfg(test)]
 mod tests {
+    use super::super::tests::database_pane;
     use super::*;
+
+    #[gpui::test]
+    fn search_from_sessions_opens_a_visible_object_browser(app: &mut gpui::TestAppContext) {
+        let (view, cx) = database_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.page = WorkspacePage::Sessions;
+            view.set_browser_open(false);
+            view.open_search(window, cx);
+            assert!(view.browser_open() && view.page != WorkspacePage::Sessions);
+            assert!(view.table_filter.read(cx).focus_handle().is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn object_filter_navigation_expands_matches_and_escape_restores_folders(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = database_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.tables = ["customers", "orders", "orders_2025"]
+                .into_iter()
+                .map(|name| TableInfo {
+                    schema: "main".into(),
+                    name: name.into(),
+                    kind: "TABLE".into(),
+                })
+                .collect();
+            view.collapsed_objects
+                .insert(GroupKey::Schema("main".into()));
+            view.filter_tables(cx);
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("OrDeRs");
+        cx.simulate_keystrokes("down down");
+        view.update_in(cx, |view, _, _| {
+            assert_eq!(view.object_rows.len(), 4);
+            assert_eq!(
+                view.selected_table.as_ref().map(|t| t.name.as_str()),
+                Some("orders_2025")
+            );
+        });
+        cx.simulate_keystrokes("left left");
+        view.update_in(cx, |view, _, _| assert_eq!(view.object_rows.len(), 2));
+        cx.simulate_keystrokes("escape");
+        view.update_in(cx, |view, _, cx| {
+            assert!(view.table_filter.read(cx).value().is_empty());
+            assert_eq!(view.object_rows.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn cancelling_a_database_choice_restores_the_current_database(app: &mut gpui::TestAppContext) {
+        let (view, cx) = database_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.config = DatabaseConfig::Postgres(rustterm::config::SqlConfig::postgres());
+            view.databases = vec!["app".into(), "analytics".into()];
+            view.database_open = true;
+            view.database_input.update(cx, |input, cx| {
+                input.set_value("ana", cx);
+                input.focus(window);
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        view.update_in(cx, |view, _, cx| {
+            assert!(!view.database_open);
+            assert_eq!(view.database_input.read(cx).value(), view.database());
+        });
+    }
     #[test]
     fn filters_reveal_matches_in_collapsed_schema_and_view_groups() {
         let tables = vec![
@@ -596,9 +696,9 @@ mod tests {
             GroupKey::Schema("report".into()),
             GroupKey::Kind("app".into(), false),
         ]);
-        let rows = object_rows(&tables, &[0, 1], true, &collapsed, false);
+        let rows = object_rows(&tables, &[0, 1], true, &collapsed);
         assert!(!rows.iter().any(|r| matches!(r, ObjectRow::Object { .. })));
-        let rows = object_rows(&tables, &[1], true, &collapsed, true);
+        let rows = object_rows(&tables, &[1], true, &BTreeSet::new());
         assert!(matches!(
             rows.last(),
             Some(ObjectRow::Object { index: 1, depth: 2 })

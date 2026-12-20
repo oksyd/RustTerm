@@ -12,6 +12,7 @@ mod files;
 struct Shell {
     output: Vec<u8>,
     channels: std::collections::HashMap<ChannelId, Channel<server::Msg>>,
+    files: files::Files,
 }
 impl server::Handler for Shell {
     type Error = russh::Error;
@@ -61,7 +62,7 @@ impl server::Handler for Shell {
             return session.channel_failure(channel);
         }
         session.channel_success(channel)?;
-        russh_sftp::server::run(stream, files::Files::default()).await;
+        russh_sftp::server::run(stream, self.files.clone()).await;
         Ok(())
     }
 }
@@ -169,6 +170,7 @@ fn serve<const N: usize>(
             let shell = Shell {
                 output,
                 channels: Default::default(),
+                files: Default::default(),
             };
             tokio::spawn(async move {
                 if let Ok(session) = server::run_stream(server, stream, shell).await {

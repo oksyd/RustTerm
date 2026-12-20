@@ -16,7 +16,7 @@ workspace-add-session-profile = 添加会话配置
 
 workspace-add-ssh-profile = 添加 SSH 配置…
 
-workspace-additional-tab-count = { $title } + { $count }
+workspace-additional-tab-count = +{ $count }
 
 workspace-application-menu = 应用菜单
 
@@ -295,14 +295,17 @@ workspace-monospace-font = 等宽字体
 
 workspace-more-file-actions = 更多文件操作
 
-workspace-named-pane-count = 工作区：{ $name } · { $count } 个分屏
-
 workspace-new-group = 新建分组…
 
 workspace-new-local-terminal = 新建本地终端
 workspace-reopen-closed-tab = 重新打开关闭的标签
 workspace-recently-closed = 最近关闭
 workspace-closed-split = { $count } 个分屏
+workspace-restore-skipped = 已跳过的窗格 · 连接已删除 { $missing } 个 · 连接或隧道已变更 { $changed } 个
+workspace-restore-missing = 连接已删除，跳过了 { $count } 个窗格。
+workspace-restore-changed = 连接或隧道已变更，跳过了 { $count } 个窗格。
+workspace-restore-partial = 是否恢复剩余的 { $count } 个窗格？
+workspace-restore-unchanged = 仅恢复未变更项
 workspace-closed-tab-unavailable = 标签中的连接已更改或删除，请从连接列表重新打开。
 
 workspace-new-local-workspace-tab-ctrl-shift-t = 新建本地工作区标签 · Ctrl+Shift+T
@@ -395,6 +398,7 @@ workspace-restore-window = 还原窗口
 
 workspace-restoring-workspace-done-total = 正在恢复工作区：{ $done }/{ $total }
 
+workspace-save-and-retry = 保存并重试
 workspace-retry-saving = 重试保存
 
 workspace-running = 运行中

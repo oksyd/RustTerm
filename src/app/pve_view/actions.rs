@@ -37,6 +37,7 @@ impl PveView {
         let vm = self.selected_vm()?;
         let wide = self.wide_detail();
         let identity = div()
+            .when(!wide && !self.compact(), |d| d.flex_1())
             .min_w_0()
             .flex()
             .flex_col()

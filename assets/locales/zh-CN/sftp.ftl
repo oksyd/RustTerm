@@ -8,6 +8,7 @@ sftp-additional-item-count = { "\u000A" }以及另外 { $count } 项
 
 sftp-queue = 传输中
 sftp-history = 历史
+sftp-show-upload = 在远程文件夹中显示
 sftp-dismiss-failure = 移除失败记录
 sftp-retry-failed = 重试失败项
 sftp-retry-overwrite = 将按原设置重试 { $count } 项传输，可能覆盖已有文件。

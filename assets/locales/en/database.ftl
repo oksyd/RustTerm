@@ -81,7 +81,7 @@ database-database-connection-test-succeeded = Database connection test succeeded
 
 database-database-created-at-path-open-it-to-use-this-file = Database created at { $path }. Open it to use this file.
 
-database-database-created-cancelling-this-connection-does-not-delete-the-file = Database created. Cancelling this connection does not delete the file.
+database-database-created-cancelling-this-connection-does-not-delete-the-file = Created { $name }. Cancelling this connection does not delete the file.
 
 database-database-file = Database file
 
@@ -129,7 +129,7 @@ database-export-csv = Export CSV
 
 database-filter-loaded-rows = Filter loaded rows…
 
-database-filter-tables-or-schemas = Filter tables or schemas…
+database-filter-tables-or-schemas = Find tables, views or schemas…
 
 database-filter-value = Filter value
 
@@ -186,6 +186,18 @@ database-postgresql-opens-one-database-per-connection-leave-blank-to-use = Postg
 database-previous-page = Previous page
 
 database-previous-query = Previous query
+
+database-previous-results = Previous results
+
+database-restored-table = Snapshot from a previous connection. Refresh to load current data.
+
+database-restored-draft = Read-only draft from a previous connection. Check the current data before discarding.
+
+database-unconfirmed-changes = Submission unconfirmed. Check the database before discarding this draft.
+
+database-view-current-data = View current data
+
+database-draft = Draft
 
 database-query-cancelled-and-connection-closed-submitted-writes-may-have-completed = Query cancelled and connection closed. Submitted writes may have completed; check before retrying.
 
@@ -431,13 +443,9 @@ database-sqlite-file-hint = Inspect attached files, page size and journal mode.
 
 database-sqlite-check-hint = Prepare a quick check of the database file.
 
-database-ch-overview = Explore analytical data, table engines and partitions.
 
-database-pg-overview = Browse schemas, relations, indexes and constraints.
 
-database-my-overview = Explore tables, storage engines and relational data.
 
-database-sqlite-overview = Explore a local database file and its objects.
 
 database-query-templates = Explore your database
 
@@ -461,7 +469,6 @@ database-query-ready = Ready to query
 
 database-query-ready-hint = Write SQL above, then run with Ctrl+Enter.
 
-database-editor-resize = Drag to resize the SQL editor
 
 database-results-only = Expand results
 
@@ -497,6 +504,10 @@ database-sessions-refresh-now = Refresh sessions (F5)
 
 database-sessions-hide-sleep = Hide Sleep
 
+database-sessions-clear-filters = Clear filters (Esc)
+database-sessions-all-users = All users
+database-sessions-own-user = Current account
+database-sessions-unknown-scope = Scope unconfirmed
 database-sessions-all-visible = PROCESS privilege: sessions from all users are visible.
 
 database-sessions-own-visible = Only this account’s sessions are visible. PROCESS privilege is required to see other users.
@@ -533,7 +544,20 @@ database-sessions-close-sql = Close SQL details
 
 database-sessions-no-sql = This session has no current SQL statement.
 database-select-row-first = Select a row first.
-database-no-pending-changes = There are no pending changes.
 database-no-active-filter = No filter has been applied.
 database-apply = Apply
 database-monitor-busy = Wait for the session list to refresh.
+database-find-or-enter-database = Find or enter a database…
+database-no-matching-databases = No matching databases.
+database-clear-object-filter = Clear object filter
+database-empty-objects = This database has no tables or views.
+
+database-copy-row = Copy row as TSV
+database-row-copied = Row copied as TSV.
+database-matching-rows = { $shown } of { $loaded } loaded rows
+database-server-filter = Filter
+database-data = Data
+database-columns = Columns
+database-indexes = Indexes
+database-run = Run
+database-page-elapsed = { $elapsed } ms

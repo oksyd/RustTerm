@@ -24,22 +24,28 @@ impl DatabaseView {
     }
 
     pub(super) fn select_result(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.interactive()
-            || self.documents[self.active_document]
-                .output
-                .as_ref()
-                .is_none_or(|output| index >= output.results.len())
-        {
+        if !self.interactive() || self.input_composing(cx) {
             return;
         }
-        self.documents[self.active_document].result_index = index;
-        self.documents[self.active_document].selected_cell = None;
-        self.documents[self.active_document].result_revision += 1;
-        self.documents[self.active_document].sort = None;
-        self.documents[self.active_document]
-            .horizontal_scroll
-            .set_offset(gpui::Point::default());
-        self.filter_rows(cx);
+        self.documents[self.active_document].switch_result(index, cx);
+        self.resize_drag = None;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_result_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interactive() || self.input_composing(cx) {
+            return;
+        }
+        let doc = &mut self.documents[self.active_document];
+        doc.search_open = !doc.search_open;
+        if doc.search_open {
+            doc.result_filter.read(cx).focus(window);
+        } else {
+            doc.result_filter.update(cx, |input, cx| input.clear(cx));
+            doc.filter_rows(cx);
+            self.focus.focus(window);
+        }
+        cx.notify();
     }
 
     pub(super) fn sort_rows(&mut self, column: usize, cx: &mut Context<Self>) {
@@ -63,11 +69,12 @@ impl DatabaseView {
     }
 
     pub fn copy_selection(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.page != WorkspacePage::Document || !self.interactive() {
+        if !self.document_visible() || !self.interactive() {
             return;
         }
         let input = self.documents[self.active_document].sql_input.read(cx);
-        if input.focus_handle().is_focused(window)
+        if self.query_editor_visible()
+            && input.focus_handle().is_focused(window)
             && let Some(text) = input.selected_text()
         {
             let text = text.to_owned();
@@ -80,10 +87,14 @@ impl DatabaseView {
     }
 
     pub fn copy_result(&mut self, cx: &mut Context<Self>) {
+        self.copy_rows(None, cx);
+    }
+
+    pub(super) fn copy_rows(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
         if !self.interactive() {
             return;
         }
-        let Some(result) = self.current_result() else {
+        let Some(result) = self.current_result().filter(|r| !r.columns.is_empty()) else {
             return;
         };
         let mut output = Vec::new();
@@ -91,27 +102,33 @@ impl DatabaseView {
             bytes: &mut output,
             limit: COPY_BYTES,
         };
-        if write_delimited(
-            &mut bounded,
-            result,
-            &self.documents[self.active_document].visible_rows,
-            b'\t',
-        )
-        .is_err()
-        {
+        let (copied, message) = if let Some(row) = row {
+            let Some(cells) = result.rows.get(row) else {
+                return;
+            };
+            (
+                write_row(&mut bounded, cells, b'\t'),
+                i18n_key::DATABASE_ROW_COPIED,
+            )
+        } else {
+            (
+                write_delimited(
+                    &mut bounded,
+                    result,
+                    &self.documents[self.active_document].visible_rows,
+                    b'\t',
+                ),
+                i18n_key::DATABASE_DISPLAYED_ROWS_COPIED_WITH_COLUMN_NAMES_NULL_IS_WRITTEN_AS,
+            )
+        };
+        let (Ok(()), Ok(text)) = (copied, String::from_utf8(output)) else {
             self.error =
                 Some(i18n_key::DATABASE_THE_RESULT_IS_TOO_LARGE_FOR_THE_CLIPBOARD_EXPORT_IT.into());
             cx.notify();
             return;
-        }
-        crate::app::clipboard::write(
-            cx,
-            ClipboardItem::new_string(String::from_utf8(output).expect("UTF-8 result values")),
-        );
-        self.show_success(
-            i18n_key::DATABASE_DISPLAYED_ROWS_COPIED_WITH_COLUMN_NAMES_NULL_IS_WRITTEN_AS,
-            cx,
-        );
+        };
+        crate::app::clipboard::write(cx, ClipboardItem::new_string(text));
+        self.show_success(message, cx);
         cx.notify();
     }
 
@@ -272,13 +289,18 @@ fn write_delimited(
     }
     writer.write_all(b"\r\n")?;
     for &row in rows {
-        for (index, cell) in result.rows[row].iter().enumerate() {
-            if index != 0 {
-                writer.write_all(&[separator])?;
-            }
-            write_field(writer, cell.as_deref(), separator)?;
-        }
+        write_row(writer, &result.rows[row], separator)?;
         writer.write_all(b"\r\n")?;
+    }
+    Ok(())
+}
+
+fn write_row(writer: &mut impl Write, cells: &[Option<String>], separator: u8) -> io::Result<()> {
+    for (index, cell) in cells.iter().enumerate() {
+        if index != 0 {
+            writer.write_all(&[separator])?;
+        }
+        write_field(writer, cell.as_deref(), separator)?;
     }
     Ok(())
 }

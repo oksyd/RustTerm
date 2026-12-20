@@ -42,188 +42,136 @@ impl DatabaseView {
             .into_any_element()
     }
     pub(super) fn render_overview(&self, cx: &Context<Self>) -> AnyElement {
-        let description = match self.engine() {
-            SqlEngine::ClickHouse => i18n_key::DATABASE_CH_OVERVIEW,
-            SqlEngine::Postgres => i18n_key::DATABASE_PG_OVERVIEW,
-            SqlEngine::Mysql => i18n_key::DATABASE_MY_OVERVIEW,
-            SqlEngine::Sqlite => i18n_key::DATABASE_SQLITE_OVERVIEW,
-        };
-        let (endpoint_label, endpoint) = match &self.config {
-            DatabaseConfig::Sqlite(c) => {
-                (i18n_key::DATABASE_LOCAL_FILE, c.path.display().to_string())
-            }
-            _ => (
-                i18n_key::DATABASE_ENDPOINT,
-                self.config
-                    .server()
-                    .map(|c| format!("{}:{}", c.host, c.port))
-                    .unwrap_or_default(),
-            ),
-        };
-        let transport = if self.engine() == SqlEngine::Sqlite {
-            tr(i18n_key::DATABASE_LOCAL).to_owned()
-        } else {
-            match (
-                self.ssh_route.is_some(),
-                self.config.server().is_some_and(|c| c.tls),
-            ) {
-                (true, true) => "SSH · TLS".into(),
-                (true, false) => "SSH".into(),
-                (false, true) => "TLS".into(),
-                _ => tr(i18n_key::DATABASE_DIRECT).into(),
-            }
-        };
-        let views = self.tables.iter().filter(|t| dialect::is_view(t)).count();
-        let schemas = self
-            .tables
-            .iter()
-            .map(|t| &t.schema)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        let content_width = self.viewport_size.0
-            - if self.browser_open && self.viewport_size.0 >= BROWSER_MIN_WIDTH {
-                self.browser_width() + 5.
-            } else {
-                0.
-            };
-        let value_width = (content_width - 180.).max(80.);
+        let compact = self.document_width() < 420.;
         let panel = div()
             .id("database-overview-content")
             .flex_1()
-            .min_h_0()
             .min_w_0()
+            .min_h_0()
             .overflow_y_scroll()
             .map(ui::preserve_scroll_axes)
-            .p_5()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .max_w(px(860.))
+                    .p(px(if compact { 12. } else { 20. }))
+                    .gap_3()
+                    .child(self.summary(compact, cx))
+                    .child(self.object_counts())
+                    .child(self.query_templates(cx))
+                    .child(self.connection_details()),
+            );
+        ui::scrollable(panel, None).into_any_element()
+    }
+
+    fn summary(&self, compact: bool, cx: &Context<Self>) -> gpui::Div {
+        let title = match &self.config {
+            DatabaseConfig::Sqlite(c) => c
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(self.engine().label()),
+            _ if self.database().is_empty() => self.engine().label(),
+            _ => self.database(),
+        }
+        .to_string();
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .min_w_0()
+            .gap_2()
+            .child(
+                ui::icon(Icon::for_sql_engine(self.engine()))
+                    .size(px(if compact { 18. } else { 23. }))
+                    .text_color(rgb(self.engine_color()))
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .id("overview-name")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(if compact { 15. } else { 18. }))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .tooltip(ui::hint(title.clone()))
+                    .child(title),
+            )
+            .child(
+                render::action(
+                    "overview-new-query",
+                    i18n_key::DATABASE_NEW_SQL_QUERY,
+                    self.interactive_blocker(),
+                    ButtonStyle::Primary,
+                )
+                .flex_none()
+                .on_click(cx.listener(|this, _, window, cx| this.start_query(window, cx))),
+            )
+    }
+
+    fn object_counts(&self) -> gpui::Div {
+        let views = self.tables.iter().filter(|t| dialect::is_view(t)).count();
+        let schemas = (self.engine() == SqlEngine::Postgres).then(|| {
+            self.tables
+                .iter()
+                .map(|t| &t.schema)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        });
+        let metric = |label, count: usize| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(count.to_string()),
+                )
+                .child(div().text_color(rgb(ui::colors().muted)).child(tr(label)))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .flex_shrink_0()
+            .pb_3()
+            .border_b_1()
+            .border_color(rgb(ui::colors().border))
+            .child(metric(i18n_key::DATABASE_TABLES, self.tables.len() - views))
+            .child(metric(i18n_key::DATABASE_VIEWS, views))
+            .when_some(schemas, |d, n| {
+                d.child(metric(i18n_key::DATABASE_SCHEMAS, n))
+            })
+    }
+
+    fn query_templates(&self, cx: &Context<Self>) -> gpui::Div {
+        div()
             .flex()
             .flex_col()
-            .gap_4()
+            .min_w_0()
+            .flex_shrink_0()
+            .gap_1()
             .child(
                 div()
-                    .flex_shrink_0()
                     .flex()
                     .items_center()
+                    .min_w_0()
                     .gap_3()
+                    .mb_1()
                     .child(
                         div()
-                            .size(px(44.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(10.))
-                            .bg(rgb(ui::colors().raised))
-                            .child(
-                                ui::icon(Icon::for_sql_engine(self.engine()))
-                                    .size(px(24.))
-                                    .text_color(rgb(self.engine_color())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_size(px(20.)).child(self.engine().label()))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(rgb(ui::colors().muted))
-                                    .child(tr(description)),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(metric(i18n_key::DATABASE_TABLES, self.tables.len() - views))
-                    .child(metric(i18n_key::DATABASE_VIEWS, views))
-                    .when(self.engine() == SqlEngine::Postgres, |d| {
-                        d.child(metric(i18n_key::DATABASE_SCHEMAS, schemas))
-                    }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(rgb(ui::colors().border))
-                    .bg(rgb(ui::colors().surface))
-                    .overflow_hidden()
-                    .child(detail(endpoint_label, endpoint, value_width))
-                    .child(detail(
-                        i18n_key::DATABASE_DATABASE_NAME,
-                        self.database().into(),
-                        value_width,
-                    ))
-                    .child(detail(i18n_key::DATABASE_TRANSPORT, transport, value_width))
-                    .when_some(
-                        match &self.config {
-                            DatabaseConfig::Sqlite(c) => Some(c.read_only),
-                            _ => None,
-                        },
-                        |d, read_only| {
-                            d.child(detail(
-                                i18n_key::DATABASE_ACCESS_MODE,
-                                tr(if read_only {
-                                    i18n_key::COMMON_READ_ONLY_BADGE
-                                } else {
-                                    i18n_key::DATABASE_READ_WRITE
-                                })
-                                .into(),
-                                value_width,
-                            ))
-                        },
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        render::action(
-                            "overview-new-query",
-                            i18n_key::DATABASE_NEW_SQL_QUERY,
-                            self.interactive_blocker(),
-                            ButtonStyle::Primary,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.new_query(window, cx))),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(ui::colors().faint))
-                            .text_size(px(11.))
-                            .child("SQL · Ctrl+Enter"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .mt_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(14.))
+                            .flex_none()
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .child(tr(i18n_key::DATABASE_QUERY_TEMPLATES)),
                     )
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .text_size(px(11.))
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
                             .text_color(rgb(ui::colors().muted))
                             .child(tr(i18n_key::DATABASE_TEMPLATES_HINT)),
                     ),
@@ -234,39 +182,36 @@ impl DatabaseView {
                     .enumerate()
                     .map(|(i, template)| {
                         div()
-                            .flex_shrink_0()
                             .id(("database-template", i))
-                            .p_3()
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(rgb(ui::colors().border))
-                            .bg(rgb(ui::colors().surface))
+                            .debug_selector(move || format!("database-template-{i}"))
+                            .min_w_0()
+                            .h(px(52.))
+                            .flex_none()
+                            .px_2()
+                            .rounded(px(5.))
                             .cursor_pointer()
                             .tab_index(0)
-                            .hover(|s| {
-                                s.bg(rgb(ui::colors().hover))
-                                    .border_color(rgb(self.engine_color()))
-                            })
+                            .hover(|d| d.bg(rgb(ui::colors().hover)))
+                            .focus(|d| d.bg(rgb(ui::colors().selected)))
                             .flex()
                             .items_center()
                             .gap_3()
+                            .tooltip(ui::hint(tr(template.hint)))
                             .child(
                                 ui::icon(if i == 0 { Icon::Pulse } else { Icon::Database })
                                     .text_color(rgb(self.engine_color())),
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .flex_1()
-                                    .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
-                                    .child(tr(template.label))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().child(tr(template.label)))
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
+                                            .truncate()
+                                            .text_xs()
                                             .text_color(rgb(ui::colors().muted))
                                             .child(tr(template.hint)),
                                     ),
@@ -276,47 +221,66 @@ impl DatabaseView {
                                 this.open_query_text(template.sql.into(), window, cx)
                             }))
                     }),
-            );
-        ui::scrollable(panel, None).into_any_element()
+            )
+    }
+
+    fn connection_details(&self) -> gpui::Div {
+        let details = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .min_w_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(ui::colors().border))
+            .text_size(px(12.));
+        if let DatabaseConfig::Sqlite(c) = &self.config {
+            let mode = if c.read_only {
+                i18n_key::COMMON_READ_ONLY_BADGE
+            } else {
+                i18n_key::DATABASE_READ_WRITE
+            };
+            return details
+                .child(detail(
+                    i18n_key::DATABASE_LOCAL_FILE,
+                    c.path.display().to_string(),
+                ))
+                .child(detail(i18n_key::DATABASE_ACCESS_MODE, tr(mode).into()));
+        }
+        let Some(server) = self.config.server() else {
+            return details;
+        };
+        let transport = match (self.ssh_route.is_some(), server.tls) {
+            (true, true) => "SSH · TLS",
+            (true, false) => "SSH",
+            (false, true) => "TLS",
+            _ => tr(i18n_key::DATABASE_DIRECT),
+        };
+        details
+            .child(detail(
+                i18n_key::DATABASE_ENDPOINT,
+                format!("{}:{}", server.host, server.port),
+            ))
+            .child(detail(i18n_key::DATABASE_TRANSPORT, transport.into()))
     }
 }
-fn metric(label: &'static str, count: usize) -> gpui::Div {
-    div()
-        .flex_shrink_0()
-        .flex_1()
-        .min_w(px(90.))
-        .p_3()
-        .rounded(px(7.))
-        .bg(rgb(ui::colors().surface))
-        .border_1()
-        .border_color(rgb(ui::colors().border))
-        .child(div().text_size(px(23.)).child(count.to_string()))
-        .child(
-            div()
-                .flex_shrink_0()
-                .mt_1()
-                .text_size(px(11.))
-                .text_color(rgb(ui::colors().muted))
-                .child(tr(label)),
-        )
-}
-fn detail(label: &'static str, value: String, width: f32) -> gpui::Stateful<gpui::Div> {
-    let hint = value.clone();
+
+fn detail(label: &'static str, value: String) -> gpui::Stateful<gpui::Div> {
     div()
         .id(label)
-        .h(px(36.))
-        .flex_shrink_0()
-        .px_3()
         .flex()
         .items_center()
-        .gap_3()
+        .min_w_0()
+        .h(px(26.))
+        .gap_2()
+        .tooltip(ui::hint(value.clone()))
         .child(
             div()
-                .w(px(90.))
+                .w(px(98.))
                 .flex_shrink_0()
+                .truncate()
                 .text_color(rgb(ui::colors().muted))
                 .child(tr(label)),
         )
-        .child(div().w(px(width)).truncate().child(value))
-        .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(hint.clone())).into())
+        .child(div().flex_1().min_w_0().truncate().child(value))
 }

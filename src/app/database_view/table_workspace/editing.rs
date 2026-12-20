@@ -83,8 +83,8 @@ impl DatabaseView {
                 .columns
                 .get(column)
                 .is_some_and(|column| column.editable())
-            && !matches!(table.changes.get(&row), Some(RowChange::Delete { .. }))
-            && (matches!(table.changes.get(&row), Some(RowChange::Insert { .. }))
+            && !matches!(table.changes.get(&row), Some(PendingRow::Delete { .. }))
+            && (matches!(table.changes.get(&row), Some(PendingRow::Insert { .. }))
                 || table
                     .page
                     .as_ref()
@@ -140,9 +140,9 @@ impl DatabaseView {
             .filter(|table| table.section == TableAction::Data)
         {
             match table.changes.get(&row) {
-                Some(RowChange::Delete { .. }) => return ui::colors().danger,
-                Some(RowChange::Insert { .. }) => return ui::colors().success,
-                Some(RowChange::Update { values, .. })
+                Some(PendingRow::Delete { .. }) => return ui::colors().danger,
+                Some(PendingRow::Insert { .. }) => return ui::colors().success,
+                Some(PendingRow::Update { values, .. })
                     if values.iter().any(|(index, _)| *index == column) =>
                 {
                     return ui::colors().warning;
@@ -166,7 +166,7 @@ impl DatabaseView {
         if let Some(table) = self
             .table_workspace()
             .filter(|table| table.section == TableAction::Data)
-            && let Some(RowChange::Insert { values }) = table.changes.get(&row)
+            && let Some(PendingRow::Insert { values }) = table.changes.get(&row)
             && !values.iter().any(|(index, _)| *index == column)
         {
             return "DEFAULT".into();
@@ -175,7 +175,12 @@ impl DatabaseView {
     }
 
     pub(in crate::app::database_view) fn table_editable(&self) -> bool {
-        self.table_edit_blocker().is_none()
+        self.document_visible()
+            && self.documents[self.active_document].value_view.is_none()
+            && self
+                .table_workspace()
+                .is_some_and(TableWorkspace::grid_visible)
+            && self.table_edit_blocker().is_none()
     }
 
     pub(super) fn table_edit_blocker(&self) -> Option<&'static str> {
@@ -191,10 +196,8 @@ impl DatabaseView {
         else {
             return Some(i18n_key::DATABASE_BACK_TO_DATA);
         };
-        if table.submission_uncertain {
-            return Some(
-                i18n_key::DATABASE_THE_QUERY_OUTCOME_COULD_NOT_BE_CONFIRMED_RELOAD_BEFORE_RETRYING,
-            );
+        if let Some(warning) = table.snapshot_warning() {
+            return Some(warning);
         }
         table
             .schema
@@ -340,6 +343,13 @@ impl DatabaseView {
         if self.input_composing(cx) {
             return;
         }
+        if self
+            .table_workspace()
+            .is_some_and(TableWorkspace::archived_draft)
+        {
+            self.close_document(self.documents[self.active_document].id, window, cx);
+            return;
+        }
         if let Some(table) = self.documents[self.active_document].table.as_mut() {
             table.edit = None;
             table.edit_subscription = None;
@@ -385,7 +395,7 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.available() {
+        if !self.table_editable() {
             return;
         }
         let Some(table) = self.documents[self.active_document].table.as_mut() else {
@@ -406,7 +416,10 @@ impl DatabaseView {
         };
         if (mode == CellMode::Null && !column.nullable)
             || (mode == CellMode::Default
-                && !matches!(table.changes.get(&edit.row), Some(RowChange::Insert { .. })))
+                && !matches!(
+                    table.changes.get(&edit.row),
+                    Some(PendingRow::Insert { .. })
+                ))
         {
             return;
         }
@@ -535,7 +548,7 @@ impl DatabaseView {
         result.rows.push(vec![None; schema.columns.len()]);
         table
             .changes
-            .insert(row, RowChange::Insert { values: Vec::new() });
+            .insert(row, PendingRow::Insert { values: Vec::new() });
         document.visible_rows.push(row);
         document.selected_cell = Some((row, column));
         document.result_scroll.scroll_to_item(
@@ -564,7 +577,7 @@ impl DatabaseView {
             .page
             .as_ref()
             .map_or(&[][..], |page| page.originals.as_slice());
-        if !matches!(table.changes.get(&row), Some(RowChange::Insert { .. }))
+        if !matches!(table.changes.get(&row), Some(PendingRow::Insert { .. }))
             && !originals.get(row).is_some_and(|original| {
                 table
                     .schema
@@ -584,9 +597,17 @@ impl DatabaseView {
                 document.selected_cell = None;
                 document.filter_rows(cx);
             }
-            Ok(changes::DeleteEffect::ShowOriginal) => {
-                if let (Some(output), Some(page)) = (&mut document.output, &table.page) {
-                    Arc::make_mut(output).results[0].rows[row].clone_from(&page.result.rows[row]);
+            Ok(changes::DeleteEffect::RefreshRow) => {
+                if let (Some(output), Some(page), Some(schema)) =
+                    (&mut document.output, &table.page, &table.schema)
+                {
+                    let display = &mut Arc::make_mut(output).results[0].rows[row];
+                    display.clone_from(&page.result.rows[row]);
+                    if let Some(PendingRow::Update { values, .. }) = table.changes.get(&row) {
+                        for (column, value) in values {
+                            display[*column] = schema.display_cell(value);
+                        }
+                    }
                 }
             }
             Err(error) => document.error = Some(Message::from_error(error)),
@@ -595,8 +616,12 @@ impl DatabaseView {
         cx.notify();
     }
 
-    pub(super) fn discard_table_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.available() {
+    pub(in crate::app::database_view) fn discard_table_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.available()
+            || self
+                .table_workspace()
+                .is_some_and(TableWorkspace::archived_draft)
+        {
             return;
         }
         let document = &mut self.documents[self.active_document];
@@ -608,15 +633,6 @@ impl DatabaseView {
         table.edit_subscription = None;
         table.review = false;
         table.preview.clear();
-        if table.submission_uncertain {
-            table.submission_uncertain = false;
-            let request = table.request.clone();
-            table.page = None;
-            table.schema = None;
-            document.output = None;
-            self.load_table_page(request, cx);
-            return;
-        }
         if let Some(page) = &table.page {
             let result = page.result.clone();
             let elapsed = document
@@ -647,7 +663,7 @@ impl DatabaseView {
             return;
         };
         let Some(schema) = &table.schema else { return };
-        let changes: Vec<_> = table.changes.values().cloned().collect();
+        let changes: Vec<_> = table.changes.values().map(PendingRow::command).collect();
         if changes.is_empty() {
             return;
         }
@@ -665,11 +681,11 @@ impl DatabaseView {
     }
 
     pub(super) fn submit_table_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.table_editable() {
+        if !self.document_actions_visible() || self.table_edit_blocker().is_some() {
             return;
         }
-        let document = &self.documents[self.active_document];
-        let Some(table) = &document.table else {
+        let document = &mut self.documents[self.active_document];
+        let Some(table) = &mut document.table else {
             return;
         };
         if !table.review || table.changes.is_empty() {
@@ -681,10 +697,12 @@ impl DatabaseView {
         let Some(schema) = table.schema.clone() else {
             return;
         };
-        let changes = table.changes.values().cloned().collect();
+        let changes = table.changes.values().map(PendingRow::command).collect();
         let id = document.id;
         let generation = self.generation;
         let request = table.request.clone();
+        // A reconnect can snapshot the document before the worker confirms a commit or rollback.
+        table.submission_uncertain = true;
         self.busy = Some(i18n_key::DATABASE_SUBMITTING_CHANGES);
         self.running_document = Some(id);
         self.documents[self.active_document].error = None;
@@ -697,32 +715,52 @@ impl DatabaseView {
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.closed || this.generation != generation { return; }
-                this.busy = None; this.running_document = None;
-                let Some(index) = this.document_index(id) else { return };
+                if this.closed || this.generation != generation {
+                    return;
+                }
+                this.busy = None;
+                this.running_document = None;
+                let Some(index) = this.document_index(id) else {
+                    return;
+                };
                 let document = &mut this.documents[index];
+                let Some(table) = &mut document.table else {
+                    return;
+                };
                 match result {
                     Ok((refreshed, elapsed)) => {
-                        let Some(table) = &mut document.table else { return; };
+                        table.submission_uncertain = false;
                         // Submission and refresh are separate outcomes. A failed refresh must never
                         // leave already-applied writes queued for resubmission.
-                        table.changes.clear(); table.review = false; table.preview.clear();
+                        table.changes.clear();
+                        table.review = false;
+                        table.preview.clear();
                         match refreshed {
                             Ok(page) => {
-                                let result = page.result.clone(); table.page = Some(page);
-                                document.install_output(QueryOutput { results: vec![result], elapsed }, cx);
+                                let results = vec![page.result.clone()];
+                                table.page = Some(page);
+                                document.install_output(QueryOutput { results, elapsed }, cx);
                             }
                             Err(_) => {
                                 table.page = None;
                                 document.output = None;
-                                document.error = Some(i18n_key::DATABASE_CHANGES_WERE_SUBMITTED_BUT_REFRESHING_FAILED_RELOAD_THE_TABLE.into());
+                                let message = i18n_key::DATABASE_CHANGES_WERE_SUBMITTED_BUT_REFRESHING_FAILED_RELOAD_THE_TABLE;
+                                document.error = Some(message.into());
                             }
                         }
                     }
                     Err(error) => {
-                        if matches!(error, DatabaseError::OutcomeUnknown | DatabaseError::Disconnected | DatabaseError::Protocol | DatabaseError::Runtime | DatabaseError::TransactionRecovery)
-                            && let Some(table) = &mut document.table {
-                            table.submission_uncertain = true;
+                        table.submission_uncertain = matches!(
+                            error,
+                            DatabaseError::OutcomeUnknown
+                                | DatabaseError::Disconnected
+                                | DatabaseError::Protocol
+                                | DatabaseError::Runtime
+                                | DatabaseError::TransactionRecovery
+                        );
+                        if table.submission_uncertain {
+                            table.review = false;
+                            table.preview.clear();
                         }
                         document.error = Some(Message::from_error(error));
                     }

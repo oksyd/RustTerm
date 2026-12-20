@@ -16,7 +16,7 @@ workspace-add-session-profile = Add session profile
 
 workspace-add-ssh-profile = Add SSH profile…
 
-workspace-additional-tab-count = { $title } + { $count }
+workspace-additional-tab-count = +{ $count }
 
 workspace-application-menu = Application menu
 
@@ -319,18 +319,29 @@ workspace-monospace-font = Monospace font
 
 workspace-more-file-actions = More file actions
 
-workspace-named-pane-count =
-    { $count ->
-        [one] Workspace: { $name } · { $count } pane
-       *[other] Workspace: { $name } · { $count } panes
-    }
-
 workspace-new-group = New group…
 
 workspace-new-local-terminal = New local terminal
 workspace-reopen-closed-tab = Reopen closed tab
 workspace-recently-closed = Recently closed
 workspace-closed-split = { $count } panes
+workspace-restore-skipped = Skipped panes · Removed connections { $missing } · Changed connections or tunnels { $changed }
+workspace-restore-missing =
+    { $count ->
+        [one] Skipped one pane because its connection was removed.
+       *[other] Skipped { $count } panes because their connections were removed.
+    }
+workspace-restore-changed =
+    { $count ->
+        [one] Skipped one pane because its connection or tunnel changed.
+       *[other] Skipped { $count } panes because their connections or tunnels changed.
+    }
+workspace-restore-partial =
+    { $count ->
+        [one] Restore the remaining pane?
+       *[other] Restore the { $count } remaining panes?
+    }
+workspace-restore-unchanged = Restore unchanged
 workspace-closed-tab-unavailable = A connection in this tab changed or was removed. Open it from the connection list.
 
 workspace-new-local-workspace-tab-ctrl-shift-t = New local workspace tab · Ctrl+Shift+T
@@ -443,6 +454,7 @@ workspace-restore-window = Restore window
 
 workspace-restoring-workspace-done-total = Restoring workspace: { $done }/{ $total }
 
+workspace-save-and-retry = Save and retry
 workspace-retry-saving = Retry saving
 
 workspace-running = Running

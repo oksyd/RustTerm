@@ -220,6 +220,8 @@ terminal-pane-actions-shift-f10 = 分屏操作 · Shift+F10
 terminal-parent-folder = 上一级 · Alt+↑
 
 terminal-paste-into-target = 粘贴到 { $target }？
+terminal-paste-edit-too-large = 预览未更改。请修改内容或重新粘贴，最多 64 KiB。
+terminal-paste-edit-unsupported = 预览未更改。请修改内容或重新粘贴不含控制字符的文本。
 
 terminal-paste-not-sent-a-single-paste-is-limited-to-64 = 粘贴未发送：单次粘贴上限为 64 KiB
 

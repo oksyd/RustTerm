@@ -183,7 +183,7 @@ impl Workspace {
     ) {
         profile.group = self.selected_library_group();
         self.edit_profile(Some(profile), ProfileKind::Rdp, window, cx);
-        if let Some(Modal::Profile(form)) = &self.primary.ui.dialog.modal {
+        if let Some(Modal::Profile { form, .. }) = &self.primary.ui.dialog.modal {
             form.update(cx, |form, _| form.mark_imported_rdp());
         }
     }
@@ -248,7 +248,7 @@ mod tests {
         workspace.update_in(cx, |this, window, cx| {
             let before = this.config.profiles.len();
             this.review_rdp_file(profile, window, cx);
-            let Some(Modal::Profile(form)) = &this.primary.ui.dialog.modal else {
+            let Some(Modal::Profile { form, .. }) = &this.primary.ui.dialog.modal else {
                 panic!()
             };
             let form = form.read(cx);

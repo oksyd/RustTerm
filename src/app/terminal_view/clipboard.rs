@@ -175,7 +175,7 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let (text, filtered) = clean_paste(&text);
+        let (text, filtered) = clean_paste(text);
         if text.is_empty() {
             return;
         }
@@ -191,8 +191,7 @@ impl TerminalView {
         };
         let input = cx.new(|cx| {
             let mut input = crate::app::text_input::TextInput::new("", false, cx);
-            input.set_literal(true, cx);
-            input.set_show_line_endings(true, cx);
+            input.set_terminal_paste(cx);
             input.set_multiline_height(
                 (f32::from(window.viewport_size().height) * 0.45).clamp(100., 340.),
                 cx,
@@ -200,18 +199,24 @@ impl TerminalView {
             input.set_value(&text, cx);
             input
         });
-        let subscription = cx.subscribe(&input, |_, input, event, cx| {
+        let subscription = cx.subscribe(&input, |this, input, event, cx| {
             use crate::app::text_input::InputEvent;
-            match event {
-                InputEvent::Rejected(message) => input.update(cx, |input, cx| {
-                    input.set_validation_error((*message).into(), cx)
-                }),
-                InputEvent::Changed => {
-                    input.update(cx, |input, cx| input.clear_validation_error(cx))
-                }
-                InputEvent::Submit => {}
+            if let InputEvent::Rejected(message) = event {
+                let reason = match *message {
+                    i18n_key::REDIS_TEXT_IS_LIMITED_TO_64_KIB => {
+                        i18n_key::TERMINAL_PASTE_EDIT_TOO_LARGE
+                    }
+                    _ => i18n_key::TERMINAL_PASTE_EDIT_UNSUPPORTED,
+                };
+                input.update(cx, |input, cx| {
+                    input.set_validation_error(reason.into(), cx)
+                });
+            }
+            if let Some(preview) = &mut this.paste_preview {
+                preview.send_error = None;
             }
         });
+        let observer = cx.observe(&input, |_, _, cx| cx.notify());
         input.read(cx).focus(window);
         self.paste_preview = Some(super::paste_preview::PastePreview {
             input,
@@ -219,29 +224,20 @@ impl TerminalView {
             generation: self.generation,
             run: self.runs[self.viewed_run].id(),
             filtered,
-            _input_subscription: subscription,
+            send_error: None,
+            _input_subscriptions: [subscription, observer],
         });
         cx.notify();
     }
 }
 
-pub(super) fn clean_paste(text: &str) -> (String, bool) {
-    let mut clean = String::with_capacity(text.len());
-    let mut filtered = false;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                clean.push('\n');
-            }
-            '\n' | '\t' => clean.push(ch),
-            ch if ch.is_control() => filtered = true,
-            ch => clean.push(ch),
-        }
+fn clean_paste(mut clean: String) -> (String, bool) {
+    if clean.contains('\r') {
+        clean = crate::app::text_input::normalize_line_endings(&clean);
     }
+    let original_len = clean.len();
+    clean.retain(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'));
+    let filtered = clean.len() != original_len;
     (clean, filtered)
 }
 
@@ -273,11 +269,11 @@ mod tests {
 
     #[test]
     fn paste_cannot_inject_a_bracketed_paste_terminator() {
-        let (text, filtered) = clean_paste("a\r\nb\rc\x1b[201~\0\t");
+        let (text, filtered) = clean_paste("a\r\nb\rc\x1b[201~\0\t".into());
         assert_eq!(text, "a\nb\nc[201~\t");
         assert!(filtered);
         assert_eq!(
-            clean_paste("中文\r\n\t🙂\r"),
+            clean_paste("中文\r\n\t🙂\r".into()),
             ("中文\n\t🙂\n".into(), false)
         );
     }

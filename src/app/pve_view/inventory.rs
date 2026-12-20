@@ -1,4 +1,5 @@
 use super::*;
+use filter::Column;
 use gpui::{
     AnyElement, Div, FontWeight, KeyDownEvent, ScrollStrategy, SharedString, div, prelude::*, px,
     rgb, rgba, uniform_list,
@@ -75,30 +76,72 @@ fn columns() -> Div {
         .px(px(ui::metrics::INSET))
 }
 
-fn headings() -> Div {
-    let c = ui::colors();
-    columns()
-        .h(px(27.))
-        .flex_none()
-        .border_l_2()
-        .border_color(rgba(0))
-        .bg(rgb(c.surface))
-        .text_size(px(ui::metrics::CAPTION))
-        .text_color(rgb(c.muted))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .line_clamp(1)
-                .text_ellipsis()
-                .child(tr(msg::PVE_VM_NAME)),
-        )
-        .child(column(ID_WIDTH).child("VM ID"))
-        .child(column(NODE_WIDTH).child(tr(msg::PVE_NODE)))
-        .child(column(STATUS_WIDTH).child(tr(msg::PVE_STATE)))
-}
-
 impl PveView {
+    fn headings(&self, cx: &Context<Self>) -> Div {
+        let c = ui::colors();
+        let heading = |id: &'static str, label: &'static str, key: Column, cell: Div| {
+            let active = self.order.by == key;
+            cell.id(id)
+                .debug_selector(move || id.into())
+                .flex()
+                .items_center()
+                .gap_1()
+                .h_full()
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(c.accent)))
+                .when(active, |d| d.text_color(rgb(c.text)))
+                .child(div().min_w_0().truncate().child(label))
+                .when(active, |d| {
+                    d.child(
+                        ui::icon(if self.order.descending {
+                            ui::Icon::ChevronDown
+                        } else {
+                            ui::Icon::ChevronUp
+                        })
+                        .size(px(12.))
+                        .flex_none(),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.order.toggle(key);
+                    this.inventory_focus.focus(window);
+                    this.filter_changed(cx);
+                }))
+        };
+        columns()
+            .h(px(30.))
+            .flex_none()
+            .border_l_2()
+            .border_color(rgba(0))
+            .bg(rgb(c.surface))
+            .text_size(px(ui::metrics::CAPTION))
+            .text_color(rgb(c.muted))
+            .child(heading(
+                "pve-sort-name",
+                tr(msg::PVE_VM_NAME),
+                Column::Name,
+                div().flex_1().min_w_0(),
+            ))
+            .child(heading(
+                "pve-sort-id",
+                "VM ID",
+                Column::Id,
+                column(ID_WIDTH),
+            ))
+            .child(heading(
+                "pve-sort-node",
+                tr(msg::PVE_NODE),
+                Column::Node,
+                column(NODE_WIDTH),
+            ))
+            .child(heading(
+                "pve-sort-state",
+                tr(msg::PVE_STATE),
+                Column::State,
+                column(STATUS_WIDTH),
+            ))
+    }
+
     pub(super) fn inventory_list(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let list = uniform_list(
             "pve-inventory",
@@ -125,7 +168,7 @@ impl PveView {
             .flex()
             .flex_col()
             .when(!compact, |table| {
-                table.child(headings().mr(px(ui::SCROLLBAR_WIDTH)))
+                table.child(self.headings(cx).mr(px(ui::SCROLLBAR_WIDTH)))
             })
             .child(
                 div()
@@ -401,5 +444,112 @@ mod tests {
             }
         }
         cx.update(|_, cx| assert_eq!(view.read(cx).selected, Some(101)));
+    }
+    fn searchable_inventory(
+        app: &mut TestAppContext,
+    ) -> (Entity<PveView>, &mut gpui::VisualTestContext) {
+        let (view, cx) = inventory_test_view(app);
+        cx.simulate_resize(size(px(1060.), px(510.)));
+        view.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.set_layout_width(1060., cx);
+            let guests = [
+                (8, "Zeta", "alpha", VmStatus::Running),
+                (24, "cache", "alpha", VmStatus::Stopped),
+                (117, "API", "beta", VmStatus::Running),
+            ]
+            .into_iter()
+            .map(|(id, name, node, status)| Vm {
+                id,
+                name: name.into(),
+                node: node.into(),
+                status,
+                cpus: 2,
+                max_memory: 2048,
+            })
+            .collect();
+            view.update_inventory(Ok(guests), cx);
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn sorting_survives_inventory_refresh_and_keeps_the_same_guest_selected(
+        app: &mut TestAppContext,
+    ) {
+        let (view, cx) = searchable_inventory(app);
+        let name = cx
+            .debug_bounds("pve-sort-name")
+            .expect("sortable guest name");
+        cx.simulate_click(name.center(), Default::default());
+        cx.run_until_parked();
+        let order = |view: &PveView| {
+            view.visible_rows
+                .iter()
+                .map(|&i| view.vms[i].id)
+                .collect::<Vec<_>>()
+        };
+        view.update_in(cx, |view, _, cx| {
+            assert_eq!(order(view), [117, 24, 8]);
+            assert_eq!(view.selected, Some(8));
+            let mut snapshot = view.vms.clone();
+            snapshot.reverse();
+            view.update_inventory(Ok(snapshot), cx);
+            assert_eq!(order(view), [117, 24, 8]);
+            assert_eq!(view.selected, Some(8));
+        });
+        cx.simulate_click(name.center(), Default::default());
+        view.read_with(cx, |view, _| assert_eq!(order(view), [8, 24, 117]));
+        let id = cx.debug_bounds("pve-sort-id").unwrap();
+        for _ in 0..2 {
+            cx.simulate_click(id.center(), Default::default());
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |view, _| assert_eq!(order(view), [117, 24, 8]));
+    }
+
+    #[gpui::test]
+    fn multi_word_search_and_escape_preserve_the_active_facet(app: &mut TestAppContext) {
+        let (view, cx) = searchable_inventory(app);
+        view.update_in(cx, |view, _, cx| {
+            view.node = Some("alpha".to_string());
+            view.filter_changed(cx);
+        });
+        cx.run_until_parked();
+        let search = cx.debug_bounds("pve-filter").unwrap().center();
+        cx.simulate_click(search, Default::default());
+        cx.simulate_input("ALP 24 ca");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.selected, Some(24)));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.search.read(cx).value().is_empty());
+            assert_eq!(view.node.as_deref(), Some("alpha"));
+            assert_eq!(view.visible_rows.len(), 2);
+        });
+        let chip = cx
+            .debug_bounds("pve-remove-node")
+            .expect("active node filter");
+        cx.simulate_click(chip.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.visible_rows.len(), 3));
+    }
+    #[gpui::test]
+    fn guest_name_stays_visible_alongside_the_action_buttons(app: &mut TestAppContext) {
+        let (view, cx) = searchable_inventory(app);
+        cx.simulate_resize(size(px(790.), px(490.)));
+        view.update_in(cx, |view, _, cx| {
+            view.set_layout_width(790., cx);
+            view.rights = Some(VmPermissions {
+                console: true,
+                power: true,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let guest = cx.debug_bounds("pve-detail-name-8").unwrap();
+        assert!(guest.size.width >= px(96.), "missing identity {guest:?}");
     }
 }

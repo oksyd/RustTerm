@@ -223,7 +223,40 @@ fn closing_one_pane_or_a_launch_command_is_not_a_reopenable_tab(app: &mut gpui::
 }
 
 #[gpui::test]
-fn a_changed_profile_prevents_reopening_even_part_of_a_split(app: &mut gpui::TestAppContext) {
+fn deleting_one_profile_before_closing_still_allows_a_partial_reopen(
+    app: &mut gpui::TestAppContext,
+) {
+    let (config, mut state) = startup_layout(
+        &[
+            Profile::local("Removed", LocalConfig::default()),
+            Profile::local("Kept", LocalConfig::default()),
+        ],
+        0,
+    );
+    split_first_pair(&mut state);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        ws.config.profiles.retain(|p| p.name != "Removed");
+        ws.pane_profiles.refresh(&ws.config.profiles);
+        let ids: Vec<_> = ws.primary.tabs[0].layout.pane_ids().collect();
+        ws.remove_hosted_panes(&ids, window, cx);
+        ws.reopen_closed_tab(ws.last_closed_tab().expect("partial history").0, window, cx);
+    });
+    cx.cx
+        .simulate_prompt_answer(tr(i18n_key::WORKSPACE_RESTORE_UNCHANGED));
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert_eq!(ws.panes.len(), 1);
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        assert_eq!(ws.last_closed_tab().unwrap().1, "Kept");
+    });
+}
+
+#[gpui::test]
+fn a_partial_reopen_requires_consent_and_only_restores_unchanged_panes(
+    app: &mut gpui::TestAppContext,
+) {
     let ssh = Profile::ssh(
         "Remote",
         SshConfig {
@@ -232,7 +265,7 @@ fn a_changed_profile_prevents_reopening_even_part_of_a_split(app: &mut gpui::Tes
         },
     );
     let (config, mut state) = startup_layout(
-        &[Profile::local("Local", LocalConfig::default()), ssh.clone()],
+        &[ssh.clone(), Profile::local("Local", LocalConfig::default())],
         0,
     );
     split_first_pair(&mut state);
@@ -256,7 +289,50 @@ fn a_changed_profile_prevents_reopening_even_part_of_a_split(app: &mut gpui::Tes
         assert!(ws.primary.tabs.is_empty());
         assert!(ws.panes.is_empty());
         assert!(ws.recovery.restoring.is_none());
+        assert_eq!(ws.last_closed_tab().unwrap().0, closed);
+    });
+    let (_, detail) = cx.cx.pending_prompt().expect("explicit partial restore");
+    assert!(
+        detail.contains("Local"),
+        "identify the remaining connection"
+    );
+    assert!(!detail.contains("new.example.org"));
+    cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert!(ws.panes.is_empty());
+        ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
+    });
+    // A profile can come back while another window owns the confirmation.
+    // Its index was never shown, so even accepting must not launch it.
+    owner.update_in(cx, |ws, _, _| {
+        let saved = ws
+            .config
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == ssh.id)
+            .unwrap();
+        saved.connection = ssh.connection.clone();
+    });
+    cx.cx
+        .simulate_prompt_answer(tr(i18n_key::WORKSPACE_RESTORE_UNCHANGED));
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert!(ws.panes.is_empty());
+        ws.config.profiles.retain(|p| p.id != ssh.id);
+        ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
+    });
+    cx.cx
+        .simulate_prompt_answer(tr(i18n_key::WORKSPACE_RESTORE_UNCHANGED));
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, _, _| {
         assert!(ws.last_closed_tab().is_none());
+        assert_eq!(ws.panes.len(), 1);
+        assert!(!ws.primary.tabs[0].layout.is_split());
+        assert_eq!(
+            ws.pane_profiles.get(&ws.primary.focused()).unwrap().name,
+            "Local"
+        );
     });
 }
 

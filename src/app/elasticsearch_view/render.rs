@@ -1,10 +1,50 @@
 use super::*;
 use crate::app::ui::{ButtonStyle, Icon};
-use gpui::{AnyElement, IntoElement, MouseButton, Render, div, prelude::*, px, rgb, uniform_list};
+use gpui::{AnyElement, IntoElement, MouseButton, Render, div, prelude::*, px, rgb};
+
+pub(super) fn tab_bar() -> gpui::Div {
+    ui::dock_toolbar()
+        .h(px(36.))
+        .px_2()
+        .gap_0()
+        .border_b_1()
+        .border_color(rgb(ui::colors().border))
+        .text_size(px(ui::metrics::BODY))
+}
+
+pub(super) fn tab(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = ui::colors();
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .tab_index(0)
+        .tab_stop(enabled)
+        .h_full()
+        .px_2()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .border_b_2()
+        .border_color(gpui::rgba(0))
+        .when(active, |tab| tab.border_color(rgb(palette.accent)))
+        .text_color(rgb(if active { palette.text } else { palette.muted }))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.hover)))
+                .focus(|s| s.border_color(rgb(palette.accent)))
+        })
+        .when(!enabled && !active, |d| d.opacity(0.55))
+        .child(tr(label))
+}
 
 impl Render for ElasticsearchView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = self.viewport_size.0 < 760.;
+        let compact = self.compact();
         let header = crate::app::pane::header(self.index, self.pane_close_visible)
             .min_w_0()
             .child(ui::connection_address(
@@ -23,7 +63,7 @@ impl Render for ElasticsearchView {
             .child(
                 ui::icon_button("es-browser", Icon::Sidebar, msg::ES_INDICES).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.browser_open = !this.browser_open;
+                        this.set_browser_open(!this.browser_open());
                         cx.notify();
                     }),
                 ),
@@ -52,10 +92,10 @@ impl Render for ElasticsearchView {
                 )
             });
         let mut body = div().flex().flex_1().min_h_0().min_w_0();
-        if self.browser_open {
-            body = body.child(self.render_browser(compact, cx));
+        if self.browser_open() {
+            body = body.child(self.render_browser(cx));
         }
-        if !compact || !self.browser_open {
+        if !compact || !self.browser_open() {
             body = body.child(self.render_query(cx));
         }
         div()
@@ -70,7 +110,17 @@ impl Render for ElasticsearchView {
             .bg(rgb(ui::colors().bg))
             .text_color(rgb(ui::colors().text))
             .text_size(px(13.))
+            .capture_key_down(cx.listener(Self::browser_key_down))
             .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_move(cx.listener(Self::drag_editor))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.divider_offset = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.divider_offset = None),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -79,395 +129,264 @@ impl Render for ElasticsearchView {
                 }),
             )
             .child(header)
-            .when_some(self.error.clone(), |panel, error| {
-                panel.child(
-                    ui::feedback(error.render(), true)
-                        .id("es-error")
-                        .max_h(px(96.))
-                        .overflow_y_scroll()
-                        .map(ui::preserve_scroll_axes)
-                        .map(|content| ui::scrollable(content, None)),
-                )
-            })
+            .when_some(
+                self.results.error().or(self.error.as_ref()).cloned(),
+                |panel, error| {
+                    panel.child(
+                        ui::feedback(ui::copyable_error(error.render()), true)
+                            .id("es-error")
+                            .max_h(px(96.))
+                            .overflow_y_scroll()
+                            .map(ui::preserve_scroll_axes)
+                            .map(|content| ui::scrollable(content, None)),
+                    )
+                },
+            )
             .child(body)
     }
 }
 
 impl ElasticsearchView {
-    fn render_browser(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        let mut browser = div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(rgb(ui::colors().border))
-            .when(compact, |panel| panel.flex_1().min_w_0())
-            .when(!compact, |panel| panel.w(px(230.)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_2()
-                    .child(
-                        ui::text_button(
-                            "es-index-tab",
-                            msg::ES_INDICES,
-                            if !self.history_open {
-                                ButtonStyle::Primary
-                            } else {
-                                ButtonStyle::Neutral
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.history_open = false;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ui::text_button(
-                            "es-history-tab",
-                            msg::ES_HISTORY,
-                            if self.history_open {
-                                ButtonStyle::Primary
-                            } else {
-                                ButtonStyle::Neutral
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.history_open = true;
-                            cx.notify();
-                        })),
-                    ),
-            );
-        if self.history_open {
-            browser = browser.child(
-                ui::text_button(
-                    "es-clear-history",
-                    msg::ES_CLEAR_HISTORY,
-                    ButtonStyle::Neutral,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.window_state.is_locked() {
-                        this.history.clear();
-                        cx.notify();
-                    }
-                })),
-            );
-            if self.history.is_empty() {
-                browser = browser.child(
-                    div()
-                        .p_3()
-                        .text_color(rgb(ui::colors().muted))
-                        .child(tr(msg::ES_HISTORY_EMPTY)),
-                );
-            }
-            browser = browser.child(
-                uniform_list(
-                    "es-history-list",
-                    self.history.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .map(|index| {
-                                let query = &this.history[index];
-                                div()
-                                    .id(("es-history", index))
-                                    .when_some(query.index.clone(), |row, name| {
-                                        row.tooltip(ui::hint(name))
-                                    })
-                                    .h(px(56.))
-                                    .px_3()
-                                    .py_1()
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(ui::colors().hover)))
-                                    .child(
-                                        div().truncate().child(
-                                            query
-                                                .index
-                                                .clone()
-                                                .unwrap_or_else(|| tr(msg::ES_ALL_INDICES).into()),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .truncate()
-                                            .text_color(rgb(ui::colors().muted))
-                                            .child(query.body.replace(['\n', '\r'], " ")),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.task.is_some() || this.window_state.is_locked() {
-                                            return;
-                                        }
-                                        if let Some(query) = this.history.get(index).cloned() {
-                                            this.select_index(query.index, cx);
-                                            this.query.update(cx, |input, cx| {
-                                                input.set_value(query.body, cx)
-                                            });
-                                            if this.viewport_size.0 < 760. {
-                                                this.browser_open = false;
-                                            }
-                                            this.focus_query(window, cx);
-                                            cx.notify();
-                                        }
-                                    }))
-                            })
-                            .collect()
-                    }),
-                )
-                .flex_1()
-                .min_h_0(),
-            );
-        } else {
-            browser = browser
-                .child(div().p_2().child(self.filter.clone()))
-                .child(
-                    ui::text_button_with_reason(
-                        "es-refresh",
-                        msg::ES_REFRESH,
-                        ButtonStyle::Neutral,
-                        self.request_blocker(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                )
-                .child(
-                    div()
-                        .id("es-all-indices")
-                        .px_3()
-                        .py_2()
-                        .cursor_pointer()
-                        .when(self.selected.is_none(), |row| {
-                            row.bg(rgb(ui::colors().selected))
-                        })
-                        .child(tr(msg::ES_ALL_INDICES))
-                        .on_click(cx.listener(|this, _, _, cx| this.select_index(None, cx))),
-                );
-            let filter = self.filter.read(cx).value().to_lowercase();
-            let indices: Arc<Vec<usize>> = Arc::new(
-                self.indices
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, index)| {
-                        index.index.to_lowercase().contains(&filter).then_some(i)
-                    })
-                    .collect(),
-            );
-            if indices.is_empty() {
-                browser = browser.child(div().p_3().text_color(rgb(ui::colors().muted)).child(tr(
-                    if self.task.is_some() {
-                        msg::ES_LOADING
-                    } else {
-                        msg::ES_NO_INDICES
-                    },
-                )));
-            }
-            browser = browser.child(
-                uniform_list(
-                    "es-index-list",
-                    indices.len(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .map(|row| {
-                                let index = &this.indices[indices[row]];
-                                let name = index.index.clone();
-                                let meta = index.attributes.join(" · ");
-                                div()
-                                    .id(("es-index", row))
-                                    .tooltip(ui::hint(format!("{name}\n{meta}")))
-                                    .h(px(48.))
-                                    .px_3()
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .when(this.selected.as_deref() == Some(&name), |row| {
-                                        row.bg(rgb(ui::colors().selected))
-                                    })
-                                    .hover(|style| style.bg(rgb(ui::colors().hover)))
-                                    .child(div().truncate().child(name.clone()))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(ui::colors().muted))
-                                            .child(meta),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_index(Some(name.clone()), cx)
-                                    }))
-                            })
-                            .collect()
-                    }),
-                )
-                .flex_1()
-                .min_h_0(),
-            );
-            if self.indices_truncated {
-                browser = browser.child(
-                    div()
-                        .p_2()
-                        .text_size(px(11.))
-                        .child(tr(msg::ES_INDEX_LIMIT)),
-                );
-            }
-        }
-        browser.into_any_element()
+    fn can_resize_editor(&self) -> bool {
+        self.editor_open
+            && self.results.target == Target::Search
+            && !self.closed
+            && !self.window_state.is_locked()
+            && !self.window_state.prompts.is_blocked()
     }
 
-    fn select_index(&mut self, index: Option<String>, cx: &mut Context<Self>) {
-        if self.task.is_some() || self.window_state.is_locked() {
+    fn start_editor_drag(&mut self, position: Option<f32>, cx: &mut Context<Self>) {
+        if !self.can_resize_editor() {
             return;
         }
-        if self.selected != index {
-            self.selected = index;
-            self.json = Arc::new(String::new());
-            self.lines.clear();
-            self.response_status = None;
+        self.divider_offset = position.map(|y| y - self.visible_editor_height());
+        if position.is_none() {
+            self.editor_height = None;
+            self.update_editor_height(cx);
+            cx.notify();
         }
-        if self.viewport_size.0 < 760. {
-            self.browser_open = false;
-        }
-        cx.notify();
     }
 
-    fn render_query(&self, cx: &mut Context<Self>) -> AnyElement {
-        let heading = div()
+    fn drag_editor(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(offset) = self.divider_offset else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) || !self.can_resize_editor() {
+            self.divider_offset = None;
+            return;
+        }
+        let next = crate::app::data_workspace::editor_height(
+            f32::from(event.position.y) - offset,
+            self.viewport_size.1,
+        );
+        if (self.visible_editor_height() - next).abs() > 0.5 {
+            self.editor_height = Some(next);
+            self.update_editor_height(cx);
+            cx.notify();
+        }
+    }
+
+    fn request_path(&self) -> gpui::Stateful<gpui::Div> {
+        let mapping = self.results.target == Target::Mapping;
+        let method = if mapping { "GET" } else { "POST" };
+        let api = if mapping { "_mapping" } else { "_search" };
+        let path = self
+            .selected
+            .as_ref()
+            .map(|name| format!("/{name}/{api}"))
+            .unwrap_or_else(|| format!("/{api}"));
+        div()
+            .id("es-selected-index")
+            .debug_selector(|| "es-selected-index".into())
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_2()
-            .px_3()
-            .py_2()
-            .min_w_0()
+            .tooltip(ui::hint(format!("{method} {path}")))
+            .font_family(ui::MONOSPACE_FONT)
+            .text_size(px(12.))
             .child(
                 div()
-                    .id("es-selected-index")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .when_some(self.selected.clone(), |label, name| {
-                        label.tooltip(ui::hint(name))
-                    })
-                    .child(
-                        self.selected
-                            .clone()
-                            .unwrap_or_else(|| tr(msg::ES_ALL_INDICES).into()),
-                    ),
+                    .flex_shrink_0()
+                    .text_color(rgb(ui::colors().teal))
+                    .child(method),
             )
+            .child(div().min_w_0().truncate().child(path))
+    }
+    fn editor_controls(&self, heading: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        heading
+            .when(self.editor_open, |d| {
+                d.child(
+                    ui::icon_button("es-format", Icon::FileJson, msg::ES_FORMAT_QUERY)
+                        .debug_selector(|| "es-format".into())
+                        .on_click(cx.listener(|this, _, window, cx| this.format_query(window, cx))),
+                )
+            })
             .child(
-                ui::text_button_with_reason(
-                    "es-mapping",
-                    msg::ES_MAPPING,
-                    ButtonStyle::Neutral,
+                ui::icon_button(
+                    "es-editor-toggle",
+                    if self.editor_open {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    if self.editor_open {
+                        msg::ES_HIDE_EDITOR
+                    } else {
+                        msg::ES_SHOW_EDITOR
+                    },
+                )
+                .debug_selector(|| "es-editor-toggle".into())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.editor_open {
+                        this.editor_open = false;
+                        this.focus.focus(window);
+                        cx.notify();
+                    } else {
+                        this.focus_query(window, cx);
+                    }
+                })),
+            )
+    }
+    fn request_actions(&self, heading: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        if self.task.is_some() {
+            heading.child(
+                ui::icon_button("es-cancel", Icon::Stop, msg::COMMON_CANCEL)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+            )
+        } else if self.results.target == Target::Mapping {
+            heading.child(
+                ui::icon_button_with_reason(
+                    "es-refresh-mapping",
+                    Icon::Refresh,
+                    msg::ES_REFRESH_MAPPING,
                     self.request_blocker(),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.run(true, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.run(Target::Mapping, cx))),
             )
-            .child(
+        } else {
+            heading.child(
                 ui::text_button_with_reason(
                     "es-run",
                     msg::ES_RUN,
                     ButtonStyle::Primary,
                     self.request_blocker(),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.run(false, cx))),
+                .when(self.request_blocker().is_none(), |button| {
+                    button.tooltip(ui::hint(format!("{} · Ctrl+Enter", tr(msg::ES_RUN))))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.run(Target::Search, cx))),
             )
-            .when(self.task.is_some(), |bar| {
-                bar.child(
-                    ui::icon_button("es-cancel", Icon::Stop, msg::COMMON_CANCEL)
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                )
-            });
-        let result_heading = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .border_t_1()
-            .border_color(rgb(ui::colors().border))
+        }
+    }
+
+    fn render_query(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mapping = self.results.target == Target::Mapping;
+        let width = self.viewport_size.0
+            - if self.browser_open() {
+                browser::WIDTH
+            } else {
+                0.
+            };
+        let mut heading = tab_bar()
             .child(
-                div().flex_1().text_color(rgb(ui::colors().muted)).child(
-                    self.response_status
-                        .map(|(status, milliseconds)| {
-                            rustterm::trf!(
-                                msg::ES_RESPONSE_STATUS,
-                                status = status,
-                                milliseconds = milliseconds.to_string()
-                            )
-                        })
-                        .unwrap_or_else(|| tr(msg::ES_RESULT).into()),
-                ),
+                tab(
+                    "es-search-tab",
+                    msg::ES_QUERY,
+                    !mapping,
+                    self.results.pending.is_none(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.results.pending.is_none() {
+                        this.focus_query(window, cx);
+                    }
+                })),
             )
             .child(
-                ui::icon_button_with_reason(
-                    "es-copy",
-                    Icon::Copy,
-                    msg::ES_COPY,
-                    self.json
-                        .is_empty()
-                        .then_some(msg::COMMON_NO_RESPONSE_TO_COPY),
+                tab(
+                    "es-mapping",
+                    msg::ES_MAPPING,
+                    mapping,
+                    self.available()
+                        || self.results.has_mapping() && self.results.pending.is_none(),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.copy_json(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.open_mapping(cx))),
             );
-        let result = uniform_list(
-            "es-json",
-            self.lines.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, _| {
-                range
-                    .map(|row| {
-                        div()
-                            .h(px(20.))
-                            .flex()
-                            .font_family(ui::MONOSPACE_FONT)
-                            .text_size(px(12.))
-                            .px_3()
-                            .child(
-                                div()
-                                    .w(px(55.))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(ui::colors().faint))
-                                    .child((row + 1).to_string()),
-                            )
-                            .child(div().whitespace_nowrap().child(this.lines[row].clone()))
-                    })
-                    .collect()
-            }),
-        )
-        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-        .flex_1()
-        .min_h_0();
+        let narrow = width < 520.;
+        let mut address = Some(
+            div()
+                .flex()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(self.request_path())
+                .when(!mapping, |d| d.children(self.draft_button(cx))),
+        );
+        if narrow {
+            heading = heading.child(div().flex_1());
+        } else if let Some(target) = address.take() {
+            heading = heading.child(div().w(px(12.))).child(target);
+        }
+
+        if !mapping {
+            heading = self.editor_controls(heading, cx);
+        }
+        let heading = self.request_actions(heading, cx);
         div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .flex()
-            .flex_col()
             .overflow_hidden()
             .child(heading)
-            .child(
-                div()
-                    .px_3()
-                    .pb_2()
-                    .h(px(196.))
-                    .flex_shrink_0()
-                    .child(self.query.clone()),
-            )
-            .child(result_heading)
-            .when(self.lines.is_empty(), |panel| {
-                panel.child(ui::empty_state(
-                    Icon::Search,
-                    tr(if self.task.is_some() {
-                        msg::ES_LOADING
-                    } else {
-                        msg::ES_IDLE
-                    }),
-                ))
+            .when(!mapping && self.editor_open || narrow, |d| {
+                d.child(div().h(px(8.)).flex_shrink_0())
             })
-            .child(result)
+            .when_some(address, |panel, address| {
+                panel.child(div().px_3().pb_2().flex().min_w_0().child(address))
+            })
+            .when(!mapping && self.editor_open, |panel| {
+                panel
+                    .child(
+                        div()
+                            .debug_selector(|| "es-editor".into())
+                            .px_3()
+                            .pb(px(5.))
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .child(self.query.clone()),
+                    )
+                    .child(crate::app::data_workspace::editor_divider(
+                        "es-editor-divider",
+                        cx,
+                        Self::start_editor_drag,
+                    ))
+            })
+            .child(self.render_results(cx))
             .into_any_element()
+    }
+
+    fn open_mapping(&mut self, cx: &mut Context<Self>) {
+        if self.results.pending.is_some()
+            || self.results.target == Target::Mapping
+            || self.window_state.is_locked()
+            || self.window_state.prompts.is_blocked()
+        {
+            return;
+        }
+        if self.results.has_mapping() {
+            self.results.target = Target::Mapping;
+            cx.notify();
+        } else {
+            self.run(Target::Mapping, cx);
+        }
     }
 }

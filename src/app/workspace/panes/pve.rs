@@ -25,14 +25,18 @@ impl Workspace {
         let id = slot.id;
         let refocus = self.reconnect_focus(id, window, cx);
         let view = cx.new(|cx| {
-            PveView::new(
+            let mut view = PveView::new(
                 id,
                 profile.name.clone(),
                 launch,
                 self.host_state(window).clone(),
                 window,
                 cx,
-            )
+            );
+            if let Some(Pane::Pve(previous)) = self.panes.get(&id) {
+                view.restore_power_notice(previous.read(cx));
+            }
+            view
         });
         self.install_pane(id, Pane::Pve(view), cx);
         self.mount_pane(slot, profile, refocus, window, cx);

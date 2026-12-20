@@ -212,6 +212,10 @@ impl Connection {
                 Ok(value) => {
                     let (slots, masters) = parse_slots(value, &seed.host)?;
                     self.slots = slots;
+                    if self.masters != masters {
+                        // Cursor tokens store indices into this exact list.
+                        self.scans.clear();
+                    }
                     self.masters = masters;
                     self.primary = seed;
                     return Ok(());
@@ -386,13 +390,17 @@ impl Connection {
         Err(RedisError::Topology)
     }
 
-    pub async fn scan(&mut self, cursor: u64, pattern: Vec<u8>) -> Result<KeyPage> {
+    pub async fn scan(
+        &mut self,
+        cursor: u64,
+        pattern: Vec<u8>,
+        kind: Option<&[u8]>,
+    ) -> Result<KeyPage> {
         if self.config.topology != RedisTopology::Cluster {
-            return parse_scan(self.query(scan_command(cursor, &pattern)).await?);
+            return parse_scan(self.query(scan_command(cursor, &pattern, kind)).await?);
         }
         if cursor == 0 {
             self.discover_cluster().await?;
-            self.scans.clear();
         }
         let (mut index, node_cursor) = if cursor == 0 {
             (0, 0)
@@ -408,10 +416,14 @@ impl Connection {
         let mut page = parse_scan(
             self.nodes
                 .get_mut(&endpoint)
-                .unwrap()
-                .query(scan_command(node_cursor, &pattern))
+                .ok_or(RedisError::Topology)?
+                .query(scan_command(node_cursor, &pattern, kind))
                 .await?,
         )?;
+        if cursor == 0 {
+            // A rejected filter leaves the previous view and cursor intact.
+            self.scans.clear();
+        }
         if page.next_cursor == 0 {
             index += 1;
         }
@@ -428,8 +440,8 @@ impl Connection {
     }
 }
 
-fn scan_command(cursor: u64, pattern: &[u8]) -> Vec<Vec<u8>> {
-    vec![
+fn scan_command(cursor: u64, pattern: &[u8], kind: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let mut args = vec![
         b"SCAN".to_vec(),
         cursor.to_string().into_bytes(),
         b"MATCH".to_vec(),
@@ -440,7 +452,11 @@ fn scan_command(cursor: u64, pattern: &[u8]) -> Vec<Vec<u8>> {
         },
         b"COUNT".to_vec(),
         PAGE_SIZE.to_string().into_bytes(),
-    ]
+    ];
+    if let Some(kind) = kind {
+        args.extend([b"TYPE".to_vec(), kind.to_vec()]);
+    }
+    args
 }
 fn parse_scan(value: Value) -> Result<KeyPage> {
     let Value::Array(mut values) = value else {
@@ -668,6 +684,44 @@ mod tests {
     fn slots(port: u16) -> Vec<u8> {
         format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n").into_bytes()
     }
+
+    #[tokio::test]
+    async fn rejected_cluster_type_filter_keeps_previous_scan_cursor_usable() {
+        let master = node(|args| {
+            assert_eq!(args[0], b"SCAN");
+            if args.last().is_some_and(|kind| kind == b"hash") {
+                b"-ERR syntax error\r\n".to_vec()
+            } else if args[1] == b"0" {
+                b"*2\r\n$1\r\n9\r\n*0\r\n".to_vec()
+            } else {
+                assert_eq!(args[1], b"9");
+                b"*2\r\n$1\r\n0\r\n*1\r\n$1\r\nk\r\n".to_vec()
+            }
+        })
+        .await;
+        let port = master.endpoint.port;
+        let seed = node(move |_| slots(port)).await;
+        let config = RedisConfig {
+            host: seed.endpoint.host.clone(),
+            port: seed.endpoint.port,
+            topology: RedisTopology::Cluster,
+            ..Default::default()
+        };
+        let mut connection = Connection::open(config, None, None, None).await.unwrap();
+        let page = connection.scan(0, b"*".to_vec(), None).await.unwrap();
+        assert_ne!(page.next_cursor, 0);
+        assert_eq!(
+            connection.scan(0, b"*".to_vec(), Some(b"hash")).await,
+            Err(RedisError::Server)
+        );
+        let more = connection
+            .scan(page.next_cursor, b"*".to_vec(), None)
+            .await
+            .unwrap();
+        assert_eq!(more.keys, [b"k".to_vec()]);
+        assert_eq!(more.next_cursor, 0);
+    }
+
     #[tokio::test]
     async fn moved_updates_slot_but_ask_remains_temporary_and_precedes_command() {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {

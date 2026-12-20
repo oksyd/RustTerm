@@ -1,5 +1,6 @@
 use super::*;
 use rustterm::i18n::messages as i18n_key;
+use std::borrow::Cow;
 
 struct EditCommand {
     arguments: Vec<Vec<u8>>,
@@ -8,12 +9,68 @@ struct EditCommand {
     rejection: &'static str,
 }
 
+impl EditCommand {
+    fn add_entry(key: Vec<u8>, arguments: Vec<Vec<u8>>) -> Self {
+        Self {
+            arguments,
+            key,
+            expected: ExpectedReply::Nonzero,
+            rejection: i18n_key::REDIS_ENTRY_ALREADY_EXISTS,
+        }
+    }
+
+    fn replace_entry(
+        script: &'static str,
+        key: Vec<u8>,
+        entry: Vec<u8>,
+        original: &[u8],
+        replacement: Vec<u8>,
+    ) -> Self {
+        Self {
+            arguments: vec![
+                b"EVAL".to_vec(),
+                script.as_bytes().to_vec(),
+                b"1".to_vec(),
+                key.clone(),
+                entry,
+                original.to_vec(),
+                replacement,
+            ],
+            key,
+            expected: ExpectedReply::Nonzero,
+            rejection: i18n_key::REDIS_THE_KEY_CHANGED_OR_EXPIRED_REFRESH_AND_TRY_AGAIN,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditSurface {
+    Header,
+    Value,
+    Form,
+}
+
 impl EditAction {
+    pub(super) fn surface(&self) -> EditSurface {
+        match self {
+            Self::Rename | Self::Ttl(_) => EditSurface::Header,
+            Self::String | Self::Hash(Some(_)) | Self::List(Some(_)) | Self::ZSet(Some(_)) => {
+                EditSurface::Value
+            }
+            Self::Create(_)
+            | Self::Hash(None)
+            | Self::List(None)
+            | Self::Set
+            | Self::ZSet(None)
+            | Self::Stream => EditSurface::Form,
+        }
+    }
+
     /// Name, value and extra fields that hold Redis bytes (rather than numeric parameters).
     pub(super) fn text_fields(&self) -> [bool; 3] {
         [
             matches!(self, Self::Create(_) | Self::Rename),
-            !matches!(self, Self::Rename | Self::Ttl | Self::ZSet(Some(_))),
+            !matches!(self, Self::Rename | Self::Ttl(_) | Self::ZSet(Some(_))),
             matches!(
                 self,
                 Self::Create(DataKind::Hash | DataKind::Stream) | Self::Hash(None) | Self::Stream
@@ -22,170 +79,29 @@ impl EditAction {
     }
 }
 
-impl RedisView {
-    pub(super) fn set_editor_read_only(&self, read_only: bool, cx: &mut Context<Self>) {
-        if let Some(editor) = &self.editor {
-            for input in [&editor.name, &editor.value, &editor.extra] {
-                input.update(cx, |input, cx| input.set_read_only(read_only, cx));
-            }
-        }
-    }
-
-    pub(super) fn create_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.available(cx) {
-            self.edit(
-                EditAction::Create(DataKind::String),
-                "",
-                "",
-                "field",
-                window,
-                cx,
-            );
-        }
-    }
-
-    pub(super) fn rename_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        let Some(key) = self.selected_key.as_deref() else {
-            return;
-        };
-        let Some(name) = value::editable(key) else {
-            self.error = Some(
-                i18n_key::REDIS_BINARY_OR_OVERSIZED_VALUES_ARE_READ_ONLY_IN_THIS_EDITOR.into(),
-            );
-            cx.notify();
-            return;
-        };
-        self.edit(EditAction::Rename, &name, "", "", window, cx);
-    }
-
-    pub(super) fn edit_ttl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        let Some(info) = &self.info else { return };
-        let seconds = if info.ttl_ms >= 0 {
-            (info.ttl_ms / 1000 + i64::from(info.ttl_ms % 1000 != 0)).to_string()
-        } else {
-            "-1".into()
-        };
-        self.edit(EditAction::Ttl, "", &seconds, "", window, cx);
-    }
-
-    pub(super) fn edit_value(&mut self, append: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.available(cx) {
-            return;
-        }
-        let Some(info) = &self.info else { return };
-        let row = self.selected_row.unwrap_or(0);
-        let draft: Option<(EditAction, String, String, String)> = match &info.data {
-            KeyData::String(bytes) if !append => {
-                if value::partial_string(info, &self.detail_page) {
-                    self.error = Some(
-                        i18n_key::REDIS_THIS_VALUE_IS_PAGED_ONLY_A_COMPLETE_VALUE_CAN_BE.into(),
-                    );
-                    cx.notify();
-                    return;
-                }
-                value::editable(bytes).map(|text| (EditAction::String, "".into(), text, "".into()))
-            }
-            KeyData::Hash(_) if append => {
-                Some((EditAction::Hash(None), "".into(), "".into(), "field".into()))
-            }
-            KeyData::Hash(rows) => rows.get(row).and_then(|(field, value)| {
-                value::editable(value).map(|text| {
-                    (
-                        EditAction::Hash(Some(field.clone())),
-                        "".into(),
-                        text,
-                        value::label(field),
-                    )
-                })
-            }),
-            KeyData::List(_) if append => {
-                Some((EditAction::List(None), "".into(), "".into(), "".into()))
-            }
-            KeyData::List(rows) => rows.get(row).and_then(|value| {
-                value::editable(value).map(|text| {
-                    (
-                        EditAction::List(Some((
-                            self.detail_page.offset + row as u64,
-                            value.clone(),
-                        ))),
-                        "".into(),
-                        text,
-                        "".into(),
-                    )
-                })
-            }),
-            KeyData::Set(_) if append => Some((EditAction::Set, "".into(), "".into(), "".into())),
-            KeyData::ZSet(_) if append => {
-                Some((EditAction::ZSet(None), "".into(), "".into(), "0".into()))
-            }
-            KeyData::ZSet(rows) => rows.get(row).map(|(member, score)| {
-                (
-                    EditAction::ZSet(Some(member.clone())),
-                    "".into(),
-                    value::label(member),
-                    String::from_utf8_lossy(score).into_owned(),
-                )
-            }),
-            KeyData::Stream(_) if append => {
-                Some((EditAction::Stream, "".into(), "".into(), "field".into()))
-            }
-            _ => return,
-        };
-        if let Some((action, name, text, extra)) = draft {
-            self.edit(action, &name, &text, &extra, window, cx);
-        } else {
-            self.error = Some(
-                i18n_key::REDIS_BINARY_OR_OVERSIZED_VALUES_ARE_READ_ONLY_IN_THIS_EDITOR.into(),
-            );
-            cx.notify();
-        }
-    }
-
-    fn edit(
-        &mut self,
+impl Editor {
+    fn new(
         action: EditAction,
-        name: &str,
-        text: &str,
-        extra: &str,
+        initial: [&str; 3],
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        cx: &mut Context<RedisView>,
+    ) -> Result<Self, &'static str> {
         let fields = action.text_fields();
-        let initial = [name, text, extra];
-        let encoding = if initial.iter().enumerate().all(|(index, text)| {
-            !fields[index]
-                || value::EditEncoding::Text
-                    .encode(text.as_bytes(), index == 1)
-                    .is_ok()
-        }) {
-            value::EditEncoding::Text
-        } else {
-            value::EditEncoding::Escaped
-        };
-        let drafts: Result<Vec<_>, _> = initial
+        let mut drafts = initial.map(Cow::Borrowed);
+        let encoding = if initial
             .iter()
             .enumerate()
-            .map(|(index, text)| {
+            .all(|(index, text)| !fields[index] || value::literal(text, index == 1))
+        {
+            value::EditEncoding::Text
+        } else {
+            let encoding = value::EditEncoding::Escaped;
+            for (index, text) in initial.into_iter().enumerate() {
                 if fields[index] {
-                    encoding.encode(text.as_bytes(), index == 1)
-                } else {
-                    Ok((*text).to_owned())
+                    drafts[index] = Cow::Owned(encoding.encode(text.as_bytes(), index == 1)?);
                 }
-            })
-            .collect();
-        let drafts = match drafts {
-            Ok(drafts) => drafts,
-            Err(error) => {
-                self.error = Some(error.into());
-                cx.notify();
-                return;
             }
+            encoding
         };
         let [name, value, extra] = [0, 1, 2].map(|index| {
             cx.new(|cx| {
@@ -210,41 +126,193 @@ impl RedisView {
         let subscriptions = [&name, &value, &extra]
             .into_iter()
             .map(|input| {
-                cx.subscribe(input, |this, _, event, cx| match event {
-                    InputEvent::Submit => this.save_editor(cx),
-                    InputEvent::Rejected(message) => {
-                        this.error = Some((*message).into());
-                        cx.notify();
+                cx.subscribe(input, |this, source, event, cx| {
+                    // A parked draft can still have a queued Submit from before a tab switch.
+                    let Some(editor) = &this.doc.editor else {
+                        return;
+                    };
+                    if source != editor.name && source != editor.value && source != editor.extra {
+                        return;
                     }
-                    InputEvent::Changed => {}
+                    match event {
+                        InputEvent::Submit => this.save_editor(cx),
+                        InputEvent::Rejected(message) => {
+                            this.error = Some((*message).into());
+                            cx.notify();
+                        }
+                        InputEvent::Changed => {
+                            if matches!(editor.action, EditAction::Ttl(_)) {
+                                cx.notify();
+                            }
+                        }
+                    }
                 })
             })
             .collect();
-        if matches!(action, EditAction::Create(_) | EditAction::Rename) {
-            name.read(cx).focus(window);
-        } else if matches!(action, EditAction::ZSet(Some(_))) {
-            extra.read(cx).focus(window);
-        } else {
-            value.read(cx).focus(window);
+        let initial = match &action {
+            EditAction::Create(_) | EditAction::Rename => &name,
+            EditAction::ZSet(Some(_)) => &extra,
+            _ => &value,
+        };
+        initial.read(cx).focus(window);
+        if action.surface() == EditSurface::Header {
+            initial.update(cx, |input, cx| input.select_all(cx));
         }
-        self.console_open = false;
-        self.editor = Some(Editor {
+        Ok(Self {
             action,
             encoding,
             name,
             value,
             extra,
             _subscriptions: subscriptions,
-        });
-        self.error = None;
+        })
+    }
+}
+
+impl RedisView {
+    pub(super) fn set_editor_read_only(&self, read_only: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.doc.editor {
+            for input in [&editor.name, &editor.value, &editor.extra] {
+                input.update(cx, |input, cx| input.set_read_only(read_only, cx));
+            }
+        }
+    }
+
+    pub(super) fn create_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_browse() {
+            let draft = Editor::new(
+                EditAction::Create(DataKind::String),
+                ["", "", "field"],
+                window,
+                cx,
+            );
+            self.open_editor(draft, cx);
+        }
+    }
+
+    pub(super) fn rename_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.details.key.editable
+            && self.available(cx)
+            && let Some(key) = self.doc.selected_key.as_deref()
+            && let Ok(name) = std::str::from_utf8(key)
+        {
+            let draft = Editor::new(EditAction::Rename, [name, "", ""], window, cx);
+            self.open_editor(draft, cx);
+        }
+    }
+
+    pub(super) fn edit_ttl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.available(cx)
+            && let Some(info) = &self.doc.info
+            && info.ttl_ms >= -1
+        {
+            let seconds = value::ttl_seconds(self.remaining_ttl_ms(info));
+            if seconds == 0 {
+                self.refresh_value(cx);
+                return;
+            }
+            let draft = Editor::new(
+                EditAction::Ttl(seconds),
+                ["", &seconds.to_string(), ""],
+                window,
+                cx,
+            );
+            self.open_editor(draft, cx);
+        }
+    }
+
+    pub(super) fn edit_value(&mut self, append: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.available(cx)
+            && let Some((action, fields)) = self.value_draft(append)
+        {
+            let draft = Editor::new(action, fields, window, cx);
+            self.open_editor(draft, cx);
+            if !append && let (_, Some(position)) = self.entry_navigation() {
+                self.doc
+                    .row_scroll
+                    .scroll_to_item(position, ScrollStrategy::Center);
+            }
+        }
+    }
+
+    fn value_draft(&self, append: bool) -> Option<(EditAction, [&str; 3])> {
+        let data = &self.doc.info.as_ref()?.data;
+        if append {
+            let (action, extra) = match data {
+                KeyData::Hash(_) => (EditAction::Hash(None), "field"),
+                KeyData::List(_) => (EditAction::List(None), ""),
+                KeyData::Set(_) => (EditAction::Set, ""),
+                KeyData::ZSet(_) => (EditAction::ZSet(None), "0"),
+                KeyData::Stream(_) => (EditAction::Stream, "field"),
+                _ => return None,
+            };
+            return Some((action, ["", "", extra]));
+        }
+        if let KeyData::String(bytes) = data {
+            if !self.doc.details.string.editable {
+                return None;
+            }
+            return Some((
+                EditAction::String,
+                ["", std::str::from_utf8(bytes).ok()?, ""],
+            ));
+        }
+        let row = self.doc.selected_row?;
+        if !self.doc.details.entry(Some(row)).editable {
+            return None;
+        }
+        match data {
+            KeyData::Hash(rows) => {
+                let entry = rows.get(row)?;
+                let text = std::str::from_utf8(&entry.1).ok()?;
+                Some((EditAction::Hash(Some(entry.clone())), ["", text, ""]))
+            }
+            KeyData::List(rows) => {
+                let value = rows.get(row)?;
+                let text = std::str::from_utf8(value).ok()?;
+                let index = self.doc.detail_page.offset.checked_add(row as u64)?;
+                Some((
+                    EditAction::List(Some((index, value.clone()))),
+                    ["", text, ""],
+                ))
+            }
+            KeyData::ZSet(rows) => {
+                let entry = rows.get(row)?;
+                let score = std::str::from_utf8(&entry.1).ok()?;
+                Some((EditAction::ZSet(Some(entry.clone())), ["", "", score]))
+            }
+            _ => None,
+        }
+    }
+
+    fn open_editor(&mut self, draft: Result<Editor, &'static str>, cx: &mut Context<Self>) {
+        match draft {
+            Ok(editor) => {
+                self.begin_edit(&editor.action, cx);
+                self.doc.editor = Some(editor);
+                self.reveal_tab();
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.into()),
+        }
         cx.notify();
     }
 
     pub(super) fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_none() {
-            self.editor = None;
+            let creating = self
+                .doc
+                .editor
+                .take()
+                .is_some_and(|e| matches!(e.action, EditAction::Create(_)));
+            if creating {
+                self.dismiss_creation(cx);
+            }
             self.error = None;
             self.focus.focus(window);
+            if self.doc.stale {
+                self.load_document(false, cx);
+            }
             cx.notify();
         }
     }
@@ -257,7 +325,9 @@ impl RedisView {
         if self.busy.is_some() {
             return;
         }
-        let Some(editor) = &self.editor else { return };
+        let Some(editor) = &mut self.doc.editor else {
+            return;
+        };
         if editor.encoding == encoding {
             return;
         }
@@ -291,7 +361,7 @@ impl RedisView {
                 });
             }
         }
-        self.editor.as_mut().expect("editor was checked").encoding = encoding;
+        editor.encoding = encoding;
         self.error = None;
         cx.notify();
     }
@@ -300,7 +370,7 @@ impl RedisView {
         if self.busy.is_some() {
             return;
         }
-        let Some(editor) = &mut self.editor else {
+        let Some(editor) = &mut self.doc.editor else {
             return;
         };
         let EditAction::Create(previous) = editor.action else {
@@ -332,8 +402,97 @@ impl RedisView {
         cx.notify();
     }
 
+    // Existing value edits compare the original bytes on the server. A
+    // metadata change or an append has no such baseline after invalidation.
+    pub(super) fn review_required(&self) -> bool {
+        self.doc.editor.as_ref().is_some_and(|editor| {
+            (self.doc.stale
+                || self
+                    .doc
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| self.remaining_ttl_ms(info) == 0))
+                && matches!(
+                    editor.action,
+                    EditAction::Rename
+                        | EditAction::Ttl(_)
+                        | EditAction::Set
+                        | EditAction::Stream
+                        | EditAction::Hash(None)
+                        | EditAction::ZSet(None)
+                        | EditAction::List(None)
+                )
+        })
+    }
+
+    pub(super) fn review_key(&mut self, cx: &mut Context<Self>) {
+        if !self.can_browse() || !self.review_required() || self.input_composing(cx) {
+            return;
+        }
+        let (Some(client), Some(key)) = (self.client.clone(), self.doc.selected_key.clone()) else {
+            return;
+        };
+        let page = self.doc.detail_page.clone();
+        let database = self.database;
+        self.start(
+            i18n_key::REDIS_READING_VALUE,
+            async move {
+                client
+                    .inspect(database, &key, page)
+                    .await
+                    .map(Completion::Review)
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn finish_review(&mut self, info: KeyInfo) {
+        if !self.review_required() {
+            return;
+        }
+        let Some(key) = self.doc.selected_key.clone() else {
+            return;
+        };
+        if self
+            .doc
+            .info
+            .as_ref()
+            .is_none_or(|prior| prior.kind != info.kind)
+        {
+            self.error = Some(i18n_key::REDIS_DRAFT_KEY_CHANGED.into());
+            return;
+        }
+        if let Some(EditAction::Ttl(initial)) =
+            self.doc.editor.as_mut().map(|editor| &mut editor.action)
+        {
+            *initial = value::ttl_seconds(info.ttl_ms);
+        }
+        self.update_detail(
+            key,
+            info,
+            self.doc.detail_page.clone(),
+            self.doc.detail_history.clone(),
+        );
+    }
+
+    pub(super) fn save_blocker(&self, cx: &App) -> Option<&'static str> {
+        self.request_blocker()
+            .or(self
+                .review_required()
+                .then_some(i18n_key::REDIS_REVIEW_DRAFT))
+            .or_else(|| {
+                let editor = self.doc.editor.as_ref()?;
+                let EditAction::Ttl(initial) = editor.action else {
+                    return None;
+                };
+                // PEXPIRE uses a new relative deadline even for the same numeric value.
+                (editor.value.read(cx).value().parse::<i64>().ok() == Some(initial))
+                    .then_some(i18n_key::SETTINGS_NO_CHANGES)
+            })
+    }
+
     pub(super) fn save_editor(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.native_pending || self.closed {
+        if self.save_blocker(cx).is_some() || self.window_state.is_locked() {
             return;
         }
         let result = self.editor_command(cx);
@@ -354,13 +513,15 @@ impl RedisView {
 
     fn editor_command(&self, cx: &App) -> Result<EditCommand, &'static str> {
         let editor = self
+            .doc
             .editor
             .as_ref()
             .ok_or(i18n_key::REDIS_NO_VALUE_IS_BEING_EDITED)?;
         let text = editor.value.read(cx).value();
         let extra = editor.extra.read(cx).value();
         let current = || {
-            self.selected_key
+            self.doc
+                .selected_key
                 .clone()
                 .ok_or(i18n_key::REDIS_SELECT_A_KEY_FIRST)
         };
@@ -408,7 +569,7 @@ impl RedisView {
                 rejection = i18n_key::REDIS_THAT_KEY_ALREADY_EXISTS_CHOOSE_A_DIFFERENT_NAME;
                 (vec![b"RENAMENX".to_vec(), current()?, key.clone()], key)
             }
-            EditAction::Ttl => {
+            EditAction::Ttl(_) => {
                 let key = current()?;
                 let seconds = text
                     .parse::<i64>()
@@ -435,7 +596,7 @@ impl RedisView {
                 let Some(KeyInfo {
                     data: KeyData::String(original),
                     ..
-                }) = &self.info
+                }) = &self.doc.info
                 else {
                     return Err(normal);
                 };
@@ -452,57 +613,65 @@ impl RedisView {
                     key,
                 )
             }
-            EditAction::Hash(field) => {
+            EditAction::Hash(Some((field, original))) => {
+                return Ok(EditCommand::replace_entry(
+                    rustterm::redis::SAVE_HASH_SCRIPT,
+                    current()?,
+                    field.clone(),
+                    original,
+                    editor.encoding.parse(text)?,
+                ));
+            }
+            EditAction::Hash(None) => {
                 let key = current()?;
-                let field = match field {
-                    Some(field) => field.clone(),
-                    None => editor.encoding.parse(extra)?,
-                };
+                let args = vec![
+                    b"HSETNX".to_vec(),
+                    key.clone(),
+                    editor.encoding.parse(extra)?,
+                    editor.encoding.parse(text)?,
+                ];
+                return Ok(EditCommand::add_entry(key, args));
+            }
+            EditAction::List(Some((index, original))) => {
+                return Ok(EditCommand::replace_entry(
+                    rustterm::redis::SAVE_LIST_SCRIPT,
+                    current()?,
+                    index.to_string().into_bytes(),
+                    original,
+                    editor.encoding.parse(text)?,
+                ));
+            }
+            EditAction::List(None) => {
+                let key = current()?;
                 (
-                    vec![
-                        b"HSET".to_vec(),
-                        key.clone(),
-                        field,
-                        editor.encoding.parse(text)?,
-                    ],
+                    vec![b"RPUSH".to_vec(), key.clone(), editor.encoding.parse(text)?],
                     key,
                 )
-            }
-            EditAction::List(item) => {
-                let key = current()?;
-                let args = if let Some((index, original)) = item {
-                    expected = ExpectedReply::Nonzero;
-                    vec![
-                        b"EVAL".to_vec(),
-                        rustterm::redis::SAVE_LIST_SCRIPT.as_bytes().to_vec(),
-                        b"1".to_vec(),
-                        key.clone(),
-                        index.to_string().into_bytes(),
-                        original.clone(),
-                        editor.encoding.parse(text)?,
-                    ]
-                } else {
-                    vec![b"RPUSH".to_vec(), key.clone(), editor.encoding.parse(text)?]
-                };
-                (args, key)
             }
             EditAction::Set => {
                 let key = current()?;
-                (
-                    vec![b"SADD".to_vec(), key.clone(), editor.encoding.parse(text)?],
-                    key,
-                )
+                let args = vec![b"SADD".to_vec(), key.clone(), editor.encoding.parse(text)?];
+                return Ok(EditCommand::add_entry(key, args));
             }
-            EditAction::ZSet(member) => {
+            EditAction::ZSet(Some((member, original))) => {
+                return Ok(EditCommand::replace_entry(
+                    rustterm::redis::SAVE_ZSET_SCRIPT,
+                    current()?,
+                    member.clone(),
+                    original,
+                    score(extra)?,
+                ));
+            }
+            EditAction::ZSet(None) => {
                 let key = current()?;
-                let member = match member {
-                    Some(member) => member.clone(),
-                    None => editor.encoding.parse(text)?,
-                };
-                (
-                    vec![b"ZADD".to_vec(), key.clone(), score(extra)?, member],
-                    key,
-                )
+                let args = vec![
+                    b"ZADD".to_vec(),
+                    key.clone(),
+                    b"NX".to_vec(),
+                    score(extra)?,
+                    editor.encoding.parse(text)?,
+                ];
+                return Ok(EditCommand::add_entry(key, args));
             }
             EditAction::Stream => {
                 let key = current()?;
@@ -530,7 +699,7 @@ impl RedisView {
         if !self.available(cx) {
             return;
         }
-        let Some(key) = self.selected_key.clone() else {
+        let Some(key) = self.doc.selected_key.clone() else {
             return;
         };
         self.confirm_delete(
@@ -546,9 +715,11 @@ impl RedisView {
         if !self.available(cx) {
             return;
         }
-        let (Some(info), Some(key), Some(row)) =
-            (&self.info, self.selected_key.clone(), self.selected_row)
-        else {
+        let (Some(info), Some(key), Some(row)) = (
+            &self.doc.info,
+            self.doc.selected_key.clone(),
+            self.doc.selected_row,
+        ) else {
             return;
         };
         let operation = match &info.data {
@@ -616,18 +787,21 @@ impl RedisView {
         if self.window_state.is_locked() {
             return;
         }
-        let Some(info) = &self.info else { return };
+        let Some(info) = &self.doc.info else { return };
         let bytes = match &info.data {
             KeyData::String(bytes) => Some(bytes.as_slice()),
             KeyData::Hash(rows) => self
+                .doc
                 .selected_row
                 .and_then(|row| rows.get(row))
                 .map(|(_, value)| value.as_slice()),
             KeyData::List(rows) | KeyData::Set(rows) => self
+                .doc
                 .selected_row
                 .and_then(|row| rows.get(row))
                 .map(Vec::as_slice),
             KeyData::ZSet(rows) => self
+                .doc
                 .selected_row
                 .and_then(|row| rows.get(row))
                 .map(|(member, _)| member.as_slice()),
@@ -636,7 +810,7 @@ impl RedisView {
         if let Some(bytes) = bytes {
             if let Ok(text) = std::str::from_utf8(bytes) {
                 crate::app::clipboard::write(cx, ClipboardItem::new_string(text.to_owned()));
-                let message = if value::partial_string(info, &self.detail_page) {
+                let message = if value::partial_string(info, &self.doc.detail_page) {
                     i18n_key::REDIS_PAGE_COPIED
                 } else {
                     i18n_key::REDIS_VALUE_COPIED
@@ -662,16 +836,179 @@ fn score(text: &str) -> Result<Vec<u8>, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::redis_pane;
     use super::*;
+
+    #[gpui::test]
+    fn adding_an_entry_never_overwrites_a_duplicate_or_drops_the_draft(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = redis_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.state = ConnectionState::Connected;
+            for (kind, data, expected) in [
+                (
+                    KeyType::Hash,
+                    KeyData::Hash(vec![(b"field".to_vec(), vec![])]),
+                    vec!["HSETNX", "k", "field", "new"],
+                ),
+                (
+                    KeyType::ZSet,
+                    KeyData::ZSet(vec![(b"new".to_vec(), b"4".to_vec())]),
+                    vec!["ZADD", "k", "NX", "0", "new"],
+                ),
+                (
+                    KeyType::Set,
+                    KeyData::Set(vec![b"new".to_vec()]),
+                    vec!["SADD", "k", "new"],
+                ),
+            ] {
+                view.update_detail(
+                    b"k".to_vec(),
+                    KeyInfo {
+                        kind,
+                        data,
+                        ttl_ms: -1,
+                        length: 1,
+                        next: None,
+                    },
+                    PageRequest::default(),
+                    vec![],
+                );
+                view.edit_value(true, window, cx);
+                let input = view.doc.editor.as_ref().unwrap().value.clone();
+                input.update(cx, |input, cx| input.set_value("new", cx));
+                let command = view.editor_command(cx).unwrap();
+                assert_eq!(
+                    command.arguments,
+                    expected.into_iter().map(str::as_bytes).collect::<Vec<_>>()
+                );
+                assert!(matches!(command.expected, ExpectedReply::Nonzero));
+                view.complete(
+                    Completion::Mutation {
+                        key: Some(command.key),
+                        accepted: false,
+                        rejection: command.rejection,
+                    },
+                    cx,
+                );
+                assert!(view.error.is_some());
+                assert_eq!(
+                    view.doc.editor.as_ref().unwrap().value.read(cx).value(),
+                    "new"
+                );
+                view.cancel_editor(window, cx);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn empty_hash_value_is_compared_and_a_conflict_keeps_the_draft(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.state = ConnectionState::Connected;
+            let key = b"hash\0key".to_vec();
+            let field = vec![0xff, 0];
+            view.update_detail(
+                key.clone(),
+                KeyInfo {
+                    kind: KeyType::Hash,
+                    ttl_ms: -1,
+                    length: 1,
+                    data: KeyData::Hash(vec![(field.clone(), vec![])]),
+                    next: None,
+                },
+                PageRequest::default(),
+                vec![],
+            );
+            view.doc.selected_row = Some(0);
+            view.edit_value(false, window, cx);
+            let input = view.doc.editor.as_ref().unwrap().value.clone();
+            input.update(cx, |input, cx| input.set_value("updated", cx));
+            let command = view.editor_command(cx).unwrap();
+            assert_eq!(command.arguments[0], b"EVAL");
+            assert_eq!(
+                &command.arguments[2..],
+                &[b"1".to_vec(), key, field, vec![], b"updated".to_vec()]
+            );
+            assert!(matches!(command.expected, ExpectedReply::Nonzero));
+            view.complete(
+                Completion::Mutation {
+                    key: Some(command.key),
+                    accepted: false,
+                    rejection: command.rejection,
+                },
+                cx,
+            );
+            assert!(view.error.is_some());
+            assert_eq!(
+                view.doc.editor.as_ref().unwrap().value.read(cx).value(),
+                "updated"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn editing_targets_only_the_selected_entry_and_preserves_binary_identity(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = redis_pane(app);
+        view.update_in(cx, |view, window, cx| {
+            view.state = ConnectionState::Connected;
+            view.update_detail(
+                b"scores".to_vec(),
+                KeyInfo {
+                    kind: KeyType::ZSet,
+                    ttl_ms: 999,
+                    length: 1,
+                    data: KeyData::ZSet(vec![(vec![0xff], b"42".to_vec())]),
+                    next: None,
+                },
+                PageRequest::default(),
+                vec![],
+            );
+
+            view.edit_value(false, window, cx);
+            assert!(view.doc.editor.is_none());
+            view.doc.selected_row = Some(0);
+            view.edit_value(false, window, cx);
+            let draft = view.doc.editor.as_ref().unwrap();
+            assert_eq!(draft.extra.read(cx).value(), "42");
+            draft.extra.update(cx, |field, cx| field.set_value("3", cx));
+            let command = view.editor_command(cx).unwrap();
+            assert_eq!(command.arguments[0], b"EVAL");
+            assert_eq!(
+                &command.arguments[2..],
+                &[
+                    b"1".to_vec(),
+                    b"scores".to_vec(),
+                    vec![0xff],
+                    b"42".to_vec(),
+                    b"3".to_vec(),
+                ]
+            );
+            assert!(matches!(command.expected, ExpectedReply::Nonzero));
+            view.cancel_editor(window, cx);
+            view.edit_ttl(window, cx);
+            let draft = view.doc.editor.as_ref().unwrap();
+            assert_eq!(draft.value.read(cx).value(), "1");
+            assert_eq!(view.save_blocker(cx), Some(i18n_key::SETTINGS_NO_CHANGES));
+            draft.value.update(cx, |input, cx| input.set_value("2", cx));
+            assert_eq!(view.save_blocker(cx), None);
+            let command = view.editor_command(cx).unwrap();
+            assert_eq!(
+                command.arguments,
+                [b"PEXPIRE".to_vec(), b"scores".to_vec(), b"2000".to_vec()]
+            );
+        });
+    }
 
     #[gpui::test]
     fn reconnect_keeps_the_editor_filter_database_and_unsubmitted_command(
         app: &mut gpui::TestAppContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = rustterm::config::AppPaths::discover(Some(dir.path().join("config"))).unwrap();
-        // No server is needed to exercise replacing a failed connection.
-        let launch = || RedisLaunch {
+        let (view, cx) = redis_pane(app);
+        let launch = RedisLaunch {
             config: RedisConfig {
                 host: "127.0.0.1".into(),
                 port: 0,
@@ -681,16 +1018,6 @@ mod tests {
             sentinel_secret: None,
             ssh: None,
         };
-        let (view, cx) = app.add_window_view(|window, cx| {
-            RedisView::new(
-                1,
-                "Cache".into(),
-                launch(),
-                WindowState::new(window, &paths),
-                window,
-                cx,
-            )
-        });
         view.update_in(cx, |view, window, cx| {
             view.restore_position(
                 &rustterm::config::PanePosition {
@@ -700,30 +1027,137 @@ mod tests {
                 },
                 cx,
             );
-            view.command_input
+            view.console
+                .input
                 .update(cx, |input, cx| input.set_value("GET demo:key", cx));
-            view.edit(
+            let draft = Editor::new(
                 EditAction::Create(DataKind::String),
-                "demo:key",
-                "draft",
-                "",
+                ["demo:key", "draft", ""],
                 window,
                 cx,
             );
+            view.open_editor(draft, cx);
             view.disconnect(cx);
-            view.reconnect("Cache".into(), launch(), cx);
+            view.reconnect("Cache".into(), launch, cx);
         });
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
             assert_eq!(view.database, 7);
             assert_eq!(view.database_input.read(cx).value(), "7");
-            assert_eq!(view.filter_input.read(cx).value(), "demo:*");
-            assert_eq!(view.command_input.read(cx).value(), "GET demo:key");
-            assert!(view.command_history.is_empty());
-            let editor = view.editor.as_ref().expect("retain unsaved changes");
+            assert_eq!(view.lookup.input.read(cx).value(), "demo:*");
+            assert_eq!(view.console.input.read(cx).value(), "GET demo:key");
+            assert!(view.console.history.is_empty());
+            let editor = view.doc.editor.as_ref().expect("retain unsaved changes");
             assert_eq!(editor.name.read(cx).value(), "demo:key");
             assert_eq!(editor.value.read(cx).value(), "draft");
             assert!(!editor.value.read(cx).is_read_only());
+        });
+    }
+
+    fn draft_key(view: &mut RedisView, window: &mut Window, cx: &mut Context<RedisView>) {
+        view.state = ConnectionState::Connected;
+        view.update_detail(
+            b"item".to_vec(),
+            KeyInfo {
+                kind: KeyType::String,
+                ttl_ms: -1,
+                length: 3,
+                data: KeyData::String(b"old".to_vec()),
+                next: None,
+            },
+            PageRequest::default(),
+            vec![],
+        );
+        view.edit_ttl(window, cx);
+        view.doc
+            .editor
+            .as_ref()
+            .unwrap()
+            .value
+            .update(cx, |input, cx| input.set_value("120", cx));
+        view.tabs.invalidate(&mut view.doc, |_| true);
+    }
+
+    #[gpui::test]
+    fn escaping_a_report_filter_and_closing_the_dock_preserves_key_edits(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = redis_pane(app);
+        cx.simulate_resize(gpui::size(gpui::px(950.), gpui::px(650.)));
+        view.update_in(cx, |view, window, cx| {
+            view.set_layout_size((950., 650.), cx);
+            draft_key(view, window, cx);
+            view.select_section(operations::Section::Server, window, cx);
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("used_memory");
+        cx.simulate_keystrokes("escape escape");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let editor = view
+                .doc
+                .editor
+                .as_ref()
+                .expect("Esc in report must not cancel edits");
+            assert_eq!(editor.value.read(cx).value(), "120");
+            assert!(!view.tool_visible());
+        });
+    }
+
+    #[gpui::test]
+    fn ttl_review_compares_the_draft_with_the_new_deadline(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        let (client, _server) = super::super::tests::delayed_redis();
+        view.update_in(cx, |view, window, cx| {
+            draft_key(view, window, cx);
+            view.client = Some(client);
+            let mut changed = view.doc.info.clone().unwrap();
+            changed.ttl_ms = 120_000;
+            view.finish_review(changed);
+            let input = view.doc.editor.as_ref().unwrap().value.clone();
+            assert_eq!(input.read(cx).value(), "120");
+            assert_eq!(view.save_blocker(cx), Some(i18n_key::SETTINGS_NO_CHANGES));
+            input.update(cx, |input, cx| input.set_value("-1", cx));
+            assert_eq!(view.save_blocker(cx), None);
+            assert_eq!(view.editor_command(cx).unwrap().arguments[0], b"PERSIST");
+        });
+    }
+
+    #[gpui::test]
+    fn invalidated_key_metadata_must_be_reviewed_before_save(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        let (client, _server) = super::super::tests::delayed_redis();
+        view.update_in(cx, |view, window, cx| {
+            draft_key(view, window, cx);
+            view.client = Some(client);
+            view.save_editor(cx);
+            assert!(view.busy.is_none(), "TTL would overwrite the new key");
+            assert!(
+                view.error.is_none(),
+                "the visible review reminder must not be repeated as an error"
+            );
+            assert_eq!(
+                view.doc.editor.as_ref().unwrap().value.read(cx).value(),
+                "120"
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("redis-review-key").is_some());
+    }
+
+    #[gpui::test]
+    fn dismissing_an_invalidated_key_edit_fetches_the_current_value(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = redis_pane(app);
+        let (client, _server) = super::super::tests::delayed_redis();
+        view.update_in(cx, |view, window, cx| {
+            draft_key(view, window, cx);
+            view.client = Some(client);
+            view.cancel_editor(window, cx);
+            assert_eq!(view.pending_key(), Some(b"item".as_slice()));
+            view.disconnect(cx);
         });
     }
 }
