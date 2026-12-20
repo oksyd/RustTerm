@@ -1,7 +1,7 @@
 use super::menus::Menu;
 use super::{
     Workspace,
-    connection_kind::{ConnectionKind, describe, target},
+    connection_kind::{ConnectionKind, address_label, describe, matches_connection, target},
 };
 use crate::app::forms::ProfileKind;
 use crate::app::ui;
@@ -21,6 +21,25 @@ pub(super) use search::LibrarySearch;
 pub(super) enum LibraryItem {
     Group(Option<Uuid>),
     Profile(Uuid),
+}
+
+// None is the ungrouped section. A new query opens its results without
+// changing how the user left the unfiltered tree.
+#[derive(Default)]
+pub(super) struct LibraryFolds {
+    normal: HashSet<Option<Uuid>>,
+    filtered: HashSet<Option<Uuid>>,
+}
+
+impl LibraryFolds {
+    fn filtering(query: &str, kind: Option<ConnectionKind>) -> bool {
+        !query.trim().is_empty() || kind.is_some()
+    }
+
+    pub(super) fn forget(&mut self, group: Uuid) {
+        self.normal.remove(&Some(group));
+        self.filtered.remove(&Some(group));
+    }
 }
 
 struct LibraryRow {
@@ -49,46 +68,13 @@ impl gpui::Render for LibraryDrag {
 }
 
 fn profile_matches(profile: &Profile, group: &str, query: &str) -> bool {
-    if query.is_empty()
-        || ConnectionKind::of(&profile.connection)
-            .label()
-            .to_lowercase()
-            .contains(query)
-    {
-        return true;
-    }
-    let target = match &profile.connection {
-        Connection::Local(s) => s.shell.clone(),
-        Connection::Ssh(s) => format!("{} {} {}", s.host, s.username, s.port),
-        Connection::Telnet(s) => format!("Telnet {} {}", s.host, s.port),
-        Connection::Pve(config) => format!("Proxmox VE {}", config.endpoint),
-        Connection::Elasticsearch(config) => format!("Elasticsearch {}", config.endpoint),
-        Connection::Redis(s) => format!(
-            "Redis {} {} {}",
-            s.host,
-            s.port,
-            s.username.as_deref().unwrap_or_default()
-        ),
-        Connection::Mysql(s) | Connection::Postgres(s) | Connection::ClickHouse(s) => format!(
-            "{} {} {} {} {}",
-            profile.connection.sql().unwrap().0.label(),
-            s.host,
-            s.port,
-            s.username,
-            s.database
-        ),
-        Connection::Sqlite(s) => format!("SQLite {}", s.path.display()),
-        Connection::Rdp(s) => format!(
-            "RDP {} {} {} {}",
-            s.host,
-            s.port,
-            s.username,
-            s.domain.as_deref().unwrap_or_default()
-        ),
-    };
-    [profile.name.as_str(), group, &target]
-        .iter()
-        .any(|value| value.to_lowercase().contains(query))
+    query.is_empty()
+        || matches_connection(
+            query,
+            profile,
+            &profile.name,
+            &format!("{} · {group}", describe(&profile.connection)),
+        )
 }
 
 struct LibrarySection<'a> {
@@ -120,10 +106,15 @@ fn open_panes_by_profile<'a, T>(
 // Rendering and keyboard navigation share the same visible tree and row order.
 fn library_sections<'a>(
     config: &'a AppConfig,
-    collapsed: &HashSet<Uuid>,
+    folds: &LibraryFolds,
     query: &str,
     kind: Option<ConnectionKind>,
 ) -> Vec<LibrarySection<'a>> {
+    let collapsed = if LibraryFolds::filtering(query, kind) {
+        &folds.filtered
+    } else {
+        &folds.normal
+    };
     let mut profiles: HashMap<_, Vec<_>> = HashMap::new();
     for (index, profile) in config
         .profiles
@@ -169,9 +160,7 @@ fn library_sections<'a>(
                 matched: !profiles.is_empty()
                     || (kind.is_none()
                         && (query.is_empty() || path.to_lowercase().contains(query))),
-                collapsed: query.is_empty()
-                    && kind.is_none()
-                    && id.is_some_and(|id| collapsed.contains(&id)),
+                collapsed: collapsed.contains(&id),
                 path,
                 profiles,
             }
@@ -212,11 +201,26 @@ fn library_sections<'a>(
 }
 
 impl Workspace {
-    pub(super) fn expand_library_group(&mut self, group: Uuid) {
+    fn active_folds(&mut self, cx: &App) -> &mut HashSet<Option<Uuid>> {
+        if LibraryFolds::filtering(self.session_filter.read(cx).value(), self.connection_type) {
+            &mut self.library_folds.filtered
+        } else {
+            &mut self.library_folds.normal
+        }
+    }
+
+    fn toggle_library_group(&mut self, group: Option<Uuid>, cx: &App) {
+        let folds = self.active_folds(cx);
+        if !folds.remove(&group) {
+            folds.insert(group);
+        }
+    }
+
+    pub(super) fn expand_library_group(&mut self, group: Uuid, cx: &App) {
         let mut current = Some(group);
         for _ in 0..self.config.groups.len() {
             let Some(id) = current else { break };
-            self.collapsed.remove(&id);
+            self.active_folds(cx).remove(&Some(id));
             current = self
                 .config
                 .groups
@@ -226,30 +230,49 @@ impl Workspace {
         }
     }
 
-    fn filtered_profile_rows(&self, cx: &App) -> Vec<(&Profile, usize)> {
-        let query = self.session_filter.read(cx).value().trim().to_lowercase();
-        let mut rows = Vec::new();
-        let mut row = 0;
-        for section in library_sections(&self.config, &self.collapsed, &query, self.connection_type)
-        {
-            row += 1;
-            if section.collapsed {
-                continue;
-            }
-            for (_, profile) in section.profiles {
-                rows.push((profile, row));
-                row += 1;
-            }
+    pub(super) fn clear_connection_filter(&mut self, cx: &mut Context<Self>) {
+        self.session_filter.update(cx, |input, cx| input.clear(cx));
+        self.connection_filter_changed(cx);
+    }
+
+    pub(super) fn connection_filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.library_folds.filtered.clear();
+        self.library_selection = None;
+        if LibraryFolds::filtering(self.session_filter.read(cx).value(), self.connection_type) {
+            self.move_filter_selection(false, cx);
+        } else {
+            self.sidebar_scroll.scroll_to_item(0);
         }
-        rows
+        cx.notify();
     }
+
+    fn move_filter_selection(&mut self, backwards: bool, cx: &App) {
+        let rows = self.library_rows(cx);
+        let profiles: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| matches!(row.item, LibraryItem::Profile(_)).then_some(index))
+            .collect();
+        let current = rows
+            .iter()
+            .position(|row| Some(row.item) == self.library_selection);
+        let next = search::next_match(&profiles, current.unwrap_or(usize::MAX), backwards);
+        self.library_selection = next.map(|index| rows[index].item);
+        self.sidebar_scroll.scroll_to_item(next.unwrap_or(0));
+    }
+
     pub(super) fn selected_filtered_profile(&self, cx: &App) -> Option<Profile> {
-        let rows = self.filtered_profile_rows(cx);
-        rows.iter()
-            .find(|(profile, _)| Some(profile.id) == self.selected_library_profile())
-            .or_else(|| rows.first())
-            .map(|(profile, _)| (*profile).clone())
+        let id = self.selected_library_profile()?;
+        self.library_rows(cx)
+            .iter()
+            .find(|row| row.item == LibraryItem::Profile(id))?;
+        self.config
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
     }
+
     pub(super) fn sidebar_key(
         &mut self,
         event: &KeyDownEvent,
@@ -289,6 +312,13 @@ impl Workspace {
             && !context_menu
         {
             return false; // Text input handles layouts, AltGr and editing shortcuts.
+        }
+        if navigating_filter {
+            self.move_filter_selection(key == "up", cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+            return true;
         }
         let rows = self.library_rows(cx);
         let current = rows
@@ -334,9 +364,6 @@ impl Workspace {
                     if let Some(index) = next {
                         self.library_selection = Some(rows[index].item);
                         self.sidebar_scroll.scroll_to_item(index);
-                        if navigating_filter {
-                            self.focus_library(window, cx);
-                        }
                     }
                 }
                 "enter" => {
@@ -347,11 +374,10 @@ impl Workspace {
                         let item = rows[index].item;
                         self.clear_library_search(cx);
                         match item {
-                            LibraryItem::Group(Some(id)) => {
-                                if !self.collapsed.remove(&id) && !searching {
-                                    self.collapsed.insert(id);
-                                }
+                            LibraryItem::Group(group) if searching => {
+                                self.active_folds(cx).remove(&group);
                             }
+                            LibraryItem::Group(group) => self.toggle_library_group(group, cx),
                             LibraryItem::Profile(id) => {
                                 if let Some(profile) =
                                     self.config.profiles.iter().find(|p| p.id == id).cloned()
@@ -359,7 +385,6 @@ impl Workspace {
                                     self.open_or_focus_profile(profile, window, cx);
                                 }
                             }
-                            LibraryItem::Group(None) => {}
                         }
                     }
                 }
@@ -368,15 +393,10 @@ impl Workspace {
                         let row = &rows[index];
                         let mut next = None;
                         match (key, row.item) {
-                            ("left", LibraryItem::Group(Some(id)))
-                                if !self.collapsed.contains(&id)
-                                    && self.session_filter.read(cx).value().trim().is_empty()
-                                    && self.connection_type.is_none() =>
-                            {
-                                self.collapsed.insert(id);
-                            }
-                            ("right", LibraryItem::Group(Some(id)))
-                                if self.collapsed.remove(&id) => {}
+                            ("left", LibraryItem::Group(group))
+                                if self.active_folds(cx).insert(group) => {}
+                            ("right", LibraryItem::Group(group))
+                                if self.active_folds(cx).remove(&group) => {}
                             ("right", LibraryItem::Group(group)) => {
                                 next = rows
                                     .get(index + 1)
@@ -399,7 +419,7 @@ impl Workspace {
                         }
                     }
                 }
-                "f2" | "delete" if !searching => match self.library_selection {
+                "f2" | "delete" if !searching => match current.map(|index| rows[index].item) {
                     Some(LibraryItem::Group(Some(id))) => {
                         if key == "delete" {
                             self.delete_group(id, window, cx);
@@ -455,7 +475,7 @@ impl Workspace {
                 return;
             }
             if let Some(group) = group {
-                self.expand_library_group(group);
+                self.expand_library_group(group, cx);
             }
         } else {
             if before == Some(drag.id) {
@@ -484,7 +504,9 @@ impl Workspace {
             self.config.profiles.insert(to, item);
             self.library_selection = Some(LibraryItem::Profile(drag.id));
             if let Some(group) = group {
-                self.expand_library_group(group);
+                self.expand_library_group(group, cx);
+            } else {
+                self.active_folds(cx).remove(&None);
             }
         }
         self.save(cx);
@@ -622,14 +644,18 @@ impl Workspace {
                                 Icon::Close,
                                 tr(i18n_key::WORKSPACE_CLEAR_FILTER),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session_filter.update(cx, |field, cx| field.clear(cx))
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.clear_connection_filter(cx)),
+                            ),
                         )
                     }),
             );
-        let sections =
-            library_sections(&self.config, &self.collapsed, &query, self.connection_type);
+        let sections = library_sections(
+            &self.config,
+            &self.library_folds,
+            &query,
+            self.connection_type,
+        );
         let has_matches = !sections.is_empty();
         let mut tree = div()
             .id("session-tree")
@@ -661,15 +687,15 @@ impl Workspace {
             } = section;
             matched += count;
             let indent = if query.is_empty() {
-                depth.min(12) as f32 * 14.
+                (depth.min(12) as f32 * 14.).min(self.primary.ui.panels.sidebar_width * 0.2)
             } else {
                 0.
             };
             let heading_path = path.clone();
-            let hover_group: gpui::SharedString = format!("group-{group_index}").into();
             let drag_name = name.clone();
             let mut heading = div()
                 .id(("library-group", group_index))
+                .debug_selector(move || format!("group-row-{group_index}"))
                 .relative()
                 .h(px(32.))
                 .pl(px(12. + indent))
@@ -691,7 +717,6 @@ impl Workspace {
                 })
                 .flex()
                 .items_center()
-                .group(hover_group.clone())
                 .drag_over::<LibraryDrag>(|style, _, _, _| style.bg(rgb(ui::colors().selected)))
                 .on_drop(cx.listener(move |this, drag: &LibraryDrag, _, cx| {
                     cx.stop_propagation();
@@ -700,6 +725,7 @@ impl Workspace {
                 .child(
                     div()
                         .id(("group", group_index))
+                        .debug_selector(move || format!("group-name-{group_index}"))
                         .flex_1()
                         .min_w_0()
                         .h_full()
@@ -731,11 +757,7 @@ impl Workspace {
                                     this.library_selection = Some(LibraryItem::Group(group));
                                     this.release_rdp_control(cx);
                                     this.focus_library(window, cx);
-                                    if let Some(id) = group
-                                        && !this.collapsed.remove(&id)
-                                    {
-                                        this.collapsed.insert(id);
-                                    }
+                                    this.toggle_library_group(group, cx);
                                     cx.stop_propagation();
                                     cx.notify();
                                 })),
@@ -778,11 +800,8 @@ impl Workspace {
                                 this.library_selection = Some(LibraryItem::Group(group));
                                 this.release_rdp_control(cx);
                                 this.focus_library(window, cx);
-                                if event.click_count() == 2
-                                    && let Some(id) = group
-                                    && !this.collapsed.remove(&id)
-                                {
-                                    this.collapsed.insert(id);
+                                if event.click_count() == 2 {
+                                    this.toggle_library_group(group, cx);
                                 }
                                 cx.notify();
                             },
@@ -820,42 +839,12 @@ impl Workspace {
                             }
                             if this.config.move_group(drag.id, parent, Some(id)).is_ok() {
                                 if let Some(parent) = parent {
-                                    this.expand_library_group(parent);
+                                    this.expand_library_group(parent, cx);
                                 }
                                 this.save(cx);
                                 cx.notify();
                             }
                         })),
-                );
-                heading = heading.child(
-                    div()
-                        .flex()
-                        .opacity(0.)
-                        .group_hover(hover_group, |s| s.opacity(1.))
-                        .child(
-                            icon_button(
-                                ("edit-group", group_index),
-                                Icon::Edit,
-                                tr(i18n_key::WORKSPACE_EDIT_GROUP),
-                            )
-                            .size(px(20.))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.edit_group(Some(id), None, window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_button(
-                                ("delete-group", group_index),
-                                Icon::Trash,
-                                tr(i18n_key::WORKSPACE_DELETE_GROUP),
-                            )
-                            .size(px(20.))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| this.delete_group(id, window, cx),
-                            )),
-                        ),
                 );
             }
             tree = tree.child(heading);
@@ -1000,15 +989,23 @@ impl Workspace {
                                             .gap(px(6.))
                                             .text_size(px(11.))
                                             .text_color(rgb(ui::colors().muted))
-                                            .child(div().w(px(84.)).flex_shrink_0().child(
-                                                ConnectionKind::of(&profile.connection).label(),
-                                            ))
                                             .child(
                                                 div()
+                                                    .debug_selector(move || {
+                                                        format!("profile-type-{index}")
+                                                    })
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        ConnectionKind::of(&profile.connection)
+                                                            .label(),
+                                                    ),
+                                            )
+                                            .child(
+                                                address_label(target(&profile.connection))
                                                     .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .child(target(&profile.connection)),
+                                                    .debug_selector(move || {
+                                                        format!("profile-address-{index}")
+                                                    }),
                                             ),
                                     )
                                 }),
@@ -1072,7 +1069,218 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::workspace::{menus::MenuAction, test_support::workspace};
     use rustterm::config::LocalConfig;
+
+    fn filter_workspace(
+        app: &mut gpui::TestAppContext,
+        mut config: AppConfig,
+    ) -> (
+        tempfile::TempDir,
+        gpui::Entity<Workspace>,
+        &mut gpui::VisualTestContext,
+    ) {
+        config.settings.sidebar_visible = true;
+        let (dir, owner, cx) = workspace(app, config);
+        cx.simulate_resize(gpui::size(px(1320.), px(820.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.session_filter.read(cx).focus(window);
+        });
+        cx.run_until_parked();
+        (dir, owner, cx)
+    }
+
+    #[gpui::test]
+    fn narrow_library_gives_space_to_addresses_and_keeps_group_actions_in_the_menu(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let mut config = library();
+        config.settings.sidebar_connection_details = true;
+        let group = config.groups[0].id;
+        config.profiles[0].connection = Connection::Ssh(rustterm::config::SshConfig {
+            host: "long-service-name.infra.example.test".into(),
+            port: 22022,
+            username: "operator".into(),
+            ..Default::default()
+        });
+        let (_dir, ws, cx) = filter_workspace(app, config);
+        ws.update_in(cx, |ws, _, cx| {
+            ws.primary.ui.panels.sidebar_width = 240.;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let protocol = cx.debug_bounds("profile-type-0").unwrap();
+        let address = cx.debug_bounds("profile-address-0").unwrap();
+        assert!(address.size.width > px(100.), "{protocol:?} {address:?}");
+        assert!(protocol.size.width < px(42.));
+        let port = cx.debug_bounds("connection-port").unwrap();
+        assert!(
+            port.size.width > px(20.) && port.right() <= address.right(),
+            "{port:?} {address:?}"
+        );
+        let title = cx.debug_bounds("group-name-0").unwrap();
+        let row = cx.debug_bounds("group-row-0").unwrap();
+        assert!(
+            (row.right() - title.right()) <= px(13.),
+            "{title:?} {row:?}"
+        );
+        cx.simulate_mouse_down(title.center(), MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.ui.menu.open, Some(Menu::Group(group)));
+        });
+        cx.simulate_keystrokes("f2");
+        ws.read_with(cx, |ws, _| {
+            assert!(matches!(ws.primary.ui.dialog.modal,
+                Some(super::super::Modal::Group { editing: Some(id), .. }) if id == group));
+        });
+    }
+
+    #[gpui::test]
+    fn filter_arrows_skip_headings_and_keep_the_query_editable(app: &mut gpui::TestAppContext) {
+        let config = library();
+        let first = config.profiles[0].id;
+        let second = config.profiles[1].id;
+        let (_dir, owner, cx) = filter_workspace(app, config);
+        cx.simulate_input("project");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.selected_library_profile(), Some(first))
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.selected_library_profile(), Some(second));
+            assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+        });
+        cx.simulate_keystrokes("up");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.selected_library_profile(), Some(first))
+        });
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "projectx");
+            assert!(ws.selected_library_profile().is_none());
+            assert!(ws.selected_filtered_profile(cx).is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn filter_enter_opens_the_highlighted_connection(app: &mut gpui::TestAppContext) {
+        let mut config = library();
+        for profile in &mut config.profiles {
+            profile.connection = Connection::Local(LocalConfig {
+                shell: "/bin/true".into(),
+                ..Default::default()
+            });
+        }
+        let second = config.profiles[1].id;
+        let (_dir, owner, cx) = filter_workspace(app, config);
+        cx.simulate_input("project");
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, _| {
+            let active = ws.window_focus(window);
+            assert_eq!(
+                ws.pane_profiles.current(&active).map(|p| p.id),
+                Some(second)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn filtered_folds_are_temporary_and_speed_search_uses_visible_rows(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let config = library();
+        let second = config.profiles[1].id;
+        let (_dir, owner, cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("home left");
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.library_rows(cx).len(), 4);
+            ws.session_filter.read(cx).focus(window);
+        });
+        cx.simulate_input("project");
+        cx.run_until_parked();
+        let arrow = owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.library_rows(cx).len(), 6);
+            let first = ws.sidebar_scroll.bounds_for_item(0).unwrap();
+            gpui::point(
+                first.left() + px(20.),
+                first.center().y + ws.sidebar_scroll.offset().y,
+            )
+        });
+        cx.simulate_click(arrow, Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| assert_eq!(ws.library_rows(cx).len(), 4));
+        cx.simulate_input("data");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.selected_library_profile(), Some(second))
+        });
+        cx.simulate_keystrokes("escape home right down down left");
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.library_rows(cx).len(), 6);
+            ws.session_filter.read(cx).focus(window);
+        });
+        cx.simulate_keystrokes("escape");
+        owner.read_with(cx, |ws, cx| assert_eq!(ws.library_rows(cx).len(), 4));
+    }
+
+    #[gpui::test]
+    fn dropping_a_connection_into_ungrouped_reveals_it(app: &mut gpui::TestAppContext) {
+        let mut config = library();
+        config.profiles[0].group = None;
+        let drag = LibraryDrag {
+            id: config.profiles[1].id,
+            name: config.profiles[1].name.clone(),
+            group: false,
+        };
+        let (_dir, owner, cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("home left");
+        owner.update_in(cx, |ws, _, cx| {
+            ws.move_library_item(&drag, None, None, cx);
+            assert_eq!(
+                ws.selected_filtered_profile(cx).map(|p| p.id),
+                Some(drag.id)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn type_filter_and_ungrouped_use_the_same_disclosure_rules(app: &mut gpui::TestAppContext) {
+        let mut config = library();
+        config.profiles[0].group = None;
+        let (_dir, owner, cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| {
+            ws.menu_action(
+                MenuAction::FilterType(Some(ConnectionKind::Local)),
+                window,
+                cx,
+            );
+            ws.focus_library(window, cx);
+        });
+        cx.simulate_keystrokes("home left");
+        owner.read_with(cx, |ws, cx| assert_eq!(ws.library_rows(cx).len(), 4));
+        cx.simulate_keystrokes("down enter");
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.library_rows(cx).len(), 2);
+            ws.menu_action(MenuAction::FilterType(None), window, cx);
+            assert_eq!(ws.library_rows(cx).len(), 7);
+            ws.menu_action(
+                MenuAction::FilterType(Some(ConnectionKind::Local)),
+                window,
+                cx,
+            );
+            assert_eq!(ws.library_rows(cx).len(), 5);
+        });
+    }
 
     #[test]
     fn open_panes_follow_tab_order_and_only_include_live_profile_bindings() {
@@ -1117,7 +1325,10 @@ mod tests {
     #[test]
     fn collapsed_company_hides_its_subtree_but_keeps_recursive_count() {
         let config = library();
-        let collapsed = HashSet::from([config.groups[0].id]);
+        let collapsed = LibraryFolds {
+            normal: HashSet::from([Some(config.groups[0].id)]),
+            ..Default::default()
+        };
         let sections = library_sections(&config, &collapsed, "", None);
         assert_eq!(sections.len(), 3); // Company A, Company B, its project.
         assert_eq!(sections[0].count, 1);
@@ -1128,9 +1339,40 @@ mod tests {
     }
 
     #[test]
+    fn filtering_matches_protocol_group_and_complete_ssh_or_rdp_addresses() {
+        let mut config = library();
+        config.profiles[0].connection = Connection::Ssh(rustterm::config::SshConfig {
+            host: "app.example.test".into(),
+            username: "deploy".into(),
+            port: 2222,
+            ..Default::default()
+        });
+        config.profiles[1].connection = Connection::Rdp(Box::new(rustterm::config::RdpConfig {
+            host: "2001:db8::1".into(),
+            username: "user".into(),
+            domain: Some("LAB".into()),
+            ..Default::default()
+        }));
+        let matches = |query: &str| {
+            library_sections(&config, &LibraryFolds::default(), query, None)
+                .into_iter()
+                .flat_map(|section| section.profiles)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(matches("deploy@app.example.test:2222"), [0]);
+        assert_eq!(matches("ssh project app 2222"), [0]);
+        assert_eq!(matches(r"project lab\user@[2001:db8::1]:3389"), [1]);
+        assert!(matches("rdp deploy").is_empty());
+    }
+
+    #[test]
     fn search_uses_ancestor_paths_and_reveals_matches_in_collapsed_groups() {
         let config = library();
-        let collapsed = HashSet::from([config.groups[0].id, config.groups[1].id]);
+        let collapsed = LibraryFolds {
+            normal: HashSet::from([Some(config.groups[0].id), Some(config.groups[1].id)]),
+            ..Default::default()
+        };
         for query in ["company a", "app server", "company a / project"] {
             let sections = library_sections(&config, &collapsed, query, None);
             assert_eq!(sections.len(), 2);
@@ -1142,14 +1384,17 @@ mod tests {
         let both = library_sections(&config, &collapsed, "project", None);
         assert_eq!(both.len(), 4);
         assert_ne!(both[1].path, both[3].path);
-        assert_eq!(collapsed.len(), 2); // Searching never changes saved collapse choices.
+        assert_eq!(collapsed.normal.len(), 2); // Searching never changes saved collapse choices.
         assert!(library_sections(&config, &collapsed, "missing", None).is_empty());
     }
     #[test]
     fn type_filter_preserves_group_paths_and_reveals_collapsed_matches() {
         let mut config = library();
         config.profiles[0].connection = Connection::Ssh(Default::default());
-        let collapsed = HashSet::from([config.groups[0].id, config.groups[1].id]);
+        let collapsed = LibraryFolds {
+            normal: HashSet::from([Some(config.groups[0].id), Some(config.groups[1].id)]),
+            ..Default::default()
+        };
         let sections = library_sections(&config, &collapsed, "", Some(ConnectionKind::Ssh));
         assert_eq!(sections.len(), 2);
         assert_eq!(sections[0].count, 1);

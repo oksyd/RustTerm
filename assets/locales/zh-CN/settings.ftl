@@ -115,13 +115,19 @@ settings-show-connection-details-help = 在连接名称下方显示类型和地�
 
 settings-shortcuts = 快捷键
 settings-toggle-connection-sidebar = 显示或隐藏连接栏
+settings-shortcut-search = 搜索操作或组合键
+settings-shortcut-empty = 无匹配的快捷键
+settings-shortcut-customizable = 可自定义
+settings-shortcut-workspace = 工作区
+settings-shortcut-previous-tab = 上一个标签
+settings-shortcut-edit-profile = 编辑选中的连接或分组
+settings-shortcut-release = 释放远程控制
+settings-shortcut-focus-bar = 聚焦全屏连接栏
 settings-shortcut-record = 请按下快捷键…
 settings-shortcut-unassigned = 未绑定
 settings-shortcut-clear = 清除快捷键
 settings-shortcut-default = 恢复默认
-settings-shortcut-hint =
-    快捷键仅在 RustTerm 内生效。
-    点击快捷键后按下新组合键，按 Esc 取消。
+settings-shortcut-hint = 仅在 RustTerm 内生效。点击组合键修改，按 Esc 取消。
 settings-shortcut-unsupported = 请按下带修饰键的组合键或功能键。
 settings-shortcut-conflict = 此快捷键已被占用，替换后两项绑定都会改变。
 settings-shortcut-fixed = { $shortcut } 已由「{ $action }」使用，该操作的快捷键固定。

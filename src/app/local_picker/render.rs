@@ -6,6 +6,24 @@ use gpui::{
 };
 use rustterm::i18n::{messages as key, tr};
 use std::ops::Range;
+use ui::file_sort::{Column, modified_time};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Columns {
+    Stacked,
+    Compact,
+    Wide,
+}
+
+impl Columns {
+    fn modified_width(self) -> gpui::Pixels {
+        px(if self == Self::Wide { 128. } else { 76. })
+    }
+
+    fn size_width(self) -> gpui::Pixels {
+        px(if self == Self::Wide { 76. } else { 64. })
+    }
+}
 
 // GPUI does not prepaint window tooltips while a prompt is open. Keep
 // delayed hints inside this prompt so closing it also cancels pending work.
@@ -230,30 +248,30 @@ impl Picker {
         Some(menu.into_any_element())
     }
 
-    fn row(&self, i: usize, wide: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, i: usize, columns: Columns, cx: &mut Context<Self>) -> AnyElement {
         let Some(dir) = &self.directory else {
             return div().into_any_element();
         };
-        let Some(entry) = dir.entries.get(i) else {
+        let Some(entry) = dir.row(i) else {
             return div().into_any_element();
         };
         let c = ui::colors();
         let generation = self.generation;
         let selected = dir.is_selected(i);
+        let wide = columns == Columns::Wide;
+        let stacked = columns == Columns::Stacked;
         let mode = self.purpose.mode();
         let name = escaped_name(&entry.name).into_owned();
         let display_size = entry.size.map(format_bytes).unwrap_or_default();
         let modified = entry
             .modified
             .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
-            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-            .map(|t| {
-                t.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_default();
+            .map(|d| d.as_secs());
+        let hint = format!(
+            "{name}\n{} {}",
+            tr(key::SFTP_MODIFIED),
+            modified_time(modified, false)
+        );
         let selectable = mode.accepts(entry.is_dir);
         let check =
             div()
@@ -276,9 +294,9 @@ impl Picker {
                 });
         div()
             .id(("picker-row", i))
-            .on_hover(Self::hover_hint(name.clone(), cx))
+            .on_hover(Self::hover_hint(hint, cx))
             .debug_selector(|| format!("picker-row-{i}"))
-            .h(px(36.))
+            .h(px(super::ROW_HEIGHT))
             .w_full()
             .px_3()
             .py(px(1.))
@@ -306,25 +324,47 @@ impl Picker {
                         false,
                         cx,
                     )))
-                    .child(div().min_w_0().flex_1().truncate().child(name))
                     .child(
                         div()
-                            .w(px(76.))
-                            .flex_none()
-                            .text_right()
-                            .text_color(rgb(c.muted))
-                            .text_size(px(12.))
-                            .child(display_size),
+                            .min_w_0()
+                            .flex_1()
+                            .debug_selector(|| format!("picker-name-{i}"))
+                            .child(div().truncate().child(name))
+                            .when(stacked, |d| {
+                                let detail = if self.sort.by_time() {
+                                    modified_time(modified, true)
+                                } else {
+                                    display_size.clone()
+                                };
+                                d.line_height(px(15.)).child(
+                                    div()
+                                        .truncate()
+                                        .text_color(rgb(c.muted))
+                                        .text_size(px(11.))
+                                        .child(detail),
+                                )
+                            }),
                     )
-                    .when(wide, |d| {
+                    .when(!stacked && (wide || self.sort.by_time()), |d| {
                         d.child(
                             div()
-                                .w(px(145.))
-                                .pl_4()
+                                .w(columns.modified_width())
                                 .flex_none()
+                                .truncate()
                                 .text_color(rgb(c.muted))
-                                .text_size(px(12.))
-                                .child(modified),
+                                .text_size(px(if wide { 12. } else { 11. }))
+                                .child(modified_time(modified, !wide)),
+                        )
+                    })
+                    .when(!stacked, |d| {
+                        d.child(
+                            div()
+                                .w(columns.size_width())
+                                .flex_none()
+                                .text_right()
+                                .text_color(rgb(c.muted))
+                                .text_size(px(if wide { 12. } else { 11. }))
+                                .child(display_size),
                         )
                     }),
             )
@@ -348,7 +388,7 @@ impl Picker {
                         && this
                             .directory
                             .as_ref()
-                            .and_then(|d| d.entries.get(i))
+                            .and_then(|d| d.row(i))
                             .is_some_and(|entry| entry.is_dir)
                     {
                         this.choose(i, RowAction::Open, window, cx);
@@ -358,26 +398,44 @@ impl Picker {
             .into_any_element()
     }
 
-    fn listing(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+    fn listing(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let c = ui::colors();
+        let layout = if width >= 550. {
+            Columns::Wide
+        } else if width >= 360. {
+            Columns::Compact
+        } else {
+            Columns::Stacked
+        };
+        let header = |column| {
+            self.sort.header(column).on_click(
+                cx.listener(move |this, _, window, cx| this.sort_files(column, window, cx)),
+            )
+        };
         let columns = div()
             .h(px(30.))
             .flex_none()
             .flex()
             .items_center()
-            .pr(px(20. + ui::SCROLLBAR_WIDTH))
-            .pl(px(69.))
-            .gap_2()
+            .map(|bar| {
+                if layout == Columns::Stacked {
+                    bar.px_3().gap_1()
+                } else {
+                    bar.pr(px(20. + ui::SCROLLBAR_WIDTH)).pl(px(92.)).gap_2()
+                }
+            })
             .text_size(px(12.))
             .text_color(rgb(c.muted))
             .border_b_1()
             .border_color(rgb(c.border))
-            .child(div().flex_1().min_w_0().child(tr(key::COMMON_NAME)))
-            .child(div().w(px(76.)).text_right().child(tr(key::COMMON_SIZE)))
-            .when(wide, |d| {
-                d.child(div().w(px(145.)).pl_4().child(tr(key::SFTP_MODIFIED)))
-            });
-        let n = self.directory.as_ref().map_or(0, |dir| dir.entries.len());
+            .child(header(Column::Name).flex_1())
+            .child(
+                header(Column::Modified)
+                    .w(layout.modified_width())
+                    .flex_none(),
+            )
+            .child(header(Column::Size).w(layout.size_width()).flex_none());
+        let n = self.directory.as_ref().map_or(0, super::Directory::len);
         let body = if n == 0 {
             let msg = if self.listing_state != ListingState::Ready {
                 key::TERMINAL_LOADING_FILES
@@ -404,7 +462,7 @@ impl Picker {
                         n,
                         cx.processor(move |this, range: Range<usize>, _, cx| {
                             range
-                                .map(|index| this.row(index, wide, cx))
+                                .map(|index| this.row(index, layout, cx))
                                 .collect::<Vec<_>>()
                         }),
                     )
@@ -601,7 +659,7 @@ impl Render for Picker {
                         .child(err),
                 )
             })
-            .child(self.listing(width >= 550., cx))
+            .child(self.listing(width, cx))
             .child(self.footer(cx))
             .when(self.menu.is_some(), |d| {
                 d.child(div().absolute().inset_0().occlude().on_mouse_down(

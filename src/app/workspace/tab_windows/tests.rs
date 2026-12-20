@@ -28,6 +28,28 @@ fn request_code(
 }
 
 #[gpui::test]
+fn closing_the_focused_split_follows_its_replacement(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, 1);
+    cx.simulate_resize(size(px(1700.), px(1000.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let left = ws.primary.focused();
+        ws.split(Axis::Horizontal, window, cx);
+        let upper = ws.primary.focused();
+        ws.split(Axis::Vertical, window, cx);
+        let lower = ws.primary.focused();
+        assert_eq!(
+            ws.primary.selected().unwrap().layout.leaves(),
+            [left, upper, lower]
+        );
+        ws.remove_hosted_panes(&[lower], window, cx);
+        assert_eq!(ws.window_focus(window), upper);
+        ws.remove_hosted_panes(&[left], window, cx);
+        assert_eq!(ws.window_focus(window), upper);
+    });
+}
+
+#[gpui::test]
 fn a_challenge_in_one_split_keeps_the_neighboring_session_accessible(
     app: &mut gpui::TestAppContext,
 ) {
@@ -1189,6 +1211,102 @@ fn a_detached_transfer_menu_keeps_its_own_focus_and_selection(app: &mut gpui::Te
         assert!(ws.panes[&first].focus_handle(cx).is_focused(window));
     });
     cx.update(|window, cx| assert_eq!(owner.read(cx).menu_in(window), Some(Menu::View)));
+}
+
+#[gpui::test]
+fn navigation_overflow_starts_at_the_current_tab_and_keeps_it_visible(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, cx) = workspace(app, 1);
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        for i in 1..8 {
+            ws.open_profile(
+                Profile::local(format!("Session {i}"), LocalConfig::default()),
+                None,
+                window,
+                cx,
+            );
+        }
+        ws.set_active(6, window, cx);
+    });
+    cx.simulate_resize(size(px(700.), px(220.)));
+    cx.run_until_parked();
+    let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+    cx.simulate_click(trigger.center(), Default::default());
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        let menu = &ws.primary.ui.menu;
+        assert_eq!(menu.index, 6);
+        let row = menu.scroll.bounds_for_item(6).unwrap();
+        let offset = menu.scroll.offset();
+        assert!(offset.y < px(0.));
+        assert!((row + offset).is_contained_within(&menu.scroll.bounds()));
+    });
+    cx.simulate_keystrokes("enter");
+    assert_eq!(owner.read_with(cx, |ws, _| ws.primary.active), 6);
+    cx.simulate_click(trigger.center(), Default::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(owner.read_with(cx, |ws, _| ws.primary.active), 7);
+}
+
+#[gpui::test]
+fn navigation_compact_switcher_follows_pane_and_width_changes_but_allows_manual_scroll(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, main) = workspace(app, 4);
+    let handle = owner.update_in(main, |ws, window, cx| {
+        let panes = ws.primary.tabs[0].layout.leaves();
+        for &id in &panes {
+            let mut profile = ws.pane_profiles.get(&id).unwrap().clone();
+            profile.name = format!("Long project workspace session {id}");
+            ws.pane_profiles.bind(id, profile, &[]);
+        }
+        ws.focus_pane(panes[0], window, cx);
+        ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        ws.pane_window(panes[0]).unwrap()
+    });
+    let mut cx = gpui::VisualTestContext::from_window(handle, main);
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(480.), px(300.)));
+    cx.run_until_parked();
+    let visible = |cx: &mut gpui::VisualTestContext, selector| {
+        let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
+        let item = cx.debug_bounds(selector).unwrap();
+        item.left() >= strip.left() && item.right() <= strip.right()
+    };
+    assert!(!visible(&mut cx, "compact-pane-3"));
+    for selector in ["compact-pane-1", "compact-pane-2", "compact-pane-3"] {
+        cx.simulate_keystrokes("ctrl-shift-j");
+        cx.run_until_parked();
+        assert!(visible(&mut cx, selector), "{selector} should be visible");
+    }
+    let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: strip.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(270.), px(0.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    owner.update_in(&mut cx, |_, _, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(
+        !visible(&mut cx, "compact-pane-3"),
+        "redraw must preserve manual scrolling"
+    );
+    cx.simulate_resize(size(px(410.), px(300.)));
+    cx.run_until_parked();
+    assert!(visible(&mut cx, "compact-pane-3"));
+    cx.simulate_resize(size(px(1600.), px(1000.)));
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| owner.read(cx).ui_for(window).compact));
+    cx.simulate_resize(size(px(480.), px(300.)));
+    cx.run_until_parked();
+    assert!(visible(&mut cx, "compact-pane-3"));
+    cx.simulate_keystrokes("ctrl-shift-j");
+    cx.run_until_parked();
+    assert!(visible(&mut cx, "compact-pane-0"));
 }
 
 #[gpui::test]

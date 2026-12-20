@@ -2,7 +2,7 @@ use crate::i18n::messages as i18n_key;
 
 mod openssh;
 mod ports;
-pub use openssh::import_openssh;
+pub use openssh::{OpenSshAuth, OpenSshSettings, import_openssh};
 pub use ports::{AutoForwardConfig, AutoForwardRule, ForwardProtocol, ServiceIdentity};
 
 use super::credentials::{CredentialRef, validate_reference};

@@ -2,10 +2,10 @@ use rustterm::i18n::Message;
 use rustterm::i18n::messages as i18n_key;
 mod credentials;
 mod elasticsearch;
-mod group;
 mod layout;
 mod local;
 mod managed_keys;
+mod picker;
 mod pve;
 mod pve_certificate;
 mod rdp;
@@ -26,7 +26,7 @@ use super::{Fields, column, hint, input, parse_value};
 use crate::app::{interaction::PromptGate, text_input::TextInput, ui};
 use gpui::{App, Context, Entity, FocusHandle, ScrollHandle, Subscription, Window, prelude::*, px};
 use rustterm::config::{
-    Connection, Group, Profile, SqlConfig, SqlEngine, SshConfig, TelnetConfig, Uuid,
+    Connection, Group, Profile, SqlConfig, SqlEngine, SshJumpHost, TelnetConfig, Uuid,
 };
 use std::path::PathBuf;
 
@@ -81,12 +81,18 @@ struct EnvironmentRow {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ProfileDraft {
+    name: String,
+    group: Option<Uuid>,
+    connection: ConnectionDraft,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ConnectionDraft {
     fields: Vec<String>,
     arguments: Vec<String>,
     environment: Vec<(String, String)>,
-    group: Option<Uuid>,
     ssh_auth: SshAuthentication,
     managed_id: Option<Uuid>,
+    imported_jumps: Option<Vec<SshJumpHost>>,
     shell_integration: bool,
     production_protection: bool,
     forwards: Vec<rustterm::config::PortForward>,
@@ -111,11 +117,8 @@ pub struct ProfileForm {
     fields: Fields,
     groups: Vec<(Uuid, String)>,
     group: Option<Uuid>,
-    group_open: bool,
-    suppress_group_key_up: bool,
-    group_cursor: usize,
     group_focus: FocusHandle,
-    group_scroll: ScrollHandle,
+    picker: picker::Pickers,
     ssh_auth: SshAuthentication,
     managed: managed_keys::ManagedKeyFields,
     shell_integration: bool,
@@ -140,11 +143,7 @@ pub struct ProfileForm {
     vpn_enabled: bool,
     vpn_password: Entity<TextInput>,
     vpn_password_cleared: bool,
-    tunnel_open: bool,
-    suppress_tunnel_key_up: bool,
-    tunnel_cursor: usize,
     tunnel_focus: FocusHandle,
-    tunnel_scroll: ScrollHandle,
     advanced: bool,
     page_focus: [FocusHandle; 2],
     page_scroll: [ScrollHandle; 2],
@@ -156,7 +155,7 @@ pub struct ProfileForm {
     native_pending: bool,
     picker_error: Option<&'static str>,
     ssh_import_error: Option<Message>,
-    imported_ssh: Option<SshConfig>,
+    imported_jumps: Option<Vec<SshJumpHost>>,
     credentials: credentials::CredentialEditor,
     input_subscriptions: Vec<Subscription>,
     name_suggestion: String,
@@ -416,11 +415,8 @@ impl ProfileForm {
             fields: Fields::new(values, cx),
             groups,
             group,
-            group_open: false,
-            suppress_group_key_up: false,
-            group_cursor: 0,
             group_focus: cx.focus_handle().tab_stop(true),
-            group_scroll: ScrollHandle::new(),
+            picker: picker::Pickers::default(),
             managed: managed_keys::ManagedKeyFields::new(&ssh_config.auth),
             ssh_auth,
             shell_integration,
@@ -444,11 +440,7 @@ impl ProfileForm {
             vpn_password: cx
                 .new(|cx| TextInput::new(i18n_key::CONNECTIONS_CSTP_PASSWORD, true, cx)),
             vpn_password_cleared: false,
-            tunnel_open: false,
-            suppress_tunnel_key_up: false,
-            tunnel_cursor: 0,
             tunnel_focus: cx.focus_handle().tab_stop(true),
-            tunnel_scroll: ScrollHandle::new(),
             advanced: false,
             page_focus: std::array::from_fn(|_| cx.focus_handle()),
             page_scroll: std::array::from_fn(|_| ScrollHandle::new()),
@@ -460,7 +452,7 @@ impl ProfileForm {
             native_pending: false,
             picker_error: None,
             ssh_import_error: None,
-            imported_ssh: None,
+            imported_jumps: None,
             credentials: credentials::CredentialEditor::new(cx),
             input_subscriptions: Vec::new(),
             name_suggestion: String::new(),
@@ -502,7 +494,21 @@ impl ProfileForm {
 
     fn draft(&self, cx: &App) -> ProfileDraft {
         ProfileDraft {
-            fields: self.fields.values(cx),
+            name: self.fields.get(i18n_key::COMMON_NAME, cx),
+            group: self.group,
+            connection: self.connection_draft(cx),
+        }
+    }
+
+    fn connection_draft(&self, cx: &App) -> ConnectionDraft {
+        ConnectionDraft {
+            fields: self
+                .fields
+                .0
+                .iter()
+                .filter(|(key, _)| *key != i18n_key::COMMON_NAME)
+                .map(|(_, field)| field.read(cx).value().to_owned())
+                .collect(),
             arguments: self
                 .arguments
                 .iter()
@@ -518,9 +524,9 @@ impl ProfileForm {
                     )
                 })
                 .collect(),
-            group: self.group,
             ssh_auth: self.ssh_auth,
             managed_id: self.managed.id,
+            imported_jumps: self.imported_jumps.clone(),
             shell_integration: self.shell_integration,
             production_protection: self.production_protection,
             forwards: self.forwards.clone(),
@@ -550,12 +556,7 @@ impl ProfileForm {
     // Renaming and regrouping a profile do not change the running desktop.
     pub fn has_desktop_edits(&self, cx: &App) -> bool {
         self.kind == ProfileKind::Rdp
-            && (self
-                .fields
-                .any_changed(cx, |key| key != i18n_key::COMMON_NAME)
-                || self.rdp != self.initial.rdp
-                || self.ssh_profile != self.initial.ssh_profile
-                || self.vpn_enabled != self.initial.vpn_enabled
+            && (self.connection_draft(cx) != self.initial.connection
                 || self.credentials_changed(cx))
     }
 
@@ -577,6 +578,17 @@ impl ProfileForm {
     }
 
     pub fn profile(&self, current_profiles: &[Profile], cx: &App) -> anyhow::Result<Profile> {
+        if let Some(message) = self.pending_forward_hint() {
+            return Err(super::field_error(
+                i18n_key::CONNECTIONS_PORT_FORWARDS_SEMICOLON_SEPARATED,
+                message,
+            ));
+        }
+        self.draft_profile(current_profiles, cx)
+    }
+
+    // An unfinished rule blocks submission, but does not change the SSH identity.
+    fn draft_profile(&self, current_profiles: &[Profile], cx: &App) -> anyhow::Result<Profile> {
         let get = |key| self.fields.get(key, cx);
         let name = self.profile_name(cx);
         if self.ssh_profile.is_some_and(|id| {
@@ -637,9 +649,17 @@ impl Render for ProfileForm {
             .content_size(window.viewport_size())
             .width
             < px(720.);
-        if self.kind == ProfileKind::Rdp {
-            return self.rdp_body(compact, cx);
-        }
+        let content = if self.kind == ProfileKind::Rdp {
+            self.rdp_body(compact, cx)
+        } else {
+            self.standard_pages(compact, cx)
+        };
+        self.with_picker(content, window, cx)
+    }
+}
+
+impl ProfileForm {
+    fn standard_pages(&self, compact: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let body = if self.advanced {
             match self.kind {
                 ProfileKind::Ssh => self.ssh_advanced(cx),
@@ -663,9 +683,10 @@ impl Render for ProfileForm {
         };
         let navigation = ui::preferences_navigation(compact).children(
             [false, true].into_iter().map(|advanced| {
+                let label = self.page_label(advanced);
                 ui::preferences_item(
                     ("profile-section", usize::from(advanced)),
-                    rustterm::i18n::tr(self.page_label(advanced)),
+                    rustterm::i18n::tr(label),
                     if advanced {
                         ui::Icon::Settings
                     } else {
@@ -674,6 +695,7 @@ impl Render for ProfileForm {
                     self.advanced == advanced,
                     compact,
                 )
+                .debug_selector(move || label.into())
                 .track_focus(
                     &self.page_focus[usize::from(advanced)]
                         .clone()

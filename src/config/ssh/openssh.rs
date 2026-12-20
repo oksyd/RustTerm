@@ -16,13 +16,68 @@ enum Directive {
 /// Imports the effective, non-executable OpenSSH settings for one alias.
 /// Unsupported matching directives are rejected instead of silently changing security or routing.
 pub fn import_openssh(path: &Path, alias: &str) -> Result<SshConfig> {
+    let (source, home) = read_source(path, alias)?;
+    resolve(&source, alias, &home, &mut Vec::new())
+}
+
+pub enum OpenSshAuth {
+    Unspecified,
+    /// PreferredAuthentications publickey permits either a key or an agent.
+    PublicKey,
+    Explicit(AuthMethod),
+}
+
+/// Only directives supplied by matching Host blocks, including explicit
+/// defaults such as Port 22 and ProxyJump none.
+pub struct OpenSshSettings {
+    pub host: Option<String>,
+    pub username: Option<String>,
+    pub port: Option<u16>,
+    pub auth: OpenSshAuth,
+    pub timeout_secs: Option<u64>,
+    pub keepalive_secs: Option<u64>,
+    pub keepalive_max: Option<usize>,
+    pub jump_hosts: Option<Vec<SshJumpHost>>,
+    pub forwards: Vec<PortForward>,
+}
+
+impl OpenSshSettings {
+    /// The draft user and port are used for %r / %p expansions only when
+    /// OpenSSH has no corresponding directive for the destination.
+    pub fn read(path: &Path, alias: &str, user: &str, port: Option<u16>) -> Result<Self> {
+        let (source, home) = read_source(path, alias)?;
+        let (config, values) = resolve_host(&source, alias, &home, &mut Vec::new(), user, port)?;
+        let has = |directive: &str| values.contains_key(directive);
+        Ok(Self {
+            host: has("hostname").then_some(config.host),
+            username: has("user").then_some(config.username),
+            port: has("port").then_some(config.port),
+            auth: if has("identityfile") || has("identityagent") {
+                OpenSshAuth::Explicit(config.auth)
+            } else {
+                match values.get("preferredauthentications").map(String::as_str) {
+                    Some("publickey") => OpenSshAuth::PublicKey,
+                    Some(_) => OpenSshAuth::Explicit(config.auth),
+                    None => OpenSshAuth::Unspecified,
+                }
+            },
+            timeout_secs: has("connecttimeout").then_some(config.timeout_secs),
+            keepalive_secs: has("serveraliveinterval").then_some(config.keepalive_secs),
+            keepalive_max: has("serveralivecountmax").then_some(config.keepalive_max),
+            jump_hosts: has("proxyjump").then_some(config.jump_hosts),
+            forwards: config.forwards,
+        })
+    }
+}
+
+fn read_source(path: &Path, alias: &str) -> Result<(Vec<Directive>, PathBuf)> {
     validate_text(alias, 256, i18n_key::CONNECTIONS_SSH_HOST_ALIAS)?;
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .ok_or_else(|| invalid(i18n_key::CONNECTIONS_HOME_IS_NOT_CONFIGURED))?;
     let mut source = Vec::new();
     read_config(path, &home, 0, &mut 0, &mut source)?;
-    resolve(&source, alias, &home, &mut Vec::new())
+    Ok((source, home))
 }
 fn read_config(
     path: &Path,
@@ -281,6 +336,17 @@ fn resolve(
     home: &Path,
     visited: &mut Vec<String>,
 ) -> Result<SshConfig> {
+    resolve_host(lines, alias, home, visited, "", None).map(|(config, _)| config)
+}
+
+fn resolve_host(
+    lines: &[Directive],
+    alias: &str,
+    home: &Path,
+    visited: &mut Vec<String>,
+    user: &str,
+    port: Option<u16>,
+) -> Result<(SshConfig, BTreeMap<String, String>)> {
     if visited.len() >= 8 || visited.iter().any(|a| a == alias) {
         return Err(invalid(
             i18n_key::CONNECTIONS_SSH_PROXYJUMP_CONTAINS_A_CYCLE_OR_TOO_MANY_HOPS,
@@ -293,6 +359,7 @@ fn resolve(
     let username = values
         .get("user")
         .cloned()
+        .or_else(|| (!user.is_empty()).then(|| user.to_owned()))
         .or_else(local_username)
         .ok_or_else(|| invalid(i18n_key::CONNECTIONS_SSH_USERNAME_IS_REQUIRED))?;
     let port = values
@@ -300,6 +367,7 @@ fn resolve(
         .map(|v| v.parse::<u16>())
         .transpose()
         .map_err(|_| invalid(i18n_key::CONNECTIONS_INVALID_SSH_ENDPOINT))?
+        .or(port)
         .unwrap_or(22);
     let host = values
         .get("hostname")
@@ -399,7 +467,7 @@ fn resolve(
     }
     visited.pop();
     config.validate()?;
-    Ok(config)
+    Ok((config, values))
 }
 #[cfg(windows)]
 fn local_username() -> Option<String> {

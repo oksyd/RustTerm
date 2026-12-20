@@ -141,6 +141,121 @@ fn closing_locations_preserves_a_multiple_file_selection(app: &mut TestAppContex
 }
 
 #[gpui::test]
+fn file_headers_sort_the_picker_without_redirecting_uploads_or_shift_selection(
+    app: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| directory.path().join(name));
+    for (file, size, modified) in [(&a, 1, 40), (&b, 2, 10), (&c, 3, 30), (&d, 4, 20)] {
+        let file = std::fs::File::create(file).unwrap();
+        file.set_len(size).unwrap();
+        file.set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + modified),
+        )
+        .unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    click_row(cx, "picker-row-0", Modifiers::none());
+    click_row(cx, "sort-size", Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sort-descending").is_some());
+    click_row(cx, "picker-row-2", Modifiers::shift());
+    click_row(cx, "sort-name", Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sort-ascending").is_some());
+    cx.simulate_resize(gpui::size(gpui::px(408.), gpui::px(520.)));
+    cx.run_until_parked();
+    click_row(cx, "sort-modified", Modifiers::none());
+    cx.simulate_resize(gpui::size(gpui::px(256.), gpui::px(520.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("picker-name-1").unwrap().size.width >= gpui::px(80.));
+    cx.simulate_resize(gpui::size(gpui::px(408.), gpui::px(520.)));
+    cx.run_until_parked();
+    click_row(cx, "picker-row-1", Modifiers::control());
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![a, c, b])));
+}
+
+#[gpui::test]
+fn picker_keyboard_sort_returns_from_the_submit_button_to_the_same_file(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let [a, b] = ["a", "b"].map(|name| directory.path().join(name));
+    for file in [&a, &b] {
+        std::fs::write(file, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+    enter_path(cx, directory.path());
+    cx.simulate_keystrokes("end space tab tab");
+    click_row(cx, "sort-name", Modifiers::none());
+    cx.simulate_keystrokes("down space");
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "Space should toggle the row"
+    );
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![b, a])));
+}
+
+#[gpui::test]
+fn picker_keyboard_shift_range_tracks_the_anchor_after_sorting(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| directory.path().join(name));
+    for file in [&a, &b, &c, &d] {
+        std::fs::write(file, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    click_row(cx, "picker-row-1", Modifiers::none());
+    click_row(cx, "sort-name", Modifiers::none());
+    cx.simulate_keystrokes("shift-up shift-up shift-down");
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![c, b])));
+}
+
+#[gpui::test]
+fn picker_keyboard_paging_extends_from_the_cursor_in_a_narrow_window(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..30)
+        .map(|i| directory.path().join(format!("{i:02}")))
+        .collect();
+    for file in &files {
+        std::fs::write(file, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    cx.simulate_resize(gpui::size(gpui::px(320.), gpui::px(444.)));
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    cx.simulate_keystrokes("home shift-pagedown");
+    accept(cx);
+    let selected = answer.now_or_never().flatten().expect("a page of files");
+    assert!(selected.len() > 2 && selected.len() < files.len());
+    assert_eq!(selected, files[..selected.len()]);
+}
+
+#[gpui::test]
+fn picker_keyboard_sort_keeps_a_typed_path_until_enter(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("chosen");
+    std::fs::write(&file, "").unwrap();
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(file.to_str().unwrap().to_owned()))
+    });
+    cx.simulate_keystrokes("ctrl-l ctrl-v");
+    click_row(cx, "sort-size", Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![file])));
+}
+
+#[gpui::test]
 fn shift_click_resizes_the_upload_range_from_the_same_row(app: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let folder = directory.path().join("folder");

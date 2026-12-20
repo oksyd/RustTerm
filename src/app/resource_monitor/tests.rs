@@ -61,32 +61,6 @@ fn freshness_never_labels_missing_or_expired_samples_live() {
     }
 }
 #[test]
-fn container_rates_require_comparable_counters_and_interfaces() {
-    let stats = |rx, tx| {
-        serde_json::from_value::<Stats>(
-            serde_json::json!({"networks":{"eth0":{"rx_bytes":rx,"tx_bytes":tx}}}),
-        )
-        .unwrap()
-    };
-    let a = stats(100, 200);
-    let b = stats(300, 400);
-    assert_eq!(
-        container_rates(&b, &a, Duration::from_secs(5)),
-        (Some(40.), Some(40.))
-    );
-    assert_eq!(
-        container_rates(&a, &b, Duration::from_secs(5)),
-        (None, None)
-    );
-    assert_eq!(container_rates(&b, &a, Duration::ZERO), (None, None));
-    let mut changed = b.clone();
-    changed.networks.insert("eth1".into(), Default::default());
-    assert_eq!(
-        container_rates(&changed, &a, Duration::from_secs(5)),
-        (None, None)
-    );
-}
-#[test]
 fn unknown_memory_limit_does_not_display_a_false_percentage() {
     let mut summary = ResourceSummary {
         memory_used: Some(1),

@@ -761,22 +761,22 @@ impl Workspace {
     ) {
         let id = slot.id;
         let refocus = self.reconnect_focus(id, window, cx);
-        let (preview, audio_muted) = match self.panes.get(&id) {
+        let (preview, audio) = match self.panes.get(&id) {
             Some(Pane::Rdp(previous)) => previous.update(cx, |view, _| {
                 launch.view = Some(view.view_state());
                 (
                     view.take_desktop_preview(&launch.config),
-                    view.manually_muted(),
+                    view.session_audio(),
                 )
             }),
-            _ => (None, false),
+            _ => (None, Default::default()),
         };
         let view = cx.new(|cx| {
             RdpView::new(
                 id,
                 profile.name.clone(),
                 launch,
-                audio_muted,
+                audio,
                 self.host_state(window).clone(),
                 window,
                 cx,
@@ -1166,8 +1166,7 @@ impl Workspace {
                 {
                     return;
                 }
-                if self.reconnect_container(*id, cx) || self.review_changed_target(*id, window, cx)
-                {
+                if self.review_changed_target(*id, window, cx) {
                     return;
                 }
                 self.reset_reconnect(*id);
@@ -1399,6 +1398,46 @@ pub(super) fn same_ssh_target(previous: &Connection, next: &Connection) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    impl Workspace {
+        pub(in crate::app) fn open_test_desktop(
+            &mut self,
+            profile: &Profile,
+            replace: Option<usize>,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Entity<RdpView> {
+            use super::super::connections::Login;
+            let id = if let Some(id) = replace {
+                self.reconnect_with_credentials(profile.clone(), id, Login::empty(), window, cx);
+                id
+            } else {
+                let slot = self.reserve_pane(None, None);
+                let Connection::Rdp(config) = &profile.connection else {
+                    panic!("expected RDP")
+                };
+                self.add_rdp(
+                    profile.clone(),
+                    RdpLaunch {
+                        reconnect: None,
+                        config: (**config).clone(),
+                        secret: rustterm::config::Secret::new(String::new()).into(),
+                        ssh: None,
+                        view: Some(Default::default()),
+                    },
+                    slot,
+                    window,
+                    cx,
+                );
+                slot.id
+            };
+            let Pane::Rdp(view) = &self.panes[&id] else {
+                panic!("expected RDP")
+            };
+            view.clone()
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

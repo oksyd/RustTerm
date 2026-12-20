@@ -5,6 +5,7 @@ workspace-a-changed-host-key-blocks-authentication-verify-the-server-change = If
 workspace-a-tab-can-contain-up-to-16-panes-open-a = A tab can contain up to 16 panes. Open a new tab to add more.
 
 workspace-about-rustterm = About RustTerm
+workspace-about-version = Version { $version }
 
 workspace-add-connection-profile = Add connection profile
 
@@ -295,8 +296,6 @@ workspace-loading-host-trust = Loading host trust
 
 workspace-local-pty = Local PTY
 
-workspace-local-pty-ssh-sftp-sz-rz-tabs-and-split-panes = Local PTY · SSH · SFTP · sz/rz · Tabs and split panes
-
 workspace-local-session-profile = Local session profile
 
 workspace-manage-trusted-hosts = Manage trusted hosts…
@@ -464,11 +463,14 @@ workspace-running-sessions = Running sessions
 workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that = Running sessions stay open. You can also delete saved login credentials used only by this profile.
 workspace-delete-ssh-profile-detail = { workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that } SSH host trust is stored separately by host and port.
 
-workspace-rustterm-version-linux-desktop-terminal = RustTerm { $version } · Linux desktop terminal
-
 workspace-save-history-command = Save command…
 
 workspace-save-your-changes = Save your changes?
+
+workspace-discard-command = Discard changes to this command?
+workspace-delete-command = Delete saved command “{ $name }”?
+workspace-command-changed = The original command was changed or deleted. You can save your edits as a copy.
+workspace-save-command-copy = Save as copy
 
 workspace-saved-command = Saved command
 
@@ -507,8 +509,6 @@ workspace-sftp-file-manager = SFTP file manager
 workspace-sftp-requires-a-connected-ssh-session = SFTP requires a connected SSH session
 
 workspace-shell = Shell
-
-workspace-shortcuts-and-about-rustterm = Shortcuts and about RustTerm
 
 
 workspace-show-connection-sidebar = Show connection sidebar

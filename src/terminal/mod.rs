@@ -304,6 +304,7 @@ impl Timeout for ImmediateUpdates {
 
 pub struct Terminal {
     line_times: timestamps::LineTimes,
+    primary: Option<reflow::PrimaryScreen>,
     redraws: redraw::Redraws,
     blocks: folding::Blocks,
     shell: shell::ShellTracker,
@@ -360,6 +361,7 @@ impl Terminal {
         );
         let mut terminal = Self {
             line_times: Default::default(),
+            primary: None,
             redraws: Default::default(),
             blocks: Default::default(),
             shell: shell::ShellTracker::default(),
@@ -483,7 +485,10 @@ impl Terminal {
                     continue;
                 }
             };
-            let observation = self.line_times.observe(accepted, self.term.grid(), old_alt);
+            let observation = self.line_times.observe(accepted, self.term.grid());
+            if observation.enter_alternate && !old_alt {
+                self.save_primary();
+            }
             // A literal ASCII print proves all parsers have left their control
             // sequence/UTF-8 states. Batch only within this row; wrapping and
             // every non-ASCII/control byte retain the precise observation path.
@@ -541,6 +546,7 @@ impl Terminal {
                 }
             }
             if observation.reset {
+                self.primary = None;
                 self.redraws.clear();
                 self.clear_command_blocks(false);
                 self.shell.reset_interaction();
@@ -553,7 +559,7 @@ impl Terminal {
             }
             if !self.is_alternate() {
                 if old_alt {
-                    self.line_times.primary_restored(self.term.grid());
+                    self.restore_primary();
                 }
                 if let Some(rows) = observation.cleanup.clone() {
                     self.line_times
@@ -665,7 +671,7 @@ impl Terminal {
         let width_changed = size.columns != self.size.columns;
         let keep_search_visible = !width_changed && self.current_search_visible();
         let logical = if self.is_alternate() {
-            self.line_times.alternate_resized();
+            self.alternate_resized();
             None
         } else {
             Some(self.line_times.logical_lines(self.term.grid()))
@@ -773,7 +779,7 @@ impl Terminal {
         }
         let shrinking = limit < self.history_limit;
         if shrinking && self.is_alternate() {
-            self.line_times.alternate_resized();
+            self.alternate_resized();
         }
         self.apply_history_limit(limit);
         if shrinking {
@@ -804,7 +810,6 @@ impl Terminal {
         if self.is_alternate() {
             self.final_alternate = Some(Arc::new(self.snapshot()));
             self.term.swap_alt();
-            self.line_times.primary_restored(self.term.grid());
         }
         self.frozen_colors = Some(*self.term.colors());
         // Transfer only the authoritative main grid to a fresh read-only container.
@@ -821,6 +826,7 @@ impl Terminal {
         self.term = readonly;
         self.clear_selection();
         self.reconcile_rows();
+        self.restore_primary();
         self.restore_viewport();
         self.version = self.version.wrapping_add(1);
         self.content_version = self.content_version.wrapping_add(1);

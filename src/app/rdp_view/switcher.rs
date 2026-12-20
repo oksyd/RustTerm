@@ -240,10 +240,7 @@ impl RdpView {
                             |row| row.child(session.status.render()),
                         )
                         .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                            if this.menu_index != index {
-                                this.menu_index = index;
-                                cx.notify();
-                            }
+                            this.hover_menu_item(index, cx);
                         }))
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();

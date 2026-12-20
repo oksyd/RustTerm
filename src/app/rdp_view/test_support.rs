@@ -127,7 +127,10 @@ pub(super) fn connected_desktop(
             0,
             "Test desktop".into(),
             launch,
-            true,
+            SessionAudio {
+                muted: true,
+                ..Default::default()
+            },
             WindowState::new(window, &paths),
             window,
             cx,

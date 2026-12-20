@@ -338,6 +338,11 @@ connections-profile-ids-must-be-unique-and-nonempty = Profile IDs must be unique
 connections-rdp-tls-and-nla-authentication-succeeded-desktop-activation-was-not = RDP TLS and NLA authentication succeeded. Desktop activation was not tested.
 
 connections-read-host-from-ssh-config = Read host from ~/.ssh/config
+connections-ssh-import-review = Apply these changes from ~/.ssh/config?
+connections-ssh-import-apply = Apply changes
+connections-ssh-import-credentials = The destination or authentication will change. Re-enter the password or passphrase if needed.
+connections-ssh-import-jump-auth = Jump host authentication will change.
+connections-ssh-import-retry = The connection changed. Read the SSH configuration again.
 
 connections-remove-argument = Remove argument
 
@@ -398,6 +403,7 @@ connections-ssh-agent-socket-optional = SSH agent socket (optional)
 connections-ssh-authentication = SSH authentication
 
 connections-ssh-authentication-failed = SSH authentication failed
+connections-ssh-password-rejected = The SSH server rejected the password. Enter it again.
 
 auth-challenge-response-too-long = Authentication responses must not exceed 4096 bytes.
 
@@ -750,6 +756,8 @@ connections-production-reconnect-required = Reconnect required
 connections-invalid-vpn-gateway = Enter an HTTPS VPN gateway URL without embedded credentials, a query, or a fragment.
 connections-vpn-route-conflict = Choose either an SSH tunnel or a Cisco AnyConnect VPN gateway.
 connections-cstp-failed = VPN connection failed: { $reason }
+connections-find-group = Find a group…
+connections-picker-no-matches = No matches
 connections-network-route = Network route
 connections-cstp-vpn = Cisco AnyConnect VPN
 connections-cstp-gateway-url = HTTPS gateway URL

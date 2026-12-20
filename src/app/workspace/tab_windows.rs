@@ -22,13 +22,11 @@ impl Tab {
         }
     }
 
-    fn reconcile_after_removal(&mut self) {
-        if !self.layout.is_split() || !self.layout.contains(self.focused) {
-            self.zoomed = false;
-            if let Some(first) = self.layout.pane_ids().next() {
-                self.focused = first;
-            }
-        }
+    fn remove_pane(mut self, pane: usize) -> Option<Self> {
+        let was_focused = self.focused == pane;
+        self.layout = self.layout.remove(pane, &mut self.focused)?;
+        self.zoomed &= !was_focused && self.layout.is_split();
+        Some(self)
     }
 }
 
@@ -93,13 +91,7 @@ impl SessionWindow {
         let previous: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
         self.tabs = std::mem::take(&mut self.tabs)
             .into_iter()
-            .filter_map(|mut tab| {
-                tab.layout = ids
-                    .iter()
-                    .try_fold(tab.layout, |node, id| node.remove(*id))?;
-                tab.reconcile_after_removal();
-                Some(tab)
-            })
+            .filter_map(|tab| ids.iter().try_fold(tab, |tab, id| tab.remove_pane(*id)))
             .collect();
         self.restore_selection(order, &previous, self.active);
     }
@@ -207,7 +199,7 @@ impl Workspace {
         self.sidebar_visible = false;
         self.sidebar_overlay_requested = false;
         self.library_search = sidebar::LibrarySearch::new(window, cx);
-        self.session_filter.update(cx, |input, cx| input.clear(cx));
+        self.clear_connection_filter(cx);
         #[cfg(windows)]
         {
             self.activation = None;
@@ -568,7 +560,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(plan) = self.plan_move(drag, target, placement, cx) else {
+        let Some(mut plan) = self.plan_move(drag, target, placement, cx) else {
             return;
         };
         let Some(source) = self.host_of_tab(drag.tab()) else {

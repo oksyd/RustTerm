@@ -210,8 +210,7 @@ impl ProfileForm {
             self.refresh_selected_devices(cx);
         }
         self.rdp_view.page = page;
-        self.group_open = false;
-        self.tunnel_open = false;
+        self.picker.close();
         self.rdp_view.tab_focus[page as usize].focus(window);
         cx.notify();
     }
@@ -341,29 +340,50 @@ impl ProfileForm {
         section: &'static ExtraFields,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let expanded = self.rdp_view.expanded.contains(section.id);
         let configured = section
             .fields
             .iter()
             .any(|field| !self.fields.field(field).read(cx).value().is_empty());
-        let summary = (configured && !expanded).then(|| tr(i18n_key::CONNECTIONS_CONFIGURED));
-        let toggle = ui::disclosure(section.id, tr(section.label), expanded, summary).on_click(
-            cx.listener(move |this, _, _, cx| {
-                if this.native_pending || this.prompts.is_blocked() {
-                    return;
-                }
-                if !this.rdp_view.expanded.remove(section.id) {
-                    this.rdp_view.expanded.insert(section.id);
-                }
-                cx.notify();
-            }),
-        );
+        self.rdp_section(
+            section.id,
+            section.label,
+            configured.then(|| tr(i18n_key::CONNECTIONS_CONFIGURED).into()),
+            |_| {
+                column()
+                    .child(self.fields.selected_rows(section.fields))
+                    .children(section.hints.iter().map(|key| hint(key)))
+            },
+            cx,
+        )
+    }
+
+    pub(super) fn rdp_section(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        summary: Option<gpui::SharedString>,
+        content: impl FnOnce(&mut Context<Self>) -> gpui::Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.rdp_view.expanded.contains(id);
+        let toggle = ui::disclosure(
+            id,
+            tr(label),
+            expanded,
+            if expanded { None } else { summary },
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.native_pending || this.prompts.is_blocked() {
+                return;
+            }
+            if !this.rdp_view.expanded.remove(id) {
+                this.rdp_view.expanded.insert(id);
+            }
+            cx.notify();
+        }));
         column()
             .child(toggle)
-            .when(expanded, |body| {
-                body.child(self.fields.selected_rows(section.fields))
-                    .children(section.hints.iter().map(|key| hint(key)))
-            })
+            .when(expanded, |body| body.child(content(cx)))
             .into_any_element()
     }
 

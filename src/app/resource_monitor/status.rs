@@ -76,11 +76,7 @@ impl ResourceMonitor {
         })
     }
     fn tooltip(&self) -> String {
-        let scope = tr(if self.is_container() {
-            key::RESOURCES_CONTAINER
-        } else {
-            key::RESOURCES_HOST
-        });
+        let scope = tr(key::RESOURCES_HOST);
         let mut text = format!("{scope} · {}", self.state_label());
         if let Some(summary) = self.summary() {
             let memory = summary.memory_used.zip(summary.memory_total).map_or_else(

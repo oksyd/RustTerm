@@ -1,5 +1,5 @@
-//! Bounded non-PTY channels on the already authenticated SSH transport.
-use crate::docker::{Error, Result};
+//! Bounded non-PTY channels for service discovery on the SSH forwarding transport.
+use crate::i18n::{messages as key, tr};
 use russh::{Channel, ChannelMsg, client};
 use std::{
     io,
@@ -15,6 +15,23 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const MAX_CHANNELS: usize = 6;
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Error {
+    #[error("{}", tr(key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED))]
+    Disconnected,
+    #[error("{}", tr(key::PORTS_BUSY))]
+    Busy,
+    #[error("{}", tr(key::CONNECTIONS_CONNECTION_CANCELLED))]
+    Cancelled,
+    #[error("{}", tr(key::CONNECTIONS_THE_SSH_FORWARDING_REQUEST_TIMED_OUT))]
+    Timeout,
+    #[error("{label}: {0}", label = tr(key::PORTS_SCAN_FAILED))]
+    Transport(String),
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
 pub(crate) struct Request {
     command: String,
     pub(crate) cancel: CancellationToken,
@@ -24,9 +41,8 @@ pub(crate) struct Request {
 #[derive(Clone)]
 pub(crate) struct ExecClient {
     requests: mpsc::Sender<Request>,
-    pub(crate) stop: CancellationToken,
+    stop: CancellationToken,
     permits: Arc<Semaphore>,
-    pub(crate) runtime: tokio::runtime::Handle,
 }
 impl ExecClient {
     pub(super) fn new(stop: CancellationToken) -> (Self, mpsc::Receiver<Request>) {
@@ -36,13 +52,9 @@ impl ExecClient {
                 requests,
                 stop,
                 permits: Arc::new(Semaphore::new(MAX_CHANNELS)),
-                runtime: tokio::runtime::Handle::current(),
             },
             receive,
         )
-    }
-    pub(crate) fn is_connected(&self) -> bool {
-        !self.stop.is_cancelled() && !self.requests.is_closed()
     }
     pub(crate) async fn open(&self, command: String) -> Result<ExecStream> {
         let permit = self

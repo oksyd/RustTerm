@@ -1,5 +1,6 @@
 use crate::app::{
     terminal_view::TerminalView,
+    text_input::TextInput,
     ui::{self, ButtonStyle, Icon},
 };
 use gpui::{
@@ -28,12 +29,18 @@ pub enum CommandHistoryEvent {
     Insert { run: Uuid, command: u64 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Latest,
+    Reading(u64),
+    Expired,
+}
+
 pub struct CommandHistoryView {
     terminal: Entity<TerminalView>,
     run: Option<Uuid>,
     records: Arc<[ShellCommand]>,
-    selected: Option<u64>,
-    selection_expired: bool,
+    selection: Selection,
     integration_enabled: bool,
     integration_available: bool,
     insertion_available: bool,
@@ -76,7 +83,6 @@ impl CommandHistoryView {
         });
         let run = terminal.read(cx).history_run();
         let records = terminal.read(cx).command_records();
-        let selected = records.last().map(|command| command.id);
         let integration_enabled = terminal.read(cx).history_integration_enabled();
         let integration_available = terminal.read(cx).can_enable_shell_integration(cx);
         let insertion_available =
@@ -87,8 +93,7 @@ impl CommandHistoryView {
             terminal,
             run,
             records,
-            selected,
-            selection_expired: false,
+            selection: Selection::Latest,
             integration_enabled,
             integration_available,
             insertion_available,
@@ -147,37 +152,66 @@ impl CommandHistoryView {
             }
             return;
         }
-        if self.run != run {
-            self.run = run;
-            self.selected = records.last().map(|command| command.id);
-            self.selection_expired = false;
-            self.scroll.scroll_to_item(0);
-        } else if self
-            .selected
-            .is_some_and(|id| !records.iter().any(|command| command.id == id))
-        {
-            self.selected = None;
-            self.selection_expired = true;
+        self.update_records(run, records);
+        cx.notify();
+    }
+
+    fn selected_id(&self) -> Option<u64> {
+        match self.selection {
+            Selection::Latest => self.records.last().map(|record| record.id),
+            Selection::Reading(id) => Some(id),
+            Selection::Expired => None,
         }
-        if self.records.is_empty() && !self.selection_expired {
-            self.selected = records.last().map(|command| command.id);
+    }
+
+    fn update_records(&mut self, run: Option<Uuid>, records: Arc<[ShellCommand]>) {
+        if self.run != run {
+            self.selection = Selection::Latest;
+            self.run = run;
+        } else if let Some(menu) = self.menu {
+            self.selection = Selection::Reading(menu.command);
+        }
+        match self.selection {
+            Selection::Latest => self.scroll.scroll_to_top_of_item(0),
+            Selection::Reading(id) if !records.iter().any(|record| record.id == id) => {
+                self.selection = Selection::Expired;
+            }
+            Selection::Reading(id) => {
+                // Commands are prepended. Measure a collapsed row, since the
+                // selected command can wrap and its height is not representative.
+                if let Some(previous) = self.records.last()
+                    && let Some(added) = records
+                        .iter()
+                        .rev()
+                        .position(|entry| entry.id == previous.id)
+                    && added > 0
+                    && let Some(row) = self.scroll.bounds_for_item(usize::from(id == previous.id))
+                {
+                    let mut offset = self.scroll.offset();
+                    offset.y -= row.size.height * added as f32;
+                    self.scroll.set_offset(offset);
+                }
+            }
+            Selection::Expired => {}
         }
         self.records = records;
-        cx.notify();
     }
 
     fn select(&mut self, run: Uuid, id: u64, cx: &mut Context<Self>) {
         self.sync(cx);
         if self.run == Some(run) && self.records.iter().any(|command| command.id == id) {
-            self.selected = Some(id);
-            self.selection_expired = false;
+            self.selection = if self.records.last().is_some_and(|last| last.id == id) {
+                Selection::Latest
+            } else {
+                Selection::Reading(id)
+            };
             cx.notify();
         }
     }
 
     fn selected_record(&self, run: Uuid, id: u64, cx: &App) -> Option<&ShellCommand> {
         (self.run == Some(run)
-            && self.selected == Some(id)
+            && self.selected_id() == Some(id)
             && self.terminal.read(cx).history_run() == Some(run)
             && self.terminal.read(cx).history_actions_allowed(cx))
         .then(|| self.records.iter().find(|command| command.id == id))
@@ -204,7 +238,7 @@ impl CommandHistoryView {
             return;
         };
         let current = self
-            .selected
+            .selected_id()
             .and_then(|id| self.records.iter().position(|record| record.id == id))
             .unwrap_or(self.records.len() - 1);
         if (event.keystroke.modifiers.shift && event.keystroke.key == "f10")
@@ -235,7 +269,7 @@ impl CommandHistoryView {
 
     fn row(&self, run: Uuid, command: &ShellCommand, cx: &Context<Self>) -> AnyElement {
         let id = command.id;
-        let selected = self.selected == Some(id);
+        let selected = self.selected_id() == Some(id);
         let status = match command.exit_status {
             Some(0) => (ui::colors().success, "0".into()),
             Some(code) => (ui::colors().danger, code.to_string()),
@@ -243,6 +277,9 @@ impl CommandHistoryView {
         };
         div()
             .id(("history-command", id))
+            .when(selected, |row| {
+                row.debug_selector(|| "history-command-selected".into())
+            })
             .px_3()
             .py_2()
             .flex()
@@ -274,8 +311,14 @@ impl CommandHistoryView {
                 div()
                     .font_family(ui::MONOSPACE_FONT)
                     .text_size(px(12.))
-                    .truncate()
-                    .child(command.command.replace(['\n', '\r'], " ↵ ")),
+                    .min_w_0()
+                    .when(selected, |text| {
+                        text.whitespace_normal().child(command.command.clone())
+                    })
+                    .when(!selected, |text| {
+                        text.truncate()
+                            .child(command.command.replace(['\n', '\r'], " ↵ "))
+                    }),
             )
             .child(
                 div()
@@ -301,48 +344,68 @@ impl CommandHistoryView {
             .into_any_element()
     }
 
-    fn detail(&self, command: &ShellCommand) -> AnyElement {
-        div()
+    fn detail(
+        run: Uuid,
+        command: &ShellCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut panel = div()
             .flex_shrink_0()
-            .p_3()
+            .p_2()
             .border_t_1()
             .border_color(rgb(ui::colors().border))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
+            .text_size(px(ui::metrics::CAPTION))
+            .text_color(rgb(ui::colors().muted))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(rgb(ui::colors().muted))
-                    .child(tr(i18n_key::TERMINAL_SELECTED_COMMAND_OUTPUT)),
-            )
-            .child(
-                div()
-                    .id("command-output-preview")
-                    .max_h(px(160.))
-                    .overflow_y_scroll()
-                    .map(ui::preserve_scroll_axes)
-                    .font_family(ui::MONOSPACE_FONT)
-                    .text_size(px(11.))
-                    .child(command_output(command).unwrap_or_else(tr).to_owned())
-                    .map(|content| ui::scrollable(content, None)),
-            )
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(rgb(ui::colors().muted))
-                    .child(tr(i18n_key::TERMINAL_COMMAND_CONTEXT_MENU_HINT)),
-            )
-            .into_any_element()
-    }
-}
-
-impl Render for CommandHistoryView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync(cx);
-        if self.menu.is_none() && self.menu_focus.is_focused(window) {
-            self.focus.focus(window);
+                    .debug_selector(|| "command-output-title".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(tr(i18n_key::TERMINAL_SELECTED_COMMAND_OUTPUT)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(ui::MONOSPACE_FONT)
+                            .text_color(rgb(ui::colors().text))
+                            .child(command.command.replace(['\n', '\r'], " ↵ ")),
+                    ),
+            );
+        match command_output(command) {
+            Ok(text) => {
+                // Command IDs restart on reconnect. A selection belongs to one
+                // execution, and survives unrelated updates to the same view.
+                let preview = window.with_id(run, |window| {
+                    window.use_keyed_state(("command-output", command.id), cx, |_, cx| {
+                        let mut input = TextInput::read_only_preview(text, cx);
+                        let rows = text.lines().take(7).count();
+                        input.set_multiline_height(20. + 20. * rows as f32, cx);
+                        input
+                    })
+                });
+                panel = panel.child(
+                    div()
+                        .debug_selector(|| "command-output-preview".into())
+                        .child(preview),
+                );
+            }
+            Err(reason) => panel = panel.child(tr(reason)),
         }
+        panel.into_any_element()
+    }
+
+    fn enable_integration_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let integration_hint = if self.terminal.read(cx).production_protected() {
             i18n_key::CONNECTIONS_PRODUCTION_BLOCKED
         } else if !self.terminal.read(cx).is_running() {
@@ -350,13 +413,9 @@ impl Render for CommandHistoryView {
         } else {
             i18n_key::COMMON_RETURN_TO_THE_LIVE_TERMINAL_AND_LEAVE_FULL_SCREEN_APPLICATIONS
         };
-        let integration = ui::text_button_enabled(
+        ui::text_button_enabled(
             "command-shell-integration",
-            if self.integration_enabled {
-                i18n_key::TERMINAL_SHELL_INTEGRATION_DIALOG
-            } else {
-                i18n_key::TERMINAL_ENABLE_SHELL_INTEGRATION
-            },
+            i18n_key::TERMINAL_ENABLE_SHELL_INTEGRATION,
             ButtonStyle::Neutral,
             self.integration_available,
         )
@@ -370,7 +429,16 @@ impl Render for CommandHistoryView {
                     terminal.enable_shell_integration(window, cx);
                 });
             }))
-        });
+        })
+    }
+}
+
+impl Render for CommandHistoryView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync(cx);
+        if self.menu.is_none() && self.menu_focus.is_focused(window) {
+            self.focus.focus(window);
+        }
         let mut list = div()
             .id("command-history-list")
             .flex_1()
@@ -395,11 +463,11 @@ impl Render for CommandHistoryView {
                     .map(|command| self.row(run, command, cx)),
             );
         }
-        let detail = self.selected.and_then(|id| {
+        let detail = self.run.zip(self.selected_id()).and_then(|(run, id)| {
             self.records
                 .iter()
                 .find(|command| command.id == id)
-                .map(|command| self.detail(command))
+                .map(|command| Self::detail(run, command, window, cx))
         });
         let owner = cx.entity();
         div()
@@ -424,15 +492,10 @@ impl Render for CommandHistoryView {
                     cx.stop_propagation();
                 }),
             )
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_end()
-                    .child(integration),
-            )
+            .when(!self.integration_enabled, |panel| {
+                panel.child(ui::dock_toolbar()
+                    .justify_end().child(self.enable_integration_button(cx)))
+            })
             .child(ui::scrollable(list, Some(self.scroll.clone())))
             .children(detail)
             .child(canvas(move |bounds, _, cx| {
@@ -446,7 +509,7 @@ impl Render for CommandHistoryView {
                 });
             }, |_, _, _, _| {}).absolute().inset_0())
             .children(self.render_menu(window, cx))
-            .when(self.selection_expired, |d| {
+            .when(self.selection == Selection::Expired, |d| {
                 d.child(div().p_3().text_color(rgb(ui::colors().muted)).child(tr(
                     i18n_key::TERMINAL_THE_SELECTED_COMMAND_IS_NO_LONGER_RETAINED_SELECT_ANOTHER_COMMAND,
                 )))
@@ -458,6 +521,114 @@ impl Render for CommandHistoryView {
 mod tests {
     use super::*;
     use rustterm::terminal::Terminal;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_shows_the_full_selection_and_copies_only_the_highlighted_output(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::interaction::WindowState;
+        use rustterm::config::{AppPaths, Settings};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(dir.path().into())).unwrap();
+        let long = "printf '%s' alpha beta gamma delta epsilon zeta eta theta iota kappa";
+        let output = format!(
+            "\x1b]133;P;RustTerm=bash\x07\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07/srv/build\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07{long}\r\n\x1b]133;C\x07alpha beta\r\n\x1b]133;D;0\x07"
+        );
+        let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), &output);
+        let records = session.command_history();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].command, long);
+        let (history, cx) = app.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| {
+                TerminalView::new(
+                    1,
+                    "Build".into(),
+                    Ok(session),
+                    &Settings::default(),
+                    WindowState::new(window, &paths),
+                    window,
+                    cx,
+                )
+            });
+            CommandHistoryView::new(terminal, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(275.), px(390.)));
+        history.update_in(cx, |view, _, cx| {
+            // Replay the panel's previous frame before the second command completed.
+            view.records = records[..1].to_vec().into();
+            assert_eq!(view.selected_id(), Some(records[0].id));
+            view.sync(cx);
+            assert_eq!(
+                view.selected_id(),
+                Some(records[1].id),
+                "follow the latest completion"
+            );
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            history.read(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        let preview = cx
+            .debug_bounds("command-output-preview")
+            .expect("read-only command output");
+        let title = cx
+            .debug_bounds("command-output-title")
+            .expect("compact command title above the output");
+        assert!(title.bottom() <= preview.top());
+        cx.simulate_click(preview.center(), Default::default());
+        cx.simulate_keystrokes(
+            "ctrl-home shift-right shift-right shift-right shift-right shift-right ctrl-c",
+        );
+        cx.run_until_parked();
+        let copied = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+        };
+        assert_eq!(copied(cx).as_deref(), Some("alpha"));
+        cx.simulate_keystrokes("backspace ctrl-v ctrl-a ctrl-c");
+        cx.run_until_parked();
+        assert_eq!(copied(cx).as_deref(), records[1].output.as_deref());
+        let expanded = cx.debug_bounds("history-command-selected").unwrap();
+        cx.update(|window, cx| history.read(cx).focus(window, cx));
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("history-command-selected")
+                .unwrap()
+                .size
+                .height
+                < expanded.size.height
+        );
+        let preview = cx.debug_bounds("command-output-preview").unwrap();
+        cx.simulate_click(preview.center(), Default::default());
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        cx.run_until_parked();
+        assert_eq!(copied(cx).as_deref(), records[0].output.as_deref());
+        history.update_in(cx, |view, window, cx| {
+            let row = view.scroll.bounds_for_item(0).unwrap();
+            let mut next = records.to_vec();
+            let mut newest = records[1].clone();
+            newest.id += 1;
+            next.push(newest);
+            let previous_offset = view.scroll.offset();
+            view.update_records(view.run, next.clone().into());
+            assert_eq!(view.selected_id(), Some(records[0].id));
+            assert_eq!(view.scroll.offset().y, previous_offset.y - row.size.height);
+            // Evict only the command being read. Do not silently switch output.
+            view.update_records(view.run, next[1..].to_vec().into());
+            assert!(view.selected_id().is_none());
+            assert!(view.selection == Selection::Expired);
+            view.sync(cx);
+            view.focus(window, cx);
+        });
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        history.read_with(cx, |view, _| {
+            assert!(view.selection == Selection::Latest);
+            assert_eq!(view.selected_id(), Some(records[1].id));
+        });
+    }
 
     #[test]
     fn copying_command_output_distinguishes_empty_from_whitespace() {

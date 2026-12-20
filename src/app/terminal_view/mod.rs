@@ -46,7 +46,6 @@ enum TerminalKind {
     Local,
     Ssh,
     Telnet,
-    Container,
 }
 
 pub struct TerminalView {
@@ -170,18 +169,6 @@ impl TerminalView {
         }
     }
 
-    pub fn is_container(&self) -> bool {
-        self.kind == TerminalKind::Container
-    }
-
-    pub fn set_container(&mut self, name: String, host: &Self) {
-        self.kind = TerminalKind::Container;
-        self.display_name = name.clone();
-        self.shell = name;
-        self.target.clone_from(&host.target);
-        self.local_shell = None;
-    }
-
     pub fn set_active_tool(&mut self, tool: Option<SessionTool>, cx: &mut Context<Self>) {
         if self.active_tool != tool {
             self.active_tool = tool;
@@ -234,14 +221,6 @@ impl TerminalView {
         format!("{}\n\n{detail}", self.operation_target())
     }
 
-    pub fn monitor_session(&self) -> Option<&Session> {
-        if !matches!(self.kind, TerminalKind::Ssh | TerminalKind::Container)
-            || self.viewed_run + 1 != self.runs.len()
-        {
-            return None;
-        }
-        self.runs.last()
-    }
     pub fn resource_session(&self) -> Option<&Session> {
         (self.kind == TerminalKind::Ssh && self.viewed_run + 1 == self.runs.len())
             .then(|| self.runs.last())

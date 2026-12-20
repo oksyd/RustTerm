@@ -1,4 +1,7 @@
 //! A real in-process SSH server exercises trust, authentication and terminal I/O.
+#[path = "ssh/docker.rs"]
+mod docker;
+
 use russh::{
     Channel, ChannelId, Pty,
     keys::{Algorithm, PrivateKey, PublicKey, ssh_key::LineEnding},
@@ -40,6 +43,7 @@ struct Handler {
     exec_commands: Arc<Mutex<Vec<String>>>,
     exec_reply: Arc<Mutex<ExecReply>>,
     port_snapshot: Arc<Mutex<Option<String>>>,
+    docker: docker::Engine,
     bridged: std::collections::HashSet<ChannelId>,
     remote_listeners: Arc<Mutex<std::collections::BTreeMap<u32, tokio::task::JoinHandle<()>>>>,
     backpressure: Option<Arc<Backpressure>>,
@@ -225,7 +229,11 @@ impl server::Handler for Handler {
                 return Ok(());
             }
         } else if String::from_utf8_lossy(command).contains("system dial-stdio") {
-            session.channel_failure(channel)?;
+            if self.docker.open(channel) {
+                session.channel_success(channel)?;
+            } else {
+                session.channel_failure(channel)?;
+            }
             return Ok(());
         }
         match *self.exec_reply.lock().unwrap() {
@@ -257,7 +265,7 @@ impl server::Handler for Handler {
         data: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if self.bridged.contains(&channel) {
+        if self.bridged.contains(&channel) || self.docker.receive(channel, data, session) {
             return Ok(());
         }
         let received = {
@@ -323,6 +331,7 @@ impl Fixture {
             exec_commands: Arc::new(Mutex::new(Vec::new())),
             exec_reply: Arc::new(Mutex::new(ExecReply::Accept)),
             port_snapshot: Arc::new(Mutex::new(None)),
+            docker: Default::default(),
             bridged: std::collections::HashSet::new(),
             remote_listeners: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             backpressure,

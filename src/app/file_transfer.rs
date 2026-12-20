@@ -307,7 +307,7 @@ pub struct FileTransferView {
     path_controls: FocusHandle,
     history: navigation::DirectoryHistory,
     search: listing::FileSearch,
-    sort: listing::FileSort,
+    sort: ui::file_sort::FileSort,
     wide: bool,
     entries: Vec<SftpEntry>,
     selected: BTreeSet<usize>,
@@ -334,6 +334,7 @@ pub struct FileTransferView {
     scroll: UniformListScrollHandle,
     transfer_scroll: UniformListScrollHandle,
     transfer_page: TransferPage,
+    transfers_collapsed: bool,
     revealed_transfer: Option<Highlight>,
     apply_conflict: Option<SftpConflict>,
     preview: Option<preview::TextPreview>,
@@ -403,6 +404,7 @@ impl FileTransferView {
             scroll: UniformListScrollHandle::default(),
             transfer_scroll: UniformListScrollHandle::default(),
             transfer_page: TransferPage::Queue,
+            transfers_collapsed: false,
             revealed_transfer: None,
             apply_conflict: None,
             preview: None,
@@ -1295,7 +1297,7 @@ impl FileTransferView {
             window.prevent_default();
             return;
         }
-        if self.preview.is_some() {
+        if self.preview.is_some() && self.editor.is_none() {
             if key == "escape" {
                 self.close_preview(window, cx);
             }
@@ -1309,6 +1311,7 @@ impl FileTransferView {
         }
         if key == "escape" {
             if searching {
+                self.restore_search_origin();
                 self.clear_file_search(cx);
                 cx.notify();
             } else if self.editor.is_some() {
@@ -1447,7 +1450,7 @@ impl FileTransferView {
         window.prevent_default();
     }
 
-    fn unavailable_reason(&self, needs_directory: bool) -> Option<&'static str> {
+    fn editor_unavailable_reason(&self) -> Option<&'static str> {
         if self.closed || !self.client.is_connected() {
             Some(i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED)
         } else if self.prompt_pending || self.prompts.is_busy() || self.prompts.is_blocked() {
@@ -1456,6 +1459,14 @@ impl FileTransferView {
             Some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_FILE_OPERATION_TO_FINISH)
         } else if self.editor.is_some() {
             Some(i18n_key::SFTP_FINISH_EDITING_BEFORE_CHANGING_FOLDERS)
+        } else {
+            None
+        }
+    }
+
+    fn unavailable_reason(&self, needs_directory: bool) -> Option<&'static str> {
+        if let Some(reason) = self.editor_unavailable_reason() {
+            Some(reason)
         } else if self.preview.is_some() {
             Some(i18n_key::SFTP_CLOSE_PREVIEW_BEFORE_BROWSING)
         } else if needs_directory && self.loading {
@@ -1470,10 +1481,10 @@ impl FileTransferView {
 
 impl Focusable for FileTransferView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        let input = if let Some(preview) = &self.preview {
-            &preview.input
-        } else if let Some(editor) = &self.editor {
+        let input = if let Some(editor) = &self.editor {
             &editor.input
+        } else if let Some(preview) = &self.preview {
+            &preview.input
         } else {
             &self.search.query
         };
@@ -1487,28 +1498,21 @@ impl Drop for FileTransferView {
     }
 }
 
-impl Render for FileTransferView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rendering = ui::RenderPolicy::for_window(window, cx);
-        if self.drop_target.is_some() && (!cx.has_active_drag() || !self.accepts_drop(cx)) {
-            self.end_drag(cx);
-        }
-        if self.menu.is_some_and(|menu| !menu.is_current(self)) {
-            self.menu = None;
-            if self.actions_focus.contains_focused(window, cx) {
-                self.focus(window, cx);
-            }
-        }
-        self.navigate_pending(cx);
+impl FileTransferView {
+    fn directory_location(
+        &self,
+        window: &Window,
+        rendering: ui::RenderPolicy,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let navigation_unavailable = self.unavailable_reason(false);
-        let selected = self.selected.len();
         let active_search = ui::speed_search::active(&self.search.query, window, cx);
         let match_number = self
             .cursor
             .and_then(|i| self.search.matches.binary_search(&i).ok())
             .map_or(0, |i| i + 1);
         let editing_path = self.editing_path(cx);
-        let location = div()
+        div()
             .relative()
             .flex_1()
             .min_w_0()
@@ -1580,7 +1584,126 @@ impl Render for FileTransferView {
                 match_number,
                 self.search.matches.len(),
                 4.,
-            ));
+            ))
+    }
+
+    fn render_directory(
+        &self,
+        panel: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let header = self
+            .drop_header(cx)
+            .unwrap_or_else(|| self.listing_header(cx));
+        let listing = if self.entries.is_empty() {
+            ui::empty_state(
+                Icon::Folder,
+                if self.loading {
+                    tr(i18n_key::TERMINAL_LOADING_FILES)
+                } else if !self.directory_ready {
+                    tr(i18n_key::TERMINAL_COULD_NOT_READ_THIS_DIRECTORY_CHANGE_THE_PATH_AND_TRY)
+                } else {
+                    tr(i18n_key::TERMINAL_THIS_DIRECTORY_IS_EMPTY)
+                },
+            )
+            .id("sftp-empty-directory")
+            .track_scroll(&self.scroll.0.borrow().base_handle)
+            .flex_1()
+        } else {
+            div()
+                .id("sftp-directory-entries")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .pr(px(ui::SCROLLBAR_WIDTH))
+                .child(
+                    uniform_list(
+                        "remote-files",
+                        self.entries.len(),
+                        cx.processor(
+                            |this, range: std::ops::Range<usize>, _, cx| -> Vec<AnyElement> {
+                                range.map(|index| this.render_row(index, cx)).collect()
+                            },
+                        ),
+                    )
+                    .map(ui::preserve_scroll_axes)
+                    .track_scroll(self.scroll.clone())
+                    .w_full()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0(),
+                )
+                .child(ui::scrollbars(
+                    "sftp-files-scrollbar",
+                    None,
+                    Some(self.scroll.0.borrow().base_handle.clone()),
+                ))
+        };
+        let generation = self.generation;
+        let listing = self.drop_zone(listing, cx);
+        panel.child(header).child(listing.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.open_listing_menu(None, generation, event.position, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }),
+        ))
+    }
+
+    fn directory_footer(&self) -> impl IntoElement + use<> {
+        let modified = (self.selected.len() == 1 && !self.loading && !self.mutating)
+            .then(|| self.entries.get(*self.selected.first()?)?.modified)
+            .flatten();
+        ui::dock_footer()
+            .id("file-status")
+            .tooltip(|_, cx| {
+                cx.new(|_| {
+                    ui::Tooltip(
+                        tr(i18n_key::SFTP_DOUBLE_CLICK_TO_OPEN_F4_TO_PREVIEW_CTRL_SHIFT_TO).into(),
+                    )
+                })
+                .into()
+            })
+            .child(div().flex_1().min_w_0().truncate().child(if self.mutating {
+                tr(i18n_key::TERMINAL_PROCESSING_FILE_OPERATION).into()
+            } else if self.loading && !self.entries.is_empty() {
+                tr(i18n_key::TERMINAL_LOADING_FILES).into()
+            } else {
+                rustterm::trf!(
+                    i18n_key::SFTP_SELECTED_ITEM_COUNT,
+                    count = self.entries.len(),
+                    selected = self.selected.len()
+                )
+            }))
+            .when_some(modified, |bar, seconds| {
+                bar.child(div().flex_shrink_0().child(format!(
+                    "{} {}",
+                    tr(i18n_key::SFTP_MODIFIED),
+                    ui::file_sort::modified_time(Some(seconds), false)
+                )))
+            })
+    }
+}
+
+impl Render for FileTransferView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rendering = ui::RenderPolicy::for_window(window, cx);
+        if self.drop_target.is_some() && (!cx.has_active_drag() || !self.accepts_drop(cx)) {
+            self.end_drag(cx);
+        }
+        if self.menu.is_some_and(|menu| !menu.is_current(self)) {
+            self.menu = None;
+            if self.actions_focus.contains_focused(window, cx) {
+                self.focus(window, cx);
+            }
+        }
+        self.navigate_pending(cx);
+        let location = match &self.preview {
+            Some(preview) => preview.header(cx),
+            None => self.directory_location(window, rendering, cx),
+        };
         let path_bar = ui::dock_toolbar()
             .child(location)
             .child(self.follow_button(cx))
@@ -1604,9 +1727,6 @@ impl Render for FileTransferView {
                     cx.notify();
                 })),
             );
-        let header = self
-            .drop_header(cx)
-            .unwrap_or_else(|| self.listing_header(cx));
         let mut panel = div()
             .id("sftp-files")
             .child(ui::popup::measure_button(cx, |this, bounds| {
@@ -1658,13 +1778,6 @@ impl Render for FileTransferView {
                 }),
             )
             .child(path_bar);
-        if self.preview.is_some() {
-            return panel
-                .child(self.render_preview(cx))
-                .when_some(self.menu, |p, menu| {
-                    p.child(self.render_file_actions(menu, rendering, cx))
-                });
-        }
         if let Some(editor) = &self.editor {
             panel = panel.child(
                 div()
@@ -1702,61 +1815,10 @@ impl Render for FileTransferView {
                     ),
             );
         }
-        let listing = if self.entries.is_empty() {
-            ui::empty_state(
-                Icon::Folder,
-                if self.loading {
-                    tr(i18n_key::TERMINAL_LOADING_FILES)
-                } else if !self.directory_ready {
-                    tr(i18n_key::TERMINAL_COULD_NOT_READ_THIS_DIRECTORY_CHANGE_THE_PATH_AND_TRY)
-                } else {
-                    tr(i18n_key::TERMINAL_THIS_DIRECTORY_IS_EMPTY)
-                },
-            )
-            .id("sftp-empty-directory")
-            .track_scroll(&self.scroll.0.borrow().base_handle)
-            .flex_1()
-        } else {
-            div()
-                .id("sftp-directory-entries")
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .pr(px(ui::SCROLLBAR_WIDTH))
-                .child(
-                    uniform_list(
-                        "remote-files",
-                        self.entries.len(),
-                        cx.processor(
-                            |this, range: std::ops::Range<usize>, _, cx| -> Vec<AnyElement> {
-                                range.map(|index| this.render_row(index, cx)).collect()
-                            },
-                        ),
-                    )
-                    .map(ui::preserve_scroll_axes)
-                    .track_scroll(self.scroll.clone())
-                    .w_full()
-                    .h_full()
-                    .min_w_0()
-                    .min_h_0(),
-                )
-                .child(ui::scrollbars(
-                    "sftp-files-scrollbar",
-                    None,
-                    Some(self.scroll.0.borrow().base_handle.clone()),
-                ))
+        panel = match &self.preview {
+            Some(preview) => preview.render(panel),
+            None => self.render_directory(panel, cx),
         };
-        let generation = self.generation;
-        let listing = self.drop_zone(listing, cx);
-        panel = panel.child(header).child(listing.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                this.open_listing_menu(None, generation, event.position, window, cx);
-                window.prevent_default();
-                cx.stop_propagation();
-            }),
-        ));
         if !self.queue.rows.is_empty() {
             panel = panel.child(self.render_transfers(cx));
         }
@@ -1781,30 +1843,7 @@ impl Render for FileTransferView {
             );
         }
         panel
-            .child(
-                ui::dock_footer()
-                    .id("file-status")
-                    .tooltip(|_, cx| {
-                        cx.new(|_| {
-                            ui::Tooltip(
-                                tr(i18n_key::SFTP_DOUBLE_CLICK_TO_OPEN_F4_TO_PREVIEW_CTRL_SHIFT_TO)
-                                    .into(),
-                            )
-                        })
-                        .into()
-                    })
-                    .child(div().flex_1().min_w_0().truncate().child(if self.mutating {
-                        tr(i18n_key::TERMINAL_PROCESSING_FILE_OPERATION).into()
-                    } else if self.loading && !self.entries.is_empty() {
-                        tr(i18n_key::TERMINAL_LOADING_FILES).into()
-                    } else {
-                        rustterm::trf!(
-                            i18n_key::SFTP_SELECTED_ITEM_COUNT,
-                            count = self.entries.len(),
-                            selected = selected
-                        )
-                    })),
-            )
+            .when(self.preview.is_none(), |d| d.child(self.directory_footer()))
             .when_some(self.menu, |p, menu| {
                 p.child(self.render_file_actions(menu, rendering, cx))
             })

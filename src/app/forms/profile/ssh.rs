@@ -10,6 +10,8 @@ use rustterm::{
 };
 use std::path::PathBuf;
 
+mod import;
+
 pub(super) const SSH_ADVANCED: &[&str] = &[
     i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED,
     i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
@@ -26,11 +28,34 @@ pub(super) enum SshAuthentication {
     KeyboardInteractive,
 }
 
+impl From<&AuthMethod> for SshAuthentication {
+    fn from(auth: &AuthMethod) -> Self {
+        match auth {
+            AuthMethod::Password { .. } => Self::Password,
+            AuthMethod::PrivateKey { .. }
+            | AuthMethod::ManagedKey { .. }
+            | AuthMethod::UnboundPrivateKey => Self::PrivateKey,
+            AuthMethod::Agent { .. } => Self::Agent,
+            AuthMethod::KeyboardInteractive => Self::KeyboardInteractive,
+        }
+    }
+}
+
+impl SshAuthentication {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Password => i18n_key::WORKSPACE_PASSWORD,
+            Self::PrivateKey => i18n_key::COMMON_PRIVATE_KEY,
+            Self::Agent => i18n_key::CONNECTIONS_SSH_AGENT,
+            Self::KeyboardInteractive => i18n_key::CONNECTIONS_INTERACTIVE_MFA,
+        }
+    }
+}
+
 pub(super) fn initial_fields(
     profile: Option<&Profile>,
     values: &mut Vec<(&'static str, String)>,
 ) -> SshAuthentication {
-    let mut ssh_auth = SshAuthentication::Password;
     let settings = profile
         .as_ref()
         .and_then(|p| match &p.connection {
@@ -46,22 +71,7 @@ pub(super) fn initial_fields(
         _ => String::new(),
     };
     let key_path = match &settings.auth {
-        AuthMethod::PrivateKey { path, .. } => {
-            ssh_auth = SshAuthentication::PrivateKey;
-            path.display().to_string()
-        }
-        AuthMethod::ManagedKey { .. } | AuthMethod::UnboundPrivateKey => {
-            ssh_auth = SshAuthentication::PrivateKey;
-            String::new()
-        }
-        AuthMethod::Agent { .. } => {
-            ssh_auth = SshAuthentication::Agent;
-            String::new()
-        }
-        AuthMethod::KeyboardInteractive => {
-            ssh_auth = SshAuthentication::KeyboardInteractive;
-            String::new()
-        }
+        AuthMethod::PrivateKey { path, .. } => path.display().to_string(),
         _ => String::new(),
     };
     values.extend([
@@ -95,10 +105,38 @@ pub(super) fn initial_fields(
             settings.keepalive_max.to_string(),
         ),
     ]);
-    ssh_auth
+    SshAuthentication::from(&settings.auth)
 }
 
 impl ProfileForm {
+    pub(in crate::app) fn pending_forward_hint(&self) -> Option<&'static str> {
+        self.forward_editor
+            .as_ref()
+            .map(|_| i18n_key::PORTS_FINISH_EDIT)
+    }
+
+    pub(super) fn reveal_pending_forward(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = &self.forward_editor else {
+            return false;
+        };
+        self.advanced = true;
+        let editor = editor.read(cx);
+        if !editor
+            .inputs()
+            .iter()
+            .any(|input| input.read(cx).focus_handle().is_focused(window))
+        {
+            self.page_scroll[1].scroll_to_bottom();
+            editor.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn edit_forward(
         &mut self,
         rule: Option<rustterm::config::PortForward>,
@@ -156,6 +194,7 @@ impl ProfileForm {
     }
 
     fn forward_rules(&self, enhancements_allowed: bool, cx: &mut Context<Self>) -> AnyElement {
+        let finish_edit = self.pending_forward_hint();
         let mut body = div()
             .flex()
             .flex_col()
@@ -185,7 +224,6 @@ impl ProfileForm {
                 }),
             );
         for (index, rule) in self.forwards.iter().enumerate() {
-            let edit = rule.clone();
             let id = rule.id;
             let label = if rule.name.is_empty() {
                 rule.description()
@@ -208,31 +246,51 @@ impl ProfileForm {
                             .child(label),
                     )
                     .child(
-                        ui::icon_button(("ssh-edit-port", index), Icon::Edit, i18n_key::PORTS_EDIT)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        ui::icon_button_with_reason(
+                            ("ssh-edit-port", index),
+                            Icon::Edit,
+                            i18n_key::PORTS_EDIT,
+                            finish_edit,
+                        )
+                        .debug_selector(move || format!("ssh-edit-port-{index}"))
+                        .when(finish_edit.is_none(), |button| {
+                            let edit = rule.clone();
+                            button.on_click(cx.listener(move |this, _, window, cx| {
                                 this.edit_forward(Some(edit.clone()), window, cx)
-                            })),
+                            }))
+                        }),
                     )
                     .child(
-                        ui::icon_button(
+                        ui::icon_button_with_reason(
                             ("ssh-remove-port", index),
                             Icon::Trash,
                             i18n_key::PORTS_REMOVE,
+                            finish_edit,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.forwards.retain(|rule| rule.id != id);
-                            cx.notify();
-                        })),
+                        .debug_selector(move || format!("ssh-remove-port-{index}"))
+                        .when(finish_edit.is_none(), |button| {
+                            button.on_click(cx.listener(move |this, _, _, cx| {
+                                this.forwards.retain(|rule| rule.id != id);
+                                cx.notify();
+                            }))
+                        }),
                     ),
             );
         }
         body = body.child(
             div().flex().child(
-                ui::text_button("ssh-add-port", i18n_key::PORTS_ADD, ButtonStyle::Neutral)
-                    .debug_selector(|| "ssh-add-port".into())
-                    .on_click(
+                ui::text_button_with_reason(
+                    "ssh-add-port",
+                    i18n_key::PORTS_ADD,
+                    ButtonStyle::Neutral,
+                    finish_edit,
+                )
+                .debug_selector(|| "ssh-add-port".into())
+                .when(finish_edit.is_none(), |button| {
+                    button.on_click(
                         cx.listener(|this, _, window, cx| this.edit_forward(None, window, cx)),
-                    ),
+                    )
+                }),
             ),
         );
         if let Some(editor) = &self.forward_editor {
@@ -254,10 +312,6 @@ impl ProfileForm {
         current_profiles: &[Profile],
         cx: &App,
     ) -> anyhow::Result<SshConfig> {
-        anyhow::ensure!(
-            self.forward_editor.is_none(),
-            tr(i18n_key::PORTS_FINISH_EDIT)
-        );
         let get = |key| self.fields.get(key, cx);
         let mut config = SshConfig {
             vpn: self.vpn_config(current_profiles, cx),
@@ -418,10 +472,10 @@ impl ProfileForm {
                 .get(i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED, cx),
             &self.fields.get(i18n_key::WORKSPACE_USERNAME, cx),
         )?;
-        let source = self.imported_ssh.as_ref().or_else(|| {
+        let source = self.imported_jumps.as_deref().or_else(|| {
             self.original.as_ref().and_then(|p| {
                 if let Connection::Ssh(ssh) = &p.connection {
-                    Some(ssh)
+                    Some(ssh.jump_hosts.as_slice())
                 } else {
                     None
                 }
@@ -432,7 +486,7 @@ impl ProfileForm {
             .map(|hop| {
                 source
                     .and_then(|s| {
-                        s.jump_hosts.iter().find(|old| {
+                        s.iter().find(|old| {
                             old.host == hop.host
                                 && old.port == hop.port
                                 && old.username == hop.username
@@ -442,105 +496,6 @@ impl ProfileForm {
                     .unwrap_or(hop)
             })
             .collect())
-    }
-
-    fn import_ssh(&mut self, cx: &mut Context<Self>) {
-        if self.native_pending || self.prompts.is_blocked() {
-            return;
-        }
-        let alias = self.fields.get(i18n_key::WORKSPACE_HOST, cx);
-        let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        else {
-            self.ssh_import_error =
-                Some(Message::new(i18n_key::CONNECTIONS_HOME_IS_NOT_CONFIGURED));
-            cx.notify();
-            return;
-        };
-        self.native_pending = true;
-        self.ssh_import_error = None;
-        let task = cx.background_executor().spawn(async move {
-            rustterm::config::ssh::import_openssh(&PathBuf::from(home).join(".ssh/config"), &alias)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.native_pending = false;
-                if this.prompts.is_blocked() {
-                    return;
-                }
-                match result {
-                    Ok(config) => {
-                        let (auth, key, agent) = match &config.auth {
-                            AuthMethod::Password { .. } => {
-                                (SshAuthentication::Password, String::new(), String::new())
-                            }
-                            AuthMethod::PrivateKey { path, .. } => (
-                                SshAuthentication::PrivateKey,
-                                path.display().to_string(),
-                                String::new(),
-                            ),
-                            AuthMethod::ManagedKey { .. } | AuthMethod::UnboundPrivateKey => {
-                                (SshAuthentication::PrivateKey, String::new(), String::new())
-                            }
-                            AuthMethod::Agent { socket } => (
-                                SshAuthentication::Agent,
-                                String::new(),
-                                socket
-                                    .as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_default(),
-                            ),
-                            AuthMethod::KeyboardInteractive => (
-                                SshAuthentication::KeyboardInteractive,
-                                String::new(),
-                                String::new(),
-                            ),
-                        };
-                        this.credentials.reset(cx);
-                        this.managed.id = None;
-                        this.ssh_auth = auth;
-                        for (label, value) in [
-                            (i18n_key::WORKSPACE_HOST, config.host.clone()),
-                            (i18n_key::WORKSPACE_PORT, config.port.to_string()),
-                            (i18n_key::WORKSPACE_USERNAME, config.username.clone()),
-                            (i18n_key::CONNECTIONS_PRIVATE_KEY_PATH, key),
-                            (i18n_key::CONNECTIONS_SSH_AGENT_SOCKET_OPTIONAL, agent),
-                            (
-                                i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
-                                config.timeout_secs.to_string(),
-                            ),
-                            (
-                                i18n_key::WORKSPACE_KEEPALIVE_INTERVAL_SECONDS_0_DISABLES,
-                                config.keepalive_secs.to_string(),
-                            ),
-                            (
-                                i18n_key::WORKSPACE_KEEPALIVE_FAILURE_LIMIT,
-                                config.keepalive_max.to_string(),
-                            ),
-                            (
-                                i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED,
-                                config
-                                    .jump_hosts
-                                    .iter()
-                                    .map(|h| h.address())
-                                    .collect::<Vec<_>>()
-                                    .join(", "),
-                            ),
-                        ] {
-                            this.fields
-                                .field(label)
-                                .update(cx, |input, cx| input.set_value(value, cx));
-                        }
-                        this.forwards = config.forwards.clone();
-                        this.auto_forward = config.auto_forward.clone();
-                        this.imported_ssh = Some(config);
-                    }
-                    Err(error) => this.ssh_import_error = Some(Message::from_error(error)),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub(super) fn ssh_body(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -553,7 +508,7 @@ impl ProfileForm {
                         ButtonStyle::Neutral,
                     )
                     .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| this.import_ssh(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.import_ssh(window, cx))),
                 ),
             )
             .when_some(self.ssh_import_error.clone(), |body, error| {
@@ -569,16 +524,14 @@ impl ProfileForm {
                 i18n_key::COMMON_AUTHENTICATION,
                 div().flex().flex_wrap().gap_1().children(
                     [
-                        (SshAuthentication::Password, i18n_key::WORKSPACE_PASSWORD),
-                        (SshAuthentication::PrivateKey, i18n_key::COMMON_PRIVATE_KEY),
-                        (SshAuthentication::Agent, i18n_key::CONNECTIONS_SSH_AGENT),
-                        (
-                            SshAuthentication::KeyboardInteractive,
-                            i18n_key::CONNECTIONS_INTERACTIVE_MFA,
-                        ),
+                        SshAuthentication::Password,
+                        SshAuthentication::PrivateKey,
+                        SshAuthentication::Agent,
+                        SshAuthentication::KeyboardInteractive,
                     ]
                     .into_iter()
-                    .map(|(auth, label)| {
+                    .map(|auth| {
+                        let label = auth.label();
                         ui::choice_button(label, label, self.ssh_auth == auth, true)
                             .focus(|style| style.border_color(rgb(ui::colors().accent)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -730,6 +683,97 @@ fn preserve_credential_reference(current: &mut SshConfig, previous: &SshConfig) 
 mod tests {
     use super::{preserve_credential_reference, preserve_current_credential_reference};
     use rustterm::config::{AuthMethod, Connection, CredentialRef, Profile, SshConfig, Uuid};
+
+    #[gpui::test]
+    fn pending_forward_keeps_the_saved_credential_until_identity_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::forms::{ProfileForm, ProfileKind};
+        let profile = Profile::ssh(
+            "Server",
+            SshConfig {
+                host: "host.example".into(),
+                username: "user".into(),
+                auth: AuthMethod::Password {
+                    credential: Some(CredentialRef(Uuid::new_v4())),
+                },
+                ..Default::default()
+            },
+        );
+        let (form, cx) = app.add_window_view(|_, cx| {
+            ProfileForm::new(
+                Some(profile),
+                ProfileKind::Ssh,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        form.update_in(cx, |form, window, cx| {
+            assert!(!form.credential_input_visible(cx));
+            form.select_page(true, window, cx);
+            form.edit_forward(None, window, cx);
+            form.select_page(false, window, cx);
+            assert!(
+                !form.credential_input_visible(cx),
+                "unapplied rule hid the saved credential"
+            );
+            form.fields
+                .field(super::i18n_key::WORKSPACE_HOST)
+                .update(cx, |input, cx| input.set_value("other.example", cx));
+            assert!(form.credential_input_visible(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn ssh_editor_draft_keeps_the_unapplied_forward(app: &mut gpui::TestAppContext) {
+        use crate::app::forms::{ProfileForm, ProfileKind};
+        use crate::app::port_editor::EditorEvent;
+        use gpui::{px, size};
+
+        let (form, cx) = app.add_window_view(|window, cx| {
+            window.activate_window();
+            let mut form = ProfileForm::new(
+                None,
+                ProfileKind::Ssh,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            );
+            form.forwards = rustterm::config::ssh::parse_forwards("D 1080").unwrap();
+            form.select_page(true, window, cx);
+            form
+        });
+        cx.simulate_resize(size(px(1040.), px(1400.)));
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let position = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(position, Default::default());
+            cx.run_until_parked();
+        };
+        click(cx, "ssh-add-port");
+        cx.simulate_input("Preview");
+        for selector in ["ssh-add-port", "ssh-edit-port-0", "ssh-remove-port-0"] {
+            click(cx, selector);
+            form.read_with(cx, |form, cx| {
+                let editor = form.forward_editor.as_ref().unwrap().read(cx);
+                assert_eq!(editor.inputs()[0].read(cx).value(), "Preview");
+                assert_eq!(form.forwards.len(), 1);
+            });
+        }
+        cx.update(|_, cx| {
+            let editor = form.read(cx).forward_editor.clone().unwrap();
+            editor.update(cx, |_, cx| cx.emit(EditorEvent::Cancel));
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| assert!(form.pending_forward_hint().is_none()));
+        click(cx, "ssh-remove-port-0");
+        form.read_with(cx, |form, _| assert!(form.forwards.is_empty()));
+    }
 
     #[gpui::test]
     fn production_protection_preserves_auto_discovery_and_allows_manual_rules(

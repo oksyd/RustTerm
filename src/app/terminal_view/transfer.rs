@@ -127,7 +127,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_running() || self.chrome_blocked(cx) {
+        if !self.is_running() || self.viewing_archive() || self.chrome_blocked(cx) {
             return;
         }
         self.append_transfer_warnings(&mut warnings);

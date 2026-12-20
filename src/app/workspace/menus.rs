@@ -114,6 +114,7 @@ pub(super) enum MenuAction {
 #[derive(Clone)]
 struct MenuItem {
     label: std::borrow::Cow<'static, str>,
+    details: Vec<String>,
     shortcut: &'static str,
     action: MenuAction,
 }
@@ -135,9 +136,18 @@ impl MenuItem {
             MenuAction::QuickOpen => config.shortcuts.label(ShortcutAction::QuickOpen),
             MenuAction::Sidebar => config.shortcuts.label(ShortcutAction::Sidebar),
             MenuAction::Search => config.shortcuts.label(ShortcutAction::Search),
-            MenuAction::Disconnect if matches!(pane, Some(Pane::Terminal(view)) if !view.read(cx).is_running()) => {
-                "Ctrl+Shift+R"
+            MenuAction::Disconnect => match pane {
+                Some(Pane::Terminal(view)) => view.read(cx).connection_menu_item().shortcut,
+                _ => self.shortcut,
+            },
+            MenuAction::Files => {
+                rustterm::config::ShortcutChord::fixed_label(i18n_key::WORKSPACE_SFTP_FILE_MANAGER)
             }
+            MenuAction::Copy
+            | MenuAction::Paste
+            | MenuAction::NextTab
+            | MenuAction::Settings
+            | MenuAction::Lock => rustterm::config::ShortcutChord::fixed_label(&self.label),
             _ => self.shortcut,
         }
     }
@@ -145,6 +155,7 @@ impl MenuItem {
     const fn new(label: &'static str, shortcut: &'static str, action: MenuAction) -> Self {
         Self {
             label: std::borrow::Cow::Borrowed(label),
+            details: Vec::new(),
             shortcut,
             action,
         }
@@ -229,9 +240,9 @@ impl Menu {
                         MenuItem::new(i18n_key::WORKSPACE_QUICK_OPEN_CONNECTION, "", QuickOpen),
                         MenuItem::new(i18n_key::RDP_FILE_IMPORT, "", ImportRdp),
                         MenuItem::new(i18n_key::WORKSPACE_NEW_GROUP, "", NewGroup),
-                        MenuItem::new(i18n_key::COMMON_SETTINGS_DIALOG, "Ctrl+,", Settings),
+                        MenuItem::new(i18n_key::COMMON_SETTINGS_DIALOG, "", Settings),
                         MenuItem::new(i18n_key::WORKSPACE_COMMAND_PALETTE, "", Palette),
-                        MenuItem::new(i18n_key::SETTINGS_LOCK_RUSTTERM, "Ctrl+Shift+L", Lock),
+                        MenuItem::new(i18n_key::SETTINGS_LOCK_RUSTTERM, "", Lock),
                         MenuItem::new(i18n_key::WORKSPACE_QUIT, "", Quit),
                     ]
                 }
@@ -239,8 +250,8 @@ impl Menu {
             Self::Edit => {
                 const {
                     &[
-                        MenuItem::new(i18n_key::WORKSPACE_COPY_SELECTION, "Ctrl+Shift+C", Copy),
-                        MenuItem::new(i18n_key::COMMON_PASTE, "Ctrl+Shift+V", Paste),
+                        MenuItem::new(i18n_key::WORKSPACE_COPY_SELECTION, "", Copy),
+                        MenuItem::new(i18n_key::COMMON_PASTE, "", Paste),
                         MenuItem::new(i18n_key::REDIS_SEARCH_CURRENT_PANE, "", Search),
                         MenuItem::new(i18n_key::WORKSPACE_FILTER_CONNECTION_PROFILES, "", Filter),
                     ]
@@ -260,7 +271,7 @@ impl Menu {
                             PaneCommand::Split(Axis::Vertical),
                         ),
                         MenuItem::session(i18n_key::WORKSPACE_NEXT_PANE, PaneCommand::NextPane),
-                        MenuItem::new(i18n_key::WORKSPACE_NEXT_TAB, "Ctrl+Tab", NextTab),
+                        MenuItem::new(i18n_key::WORKSPACE_NEXT_TAB, "", NextTab),
                         MenuItem::new(i18n_key::WORKSPACE_SHOW_LINE_NUMBERS, "", LineNumbers),
                         MenuItem::new(
                             i18n_key::SETTINGS_SHOW_OUTPUT_TIMESTAMPS,
@@ -274,7 +285,7 @@ impl Menu {
             Self::Session => {
                 const {
                     &[
-                        MenuItem::new(i18n_key::SFTP_FILE_MANAGER_DIALOG, "Ctrl+Shift+S", Files),
+                        MenuItem::new(i18n_key::SFTP_FILE_MANAGER_DIALOG, "", Files),
                         MenuItem::new(i18n_key::CONNECTIONS_MANAGE_PORT_FORWARDS, "", Forwards),
                         MenuItem::new(
                             i18n_key::WORKSPACE_DISCONNECT_RECONNECT_CURRENT_PANE,
@@ -294,7 +305,7 @@ impl Menu {
                 const {
                     &[
                         MenuItem::new(i18n_key::UPDATES_TITLE, "", Updates),
-                        MenuItem::new(i18n_key::WORKSPACE_SHORTCUTS_AND_ABOUT_RUSTTERM, "", Help),
+                        MenuItem::new(i18n_key::WORKSPACE_ABOUT_RUSTTERM, "", Help),
                     ]
                 }
             }
@@ -404,6 +415,31 @@ impl Workspace {
             .collect()
     }
 
+    fn tab_menu_entries(&self, host: gpui::WindowId, cx: &App) -> Vec<MenuItem> {
+        let tabs = self.window_tabs(host).0;
+        let names: Vec<_> = tabs
+            .iter()
+            .map(|tab| self.workspace_tab_title(tab))
+            .collect();
+        let mut counts = std::collections::HashMap::new();
+        for name in &names {
+            *counts.entry(name).or_insert(0usize) += 1;
+        }
+        let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
+        tabs.iter()
+            .zip(&names)
+            .map(|(tab, name)| {
+                let duplicate = counts.get(name).is_some_and(|count| *count > 1);
+                MenuItem {
+                    label: name.clone().into(),
+                    details: self.tab_details(tab.focused, duplicate.then(|| &*groups), cx),
+                    shortcut: "",
+                    action: MenuAction::ActivateTab(tab.id),
+                }
+            })
+            .collect()
+    }
+
     fn menu_items(&self, menu: Menu, cx: &App) -> Vec<MenuItem> {
         match menu {
             Menu::File | Menu::Tab(_) => {
@@ -443,6 +479,7 @@ impl Workspace {
                 .recent_tabs()
                 .map(|(id, label)| MenuItem {
                     label: label.into(),
+                    details: Vec::new(),
                     shortcut: "",
                     action: MenuAction::ReopenClosedTab(id),
                 })
@@ -464,6 +501,7 @@ impl Workspace {
                 .notice_entries(host)
                 .map(|(id, pane, caption)| MenuItem {
                     label: caption.into(),
+                    details: Vec::new(),
                     shortcut: "",
                     action: MenuAction::ShowNotice { id, pane },
                 })
@@ -473,20 +511,12 @@ impl Workspace {
                 .into_iter()
                 .map(|entry| MenuItem {
                     label: entry.label.into(),
+                    details: Vec::new(),
                     shortcut: "",
                     action: MenuAction::ShowTransfers(entry.target),
                 })
                 .collect(),
-            Menu::Tabs(host) => self
-                .window_tabs(host)
-                .0
-                .iter()
-                .map(|tab| MenuItem {
-                    label: self.workspace_tab_title(tab).into(),
-                    shortcut: "",
-                    action: MenuAction::ActivateTab(tab.id),
-                })
-                .collect(),
+            Menu::Tabs(host) => self.tab_menu_entries(host, cx),
             Menu::Profile(_)
                 if menu
                     .profile(&self.config.profiles)
@@ -533,7 +563,7 @@ impl Workspace {
             fields,
         });
         if let Some(parent) = parent {
-            self.expand_library_group(parent);
+            self.expand_library_group(parent, cx);
         }
         cx.notify();
     }
@@ -688,15 +718,22 @@ impl Workspace {
             }
             self.ui_for_mut(window).menu.open = Some(menu);
             let items = self.menu_items(menu, cx);
-            let index = items
-                .iter()
-                .position(|item| self.action_enabled(item.action, window, cx))
-                .unwrap_or(0);
+            let current = match menu {
+                Menu::Tabs(host) => Some(self.window_tabs(host).1),
+                _ => None,
+            };
+            let index = current.unwrap_or_else(|| {
+                items
+                    .iter()
+                    .position(|item| self.action_enabled(item.action, window, cx))
+                    .unwrap_or(0)
+            });
+            let state = &mut self.ui_for_mut(window).menu;
             if let Some(item) = items.get(index) {
-                self.ui_for_mut(window).menu.select(index, item.action);
+                state.select(index, item.action);
             }
-            self.ui_for(window).menu.scroll.scroll_to_item(0);
-            self.ui_for(window).menu.focus.focus(window);
+            state.scroll.scroll_to_item(current.unwrap_or(0));
+            state.focus.focus(window);
         }
         cx.notify();
     }
@@ -904,10 +941,8 @@ impl Workspace {
         match action {
             FilterType(kind) => {
                 self.connection_type = kind;
-                self.library_selection = None;
-                self.sidebar_scroll.scroll_to_item(0);
+                self.connection_filter_changed(cx);
                 self.session_filter.read(cx).focus_handle().focus(window);
-                cx.notify();
             }
             ShowTransfers(id) => self.show_transfers(id, window, cx),
             ShowNotice { id, .. } => self.reveal_notice(id, window, cx),
@@ -999,7 +1034,7 @@ impl Workspace {
                 Some(Pane::Terminal(pane)) => pane.update(cx, |p, cx| match action {
                     Copy => p.copy_selection(cx),
                     Paste => p.paste(window, cx),
-                    _ => p.disconnect_or_reconnect(cx),
+                    _ => p.run_connection_action(window, cx),
                 }),
                 Some(Pane::Pve(pane)) => {
                     if matches!(action, Disconnect) {
@@ -1069,6 +1104,96 @@ impl Workspace {
 mod tests {
     use super::*;
     use rustterm::config::LocalConfig;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn same_name_tabs_keep_short_labels_and_show_distinct_context_in_overflow(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::workspace;
+        use gpui::px;
+        use rustterm::config::{Group, Profile};
+        let (dir, owner, cx) = workspace(app, Default::default());
+        let (_server, config, sessions) = crate::app::test_ssh::with_session_outputs(
+            dir.path(),
+            [("/srv/one", "Ready"), ("/srv/two", "Ready")],
+            |_| {},
+        );
+        cx.simulate_resize(gpui::size(px(500.), px(390.)));
+        let tabs = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let root = Group::new("Company");
+            let parent = Some(root.id);
+            ws.config.groups.push(root);
+            let mut ids = Vec::new();
+            for (session, project) in sessions.into_iter().zip(["One", "Two"]) {
+                let mut group = Group::new(project);
+                group.parent = parent;
+                let mut profile = Profile::ssh("Build", config.clone());
+                profile.group = Some(group.id);
+                ws.config.groups.push(group);
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Ok(session), slot, window, cx);
+                let tab = &ws.primary.tabs[ws.primary.active];
+                assert_eq!(ws.workspace_tab_title(tab), "Build");
+                ids.push(tab.id);
+            }
+            ids
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            let menu = ws.primary.ui.menu.open.unwrap();
+            assert!(matches!(menu, Menu::Tabs(_)));
+            let entries = ws.menu_items(menu, cx);
+            for (id, project) in tabs.iter().zip(["One", "Two"]) {
+                let item = entries
+                    .iter()
+                    .find(|item| item.action == MenuAction::ActivateTab(*id))
+                    .unwrap();
+                assert_eq!(item.label, "Build");
+                let tooltip = ws.tab_tooltip(*id, cx).unwrap();
+                for expected in [
+                    format!("Company / {project}"),
+                    format!("SSH · test@{}:{}", config.host, config.port),
+                    format!("/srv/{}", project.to_lowercase()),
+                ] {
+                    assert!(
+                        item.details.contains(&expected),
+                        "{expected} missing from {:?}",
+                        item.details
+                    );
+                    assert!(
+                        tooltip.contains(&expected),
+                        "{expected} missing from {tooltip}"
+                    );
+                }
+            }
+        });
+        owner.read_with(cx, |ws, _| {
+            let scroll = &ws.primary.ui.menu.scroll;
+            assert_eq!(
+                scroll.bounds_for_item(0).unwrap().size.height,
+                px(ui::metrics::ROW)
+            );
+            for i in 1..=2 {
+                assert!(scroll.bounds_for_item(i).unwrap().size.height > px(ui::metrics::ROW));
+            }
+        });
+    }
+
+    #[test]
+    fn about_menu_matches_the_dialog_title() {
+        let item = Menu::Help
+            .items()
+            .iter()
+            .find(|item| item.action == MenuAction::Help)
+            .unwrap();
+        assert_eq!(item.label, i18n_key::WORKSPACE_ABOUT_RUSTTERM);
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

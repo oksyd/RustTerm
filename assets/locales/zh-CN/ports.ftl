@@ -24,6 +24,7 @@ ports-name = 服务名称
 ports-save = 保存规则
 ports-edit = 编辑
 ports-remove = 删除
+ports-remove-confirm = 删除这条转发规则？
 ports-open = 打开
 ports-copy = 复制地址
 ports-qr = 二维码

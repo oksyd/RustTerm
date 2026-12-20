@@ -114,8 +114,6 @@ pub(super) struct LineTimes {
     pub observations: usize,
     parser: Parser,
     times: HashMap<usize, RowMetadata>,
-    primary: Option<LogicalLines>,
-    primary_resized: bool,
     scroll_region: Option<Range<usize>>,
 }
 
@@ -152,7 +150,7 @@ impl LineTimes {
     pub fn observe_text(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut Observation::default(), bytes);
     }
-    pub fn observe(&mut self, byte: u8, grid: &Grid<Cell>, alternate: bool) -> Observation {
+    pub fn observe(&mut self, byte: u8, grid: &Grid<Cell>) -> Observation {
         #[cfg(test)]
         {
             self.observations += 1;
@@ -206,10 +204,6 @@ impl LineTimes {
         };
         if event.repeat {
             event.previous_time = self.get(grid, grid.cursor.point.line);
-        }
-        if event.enter_alternate && !alternate {
-            self.primary = Some(self.logical_lines(grid));
-            self.primary_resized = false;
         }
         event
     }
@@ -341,10 +335,6 @@ impl LineTimes {
             .is_some_and(|metadata| metadata.linefeed)
     }
 
-    pub fn alternate_resized(&mut self) {
-        self.primary_resized = true;
-    }
-
     pub fn after_resize(
         &mut self,
         grid: &Grid<Cell>,
@@ -354,19 +344,8 @@ impl LineTimes {
         previous.map(|previous| self.restore(grid, previous))
     }
 
-    pub fn primary_restored(&mut self, grid: &Grid<Cell>) {
-        if let Some(previous) = self.primary.take()
-            && self.primary_resized
-        {
-            self.restore(grid, previous);
-        }
-        self.primary_resized = false;
-    }
-
     pub fn reset(&mut self) {
         self.times.clear();
-        self.primary = None;
-        self.primary_resized = false;
         self.scroll_region = None;
     }
 
@@ -424,7 +403,7 @@ impl LineTimes {
         LogicalLines { lines, cursor }
     }
 
-    fn restore(&mut self, grid: &Grid<Cell>, previous: LogicalLines) -> LogicalLines {
+    pub(super) fn restore(&mut self, grid: &Grid<Cell>, previous: LogicalLines) -> LogicalLines {
         let mut current = self.logical_lines(grid);
         let mut indices: HashMap<u64, Vec<usize>> = HashMap::new();
         for (index, line) in previous.lines.iter().enumerate() {

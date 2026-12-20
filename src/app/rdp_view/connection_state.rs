@@ -47,6 +47,10 @@ impl RdpView {
             )
     }
 
+    fn can_cancel_handshake(&self) -> bool {
+        self.is_connecting() && self.retry.is_none()
+    }
+
     fn connection_detail(&self) -> String {
         let detail = match self.state {
             State::Connecting => i18n_key::RDP_NEGOTIATING_A_SECURE_REMOTE_DESKTOP_CONNECTION,
@@ -230,6 +234,22 @@ impl RdpView {
                     .child(self.status_text()),
             )
             .child(self.connection_details())
+            .when(self.can_cancel_handshake(), |card| {
+                card.child(
+                    ui::text_button(
+                        ("rdp-cancel-connection", self.index),
+                        i18n_key::RDP_CANCEL_CONNECTION,
+                        ButtonStyle::Neutral,
+                    )
+                    .debug_selector(|| "rdp-cancel-connection".into())
+                    .tab_index(0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.can_cancel_handshake() {
+                            this.disconnect_or_reconnect(cx);
+                        }
+                    })),
+                )
+            })
             .when(self.retry.is_some() || !self.is_running(), |card| {
                 card.child(self.connection_actions(cx))
             });
@@ -249,6 +269,47 @@ impl RdpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn cancelling_a_desktop_handshake_keeps_the_tab_ready_to_reconnect(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _connection) = super::super::test_support::connected_desktop(app);
+        for state in [State::WaitingCertificate, State::WaitingHostKey] {
+            view.update_in(cx, |v, _, cx| {
+                v.state = state;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("rdp-connection-state").is_some());
+            assert!(cx.debug_bounds("rdp-cancel-connection").is_none());
+        }
+        view.update_in(cx, |v, _, cx| {
+            v.state = State::Connecting;
+            v.set_retry(
+                Some(DesktopRetry::Progress(RetryProgress::Connecting {
+                    attempt: 1,
+                })),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("retry-stop").is_some());
+        assert!(cx.debug_bounds("rdp-cancel-connection").is_none());
+
+        view.update_in(cx, |v, _, cx| v.set_retry(None, cx));
+        cx.run_until_parked();
+        let cancel = cx
+            .debug_bounds("rdp-cancel-connection")
+            .expect("cancel handshake");
+        cx.simulate_click(cancel.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.sender.is_none() && v.state == State::Disconnected);
+            assert!(!v.closed);
+        });
+        assert!(cx.debug_bounds("rdp-reconnect").is_some());
+    }
 
     #[gpui::test]
     fn each_diagnostic_copies_its_own_message(app: &mut gpui::TestAppContext) {

@@ -124,34 +124,77 @@ impl ShortcutChord {
         &self.label
     }
 
+    /// Canonical labels for the application menus, shortcut reference and
+    /// binding conflict checks. Shell and captured desktop keys are contextual.
+    pub const WORKSPACE: &[(&str, &str)] = &[
+        (key::WORKSPACE_NEW_LOCAL_TERMINAL, "Ctrl+Shift+T"),
+        (key::WORKSPACE_CLOSE_CURRENT_PANE, "Ctrl+Shift+W"),
+        (key::WORKSPACE_NEXT_TAB, "Ctrl+Tab"),
+        (key::SETTINGS_SHORTCUT_PREVIOUS_TAB, "Ctrl+Shift+Tab"),
+        (
+            key::WORKSPACE_DUPLICATE_CONNECTION_TO_THE_RIGHT,
+            "Ctrl+Shift+D",
+        ),
+        (key::WORKSPACE_DUPLICATE_CONNECTION_BELOW, "Ctrl+Shift+E"),
+        (key::WORKSPACE_NEXT_PANE, "Ctrl+Shift+J"),
+        (key::WORKSPACE_ZOOM_RESTORE_PANE, "Ctrl+Shift+Enter"),
+        (key::SETTINGS_SHORTCUT_EDIT_PROFILE, "F2"),
+        (key::COMMON_SETTINGS_DIALOG, "Ctrl+,"),
+        (key::SETTINGS_LOCK_RUSTTERM, "Ctrl+Shift+L"),
+    ];
+
+    pub const TERMINAL: &[(&str, &str)] = &[
+        (key::TERMINAL_RECONNECT_ENDED_SESSION, "Ctrl+Shift+R"),
+        (key::WORKSPACE_SFTP_FILE_MANAGER, "Ctrl+Shift+S"),
+        (key::WORKSPACE_COPY_SELECTION, "Ctrl+Shift+C"),
+        (key::COMMON_PASTE, "Ctrl+Shift+V"),
+        (key::COMMON_SELECT_ALL, "Ctrl+Shift+A"),
+        (key::WORKSPACE_COPY_SELECTION, "Ctrl+Insert"),
+        (key::COMMON_PASTE, "Shift+Insert"),
+        (key::TERMINAL_SCROLL_PAGE, "Shift+PageUp / Shift+PageDown"),
+        (key::TERMINAL_SCROLL_ENDS, "Shift+Home / Shift+End"),
+        (
+            key::TERMINAL_SELECT_ENCLOSED,
+            key::TERMINAL_SELECT_ENCLOSED_SHORTCUT,
+        ),
+        (key::TERMINAL_ZOOM_FONT, key::TERMINAL_ZOOM_WHEEL),
+        (key::TERMINAL_PREVIOUS_COMMAND, "Ctrl+Shift+Up"),
+        (key::TERMINAL_NEXT_COMMAND, "Ctrl+Shift+Down"),
+        (key::TERMINAL_NEXT_MATCH, "F3"),
+        (key::TERMINAL_PREVIOUS_MATCH, "Shift+F3"),
+        (key::TERMINAL_CONTEXT_MENU, "Shift+F10"),
+        (
+            key::WORKSPACE_INCREASE_DECREASE_RESET_FONT_SIZE,
+            "Ctrl++ / Ctrl+- / Ctrl+0",
+        ),
+    ];
+
+    fn fixed() -> impl Iterator<Item = (&'static str, &'static str)> {
+        Self::WORKSPACE.iter().chain(Self::TERMINAL).copied()
+    }
+
+    pub fn fixed_label(action: &str) -> &'static str {
+        Self::fixed()
+            .find_map(|(label, keys)| (label == action).then_some(keys))
+            .unwrap_or_default()
+    }
+
     pub fn reserved_action(&self) -> Option<&'static str> {
-        Some(match self.label() {
-            "Ctrl+," => key::COMMON_SETTINGS_DIALOG,
-            "Ctrl+Shift+L" => key::SETTINGS_LOCK_RUSTTERM,
-            "Ctrl+Shift+R" => key::TERMINAL_RECONNECT_ENDED_SESSION,
-            "Ctrl+Tab" | "Ctrl+Shift+Tab" => key::WORKSPACE_NEXT_TAB,
-            "Ctrl+Shift+T" => key::WORKSPACE_NEW_LOCAL_TERMINAL,
-            "Ctrl+Shift+W" => key::WORKSPACE_CLOSE_CURRENT_PANE,
-            "Ctrl+Shift+D" => key::WORKSPACE_DUPLICATE_CONNECTION_TO_THE_RIGHT,
-            "Ctrl+Shift+E" => key::WORKSPACE_DUPLICATE_CONNECTION_BELOW,
-            "Ctrl+Shift+J" => key::WORKSPACE_NEXT_PANE,
-            "Ctrl+Shift+Enter" => key::WORKSPACE_ZOOM_RESTORE_PANE,
-            "Ctrl+Shift+S" => key::WORKSPACE_SFTP_FILE_MANAGER,
-            "Ctrl+C" | "Ctrl+Shift+C" | "Ctrl+Insert" => key::WORKSPACE_COPY_SELECTION,
-            "Ctrl+V" | "Ctrl+Shift+V" => key::COMMON_PASTE,
-            "Ctrl+A" | "Ctrl+Shift+A" => key::COMMON_SELECT_ALL,
+        let label = self.label();
+        if let Some((action, _)) = Self::fixed().find(|(_, keys)| *keys == label) {
+            return Some(action);
+        }
+        // Aliases and bindings owned by individual editing controls.
+        Some(match label {
+            "Ctrl+C" => key::WORKSPACE_COPY_SELECTION,
+            "Ctrl+V" => key::COMMON_PASTE,
+            "Ctrl+A" => key::COMMON_SELECT_ALL,
             "Ctrl++" | "Ctrl+=" | "Ctrl+-" | "Ctrl+0" | "Ctrl+Shift++" | "Ctrl+Shift+="
             | "Ctrl+Shift+-" | "Ctrl+Shift+0" => key::WORKSPACE_INCREASE_DECREASE_RESET_FONT_SIZE,
             "Ctrl+S" => key::COMMON_SAVE,
             "Ctrl+X" | "Ctrl+Z" | "Ctrl+Shift+Z" | "Ctrl+Y" => key::SETTINGS_TEXT_EDITING,
             "Ctrl+Enter" => key::DATABASE_RUN_SQL,
-            "F2" => key::TERMINAL_RENAME_F2,
-            "F3" => key::TERMINAL_NEXT_MATCH,
-            "Shift+F3" => key::TERMINAL_PREVIOUS_MATCH,
             "F5" => key::TERMINAL_REFRESH_F5,
-            "Shift+F10" => key::WORKSPACE_PANE_ACTIONS,
-            "Ctrl+Shift+Up" => key::TERMINAL_PREVIOUS_COMMAND,
-            "Ctrl+Shift+Down" => key::TERMINAL_NEXT_COMMAND,
             _ => return None,
         })
     }

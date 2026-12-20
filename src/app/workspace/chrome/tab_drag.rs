@@ -50,6 +50,7 @@ struct Strip {
     bounds: Bounds<Pixels>,
     viewport: Bounds<Pixels>,
     selected: Option<usize>,
+    following: Option<usize>,
     slots: Vec<Slot>,
     /// The current frame's input handler owns this token. A hidden tab bar must
     /// never accept a drop at an old position (fullscreen, lock, closed window).
@@ -361,6 +362,7 @@ fn begin(
 pub(in crate::app::workspace) fn strip(
     element: Stateful<Div>,
     selected: Option<usize>,
+    following: Option<usize>,
     owner: WeakEntity<Workspace>,
 ) -> Stateful<Div> {
     element
@@ -396,6 +398,7 @@ pub(in crate::app::workspace) fn strip(
                             bounds,
                             viewport: Bounds::new(Point::default(), window.viewport_size()),
                             selected,
+                            following,
                             slots,
                             live: Rc::downgrade(&live),
                             native,
@@ -490,7 +493,7 @@ impl Targets {
         let (before, edge) = insertion(&strip.slots, position.x.into());
         Some(Marker::Strip {
             window,
-            before,
+            before: before.or(strip.following),
             x: if strip.slots.is_empty() {
                 strip.bounds.left()
             } else {
@@ -628,6 +631,49 @@ mod tests {
         start(cx, from);
         cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn overflow_drop_after_a_visible_tab_keeps_hidden_tabs_after_it(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ws, cx) = test_support::workspace(app, Default::default());
+        cx.simulate_resize(size(px(860.), px(600.)));
+        let mut expected = ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            for i in 1..7 {
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(
+                    Profile::local(format!("Local {i}"), LocalConfig::default()),
+                    Err(anyhow::anyhow!("Disconnected")),
+                    slot,
+                    window,
+                    cx,
+                );
+            }
+            ws.set_active(0, window, cx);
+            ws.primary.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>()
+        });
+        cx.run_until_parked();
+        let (first, from) = first_tab(cx);
+        assert_eq!(first, expected[0]);
+        let (visible, to) = cx.update(|window, cx| {
+            let strip = &cx.global::<Targets>().strips[&window.window_handle().window_id()];
+            let last = strip.slots.last().unwrap();
+            (
+                strip.slots.len(),
+                point(px(last.right - 3.), strip.bounds.center().y),
+            )
+        });
+        assert!((2..expected.len()).contains(&visible));
+        expected[..visible].rotate_left(1);
+        drag(cx, from, to);
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| {
+            let actual: Vec<_> = ws.primary.tabs.iter().map(|tab| tab.id).collect();
+            assert_eq!(actual, expected);
+        });
     }
 
     #[gpui::test]

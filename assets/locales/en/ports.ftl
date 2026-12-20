@@ -24,6 +24,7 @@ ports-name = Service name
 ports-save = Save rule
 ports-edit = Edit
 ports-remove = Remove
+ports-remove-confirm = Remove this forwarding rule?
 ports-open = Open
 ports-copy = Copy address
 ports-qr = QR code

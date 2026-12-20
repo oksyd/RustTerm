@@ -1,11 +1,14 @@
 use super::*;
 use rustterm::session::sftp_filename_parts as filename_parts;
-use std::cmp::Ordering;
-use ui::speed_search;
+use ui::{
+    file_sort::{Column, FileKey, FileSort, modified_time},
+    speed_search,
+};
 
 pub(super) struct FileSearch {
     pub(super) query: Entity<TextInput>,
     pub(super) matches: Vec<usize>,
+    origin: Option<navigation::ListingPosition>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -26,6 +29,7 @@ impl FileSearch {
         Self {
             query,
             matches: Vec::new(),
+            origin: None,
             _subscriptions: subscriptions,
         }
     }
@@ -43,47 +47,16 @@ fn nearest_match(matches: &[usize], cursor: Option<usize>) -> Option<usize> {
     matches.get(start).or(matches.first()).copied()
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Column {
-    #[default]
-    Name,
-    Modified,
-    Size,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FileSort {
-    column: Column,
-    descending: bool,
-}
-
-impl FileSort {
-    fn select(&mut self, column: Column) {
-        self.descending = if self.column == column {
-            !self.descending
-        } else {
-            column != Column::Name
-        };
-        self.column = column;
+pub(super) fn sort_entries(entries: &mut [SftpEntry], sort: FileSort) {
+    fn key(file: &SftpEntry) -> FileKey<&str, u64> {
+        FileKey {
+            name: &file.name,
+            is_dir: file.is_dir,
+            size: file.size,
+            modified: file.modified,
+        }
     }
-
-    pub(super) fn apply(self, entries: &mut [SftpEntry]) {
-        let order = |cmp: Ordering| if self.descending { cmp.reverse() } else { cmp };
-        entries.sort_unstable_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| match self.column {
-                    Column::Name => order(a.name.cmp(&b.name)),
-                    Column::Size if !a.is_dir => order(a.size.cmp(&b.size)),
-                    Column::Size => Ordering::Equal,
-                    Column::Modified => match (a.modified, b.modified) {
-                        (Some(a), Some(b)) => order(a.cmp(&b)),
-                        _ => b.modified.is_some().cmp(&a.modified.is_some()),
-                    },
-                })
-                .then_with(|| a.name.cmp(&b.name))
-        });
-    }
+    entries.sort_unstable_by(|a, b| sort.compare(key(a), key(b)));
 }
 
 pub(super) fn wide_listing(width: f32) -> bool {
@@ -92,6 +65,7 @@ pub(super) fn wide_listing(width: f32) -> bool {
 
 impl FileTransferView {
     pub(super) fn clear_file_search(&mut self, cx: &mut Context<Self>) {
+        self.search.origin = None;
         self.search.matches.clear();
         if !self.search.query.read(cx).value().is_empty()
             || self.search.query.read(cx).is_composing()
@@ -100,10 +74,21 @@ impl FileTransferView {
         }
     }
 
+    pub(super) fn restore_search_origin(&mut self) {
+        if let Some(origin) = self.search.origin.take() {
+            self.restore_position(origin);
+        }
+    }
+
     pub(super) fn update_file_matches(&mut self, cx: &mut Context<Self>) {
         let query = self.search.query.read(cx).value();
         self.search.matches = matching_files(&self.entries, query);
-        if !query.is_empty() {
+        if query.is_empty() {
+            self.restore_search_origin();
+        } else {
+            if self.search.origin.is_none() {
+                self.search.origin = Some(self.listing_position());
+            }
             self.select_match(nearest_match(&self.search.matches, self.cursor));
         }
         cx.notify();
@@ -125,7 +110,7 @@ impl FileTransferView {
         self.generation = self.generation.wrapping_add(1);
         let position = self.listing_position();
         self.sort.select(column);
-        self.sort.apply(&mut self.entries);
+        sort_entries(&mut self.entries, self.sort);
         self.restore_position(position);
         self.scroll.scroll_to_item_strict(
             self.cursor.unwrap_or(0),
@@ -139,31 +124,9 @@ impl FileTransferView {
     }
 
     fn column_header(&self, column: Column, cx: &Context<Self>) -> AnyElement {
-        let (id, label) = match column {
-            Column::Name => ("sort-name", i18n_key::COMMON_NAME),
-            Column::Modified => ("sort-modified", i18n_key::SFTP_MODIFIED),
-            Column::Size => ("sort-size", i18n_key::COMMON_SIZE),
-        };
-        div()
-            .id(id)
-            .flex()
+        self.sort
+            .header(column)
             .w_full()
-            .items_center()
-            .gap_1()
-            .when(column == Column::Size, |d| d.justify_end())
-            .cursor_pointer()
-            .hover(|s| s.text_color(rgb(ui::colors().text)))
-            .child(tr(label))
-            .when(self.sort.column == column, |d| {
-                d.child(
-                    ui::icon(if self.sort.descending {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronUp
-                    })
-                    .size(px(10.)),
-                )
-            })
             .on_click(cx.listener(move |this, _, _, cx| this.sort_files(column, cx)))
             .into_any_element()
     }
@@ -172,12 +135,9 @@ impl FileTransferView {
         file_list_row(
             div(),
             self.column_header(Column::Name, cx),
-            self.wide.then(|| {
-                (
-                    tr(i18n_key::COMMON_TYPE).into_any_element(),
-                    self.column_header(Column::Modified, cx),
-                )
-            }),
+            self.wide
+                .then(|| tr(i18n_key::COMMON_TYPE).into_any_element()),
+            Some((self.column_header(Column::Modified, cx), self.wide)),
             self.column_header(Column::Size, cx),
         )
         .pr(px(10. + ui::SCROLLBAR_WIDTH))
@@ -192,6 +152,7 @@ impl FileTransferView {
         let entry = &self.entries[index];
         let generation = self.generation;
         let name = escaped_name(&entry.name).into_owned();
+        let modified = entry.modified;
         let name_cell = filename_cell(&name, entry.is_dir, self.search.query.read(cx).value());
         let metadata = |value: String| {
             div()
@@ -211,17 +172,14 @@ impl FileTransferView {
                 } else {
                     i18n_key::COMMON_FILE
                 };
-                let modified = entry
-                    .modified
-                    .and_then(|s| i64::try_from(s).ok())
-                    .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-                    .map(|ts| {
-                        ts.with_timezone(&chrono::Local)
-                            .format("%Y-%m-%d %H:%M")
-                            .to_string()
-                    })
-                    .unwrap_or_else(|| "—".into());
-                (metadata(tr(kind).into()), metadata(modified))
+                metadata(tr(kind).into())
+            }),
+            (self.wide || self.sort.by_time()).then(|| {
+                let date = div()
+                    .debug_selector(|| "sftp-modified-time".into())
+                    .child(metadata(modified_time(entry.modified, !self.wide)))
+                    .into_any_element();
+                (date, self.wide)
             }),
             metadata(if entry.is_dir {
                 "—".into()
@@ -231,7 +189,16 @@ impl FileTransferView {
         )
         .id(("remote-file", index))
         .h(px(FILE_ROW_HEIGHT))
-        .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(name.clone())).into())
+        .tooltip(move |_, cx| {
+            cx.new(|_| {
+                ui::Tooltip(format!(
+                    "{name}\n{} {}",
+                    tr(i18n_key::SFTP_MODIFIED),
+                    modified_time(modified, false)
+                ))
+            })
+            .into()
+        })
         .when(self.loading, |d| d.opacity(0.5))
         .when(self.selected.contains(&index), |d| {
             d.bg(rgb(ui::colors().selected))
@@ -298,7 +265,8 @@ fn filename_cell(name: &str, directory: bool, query: &str) -> gpui::Div {
 fn file_list_row(
     marker: impl IntoElement,
     name: impl IntoElement,
-    details: Option<(AnyElement, AnyElement)>,
+    kind: Option<AnyElement>,
+    modified: Option<(AnyElement, bool)>,
     size: impl IntoElement,
 ) -> gpui::Div {
     div()
@@ -310,9 +278,17 @@ fn file_list_row(
         .gap(px(6.))
         .child(ui::file_icons::column(marker))
         .child(div().flex_1().min_w_0().overflow_hidden().child(name))
-        .when_some(details, |d, (kind, modified)| {
+        .when_some(kind, |d, kind| {
             d.child(div().w(px(48.)).flex_shrink_0().truncate().child(kind))
-                .child(div().w(px(114.)).flex_shrink_0().truncate().child(modified))
+        })
+        .when_some(modified, |d, (date, wide)| {
+            d.child(
+                div()
+                    .w(px(if wide { 114. } else { 76. }))
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(date),
+            )
         })
         .child(
             div()
@@ -337,6 +313,108 @@ mod tests {
             size,
             modified,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn cancelling_file_search_restores_multi_selection_anchor_and_scroll(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        navigation::finish_listing(&files, cx);
+        files.update_in(cx, |view, window, cx| {
+            view.entries = (0..100)
+                .map(|i| entry(&format!("file-{i:02}.log"), false, 1, None))
+                .collect();
+            view.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("end shift-up shift-up");
+        cx.run_until_parked();
+        let original = files.read_with(cx, |view, _| {
+            assert_eq!(view.selected, BTreeSet::from([97, 98, 99]));
+            view.scroll.0.borrow().base_handle.offset()
+        });
+        assert!(original.y < px(0.));
+        for (query, cancel) in [
+            ("file-00", "escape"),
+            ("missing", "escape"),
+            ("x", "backspace"),
+        ] {
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            files.read_with(cx, |view, _| {
+                assert_eq!(view.cursor, (query == "file-00").then_some(0));
+            });
+            cx.simulate_keystrokes(cancel);
+            cx.run_until_parked();
+            files.read_with(cx, |view, _| {
+                assert_eq!(view.selected, BTreeSet::from([97, 98, 99]));
+                assert_eq!((view.cursor, view.anchor), (Some(97), Some(99)));
+                assert_eq!(view.scroll.0.borrow().base_handle.offset(), original);
+            });
+        }
+        cx.simulate_keystrokes("shift-down");
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.selected, BTreeSet::from([98, 99]))
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn file_headers_sort_by_time_in_the_default_sftp_dock_and_keep_the_anchor(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        navigation::finish_listing(&files, cx);
+        files.update_in(cx, |view, _, cx| {
+            assert!(!view.wide);
+            view.entries = vec![
+                entry("a.log", false, 11, Some(100)),
+                entry("b.log", false, 10, Some(200)),
+                entry("c.log", false, 12, Some(300)),
+                entry("unknown.log", false, 13, None),
+            ];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let list = cx.debug_bounds("sftp-drop-zone").unwrap();
+        let row = |index: f32| {
+            gpui::point(
+                list.center().x,
+                list.top() + px((index + 0.5) * FILE_ROW_HEIGHT),
+            )
+        };
+        cx.simulate_click(row(0.), Default::default());
+        let modified = cx
+            .debug_bounds("sort-modified")
+            .expect("sort by time in the narrow dock");
+        cx.simulate_click(modified.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sort-descending").is_some());
+        assert!(cx.debug_bounds("sftp-modified-time").is_some());
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.entries[0].name, "c.log");
+            assert_eq!(view.selected_entries()[0].path, "/data/a.log");
+        });
+        cx.simulate_click(row(1.), gpui::Modifiers::shift());
+        cx.simulate_click(modified.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sort-ascending").is_some());
+        files.read_with(cx, |view, _| {
+            let paths = view
+                .selected_entries()
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect::<Vec<_>>();
+            assert_eq!(paths, ["/data/a.log", "/data/b.log"]);
+            assert_eq!(view.entries.last().unwrap().name, "unknown.log");
+        });
     }
 
     #[test]
@@ -384,7 +462,7 @@ mod tests {
             (Column::Name, ["logs", "c", "b", "a"]),
         ] {
             sort.select(column);
-            sort.apply(&mut files);
+            sort_entries(&mut files, sort);
             assert_eq!(files.each_ref().map(|entry| entry.name.as_str()), names);
         }
     }

@@ -1,5 +1,5 @@
 use super::{Axis, PaneEvent};
-use rustterm::i18n::messages as key;
+use rustterm::{config::ShortcutChord, i18n::messages as key};
 
 /// Commands shared by pane headers, menus and local keyboard input. Each view
 /// decides when it owns a keystroke (in particular, RDP capture and IME).
@@ -14,12 +14,20 @@ pub(in crate::app) enum PaneCommand {
 
 impl PaneCommand {
     const BINDINGS: [(Self, &'static str, &'static str); 6] = [
-        (Self::NewTab, "t", "Ctrl+Shift+T"),
-        (Self::Close, "w", "Ctrl+Shift+W"),
-        (Self::Split(Axis::Horizontal), "d", "Ctrl+Shift+D"),
-        (Self::Split(Axis::Vertical), "e", "Ctrl+Shift+E"),
-        (Self::NextPane, "j", "Ctrl+Shift+J"),
-        (Self::Zoom, "enter", "Ctrl+Shift+Enter"),
+        (Self::NewTab, "t", key::WORKSPACE_NEW_LOCAL_TERMINAL),
+        (Self::Close, "w", key::WORKSPACE_CLOSE_CURRENT_PANE),
+        (
+            Self::Split(Axis::Horizontal),
+            "d",
+            key::WORKSPACE_DUPLICATE_CONNECTION_TO_THE_RIGHT,
+        ),
+        (
+            Self::Split(Axis::Vertical),
+            "e",
+            key::WORKSPACE_DUPLICATE_CONNECTION_BELOW,
+        ),
+        (Self::NextPane, "j", key::WORKSPACE_NEXT_PANE),
+        (Self::Zoom, "enter", key::WORKSPACE_ZOOM_RESTORE_PANE),
     ];
 
     pub fn from_key(stroke: &gpui::Keystroke) -> Option<Self> {
@@ -39,7 +47,9 @@ impl PaneCommand {
     pub fn shortcut(self) -> &'static str {
         Self::BINDINGS
             .iter()
-            .find_map(|&(command, _, label)| (self == command).then_some(label))
+            .find_map(|&(command, _, label)| {
+                (self == command).then(|| ShortcutChord::fixed_label(label))
+            })
             .unwrap_or_default()
     }
 

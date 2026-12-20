@@ -31,6 +31,347 @@ fn await_result(
     }
 }
 
+fn ssh_password_profile(port: u16, credential: Option<CredentialRef>) -> Profile {
+    Profile::ssh(
+        "SSH",
+        SshConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "test".into(),
+            auth: AuthMethod::Password { credential },
+            ..Default::default()
+        },
+    )
+}
+
+#[gpui::test]
+fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference(
+    app: &mut gpui::TestAppContext,
+) {
+    use russh::{
+        keys::{Algorithm, PrivateKey},
+        server,
+    };
+    struct Reject;
+    impl server::Handler for Reject {
+        type Error = russh::Error;
+    }
+
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (socket, port) = unavailable_port();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
+    KnownHosts::trust_and_save(
+        path,
+        "127.0.0.1",
+        port,
+        key.public_key().algorithm().as_ref(),
+        &key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime.block_on(async { socket.listen(1).unwrap() });
+    runtime.spawn(async move {
+        let config = server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        let (stream, _) = listener.accept().await.unwrap();
+        let session = server::run_stream(config.into(), stream, Reject)
+            .await
+            .unwrap();
+        let _ = session.await;
+    });
+    let profile = ssh_password_profile(port, Some(CredentialRef::new()));
+    let id = owner.update_in(cx, |ws, window, cx| {
+        ws.config.profiles.push(profile.clone());
+        let slot = ws.reserve_pane(None, None);
+        let id = slot.id;
+        ws.launch_connection(
+            profile.clone(),
+            slot,
+            Login {
+                secret: Secret::new("test".into()),
+                secondary: None,
+                tunnel: None,
+            },
+            LaunchMode::Interactive(None),
+            window,
+            cx,
+        );
+        id
+    });
+    await_result(cx, |cx| {
+        owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
+    });
+    owner.update_in(cx, |ws, window, cx| {
+        assert_eq!(
+            ws.connection_note(id, cx).unwrap().current,
+            Step::SshAuthentication
+        );
+        // An unavailable vault makes unintended reads visible without accessing system credentials.
+        ws.pending_credentials = 4;
+        for same in [true, false] {
+            let mut target = profile.clone();
+            if !same {
+                target = ssh_password_profile(port, Some(CredentialRef::new()));
+                target.id = profile.id;
+                *ws.config
+                    .profiles
+                    .iter_mut()
+                    .find(|p| p.id == profile.id)
+                    .unwrap() = target.clone();
+            }
+            ws.open_profile(target, Some(id), window, cx);
+            let Some(Modal::Auth {
+                secret,
+                auto_connect,
+                ..
+            }) = ws.modal_in(window)
+            else {
+                panic!("expected password prompt")
+            };
+            assert!(!auto_connect);
+            assert!(secret.read(cx).value().is_empty());
+            let message = secret.read(cx).validation_message().unwrap().render();
+            let expected = if same {
+                i18n_key::CONNECTIONS_SSH_PASSWORD_REJECTED
+            } else {
+                i18n_key::REDIS_THE_CREDENTIAL_SERVICE_IS_BUSY_ENTER_THE_CREDENTIALS_MANUALLY_OR
+            };
+            assert_eq!(message, tr(expected));
+            ws.dismiss_window_modal(window, cx);
+        }
+    });
+}
+
+fn login_write_requested(ws: &Workspace) -> bool {
+    ws.notices.latest().is_some_and(|message| {
+        message.render()
+            == tr(i18n_key::WORKSPACE_THE_CREDENTIAL_SERVICE_IS_BUSY_CREDENTIALS_WILL_BE_USED_FOR)
+    })
+}
+
+#[test]
+fn login_password_redis_service_change_cannot_receive_an_earlier_login() {
+    use rustterm::config::{RedisConfig, RedisTopology};
+    let original = Profile::redis(
+        "Cache",
+        RedisConfig {
+            topology: RedisTopology::Sentinel,
+            sentinel_service: Some("first".into()),
+            ..Default::default()
+        },
+    );
+    let mut current = original.clone();
+    let Connection::Redis(redis) = &mut current.connection else {
+        panic!()
+    };
+    redis.sentinel_service = Some("second".into());
+    assert!(!attach_credential(
+        &mut current,
+        &original.connection,
+        CredentialRef::new()
+    ));
+    assert!(profile_reference(&current).is_none());
+}
+
+#[gpui::test]
+fn login_password_desktop_cancel_ignores_a_late_ready_event(app: &mut gpui::TestAppContext) {
+    use crate::app::connection_progress::Attempt;
+    use crate::app::pane::Pane;
+    use rustterm::connection_progress::Progress;
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let target = Profile::rdp(
+        "Desktop",
+        RdpConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            username: "user".into(),
+            ..Default::default()
+        },
+    );
+    let ready = owner.update_in(cx, |ws, window, cx| {
+        let slot = ws.reserve_pane(None, None);
+        ws.config.profiles.push(target.clone());
+        ws.pending_credentials = 4;
+        ws.launch_connection(
+            target.clone(),
+            slot,
+            Login {
+                secret: Secret::new("test".into()),
+                ..Login::empty()
+            },
+            LaunchMode::Interactive(None),
+            window,
+            cx,
+        );
+        let (progress, attempt) = Attempt::start(cx);
+        ws.pane_ui.get_mut(&slot.id).unwrap().attempt = Some(attempt);
+        ws.remember_after_login(slot.id, target, Secret::new("test".into()), cx);
+        let Pane::Rdp(desktop) = &ws.panes[&slot.id] else {
+            panic!()
+        };
+        desktop.update(cx, |view, cx| view.disconnect_or_reconnect(cx));
+        assert!(!desktop.read(cx).is_running());
+        progress.enter(|| Progress::connecting(async { Ok::<_, ()>(()) }))
+    });
+    cx.background_executor.spawn(ready).detach();
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| assert!(!login_write_requested(ws)));
+}
+
+#[gpui::test]
+fn login_password_server_confirmation_respects_cancel_and_concurrent_profile_updates(
+    app: &mut gpui::TestAppContext,
+) {
+    use crate::app::connection_progress::Attempt;
+    use rustterm::connection_progress::Progress;
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    let original = CredentialRef::new();
+    let target = Profile::rdp(
+        "Desktop",
+        RdpConfig {
+            host: "desktop.invalid".into(),
+            username: "user".into(),
+            credential: Some(original),
+            ..Default::default()
+        },
+    );
+    owner.update_in(cx, |ws, _, _| {
+        ws.config.profiles.push(target.clone());
+        ws.pending_credentials = 4;
+    });
+    for action in ["cancel", "replace", "remove", "rename"] {
+        let ready = owner.update_in(cx, |ws, _, cx| {
+            let pane = ws.primary.focused();
+            let (progress, attempt) = Attempt::start(cx);
+            *ws.config
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == target.id)
+                .unwrap() = target.clone();
+            ws.pane_profiles
+                .bind(pane, target.clone(), &ws.config.profiles);
+            ws.pane_ui.entry(pane).or_default().attempt = Some(attempt);
+            ws.remember_after_login(pane, target.clone(), Secret::new("test".into()), cx);
+            ws.modal_saving = true;
+            progress.enter(|| Progress::connecting(async { Ok::<_, ()>(()) }))
+        });
+        cx.background_executor.spawn(ready).detach();
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, _, cx| {
+            assert!(
+                !login_write_requested(ws),
+                "a form commit owns the config snapshot"
+            );
+            let current = ws
+                .config
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == target.id)
+                .unwrap();
+            let Connection::Rdp(config) = &mut current.connection else {
+                panic!()
+            };
+            match action {
+                "cancel" => {
+                    ws.pane_ui.remove(&ws.primary.focused());
+                }
+                "replace" => config.credential = Some(CredentialRef::new()),
+                "remove" => config.credential = None,
+                _ => current.name = "Renamed".into(),
+            }
+            ws.modal_saving = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(login_write_requested(ws), action == "rename", "{action}");
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn login_password_remember_waits_for_each_successful_authentication(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (socket, port) = unavailable_port();
+    let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
+    let _server = crate::app::test_ssh::recover_gateway(socket, &path);
+    let gateway = ssh_password_profile(port, None);
+    let target = Profile::rdp(
+        "Desktop",
+        RdpConfig {
+            host: "desktop.invalid".into(),
+            username: "user".into(),
+            ssh_profile: Some(gateway.id),
+            ..Default::default()
+        },
+    );
+    owner.update_in(cx, |ws, _, _| {
+        ws.config.profiles.extend([gateway, target.clone()]);
+        ws.config.rdp_views.insert(
+            target.id,
+            rustterm::config::RdpViewState {
+                mode: rustterm::config::RdpViewMode::Fit,
+                ..Default::default()
+            },
+        );
+        // Observe each write via the visible busy warning. Never use the real vault.
+        ws.pending_credentials = 4;
+    });
+    for remember_gateway in [false, true] {
+        let id = owner.update_in(cx, |ws, window, cx| {
+            ws.open_profile(target.clone(), None, window, cx);
+            let Some(Modal::Auth {
+                secret,
+                remember,
+                tunnel: Some(tunnel),
+                ..
+            }) = &mut ws.primary.ui.dialog.modal
+            else {
+                panic!("expected gateway login")
+            };
+            secret.update(cx, |input, cx| input.set_value("test", cx));
+            tunnel
+                .secret
+                .update(cx, |input, cx| input.set_value("test", cx));
+            *remember = !remember_gateway;
+            tunnel.remember = remember_gateway;
+            ws.authenticate(window, cx);
+            assert!(
+                !login_write_requested(ws),
+                "saving a credential before authentication"
+            );
+            ws.primary.focused()
+        });
+        await_result(cx, |cx| {
+            owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
+        });
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(
+                ws.connection_note(id, cx).unwrap().current,
+                Step::Destination
+            );
+            assert_eq!(
+                login_write_requested(ws),
+                remember_gateway,
+                "only the SSH tunnel authenticated before direct-tcpip was refused"
+            );
+        });
+    }
+}
+
 #[gpui::test]
 fn slow_handshakes_show_the_active_step_without_a_failure_action(app: &mut gpui::TestAppContext) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

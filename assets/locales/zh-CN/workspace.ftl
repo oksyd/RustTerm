@@ -5,6 +5,7 @@ workspace-a-changed-host-key-blocks-authentication-verify-the-server-change = �
 workspace-a-tab-can-contain-up-to-16-panes-open-a = 单标签最多 16 个分屏；请新建标签。
 
 workspace-about-rustterm = 关于 RustTerm
+workspace-about-version = 版本 { $version }
 
 workspace-add-connection-profile = 添加连接配置
 
@@ -271,8 +272,6 @@ workspace-loading-host-trust = 读取主机信任
 
 workspace-local-pty = 本地 PTY
 
-workspace-local-pty-ssh-sftp-sz-rz-tabs-and-split-panes = 本地 PTY · SSH · SFTP · sz/rz · 多标签与分屏
-
 workspace-local-session-profile = 本地会话配置
 
 workspace-manage-trusted-hosts = 主机信任管理…
@@ -408,11 +407,14 @@ workspace-running-sessions = 运行会话
 workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that = 已打开的会话会继续运行。可同时删除仅供此配置使用的登录凭据。
 workspace-delete-ssh-profile-detail = { workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that }SSH 主机信任按主机和端口单独保存。
 
-workspace-rustterm-version-linux-desktop-terminal = RustTerm { $version } · Linux 桌面终端
-
 workspace-save-history-command = 收藏命令…
 
 workspace-save-your-changes = 保存修改吗？
+
+workspace-discard-command = 放弃对常用命令的修改？
+workspace-delete-command = 删除常用命令“{ $name }”？
+workspace-command-changed = 原命令已被修改或删除。可将当前内容另存为副本。
+workspace-save-command-copy = 另存为副本
 
 workspace-saved-command = 常用命令
 
@@ -451,8 +453,6 @@ workspace-sftp-file-manager = SFTP 文件管理
 workspace-sftp-requires-a-connected-ssh-session = SFTP 需要一个已连接的 SSH 会话
 
 workspace-shell = Shell
-
-workspace-shortcuts-and-about-rustterm = 快捷键与关于 RustTerm
 
 
 workspace-show-connection-sidebar = 显示连接侧栏

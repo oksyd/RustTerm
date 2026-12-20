@@ -7,7 +7,6 @@ use gpui::{
     AnyElement, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, Window, div, point, px, relative, rgb, rgba,
 };
-use rustterm::config::ShortcutAction;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
 
@@ -19,6 +18,37 @@ const PREFERENCES_WIDTH: f32 = 900.;
 const PREFERENCES_HEIGHT: f32 = 640.;
 const MAX_WIDTH: f32 = 0.95;
 const MAX_HEIGHT: f32 = 0.92;
+
+fn about() -> impl IntoElement {
+    let platform = match std::env::consts::OS {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(gpui::img(ui::APP_ICON).size(px(40.)).flex_shrink_0())
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(rustterm::trf!(
+                    i18n_key::WORKSPACE_ABOUT_VERSION,
+                    version = rustterm::update::CURRENT_VERSION
+                ))
+                .child(
+                    div()
+                        .text_size(px(ui::metrics::BODY))
+                        .text_color(rgb(ui::colors().muted))
+                        .child(format!("{platform} · {}", std::env::consts::ARCH)),
+                ),
+        )
+}
 
 #[derive(Default)]
 pub(super) struct SettingsPosition {
@@ -82,99 +112,33 @@ impl Workspace {
         let modal = self.modal_in(window)?;
         let connection_title;
         let (title, body, save_label) = match modal {
-            Modal::SessionAlias{pane,input}=>{
-                let original=self.pane_profiles.get(pane).map(|p|self.session_names.original(*pane,&p.name)).unwrap_or_default();
-                (tr(i18n_key::WORKSPACE_SESSION_ALIAS),
-                div().flex().flex_col().gap_2().child(div().min_w_0().truncate().child(original))
-                    .child(input.clone())
-                    .child(div().text_xs().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::WORKSPACE_ALIAS_HINT))).into_any_element(),
-                    Some(tr(i18n_key::COMMON_OK)))
+            Modal::SessionAlias { pane, input } => {
+                let original = self
+                    .pane_profiles
+                    .get(pane)
+                    .map(|p| self.session_names.original(*pane, &p.name))
+                    .unwrap_or_default();
+                (
+                    tr(i18n_key::WORKSPACE_SESSION_ALIAS),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().min_w_0().truncate().child(original))
+                        .child(input.clone())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(ui::colors().muted))
+                                .child(tr(i18n_key::WORKSPACE_ALIAS_HINT)),
+                        )
+                        .into_any_element(),
+                    Some(tr(i18n_key::COMMON_OK)),
+                )
             }
             Modal::Help => (
                 tr(i18n_key::WORKSPACE_ABOUT_RUSTTERM),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(gpui::img(ui::APP_ICON).size(px(48.)).flex_shrink_0())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(rustterm::trf!(
-                                        i18n_key::WORKSPACE_RUSTTERM_VERSION_LINUX_DESKTOP_TERMINAL,
-                                        version = env!("CARGO_PKG_VERSION")
-                                    ))
-                                    .child(div().text_color(rgb(ui::colors().muted)).child(tr(
-                                        i18n_key::WORKSPACE_LOCAL_PTY_SSH_SFTP_SZ_RZ_TABS_AND_SPLIT_PANES,
-                                    ))),
-                            ),
-                    )
-                    .children(
-                        [
-                            (tr(i18n_key::WORKSPACE_NEW_LOCAL_TERMINAL), "Ctrl+Shift+T"),
-                            (tr(i18n_key::WORKSPACE_COMMAND_PALETTE), self.config.settings.shortcuts.label(ShortcutAction::Palette)),
-                            (tr(i18n_key::WORKSPACE_QUICK_OPEN_CONNECTION), self.config.settings.shortcuts.label(ShortcutAction::QuickOpen)),
-                            (tr(i18n_key::COMMON_SETTINGS_DIALOG), "Ctrl+,"),
-                            (tr(i18n_key::SETTINGS_LOCK_RUSTTERM), "Ctrl+Shift+L"),
-                            (tr(i18n_key::WORKSPACE_CLOSE_CURRENT_PANE), "Ctrl+Shift+W"),
-                            (tr(i18n_key::TERMINAL_RECONNECT_ENDED_SESSION), "Ctrl+Shift+R"),
-                            (tr(i18n_key::WORKSPACE_COPY_PASTE), "Ctrl+Shift+C / V"),
-                            (tr(i18n_key::TERMINAL_SELECT_ENCLOSED), tr(i18n_key::TERMINAL_SELECT_ENCLOSED_SHORTCUT)),
-                            (tr(i18n_key::WORKSPACE_SEARCH_OUTPUT), self.config.settings.shortcuts.label(ShortcutAction::Search)),
-                            (tr(i18n_key::WORKSPACE_SFTP_FILE_MANAGER), "Ctrl+Shift+S"),
-                            (tr(i18n_key::WORKSPACE_SPLIT_HORIZONTALLY_VERTICALLY), "Ctrl+Shift+D / E"),
-                            (tr(i18n_key::WORKSPACE_NEXT_PANE), "Ctrl+Shift+J"),
-                            (tr(i18n_key::WORKSPACE_ZOOM_RESTORE_PANE), "Ctrl+Shift+Enter"),
-                            (tr(i18n_key::WORKSPACE_SHOW_CONNECTION_SIDEBAR), self.config.settings.shortcuts.label(ShortcutAction::Sidebar)),
-                            (tr(i18n_key::WORKSPACE_PANE_ACTIONS), "Shift+F10"),
-                            (tr(i18n_key::WORKSPACE_NEXT_TAB), "Ctrl+Tab"),
-                            (
-                                tr(i18n_key::WORKSPACE_INCREASE_DECREASE_RESET_FONT_SIZE),
-                                "Ctrl++ / − / 0",
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(label, key)| {
-                            div()
-                                .flex()
-                                .justify_between()
-                                .child(label)
-                                .child(div().text_color(rgb(ui::colors().muted)).child(key.to_owned()))
-                        }),
-                    )
-                    .child(
-                        div()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(rgb(ui::colors().border))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(tr(i18n_key::TERMINAL_SHELL_SHORTCUTS))
-                            .children([
-                                (i18n_key::TERMINAL_SHELL_SEARCH_HISTORY, "Ctrl+R"),
-                                (i18n_key::TERMINAL_SHELL_KILL_TO_START, "Ctrl+U"),
-                                (i18n_key::TERMINAL_SHELL_KILL_TO_END, "Ctrl+K"),
-                                (i18n_key::TERMINAL_SHELL_YANK, "Ctrl+Y"),
-                                (i18n_key::TERMINAL_SHELL_LINE_START_END, "Ctrl+A / E"),
-                            ].into_iter().map(|(label, key)| {
-                                div().flex().justify_between().gap_3()
-                                    .child(tr(label))
-                                    .child(div().flex_shrink_0().text_color(rgb(ui::colors().muted)).child(key))
-                            }))
-                            .child(div().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::TERMINAL_SHELL_SHORTCUTS_NOTE)))
-                            .child(div().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::TERMINAL_SHELL_STATUS_SUPPORT))),
-                    )
-                    .into_any_element(),
+                about().into_any_element(),
                 None,
             ),
             Modal::Profile { form, .. } => (
@@ -209,30 +173,62 @@ impl Workspace {
                     Some(tr(i18n_key::WORKSPACE_RETRY_SAVING))
                 } else {
                     let settings = form.read(cx);
-                    settings.is_dirty(cx).then(|| tr(if settings.continue_sync_after_save(cx) {
-                        i18n_key::SYNC_SAVE_AND_CONTINUE
-                    } else {
-                        i18n_key::COMMON_SAVE
-                    }))
+                    settings.is_dirty(cx).then(|| {
+                        tr(if settings.continue_sync_after_save(cx) {
+                            i18n_key::SYNC_SAVE_AND_CONTINUE
+                        } else {
+                            i18n_key::COMMON_SAVE
+                        })
+                    })
                 },
             ),
             Modal::Group { fields, parent, .. } => {
-                let path = rustterm::config::Group::tree(&self.config.groups).into_iter()
-                    .find(|node| Some(node.group.id) == *parent).map(|node| node.path)
+                let path = rustterm::config::Group::tree(&self.config.groups)
+                    .into_iter()
+                    .find(|node| Some(node.group.id) == *parent)
+                    .map(|node| node.path)
                     .unwrap_or_else(|| tr(i18n_key::WORKSPACE_GROUP_ROOT).to_owned());
-                (tr(i18n_key::WORKSPACE_GROUP), div().flex().flex_col().gap_3()
-                    .child(div().text_color(rgb(ui::colors().muted)).child(format!("{}: {path}", tr(i18n_key::WORKSPACE_GROUP_PARENT))))
-                    .child(fields.rows()).into_any_element(), Some(tr(i18n_key::COMMON_SAVE)))
-            },
-            Modal::Auth { profile, reconnect, auto_connect, .. } => {
-                let name = reconnect.map(|target| self.session_names.name(target.pane(), &profile.name));
-                connection_title = rustterm::trf!(i18n_key::WORKSPACE_AUTH_CONNECT_TO, name = name.as_deref().unwrap_or(&profile.name));
+                (
+                    tr(i18n_key::WORKSPACE_GROUP),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_color(rgb(ui::colors().muted))
+                                .child(format!("{}: {path}", tr(i18n_key::WORKSPACE_GROUP_PARENT))),
+                        )
+                        .child(fields.rows())
+                        .into_any_element(),
+                    Some(tr(i18n_key::COMMON_SAVE)),
+                )
+            }
+            Modal::Auth {
+                profile,
+                reconnect,
+                auto_connect,
+                ..
+            } => {
+                let name =
+                    reconnect.map(|target| self.session_names.name(target.pane(), &profile.name));
+                connection_title = rustterm::trf!(
+                    i18n_key::WORKSPACE_AUTH_CONNECT_TO,
+                    name = name.as_deref().unwrap_or(&profile.name)
+                );
                 let body = if *auto_connect {
-                    div().text_color(rgb(ui::colors().muted)).child(tr(i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS)).into_any_element()
+                    div()
+                        .text_color(rgb(ui::colors().muted))
+                        .child(tr(i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS))
+                        .into_any_element()
                 } else {
                     self.credential_fields(modal, window, cx)
                 };
-                (connection_title.as_str(), body, (!auto_connect).then(|| tr(i18n_key::COMMON_CONNECT)))
+                (
+                    connection_title.as_str(),
+                    body,
+                    (!auto_connect).then(|| tr(i18n_key::COMMON_CONNECT)),
+                )
             }
             Modal::Loading => (
                 tr(i18n_key::WORKSPACE_LOADING_HOST_TRUST),
@@ -252,7 +248,9 @@ impl Workspace {
                                 "{} {}",
                                 key.algorithm,
                                 key.fingerprint()
-                                    .unwrap_or_else(|_| tr(i18n_key::WORKSPACE_INVALID_PUBLIC_KEY).into())
+                                    .unwrap_or_else(
+                                        |_| tr(i18n_key::WORKSPACE_INVALID_PUBLIC_KEY).into()
+                                    )
                             )
                         })
                         .collect::<Vec<_>>()
@@ -281,7 +279,11 @@ impl Workspace {
                             ),
                     );
                 }
-                (tr(i18n_key::WORKSPACE_SSH_HOST_TRUST), content.into_any_element(), None)
+                (
+                    tr(i18n_key::WORKSPACE_SSH_HOST_TRUST),
+                    content.into_any_element(),
+                    None,
+                )
             }
         };
         let settings = matches!(modal, Modal::Settings(_));
@@ -292,17 +294,19 @@ impl Workspace {
         let settings_dirty = settings && save_label.is_some() && !self.save_failed;
         let sync_pending =
             matches!(modal, Modal::Settings(form) if form.read(cx).has_sync_edits(cx));
-        let profile_status = if let Modal::Profile { form, .. } = modal {
-            let form = form.read(cx);
-            (form.original.is_some() && form.is_dirty(cx)).then(|| {
+        let profile_form = match modal {
+            Modal::Profile { form, .. } => Some(form.read(cx)),
+            _ => None,
+        };
+        let pending_rule = profile_form.and_then(|form| form.pending_forward_hint());
+        let profile_status = profile_form.and_then(|form| {
+            (pending_rule.is_none() && form.original.is_some() && form.is_dirty(cx)).then(|| {
                 form.has_desktop_edits(cx)
                     && self
                         .open_sessions()
                         .any(|(_, _, profile, pane)| profile.id == form.id() && pane.is_running(cx))
             })
-        } else {
-            None
-        };
+        });
         let save_enabled = self.modal_submit_enabled(window, cx);
         let body = if preferences {
             div()
@@ -397,7 +401,9 @@ impl Workspace {
             .when(auth, |card| {
                 card.debug_selector(|| "connection-auth-dialog".into())
             })
-            .w(px(if matches!(modal, Modal::SessionAlias { .. }) {
+            .w(px(if matches!(modal, Modal::Help) {
+                340.
+            } else if matches!(modal, Modal::SessionAlias { .. }) {
                 400.
             } else if auth {
                 ui::metrics::AUTH_DIALOG_WIDTH
@@ -434,10 +440,7 @@ impl Workspace {
                     .map(|content| ui::scrollable(content, None)),
             );
         }
-        let test = match modal {
-            Modal::Profile { form, .. } => form.read(cx).test.as_ref(),
-            _ => None,
-        };
+        let test = profile_form.and_then(|form| form.test.as_ref());
         let running = test.filter(|test| test.is_running()).map(|t| t.scope);
         if let Some(test) = test {
             let note = test.note(cx);
@@ -530,6 +533,11 @@ impl Workspace {
                 })
                 .when(profile, |footer| footer.child(
                     div().flex_1().min_w_0().text_size(px(11.)).text_color(rgb(ui::colors().muted)).id("profile-status").truncate()
+                        .when_some(pending_rule, |status, message| {
+                            status.debug_selector(|| "profile-pending-rule".into())
+                                .child(tr(message))
+                                .tooltip(ui::hint(tr(message)))
+                        })
                         .when_some(profile_status, |status, next_connection| {
                             if next_connection {
                                 status
@@ -554,6 +562,7 @@ impl Workspace {
                         (settings && self.modal_saving).then_some(i18n_key::WORKSPACE_SAVING),
                     )
                     .when(settings, |button| button.debug_selector(|| "settings-cancel".into()))
+                    .when(preferences, |button| button.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()))
                     .track_focus(&self.ui_for(window).dialog.cancel.clone().tab_stop(!settings || !self.modal_saving))
                     .focus(|style| style.bg(rgb(ui::colors().selected)).border_color(rgb(ui::colors().accent)))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -569,6 +578,7 @@ impl Workspace {
                             else {i18n_key::SETTINGS_NO_CHANGES}
                         ))
                             .when(auth, |button| button.debug_selector(|| "connection-auth-submit".into()))
+                            .when(preferences, |button| button.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()))
                             .track_focus(&self.ui_for(window).dialog.save.clone().tab_stop(save_enabled))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if matches!(this.ui_for(window).dialog.modal, Some(Modal::Auth { .. })) {

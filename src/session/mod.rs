@@ -10,8 +10,7 @@ mod actor;
 mod budget;
 mod protection;
 pub use protection::{SessionProtection, ShellAction};
-mod container;
-pub(crate) mod exec;
+mod exec;
 #[cfg(target_os = "linux")]
 mod local;
 #[cfg(windows)]
@@ -370,29 +369,6 @@ pub struct Session {
     protection: SessionProtection,
 }
 impl Session {
-    /// An ephemeral container shell; it shares SSH authentication, not terminal input.
-    pub fn spawn_container(
-        client: crate::docker::DockerClient,
-        id: String,
-        shell: crate::docker::Shell,
-        columns: u16,
-        rows: u16,
-        history: usize,
-    ) -> Result<Self> {
-        let (mut handle, terminal, commands) = Self::create(columns, rows, history)?;
-        handle.protection = client.protection();
-        runtime()?.spawn(container::run(
-            client,
-            id,
-            shell,
-            terminal,
-            commands,
-            handle.shared.clone(),
-            columns,
-            rows,
-        ));
-        Ok(handle)
-    }
     fn create(
         columns: u16,
         rows: u16,
@@ -745,16 +721,6 @@ impl Session {
         }
         self.shared
             .resources
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-    pub fn docker(&self) -> Option<crate::docker::DockerClient> {
-        if self.shared.io_stop.is_cancelled() || self.state() != SessionState::Connected {
-            return None;
-        }
-        self.shared
-            .docker
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()

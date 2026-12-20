@@ -16,6 +16,8 @@ rdp-allow-remote-applications-to-use-the-local-microphone = 允许远程应用�
 
 rdp-automatic = 自动
 
+rdp-cancel-connection = 取消连接
+
 rdp-cancel-file-transfer = 取消文件传输
 
 rdp-cannot-borrow-wayland-surface = 无法访问原生 Wayland 窗口
@@ -61,7 +63,13 @@ rdp-prevent-idle-help = 空闲 30 秒后轻移远端鼠标并立即归位，防�
 rdp-connection-information = 连接信息
 rdp-toolbar-metrics-help = 网络往返延迟和桌面帧率 · 单击查看连接信息
 
-rdp-control-clipboard-help = 点击远程桌面取得控制权，单独按下并松开 Ctrl+Alt 返回本机。全屏时按 Ctrl+Alt+Home 聚焦连接栏，用 Tab 切换按钮，按 Esc 返回桌面。Ctrl+Alt+End 打开远程 Windows 安全屏幕。Ctrl+V 粘贴剪贴板或选中的文件。在远程 Linux 终端中，用 Ctrl+Shift+C 复制、Ctrl+Shift+V 粘贴。
+rdp-shortcuts-control = 单击远程桌面接管键盘
+rdp-shortcuts-bar = 全屏连接栏
+rdp-shortcuts-move = 切换按钮
+rdp-shortcuts-return = 返回远程桌面
+rdp-shortcuts-clipboard = 剪贴板
+rdp-shortcuts-linux-copy = 在 Linux 终端中复制
+rdp-shortcuts-linux-paste = 在 Linux 终端中粘贴
 
 rdp-control-release-help = 点击远程桌面取得键盘控制权。窗口和全屏模式下，Alt+Tab 都切换远程应用。单独按下 Ctrl 和左 Alt，再松开两键返回本机。右 Alt（AltGr）可用于输入字符。
 
@@ -133,6 +141,8 @@ rdp-desktop-width-pixels = 桌面宽度（像素）
 
 rdp-display-and-performance = 显示与性能
 
+rdp-desktop-effects = 桌面效果
+rdp-effects-changed = 已修改 { $count } 项
 rdp-display-quality = 显示质量
 rdp-smoothness = 流畅
 rdp-smoothness-description = 允许有损图像压缩，最高 60 FPS。实际流畅度取决于服务器和连接状况。
@@ -182,7 +192,7 @@ rdp-lower-bandwidth = 节省带宽
 
 rdp-matches-local-display-scaling-when-connecting = 连接时采用本地显示器的缩放比例。
 
-rdp-microphone-access-is-off-by-default-it-can-be-paused = 麦克风默认关闭，可在远程桌面菜单中暂停。RustTerm 锁定时会停止采集。
+rdp-microphone-access-is-off-by-default-it-can-be-paused = 默认关闭。在远程桌面菜单中暂停后，同一标签重连时仍保持暂停。RustTerm 锁定时停止采集。
 
 rdp-mute-remote-audio = 静音远程声音
 

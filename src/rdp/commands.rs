@@ -8,8 +8,9 @@ use tokio_util::sync::CancellationToken;
 
 struct State {
     queue: VecDeque<QueuedCommand>,
-    // Playback reads the latest atomic value. Only one device wakeup is needed.
+    // Both audio devices read atomic state. Each needs at most one pending wakeup.
     playback_wakeup: Option<bool>,
+    capture_wakeup: Option<bool>,
     payload_bytes: usize,
     senders: usize,
     receiver_alive: bool,
@@ -44,6 +45,7 @@ pub(super) fn channel(capacity: usize, byte_limit: usize) -> (Sender, Receiver) 
         state: Mutex::new(State {
             queue: VecDeque::with_capacity(capacity + 1),
             playback_wakeup: None,
+            capture_wakeup: None,
             payload_bytes: 0,
             senders: 1,
             receiver_alive: true,
@@ -84,8 +86,16 @@ impl Sender {
             }
             return Err(SendError::Closed);
         }
-        if let RdpCommand::SetAudioMuted(muted) = command.command {
-            state.playback_wakeup = Some(muted);
+        let wakeup = match command.command {
+            RdpCommand::SetAudioMuted(muted) => Some((&mut state.playback_wakeup, muted)),
+            // Keep the input worker's completion barrier on the second hop.
+            RdpCommand::SetMicrophoneEnabled(enabled) if command.completion.is_none() => {
+                Some((&mut state.capture_wakeup, enabled))
+            }
+            _ => None,
+        };
+        if let Some((slot, value)) = wakeup {
+            *slot = Some(value);
             drop(state);
             self.shared.ready.notify_one();
             return Ok(());
@@ -193,6 +203,12 @@ impl Receiver {
         if let Some(muted) = state.playback_wakeup.take() {
             return Ok(QueuedCommand::new(RdpCommand::SetAudioMuted(muted), None));
         }
+        if let Some(enabled) = state.capture_wakeup.take() {
+            return Ok(QueuedCommand::new(
+                RdpCommand::SetMicrophoneEnabled(enabled),
+                None,
+            ));
+        }
         if let Some(command) = state.queue.pop_front() {
             state.payload_bytes -= payload_bytes(&command.command);
             if state.queue.is_empty() {
@@ -218,7 +234,9 @@ impl Receiver {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        state.queue.len() + usize::from(state.playback_wakeup.is_some())
+        state.queue.len()
+            + usize::from(state.playback_wakeup.is_some())
+            + usize::from(state.capture_wakeup.is_some())
     }
 
     #[cfg(test)]

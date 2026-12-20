@@ -1,6 +1,77 @@
 //! The file list is independent of the dispatch order. Every action uses a stable job ID.
 use super::*;
 
+fn comparison_path(path: &str, other: &str) -> String {
+    let shared = path
+        .chars()
+        .zip(other.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if shared > 12 && path != other {
+        let start = path
+            .char_indices()
+            .nth(shared - 5)
+            .map_or(0, |(pos, _)| pos);
+        format!("…{}", escaped_name(&path[start..]))
+    } else {
+        escaped_name(path).into_owned()
+    }
+}
+
+fn comparison_row(
+    id: &'static str,
+    label: &'static str,
+    path: &str,
+    other: &str,
+    size: Option<u64>,
+    modified: Option<u64>,
+) -> impl IntoElement + use<> {
+    let bytes = size.map(|n| format!("{n} B")).unwrap_or_else(|| "—".into());
+    let size = size.map(format_bytes).unwrap_or_else(|| "—".into());
+    let time = ui::file_sort::modified_time(modified, false);
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .tooltip(ui::hint(format!(
+            "{}\n{bytes} · {time}",
+            escaped_name(path)
+        )))
+        .min_w_0()
+        .flex()
+        .line_height(px(14.))
+        .gap_1()
+        .child(
+            div()
+                .w(px(50.))
+                .flex_shrink_0()
+                .text_color(rgb(ui::colors().muted))
+                .child(tr(label)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(comparison_path(path, other)),
+        )
+        .child(
+            div()
+                .min_w(px(65.))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_right()
+                .child(size),
+        )
+        .child(
+            div()
+                .min_w(px(106.))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_right()
+                .child(time),
+        )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TransferPage {
     Queue,
@@ -105,7 +176,7 @@ impl TransferRow {
             connected && (failed || matches!(self.progress.state, SftpTransferState::Cancelled));
         let cancel = !waiting && !self.cancel_requested && !finished(&self.progress.state);
         [
-            (waiting && connected).then_some(Name),
+            (waiting && view.editor_unavailable_reason().is_none()).then_some(Name),
             waiting.then_some(Skip),
             cancel.then_some(Cancel),
             (retry && self.transfer.is_some()).then_some(Resume),
@@ -175,6 +246,7 @@ impl FileTransferView {
         let Some(index) = indices.iter().position(|&i| self.queue.rows[i].id == id) else {
             return;
         };
+        self.transfers_collapsed = false;
         self.select_transfer_page(page);
         self.transfer_scroll
             .scroll_to_item_strict(index, ScrollStrategy::Center);
@@ -207,21 +279,23 @@ impl FileTransferView {
 
     fn render_conflict(&self, cx: &Context<Self>) -> Option<gpui::Div> {
         let (row, conflict) = self.pending_conflict()?;
-        let target = escaped_name(&conflict.destination).into_owned();
-        let name = target
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&target)
-            .to_owned();
+        let incoming = &conflict.incoming;
+        let existing = &conflict.existing;
+        let target = existing.path.as_ref();
+        let filename = match row.direction {
+            Direction::Upload => target.rsplit('/').next(),
+            Direction::Download => std::path::Path::new(target)
+                .file_name()
+                .and_then(|s| s.to_str()),
+        };
+        let name = escaped_name(filename.unwrap_or(target)).into_owned();
         let operation = match row.direction {
             Direction::Upload => i18n_key::SFTP_CONFLICT_UPLOAD,
             Direction::Download => i18n_key::SFTP_CONFLICT_DOWNLOAD,
         };
         let nested = match (&row.direction, &row.local) {
-            (Direction::Upload, _) => row.remote != conflict.destination.as_ref(),
-            (Direction::Download, LocalTarget::Ready(path)) => {
-                path.to_string_lossy() != conflict.destination.as_ref()
-            }
+            (Direction::Upload, _) => row.remote != target,
+            (Direction::Download, LocalTarget::Ready(path)) => path.to_string_lossy() != target,
             _ => false,
         };
         let multiple = nested
@@ -248,8 +322,9 @@ impl FileTransferView {
             div()
                 .flex()
                 .flex_col()
+                .flex_shrink_0()
                 .min_w_0()
-                .gap_1()
+                .gap(px(2.))
                 .px_2()
                 .py_1()
                 .bg(rgb(ui::colors().raised))
@@ -257,34 +332,59 @@ impl FileTransferView {
                 .child(
                     div()
                         .id("sftp-conflict-target")
-                        .tooltip(ui::hint(target))
+                        .tooltip(ui::hint(escaped_name(target).into_owned()))
                         .flex()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .truncate()
                                 .text_color(rgb(ui::colors().warning))
                                 .child(tr(operation)),
                         )
-                        .child(div().min_w_0().truncate().child(name)),
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .when(multiple, |card| {
+                            let pending = conflict.clone();
+                            card.child(
+                                ui::checkbox(
+                                    "sftp-conflict-apply",
+                                    i18n_key::SFTP_APPLY_BATCH,
+                                    checked,
+                                )
+                                .flex_shrink_0()
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        if view.queue_actions_allowed()
+                                            && view
+                                                .pending_conflict()
+                                                .is_some_and(|(_, current)| *current == pending)
+                                        {
+                                            view.apply_conflict =
+                                                (!checked).then(|| pending.clone());
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
+                        }),
                 )
-                .when(multiple, |card| {
-                    let pending = conflict.clone();
-                    card.child(
-                        ui::checkbox("sftp-conflict-apply", i18n_key::SFTP_APPLY_BATCH, checked)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if view.queue_actions_allowed()
-                                    && view
-                                        .pending_conflict()
-                                        .is_some_and(|(_, current)| *current == pending)
-                                {
-                                    view.apply_conflict = (!checked).then(|| pending.clone());
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                })
+                .child(comparison_row(
+                    "sftp-conflict-incoming",
+                    i18n_key::SFTP_CONFLICT_INCOMING,
+                    &incoming.path,
+                    target,
+                    incoming.size,
+                    incoming.modified,
+                ))
+                .child(comparison_row(
+                    "sftp-conflict-existing",
+                    i18n_key::SFTP_CONFLICT_EXISTING,
+                    target,
+                    &incoming.path,
+                    existing.size,
+                    existing.modified,
+                ))
                 .child(actions),
         )
     }
@@ -506,19 +606,20 @@ impl FileTransferView {
             })
             .child(count.to_string())
             .on_click(cx.listener(move |view, _, _, cx| {
+                view.transfers_collapsed = false;
                 view.select_transfer_page(page);
                 cx.notify();
             }))
     }
 
-    fn transfer_header(
-        &self,
-        pages: &[(TransferPage, usize)],
-        count: usize,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
+    fn transfer_header(&self, pages: &[(TransferPage, usize)], cx: &Context<Self>) -> gpui::Div {
+        let (glyph, label) = if self.transfers_collapsed {
+            (Icon::ChevronUp, i18n_key::SFTP_EXPAND_TRANSFERS)
+        } else {
+            (Icon::ChevronDown, i18n_key::SFTP_COLLAPSE_TRANSFERS)
+        };
         let mut header = div()
-            .h(px(28.))
+            .h(px(FILE_ROW_HEIGHT))
             .flex_shrink_0()
             .px(px(6.))
             .flex()
@@ -527,14 +628,19 @@ impl FileTransferView {
             .border_t_1()
             .border_color(rgb(ui::colors().border))
             .bg(rgb(ui::colors().surface))
-            .text_size(px(11.));
-        if pages.len() > 1 {
-            for &(page, count) in pages {
-                header = header.child(self.page_button(page, count, cx));
-            }
-            header = header.child(div().flex_1());
-        } else {
-            let label = match self.transfer_page {
+            .text_size(px(11.))
+            .child(
+                icon_button("toggle-file-transfers", glyph, label)
+                    .debug_selector(|| "toggle-file-transfers".into())
+                    .size(px(ui::metrics::CONTROL_COMPACT))
+                    .tab_index(0)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.transfers_collapsed = !view.transfers_collapsed;
+                        cx.notify();
+                    })),
+            );
+        if let &[(page, count)] = pages {
+            let label = match page {
                 TransferPage::Queue => {
                     rustterm::trf!(i18n_key::SFTP_TRANSFER_ITEM_COUNT, count = count)
                 }
@@ -546,6 +652,14 @@ impl FileTransferView {
                     .unwrap_or_else(|| format!("{} · {count}", tr(i18n_key::SFTP_HISTORY))),
             };
             header = header.child(div().flex_1().min_w_0().truncate().child(label));
+        } else {
+            for &(page, count) in pages {
+                header = header.child(self.page_button(page, count, cx));
+            }
+            header = header.child(div().flex_1());
+        }
+        if self.transfers_collapsed {
+            return header;
         }
         match self.transfer_page {
             TransferPage::Queue
@@ -648,6 +762,17 @@ impl FileTransferView {
         {
             self.select_transfer_page(page);
         }
+        // Conflict decisions must remain available even when the row list is folded.
+        let dock = div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0()
+            .child(self.transfer_header(&pages, cx))
+            .children(self.render_conflict(cx));
+        if self.transfers_collapsed {
+            return dock;
+        }
         let indices = self.transfer_page.indices(&self.queue.rows);
         let count = indices.len();
         let list = uniform_list(
@@ -667,27 +792,20 @@ impl FileTransferView {
         .min_w_0()
         .h_full()
         .track_scroll(self.transfer_scroll.clone());
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .min_w_0()
-            .child(self.transfer_header(&pages, count, cx))
-            .children(self.render_conflict(cx))
-            .child(
-                div()
-                    .relative()
-                    .min_w_0()
-                    .h(px(count.min(4) as f32 * FILE_ROW_HEIGHT))
-                    .flex_shrink_0()
-                    .pr(px(ui::SCROLLBAR_WIDTH))
-                    .child(list)
-                    .child(ui::scrollbars(
-                        "sftp-transfers-scrollbar",
-                        None,
-                        Some(self.transfer_scroll.0.borrow().base_handle.clone()),
-                    )),
-            )
+        dock.child(
+            div()
+                .relative()
+                .min_w_0()
+                .h(px(count.min(4) as f32 * FILE_ROW_HEIGHT))
+                .min_h(px(FILE_ROW_HEIGHT))
+                .pr(px(ui::SCROLLBAR_WIDTH))
+                .child(list)
+                .child(ui::scrollbars(
+                    "sftp-transfers-scrollbar",
+                    None,
+                    Some(self.transfer_scroll.0.borrow().base_handle.clone()),
+                )),
+        )
     }
 
     fn render_transfer(&self, row: &TransferRow, cx: &mut Context<Self>) -> AnyElement {
@@ -764,5 +882,22 @@ impl FileTransferView {
             })
             .children(row.actions(self, cx).map(|action| action.button(id, cx)))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::comparison_path;
+
+    #[test]
+    fn conflict_paths_show_the_first_difference_even_after_a_long_common_prefix() {
+        let incoming = "/共享目录/存档/2026/服务器甲/报表\n.txt";
+        let existing = "/共享目录/存档/2026/服务器乙/报表\n.txt";
+        let label = comparison_path(incoming, existing);
+        assert!(label.starts_with('…') && label.contains('甲'));
+        assert!(comparison_path(existing, incoming).contains('乙'));
+        assert!(label.ends_with(r"报表\n.txt"));
+        let drive = r"D:\work\doc.txt";
+        assert_eq!(comparison_path(drive, "/docs/doc.txt"), drive);
     }
 }

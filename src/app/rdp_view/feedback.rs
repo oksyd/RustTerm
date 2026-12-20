@@ -2,7 +2,7 @@
 //! The owning subsystem retains its state until that specific message is resolved.
 use super::clipboard::{ContentKind, Feedback, Operation};
 use super::*;
-use gpui::{AnyElement, CursorStyle, MouseButton, div, px, rgb};
+use gpui::{AnyElement, div, px, rgb};
 use std::time::Duration;
 use ui::Icon;
 
@@ -201,7 +201,10 @@ impl RdpView {
     pub(super) fn feedback_row(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let item = self.active_item();
         self.schedule_hint_expiry(item.as_ref(), cx);
-        let item = item?;
+        Some(self.feedback_controls(item?, cx))
+    }
+
+    fn feedback_controls(&self, item: Item, cx: &Context<Self>) -> AnyElement {
         let mut row = div()
             .flex()
             .min_w_0()
@@ -269,14 +272,14 @@ impl RdpView {
                 })),
             );
         }
-        Some(row.into_any_element())
+        row.into_any_element()
     }
 
     pub(super) fn fullscreen_feedback(
         &mut self,
-        window: &Window,
+        expanded: bool,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    ) -> Option<AnyElement> {
         if !self.fullscreen
             || self.menu.is_some()
             || !self.preedit.is_empty()
@@ -285,37 +288,98 @@ impl RdpView {
         {
             return None;
         }
-        let row = self.feedback_row(cx)?;
-        let width = (window.viewport_size().width - px(24.)).clamp(px(0.), px(440.));
-        let mut panel = div()
-            .absolute()
-            .bottom(px(12.))
-            .left(px(12.))
-            .w(width)
-            .px_2()
+        let item = self.active_item();
+        // An indicator alone doesn't expose the action. Give the user time
+        // to act once they reveal the bar.
+        self.schedule_hint_expiry(
+            item.as_ref()
+                .filter(|item| expanded || item.action.is_none()),
+            cx,
+        );
+        // Active range reads carry real byte counts. A clipboard offer alone
+        // has no transfer activity, and errors retain their own actions.
+        let transfer = item
+            .as_ref()
+            .is_none_or(|item| item.kind == Kind::Progress)
+            .then(|| self.transfer_activity())
+            .flatten()
+            .filter(|t| t.failed == 0);
+        let (icon, color) = if let Some(transfer) = &transfer {
+            (transfer.source.icon(), ui::colors().accent)
+        } else {
+            let message = item.as_ref()?;
+            match message.kind {
+                Kind::Error | Kind::Warning => (Icon::Warning, message.color()),
+                Kind::Progress => (Icon::History, ui::colors().accent),
+                Kind::Hint => match message.source {
+                    Source::ReceivedFiles(_) => (Icon::Check, ui::colors().success),
+                    Source::Clipboard(_) if message.action.is_some() => {
+                        (Icon::Warning, ui::colors().warning)
+                    }
+                    Source::Clipboard(_) => (Icon::Copy, message.color()),
+                    _ => (Icon::Desktop, message.color()),
+                },
+            }
+        };
+        let glyph = ui::icon(icon).size(px(14.)).text_color(rgb(color));
+        if !expanded {
+            // A passive mark under the reveal tab must not enlarge its hitbox.
+            return Some(
+                div()
+                    .debug_selector(|| "rdp-feedback-indicator".into())
+                    .absolute()
+                    .top(gpui::relative(1.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .px_1()
+                            .py(px(2.))
+                            .rounded_b(px(4.))
+                            .bg(rgb(ui::colors().raised))
+                            .child(glyph),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let row = div()
+            .w_full()
             .h(px(32.))
-            .rounded(px(6.))
-            .bg(rgb(ui::colors().raised))
-            .border_1()
-            .border_color(rgb(ui::colors().border))
-            .text_size(px(12.))
+            .flex_shrink_0()
+            .px_2()
             .flex()
             .items_center()
-            .occlude()
-            .cursor(CursorStyle::Arrow)
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(row);
-        for &(button, _) in input::DESKTOP_MOUSE_BUTTONS {
-            panel = panel
-                .on_mouse_down(button, move |_, window, cx| {
-                    if button == MouseButton::Left {
-                        window.prevent_default();
-                    }
-                    cx.stop_propagation();
-                })
-                .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
+            .gap_2()
+            .bg(rgb(ui::colors().raised))
+            .border_1()
+            .border_t_0()
+            .border_color(rgb(ui::colors().border))
+            .rounded_b(px(6.))
+            .text_size(px(12.))
+            .child(glyph);
+        if let Some(transfer) = transfer {
+            return Some(
+                row.id(("rdp-transfer-progress", self.index))
+                    .debug_selector(|| "rdp-transfer-progress".into())
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(ui::colors().selected)))
+                    .tooltip(ui::hint(transfer.detail.clone()))
+                    .child(div().flex_1().min_w_0().truncate().child(transfer.detail))
+                    .child(ui::icon(Icon::ChevronRight).size(px(14.)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.show_transfer_actions(window, cx);
+                    }))
+                    .into_any_element(),
+            );
         }
-        Some(panel)
+        Some(
+            row.child(self.feedback_controls(item?, cx))
+                .into_any_element(),
+        )
     }
 }
 
@@ -448,6 +512,8 @@ mod tests {
                 view.clipboard.feedback,
                 Some(clipboard::Feedback::NoFileRead)
             ));
+            view.toolbar_visible = false;
+            view.toolbar_pinned = false;
             view.handle_event(
                 RdpEvent::SharedFolders {
                     enabled: true,
@@ -456,6 +522,18 @@ mod tests {
                 window,
                 cx,
             );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-feedback-indicator").is_some());
+        cx.background_executor.advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        desktop.update_in(cx, |view, _, cx| {
+            assert!(
+                view.active_item()
+                    .is_some_and(|item| item.action == Some(super::FeedbackAction::ShareFolder)),
+                "an action hidden in the collapsed bar should still be offered on reveal"
+            );
+            view.show_fullscreen_bar(cx);
         });
         cx.run_until_parked();
         let share = cx
@@ -557,6 +635,100 @@ mod tests {
     }
 
     #[gpui::test]
+    fn fullscreen_transfer_indicator_only_tracks_file_reads(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = test_support::connected_desktop(app);
+        let revision = view.update_in(cx, |v, window, cx| {
+            window.toggle_fullscreen();
+            v.fullscreen = true;
+            v.toolbar_pinned = true;
+            offer_files(v, window, cx, false, RdpClipboardEvent::PasteSent)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-transfer-progress").is_none());
+        for (stage, visible) in [
+            (RdpFileStage::Reading, true),
+            (RdpFileStage::Released, false),
+        ] {
+            view.update_in(cx, |v, w, cx| {
+                v.handle_event(transfer(revision, stage, 2048), w, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("rdp-transfer-progress").is_some(), visible);
+        }
+    }
+
+    #[gpui::test]
+    fn fullscreen_transfer_progress_opens_details_without_sending_a_desktop_click(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = test_support::connected_desktop(app);
+        let revision = view.update_in(cx, |v, window, cx| {
+            window.toggle_fullscreen();
+            v.fullscreen = true;
+            v.toolbar_pinned = true;
+            let revision = offer_files(v, window, cx, false, RdpClipboardEvent::PasteSent);
+            v.handle_event(transfer(revision, RdpFileStage::Reading, 2048), window, cx);
+            revision
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("rdp-transfer-progress").unwrap().center();
+        cx.simulate_mouse_down(button, gpui::MouseButton::Left, Default::default());
+        view.read_with(cx, |v, _| assert!(v.pressed_buttons.is_empty()));
+        cx.simulate_mouse_up(button, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-active-transfer").is_some());
+        view.update_in(cx, |v, window, cx| {
+            assert!(v.menu_focus.is_focused(window));
+            v.handle_event(transfer(revision, RdpFileStage::Reading, 4096), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-active-transfer").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-transfer-progress").is_some());
+        view.read_with(cx, |v, _| assert!(v.clipboard.files_ready()));
+    }
+
+    #[gpui::test]
+    fn fullscreen_feedback_follows_the_connection_bar_and_releases_the_taskbar(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use gpui::px;
+        let (view, cx, _session) = test_support::connected_desktop(app);
+        view.update_in(cx, |v, window, cx| {
+            window.toggle_fullscreen();
+            v.fullscreen = true;
+            v.toolbar_visible = false;
+            v.toolbar_pinned = false;
+            v.clipboard.feedback = Some(clipboard::Feedback::RemoteEmpty);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("rdp-dismiss").is_none(),
+            "no controls over the remote taskbar"
+        );
+        let mark = cx.debug_bounds("rdp-feedback-indicator").unwrap();
+        cx.simulate_mouse_move(mark.center(), None, Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.toolbar_visible, "the indicator is passive")
+        });
+        view.update_in(cx, |v, _, cx| {
+            v.set_fullscreen_bar_position(0., cx);
+            v.show_fullscreen_bar(cx);
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds("rdp-dismiss").unwrap();
+        let exit = cx.debug_bounds("rdp-exit-fullscreen").unwrap();
+        assert!(close.top() >= exit.bottom() && close.top() < exit.bottom() + px(32.));
+        assert!((close.center().x - exit.center().x).abs() < px(24.));
+        view.update_in(cx, |v, _, cx| v.set_fullscreen_bar_position(1., cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-dismiss").unwrap().left() > close.left());
+    }
+
+    #[gpui::test]
     fn fullscreen_dismissal_only_removes_the_visible_message(app: &mut gpui::TestAppContext) {
         let (view, cx, _session) = test_support::connected_desktop(app);
         cx.update(|window, cx| {
@@ -565,7 +737,7 @@ mod tests {
                 view.fullscreen = true;
                 view.toolbar_visible = false;
                 view.toolbar_pinned = false;
-                view.notice = Some(i18n_key::RDP_CONTROL_CLIPBOARD_HELP);
+                view.notice = Some(i18n_key::RDP_RELATIVE_MOUSE_HELP);
                 view.clipboard.feedback = Some(clipboard::Feedback::RemoteEmpty);
                 view.handle_event(
                     RdpEvent::RequestRejected(rustterm::rdp::RdpError::InputBusy),
@@ -580,6 +752,9 @@ mod tests {
                 );
             });
         });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-feedback-indicator").is_some());
+        view.update_in(cx, |this, _, cx| this.show_fullscreen_bar(cx));
         cx.run_until_parked();
         for remaining in [3, 2] {
             let button = cx
@@ -620,7 +795,7 @@ mod tests {
                 view.control = control::KeyboardControl::Limited(Message::new(
                     i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
                 ));
-                view.notice = Some(i18n_key::RDP_CONTROL_CLIPBOARD_HELP);
+                view.notice = Some(i18n_key::RDP_RELATIVE_MOUSE_HELP);
                 cx.notify();
             });
         });

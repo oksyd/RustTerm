@@ -169,10 +169,9 @@ impl Workspace {
             return None;
         }
         candidates.into_iter().find_map(|id| {
-            let Some(Pane::Terminal(view)) = self.panes.get(&id) else {
-                return None;
-            };
-            if self.pane_profiles.previous_target(id) || view.read(cx).is_container() {
+            if !matches!(self.panes.get(&id), Some(Pane::Terminal(_)))
+                || self.pane_profiles.previous_target(id)
+            {
                 return None;
             }
             let profile = self.profile_for_pane(id, cx)?;

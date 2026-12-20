@@ -115,13 +115,19 @@ settings-show-connection-details-help = Show the type and address below each con
 
 settings-shortcuts = Shortcuts
 settings-toggle-connection-sidebar = Toggle connection sidebar
+settings-shortcut-search = Find an action or key combination
+settings-shortcut-empty = No matching shortcuts
+settings-shortcut-customizable = Customizable
+settings-shortcut-workspace = Workspace
+settings-shortcut-previous-tab = Previous tab
+settings-shortcut-edit-profile = Edit selected connection or group
+settings-shortcut-release = Release remote control
+settings-shortcut-focus-bar = Focus connection bar in full screen
 settings-shortcut-record = Press a shortcut…
 settings-shortcut-unassigned = Unassigned
 settings-shortcut-clear = Clear shortcut
 settings-shortcut-default = Restore default
-settings-shortcut-hint =
-    Shortcuts work only when RustTerm is active.
-    Select a shortcut and press the new keys. Press Esc to cancel.
+settings-shortcut-hint = Shortcuts work only in RustTerm. Select a binding to change it. Esc cancels.
 settings-shortcut-unsupported = Press a modified key or a function key.
 settings-shortcut-conflict = Shortcut in use. Replacing it will change both bindings.
 settings-shortcut-fixed = { $shortcut } is reserved for “{ $action }”.

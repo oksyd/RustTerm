@@ -1407,10 +1407,20 @@ mod tests {
 
     #[tokio::test]
     async fn collision_choices_are_limited_to_similar_destinations_and_cancel_cleanly() {
+        let item = |path: &'static str| conflicts::ConflictItem {
+            path: path.into(),
+            size: None,
+            modified: None,
+        };
+        let collision = |kind, name| conflicts::Collision {
+            kind,
+            incoming: item("source"),
+            existing: item(name),
+        };
         let policy = SftpConflictPolicy::ask();
         let state = running_transfer();
         let (decision, _) = tokio::join!(
-            policy.resolve(SftpConflictKind::File, "notes.txt", &state),
+            policy.resolve(collision(SftpConflictKind::File, "notes.txt"), &state),
             async {
                 let conflict = next_collision(&state).await;
                 assert!(!conflict.answer(SftpDecision::Merge, false));
@@ -1419,7 +1429,7 @@ mod tests {
             }
         );
         assert_eq!(decision.unwrap(), SftpDecision::Skip);
-        let folder = policy.resolve(SftpConflictKind::Directory, "logs", &state);
+        let folder = policy.resolve(collision(SftpConflictKind::Directory, "logs"), &state);
         tokio::select! {
             biased;
             _ = folder => panic!("skipping files must not discard a complete directory"),
@@ -1434,7 +1444,7 @@ mod tests {
             bounded(
                 &state.cancel,
                 Duration::from_secs(3),
-                next.resolve(SftpConflictKind::Incompatible, "link", &state)
+                next.resolve(collision(SftpConflictKind::Incompatible, "link"), &state)
             ),
             async {
                 let pending = next_collision(&state).await;
@@ -1521,6 +1531,11 @@ mod tests {
             let (result, ()) = tokio::join!(plan.run(&raw, &client.0, &state), async {
                 let prompt = next_collision(&state).await;
                 assert_eq!(prompt.kind, SftpConflictKind::File);
+                assert_eq!(prompt.incoming.path.as_ref(), source.to_string_lossy());
+                assert_eq!(prompt.incoming.size, Some(3));
+                assert!(prompt.incoming.modified.is_some());
+                assert_eq!(prompt.existing.path.as_ref(), path);
+                assert_eq!(prompt.existing.modified, Some(1));
                 match path {
                     "/folder" => {
                         remote.files.lock().unwrap().remove(path);
@@ -1578,15 +1593,23 @@ mod tests {
             let (result, ()) = tokio::join!(plan.run(&raw, &client.0, &state), async {
                 let folder = next_collision(&state).await;
                 assert_eq!(folder.kind, SftpConflictKind::Directory);
+                assert_eq!(folder.incoming.path.as_ref(), "/docs");
+                assert_eq!(folder.incoming.modified, None);
+                assert_eq!(folder.incoming.size, None);
+                assert_eq!(folder.existing.size, None);
                 assert!(folder.answer(SftpDecision::Merge, true));
                 for _ in 0..2 {
                     let conflict = next_collision(&state).await;
                     assert_eq!(conflict.kind, SftpConflictKind::File);
-                    assert_eq!(
-                        std::fs::read(conflict.destination.as_ref()).unwrap(),
-                        b"old"
-                    );
-                    let action = if conflict.destination.ends_with("a.txt") {
+                    let path = std::path::Path::new(conflict.existing.path.as_ref());
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    assert_eq!(conflict.incoming.path.as_ref(), format!("/docs/{name}"));
+                    assert_eq!(conflict.incoming.size, Some(5));
+                    assert_eq!(conflict.incoming.modified, Some(1));
+                    assert_eq!(conflict.existing.size, Some(3));
+                    assert!(conflict.existing.modified.is_some());
+                    assert_eq!(std::fs::read(path).unwrap(), b"old");
+                    let action = if path.ends_with("a.txt") {
                         SftpDecision::Replace
                     } else {
                         SftpDecision::KeepBoth

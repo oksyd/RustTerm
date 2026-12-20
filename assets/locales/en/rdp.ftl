@@ -16,6 +16,8 @@ rdp-allow-remote-applications-to-use-the-local-microphone = Allow remote applica
 
 rdp-automatic = Automatic
 
+rdp-cancel-connection = Cancel connection
+
 rdp-cancel-file-transfer = Cancel file transfer
 
 rdp-cannot-borrow-wayland-surface = Cannot borrow the native Wayland surface
@@ -61,7 +63,13 @@ rdp-prevent-idle-help = After 30 seconds without input, briefly move the remote 
 rdp-connection-information = Connection information
 rdp-toolbar-metrics-help = Network round-trip time and desktop frame rate · Click for connection information
 
-rdp-control-clipboard-help = Click the remote desktop to take control. Press and release Ctrl+Alt alone to return to this computer. In full screen, Ctrl+Alt+Home focuses the connection bar. Use Tab to move between buttons and Esc to return to the desktop. Ctrl+Alt+End opens the remote Windows security screen. Ctrl+V pastes the clipboard or selected files. In a remote Linux terminal, use Ctrl+Shift+C to copy and Ctrl+Shift+V to paste.
+rdp-shortcuts-control = Click the remote desktop to take control
+rdp-shortcuts-bar = Full-screen connection bar
+rdp-shortcuts-move = Move between buttons
+rdp-shortcuts-return = Return to desktop
+rdp-shortcuts-clipboard = Clipboard
+rdp-shortcuts-linux-copy = Copy in a Linux terminal
+rdp-shortcuts-linux-paste = Paste in a Linux terminal
 
 rdp-control-release-help = Click the remote desktop to take control. Alt+Tab switches remote apps in either window mode. Press and release Ctrl and left Alt alone to return to this computer. Right Alt (AltGr) remains available for typing.
 
@@ -133,6 +141,8 @@ rdp-desktop-width-pixels = Desktop width (pixels)
 
 rdp-display-and-performance = Display and performance
 
+rdp-desktop-effects = Desktop effects
+rdp-effects-changed = { $count } changed
 rdp-display-quality = Display quality
 rdp-smoothness = Smooth
 rdp-smoothness-description = Allows lossy image compression at up to 60 FPS. Actual performance depends on the server and connection.
@@ -182,7 +192,7 @@ rdp-lower-bandwidth = Lower bandwidth
 
 rdp-matches-local-display-scaling-when-connecting = Matches local display scaling when connecting.
 
-rdp-microphone-access-is-off-by-default-it-can-be-paused = Microphone access is off by default. It can be paused in the desktop menu and stops while RustTerm is locked.
+rdp-microphone-access-is-off-by-default-it-can-be-paused = Off by default. Pausing the microphone in the desktop menu keeps it paused if this tab reconnects. Capture stops while RustTerm is locked.
 
 rdp-mute-remote-audio = Mute remote audio
 

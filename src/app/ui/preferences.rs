@@ -123,7 +123,7 @@ pub fn disclosure(
     id: &'static str,
     label: &'static str,
     open: bool,
-    summary: Option<&'static str>,
+    summary: Option<gpui::SharedString>,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -140,7 +140,12 @@ pub fn disclosure(
         .focus(|style| style.border_color(rgb(colors().accent)))
         .child(div().flex_1().min_w_0().truncate().child(label))
         .when_some(summary, |row, text| {
-            row.child(div().text_color(rgb(colors().muted)).child(text))
+            row.child(
+                div()
+                    .debug_selector(move || format!("{id}-summary"))
+                    .text_color(rgb(colors().muted))
+                    .child(text),
+            )
         })
         .child(icon(if open {
             Icon::ChevronDown

@@ -224,61 +224,6 @@ impl ProfileForm {
             })
             .into_any_element()
     }
-
-    pub(super) fn desktop_effects(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.rdp.settings.session;
-        column()
-            .child(self.rdp_toggle(
-                "rdp-wallpaper",
-                i18n_key::RDP_WALLPAPER,
-                s.wallpaper,
-                |c| c.session.wallpaper = !c.session.wallpaper,
-                cx,
-            ))
-            .child(self.rdp_toggle(
-                "rdp-full-window-drag",
-                i18n_key::RDP_FULL_WINDOW_DRAG,
-                s.show_window_contents,
-                |c| c.session.show_window_contents = !c.session.show_window_contents,
-                cx,
-            ))
-            .child(self.rdp_toggle(
-                "rdp-menu-animations",
-                i18n_key::RDP_MENU_ANIMATIONS,
-                s.menu_animations,
-                |c| c.session.menu_animations = !c.session.menu_animations,
-                cx,
-            ))
-            .child(self.rdp_toggle(
-                "rdp-window-themes",
-                i18n_key::RDP_WINDOW_THEMES,
-                s.themes,
-                |c| c.session.themes = !c.session.themes,
-                cx,
-            ))
-            .child(self.rdp_toggle(
-                "rdp-font-smoothing",
-                i18n_key::RDP_FONT_SMOOTHING,
-                s.font_smoothing,
-                |c| c.session.font_smoothing = !c.session.font_smoothing,
-                cx,
-            ))
-            .child(self.rdp_toggle(
-                "rdp-cursor-shadow",
-                i18n_key::RDP_CURSOR_SHADOW,
-                s.cursor_shadow,
-                |c| c.session.cursor_shadow = !c.session.cursor_shadow,
-                cx,
-            ))
-            .child(self.rdp_toggle(
-                "rdp-cursor-blink",
-                i18n_key::RDP_CURSOR_BLINK,
-                s.cursor_settings,
-                |c| c.session.cursor_settings = !c.session.cursor_settings,
-                cx,
-            ))
-            .into_any_element()
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

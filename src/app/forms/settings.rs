@@ -288,7 +288,8 @@ impl SettingsForm {
 
     pub fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
         match self.section {
-            SettingsSection::General | SettingsSection::Shortcuts => Vec::new(),
+            SettingsSection::General => Vec::new(),
+            SettingsSection::Shortcuts => vec![self.shortcut_editor.filter.clone()],
             SettingsSection::Appearance => {
                 let mut inputs = self.fields.selected_inputs(FONT_FIELDS);
                 inputs.extend(self.fields.selected_inputs(COLOR_FIELDS));
@@ -488,10 +489,18 @@ impl Render for SettingsForm {
                     ))
                 },
             ));
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(tr(self.section.label()))
+            .when(self.section == SettingsSection::Shortcuts, |header| {
+                header.child(self.shortcut_filter(cx))
+            });
         ui::preferences_layout(
             navigation,
             ("settings-content", self.section as usize),
-            tr(self.section.label()),
+            header,
             body,
             self.scroll_handle(),
             compact,
@@ -566,6 +575,43 @@ fn parse_color(value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn shortcut_reference_finds_actions_by_binding_and_keeps_shell_shortcuts_separate(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = app.add_window_view(|_, cx| {
+            let settings = Settings::default();
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+        });
+        form.update_in(cx, |form, window, cx| {
+            window.activate_window();
+            form.select_section(SettingsSection::Shortcuts, window, cx);
+            form.focus(window, cx);
+        });
+        cx.run_until_parked();
+        let search = cx.debug_bounds("shortcut-filter").unwrap();
+        let scroll = form.read_with(cx, |v, _| v.scroll_handle());
+        assert!(scroll.max_offset().height > px(0.));
+        cx.simulate_input("ctrl shift r");
+        cx.run_until_parked();
+        form.read_with(cx, |v, cx| {
+            assert_eq!(v.shortcut_editor.filter.read(cx).value(), "ctrl shift r")
+        });
+        let reconnect = cx.debug_bounds("shortcut-Ctrl+Shift+R").unwrap();
+        assert_eq!(scroll.max_offset().height, px(0.));
+        assert!(
+            search.bottom() < reconnect.top() && reconnect.bottom() <= scroll.bounds().bottom()
+        );
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(tr(i18n_key::TERMINAL_SHELL_SEARCH_HISTORY));
+        cx.run_until_parked();
+        let shell = cx.debug_bounds("shortcut-Ctrl+R").unwrap();
+        assert_eq!(scroll.max_offset().height, px(0.));
+        assert!(search.bottom() < shell.top() && shell.bottom() <= scroll.bounds().bottom());
+        assert!(!form.read_with(cx, |v, cx| v.is_dirty(cx)));
+    }
 
     #[gpui::test]
     fn narrow_navigation_gives_the_selected_label_room_and_keeps_every_section_clickable(

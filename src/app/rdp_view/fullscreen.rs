@@ -443,6 +443,7 @@ impl RdpView {
     pub(super) fn render_fullscreen_bar(
         &self,
         visible: bool,
+        feedback: Option<AnyElement>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -471,6 +472,8 @@ impl RdpView {
                     i18n_key::RDP_SHOW_CONNECTION_BAR,
                 )
                 .w(px(TRIGGER_WIDTH))
+                .relative()
+                .children(feedback)
                 .h(px(TOUCH_TARGET))
                 .tab_stop(false)
                 .occlude()
@@ -497,6 +500,7 @@ impl RdpView {
                 .bg(rgb(ui::colors().muted))
                 .border_b_1()
                 .border_color(rgb(ui::colors().raised))
+                .children(feedback)
                 .child(self.toolbar_trigger(cx));
             return Some(self.place_fullscreen_bar(tab, false, window, cx));
         }
@@ -516,7 +520,7 @@ impl RdpView {
             .border_1()
             .border_t_0()
             .border_color(rgb(ui::colors().border))
-            .rounded_b(px(6.))
+            .when(feedback.is_none(), |bar| bar.rounded_b(px(6.)))
             .when(self.window_state.rendering(cx).shadows(), |bar| {
                 bar.shadow_sm()
             })
@@ -526,19 +530,6 @@ impl RdpView {
                 }
             })
             .id(("rdp-floating-controls", index))
-            .on_hover(cx.listener(|this, hovered, _, cx| {
-                this.toolbar_hovered = *hovered;
-                if *hovered {
-                    this.show_fullscreen_bar(cx);
-                } else {
-                    this.hide_fullscreen_bar_later(cx);
-                }
-            }))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.render_toolbar_pin(cx).when(touch, touch_button))
             .child(self.render_session_title(cx).when(touch, touch_height))
             .when(self.show_toolbar_metrics(window), |bar| {
@@ -604,8 +595,27 @@ impl RdpView {
             )
             .child(window_controls);
         let bar = bar
+            .flex()
+            .flex_col()
+            .w(px(BAR_WIDTH))
             .occlude()
+            .cursor(CursorStyle::Arrow)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                this.toolbar_hovered = *hovered;
+                if *hovered {
+                    this.show_fullscreen_bar(cx);
+                } else {
+                    this.hide_fullscreen_bar_later(cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(controls.child(actions))
+            .children(feedback)
             .child(self.toolbar_drag_listener(cx));
         Some(self.place_fullscreen_bar(bar, true, window, cx))
     }

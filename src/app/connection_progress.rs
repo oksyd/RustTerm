@@ -59,6 +59,14 @@ impl Attempt {
         self.path.borrow().ssh_outage
     }
 
+    pub fn ssh_password_rejected(&self) -> bool {
+        self.path.borrow().ssh_password_rejected
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Path> {
+        self.path.clone()
+    }
+
     pub fn gateway_reached(&self) -> bool {
         let path = self.path.borrow();
         path.ssh_outage.is_none()

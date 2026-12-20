@@ -1,5 +1,6 @@
+use super::docker::{Container, DockerClient};
 use super::*;
-use crate::{config::ssh::ServiceIdentity, docker::DockerClient, session::exec::ExecClient};
+use crate::{config::ssh::ServiceIdentity, session::exec::ExecClient};
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -226,7 +227,7 @@ pub(super) fn parse_host(text: &str, ssh_port: u16) -> Result<Vec<DiscoveredServ
 }
 
 pub(super) fn docker_services(
-    containers: Vec<crate::docker::Container>,
+    containers: Vec<Container>,
 ) -> Result<Vec<DiscoveredService>, String> {
     let mut services = BTreeMap::new();
     for container in containers.into_iter().filter(|c| c.running()) {
@@ -309,7 +310,7 @@ pub(super) fn start(
 ) -> (mpsc::Receiver<Sample>, JoinHandle<()>) {
     let (send, receive) = mpsc::channel(1);
     let task = tokio::spawn(async move {
-        let docker = DockerClient::new(exec.clone(), Default::default());
+        let mut docker = DockerClient::new(&exec);
         let mut events = None;
         let mut next_docker = Instant::now();
         let mut next_events = Instant::now();
@@ -376,7 +377,7 @@ pub(super) fn start(
             tokio::select! { _ = stop.cancelled() => break, result = send.send(sample) => if result.is_err() { break; } }
             let event = async {
                 match &mut events {
-                    Some(events) => events.next().await,
+                    Some(events) => events.changed().await,
                     None => std::future::pending().await,
                 }
             };
@@ -384,8 +385,8 @@ pub(super) fn start(
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
                 result = refresh.changed() => { if result.is_err() { break; } refresh.borrow_and_update(); next_docker = Instant::now(); },
-                update = event => {
-                    if !matches!(update, Some(Ok(_))) { events = None; next_events = Instant::now() + Duration::from_secs(30); }
+                connected = event => {
+                    if !connected { events = None; next_events = Instant::now() + Duration::from_secs(30); }
                     next_docker = Instant::now();
                     // Coalesce an event burst; a Compose restart can emit many
                     // records. Retain only a wake-up, never a history of events.

@@ -1,6 +1,8 @@
-use super::{SettingsForm, SettingsSection, setting_row};
+use super::{InputEvent, SettingsForm, SettingsSection, TextInput, section_heading, setting_row};
 use crate::app::ui::{self, ButtonStyle, Icon};
-use gpui::{Context, Div, FocusHandle, KeyDownEvent, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, Entity, FocusHandle, KeyDownEvent, Subscription, Window, div, prelude::*, px, rgb,
+};
 use rustterm::config::{ShortcutAction, ShortcutChord, Shortcuts};
 use rustterm::i18n::{messages as key, tr};
 
@@ -18,13 +20,25 @@ enum Edit {
 
 pub(super) struct ShortcutEditor {
     edit: Edit,
+    pub(super) filter: Entity<TextInput>,
+    _filter_changes: Subscription,
     buttons: [FocusHandle; ShortcutAction::ALL.len()],
     notice: Option<String>,
 }
 
 impl ShortcutEditor {
     pub(super) fn new(cx: &mut Context<SettingsForm>) -> Self {
+        let filter = cx.new(|cx| TextInput::new(key::SETTINGS_SHORTCUT_SEARCH, false, cx));
+        let changes = cx.subscribe(&filter, |this, _, event, cx| {
+            if matches!(event, InputEvent::Changed) {
+                this.shortcut_editor.cancel();
+                this.scroll_handle().set_offset(Default::default());
+                cx.notify();
+            }
+        });
         Self {
+            filter,
+            _filter_changes: changes,
             edit: Edit::Idle,
             buttons: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             notice: None,
@@ -63,8 +77,27 @@ impl SettingsForm {
             };
         } else {
             self.values.shortcuts.assign(action, Some(chord));
+            self.reveal_binding(action, cx);
         }
         cx.notify();
+    }
+
+    fn reveal_binding(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        let query = self
+            .shortcut_editor
+            .filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        if !matches_shortcut(
+            &query,
+            key::SETTINGS_SHORTCUT_CUSTOMIZABLE,
+            action.label(),
+            binding_label(&self.values.shortcuts, action),
+        ) {
+            self.clear_shortcut_filter(cx);
+        }
     }
 
     pub fn record_shortcut(
@@ -73,12 +106,25 @@ impl SettingsForm {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.section != SettingsSection::Shortcuts
-            || matches!(self.shortcut_editor.edit, Edit::Idle)
-        {
+        if self.section != SettingsSection::Shortcuts {
             return false;
         }
         let stroke = &event.keystroke;
+        let filter = self.shortcut_editor.filter.read(cx);
+        if filter.focus_handle().is_focused(window) && !filter.is_composing() {
+            // Enter in a reference search must not submit settings.
+            if matches!(stroke.key.as_str(), "enter" | "return") {
+                return true;
+            }
+            if stroke.key == "escape" && !stroke.modifiers.modified() && !filter.value().is_empty()
+            {
+                self.clear_shortcut_filter(cx);
+                return true;
+            }
+        }
+        if matches!(self.shortcut_editor.edit, Edit::Idle) {
+            return false;
+        }
         if stroke.key == "escape" && !stroke.modifiers.modified() {
             self.shortcut_editor.cancel();
             cx.notify();
@@ -104,6 +150,42 @@ impl SettingsForm {
         true
     }
 
+    fn clear_shortcut_filter(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_editor
+            .filter
+            .update(cx, |input, cx| input.clear(cx));
+        self.shortcut_editor.cancel();
+        self.scroll_handle().set_offset(Default::default());
+        cx.notify();
+    }
+
+    pub(super) fn shortcut_filter(&self, cx: &Context<Self>) -> Div {
+        let filter = &self.shortcut_editor.filter;
+        div()
+            .debug_selector(|| "shortcut-filter".into())
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(ui::metrics::BODY))
+            .font_weight(gpui::FontWeight::NORMAL)
+            .child(div().min_w_0().flex_1().child(filter.clone()))
+            .when(!filter.read(cx).value().is_empty(), |row| {
+                row.child(
+                    ui::icon_button(
+                        "shortcut-clear-filter",
+                        Icon::Close,
+                        key::WORKSPACE_CLEAR_FILTER,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_shortcut_filter(cx);
+                        this.shortcut_editor.filter.read(cx).focus(window);
+                    })),
+                )
+            })
+    }
+
     pub(super) fn shortcuts_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut page = div().flex().flex_col().gap_2().child(
             div()
@@ -111,7 +193,28 @@ impl SettingsForm {
                 .text_color(rgb(ui::colors().muted))
                 .child(tr(key::SETTINGS_SHORTCUT_HINT)),
         );
+        let query = self
+            .shortcut_editor
+            .filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let mut any = false;
         for action in ShortcutAction::ALL {
+            let binding = binding_label(&self.values.shortcuts, action);
+            if !matches_shortcut(
+                &query,
+                key::SETTINGS_SHORTCUT_CUSTOMIZABLE,
+                action.label(),
+                binding,
+            ) {
+                continue;
+            }
+            if !any {
+                page = page.child(section_heading(key::SETTINGS_SHORTCUT_CUSTOMIZABLE));
+                any = true;
+            }
             let handle = &self.shortcut_editor.buttons[action as usize];
             let recording = matches!(self.shortcut_editor.edit, Edit::Recording(a) if a == action)
                 && handle.is_focused(window);
@@ -137,7 +240,34 @@ impl SettingsForm {
                 );
             }
         }
-        page
+        for (title, items) in shortcut_groups() {
+            let mut shown = false;
+            for &(label, binding) in items {
+                let binding = tr(binding);
+                if !matches_shortcut(&query, title, label, binding) {
+                    continue;
+                }
+                if !shown {
+                    page = page.child(section_heading(title));
+                    shown = true;
+                    any = true;
+                }
+                page = page.child(reference_row(label, binding));
+            }
+            if shown && title == key::TERMINAL_SHELL_SHORTCUTS {
+                page = page.child(
+                    div()
+                        .text_color(rgb(ui::colors().muted))
+                        .child(tr(key::TERMINAL_SHELL_SHORTCUTS_NOTE)),
+                );
+            }
+        }
+        page.when(!any, |page| {
+            page.child(ui::empty_state(
+                Icon::Search,
+                tr(key::SETTINGS_SHORTCUT_EMPTY),
+            ))
+        })
     }
 
     fn shortcut_controls(
@@ -184,6 +314,7 @@ impl SettingsForm {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shortcut_editor.cancel();
                     this.values.shortcuts.assign(action, None);
+                    this.reveal_binding(action, cx);
                     cx.notify();
                 })),
             )
@@ -222,9 +353,12 @@ impl SettingsForm {
         )
         .debug_selector(|| "shortcut-replace".into())
         .on_click(cx.listener(|this, _, _, cx| {
-            if let Edit::Conflict { proposed, .. } = std::mem::take(&mut this.shortcut_editor.edit)
+            if let Edit::Conflict {
+                action, proposed, ..
+            } = std::mem::take(&mut this.shortcut_editor.edit)
             {
                 this.values.shortcuts = *proposed;
+                this.reveal_binding(action, cx);
                 cx.notify();
             }
         }));
@@ -284,6 +418,70 @@ impl SettingsForm {
     }
 }
 
+type ReferenceGroup = (&'static str, &'static [(&'static str, &'static str)]);
+
+fn shortcut_groups() -> [ReferenceGroup; 4] {
+    [
+        (key::SETTINGS_SHORTCUT_WORKSPACE, ShortcutChord::WORKSPACE),
+        (key::CONNECTIONS_TERMINAL, ShortcutChord::TERMINAL),
+        (
+            key::RDP_RDP_KEYBOARD_SHORTCUTS,
+            crate::app::rdp_view::DESKTOP_SHORTCUTS,
+        ),
+        (
+            key::TERMINAL_SHELL_SHORTCUTS,
+            &[
+                (key::TERMINAL_SHELL_SEARCH_HISTORY, "Ctrl+R"),
+                (key::TERMINAL_SHELL_KILL_TO_START, "Ctrl+U"),
+                (key::TERMINAL_SHELL_KILL_TO_END, "Ctrl+K"),
+                (key::TERMINAL_SHELL_YANK, "Ctrl+Y"),
+                (key::TERMINAL_SHELL_LINE_START_END, "Ctrl+A / Ctrl+E"),
+            ],
+        ),
+    ]
+}
+
+fn matches_shortcut(query: &str, group: &str, label: &str, binding: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let chord = binding.to_lowercase();
+    chord.contains(query)
+        || (query.contains(' ')
+            && (chord.replace('+', " ").contains(query)
+                || chord.replace(' ', "").contains(&query.replace(' ', ""))))
+        || tr(label).to_lowercase().contains(query)
+        || tr(group).to_lowercase().contains(query)
+}
+
+fn reference_row(label: &'static str, binding: &'static str) -> Div {
+    div()
+        .debug_selector(move || format!("shortcut-{binding}"))
+        .flex()
+        .items_center()
+        .min_h(px(32.))
+        .gap_3()
+        .pb_1()
+        .border_b_1()
+        .border_color(rgb(ui::colors().border))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .whitespace_normal()
+                .child(tr(label)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .rounded(px(ui::metrics::RADIUS))
+                .bg(rgb(ui::colors().input))
+                .child(binding),
+        )
+}
+
 fn binding_label(shortcuts: &Shortcuts, action: ShortcutAction) -> &str {
     shortcuts
         .binding(action)
@@ -295,6 +493,62 @@ mod tests {
     use super::*;
     use crate::app::updates::Updates;
     use rustterm::config::{AppLockConfig, Settings};
+
+    #[test]
+    fn shortcut_search_understands_spaced_combinations_and_alternate_terminal_bindings() {
+        let finds = |q: &str| {
+            shortcut_groups().into_iter().any(|(group, items)| {
+                items
+                    .iter()
+                    .any(|&(action, keys)| matches_shortcut(q, group, action, keys))
+            })
+        };
+        for query in [
+            "ctrl + shift + r",
+            "ctrl insert",
+            "shift+insert",
+            "shift+pageup",
+            "shift+end",
+        ] {
+            assert!(finds(query), "{query}");
+        }
+        assert!(!finds("ctrl shift f23"));
+    }
+
+    #[gpui::test]
+    fn changing_a_filtered_shortcut_keeps_the_result_visible(app: &mut gpui::TestAppContext) {
+        let (form, cx) = app.add_window_view(|_, cx| {
+            let settings = Settings::default();
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+        });
+        form.update_in(cx, |form, window, cx| {
+            window.activate_window();
+            form.select_section(SettingsSection::Shortcuts, window, cx);
+            form.focus(window, cx);
+        });
+        cx.run_until_parked();
+        let action = ShortcutAction::Palette;
+        cx.simulate_input("ctrl shift p");
+        cx.run_until_parked();
+        let new = ShortcutChord::capture(&gpui::Keystroke::parse("ctrl-shift-o").unwrap()).unwrap();
+        form.update_in(cx, |form, _, cx| {
+            assert_eq!(form.shortcut_editor.filter.read(cx).value(), "ctrl shift p");
+            form.choose_shortcut(action, new.clone(), cx);
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.values.shortcuts.binding(action), Some(&new));
+            assert!(form.shortcut_editor.filter.read(cx).value().is_empty());
+        });
+        let label = tr(action.label());
+        cx.simulate_input(label);
+        cx.run_until_parked();
+        form.update_in(cx, |form, _, cx| {
+            form.choose_shortcut(action, action.default_binding(), cx);
+            assert_eq!(form.shortcut_editor.filter.read(cx).value(), label);
+        });
+    }
 
     #[gpui::test]
     fn shortcut_conflicts_show_both_outcomes_before_replacement(app: &mut gpui::TestAppContext) {

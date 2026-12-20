@@ -30,7 +30,6 @@
 - **Remote desktop** — Connect to Windows and GNOME desktops over RDP with clipboard sharing, multiple monitors, and hardware-accelerated H.264 decoding where available.
 - **File transfers** — Drag files into the SFTP browser, preview text, or use `rz` and `sz` with built-in ZMODEM.
 - **Networking** — Tunnel RDP and database connections over SSH, forward development ports automatically, or use Cisco AnyConnect for individual connections.
-- **Docker** — Inspect containers, follow logs, and open a container shell over SSH.
 - **Proxmox VE** — Start and stop QEMU guests, open a VNC console, or connect through a linked SSH or RDP profile.
 - **Databases** — Query MySQL, PostgreSQL, ClickHouse, and SQLite, browse Redis keys, and search Elasticsearch indices.
 
@@ -85,7 +84,7 @@ cargo build --release --locked --features rdp-enterprise
 <summary>SSH tunnels, port forwarding, and VPNs</summary>
 
 - **Tunnels** — Use jump hosts for SSH. Route RDP, Telnet, Proxmox VE, Redis, Elasticsearch, MySQL, PostgreSQL, or ClickHouse through a saved SSH profile. The SSH server resolves hostnames. RDP over SSH uses TCP.
-- **Port forwarding** — Open **Ports** in an SSH session. Automatic discovery requires Linux and `ss`. Forwarding defaults to loopback. To share a service with a phone, select a LAN interface and scan the QR code.
+- **Port forwarding** — Open **Ports** in an SSH session. Host service discovery requires Linux and `ss`. To discover published Docker and Compose ports, the SSH user needs the Docker CLI and access to the Docker socket. Forwarding defaults to loopback. To share a service with a phone, select a LAN interface and scan the QR code.
 - **VPN** — For SSH, RDP, or Proxmox VE, select **Network route → Cisco AnyConnect VPN**. Run **Test VPN gateway**, then **Test connection**. [CSTP](crates/cstp/README.md#protocol-coverage) supports IPv4 TCP and password authentication without changing system routes.
 
 **Closing SSH tabs leaves forwarded ports active.** Stop them from the status bar or quit RustTerm.
@@ -93,9 +92,8 @@ cargo build --release --locked --features rdp-enterprise
 </details>
 
 <details>
-<summary>Docker, Proxmox VE, and ClickHouse</summary>
+<summary>Host monitoring, Proxmox VE, and ClickHouse</summary>
 
-- **Docker** — The remote Linux host needs the Docker CLI and socket access. Type `exit` to end a container shell. Closing the console can leave it running.
 - **Resources** — Enable status bar monitoring to keep sampling CPU, memory, and network usage with the panel closed.
 - **Proxmox VE** — Use an API token or a password (Linux PAM by default). Password sign-in supports TOTP and recovery keys. Verify the certificate's SHA-256 fingerprint or supply the cluster CA.
 - **ClickHouse** — The default ports are 8123 (HTTP) and 8443 (HTTPS). Use SQL for edits. Choose **Export CSV** to save query results.

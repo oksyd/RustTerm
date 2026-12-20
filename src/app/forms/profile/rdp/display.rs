@@ -87,8 +87,9 @@ impl ProfileForm {
                     this.rdp_view.custom_quality = quality == RdpQuality::Custom;
                 }, cx,
             ))
-            .when(self.rdp_view.custom_quality, |body| body.child(self.rdp_performance(cx)).child(self.desktop_effects(cx)))
-            .when(self.rdp.settings.quality() == RdpQuality::Smooth, |body| body.child(hint(i18n_key::RDP_SMOOTHNESS_DESCRIPTION)))
+            .when(self.rdp_view.custom_quality, |body| body.child(self.rdp_performance(cx)))
+            .when(!self.rdp_view.custom_quality && self.rdp.settings.quality() == RdpQuality::Smooth, |body| body.child(hint(i18n_key::RDP_SMOOTHNESS_DESCRIPTION)))
+            .child(self.desktop_effects(cx))
             .into_any_element()
     }
 
@@ -339,6 +340,56 @@ impl ProfileForm {
             .into_any_element()
     }
 
+    fn desktop_effects(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = &self.rdp.settings.session;
+        let defaults = rustterm::config::RdpSession::default();
+        // Each switch and its contribution to the summary share the same field.
+        struct Effect {
+            id: &'static str,
+            label: &'static str,
+            enabled: bool,
+            changed: bool,
+            toggle: fn(&mut RdpConfig),
+        }
+        macro_rules! effect {
+            ($id:literal, $label:ident, $field:ident) => {
+                Effect {
+                    id: $id,
+                    label: i18n_key::$label,
+                    enabled: current.$field,
+                    changed: current.$field != defaults.$field,
+                    toggle: |config| config.session.$field = !config.session.$field,
+                }
+            };
+        }
+        let effects = [
+            effect!("rdp-wallpaper", RDP_WALLPAPER, wallpaper),
+            effect!(
+                "rdp-full-window-drag",
+                RDP_FULL_WINDOW_DRAG,
+                show_window_contents
+            ),
+            effect!("rdp-menu-animations", RDP_MENU_ANIMATIONS, menu_animations),
+            effect!("rdp-window-themes", RDP_WINDOW_THEMES, themes),
+            effect!("rdp-font-smoothing", RDP_FONT_SMOOTHING, font_smoothing),
+            effect!("rdp-cursor-shadow", RDP_CURSOR_SHADOW, cursor_shadow),
+            effect!("rdp-cursor-blink", RDP_CURSOR_BLINK, cursor_settings),
+        ];
+        let count = effects.iter().filter(|effect| effect.changed).count();
+        self.rdp_section(
+            "rdp-desktop-effects",
+            i18n_key::RDP_DESKTOP_EFFECTS,
+            (count > 0)
+                .then(|| rustterm::trf!(i18n_key::RDP_EFFECTS_CHANGED, count = count).into()),
+            |cx| {
+                column().children(effects.into_iter().map(|effect| {
+                    self.rdp_toggle(effect.id, effect.label, effect.enabled, effect.toggle, cx)
+                }))
+            },
+            cx,
+        )
+    }
+
     fn rdp_performance(&self, cx: &mut Context<Self>) -> AnyElement {
         column()
             .child(self.rdp_choices(
@@ -382,6 +433,70 @@ impl ProfileForm {
             ))
             .into_any_element()
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn desktop_effects_can_be_edited_under_a_preset_and_survive_reopening(
+    app: &mut gpui::TestAppContext,
+) {
+    let mut config = RdpConfig {
+        username: "user".into(),
+        ..Default::default()
+    };
+    config.apply_quality(RdpQuality::Clear);
+    let original = config.session.clone();
+    let open = |config| {
+        let profile = Profile::rdp("Desktop", config);
+        move |_: &mut Window, cx: &mut Context<ProfileForm>| {
+            let mut form = ProfileForm::new(
+                Some(profile.clone()),
+                crate::app::forms::ProfileKind::Rdp,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            );
+            form.rdp_view.page = navigation::RdpPage::Display;
+            form
+        }
+    };
+    let (form, cx) = app.add_window_view(open(config));
+    cx.simulate_resize(gpui::size(px(940.), px(1200.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-font-smoothing").is_none());
+    assert!(cx.debug_bounds("rdp-desktop-effects-summary").is_none());
+    for id in [
+        "rdp-desktop-effects",
+        "rdp-full-window-drag",
+        "rdp-font-smoothing",
+        "rdp-quality-3",
+        "rdp-quality-1",
+    ] {
+        let target = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_click(target.center(), Default::default());
+        cx.run_until_parked();
+    }
+    let config = form.read_with(cx, |form, cx| form.rdp_config(&[], cx).unwrap());
+    assert_eq!(config.quality(), RdpQuality::Smooth);
+    assert_ne!(config.session.font_smoothing, original.font_smoothing);
+    assert_ne!(
+        config.session.show_window_contents,
+        original.show_window_contents
+    );
+    let (restored, cx) = app.add_window_view(open(config.clone()));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-desktop-effects-summary").is_some());
+    assert!(cx.debug_bounds("rdp-compression").is_none());
+    let toggle = cx.debug_bounds("rdp-desktop-effects").unwrap();
+    cx.simulate_click(toggle.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-font-smoothing").is_some());
+    let saved = restored.read_with(cx, |form, cx| form.rdp_config(&[], cx).unwrap());
+    assert_eq!(saved.session, config.session);
 }
 
 #[cfg(test)]

@@ -197,7 +197,6 @@ terminal-copy-command = Copy command
 
 terminal-copy-command-output = Copy output
 
-terminal-command-context-menu-hint = Right-click a command to locate, insert or copy it. Shift+F10 opens the menu.
 
 terminal-main-buffer = Main buffer
 
@@ -223,7 +222,7 @@ terminal-no-commands-recorded-yet = No commands recorded yet
 
 terminal-no-retained-command-location-is-available-captured-output-can-still = No retained command location is available. Captured output can still be copied from command history.
 
-terminal-pane-actions-shift-f10 = Pane actions · Shift+F10
+terminal-context-menu = Terminal context menu
 
 terminal-parent-folder = Parent folder · Alt+↑
 
@@ -291,11 +290,10 @@ terminal-select-files-to-download-open-a-folder-first-to-select = Select files t
 
 terminal-select-files-to-upload = Select files to upload
 
-terminal-selected-command-output = Selected command output
+terminal-selected-command-output = Output
 
 terminal-sftp-files = SFTP files
 
-terminal-shell-integration-dialog = Shell integration…
 
 terminal-shell-integration-records-completed-commands-and-their-output = Shell integration records completed commands. Output caching can be changed in Settings → Terminal.
 
@@ -427,8 +425,7 @@ terminal-shell-kill-to-start = Cut to line start / cut whole line (shell-depende
 terminal-shell-kill-to-end = Cut from cursor to line end
 terminal-shell-yank = Paste previously cut text
 terminal-shell-line-start-end = Move to line start / end
-terminal-shell-shortcuts-note = Common Emacs editing bindings; your shell, editing mode or plugins may change them. RustTerm passes these keys through without notifications.
-terminal-shell-status-support = The status bar shows when a command is running or the shell reports an incremental history search. Fullscreen programs that use the alternate screen show the alternate-screen status.
+terminal-shell-shortcuts-note = Shell shortcuts vary by shell and editing mode.
 terminal-collapse-command-output = Collapse command output ({ $count } lines)
 terminal-expand-command-output = Expand command output ({ $count } lines)
 terminal-select-command-block = Select command and output
@@ -458,6 +455,10 @@ terminal-production-paste-review = Review and confirm this multi-line paste befo
 
 terminal-invalid-shell-action = Unsupported shell or invalid shell action.
 
+terminal-scroll-page = Scroll a page up or down
+terminal-scroll-ends = Scroll to top or bottom
+terminal-zoom-font = Adjust font size
+terminal-zoom-wheel = Ctrl + mouse wheel
 terminal-select-enclosed = Select inside brackets or quotes
 terminal-select-enclosed-shortcut = Alt + double-click
 

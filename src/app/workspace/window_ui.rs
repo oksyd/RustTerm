@@ -83,6 +83,7 @@ impl DialogState {
 #[derive(Default)]
 pub(super) struct PaneUi {
     pub attempt: Option<crate::app::connection_progress::Attempt>,
+    pub login_saves: std::collections::HashMap<rustterm::config::Uuid, gpui::Task<()>>,
     input: Option<WeakFocusHandle>,
     pub tool: Option<SessionTool>,
     tool_input: Option<WeakFocusHandle>,
@@ -139,7 +140,9 @@ impl WindowUi {
         self.dragging = None;
         self.forget_focus();
         self.pending_focus = None;
-        self.palette.hide();
+        if !self.palette.editing_command() {
+            self.palette.hide();
+        }
     }
 
     pub(super) fn new(

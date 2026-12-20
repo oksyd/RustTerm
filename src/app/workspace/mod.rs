@@ -9,7 +9,6 @@ mod connection_kind;
 mod connections;
 mod diagnosis;
 mod dialogs;
-mod docker;
 mod editing;
 mod git_sync;
 mod layout;
@@ -166,7 +165,7 @@ pub struct Workspace {
     notices: status::Notices,
     command_notices: Vec<crate::app::pane::CommandCompletion>,
     confirming_close: bool,
-    collapsed: HashSet<Uuid>,
+    library_folds: sidebar::LibraryFolds,
     saving: bool,
     save_failed: bool,
     last_save_error: Option<Message>,
@@ -190,7 +189,6 @@ pub struct Workspace {
     command_views: HashMap<usize, Entity<CommandHistoryView>>,
     command_subscriptions: HashMap<usize, Subscription>,
     resources: resources::Resources,
-    docker: docker::Dockers,
     ports: ports::Ports,
     library_selection: Option<sidebar::LibraryItem>,
     library_search: sidebar::LibrarySearch,
@@ -243,6 +241,10 @@ impl Workspace {
             &session_filter,
             cx,
             |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Changed) {
+                    this.connection_filter_changed(cx);
+                    return;
+                }
                 if matches!(event, InputEvent::Submit)
                     && !this.lock_screen.locked
                     && this.primary.ui.dialog.modal.is_none()
@@ -317,7 +319,7 @@ impl Workspace {
             notices: Default::default(),
             command_notices: Vec::new(),
             confirming_close: false,
-            collapsed: HashSet::new(),
+            library_folds: Default::default(),
             saving: false,
             save_failed: false,
             last_save_error: None,
@@ -341,7 +343,6 @@ impl Workspace {
             command_views: HashMap::new(),
             command_subscriptions: HashMap::new(),
             resources: resources::Resources::default(),
-            docker: docker::Dockers::default(),
             ports: ports::Ports::default(),
             library_selection: None,
             library_search: sidebar::LibrarySearch::new(window, cx),

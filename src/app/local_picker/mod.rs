@@ -19,6 +19,9 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
+use ui::file_sort::{Column, FileSort};
+
+const ROW_HEIGHT: f32 = 36.;
 
 pub(super) enum Purpose {
     UploadFiles,
@@ -148,6 +151,7 @@ struct Picker {
     crumb_scroll: ScrollHandle,
     scroll: UniformListScrollHandle,
     cursor: Option<usize>,
+    sort: FileSort,
     listing_state: ListingState,
     generation: u64,
     error: Option<String>,
@@ -216,6 +220,7 @@ impl Picker {
             crumb_scroll: ScrollHandle::new(),
             scroll: UniformListScrollHandle::new(),
             cursor: None,
+            sort: FileSort::default(),
             listing_state: ListingState::Ready,
             generation: 0,
             error: None,
@@ -253,7 +258,15 @@ impl Picker {
         let submitted = self
             .editing
             .then(|| self.path_input.read(cx).value().to_owned());
-        let task = cx.background_executor().spawn(read);
+        let sort = self.sort;
+        let task = cx.background_executor().spawn(async move {
+            let mut dir = read.await?;
+            let mut cursor = (0..dir.len()).find(|&i| dir.is_selected(i));
+            if sort != FileSort::default() {
+                cursor = dir.sort(sort, cursor);
+            }
+            Ok::<_, io::Error>((dir, cursor))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -269,15 +282,11 @@ impl Picker {
                     return;
                 }
                 match result {
-                    Ok(dir) => {
+                    Ok((dir, cursor)) => {
                         this.crumbs = model::breadcrumbs(&dir.path);
                         this.crumb_scroll
                             .scroll_to_item(this.crumbs.len().saturating_sub(1));
-                        this.cursor = dir
-                            .entries
-                            .iter()
-                            .enumerate()
-                            .position(|(i, _)| dir.is_selected(i));
+                        this.cursor = cursor;
                         this.scroll
                             .scroll_to_item_strict(this.cursor.unwrap_or(0), ScrollStrategy::Top);
                         if let Some(field) = &this.filename
@@ -303,6 +312,30 @@ impl Picker {
     fn navigate(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
         let mode = self.purpose.mode();
         self.load(async move { Directory::browse(&path, mode) }, window, cx);
+    }
+
+    fn sort_files(&mut self, column: Column, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing_state != ListingState::Ready {
+            return;
+        }
+        let Some(dir) = &mut self.directory else {
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.sort.select(column);
+        self.cursor = dir.sort(self.sort, self.cursor);
+        if !self.editing {
+            self.leave_path(window);
+        }
+        self.scroll.scroll_to_item_strict(
+            self.cursor.unwrap_or(0),
+            if self.cursor.is_some() {
+                ScrollStrategy::Center
+            } else {
+                ScrollStrategy::Top
+            },
+        );
+        cx.notify();
     }
 
     fn edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -392,7 +425,7 @@ impl Picker {
         let Some(dir) = &mut self.directory else {
             return;
         };
-        let Some(entry) = dir.entries.get(index) else {
+        let Some(entry) = dir.row(index) else {
             return;
         };
         if action == RowAction::Open && entry.is_dir {
@@ -407,7 +440,7 @@ impl Picker {
                 field.update(cx, |input, cx| input.set_value(&entry.name, cx));
             }
         } else if let RowAction::Range { additive } = action {
-            dir.select_range(index, additive);
+            dir.select_range(index, additive, None);
         } else {
             dir.toggle(index);
         }
@@ -576,24 +609,35 @@ impl Picker {
                 }
                 _ => {}
             },
-            "up" | "down" | "home" | "end" if simple && self.control == Control::List => {
-                let len = self.directory.as_ref().map_or(0, |dir| dir.entries.len());
-                if len > 0 {
-                    let index = match k.key.as_str() {
-                        "up" => self.cursor.map_or(len - 1, |n| n.saturating_sub(1)),
-                        "down" => self.cursor.map_or(0, |n| n.saturating_add(1).min(len - 1)),
-                        "end" => len - 1,
-                        _ => 0,
-                    };
-                    self.cursor = Some(index);
-                    self.scroll.scroll_to_item(index, ScrollStrategy::Center);
-                }
-            }
+            _ if self.control == Control::List && self.move_cursor(k) => {}
             _ => return,
         }
         window.prevent_default();
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn move_cursor(&mut self, key: &gpui::Keystroke) -> bool {
+        let modifiers = key.modifiers;
+        let extend = modifiers.shift && self.purpose.selects_sources();
+        let additive = modifiers.control || modifiers.platform;
+        if self.listing_state != ListingState::Ready || modifiers.alt || (additive && !extend) {
+            return false;
+        }
+        let Some(dir) = &mut self.directory else {
+            return false;
+        };
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        let page = (f32::from(height) / ROW_HEIGHT) as usize;
+        let Some(index) = ui::list_destination(&key.key, self.cursor, dir.len(), page) else {
+            return false;
+        };
+        if extend {
+            dir.select_range(index, additive, self.cursor);
+        }
+        self.cursor = Some(index);
+        self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        true
     }
 }
 

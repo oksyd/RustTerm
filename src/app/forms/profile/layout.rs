@@ -174,8 +174,7 @@ impl ProfileForm {
             return;
         }
         self.advanced = advanced;
-        self.group_open = false;
-        self.tunnel_open = false;
+        self.picker.close();
         self.page_focus[usize::from(advanced)].focus(window);
         cx.notify();
     }

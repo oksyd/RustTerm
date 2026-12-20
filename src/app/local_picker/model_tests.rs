@@ -267,7 +267,7 @@ fn rdp_picker_shows_directories_and_selects_only_one_rdp_file() {
     let mut listing = Directory::open(&dir.join("a.RDP"), PickerMode::RdpFile).unwrap();
     assert_eq!(listing.entries.len(), 3);
     assert_eq!(listing.selection(), [dir.join("a.RDP")]);
-    listing.select_range(2, true);
+    listing.select_range(2, true, None);
     assert_eq!(listing.selection(), [dir.join("b.rdp")]);
     listing.toggle(1);
     assert_eq!(listing.selection(), [dir.join("a.RDP")]);

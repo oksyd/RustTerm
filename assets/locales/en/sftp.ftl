@@ -10,6 +10,9 @@ sftp-additional-item-count =
        *[other] { "\u000A" }and { $count } more items
     }
 
+sftp-back-to-files = Back to files (Esc)
+sftp-collapse-transfers = Collapse transfer list
+sftp-expand-transfers = Expand transfer list
 sftp-queue = Transfers
 sftp-history = History
 sftp-show-upload = Show in remote folder
@@ -56,6 +59,8 @@ sftp-merge = Merge
 sftp-apply-batch = Apply to similar conflicts in this batch
 sftp-conflict-upload = Already on server
 sftp-conflict-download = Already on this device
+sftp-conflict-incoming = Incoming
+sftp-conflict-existing = Existing
 
 sftp-failed-transfer-count = { $count } failed
 sftp-transfer-failed = Failed
@@ -84,6 +89,7 @@ sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = Only reg
 
 sftp-preview = Preview
 sftp-preview-truncated = Showing the first 64 KiB. Download the file to view the rest.
+sftp-preview-limit = First 64 KiB
 
 sftp-preview-line-count =
     { $count ->

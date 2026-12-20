@@ -284,6 +284,93 @@ fn release(cx: &mut VisualTestContext, key: &str) {
 }
 
 #[gpui::test]
+fn keyboard_help_stays_readable_and_esc_returns_to_the_menu(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    open_menu(&view, cx, Page::Actions);
+    for key in ["end", "up", "enter"] {
+        press(cx, key, false);
+        release(cx, key);
+    }
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(7));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).menu_focus.is_focused(window),
+            "help closed before the user dismissed it"
+        )
+    });
+    for key in [
+        "rdp-shortcut-Ctrl+Alt",
+        "rdp-shortcut-Ctrl+Alt+Home",
+        "rdp-shortcut-Ctrl+Alt+End",
+        "rdp-shortcut-Ctrl+Shift+V",
+    ] {
+        assert!(cx.debug_bounds(key).is_some(), "{key}");
+    }
+    press(cx, "escape", false);
+    release(cx, "escape");
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert!(view.menu_focus.is_focused(window));
+        assert!(view.menu_page == Page::Actions);
+        assert!(
+            view.menu_rows()
+                .any(|(i, a)| i == view.menu_index && a == Action::KeyboardHelp)
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn microphone_pause_survives_desktop_replacement_but_not_a_new_tab(app: &mut gpui::TestAppContext) {
+    use rustterm::config::{Profile, RdpConfig};
+    let (_dir, ws, cx) = crate::app::workspace::test_support::workspace(app, Default::default());
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let profile = Profile::rdp(
+        "Desktop",
+        RdpConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            username: "test".into(),
+            audio_input: true,
+            ..Default::default()
+        },
+    );
+    let open = |replace, cx: &mut VisualTestContext| {
+        let view = ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_test_desktop(&profile, replace, window, cx)
+        });
+        cx.run_until_parked();
+        view
+    };
+    let first = open(None, cx);
+    let _frames = first.update(cx, |view, cx| {
+        cx.notify();
+        view.simulate_desktop()
+    });
+    cx.run_until_parked();
+    open_menu(&first, cx, Page::Actions);
+    run(&first, cx, Action::Microphone);
+    let id = first.update(cx, |view, cx| {
+        assert!(view.audio.microphone_paused);
+        view.disconnect_or_reconnect(cx);
+        view.index
+    });
+    let replacement = open(Some(id), cx);
+    assert_ne!(first.entity_id(), replacement.entity_id());
+    cx.read(|cx| {
+        assert!(
+            replacement.read(cx).audio.microphone_paused,
+            "reconnect resumed a paused microphone"
+        )
+    });
+    let fresh = open(None, cx);
+    cx.read(|cx| assert!(!fresh.read(cx).audio.microphone_paused));
+}
+
+#[gpui::test]
 fn actual_viewport_pans_both_axes_only_after_release(app: &mut gpui::TestAppContext) {
     let (view, cx, _connection) = connected_desktop(app);
     view.update_in(cx, |view, window, cx| {
@@ -888,6 +975,72 @@ fn menu_keys_restore_control_only_after_the_local_key_is_released(app: &mut gpui
             assert!(view.remote_input_enabled());
         });
     }
+}
+
+#[gpui::test]
+fn held_menu_activation_cannot_move_to_a_different_action(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    take_control(&view, cx);
+    open_menu(&view, cx, Page::Actions);
+    let help = cx.update(|_, cx| {
+        let view = view.read(cx);
+        let row = view
+            .menu_rows()
+            .position(|(_, action)| action == Action::KeyboardHelp)
+            .unwrap();
+        view.menu_scroll.bounds_for_item(row).unwrap().center() + view.menu_scroll.offset()
+    });
+    press(cx, "enter", false);
+    cx.simulate_mouse_move(help, None, Modifiers::default());
+    cx.update(|_, cx| {
+        let view = view.read(cx);
+        assert!(
+            view.menu_rows()
+                .any(|(index, action)| index == view.menu_index && action == Action::KeyboardHelp)
+        );
+    });
+    release(cx, "enter");
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert!(view.menu_page == Page::Actions && view.menu_focus.is_focused(window));
+        assert!(!view.captures_keyboard() && view.pressed_keys.is_empty());
+    });
+    press(cx, "enter", false);
+    release(cx, "enter");
+    cx.update(|_, cx| assert!(view.read(cx).menu_page == Page::KeyboardHelp));
+}
+
+#[gpui::test]
+fn held_menu_activation_cannot_move_to_a_different_desktop(app: &mut gpui::TestAppContext) {
+    let (other, _, _other_session) = connected_desktop(app);
+    let (view, cx, _session) = connected_desktop(app);
+    cx.update(|window, cx| {
+        window.toggle_fullscreen();
+        let second = other.update(cx, |other, cx| {
+            other.index = 1;
+            other.desktop_session(cx.entity_id(), other.desktop_status(true, None))
+        });
+        view.update(cx, |view, cx| {
+            view.toolbar_pinned = true;
+            let first = view.desktop_session(cx.entity_id(), view.desktop_status(false, None));
+            view.set_desktop_sessions(vec![first, second], window, cx);
+        });
+    });
+    cx.run_until_parked();
+    open_menu(&view, cx, Page::Sessions);
+    let list = cx.debug_bounds("rdp-session-list").unwrap();
+    press(cx, "enter", false);
+    cx.simulate_mouse_move(
+        point(list.center().x, list.bottom() - px(20.)),
+        None,
+        Modifiers::default(),
+    );
+    cx.update(|_, cx| assert_eq!(view.read(cx).menu_index, 1));
+    release(cx, "enter");
+    cx.update(|window, cx| assert!(view.read(cx).menu_focus.is_focused(window)));
+    press(cx, "enter", false);
+    release(cx, "enter");
+    cx.update(|_, cx| assert!(view.read(cx).menu.is_none()));
 }
 
 #[gpui::test]

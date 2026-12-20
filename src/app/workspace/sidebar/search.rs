@@ -65,7 +65,12 @@ impl Workspace {
 
     pub(super) fn library_rows(&self, cx: &App) -> Vec<LibraryRow> {
         let query = self.session_filter.read(cx).value().trim().to_lowercase();
-        visible_rows(&self.config, &self.collapsed, &query, self.connection_type)
+        visible_rows(
+            &self.config,
+            &self.library_folds,
+            &query,
+            self.connection_type,
+        )
     }
 
     pub(in crate::app::workspace) fn focus_library(&self, window: &mut Window, cx: &App) {
@@ -122,7 +127,7 @@ impl Workspace {
 
 fn visible_rows(
     config: &rustterm::config::AppConfig,
-    collapsed: &std::collections::HashSet<Uuid>,
+    collapsed: &super::LibraryFolds,
     query: &str,
     kind: Option<super::ConnectionKind>,
 ) -> Vec<LibraryRow> {
@@ -160,7 +165,10 @@ mod tests {
     #[test]
     fn speed_search_navigates_visible_names_without_filtering_or_expanding_the_tree() {
         let config = super::super::tests::library();
-        let collapsed = HashSet::from([config.groups[0].id]);
+        let collapsed = super::super::LibraryFolds {
+            normal: HashSet::from([Some(config.groups[0].id)]),
+            ..Default::default()
+        };
         let rows = visible_rows(&config, &collapsed, "", None);
         assert_eq!(
             rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
@@ -172,7 +180,7 @@ mod tests {
         assert_eq!(matching_rows(&rows, "database"), vec![3]);
         assert_eq!(rows[3].item, LibraryItem::Profile(config.profiles[1].id));
         assert!(matching_rows(&rows, "App server").is_empty());
-        assert_eq!(collapsed, HashSet::from([config.groups[0].id]));
+        assert_eq!(collapsed.normal, HashSet::from([Some(config.groups[0].id)]));
         assert_eq!(
             rows.len(),
             4,
@@ -186,7 +194,7 @@ mod tests {
         config.profiles[0].connection = rustterm::config::Connection::Ssh(Default::default());
         let rows = visible_rows(
             &config,
-            &HashSet::new(),
+            &Default::default(),
             "app",
             Some(super::super::ConnectionKind::Ssh),
         );

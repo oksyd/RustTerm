@@ -671,6 +671,9 @@ async fn connect_one(
         ) {
             keyboard_authenticate(&mut handle, &options, &verification.ui, timeout, &stop).await?;
         } else {
+            if !is_jump && matches!(options.auth, SshAuth::Password(_)) {
+                Progress::ssh_password_rejected();
+            }
             return Err((
                 FailureKind::Authentication,
                 crate::i18n::tr(i18n_key::CONNECTIONS_SSH_AUTHENTICATION_FAILED).into(),

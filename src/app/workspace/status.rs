@@ -390,18 +390,11 @@ impl Workspace {
         } else {
             state
         };
-        let protocol = profile.map_or(
-            if matches!(pane, Some(Pane::Terminal(view)) if view.read(cx).is_container()) {
-                "Docker"
-            } else {
-                ""
-            },
-            |profile| ConnectionKind::of(&profile.connection).label(),
-        );
-        let label = if protocol.is_empty() {
-            state
-        } else {
+        let label = if let Some(profile) = profile {
+            let protocol = ConnectionKind::of(&profile.connection).label();
             format!("{protocol} · {state}")
+        } else {
+            state
         };
         div()
             .id("focused-pane-status")

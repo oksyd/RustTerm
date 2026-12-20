@@ -173,6 +173,14 @@ impl PaneProfiles {
         self.0.get(id).map(|entry| &entry.opened)
     }
 
+    pub(super) fn ssh_login(&self, id: usize) -> Option<(Uuid, &SshConfig)> {
+        let entry = self.0.get(&id)?;
+        match &entry.opened.connection {
+            Connection::Ssh(ssh) => Some((entry.opened.id, ssh)),
+            target => Some((target.ssh_profile()?, entry.gateway.as_deref()?)),
+        }
+    }
+
     pub(super) fn current(&self, id: &usize) -> Option<&Profile> {
         self.0
             .get(id)

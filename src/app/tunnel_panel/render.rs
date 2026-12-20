@@ -60,6 +60,26 @@ fn qr_image(text: &str) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
+impl PortSource {
+    fn content(&self) -> Div {
+        div()
+            .min_w_0()
+            .flex_1()
+            .line_height(px(16.))
+            .child(div().truncate().child(self.name.clone()))
+            .when_some(self.detail.as_ref(), |row, detail| {
+                row.child(
+                    div()
+                        .debug_selector(|| "port-source-detail".into())
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(rgb(ui::colors().muted))
+                        .child(detail.clone()),
+                )
+            })
+    }
+}
+
 impl Render for TunnelPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
@@ -88,20 +108,21 @@ impl Render for TunnelPanel {
                     this.editor_subscription = None;
                 } else if this.choosing_connection {
                     this.choosing_connection = false;
-                } else if this.qr.take().is_none() && this.expanded.take().is_none() {
+                } else if this.detail.take().is_none() && this.expanded.take().is_none() {
                     return;
                 }
                 this.focus_rules(window);
                 cx.stop_propagation();
                 cx.notify();
             }));
-        if let Some((name, _)) = self.connections.get(self.selected_connection) {
+        if let Some(source) = self.selected_source() {
             let multiple = self.connections.len() > 1 && self.editor.is_none();
             panel = panel.child(
                 ui::dock_toolbar().child(
                     div()
                         .id("ports-source")
-                        .h(px(30.))
+                        .debug_selector(|| "ports-source".into())
+                        .h(px(if source.detail.is_some() { 36. } else { 30. }))
                         .px_2()
                         .min_w_0()
                         .flex_1()
@@ -110,8 +131,12 @@ impl Render for TunnelPanel {
                         .gap_2()
                         .rounded(px(4.))
                         .child(ui::icon(ui::Icon::Ssh))
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .tooltip(ui::hint(format!("{name}\n{}", tr(key::PORTS_BACKGROUND))))
+                        .child(source.content())
+                        .tooltip(ui::hint(format!(
+                            "{}\n{}",
+                            source.label(),
+                            tr(key::PORTS_BACKGROUND)
+                        )))
                         .when(multiple, |d| {
                             d.bg(rgb(ui::colors().input))
                                 .tab_index(0)
@@ -125,6 +150,7 @@ impl Render for TunnelPanel {
                                 }))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if !this.state.is_locked() {
+                                        this.detail = None;
                                         this.choosing_connection = !this.choosing_connection;
                                         this.source_cursor = this.selected_connection;
                                         if this.choosing_connection {
@@ -159,32 +185,24 @@ impl Render for TunnelPanel {
                     tr(key::PORTS_CONNECTION),
                     self.connections.len(),
                 ))
-                .children(
-                    self.connections
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (name, _))| {
-                            ui::popup::row(
-                                ("ports-connection", index),
-                                true,
-                                self.source_cursor == index && self.list_focus.is_focused(window),
-                            )
-                            .tooltip(ui::hint(name.clone()))
-                            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                            .when(self.selected_connection == index, |d| {
-                                d.child(ui::icon(ui::Icon::Check))
-                            })
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    if !this.state.is_locked() {
-                                        this.switch_connection(index);
-                                        this.focus_rules(window);
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                        }),
-                );
+                .children(self.connections.iter().enumerate().map(|(index, source)| {
+                    ui::popup::row(
+                        ("ports-connection", index),
+                        true,
+                        self.source_cursor == index && self.list_focus.is_focused(window),
+                    )
+                    .when(source.detail.is_some(), |row| row.h(px(42.)))
+                    .tooltip(ui::hint(source.label()))
+                    .child(source.content())
+                    .when(self.selected_connection == index, |d| {
+                        d.child(ui::icon(ui::Icon::Check))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.state.is_locked() {
+                            this.choose_source(index, window, cx);
+                        }
+                    }))
+                }));
         } else if let Some(editor) = &self.editor {
             list = list.child(editor.clone());
         } else {
@@ -316,6 +334,9 @@ impl TunnelPanel {
                     })),
             )
             .when(expanded, |row| {
+                if self.pending_removal() == Some(&status.rule) {
+                    return row.child(self.removal_confirmation(status, cx));
+                }
                 let mut row = row;
                 if let Some((url, _, _)) = address(status) {
                     row = row.child(
@@ -325,7 +346,7 @@ impl TunnelPanel {
                             .text_color(rgb(ui::colors().muted))
                             .child(url.clone()),
                     );
-                    if let Some((shown, image)) = &self.qr
+                    if let Some(RuleDetail::Qr(shown, image)) = &self.detail
                         && shown == &url
                     {
                         row = row.child(
@@ -355,11 +376,61 @@ impl TunnelPanel {
             )
     }
 
+    fn removal_confirmation(&self, status: &ForwardStatus, cx: &Context<Self>) -> Div {
+        let route = forward_route(&status.rule, status.local_address);
+        div()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .child(tr(key::PORTS_REMOVE_CONFIRM))
+            .child(
+                div()
+                    .id("port-remove-route")
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(rgb(ui::colors().muted))
+                    .tooltip(ui::hint(route.clone()))
+                    .child(route),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        ui::text_button(
+                            "port-remove-confirm",
+                            key::PORTS_REMOVE,
+                            ui::ButtonStyle::Danger,
+                        )
+                        .debug_selector(|| "port-remove-confirm".into())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.finish_removal(true, window, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        ui::text_button(
+                            "port-remove-cancel",
+                            key::COMMON_CANCEL,
+                            ui::ButtonStyle::Neutral,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.finish_removal(false, window, cx)
+                            }),
+                        ),
+                    ),
+            )
+    }
+
     fn rule_actions(&self, status: &ForwardStatus, index: usize, cx: &Context<Self>) -> Div {
         let id = status.rule.id;
         let toggle = status.clone();
         let edit = status.clone();
-        let remove = status.clone();
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -452,10 +523,10 @@ impl TunnelPanel {
                     ui::text_button(("port-qr", index), key::PORTS_QR, ui::ButtonStyle::Neutral)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.state.is_locked() {
-                                this.qr = if this.qr.is_some() {
+                                this.detail = if this.detail.is_some() {
                                     None
                                 } else {
-                                    qr_image(&url).map(|image| (url.clone(), image))
+                                    qr_image(&url).map(|image| RuleDetail::Qr(url.clone(), image))
                                 };
                                 cx.notify();
                             }
@@ -464,9 +535,13 @@ impl TunnelPanel {
             }
         }
         if status.service.is_none() {
+            let remove = status.rule.clone();
             actions = actions.child(div().flex_1()).child(
                 ui::icon_button(("port-remove", index), ui::Icon::Trash, key::PORTS_REMOVE)
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove(&remove, cx))),
+                    .debug_selector(|| "port-remove".into())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.request_removal(&remove, window, cx)
+                    })),
             );
         }
         actions

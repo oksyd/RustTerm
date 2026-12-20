@@ -1,6 +1,7 @@
 //! Map reading, selection and search anchors through reflow by logical position.
 use super::{
     Terminal,
+    folding::ReflowBlock,
     reading::{SearchNavigation, SelectionOrigin},
     timestamps::{self, LogicalTime},
 };
@@ -45,11 +46,25 @@ struct ReflowMatch {
 }
 
 #[derive(Default)]
-pub(super) struct ReflowReading {
+struct ReadingPosition {
     viewport: ReadingAnchor,
     search_origin: Option<Coordinate>,
+}
+
+#[derive(Default)]
+pub(super) struct ReflowReading {
+    position: ReadingPosition,
     selection: Option<ReflowSelection>,
     current: Option<ReflowMatch>,
+}
+
+/// The inactive primary grid cannot be inspected during an alternate-screen
+/// resize. Keep its logical coordinates until the grid becomes accessible again.
+pub(super) struct PrimaryScreen {
+    lines: timestamps::LogicalLines,
+    position: ReadingPosition,
+    blocks: Vec<ReflowBlock>,
+    resized: bool,
 }
 
 /// Both views borrow the timestamp scan. Commands include rows up to the
@@ -181,13 +196,35 @@ impl<'a> LogicalMap<'a> {
 }
 
 impl Terminal {
-    pub(super) fn reading_before_reflow(&self, map: &LogicalMap<'_>) -> ReflowReading {
-        if self.is_alternate() {
-            return ReflowReading::default();
+    pub(super) fn save_primary(&mut self) {
+        self.reconcile_rows();
+        let lines = self.line_times.logical_lines(self.term.grid());
+        let map = LogicalMap::new(Some(&lines), self.term.grid().topmost_line());
+        self.primary = Some(PrimaryScreen {
+            position: self.position_before_reflow(&map),
+            blocks: self.blocks_before_reflow(&map),
+            lines,
+            resized: false,
+        });
+    }
+
+    pub(super) fn alternate_resized(&mut self) {
+        if let Some(primary) = &mut self.primary {
+            primary.resized = true;
         }
-        let viewport = self.viewport();
-        let reading = self.viewport_anchor.is_some() || viewport.offset > 0;
-        let current = self.current_search_points();
+    }
+
+    pub(super) fn restore_primary(&mut self) {
+        let Some(saved) = self.primary.take().filter(|saved| saved.resized) else {
+            return;
+        };
+        let lines = self.line_times.restore(self.term.grid(), saved.lines);
+        let map = LogicalMap::new(Some(&lines), self.term.grid().topmost_line());
+        let folded = self.blocks_after_reflow(&map, saved.blocks);
+        self.position_after_reflow(saved.position, &map, folded);
+    }
+
+    fn position_before_reflow(&self, map: &LogicalMap<'_>) -> ReadingPosition {
         let search_origin = match self.search_navigation {
             SearchNavigation::Searching(origin) => origin
                 .row
@@ -195,11 +232,8 @@ impl Terminal {
                 .and_then(|point| map.coordinate(self, point)),
             _ => None,
         };
-        if !reading && current.is_none() && search_origin.is_none() && !self.selection_valid(0) {
-            return ReflowReading::default();
-        }
-        let anchor = if reading {
-            viewport
+        let viewport = if self.viewport_anchor.is_some() || self.term.grid().display_offset() > 0 {
+            self.viewport()
                 .lines
                 .first()
                 .and_then(|&line| map.coordinate(self, Point::new(line, Column(0))))
@@ -207,19 +241,29 @@ impl Terminal {
         } else {
             ReadingAnchor::Following
         };
-        let current = current.and_then(|(start, end)| {
+        ReadingPosition {
+            viewport,
+            search_origin,
+        }
+    }
+
+    pub(super) fn reading_before_reflow(&self, map: &LogicalMap<'_>) -> ReflowReading {
+        if self.is_alternate() {
+            return ReflowReading::default();
+        }
+        let current = self.current_search_points().and_then(|(start, end)| {
             Some(ReflowMatch {
                 start: map.coordinate(self, start)?,
                 end: map.coordinate(self, end)?,
-                visible: viewport
+                visible: self
+                    .viewport()
                     .lines
                     .iter()
                     .any(|&line| line >= start.line && line <= end.line),
             })
         });
         ReflowReading {
-            viewport: anchor,
-            search_origin,
+            position: self.position_before_reflow(map),
             selection: self.selection_before_reflow(map),
             current,
         }
@@ -232,13 +276,7 @@ impl Terminal {
         folded_anchor: Option<u64>,
     ) {
         if !self.is_alternate() {
-            if let Some(coordinate) = saved.search_origin
-                && let Some(row) = self.reflowed_row(map, coordinate)
-                && let SearchNavigation::Searching(origin) = &mut self.search_navigation
-            {
-                origin.row = Some(row);
-            }
-            self.reading_anchor_after_reflow(saved.viewport, map, folded_anchor);
+            self.position_after_reflow(saved.position, map, folded_anchor);
         }
         let had_selection = self.selection_anchor.is_some();
         self.clear_selection();
@@ -262,13 +300,20 @@ impl Terminal {
             .id_at((point.line.0 + self.term.grid().history_size() as i32) as usize)
     }
 
-    fn reading_anchor_after_reflow(
+    fn position_after_reflow(
         &mut self,
-        saved: ReadingAnchor,
+        saved: ReadingPosition,
         map: &LogicalMap,
         folded_anchor: Option<u64>,
     ) {
-        let row = match saved {
+        if let Some(coordinate) = saved.search_origin
+            && let Some(row) = self.reflowed_row(map, coordinate)
+            && let SearchNavigation::Searching(origin) | SearchNavigation::Restoring(origin) =
+                &mut self.search_navigation
+        {
+            origin.row = Some(row);
+        }
+        let row = match saved.viewport {
             ReadingAnchor::Following => {
                 if let Some(id) = folded_anchor {
                     // Folding supplies a header to retain; reading restoration

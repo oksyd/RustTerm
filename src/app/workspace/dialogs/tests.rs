@@ -5,6 +5,231 @@ use crate::app::workspace::NoticeSource;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
 use rustterm::config::{AppConfig, Profile, RdpConfig};
 
+fn edit_ssh(
+    owner: &gpui::Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> gpui::Entity<crate::app::forms::ProfileForm> {
+    let form = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let profile = Profile::ssh(
+            "Server",
+            rustterm::config::SshConfig {
+                host: "host.example".into(),
+                username: "user".into(),
+                ..Default::default()
+            },
+        );
+        ws.config.profiles.push(profile.clone());
+        ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+        match ws.modal_in(window) {
+            Some(Modal::Profile { form, .. }) => Some(form.clone()),
+            _ => None,
+        }
+        .expect("SSH connection editor")
+    });
+    cx.run_until_parked();
+    form
+}
+
+#[gpui::test]
+fn pending_forward_returns_save_test_and_enter_to_the_rule(app: &mut TestAppContext) {
+    let (_directory, owner, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(930.), px(650.)));
+    let form = edit_ssh(&owner, cx);
+    let click = |cx: &mut VisualTestContext, selector| {
+        let position = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(position, Default::default());
+        cx.run_until_parked();
+    };
+    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    form.update_in(cx, |form, _, cx| {
+        form.scroll_handle().unwrap().scroll_to_bottom();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "ssh-add-port");
+    cx.simulate_input("Preview");
+    let rule_name = form.read_with(cx, |form, cx| {
+        form.inputs(cx)
+            .into_iter()
+            .find(|input| input.read(cx).value() == "Preview")
+            .expect("new rule name")
+    });
+    for submit in ["save", "test", "enter"] {
+        click(cx, i18n_key::RDP_CONNECTION);
+        match submit {
+            "save" => owner.update_in(cx, |ws, window, cx| ws.save_modal(window, cx)),
+            "test" => owner.update_in(cx, |ws, window, cx| {
+                ws.test_profile(ProbeScope::Destination, window, cx)
+            }),
+            _ => {
+                form.update_in(cx, |form, window, cx| form.focus(window, cx));
+                cx.simulate_keystrokes("enter");
+            }
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let form = form.read(cx);
+            assert!(
+                form.inputs(cx).contains(&rule_name),
+                "{submit} left the pending rule hidden"
+            );
+            assert!(rule_name.read(cx).focus_handle().is_focused(window));
+            assert_eq!(rule_name.read(cx).value(), "Preview");
+            assert!(form.test.is_none() && !owner.read(cx).modal_saving);
+        });
+        assert!(cx.debug_bounds("profile-pending-rule").is_some());
+        assert!(cx.debug_bounds("modal-error").is_none());
+    }
+}
+
+#[gpui::test]
+fn ssh_editor_draft_keeps_probes_across_organization_changes(app: &mut TestAppContext) {
+    use crate::app::{connection_progress::Attempt, forms::ProfileTest};
+    use rustterm::connection_probe::{ProbeKind, ProbeOutcome};
+    use tokio_util::sync::CancellationToken;
+
+    let group = rustterm::config::Group::new("Team");
+    let config = AppConfig {
+        groups: vec![group.clone()],
+        ..Default::default()
+    };
+    let (_directory, owner, cx) = workspace(app, config);
+    cx.simulate_resize(size(px(1024.), px(780.)));
+    let form = edit_ssh(&owner, cx);
+    let start = |cx: &mut VisualTestContext| {
+        let token = CancellationToken::new();
+        form.update_in(cx, |form, _, cx| {
+            form.test = Some(ProfileTest::new(
+                1,
+                ProbeScope::Destination,
+                token.clone(),
+                gpui::Task::ready(()),
+                Attempt::start(cx).1,
+            ));
+            cx.notify();
+        });
+        token
+    };
+    let token = start(cx);
+    let inputs = form.read_with(cx, |form, cx| form.inputs(cx));
+    cx.update(|window, cx| inputs.last().unwrap().read(cx).focus(window));
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Renamed");
+    cx.run_until_parked();
+    assert!(
+        !token.is_cancelled(),
+        "renaming cancelled the running probe"
+    );
+    form.update_in(cx, |form, _, cx| {
+        assert_eq!(form.profile(&[], cx).unwrap().name, "Renamed");
+        form.test.as_mut().unwrap().finish(
+            Ok(ProbeOutcome {
+                kind: ProbeKind::Authenticated,
+                server: None,
+            }),
+            std::time::Duration::from_millis(10),
+        );
+        form.scroll_handle().unwrap().scroll_to_bottom();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let trigger = cx.debug_bounds("profile-group").unwrap();
+    cx.simulate_click(trigger.center(), Default::default());
+    cx.simulate_input("Team");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    form.read_with(cx, |form, cx| {
+        assert_eq!(form.profile(&[], cx).unwrap().group, Some(group.id));
+        assert!(form.is_dirty(cx));
+        assert!(
+            form.test
+                .as_ref()
+                .is_some_and(|test| !test.is_running() && !test.failed())
+        );
+    });
+    cx.update(|window, cx| inputs[0].read(cx).focus(window));
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    assert!(
+        token.is_cancelled(),
+        "host edits must invalidate the result"
+    );
+    let token = start(cx);
+    cx.update(|window, cx| inputs[3].read(cx).focus(window));
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    assert!(token.is_cancelled(), "password edits must cancel the probe");
+}
+
+#[gpui::test]
+fn ssh_editor_draft_keeps_position_after_continue_editing(app: &mut TestAppContext) {
+    check_resume_editing(app, false);
+}
+
+#[gpui::test]
+fn ssh_editor_draft_keeps_position_after_write_failure(app: &mut TestAppContext) {
+    check_resume_editing(app, true);
+}
+
+fn check_resume_editing(app: &mut TestAppContext, fail_save: bool) {
+    let (directory, owner, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(760.), px(430.)));
+    let form = edit_ssh(&owner, cx);
+    let (name, scroll) = form.update_in(cx, |form, window, cx| {
+        let name = form.inputs(cx).pop().unwrap();
+        name.read(cx).focus(window);
+        (name, form.scroll_handle().unwrap())
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Server name");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.run_until_parked();
+    let offset = scroll.offset();
+    assert!(offset.y < px(0.));
+    if fail_save {
+        let blocked = directory.path().join("file-not-directory");
+        std::fs::write(&blocked, []).unwrap();
+        owner.update_in(cx, |ws, window, cx| {
+            ws.paths.config = blocked;
+            ws.save_modal(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.save_failed));
+    } else {
+        cx.simulate_keystrokes("escape");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_KEEP_EDITING));
+        cx.run_until_parked();
+    }
+    cx.update(|window, cx| {
+        assert!(name.read(cx).focus_handle().is_focused(window));
+        assert_eq!(name.read(cx).selected_text(), Some("Server name"));
+        if !fail_save {
+            assert_eq!(scroll.offset(), offset);
+        }
+    });
+    cx.simulate_input("Revised");
+    name.read_with(cx, |input, _| assert_eq!(input.value(), "Revised"));
+}
+
+#[gpui::test]
+fn about_dialog_fits_a_small_window_without_scrolling(app: &mut TestAppContext) {
+    use crate::app::workspace::menus::MenuAction;
+    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(480.), px(360.)));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.menu_action(MenuAction::Help, window, cx)
+    });
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, _| {
+        assert!(matches!(ws.modal_in(window), Some(Modal::Help)));
+        assert_eq!(ws.ui_for(window).dialog.scroll.max_offset().height, px(0.));
+    });
+    cx.simulate_keystrokes("escape");
+    owner.update_in(cx, |ws, window, _| assert!(ws.modal_in(window).is_none()));
+}
+
 #[gpui::test]
 fn workspace_notice_does_not_become_an_authentication_error(app: &mut TestAppContext) {
     let (_directory, workspace, cx) = workspace(app, AppConfig::default());
@@ -345,6 +570,36 @@ fn connection_footer_distinguishes_renaming_from_changes_to_a_live_desktop(
     update(&inputs[0], "127.0.0.1", cx);
     assert!(cx.debug_bounds("profile-next-connection").is_none());
     assert!(cx.debug_bounds("profile-unsaved").is_some());
+}
+
+#[gpui::test]
+fn shortcut_search_enter_and_escape_stay_inside_the_settings_dialog(app: &mut TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(560.), px(440.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Shortcuts, window, cx);
+    });
+    cx.run_until_parked();
+    let filter = cx.debug_bounds("shortcut-filter").unwrap();
+    let dialog = cx.debug_bounds("settings-dialog").unwrap();
+    assert!(filter.size.width >= px(160.) && filter.right() <= dialog.right());
+    cx.simulate_click(filter.center(), Default::default());
+    cx.simulate_input("ctrl shift r");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let query = owner.read_with(cx, |ws, cx| ws.primary.ui.dialog.inputs(cx)[0].clone());
+    query.read_with(cx, |input, _| assert_eq!(input.value(), "ctrl shift r"));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert!(matches!(ws.modal_in(window), Some(Modal::Settings(_))));
+        assert!(query.read(cx).value().is_empty());
+        assert!(!ws.modal_dirty(cx));
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| assert!(ws.primary.ui.dialog.modal.is_none()));
 }
 
 #[gpui::test]

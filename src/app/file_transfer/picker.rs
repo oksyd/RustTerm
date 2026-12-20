@@ -172,7 +172,7 @@ impl FileTransferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.unavailable_reason(false).is_some() {
+        if self.editor_unavailable_reason().is_some() {
             return;
         }
         let Some(row) = self

@@ -1,3 +1,4 @@
+use super::super::connection_kind::matches_connection;
 use super::*;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -75,7 +76,6 @@ fn ranked_connections(
     groups: &Groups,
 ) -> Vec<Item> {
     let query = query.trim().to_lowercase();
-    let words: Vec<_> = query.split_whitespace().collect();
     let initial_list = scope == PaletteScope::Connections && query.is_empty();
     let recent: HashMap<_, _> =
         if initial_list && config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed {
@@ -98,14 +98,8 @@ fn ranked_connections(
         }
         let name = profile.name.to_lowercase();
         let rank = name_rank(&name, &query);
-        if rank == 3 {
-            let fields = detail.to_lowercase();
-            if !words
-                .iter()
-                .all(|word| name.contains(word) || fields.contains(word))
-            {
-                continue;
-            }
+        if rank == 3 && !matches_connection(&query, profile, &profile.name, &detail) {
+            continue;
         }
         matches.push((
             (
@@ -207,11 +201,8 @@ impl Workspace {
                         &format!("{} · ", tr(i18n_key::WORKSPACE_PREVIOUS_TARGET)),
                     );
                 }
-                if !query.is_empty() {
-                    let text = format!("{name} {detail}").to_lowercase();
-                    if !query.split_whitespace().all(|word| text.contains(word)) {
-                        return None;
-                    }
+                if !matches_connection(&query, opened, &name, &detail) {
+                    return None;
                 }
                 let item = Item {
                     label: name.into(),

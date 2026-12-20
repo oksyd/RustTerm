@@ -63,7 +63,7 @@ impl Workspace {
             self.sync_visibility(cx);
         }
         if matches!(mounted, Some((_, SessionTool::Ports))) {
-            self.sync_port_panel(cx);
+            self.sync_port_panel(Some(window.window_handle().window_id()), cx);
         }
     }
 
@@ -227,9 +227,10 @@ impl Workspace {
         match tool {
             SessionTool::Files => self.bind_files(window, cx),
             SessionTool::Commands => self.bind_commands(window, cx),
-            SessionTool::Docker => self.bind_docker(window, cx),
             SessionTool::Resources => self.sync_resources(window, cx),
-            SessionTool::Ports => self.sync_port_panel(cx),
+            SessionTool::Ports => {
+                self.sync_port_panel(Some(window.window_handle().window_id()), cx)
+            }
         }
     }
 
@@ -291,7 +292,6 @@ impl Workspace {
         }
         self.hide_session_tool(window);
         self.sync_resources(window, cx);
-        self.sync_docker(window, cx);
         self.sync_visibility(cx);
         self.activate_pane(window, cx);
         cx.notify();
@@ -320,13 +320,9 @@ impl Workspace {
             SessionTool::Files => (Icon::Folder, i18n_key::TERMINAL_FILES),
             SessionTool::Commands => (Icon::Terminal, i18n_key::WORKSPACE_COMMANDS),
             SessionTool::Resources => (Icon::Pulse, i18n_key::RESOURCES_RESOURCES),
-            SessionTool::Docker => (Icon::Container, i18n_key::DOCKER_BACK),
             SessionTool::Ports => (Icon::Link, i18n_key::CONNECTIONS_SSH_PORT_FORWARDING),
         };
-        let tool_first = matches!(
-            tool,
-            SessionTool::Files | SessionTool::Ports | SessionTool::Docker
-        );
+        let tool_first = matches!(tool, SessionTool::Files | SessionTool::Ports);
         let label = tr(label);
         let tooltip = if name.is_empty() {
             label.to_owned()
@@ -356,9 +352,6 @@ impl Workspace {
                 .map(IntoElement::into_any_element),
             SessionTool::Resources => self
                 .active_resources(window)
-                .map(IntoElement::into_any_element),
-            SessionTool::Docker => self
-                .active_docker(window)
                 .map(IntoElement::into_any_element),
             SessionTool::Ports => self.active_ports(window).map(IntoElement::into_any_element),
         }

@@ -1,6 +1,8 @@
 use crate::app::ui::Icon;
-use rustterm::config::Connection;
+use gpui::{Div, TextOverflow, div, prelude::*};
+use rustterm::config::{Connection, Profile};
 use rustterm::i18n::{messages as key, tr};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ConnectionKind {
@@ -101,6 +103,38 @@ pub(super) fn host(host: &str, port: u16) -> String {
     }
 }
 
+/// Reserve the port and let the text layout preserve both ends of a long host.
+pub(super) fn address_label(mut address: String) -> Div {
+    let port = address
+        .rsplit_once(':')
+        .filter(|(_, port)| port.parse::<u16>().is_ok())
+        .map(|(host, _)| host.len())
+        .map(|at| address.split_off(at));
+    let ellipsis = address.grapheme_indices(true).rev().nth(4).map_or_else(
+        || "…".into(),
+        |(at, _)| format!("…{}", &address[at..]).into(),
+    );
+    div()
+        .flex()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_overflow(TextOverflow::Truncate(ellipsis))
+                .child(address),
+        )
+        .when_some(port, |row, port| {
+            row.child(
+                div()
+                    .debug_selector(|| "connection-port".into())
+                    .flex_shrink_0()
+                    .child(port),
+            )
+        })
+}
+
 /// Keep userinfo, paths and query strings out of connection labels and comparisons.
 pub(super) fn display_authority(endpoint: &str) -> &str {
     endpoint
@@ -156,4 +190,42 @@ pub(super) fn describe(connection: &Connection) -> String {
         _ if address.is_empty() => kind.to_owned(),
         _ => format!("{kind} · {address}"),
     }
+}
+
+/// Match the labels users can see in either picker, including formatted IPv6 addresses.
+/// Callers normalize the query once per search and keep their own ordering.
+pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, detail: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    // Some account names are searchable but omitted from the compact description.
+    let account = match &profile.connection {
+        Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c) => {
+            c.username.as_str()
+        }
+        Connection::Redis(c) => c.username.as_deref().unwrap_or_default(),
+        Connection::Rdp(c) => c.domain.as_deref().unwrap_or_default(),
+        _ => "",
+    };
+    let ungrouped = if profile.group.is_none() {
+        tr(key::WORKSPACE_UNGROUPED)
+    } else {
+        ""
+    };
+    let text = format!("{name}\n{detail}\n{account}\n{ungrouped}").to_lowercase();
+    if text.contains(query) {
+        return true;
+    }
+    if !query.contains(char::is_whitespace) {
+        return false;
+    }
+    query.split_whitespace().all(|word| {
+        // In "Company A", the A must not match the middle of "Company B".
+        if matches!(word.as_bytes(), [letter] if letter.is_ascii_alphabetic()) {
+            text.split(|c: char| !c.is_alphanumeric())
+                .any(|part| part == word)
+        } else {
+            text.contains(word)
+        }
+    })
 }

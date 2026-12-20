@@ -1,20 +1,14 @@
-//! One sampler per SSH session or Docker engine/container, shared by all views.
+//! The status bar and resource panel share one sampler per SSH session.
 mod sampling;
 mod status;
 #[cfg(test)]
 mod tests;
 use crate::app::interaction::WindowState;
-use gpui::{App, AppContext, Context, Entity, Task, WeakEntity};
-use rustterm::{
-    config::Uuid,
-    docker::{DockerClient, Stats},
-    session::{ResourceClient, ResourceSnapshot},
-};
+use gpui::{Context, Task};
+use rustterm::session::{ResourceClient, ResourceSnapshot};
 pub use status::MetricsView;
 use std::{
-    cell::RefCell,
-    collections::{HashMap, VecDeque},
-    rc::Rc,
+    collections::VecDeque,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU8, Ordering},
@@ -42,77 +36,6 @@ pub(super) struct TrendPoint {
     pub memory: Option<f64>,
     pub received: Option<f64>,
     pub sent: Option<f64>,
-}
-#[derive(Clone)]
-enum Source {
-    Host(ResourceClient),
-    Container(DockerClient, String),
-}
-impl Source {
-    fn connected(&self) -> bool {
-        match self {
-            Self::Host(client) => client.is_connected(),
-            Self::Container(client, _) => client.is_connected(),
-        }
-    }
-    fn reset_rates(&self) {
-        if let Self::Host(client) = self {
-            client.reset_rates();
-        }
-    }
-    async fn release_idle(&self) {
-        if let Self::Container(client, _) = self {
-            client.release_idle().await;
-        }
-    }
-}
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Key {
-    Host(Uuid),
-    Container(Uuid, String),
-}
-#[derive(Clone, Default)]
-pub struct ResourceRegistry(Rc<RefCell<HashMap<Key, WeakEntity<ResourceMonitor>>>>);
-impl ResourceRegistry {
-    pub fn host(
-        &self,
-        id: Uuid,
-        client: ResourceClient,
-        window_state: WindowState,
-        cx: &mut App,
-    ) -> Entity<ResourceMonitor> {
-        self.get(Key::Host(id), Source::Host(client), window_state, cx)
-    }
-    pub fn container(
-        &self,
-        client: DockerClient,
-        id: String,
-        window_state: WindowState,
-        cx: &mut App,
-    ) -> Entity<ResourceMonitor> {
-        self.get(
-            Key::Container(client.id(), id.clone()),
-            Source::Container(client, id),
-            window_state,
-            cx,
-        )
-    }
-    fn get(
-        &self,
-        key: Key,
-        source: Source,
-        window_state: WindowState,
-        cx: &mut App,
-    ) -> Entity<ResourceMonitor> {
-        let mut entries = self.0.borrow_mut();
-        if let Some(monitor) = entries.get(&key).and_then(WeakEntity::upgrade) {
-            return monitor;
-        }
-        entries.retain(|_, entry| entry.upgrade().is_some());
-        let monitor = cx.new(|cx| ResourceMonitor::new(source, window_state, cx));
-        entries.insert(key, monitor.downgrade());
-        monitor
-    }
 }
 /// A view owns its interest. Dropping the view cannot leave an active subscriber.
 pub struct MonitorInterest {
@@ -185,13 +108,12 @@ impl ResourceSummary {
 }
 
 pub struct ResourceMonitor {
-    source: Source,
+    client: ResourceClient,
     window_state: WindowState,
     interests: Interests,
     pub(super) error: Option<String>,
     state: ResourceState,
     pub(super) snapshot: Option<ResourceSnapshot>,
-    container: Option<Stats>,
     summary: ResourceSummary,
     sampled_at: Option<Instant>,
     pub(super) network: Option<String>,
@@ -199,15 +121,18 @@ pub struct ResourceMonitor {
     task: Option<Task<()>>,
 }
 impl ResourceMonitor {
-    fn new(source: Source, window_state: WindowState, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        client: ResourceClient,
+        window_state: WindowState,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut monitor = Self {
-            source,
+            client,
             window_state,
             interests: Interests::default(),
             error: None,
             state: ResourceState::Paused,
             snapshot: None,
-            container: None,
             summary: ResourceSummary::default(),
             sampled_at: None,
             network: None,
@@ -227,11 +152,8 @@ impl ResourceMonitor {
     pub fn subscribe(&self) -> MonitorInterest {
         self.interests.subscribe()
     }
-    pub fn is_container(&self) -> bool {
-        matches!(self.source, Source::Container(..))
-    }
     pub fn state(&self) -> ResourceState {
-        if !self.source.connected() {
+        if !self.client.is_connected() {
             return ResourceState::Disconnected;
         }
         if self.interests.demand() == 0 || !self.window_state.content_visible() {
@@ -244,11 +166,6 @@ impl ResourceMonitor {
     }
     pub fn age(&self) -> Option<Duration> {
         self.sampled_at.map(|at| at.elapsed())
-    }
-    pub fn container_snapshot(&self) -> Option<&Stats> {
-        (self.state() == ResourceState::Live)
-            .then_some(self.container.as_ref())
-            .flatten()
     }
     pub(super) fn current_snapshot(&self) -> Option<&ResourceSnapshot> {
         (self.state() == ResourceState::Live)
@@ -268,8 +185,7 @@ impl ResourceMonitor {
         cx.notify();
     }
     fn reset_rates(&mut self) {
-        self.source.reset_rates();
-        self.container = None;
+        self.client.reset_rates();
         self.summary.cpu = None;
         self.summary.rx = None;
         self.summary.tx = None;
@@ -296,7 +212,7 @@ impl ResourceMonitor {
             cx.notify();
         }
     }
-    fn accept_host(&mut self, snapshot: ResourceSnapshot, cx: &mut Context<Self>) {
+    fn accept(&mut self, snapshot: ResourceSnapshot, cx: &mut Context<Self>) {
         if self.network.as_ref().is_none_or(|name| {
             !snapshot
                 .networks
@@ -336,26 +252,6 @@ impl ResourceMonitor {
         };
         self.sampled_at = Some(snapshot.sampled_at);
         self.snapshot = Some(snapshot);
-        self.accept(cx);
-    }
-    fn accept_container(&mut self, stats: Stats, now: Instant, cx: &mut Context<Self>) {
-        let previous = self.container.as_ref().zip(self.sampled_at);
-        let (rx, tx) = previous.map_or((None, None), |(previous, at)| {
-            container_rates(&stats, previous, now.saturating_duration_since(at))
-        });
-        self.summary = ResourceSummary {
-            cpu: previous.and_then(|(previous, _)| stats.cpu_percent(previous)),
-            memory_used: stats.memory_usage(),
-            memory_total: stats.memory_stats.limit,
-            rx,
-            tx,
-            network: None,
-        };
-        self.container = Some(stats);
-        self.sampled_at = Some(now);
-        self.accept(cx);
-    }
-    fn accept(&mut self, cx: &mut Context<Self>) {
         self.push_trend(TrendPoint {
             cpu: self.summary.cpu,
             memory: self.summary.memory_percent(),
@@ -397,35 +293,6 @@ fn freshness(state: ResourceState, sampled_at: Option<Instant>, now: Instant) ->
     } else {
         state
     }
-}
-fn container_rates(
-    current: &Stats,
-    previous: &Stats,
-    elapsed: Duration,
-) -> (Option<f64>, Option<f64>) {
-    if elapsed.is_zero()
-        || current.networks.is_empty()
-        || current.networks.keys().ne(previous.networks.keys())
-    {
-        return (None, None);
-    }
-    let mut rx = 0u64;
-    let mut tx = 0u64;
-    for (name, current) in &current.networks {
-        let previous = &previous.networks[name];
-        let (Some(received), Some(sent)) = (
-            current.rx_bytes.checked_sub(previous.rx_bytes),
-            current.tx_bytes.checked_sub(previous.tx_bytes),
-        ) else {
-            return (None, None);
-        };
-        rx = rx.saturating_add(received);
-        tx = tx.saturating_add(sent);
-    }
-    (
-        Some(rx as f64 / elapsed.as_secs_f64()),
-        Some(tx as f64 / elapsed.as_secs_f64()),
-    )
 }
 pub(super) fn memory_percent(snapshot: &ResourceSnapshot) -> Option<f64> {
     (snapshot.memory.total_bytes > 0)

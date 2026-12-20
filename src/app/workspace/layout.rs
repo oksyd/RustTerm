@@ -23,6 +23,29 @@ enum SessionVisit {
     SignIn,
 }
 
+// GPUI resolves scroll_to_item against the previous viewport. A newly shown
+// or resized list may need one more reveal after its actual bounds are known.
+pub(super) fn reveal_on_resize(
+    list: gpui::Div,
+    scroll: &gpui::ScrollHandle,
+    index: usize,
+    cx: &Context<Workspace>,
+) -> gpui::Div {
+    let scroll = scroll.clone();
+    let previous = scroll.bounds();
+    let view = cx.entity_id();
+    list.on_children_prepainted(move |_, _, cx| {
+        let bounds = scroll.bounds();
+        if bounds != previous
+            && let Some(item) = scroll.bounds_for_item(index)
+            && !(item + scroll.offset()).is_contained_within(&bounds)
+        {
+            scroll.scroll_to_item(index);
+            cx.defer(move |cx| cx.notify(view));
+        }
+    })
+}
+
 impl Workspace {
     pub(super) fn rdp_captures_keyboard(&self, window: &Window, cx: &App) -> bool {
         matches!(
@@ -119,10 +142,6 @@ impl Workspace {
         }
         if let Some(commands) = self.active_commands(window) {
             commands.read(cx).focus(window, cx);
-            return;
-        }
-        if let Some(docker) = self.active_docker(window) {
-            docker.read(cx).focus_handle().focus(window);
             return;
         }
         if let Some(resources) = self.active_resources(window) {
@@ -325,9 +344,6 @@ impl Workspace {
             || self
                 .active_ports(window)
                 .is_some_and(|ports| ports.read(cx).input_composing(cx))
-            || self
-                .active_docker(window)
-                .is_some_and(|view| view.read(cx).input_composing(cx))
             || (self.modal_in(window).is_some() && self.ui_for(window).dialog.composing(cx))
             || (window.window_handle() == self.primary.state.handle
                 && (self.session_filter.read(cx).is_composing()
@@ -352,7 +368,6 @@ impl Workspace {
         self.hide_session_tool(window);
         self.release_rdp_control(cx);
         self.sync_resources(window, cx);
-        self.sync_docker(window, cx);
         self.sync_visibility(cx);
         let layout = self.panel_layout(window, self.utility_is_open(), cx);
         if !layout.sidebar_fits {
@@ -595,28 +610,28 @@ impl Workspace {
     }
     pub(super) fn render_pane_switcher(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut strip = div()
-            .id("compact-pane-switcher")
-            .debug_selector(|| "compact-pane-switcher".into())
-            .track_focus(&self.ui_for(window).switcher)
             .h(px(ui::TITLE_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
-            .overflow_x_scroll()
-            .map(ui::preserve_scroll_axes)
             .bg(rgb(ui::colors().surface))
             .border_b_1()
             .border_color(rgb(ui::colors().border));
+        let mut target = None;
         let (tabs, active) = self.window_tabs(window.window_handle().window_id());
         if let Some(tab) = tabs.get(active) {
-            for (position, id) in tab.layout.pane_ids().enumerate() {
-                let Some(profile) = self.pane_profiles.get(&id) else {
-                    continue;
-                };
+            let panes = tab
+                .layout
+                .pane_ids()
+                .filter_map(|id| self.pane_profiles.get(&id).map(|profile| (id, profile)));
+            for (position, (id, profile)) in panes.enumerate() {
+                if id == tab.focused {
+                    target = Some((id, position));
+                }
                 let glyph = ui::Icon::for_connection(&profile.connection);
                 strip = strip.child(
                     div()
@@ -656,7 +671,28 @@ impl Workspace {
                 );
             }
         }
-        ui::scrollable(strip, None).into_any_element()
+        // This state lives only while the switcher is visible in this window.
+        // Ordinary repaints must leave a manually scrolled strip alone.
+        let state = window.use_state(cx, |_, _| (gpui::ScrollHandle::new(), None));
+        let scroll = state.update(cx, |(scroll, previous), _| {
+            if target != *previous
+                && let Some((_, position)) = target
+            {
+                scroll.scroll_to_item(position);
+            }
+            *previous = target;
+            scroll.clone()
+        });
+        let strip = strip
+            .when_some(target, |strip, (_, position)| {
+                reveal_on_resize(strip, &scroll, position, cx)
+            })
+            .id("compact-pane-switcher")
+            .debug_selector(|| "compact-pane-switcher".into())
+            .track_focus(&self.ui_for(window).switcher)
+            .overflow_x_scroll()
+            .map(ui::preserve_scroll_axes);
+        ui::scrollable(strip, Some(scroll)).into_any_element()
     }
     pub(super) fn render_node(
         &self,

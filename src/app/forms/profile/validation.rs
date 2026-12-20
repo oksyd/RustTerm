@@ -16,8 +16,7 @@ impl ProfileForm {
         if self.native_pending || self.prompts.is_blocked() {
             return;
         }
-        self.group_open = false;
-        self.tunnel_open = false;
+        self.picker.close();
         if self.ssh_profile.is_some() && crate::app::connection_progress::gateway_step(step) {
             if self.kind == ProfileKind::Rdp {
                 self.rdp_view.page = super::rdp::RdpPage::Advanced;
@@ -61,6 +60,7 @@ impl ProfileForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.picker.close();
         if let Some(error) = error.downcast_ref::<StartupError>() {
             let input = match error.field {
                 StartupField::Argument(index) => {
@@ -89,6 +89,9 @@ impl ProfileForm {
         let Some((field, message)) = validation_details(error) else {
             return false;
         };
+        if field == i18n_key::CONNECTIONS_PORT_FORWARDS_SEMICOLON_SEPARATED {
+            return self.reveal_pending_forward(window, cx);
+        }
         if field == i18n_key::ES_CA_FILE
             && self.kind == ProfileKind::Elasticsearch
             && !self.elasticsearch_uses_ca(cx)

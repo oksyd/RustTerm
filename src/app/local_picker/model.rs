@@ -1,3 +1,4 @@
+use crate::app::ui::file_sort::{FileKey, FileSort};
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
@@ -42,7 +43,9 @@ pub(super) struct Entry {
 #[derive(Debug)]
 pub(super) struct Directory {
     pub path: PathBuf,
-    pub entries: Vec<Entry>,
+    entries: Vec<Entry>,
+    // Only the display order changes. Selection and the Shift anchor use stable entry indices.
+    order: Vec<usize>,
     mode: PickerMode,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -125,6 +128,7 @@ impl Directory {
         entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
         Ok(Self {
             path: directory,
+            order: (0..entries.len()).collect(),
             entries,
             mode,
             selected: BTreeSet::new(),
@@ -142,15 +146,41 @@ impl Directory {
         Self::browse(&initial_directory(mode), mode)
     }
 
-    pub(super) fn is_selected(&self, index: usize) -> bool {
-        self.selected.contains(&index)
+    pub(super) fn len(&self) -> usize {
+        self.order.len()
     }
 
-    pub(super) fn toggle(&mut self, index: usize) {
-        let Some(entry) = self.entries.get(index) else {
+    pub(super) fn row(&self, row: usize) -> Option<&Entry> {
+        self.entries.get(*self.order.get(row)?)
+    }
+
+    pub(super) fn sort(&mut self, sort: FileSort, cursor: Option<usize>) -> Option<usize> {
+        let current = cursor.and_then(|row| self.order.get(row).copied());
+        let key = |index: usize| {
+            let entry = &self.entries[index];
+            FileKey {
+                name: index,
+                is_dir: entry.is_dir,
+                size: entry.size.unwrap_or_default(),
+                modified: entry.modified,
+            }
+        };
+        self.order
+            .sort_unstable_by(|&a, &b| sort.compare(key(a), key(b)));
+        current.and_then(|index| self.order.iter().position(|&i| i == index))
+    }
+
+    pub(super) fn is_selected(&self, row: usize) -> bool {
+        self.order
+            .get(row)
+            .is_some_and(|i| self.selected.contains(i))
+    }
+
+    pub(super) fn toggle(&mut self, row: usize) {
+        let Some(&index) = self.order.get(row) else {
             return;
         };
-        if !self.mode.accepts(entry.is_dir) {
+        if !self.mode.accepts(self.entries[index].is_dir) {
             return;
         }
         self.proposed = None;
@@ -166,10 +196,9 @@ impl Directory {
         }
     }
 
-    pub(super) fn select_range(&mut self, index: usize, additive: bool) {
+    pub(super) fn select_range(&mut self, index: usize, additive: bool, cursor: Option<usize>) {
         if !self
-            .entries
-            .get(index)
+            .row(index)
             .is_some_and(|entry| self.mode.accepts(entry.is_dir))
         {
             return;
@@ -179,12 +208,19 @@ impl Directory {
             self.toggle(index);
             return;
         }
-        let anchor = *self.anchor.get_or_insert(index);
+        let anchor = self
+            .anchor
+            .and_then(|id| self.order.iter().position(|&i| i == id))
+            .or_else(|| cursor.filter(|&row| row < self.len()))
+            .unwrap_or(index);
+        self.anchor = Some(self.order[anchor]);
         if !additive {
             self.selected.clear();
         }
         self.selected.extend(
-            (anchor.min(index)..=anchor.max(index))
+            self.order[anchor.min(index)..=anchor.max(index)]
+                .iter()
+                .copied()
                 .filter(|&i| self.mode.accepts(self.entries[i].is_dir)),
         );
     }
@@ -196,9 +232,10 @@ impl Directory {
         if self.mode == PickerMode::Directory && self.selected.is_empty() {
             return vec![self.path.clone()];
         }
-        self.selected
+        self.order
             .iter()
-            .filter_map(|&i| self.entries.get(i).map(|entry| entry.path.clone()))
+            .filter(|i| self.selected.contains(*i))
+            .map(|&i| self.entries[i].path.clone())
             .collect()
     }
 

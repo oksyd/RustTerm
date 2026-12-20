@@ -168,15 +168,10 @@ impl TerminalView {
         let header_entity = cx.entity();
         let address = match self.kind {
             TerminalKind::Local => self.local_shell.as_ref().unwrap_or(&self.shell),
-            TerminalKind::Container => &self.shell,
-            _ => self.target.as_ref().unwrap_or(&self.shell),
+            TerminalKind::Ssh | TerminalKind::Telnet => self.target.as_ref().unwrap_or(&self.shell),
         }
         .clone();
-        let mut detail = if self.is_container() {
-            self.operation_target()
-        } else {
-            self.display_name.clone()
-        };
+        let mut detail = self.display_name.clone();
         if self.production_protected() {
             detail.push('\n');
             detail.push_str(tr(i18n_key::CONNECTIONS_PRODUCTION_DESCRIPTION));
@@ -191,128 +186,124 @@ impl TerminalView {
             detail.push('\n');
             detail.push_str(directory);
         }
-        crate::app::pane::header(
-            self.index,
-            !self.header_external && self.kind != TerminalKind::Container,
-        )
-        .relative()
-        .min_w_0()
-        .overflow_hidden()
-        .child(
-            ui::connection_address(
-                ("terminal-address", pane_index),
-                match self.kind {
-                    TerminalKind::Container => Icon::Container,
-                    TerminalKind::Local => Icon::Local,
-                    TerminalKind::Ssh => Icon::Ssh,
-                    TerminalKind::Telnet => Icon::Telnet,
-                },
-                match self.kind {
-                    TerminalKind::Local => tr(i18n_key::WORKSPACE_LOCAL),
-                    TerminalKind::Ssh => "SSH",
-                    TerminalKind::Telnet => "Telnet",
-                    TerminalKind::Container => "Docker",
-                },
-                address,
-                detail,
-            )
-            .flex_1()
-            .min_w_0(),
-        )
-        .when(self.production_protected(), |header| {
-            header.child(ui::production_badge())
-        })
-        .when(self.protection_pending(), |header| {
-            header.child(ui::protection_pending_badge())
-        })
-        .children(self.header_notice(cx))
-        .when_some(
-            self.snapshot
-                .as_deref()
-                .and_then(history_action)
-                .filter(|_| !self.show_final_alternate),
-            |header, label| {
-                header.child(
-                    ui::icon_button_with_reason(
-                        ("bottom", pane_index),
-                        Icon::ChevronDown,
-                        if label == i18n_key::TERMINAL_NEW_OUTPUT {
-                            label
-                        } else {
-                            i18n_key::TERMINAL_SCROLL_TO_BOTTOM_AND_RESUME_FOLLOWING
-                        },
-                        (!self.visible || self.chrome_blocked(cx))
-                            .then_some(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST),
-                    )
-                    .when(label == i18n_key::TERMINAL_NEW_OUTPUT, |button| {
-                        button.bg(rgb(ui::colors().selected))
-                    })
-                    .when(!self.compact_header, |button| {
-                        button
-                            .w_auto()
-                            .px_2()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .child(tr(label))
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.visible && !this.chrome_blocked(cx) {
-                            this.send(Command::ScrollToBottom, cx);
-                        }
-                    })),
+        crate::app::pane::header(self.index, !self.header_external)
+            .relative()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                ui::connection_address(
+                    ("terminal-address", pane_index),
+                    match self.kind {
+                        TerminalKind::Local => Icon::Local,
+                        TerminalKind::Ssh => Icon::Ssh,
+                        TerminalKind::Telnet => Icon::Telnet,
+                    },
+                    match self.kind {
+                        TerminalKind::Local => tr(i18n_key::WORKSPACE_LOCAL),
+                        TerminalKind::Ssh => "SSH",
+                        TerminalKind::Telnet => "Telnet",
+                    },
+                    address,
+                    detail,
                 )
-            },
-        )
-        .child(self.header_actions(cx))
-        .child(
-            canvas(
-                move |bounds, _, cx| {
-                    header_entity.update(cx, |this, cx| {
-                        if this.header_bounds != Some(bounds) {
-                            this.header_bounds = Some(bounds);
-                            if this.menu_open {
+                .flex_1()
+                .min_w_0(),
+            )
+            .when(self.production_protected(), |header| {
+                header.child(ui::production_badge())
+            })
+            .when(self.protection_pending(), |header| {
+                header.child(ui::protection_pending_badge())
+            })
+            .children(self.header_notice(cx))
+            .when_some(
+                self.snapshot
+                    .as_deref()
+                    .and_then(history_action)
+                    .filter(|_| !self.show_final_alternate),
+                |header, label| {
+                    header.child(
+                        ui::icon_button_with_reason(
+                            ("bottom", pane_index),
+                            Icon::ChevronDown,
+                            if label == i18n_key::TERMINAL_NEW_OUTPUT {
+                                label
+                            } else {
+                                i18n_key::TERMINAL_SCROLL_TO_BOTTOM_AND_RESUME_FOLLOWING
+                            },
+                            (!self.visible || self.chrome_blocked(cx)).then_some(
+                                i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST,
+                            ),
+                        )
+                        .when(label == i18n_key::TERMINAL_NEW_OUTPUT, |button| {
+                            button.bg(rgb(ui::colors().selected))
+                        })
+                        .when(!self.compact_header, |button| {
+                            button
+                                .w_auto()
+                                .px_2()
+                                .gap_1()
+                                .text_size(px(11.))
+                                .child(tr(label))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.visible && !this.chrome_blocked(cx) {
+                                this.send(Command::ScrollToBottom, cx);
+                            }
+                        })),
+                    )
+                },
+            )
+            .child(self.header_actions(cx))
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        header_entity.update(cx, |this, cx| {
+                            if this.header_bounds != Some(bounds) {
+                                this.header_bounds = Some(bounds);
+                                if this.menu_open {
+                                    cx.notify();
+                                }
+                            }
+                            let threshold = 400.
+                                + if this.viewed_run + 1 < this.runs.len() {
+                                    60.
+                                } else {
+                                    0.
+                                };
+                            let compact = f32::from(bounds.size.width) < threshold;
+                            if this.compact_header != compact {
+                                this.compact_header = compact;
                                 cx.notify();
                             }
-                        }
-                        let threshold = 400.
-                            + if this.viewed_run + 1 < this.runs.len() {
-                                60.
-                            } else {
-                                0.
-                            };
-                        let compact = f32::from(bounds.size.width) < threshold;
-                        if this.compact_header != compact {
-                            this.compact_header = compact;
-                            cx.notify();
-                        }
-                    });
-                },
-                |_, _, _, _| {},
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
             )
-            .absolute()
-            .inset_0(),
-        )
-        .when(focused, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(2.))
-                    .bg(rgb(ui::colors().accent)),
+            .when(focused, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(rgb(ui::colors().accent)),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.visible && !window.default_prevented() && !this.chrome_blocked(cx) {
+                        this.focus.focus(window);
+                    }
+                }),
             )
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                if this.visible && !window.default_prevented() && !this.chrome_blocked(cx) {
-                    this.focus.focus(window);
-                }
-            }),
-        )
-        .into_any_element()
+            .into_any_element()
     }
 }
 

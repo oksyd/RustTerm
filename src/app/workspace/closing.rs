@@ -64,6 +64,36 @@ pub(super) struct ClosePrompt {
 }
 
 impl ClosePrompt {
+    fn with_command_draft(prompt: Option<Self>, dirty: bool, quit: bool) -> Option<Self> {
+        if !dirty {
+            return prompt;
+        }
+        let mut prompt = prompt.unwrap_or_else(|| Self {
+            title: tr(if quit {
+                key::WORKSPACE_QUIT_CONFIRM
+            } else {
+                key::WORKSPACE_DISCARD_COMMAND
+            })
+            .to_owned(),
+            detail: None,
+            confirm: if quit {
+                key::WORKSPACE_QUIT
+            } else {
+                key::COMMON_CLOSE
+            },
+        });
+        let warning = format!(
+            "{}\n{}",
+            tr(key::WORKSPACE_SAVED_COMMAND),
+            tr(key::WORKSPACE_CLOSE_UNSAVED_EDITS)
+        );
+        prompt.detail = Some(match prompt.detail {
+            Some(previous) => format!("{previous}\n\n{warning}"),
+            None => warning,
+        });
+        Some(prompt)
+    }
+
     fn for_panes(panes: &[ClosingPane]) -> Option<Self> {
         let running = panes.iter().filter(|pane| pane.running).count();
         if running == 0 && panes.iter().all(|pane| pane.warnings.is_empty()) {
@@ -212,7 +242,12 @@ impl Workspace {
             .flat_map(|tab| tab.layout.pane_ids())
             .filter_map(|id| self.closing_pane(id, cx))
             .collect();
-        ClosePrompt::for_exit(&panes, !self.detached.is_empty())
+        ClosePrompt::with_command_draft(
+            ClosePrompt::for_exit(&panes, !self.detached.is_empty()),
+            self.hosts()
+                .any(|host| host.ui.palette.has_command_edits(cx)),
+            true,
+        )
     }
 
     fn closing_pane(&self, id: usize, cx: &App) -> Option<ClosingPane> {
@@ -221,9 +256,6 @@ impl Workspace {
         let name = match pane {
             Pane::Terminal(view) => {
                 let view = view.read(cx);
-                if view.is_container() && view.is_running() {
-                    warnings.push(key::DOCKER_CONSOLE_CLOSE_HINT);
-                }
                 view.append_transfer_warnings(&mut warnings);
                 view.display_name().to_owned()
             }
@@ -250,10 +282,10 @@ impl Workspace {
         if let Some(files) = self.files.get(&id) {
             files.read(cx).append_close_warnings(&mut warnings);
         }
-        let remote =
-            self.pane_profiles.get(&id).is_some_and(|p| {
-                !matches!(p.connection, Connection::Local(_) | Connection::Sqlite(_))
-            }) || matches!(pane, Pane::Terminal(view) if view.read(cx).is_container());
+        let remote = self
+            .pane_profiles
+            .get(&id)
+            .is_some_and(|p| !matches!(p.connection, Connection::Local(_) | Connection::Sqlite(_)));
         Some(ClosingPane {
             name,
             running: pane.is_running(cx),
@@ -378,7 +410,11 @@ impl Workspace {
         else {
             return;
         };
-        let Some(prompt) = ClosePrompt::for_panes(&panes) else {
+        let dirty =
+            target == CloseTarget::Window && self.ui_for(window).palette.has_command_edits(cx);
+        let Some(prompt) =
+            ClosePrompt::with_command_draft(ClosePrompt::for_panes(&panes), dirty, false)
+        else {
             self.finish_close(ids, target, window, cx);
             return;
         };

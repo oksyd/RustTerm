@@ -1,4 +1,7 @@
 use crate::app::workspace::NoticeSource;
+#[cfg(test)]
+mod command_tests;
+mod commands;
 mod history;
 mod quick_open;
 use super::Workspace;
@@ -57,7 +60,7 @@ pub(super) struct Palette {
     displayed_items: Option<(String, Rc<[Item]>)>,
     name: Entity<TextInput>,
     command: Entity<TextInput>,
-    editing: Option<Option<Uuid>>,
+    editing: Option<commands::Draft>,
     selected: Option<usize>,
     scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -173,6 +176,10 @@ impl Palette {
         self.open
     }
 
+    pub(super) fn editing_command(&self) -> bool {
+        self.editing.is_some()
+    }
+
     pub(super) fn hide(&mut self) {
         self.open = false;
         self.displayed_items = None;
@@ -277,7 +284,7 @@ impl Workspace {
         let switching = panel.is_open();
         if switching {
             if panel.scope == scope {
-                self.close_palette(window, cx);
+                self.request_palette_close(window, cx);
                 return;
             }
             if panel.editing.is_some() {
@@ -309,6 +316,7 @@ impl Workspace {
         let panel = &mut self.ui_for_mut(window).palette;
         panel.hide();
         panel.editing = None;
+        panel.name.update(cx, |input, cx| input.clear(cx));
         panel.command.update(cx, |input, cx| input.clear(cx));
         self.restore_popup_focus(window, cx);
         cx.notify();
@@ -771,99 +779,6 @@ impl Workspace {
         }
         self.palette_items(window, cx)
     }
-    fn edit_quick_command(
-        &mut self,
-        id: Option<Uuid>,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let existing = id.and_then(|id| {
-            self.config
-                .quick_commands
-                .iter()
-                .find(|command| command.id == id)
-        });
-        let name = existing
-            .map_or("", |command| command.name.as_str())
-            .to_owned();
-        let text = existing.map_or(text, |command| command.command.clone());
-        let panel = &mut self.ui_for_mut(window).palette;
-        panel.editing = Some(id);
-        panel.name.update(cx, |input, cx| input.set_value(name, cx));
-        panel
-            .command
-            .update(cx, |input, cx| input.set_value(text, cx));
-        panel.name.read(cx).focus(window);
-        cx.notify();
-    }
-    fn save_quick_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = &self.ui_for(window).palette;
-        if !panel.is_open()
-            || self.modal_saving
-            || self.lock_screen.locked
-            || panel.command.read(cx).is_composing()
-            || panel.name.read(cx).is_composing()
-        {
-            return;
-        }
-        let Some(editing) = panel.editing else {
-            return;
-        };
-        let name = panel.name.read(cx).value().trim().to_owned();
-        let command = panel.command.read(cx).value().to_owned();
-        let invalid_name = name.is_empty() || name.len() > 256;
-        if invalid_name || command.is_empty() {
-            let field = if invalid_name {
-                &panel.name
-            } else {
-                &panel.command
-            };
-            field.update(cx, |input, cx| {
-                input.set_validation_error(
-                    i18n_key::WORKSPACE_ENTER_A_COMMAND_NAME_AND_COMMAND_TEXT.into(),
-                    cx,
-                );
-                input.focus(window);
-            });
-            return;
-        }
-        let mut candidate = self.config.clone();
-        if let Some(id) = editing {
-            if let Some(existing) = candidate
-                .quick_commands
-                .iter_mut()
-                .find(|command| command.id == id)
-            {
-                existing.name = name;
-                existing.command = command;
-            }
-        } else {
-            if candidate.quick_commands.len() >= 256 {
-                panel.name.update(cx, |input, cx| {
-                    input.set_validation_error(
-                        i18n_key::WORKSPACE_TOO_MANY_SAVED_COMMANDS.into(),
-                        cx,
-                    );
-                });
-                return;
-            }
-            candidate.quick_commands.push(QuickCommand {
-                id: Uuid::new_v4(),
-                name,
-                command,
-            });
-        }
-        if let Err(error) = candidate.validate() {
-            panel.command.update(cx, |input, cx| {
-                input.set_validation_error(Message::from_error(error), cx);
-            });
-            return;
-        }
-        self.config.quick_commands = candidate.quick_commands;
-        self.save(cx);
-        self.close_palette(window, cx);
-    }
     fn run_palette_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ui_for(window).palette.is_open()
             || self.lock_screen.locked
@@ -1028,7 +943,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let panel = &self.ui_for(window).palette;
-        if !panel.focus.contains_focused(window, cx) {
+        if !self.host_state(window).prompts.is_busy() && !panel.focus.contains_focused(window, cx) {
             self.focus_palette(window, cx);
         }
         let mut card = div()
@@ -1044,64 +959,8 @@ impl Workspace {
             .border_1()
             .border_color(rgb(ui::colors().border))
             .rounded_lg();
-        if let Some(editing) = panel.editing {
-            let busy = self.modal_saving.then_some(i18n_key::WORKSPACE_SAVING);
-            card = card
-                .child(tr(i18n_key::WORKSPACE_SAVED_COMMAND))
-                .child(panel.name.clone())
-                .child(div().h(px(150.)).child(panel.command.clone()))
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .justify_end()
-                        .when_some(editing, |row, id| {
-                            row.child(
-                                ui::text_button_with_reason(
-                                    "delete-saved-command",
-                                    i18n_key::COMMON_DELETE,
-                                    ui::ButtonStyle::Danger,
-                                    busy,
-                                )
-                                .tab_index(0)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        if this.modal_saving {
-                                            return;
-                                        }
-                                        this.config
-                                            .quick_commands
-                                            .retain(|command| command.id != id);
-                                        this.save(cx);
-                                        this.close_palette(window, cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            ui::text_button(
-                                "cancel-command-edit",
-                                i18n_key::COMMON_CANCEL,
-                                ui::ButtonStyle::Neutral,
-                            )
-                            .tab_index(0)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
-                            ),
-                        )
-                        .child(
-                            ui::text_button_with_reason(
-                                "save-command",
-                                i18n_key::COMMON_SAVE,
-                                ui::ButtonStyle::Primary,
-                                busy,
-                            )
-                            .tab_index(0)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| this.save_quick_command(window, cx),
-                            )),
-                        ),
-                );
+        if let Some(draft) = &panel.editing {
+            card = self.command_editor(card, panel, draft, cx);
         } else {
             let items = self.palette_items(window, cx);
             self.ui_for_mut(window).palette.display(&items, cx);
@@ -1232,7 +1091,7 @@ impl Workspace {
                     return;
                 }
                 if event.keystroke.key == "escape" {
-                    this.close_palette(window, cx);
+                    this.request_palette_close(window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                     return;

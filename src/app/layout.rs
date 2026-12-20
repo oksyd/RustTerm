@@ -238,7 +238,7 @@ impl PaneNode {
         }
     }
 
-    pub fn remove(self, target: usize) -> Option<Self> {
+    pub fn remove(self, target: usize, focused: &mut usize) -> Option<Self> {
         match self {
             Self::Leaf(id) => (id != target).then_some(Self::Leaf(id)),
             Self::Split {
@@ -247,7 +247,10 @@ impl PaneNode {
                 ratio,
                 first,
                 second,
-            } => match (first.remove(target), second.remove(target)) {
+            } => match (
+                first.remove(target, focused),
+                second.remove(target, focused),
+            ) {
                 (Some(first), Some(second)) => Some(Self::Split {
                     id,
                     axis,
@@ -255,7 +258,20 @@ impl PaneNode {
                     first: Box::new(first),
                     second: Box::new(second),
                 }),
-                (Some(node), None) | (None, Some(node)) => Some(node),
+                // The sibling grows into the gap. Focus its leaf on the
+                // adjoining edge, even when the sibling is itself a split.
+                (Some(node), None) => {
+                    if *focused == target {
+                        *focused = node.pane_ids().last()?;
+                    }
+                    Some(node)
+                }
+                (None, Some(node)) => {
+                    if *focused == target {
+                        *focused = node.pane_ids().next()?;
+                    }
+                    Some(node)
+                }
                 (None, None) => None,
             },
         }
@@ -408,9 +424,24 @@ mod tests {
         let mut n = PaneNode::Leaf(1);
         assert!(n.split(1, 2, 10, Axis::Horizontal, 0.5));
         assert!(n.split(2, 3, 11, Axis::Vertical, 0.5));
-        let n = n.remove(2).unwrap();
+        let mut focused = 2;
+        let n = n.remove(2, &mut focused).unwrap();
         assert_eq!(n.leaves(), vec![1, 3]);
-        assert_eq!(n.remove(1).unwrap().leaves(), vec![3]);
+        assert_eq!(focused, 3);
+        assert_eq!(n.remove(1, &mut focused).unwrap().leaves(), vec![3]);
+        assert_eq!(focused, 3);
+    }
+    #[test]
+    fn split_focus_moves_to_the_touching_edge_of_a_nested_sibling() {
+        let mut tree = PaneNode::Leaf(1);
+        assert!(tree.split(1, 3, 10, Axis::Horizontal, 0.5));
+        assert!(tree.split(1, 2, 11, Axis::Horizontal, 0.5));
+        for (initial, expected) in [(3, 2), (1, 1)] {
+            let mut focused = initial;
+            let remaining = tree.clone().remove(3, &mut focused).unwrap();
+            assert_eq!(remaining.leaves(), [1, 2]);
+            assert_eq!(focused, expected);
+        }
     }
     #[test]
     fn split_missing_pane_does_not_orphan_a_leaf() {

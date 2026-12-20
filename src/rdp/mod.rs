@@ -934,6 +934,7 @@ struct Control {
     presentation: Arc<Mutex<Presentation>>,
     pending_paste: Mutex<PasteIntents>,
     audio_muted: Arc<AtomicBool>,
+    microphone_allowed: bool,
     microphone_enabled: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
     capture_transmission: Arc<Mutex<CancellationToken>>,
@@ -1018,6 +1019,9 @@ impl RdpSender {
 
     pub fn try_send(&self, command: RdpCommand) -> Result<()> {
         match &command {
+            RdpCommand::SetMicrophoneEnabled(true) if !self.control.microphone_allowed => {
+                return Err(RdpError::InvalidConfig);
+            }
             RdpCommand::Touch { frame, .. }
                 if frame.contacts.is_empty() || frame.contacts.len() > usize::from(u8::MAX) =>
             {
@@ -1233,6 +1237,8 @@ impl From<Option<std::path::PathBuf>> for RdpDirectories {
 pub struct RdpLocalDevices {
     pub keyboard: rustrdp::KeyboardLayout,
     pub audio_muted: bool,
+    /// Retain a user's pause across reconnects without changing device negotiation.
+    pub microphone_paused: bool,
     pub touch_max_contacts: u8,
     pub pen_input: bool,
 }
@@ -1345,7 +1351,9 @@ impl RdpClient {
         .unzip();
         let stop = CancellationToken::new();
         let audio_muted = Arc::new(AtomicBool::new(devices.audio_muted));
-        let microphone_enabled = Arc::new(AtomicBool::new(config.audio_input));
+        let microphone_enabled = Arc::new(AtomicBool::new(
+            config.audio_input && !devices.microphone_paused,
+        ));
         let locked = Arc::new(AtomicBool::new(false));
         let capture_transmission = Arc::new(Mutex::new(stop.child_token()));
         let presentation = Arc::new(Mutex::new(Presentation::default()));
@@ -1358,6 +1366,7 @@ impl RdpClient {
                 presentation: presentation.clone(),
                 pending_paste: Mutex::default(),
                 audio_muted: audio_muted.clone(),
+                microphone_allowed: config.audio_input,
                 microphone_enabled: microphone_enabled.clone(),
                 locked: locked.clone(),
                 capture_transmission: capture_transmission.clone(),
@@ -1628,6 +1637,7 @@ mod tests {
                     presentation: Arc::default(),
                     pending_paste: Mutex::default(),
                     audio_muted: Arc::new(AtomicBool::new(false)),
+                    microphone_allowed: true,
                     microphone_enabled: Arc::new(AtomicBool::new(false)),
                     locked: Arc::new(AtomicBool::new(false)),
                     capture_transmission: Arc::new(Mutex::new(CancellationToken::new())),
@@ -1712,6 +1722,52 @@ mod tests {
     }
 
     #[test]
+    fn microphone_wakeup_survives_a_full_input_queue_without_resuming_locked_capture() {
+        let (sender, mut commands) = sender();
+        sender.try_send(RdpCommand::SetLocked(true)).unwrap();
+        for scancode in 1..=3 {
+            sender
+                .try_send(RdpCommand::Key {
+                    scancode,
+                    pressed: true,
+                })
+                .unwrap();
+        }
+        sender.try_send(RdpCommand::SetAudioMuted(true)).unwrap();
+        sender
+            .try_send(RdpCommand::SetMicrophoneEnabled(false))
+            .unwrap();
+        sender
+            .try_send(RdpCommand::SetMicrophoneEnabled(true))
+            .unwrap();
+        assert!(
+            sender
+                .control
+                .capture_transmission
+                .lock()
+                .unwrap()
+                .is_cancelled()
+        );
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            RdpCommand::SetAudioMuted(true)
+        ));
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            RdpCommand::SetMicrophoneEnabled(true)
+        ));
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            RdpCommand::SetLocked(true)
+        ));
+        for scancode in 1..=3 {
+            assert!(matches!(commands.try_recv().unwrap().command,
+                RdpCommand::Key { scancode: key, pressed: true } if key == scancode));
+        }
+        assert!(commands.is_empty());
+    }
+
+    #[test]
     fn changing_audio_mute_with_a_full_input_queue_preserves_keys() {
         let (sender, mut commands) = sender();
         for scancode in 1..=4 {
@@ -1726,15 +1782,82 @@ mod tests {
         assert!(sender.control.audio_muted.load(Ordering::Acquire));
         sender.try_send(RdpCommand::SetAudioMuted(false)).unwrap();
         assert!(!sender.control.audio_muted.load(Ordering::Acquire));
+        sender
+            .try_send(RdpCommand::SetMicrophoneEnabled(true))
+            .unwrap();
+        assert!(sender.control.microphone_enabled.load(Ordering::Acquire));
+        let epoch = sender.control.capture_transmission.lock().unwrap().clone();
+        sender
+            .try_send(RdpCommand::SetMicrophoneEnabled(false))
+            .unwrap();
+        assert!(!sender.control.microphone_enabled.load(Ordering::Acquire));
+        assert!(epoch.is_cancelled());
         assert!(matches!(
             commands.try_recv().unwrap().command,
             RdpCommand::SetAudioMuted(false)
+        ));
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            RdpCommand::SetMicrophoneEnabled(false)
         ));
         for scancode in 1..=4 {
             assert!(matches!(commands.try_recv().unwrap().command,
                 RdpCommand::Key { scancode: key, pressed: true } if key == scancode));
         }
         assert!(commands.try_recv().is_err());
+    }
+
+    fn microphone_connection(allowed: bool, paused: bool) -> (std::net::TcpListener, RdpHandle) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let config = RdpConfig {
+            host: "127.0.0.1".into(),
+            username: "test".into(),
+            port: listener.local_addr().unwrap().port(),
+            audio_input: allowed,
+            ..Default::default()
+        };
+        let handle = RdpClient::connect_with_devices(
+            config,
+            Secret::new(String::new()),
+            None,
+            None,
+            RdpLocalDevices {
+                microphone_paused: paused,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (listener, handle)
+    }
+
+    #[test]
+    fn microphone_resume_cannot_override_a_disabled_profile() {
+        let (_listener, handle) = microphone_connection(false, false);
+        let result = handle.try_send(RdpCommand::SetMicrophoneEnabled(true));
+        handle.close();
+        assert_eq!(result, Err(RdpError::InvalidConfig));
+        assert!(
+            !handle
+                .sender
+                .control
+                .microphone_enabled
+                .load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn microphone_pause_applies_before_handshake_and_allows_explicit_resume() {
+        let (_listener, handle) = microphone_connection(true, true);
+        let enabled = &handle.sender.control.microphone_enabled;
+        assert!(!enabled.load(Ordering::Acquire));
+        handle.try_send(RdpCommand::SetLocked(true)).unwrap();
+        handle.try_send(RdpCommand::SetLocked(false)).unwrap();
+        assert!(!enabled.load(Ordering::Acquire));
+        handle
+            .try_send(RdpCommand::SetMicrophoneEnabled(true))
+            .unwrap();
+        assert!(enabled.load(Ordering::Acquire));
+        handle.close();
     }
 
     #[test]

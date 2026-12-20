@@ -1,15 +1,11 @@
 use super::Workspace;
 use crate::app::{
     pane::{Pane, SessionTool},
-    resource_monitor::{MetricsView, MonitorInterest, ResourceMonitor, ResourceRegistry},
+    resource_monitor::{MetricsView, MonitorInterest, ResourceMonitor},
     resource_view::{ResourceEvent, ResourceView},
 };
 use gpui::{App, AppContext, Context, Entity, Subscription, Window};
-use rustterm::{
-    config::Uuid,
-    docker::DockerClient,
-    session::{ResourceClient, SessionState},
-};
+use rustterm::{config::Uuid, session::ResourceClient};
 use std::collections::HashMap;
 
 struct Monitor {
@@ -23,12 +19,7 @@ struct Monitor {
 }
 #[derive(Default)]
 pub(super) struct Resources {
-    pub(super) registry: ResourceRegistry,
     monitors: HashMap<usize, Monitor>,
-}
-enum Target {
-    Host(ResourceClient),
-    Container(DockerClient, String),
 }
 impl Workspace {
     pub(super) fn rehost_monitors(
@@ -42,27 +33,14 @@ impl Workspace {
                 .model
                 .update(cx, |model, cx| model.rehost(state, cx));
         }
-        if let Some(view) = self.docker_view(pane) {
-            view.update(cx, |view, cx| view.rehost(state, cx));
-        }
     }
 
-    fn resource_target(&self, pane: usize, cx: &App) -> Option<(Uuid, Target)> {
+    fn resource_target(&self, pane: usize, cx: &App) -> Option<(Uuid, ResourceClient)> {
         let Pane::Terminal(terminal) = self.panes.get(&pane)? else {
             return None;
         };
-        let terminal = terminal.read(cx);
-        let session = terminal.monitor_session()?;
-        if session.state() != SessionState::Connected {
-            return None;
-        }
-        let target = if terminal.is_container() {
-            let (client, id) = self.container_resource_source(pane)?;
-            Target::Container(client, id)
-        } else {
-            Target::Host(session.resources()?)
-        };
-        Some((session.id(), target))
+        let session = terminal.read(cx).resource_session()?;
+        Some((session.id(), session.resources()?))
     }
     fn resource_view(&self, pane: usize) -> Option<&Entity<ResourceView>> {
         self.resources.monitors.get(&pane)?.view.as_ref()
@@ -83,22 +61,11 @@ impl Workspace {
         &mut self,
         pane: usize,
         session: Uuid,
-        target: Target,
+        client: ResourceClient,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let model = match target {
-            Target::Host(client) => {
-                self.resources
-                    .registry
-                    .host(session, client, self.host_state(window).clone(), cx)
-            }
-            Target::Container(client, id) => {
-                self.resources
-                    .registry
-                    .container(client, id, self.host_state(window).clone(), cx)
-            }
-        };
+        let model = cx.new(|cx| ResourceMonitor::new(client, self.host_state(window).clone(), cx));
         let interest = model.read(cx).subscribe();
         let summary = cx.new(|cx| MetricsView::new(model.clone(), cx));
         let subscription = Self::subscribe_hosted(
@@ -198,9 +165,9 @@ impl Workspace {
             }
             if wanted
                 && !self.resources.monitors.contains_key(&pane)
-                && let Some((session, target)) = target
+                && let Some((session, client)) = target
             {
-                self.create_resource_monitor(pane, session, target, window, cx);
+                self.create_resource_monitor(pane, session, client, window, cx);
             }
             if selected && wanted && self.resource_view(pane).is_none() {
                 self.create_resource_view(pane, window, cx);

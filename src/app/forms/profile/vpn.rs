@@ -49,15 +49,19 @@ impl ProfileForm {
 
     /// A gateway result remains valid while editing only the SSH or desktop destination.
     pub fn test_affected_by_edit(&self, input: Option<&Entity<TextInput>>) -> bool {
-        self.test.as_ref().is_some_and(|test| {
-            test.scope == ProbeScope::Destination
-                || !self.vpn_enabled
-                || input.is_some_and(|input| {
-                    input == &self.vpn_password
-                        || GATEWAY_FIELDS
-                            .iter()
-                            .any(|key| input == self.fields.field(key))
-                })
+        self.test.as_ref().is_some_and(|test| match test.scope {
+            ProbeScope::Destination => {
+                input.is_none_or(|field| field != self.fields.field(key::COMMON_NAME))
+            }
+            ProbeScope::Gateway => {
+                !self.vpn_enabled
+                    || input.is_some_and(|input| {
+                        input == &self.vpn_password
+                            || GATEWAY_FIELDS
+                                .iter()
+                                .any(|key| input == self.fields.field(key))
+                    })
+            }
         })
     }
 

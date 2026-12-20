@@ -13,17 +13,17 @@ const BUTTON_GAP: f32 = 2.;
 
 pub(super) fn panel_width(dock: Option<f32>, window: &Window) -> f32 {
     dock.unwrap_or_else(|| {
-        // Four buttons, the connections caption, horizontal padding and divider.
-        4. * BUTTON_WIDTH
-            + 3. * BUTTON_GAP
+        tools_width()
+            + BUTTON_GAP
+            + BUTTON_WIDTH
             + LABEL_GAP
-            + 17.
             + ui::label_width(tr(key::WORKSPACE_CONNECTIONS), 11., window).ceil()
     })
 }
 
 pub(super) fn tools_width() -> f32 {
-    3. * BUTTON_WIDTH + 2. * BUTTON_GAP + 17.
+    // Files and ports, horizontal padding and divider.
+    2. * BUTTON_WIDTH + BUTTON_GAP + 17.
 }
 
 impl Workspace {
@@ -80,7 +80,6 @@ impl Workspace {
         });
         let files_available = self.files.contains_key(&focused)
             || terminal.is_some_and(|view| view.sftp_client().is_some());
-        let docker_available = terminal.is_some_and(|view| view.resource_session().is_some());
         for (id, tool, icon, label, available) in [
             (
                 "dock-files",
@@ -95,13 +94,6 @@ impl Workspace {
                 Icon::Link,
                 key::PORTS_TITLE,
                 true,
-            ),
-            (
-                "dock-docker",
-                Some(SessionTool::Docker),
-                Icon::Container,
-                key::DOCKER_TITLE,
-                docker_available,
             ),
             (
                 "dock-connections",
@@ -226,4 +218,14 @@ impl Workspace {
         }
         buttons.into_any_element()
     }
+}
+
+#[gpui::test]
+fn files_ports_and_connections_are_adjacent_in_the_dock(app: &mut gpui::TestAppContext) {
+    let (_dir, _workspace, cx) = super::test_support::workspace(app, Default::default());
+    cx.run_until_parked();
+    let [files, ports, connections] = ["dock-files", "dock-ports", "dock-connections"]
+        .map(|id| cx.debug_bounds(id).expect("visible dock button"));
+    assert_eq!(ports.left() - files.right(), px(BUTTON_GAP));
+    assert_eq!(connections.left() - ports.right(), px(BUTTON_GAP));
 }

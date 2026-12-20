@@ -373,9 +373,6 @@ async fn connect(
     let (resources, resource_requests) =
         crate::session::ResourceClient::new(shared.io_stop.clone());
     *shared.resources.lock().unwrap_or_else(|e| e.into_inner()) = Some(resources);
-    let (exec, exec_requests) = crate::session::exec::ExecClient::new(shared.io_stop.clone());
-    *shared.docker.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(crate::docker::DockerClient::new(exec, protection));
     let (forwarding, forwarding_task) = match options.forwarding_registry.take() {
         Some((registry, id)) => (registry.acquire(id, options).await, None),
         None => {
@@ -394,7 +391,6 @@ async fn connect(
             &handle,
             sftp_open,
             resource_requests,
-            exec_requests,
             protection,
             &monitor_shared.io_stop,
         )
@@ -406,11 +402,6 @@ async fn connect(
             .take();
         monitor_shared
             .resources
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        monitor_shared
-            .docker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();

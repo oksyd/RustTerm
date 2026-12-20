@@ -189,7 +189,6 @@ terminal-copy-command = 复制命令
 
 terminal-copy-command-output = 复制输出
 
-terminal-command-context-menu-hint = 右键命令可定位、插入或复制；Shift+F10 打开菜单。
 
 terminal-main-buffer = 主缓冲
 
@@ -215,7 +214,7 @@ terminal-no-commands-recorded-yet = 还没有命令记录
 
 terminal-no-retained-command-location-is-available-captured-output-can-still = 没有可定位的命令内容。仍可从命令历史复制已保留的输出。
 
-terminal-pane-actions-shift-f10 = 分屏操作 · Shift+F10
+terminal-context-menu = 终端右键菜单
 
 terminal-parent-folder = 上一级 · Alt+↑
 
@@ -279,11 +278,10 @@ terminal-select-files-to-download-open-a-folder-first-to-select = 请选择文�
 
 terminal-select-files-to-upload = 选择要上传的文件
 
-terminal-selected-command-output = 所选命令的输出
+terminal-selected-command-output = 输出
 
 terminal-sftp-files = SFTP 文件
 
-terminal-shell-integration-dialog = Shell 集成…
 
 terminal-shell-integration-records-completed-commands-and-their-output = Shell 集成会记录已完成的命令；是否缓存输出可在「设置 → 终端」调整。
 
@@ -392,8 +390,7 @@ terminal-shell-kill-to-start = 剪切至行首或整行（依 Shell 而定）
 terminal-shell-kill-to-end = 剪切光标到行尾的内容
 terminal-shell-yank = 粘贴之前剪切的内容
 terminal-shell-line-start-end = 移动到行首 / 行尾
-terminal-shell-shortcuts-note = 以上为常用 Emacs 编辑快捷键，Shell、编辑模式或插件可能修改它们。RustTerm 直接传递按键，不弹出操作提示。
-terminal-shell-status-support = 状态栏在命令执行或搜索历史时显示相应状态。历史搜索需要 Shell 集成支持。使用备用屏幕的全屏程序会显示“备用屏幕”。
+terminal-shell-shortcuts-note = 快捷键取决于 Shell 和编辑模式。
 terminal-collapse-command-output = 收起命令输出（{ $count } 行）
 terminal-expand-command-output = 展开命令输出（{ $count } 行）
 terminal-select-command-block = 选择命令及输出
@@ -423,6 +420,10 @@ terminal-production-paste-review = 请预览并确认多行粘贴内容，再发
 
 terminal-invalid-shell-action = 不支持的 Shell 或无效的 Shell 操作。
 
+terminal-scroll-page = 向上或向下翻页
+terminal-scroll-ends = 滚动到顶部或底部
+terminal-zoom-font = 调整字号
+terminal-zoom-wheel = Ctrl + 滚轮
 terminal-select-enclosed = 选择括号或引号内的内容
 terminal-select-enclosed-shortcut = Alt + 双击
 terminal-retry-plain-shell = 用普通 Shell 重连

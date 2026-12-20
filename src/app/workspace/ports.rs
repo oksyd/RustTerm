@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::tunnel_panel::TunnelPanel;
+use crate::app::tunnel_panel::{PortSource, TunnelPanel};
 use gpui::{Task, Timer};
 use rustterm::{
     config::Connection,
@@ -108,7 +108,7 @@ impl Workspace {
                                 changed = true;
                             }
                         }
-                        this.sync_port_panel(cx);
+                        this.sync_port_panel(None, cx);
                         if changed {
                             this.save(cx);
                         }
@@ -162,50 +162,80 @@ impl Workspace {
         self.open_session_tool(SessionTool::Ports, window, cx);
     }
 
-    pub(super) fn sync_port_panel(&mut self, cx: &mut gpui::App) {
+    fn port_sources(&self) -> Vec<PortSource> {
+        let active = self.ports.registry.connections();
+        if active.is_empty() {
+            return Vec::new();
+        }
+        let profiles = self
+            .config
+            .profiles
+            .iter()
+            .map(|p| (p.id, p))
+            .collect::<HashMap<_, _>>();
+        let mut sources: Vec<_> = active
+            .into_iter()
+            .map(|(id, controller)| PortSource {
+                id,
+                name: profiles
+                    .get(&id)
+                    .map_or_else(|| "SSH".into(), |p| p.name.clone()),
+                detail: None,
+                controller,
+            })
+            .collect();
+        sources.sort_by(|a, b| a.name.cmp(&b.name));
+        let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
+        for namesakes in sources
+            .chunk_by_mut(|a, b| a.name == b.name)
+            .filter(|chunk| chunk.len() > 1)
+        {
+            for source in namesakes.iter_mut() {
+                if let Some(profile) = profiles.get(&source.id) {
+                    let target = super::connection_kind::describe(&profile.connection);
+                    source.detail = Some(match profile.group.and_then(|id| groups.get(&id)) {
+                        Some(group) => format!("{group} · {target}"),
+                        None => target,
+                    });
+                }
+            }
+            namesakes.sort_by(|a, b| (&a.detail, a.id).cmp(&(&b.detail, b.id)));
+        }
+        sources
+    }
+
+    pub(super) fn sync_port_panel(&mut self, opening: Option<gpui::WindowId>, cx: &mut gpui::App) {
         if !std::iter::once(&self.primary.dock)
             .chain(self.detached.values().map(|host| &host.dock))
             .any(|dock| dock.tool() == Some(SessionTool::Ports))
         {
             return;
         }
-        let mut connections: Vec<_> = self
-            .ports
-            .registry
-            .connections()
-            .into_iter()
-            .map(|(id, controller)| {
-                let name = self
-                    .config
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.id == id)
-                    .map(|profile| profile.name.clone())
-                    .unwrap_or_else(|| "SSH".into());
-                (name, controller)
-            })
-            .collect();
-        connections.sort_by(|a, b| a.0.cmp(&b.0));
-        let docks = std::iter::once((&mut self.primary.dock, &self.primary.state)).chain(
-            self.detached
-                .values_mut()
-                .map(|host| (&mut host.dock, &host.state)),
-        );
-        for (dock, state) in docks {
-            if dock.tool() != Some(SessionTool::Ports) {
+        let sources = self.port_sources();
+        for host in std::iter::once(&mut self.primary).chain(self.detached.values_mut()) {
+            if host.dock.tool() != Some(SessionTool::Ports) {
                 continue;
             }
-            if connections.is_empty() {
-                dock.ports = None;
-            } else if let Some(panel) = &dock.ports {
+            let Some(first) = sources.first() else {
+                host.dock.ports = None;
+                continue;
+            };
+            // SSH can finish connecting after the panel has already shown a fallback.
+            let preferred = self
+                .pane_profiles
+                .current(&host.focused())
+                .and_then(|profile| sources.iter().find(|source| source.id == profile.id))
+                .map(|source| &source.controller);
+            if let Some(panel) = &host.dock.ports {
+                let entering = opening == Some(host.state.handle.window_id());
                 panel.update(cx, |panel, cx| {
-                    panel.update_connections(connections.clone(), cx)
+                    panel.update_connections(&sources, preferred, entering, cx)
                 });
             } else {
-                dock.ports =
-                    Some(cx.new(|cx| {
-                        TunnelPanel::connections(connections.clone(), state.clone(), cx)
-                    }));
+                let controller = preferred.unwrap_or(&first.controller);
+                host.dock.ports = Some(cx.new(|cx| {
+                    TunnelPanel::new(sources.clone(), controller.clone(), host.state.clone(), cx)
+                }));
             }
         }
     }
@@ -234,6 +264,220 @@ fn merge_edits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn saved_rules() -> Vec<rustterm::config::PortForward> {
+        let mut rules =
+            rustterm::config::ssh::parse_forwards("L 127.0.0.1:8080 target:80").unwrap();
+        rules[0].enabled = false;
+        rules
+    }
+
+    #[cfg(target_os = "linux")]
+    fn click(cx: &mut gpui::VisualTestContext, button: &'static str) {
+        let area = cx.debug_bounds(button).expect(button);
+        cx.simulate_click(area.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_distinguish_same_name_hosts_in_different_projects(app: &mut gpui::TestAppContext) {
+        use rustterm::config::{Group, Profile};
+        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        let next_id = std::cell::RefCell::new(ids.into_iter());
+        let rules = saved_rules();
+        let (_server, mut config, sessions) =
+            crate::app::test_ssh::with_options::<2>(dir.path(), "Ready", |options| {
+                options.forwarding_registry =
+                    Some((registry.clone(), next_id.borrow_mut().next().unwrap()));
+                options.forwards = rules.clone();
+            });
+        config.forwards = rules.clone();
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(780.)));
+        ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let company = Group::new("Company");
+            let parent = company.id;
+            ws.config.groups.push(company);
+            for ((id, project), session) in ids.into_iter().zip(["One", "Two"]).zip(sessions) {
+                let mut group = Group::new(project);
+                group.parent = Some(parent);
+                let mut profile = Profile::ssh("Build", config.clone());
+                profile.id = id;
+                profile.group = Some(group.id);
+                ws.config.groups.push(group);
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Ok(session), slot, window, cx);
+            }
+            ws.open_all_ports(window, cx);
+        });
+        cx.run_until_parked();
+        for project in ["Two", "One"] {
+            assert!(cx.debug_bounds("port-source-detail").is_some());
+            cx.update(|window, cx| {
+                let panel = ws.read(cx).active_ports(window).unwrap();
+                assert!(panel.read(cx).pending_removal().is_none());
+                let label = panel.read(cx).selected_source().unwrap().label();
+                assert!(label.contains("Build"));
+                assert!(label.contains(&format!("Company / {project}")), "{label}");
+                assert!(label.contains(&format!("test@{}:{}", config.host, config.port)));
+            });
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            click(cx, "port-remove");
+            assert!(cx.debug_bounds("port-remove-confirm").is_some());
+            if project == "Two" {
+                click(cx, "ports-source");
+                cx.simulate_keystrokes("home enter");
+                cx.run_until_parked();
+            }
+        }
+        assert_eq!(registry.get(ids[1]).unwrap().settings().rules, rules);
+        // Edits in another window must invalidate a pending confirmation
+        // even when the rule UUID stays the same.
+        let current = registry.get(ids[0]).unwrap();
+        let mut replacement = current.settings();
+        replacement.rules[0].destination_port = 8888;
+        current.configure(replacement.clone()).unwrap();
+        click(cx, "port-remove-confirm");
+        assert_eq!(current.settings(), replacement);
+        cx.update(|window, cx| {
+            let panel = ws.read(cx).active_ports(window).unwrap();
+            assert!(panel.read(cx).pending_removal().is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_removing_a_saved_rule_requires_confirmation(app: &mut gpui::TestAppContext) {
+        use rustterm::config::Profile;
+        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
+        let id = Uuid::new_v4();
+        let rules = saved_rules();
+        let (_server, mut config, [session]) =
+            crate::app::test_ssh::with_options::<1>(dir.path(), "Ready", |options| {
+                options.forwarding_registry = Some((registry.clone(), id));
+                options.forwards = rules.clone();
+            });
+        config.forwards = rules.clone();
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(780.)));
+        ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let mut profile = Profile::ssh("Build", config);
+            profile.id = id;
+            ws.config.profiles.push(profile.clone());
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(profile, Ok(session), slot, window, cx);
+            ws.open_all_ports(window, cx);
+            ws.active_ports(window).unwrap().read(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let controller = registry.get(id).unwrap();
+        click(cx, "port-remove");
+        assert_eq!(controller.settings().rules, rules);
+        assert!(cx.debug_bounds("port-remove-confirm").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let panel = ws.read(cx).active_ports(window).unwrap();
+            assert!(panel.read(cx).pending_removal().is_none());
+        });
+        assert_eq!(controller.settings().rules, rules);
+        click(cx, "port-remove");
+        click(cx, "port-remove-confirm");
+        assert!(controller.settings().rules.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_open_on_the_active_ssh_and_keep_a_manual_selection(app: &mut gpui::TestAppContext) {
+        use rustterm::config::{AppConfig, Profile};
+        let (dir, ws, cx) = super::super::test_support::workspace(app, AppConfig::default());
+        let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let next_id = std::cell::RefCell::new(ids.into_iter());
+        let (_server, config, sessions) =
+            crate::app::test_ssh::with_options::<3>(dir.path(), "Ready", |options| {
+                options.forwarding_registry =
+                    Some((registry.clone(), next_id.borrow_mut().next().unwrap()));
+            });
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(780.)));
+        ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            for ((id, name), session) in
+                ids.into_iter().zip(["Alpha", "Beta", "Zulu"]).zip(sessions)
+            {
+                let mut profile = Profile::ssh(name, config.clone());
+                profile.id = id;
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Ok(session), slot, window, cx);
+            }
+            assert_eq!(registry.connections().len(), 3);
+            assert_eq!(
+                ws.pane_profiles
+                    .current(&ws.window_focus(window))
+                    .unwrap()
+                    .id,
+                ids[2]
+            );
+            ws.open_all_ports(window, cx);
+        });
+        cx.run_until_parked();
+        let assert_source = |cx: &mut gpui::VisualTestContext, expected: &str| {
+            cx.update(|window, cx| {
+                let panel = ws.read(cx).active_ports(window).unwrap();
+                assert_eq!(panel.read(cx).selected_source().unwrap().label(), expected);
+            });
+        };
+        assert_source(cx, "Zulu");
+        // While the foreground SSH reconnects, only the background source is available.
+        ws.update_in(cx, |ws, window, cx| {
+            let alpha = ws
+                .port_sources()
+                .into_iter()
+                .find(|source| source.id == ids[0])
+                .unwrap();
+            ws.active_ports(window).unwrap().update(cx, |panel, cx| {
+                panel.update_connections(&[alpha], None, false, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_source(cx, "Alpha");
+        ws.update_in(cx, |ws, _, cx| ws.sync_port_panel(None, cx));
+        cx.run_until_parked();
+        assert_source(cx, "Zulu");
+        let choose_alpha = |cx: &mut gpui::VisualTestContext| {
+            let source = cx.debug_bounds("ports-source").unwrap();
+            cx.simulate_click(source.center(), Default::default());
+            cx.simulate_keystrokes("home enter");
+            cx.run_until_parked();
+            assert_source(cx, "Alpha");
+        };
+        choose_alpha(cx);
+        ws.update_in(cx, |ws, _, cx| ws.sync_port_panel(None, cx));
+        cx.run_until_parked();
+        assert_source(cx, "Alpha");
+        ws.update_in(cx, |ws, window, cx| {
+            ws.close_utility_panel(window, cx);
+            ws.open_all_ports(window, cx);
+        });
+        cx.run_until_parked();
+        assert_source(cx, "Zulu");
+        choose_alpha(cx);
+        registry.remove(ids[0]);
+        ws.update_in(cx, |ws, _, cx| ws.sync_port_panel(None, cx));
+        cx.run_until_parked();
+        assert_source(cx, "Zulu");
+    }
+
     #[test]
     fn editing_manual_rules_does_not_discard_newly_discovered_policies() {
         let previous = ForwardSettings {

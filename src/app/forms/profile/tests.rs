@@ -1,5 +1,5 @@
 use super::{
-    ProfileDraft, ProfileForm, ProfileKind, SshAuthentication, display_text, preserve_text,
+    ConnectionDraft, ProfileForm, ProfileKind, SshAuthentication, display_text, preserve_text,
     preserved_path,
 };
 use crate::app::forms::{field_error, parse_value};
@@ -8,6 +8,172 @@ use rustterm::config::{ElasticsearchConfig, Profile, RedisConfig, RedisTopology}
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{config::Uuid, i18n::tr};
 use std::path::PathBuf;
+
+mod profile_picker {
+    use super::*;
+    use rustterm::config::{Group, SshConfig};
+
+    fn picker(
+        app: &mut gpui::TestAppContext,
+        routes: bool,
+    ) -> (Entity<ProfileForm>, &mut gpui::VisualTestContext, Uuid) {
+        let mut groups = vec![];
+        let mut profiles = vec![];
+        for company in ["North", "South", "West", "East"] {
+            let parent = Group::new(company);
+            let mut project = Group::new("Office");
+            project.parent = Some(parent.id);
+            let mut profile = Profile::ssh(
+                "Gateway",
+                SshConfig {
+                    username: "user".into(),
+                    host: "gateway.example".into(),
+                    ..Default::default()
+                },
+            );
+            profile.group = Some(project.id);
+            profiles.push(profile);
+            groups.extend([parent, project]);
+        }
+        let expected = if routes { profiles[1].id } else { groups[3].id };
+        let (view, cx) = app.add_window_view(|_, cx| {
+            ProfileForm::new(
+                None,
+                ProfileKind::Rdp,
+                groups,
+                profiles,
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(880.), px(530.)));
+        view.update_in(cx, |form, window, cx| {
+            window.activate_window();
+            if routes {
+                form.rdp_view.page = super::super::rdp::RdpPage::Advanced;
+                form.tunnel_focus.focus(window);
+            } else {
+                form.scroll_handle().unwrap().scroll_to_bottom();
+                form.group_focus.focus(window);
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, cx, expected)
+    }
+
+    #[gpui::test]
+    fn a_group_search_keeps_the_form_still_and_selects_the_matching_path(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, group) = picker(app, false);
+        let scroll = view.read_with(cx, |v, _| v.scroll_handle().unwrap());
+        let offset = scroll.offset();
+        let origin = cx.debug_bounds("profile-group").unwrap();
+        cx.simulate_keystrokes("enter");
+        let popup = cx.debug_bounds("profile-picker").unwrap();
+        assert!(popup.bottom() <= origin.top());
+        cx.simulate_input("south office");
+        cx.run_until_parked();
+        assert_eq!(scroll.offset(), offset);
+        cx.simulate_keystrokes("enter");
+        view.update_in(cx, |form, window, _| {
+            assert_eq!(form.group, Some(group));
+            assert!(form.group_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn popup_tracks_the_field_and_mouse_selection_uses_the_filtered_route(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, id) = picker(app, true);
+        let trigger = cx.debug_bounds("ssh-tunnel").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.run_until_parked();
+        let popup = cx.debug_bounds("profile-picker").unwrap();
+        assert!(popup.top() >= trigger.bottom());
+        assert_eq!(popup.left(), trigger.left());
+        assert_eq!(popup.size.width, trigger.size.width);
+        cx.simulate_resize(size(px(520.), px(425.)));
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("ssh-tunnel").unwrap();
+        let popup = cx.debug_bounds("profile-picker").unwrap();
+        assert_eq!(popup.left(), trigger.left());
+        assert!(popup.right() <= px(520.) && popup.bottom() <= px(425.));
+        cx.simulate_input("south");
+        let hit = cx.debug_bounds("profile-option-3").unwrap();
+        assert!(popup.contains(&hit.center()));
+        cx.simulate_click(hit.center(), Default::default());
+        cx.run_until_parked();
+        view.update_in(cx, |form, window, _| {
+            assert_eq!(form.ssh_profile, Some(id));
+            assert!(form.tunnel_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn no_match_and_dismissal_do_not_select_a_route(app: &mut gpui::TestAppContext) {
+        let (view, cx, _) = picker(app, true);
+        cx.simulate_keystrokes("space");
+        cx.simulate_input("nowhere");
+        cx.simulate_keystrokes("down enter");
+        assert!(cx.debug_bounds("profile-picker").is_some());
+        cx.simulate_click(gpui::point(px(10.), px(10.)), Default::default());
+        cx.run_until_parked();
+        view.update_in(cx, |form, window, cx| {
+            assert!(!form.is_dirty(cx));
+            assert!(form.tunnel_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("down end tab");
+        view.update_in(cx, |v, window, cx| {
+            assert!(!v.is_dirty(cx));
+            assert!(v.tunnel_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn tab_continues_past_the_group_picker_without_stopping_in_its_closed_search(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _) = picker(app, false);
+        let next = view.update_in(cx, |form, window, cx| {
+            window.focus_next();
+            let next = window.focused(cx).unwrap();
+            form.group_focus.focus(window);
+            next
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            // The surrounding modal traverses the tab stops of this same frame.
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").unwrap(), cx);
+            window.focus_next();
+            assert!(next.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn route_search_distinguishes_identical_hosts_without_changing_a_draft_on_escape(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, profile) = picker(app, true);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("west");
+        cx.simulate_keystrokes("escape");
+        view.update_in(cx, |form, window, cx| {
+            assert!(form.tunnel_focus.is_focused(window));
+            assert!(!form.is_dirty(cx));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("south gateway.example");
+        cx.simulate_keystrokes("enter");
+        view.update_in(cx, |form, window, _| {
+            assert_eq!(form.ssh_profile, Some(profile));
+            assert!(form.tunnel_focus.is_focused(window));
+        });
+    }
+}
 
 fn database_form(
     app: &mut gpui::TestAppContext,
@@ -136,9 +302,9 @@ fn sqlite_feedback_applies_only_to_the_selected_file(app: &mut gpui::TestAppCont
 
 #[test]
 fn raw_drafts_detect_invalid_text_hidden_fields_and_empty_rows() {
-    let initial = ProfileDraft {
+    let initial = ConnectionDraft {
         fields: vec!["22".into(), "/keys/old".into()],
-        ..ProfileDraft::default()
+        ..ConnectionDraft::default()
     };
     let mut draft = initial.clone();
     draft.fields[0] = "invalid port".into();

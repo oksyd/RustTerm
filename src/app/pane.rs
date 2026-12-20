@@ -18,7 +18,6 @@ pub enum SessionTool {
     Files,
     Commands,
     Resources,
-    Docker,
     Ports,
 }
 

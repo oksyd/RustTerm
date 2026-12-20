@@ -1174,6 +1174,48 @@ mod tests {
     }
 
     #[test]
+    fn alternate_width_changes_restore_wrapped_folds_and_history_position() {
+        for freeze in [false, true] {
+            let mut terminal = Terminal::new(24, 6, 100);
+            terminal.feed(b"before\r\n");
+            command(
+                &mut terminal,
+                "command with a long argument",
+                "output across multiple terminal rows\r\n",
+            );
+            terminal.feed(b"after\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n");
+            terminal.scroll_to(usize::MAX);
+            terminal.toggle_command_fold(1);
+            terminal.scroll(-1);
+            assert!(lines(&terminal)[0].starts_with("$ command"));
+            terminal.feed(b"\x1b[?1049hfull screen");
+            terminal.resize(40, 6);
+            terminal.resize(36, 6);
+            assert!(terminal.snapshot().command_blocks.is_empty());
+            if freeze {
+                terminal.freeze();
+            } else {
+                terminal.feed(b"\x1b[?1049l");
+            }
+            assert!(
+                terminal
+                    .snapshot()
+                    .command_blocks
+                    .iter()
+                    .any(|b| b.marker.collapsed)
+            );
+            assert!(lines(&terminal)[0].starts_with("$ command"));
+            terminal.resize(24, 6);
+            assert!(lines(&terminal)[0].starts_with("$ command"));
+            assert_eq!(lines(&terminal)[2], "after");
+            assert_eq!(
+                terminal.copy_command_block(1, BlockCopy::Output).as_deref(),
+                Some("output across multiple terminal rows\n")
+            );
+        }
+    }
+
+    #[test]
     fn full_screen_mouse_programs_and_eviction_never_hide_unrelated_rows() {
         let mut terminal = Terminal::new(24, 6, 4);
         command(&mut terminal, "first", "hidden\r\n");
@@ -1182,8 +1224,10 @@ mod tests {
         assert!(lines(&terminal).iter().any(|line| line == "hidden"));
         assert!(terminal.snapshot().command_blocks.is_empty());
         terminal.feed(b"\x1b[?1000l\x1b[?1049hfull screen");
+        terminal.resize(36, 6);
         assert!(terminal.snapshot().command_blocks.is_empty());
         terminal.feed(b"\x1b[?1049l");
+        terminal.resize(24, 6);
         assert!(!lines(&terminal).iter().any(|line| line == "hidden"));
         for _ in 0..30 {
             terminal.feed(b"retained\r\n");

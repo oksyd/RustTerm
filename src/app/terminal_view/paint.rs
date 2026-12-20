@@ -135,7 +135,11 @@ impl TerminalView {
     }
 
     pub(super) fn gutter_width(&self) -> Pixels {
-        Self::gutter(self.cell_width, &self.settings)
+        if self.snapshot.as_ref().is_some_and(|s| s.alternate_screen) {
+            px(0.)
+        } else {
+            Self::gutter(self.cell_width, &self.settings)
+        }
     }
 
     pub(super) fn layout_canvas(
@@ -256,7 +260,9 @@ pub(super) fn paint_terminal(
         CursorShape::HollowBlock
     };
     let number_width = number_columns(view.settings.history_lines);
-    if view.settings.line_numbers || view.settings.line_timestamps {
+    let paint_gutter =
+        !snapshot.alternate_screen && (view.settings.line_numbers || view.settings.line_timestamps);
+    if paint_gutter {
         let gutter = gutter_background(view.settings.theme.background);
         window.paint_quad(fill(
             Bounds::new(
@@ -283,9 +289,7 @@ pub(super) fn paint_terminal(
         ),
     );
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-        if (view.settings.line_numbers || view.settings.line_timestamps)
-            && !snapshot.alternate_screen
-        {
+        if paint_gutter {
             let gutter = GutterColors::new(&theme);
             view.gutter_cache.prepare(
                 &view.font,
@@ -602,6 +606,61 @@ mod tests {
         config::Theme,
         terminal::{SelectionKind, Terminal},
     };
+
+    #[gpui::test]
+    fn alternate_screen_reclaims_the_gutter_and_keeps_cursor_and_mouse_aligned(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::interaction::WindowState;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let (pane, cx) = app.add_window_view(|window, cx| {
+            TerminalView::new(
+                1,
+                "Terminal".into(),
+                Err(anyhow::anyhow!("offline")),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        pane.update_in(cx, |view, window, cx| {
+            let mut term = Terminal::new(100, 10, 100);
+            let bounds = Bounds::new(point(px(4.), px(7.)), size(px(960.), px(272.)));
+            let first = bounds.origin + point(px(PADDING + 1.), px(PADDING + 1.));
+            for numbers in [true, false] {
+                view.settings.line_numbers = numbers;
+                term.feed(b"\r");
+                view.snapshot = Some(Arc::new(term.snapshot()));
+                view.layout_canvas(bounds, window, cx);
+                let before = view.resize.next(std::time::Instant::now()).unwrap();
+                let initial = view.cursor_bounds().unwrap();
+                assert_eq!(view.mouse_position(first), None);
+                term.feed(b"\x1b[?1049h\x1b[H");
+                view.snapshot = Some(Arc::new(term.snapshot()));
+                view.layout_canvas(bounds, window, cx);
+                let alt = view.resize.next(std::time::Instant::now()).unwrap();
+                assert!(
+                    alt.0 > before.0 && alt.1 == before.1,
+                    "{before:?} -> {alt:?}"
+                );
+                assert_eq!(view.mouse_position(first), Some((0, 0)));
+                assert_eq!(
+                    view.cursor_bounds().unwrap().left(),
+                    bounds.left() + px(PADDING)
+                );
+                term.resize(alt.0, alt.1);
+                term.feed(b"\x1b[?1049l");
+                view.snapshot = Some(Arc::new(term.snapshot()));
+                view.layout_canvas(bounds, window, cx);
+                assert_eq!(view.resize.next(std::time::Instant::now()), Some(before));
+                assert_eq!(view.cursor_bounds().unwrap().left(), initial.left());
+                assert_eq!(view.mouse_position(first), None);
+                term.resize(before.0, before.1);
+            }
+        });
+    }
 
     #[test]
     fn gutter_colors_follow_the_visible_cursor_without_recoloring_old_numbers() {

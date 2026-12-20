@@ -56,8 +56,6 @@ impl Render for ResourceView {
                     .text_color(rgb(ui::colors().muted))
                     .child(tr(detail)),
             );
-        } else if monitor.is_container() {
-            body = body.child(monitor.container_metrics());
         } else {
             body = body
                 .child(monitor.cpu())
@@ -102,56 +100,6 @@ impl Render for ResourceView {
 }
 
 impl ResourceMonitor {
-    fn container_metrics(&self) -> Div {
-        let summary = self.summary();
-        let stats = self.container_snapshot();
-        div()
-            .child(section().child(row(
-                label("CPU"),
-                div().child(percent(summary.and_then(|s| s.cpu))),
-            )))
-            .child(section().child(row(
-                label(i18n_key::RESOURCES_MEMORY),
-                div().child(format!(
-                        "{} / {} · {}",
-                        summary
-                            .and_then(|s| s.memory_used)
-                            .map_or_else(|| "—".into(), |v| bytes(v as f64)),
-                        summary
-                            .and_then(|s| s.memory_total)
-                            .map_or_else(|| "—".into(), |v| bytes(v as f64)),
-                        percent(summary.and_then(|s| s.memory_percent()))
-                    )),
-            )))
-            .child(section().child(row(
-                label(i18n_key::TERMINAL_NETWORK),
-                div().child(format!(
-                    "↓ {}   ↑ {}",
-                    rate(summary.and_then(|s| s.rx)),
-                    rate(summary.and_then(|s| s.tx))
-                )),
-            )))
-            .child(section().child(row(
-                label(i18n_key::DOCKER_NETWORK),
-                div().child(stats.filter(|s| !s.networks.is_empty()).map_or_else(
-                    || "—".into(),
-                    |s| {
-                        let (rx, tx) = s.network_bytes();
-                        format!("{} / {}", bytes(rx as f64), bytes(tx as f64))
-                    },
-                )),
-            )))
-            .child(
-                section().child(row(
-                    label(i18n_key::DOCKER_PROCESSES),
-                    div().child(
-                        stats
-                            .and_then(|s| s.pids_stats.current)
-                            .map_or_else(|| "—".into(), |v| v.to_string()),
-                    ),
-                )),
-            )
-    }
     fn header(&self) -> Div {
         div()
             .flex_shrink_0()

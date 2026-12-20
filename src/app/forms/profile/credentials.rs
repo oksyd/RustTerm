@@ -54,12 +54,17 @@ impl CredentialEditor {
 }
 
 impl ProfileForm {
-    // UI navigation must not cancel an in-flight test or erase its result.
-    // Text changes are also observed directly by the workspace; no secret is
-    // copied into this stamp.
-    pub fn change_stamp(&self, cx: &App) -> impl PartialEq + use<> {
+    pub(super) fn change_stamp(&self, cx: &App) -> impl PartialEq + use<> {
+        (self.draft(cx), self.credential_state())
+    }
+
+    pub fn probe_stamp(&self, cx: &App) -> impl PartialEq + use<> {
+        (self.connection_draft(cx), self.credential_state())
+    }
+
+    // Secret inputs emit changes directly. Never copy their contents into a stamp.
+    fn credential_state(&self) -> impl PartialEq + use<> {
         (
-            self.draft(cx),
             self.credentials.mode,
             self.credentials.cleared_on_lock,
             self.vpn_password_cleared,
@@ -101,7 +106,7 @@ impl ProfileForm {
         {
             profiles.push(tunnel.clone());
         }
-        self.profile(&profiles, cx)
+        self.draft_profile(&profiles, cx)
             .ok()
             .and_then(|profile| profile.connection.credential_ref())
     }
@@ -181,6 +186,7 @@ impl ProfileForm {
     }
 
     pub fn clear_sensitive(&mut self, cx: &mut Context<Self>) {
+        self.picker.close();
         #[cfg(feature = "rdp-enterprise")]
         {
             self.rdp_view.gateway_password_cleared |=

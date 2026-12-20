@@ -14,9 +14,10 @@ use gpui::{
     AnyElement, App, Context, Decorations, Div, MouseButton, MouseDownEvent, Stateful, Window,
     WindowControlArea, div, px, rgb, rgba,
 };
-use rustterm::config::{Connection, Uuid};
+use rustterm::config::{Connection, Group, Uuid};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
+use std::collections::HashMap;
 
 use super::menus::APPLICATION_MENUS;
 
@@ -38,7 +39,6 @@ fn pane_icon(pane: Option<&Pane>, cx: &App) -> Icon {
         Some(Pane::Elasticsearch(_)) => Icon::Elasticsearch,
         Some(Pane::Database(view)) => Icon::for_sql_engine(view.read(cx).engine()),
         Some(Pane::Rdp(_)) => Icon::Desktop,
-        Some(Pane::Terminal(view)) if view.read(cx).is_container() => Icon::Container,
         Some(Pane::Pending(_) | Pane::Terminal(_)) | None => Icon::Terminal,
     }
 }
@@ -574,31 +574,59 @@ impl Workspace {
         }
     }
 
-    /// Shell paths may change without a tab repaint. Query them only on hover.
+    pub(super) fn tab_group_paths(&self) -> HashMap<Uuid, String> {
+        Group::tree(&self.config.groups)
+            .into_iter()
+            .map(|node| (node.group.id, node.path))
+            .collect()
+    }
+
+    /// Use the live session's endpoint, even if its saved profile has since changed.
+    pub(super) fn tab_details(
+        &self,
+        pane: usize,
+        groups: Option<&HashMap<Uuid, String>>,
+        cx: &App,
+    ) -> Vec<String> {
+        let mut details = Vec::new();
+        if let Some(profile) = self.pane_profiles.get(&pane) {
+            if let Some(groups) = groups
+                && let Some(path) = profile.group.and_then(|group| groups.get(&group))
+            {
+                details.push(path.clone());
+            }
+            if self.pane_profiles.previous_target(pane)
+                || (groups.is_some() && !matches!(profile.connection, Connection::Local(_)))
+            {
+                details.push(super::connection_kind::describe(&profile.connection));
+            }
+        }
+        if let Some(path) = self.session_directory(pane, cx) {
+            details.push(path);
+        }
+        details
+    }
+
+    /// Read directory changes on demand, without polling in the tab strip.
     pub(super) fn tab_tooltip(&self, id: usize, cx: &gpui::App) -> Option<String> {
         let tab = self.all_tabs().find(|tab| tab.id == id)?;
         let mut lines = Vec::new();
+        let groups = self.tab_group_paths();
         for pane in tab.layout.pane_ids() {
             let mut line = self
                 .pane_display_name(pane)
                 .unwrap_or_else(|| tab.title.clone());
-            if let Some(profile) = self.pane_profiles.get(&pane) {
-                if let Some(original) = self.original_name_if_aliased(pane) {
-                    line.push_str(" · ");
-                    line.push_str(&original);
-                }
-                if self.pane_profiles.previous_target(pane) {
-                    line.push_str(" · ");
-                    line.push_str(&super::connection_kind::describe(&profile.connection));
-                }
+            if let Some(original) = self.original_name_if_aliased(pane) {
+                line.push_str(" · ");
+                line.push_str(&original);
             }
             if self.pane_protected(pane, cx) {
                 line.push_str(" · ");
                 line.push_str(tr(i18n_key::CONNECTIONS_PRODUCTION));
             }
-            if let Some(path) = self.session_directory(pane, cx) {
+            for detail in self.tab_details(pane, Some(&groups), cx) {
                 line.push_str(" · ");
-                line.push_str(&path);
+                line.push_str(&detail);
             }
             if tab.layout.is_split() {
                 line.insert_str(0, if pane == tab.focused { "› " } else { "   " });
@@ -1079,7 +1107,13 @@ impl Workspace {
                     }),
             )
         });
-        tab_drag::strip(strip, selected_tab, cx.weak_entity()).into_any_element()
+        // A folded group occupies one entry. Its trailing edge must insert
+        // before the next group or tab even if that entry is off screen.
+        let following = visible
+            .last()
+            .and_then(|&last| entries.get(last + 1))
+            .map(|entry| entry.id);
+        tab_drag::strip(strip, selected_tab, following, cx.weak_entity()).into_any_element()
     }
 }
 

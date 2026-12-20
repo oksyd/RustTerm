@@ -658,6 +658,10 @@ impl Render for RdpView {
             }
             body = body.child(composition);
         }
+        let feedback = self.fullscreen_feedback(bar_visible, cx);
+        let warning = self
+            .tunnel_warning(window)
+            .map(|warning| warning.when(feedback.is_some(), |w| w.mt(px(32.))));
         div()
             .id(("rdp-pane", index))
             .relative()
@@ -676,10 +680,9 @@ impl Render for RdpView {
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .when(!self.fullscreen, |d| d.child(header))
             .child(body)
-            .children(self.tunnel_warning(window))
-            .children(self.fullscreen_feedback(window, cx))
+            .children(warning)
             .children(self.render_menu_backdrop(cx))
-            .children(self.render_fullscreen_bar(bar_visible, window, cx))
+            .children(self.render_fullscreen_bar(bar_visible, feedback, window, cx))
             .children(self.render_menu(cx))
     }
 }
@@ -1733,7 +1736,10 @@ mod tests {
                 0,
                 String::new(),
                 launch,
-                true,
+                SessionAudio {
+                    muted: true,
+                    ..Default::default()
+                },
                 WindowState::new(window, &paths),
                 window,
                 cx,

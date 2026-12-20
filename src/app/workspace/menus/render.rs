@@ -13,6 +13,16 @@ const HEADER_HEIGHT: f32 = 32.;
 const MENU_PADDING: f32 = ui::popup::PADDING; // Four pixels of padding and the one-pixel border.
 const MENU_GAP: f32 = ui::popup::GAP;
 
+impl MenuItem {
+    fn height(&self) -> f32 {
+        if self.details.is_empty() {
+            ROW_HEIGHT
+        } else {
+            46.
+        }
+    }
+}
+
 impl Workspace {
     pub(in crate::app::workspace) fn render_menu(
         &mut self,
@@ -33,7 +43,7 @@ impl Workspace {
                 (content.size.height - px(ui::TITLE_HEIGHT + 2. * MENU_GAP)).max(px(1.)),
             ),
         );
-        let requested = self.menu_size(parent, items.len(), limits.size);
+        let requested = self.menu_size(parent, &items, limits.size);
         let parent_bounds = if let Some(index) = menu.button_index() {
             let trigger = self.ui_for(window).menu.button_bounds[index]?;
             ui::popup::at_button(trigger, requested, limits, menu.category().is_none())
@@ -83,7 +93,7 @@ impl Workspace {
             let child_bounds = place_submenu(
                 parent_bounds,
                 row_y,
-                self.menu_size(menu, children.len(), limits.size),
+                self.menu_size(menu, &children, limits.size),
                 limits,
             );
             backdrop = backdrop.child(self.render_menu_popup(
@@ -98,11 +108,12 @@ impl Workspace {
         Some(backdrop.into_any_element())
     }
 
-    fn menu_size(&self, menu: Menu, count: usize, available: Size<Pixels>) -> Size<Pixels> {
+    fn menu_size(&self, menu: Menu, items: &[MenuItem], available: Size<Pixels>) -> Size<Pixels> {
         let width = match menu {
             Menu::Tab(_) => 240.,
             Menu::Notices(_) => 460.,
             Menu::ConnectionType => 196.,
+            Menu::Tabs(_) if items.iter().any(|item| !item.details.is_empty()) => 440.,
             Menu::Tabs(_) => 320.,
             Menu::File => 320.,
             Menu::Create | Menu::Child(_) | Menu::Profile(_) | Menu::Group(_) => 300.,
@@ -115,7 +126,8 @@ impl Workspace {
         };
         size(
             px(width).min(available.width),
-            px(count as f32 * ROW_HEIGHT + 2. * MENU_PADDING + header).min(available.height),
+            px(items.iter().map(MenuItem::height).sum::<f32>() + 2. * MENU_PADDING + header)
+                .min(available.height),
         )
     }
 
@@ -178,6 +190,9 @@ impl Workspace {
             );
         }
         let mut items = div()
+            .when(matches!(menu, Menu::Tabs(_)), |list| {
+                super::super::layout::reveal_on_resize(list, scroll, state.index, cx)
+            })
             .id(if child {
                 "connection-submenu-items"
             } else {
@@ -220,6 +235,9 @@ impl Workspace {
                 (MenuAction::Disconnect, Some(Pane::PveConsole(_))) => {
                     i18n_key::WORKSPACE_CLOSE_CURRENT_PANE
                 }
+                (MenuAction::Disconnect, Some(Pane::Terminal(view))) => {
+                    view.read(cx).connection_menu_item().label
+                }
                 (MenuAction::Disconnect, Some(pane)) if pane.is_running(cx) => {
                     i18n_key::COMMON_DISCONNECT
                 }
@@ -259,7 +277,7 @@ impl Workspace {
                         Some(tab) => row.tooltip(Self::tab_hint(tab.id, caption.clone(), cx)),
                         None => row.tooltip(ui::hint(caption.clone())),
                     })
-                    .h(px(ROW_HEIGHT))
+                    .h(px(item.height()))
                     .px_3()
                     .flex()
                     .items_center()
@@ -326,7 +344,20 @@ impl Workspace {
                     )
                     .child(match tab {
                         Some(tab) => {
-                            self.workspace_tab_label(tab, self.pane_protected(tab.focused, cx))
+                            let title =
+                                self.workspace_tab_label(tab, self.pane_protected(tab.focused, cx));
+                            if item.details.is_empty() {
+                                title
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().flex().min_w_0().child(title))
+                                    .child(tab_details(&item.details))
+                                    .into_any_element()
+                            }
                         }
                         None => div()
                             .flex_1()
@@ -367,6 +398,24 @@ impl Workspace {
             .child(ui::scrollable(items, Some(scroll.clone())))
             .into_any_element()
     }
+}
+
+fn tab_details(details: &[String]) -> gpui::Div {
+    use super::super::connection_kind::address_label;
+    let mut line = div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .text_size(px(11.))
+        .text_color(rgb(ui::colors().muted));
+    for (index, detail) in details.iter().enumerate() {
+        if index > 0 {
+            line = line.child("·");
+        }
+        line = line.child(address_label(detail.clone()));
+    }
+    line
 }
 
 fn notice_row(

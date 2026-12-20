@@ -6,7 +6,7 @@ use super::{CredentialState, LeaveAction, Modal, NoticeSource, Workspace};
 use crate::app::forms::{ProfileForm, ProfileKind, SettingsAction, SettingsForm, SettingsSection};
 use crate::app::text_input::{InputEvent, TextInput};
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, PromptLevel, Window};
+use gpui::{App, Context, Entity, PromptLevel, WeakFocusHandle, Window};
 use rustterm::config::{AppConfig, Connection, Group, Profile, Uuid};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, set_language, tr};
@@ -100,7 +100,7 @@ impl Workspace {
             }
             return;
         }
-        if self.primary.ui.dialog.modal.is_some() {
+        if self.primary.ui.dialog.modal.is_some() || self.ui_for(window).palette.editing_command() {
             return;
         }
         self.remember_popup_focus(window, cx);
@@ -284,9 +284,9 @@ impl Workspace {
         if window.window_handle() == self.primary.state.handle && self.modal_observer.is_none() {
             self.modal_observer = match &self.ui_for(window).dialog.modal {
                 Some(Modal::Profile { form, .. }) => {
-                    let mut stamp = form.read(cx).change_stamp(cx);
+                    let mut stamp = form.read(cx).probe_stamp(cx);
                     Some(cx.observe(form, move |this, form, cx| {
-                        let current = form.read(cx).change_stamp(cx);
+                        let current = form.read(cx).probe_stamp(cx);
                         if current != stamp {
                             if form.read(cx).test_affected_by_edit(None) {
                                 this.cancel_profile_test(cx);
@@ -456,6 +456,25 @@ impl Workspace {
         self.primary.ui.dialog.modal = Some(Modal::Profile { form, retry: None });
         cx.notify();
     }
+    // The existing input owns the selection and its page owns the scroll offset.
+    // Keep both intact when dismissing a prompt or returning from a failed save.
+    fn resume_editor(&self, previous: Option<WeakFocusHandle>, window: &mut Window, cx: &App) {
+        let dialog = &self.ui_for(window).dialog;
+        if self.primary.state.is_locked() {
+            self.focus_lock_password(window, cx);
+        } else if let Some(focus) = previous.and_then(|handle| handle.upgrade())
+            && (dialog.focus.contains(&focus, window)
+                || dialog
+                    .inputs(cx)
+                    .iter()
+                    .any(|input| input.read(cx).focus_handle() == focus))
+        {
+            focus.focus(window);
+        } else {
+            self.restore_focus(window, cx);
+        }
+    }
+
     pub(super) fn request_leave_modal(
         &mut self,
         action: LeaveAction,
@@ -496,6 +515,7 @@ impl Workspace {
                 i18n_key::COMMON_SAVE
             }));
         }
+        let previous = window.focused(cx).map(|handle| handle.downgrade());
         let response = window.prompt(
             PromptLevel::Warning,
             tr(if only_sync {
@@ -520,21 +540,17 @@ impl Workspace {
                     if !valid || generation != this.modal_generation {
                         return;
                     }
-                    match response {
-                        Ok(1) => this.finish_leaving_modal(action, window, cx),
-                        Ok(2) if !only_sync => this.save_modal_then(
-                            if sync_pending {
+                    if response == Ok(1) {
+                        this.finish_leaving_modal(action, window, cx);
+                    } else {
+                        this.resume_editor(previous, window, cx);
+                        if response == Ok(2) && !only_sync {
+                            let next = if sync_pending {
                                 LeaveAction::ContinueSync
                             } else {
                                 action
-                            },
-                            window,
-                            cx,
-                        ),
-                        _ => {
-                            if let Some(input) = this.ui_for(window).dialog.inputs(cx).first() {
-                                input.read(cx).focus(window);
-                            }
+                            };
+                            this.save_modal_then(next, window, cx);
                         }
                     }
                     cx.notify();
@@ -730,6 +746,7 @@ impl Workspace {
         self.cancel_profile_test(cx);
         self.modal_saving = true;
         let generation = self.modal_generation;
+        let previous = window.focused(cx).map(|handle| handle.downgrade());
         // The captured secrets survive an idle lock. Keep the draft intact for write retries.
         self.primary.ui.dialog.focus.focus(window);
         cx.notify();
@@ -756,7 +773,7 @@ impl Workspace {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.modal_saving = false;
                         this.primary.ui.dialog.error = Some(Message::from_error(error));
-                        this.restore_focus(window, cx);
+                        this.resume_editor(previous, window, cx);
                         cx.notify();
                     });
                     return;
@@ -859,11 +876,7 @@ impl Workspace {
                                 };
                             this.primary.ui.dialog.error = Some(message);
                             this.cleanup_credentials(cx);
-                            if this.primary.state.is_locked() {
-                                this.focus_lock_password(window, cx);
-                            } else if let Some(input) = this.primary.ui.dialog.inputs(cx).first() {
-                                input.read(cx).focus(window);
-                            }
+                            this.resume_editor(previous, window, cx);
                         }
                     }
                     if let Some(error) = sync_error {
@@ -1005,7 +1018,7 @@ impl Workspace {
                         return;
                     }
                     this.config.remove_group(id);
-                    this.collapsed.remove(&id);
+                    this.library_folds.forget(id);
                     if this.library_selection == Some(super::sidebar::LibraryItem::Group(Some(id)))
                     {
                         this.library_selection = None;

@@ -566,7 +566,7 @@ impl TerminalView {
     pub fn may_auto_reconnect(&self) -> bool {
         if self.manually_disconnected
             || self.protection_pending()
-            || matches!(self.kind, TerminalKind::Local | TerminalKind::Container)
+            || self.kind == TerminalKind::Local
         {
             return false;
         }
@@ -594,13 +594,8 @@ impl TerminalView {
         cx.notify();
     }
 
-    pub fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
-        if self.is_running() {
-            // The workspace owns any SFTP queue sharing this transport.
-            cx.emit(PaneEvent::DisconnectTerminal(self.index));
-        } else {
-            cx.emit(PaneEvent::Reconnect(self.index));
-        }
+    pub(super) fn viewing_archive(&self) -> bool {
+        self.viewed_run + 1 < self.runs.len()
     }
 
     /// A retry action must never toggle an active connection into disconnecting.

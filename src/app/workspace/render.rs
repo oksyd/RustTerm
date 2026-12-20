@@ -477,7 +477,7 @@ impl Workspace {
                 .is_focused(window)
             && !self.session_filter.read(cx).is_composing()
         {
-            self.session_filter.update(cx, |field, cx| field.clear(cx));
+            self.clear_connection_filter(cx);
             self.restore_focus(window, cx);
             cx.stop_propagation();
             return;
@@ -504,7 +504,6 @@ impl Workspace {
         self.present_pane(window, cx);
         self.sync_dock_tool(window, cx);
         self.sync_resources(window, cx);
-        self.sync_docker(window, cx);
         // Transfer focus from an explicitly opened placeholder once the SSH channel is ready.
         if self.window_dock(window).tool().is_some()
             && self.window_dock(window).focus.is_focused(window)

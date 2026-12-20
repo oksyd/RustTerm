@@ -61,6 +61,8 @@ fn sharing_text(status: rustrdp::multiparty::Status) -> &'static str {
 mod remote_files;
 mod render;
 pub(super) use render::retire_images;
+mod shortcuts;
+pub(super) use shortcuts::DESKTOP_SHORTCUTS;
 #[cfg(any(windows, target_os = "linux", test))]
 mod digitizer;
 mod switcher;
@@ -80,6 +82,13 @@ pub struct RdpLaunch {
     pub config: RdpConfig,
     pub view: Option<RdpViewState>,
     pub secret: RdpSecrets,
+}
+
+/// Manual choices follow a pane through reconnects and never change its profile.
+#[derive(Clone, Copy, Default)]
+pub struct SessionAudio {
+    muted: bool,
+    microphone_paused: bool,
 }
 
 struct PendingLaunch {
@@ -263,8 +272,7 @@ pub struct RdpView {
         Option<Task<Result<file_clipboard::export::Snapshot, file_clipboard::export::ExportError>>>,
     incoming_files: Option<remote_files::Transfer>,
     content_publication: Option<remote_files::ContentPublication>,
-    audio_muted: bool,
-    microphone_enabled: bool,
+    audio: SessionAudio,
     reconnect_policy: ReconnectPolicy,
     retry: Option<DesktopRetry>,
     connection_note: Option<crate::app::connection_progress::Note>,
@@ -298,7 +306,7 @@ impl RdpView {
         index: usize,
         title: String,
         launch: RdpLaunch,
-        audio_muted: bool,
+        audio: SessionAudio,
         window_state: WindowState,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -407,8 +415,7 @@ impl RdpView {
             file_export_snapshot: None,
             incoming_files: None,
             content_publication: None,
-            audio_muted,
-            microphone_enabled: launch.config.audio_input,
+            audio,
             reconnect_policy: ReconnectPolicy::Manual,
             retry: None,
             connection_note: None,
@@ -755,13 +762,13 @@ impl RdpView {
 
     pub(in crate::app) const MINIMUM_SIZE: (f32, f32) = (320., ui::PANE_HEADER_HEIGHT + 160.);
 
-    pub fn manually_muted(&self) -> bool {
-        self.audio_muted
+    pub fn session_audio(&self) -> SessionAudio {
+        self.audio
     }
 
     fn effective_audio_mute(&self) -> bool {
         self.config.playback_muted(
-            self.audio_muted,
+            self.audio.muted,
             self.visible,
             self.window_state.is_locked(),
         )
@@ -852,7 +859,6 @@ impl RdpView {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.flush_pending_view(cx);
-        self.pending_launch = None;
         self.close_application_windows(cx);
         self.disconnect();
         self.closed = true;
@@ -1052,6 +1058,7 @@ impl RdpView {
     }
 
     fn disconnect(&mut self) {
+        self.pending_launch = None;
         self.displays = Default::default();
         self.shares = Default::default();
         #[cfg(target_os = "linux")]

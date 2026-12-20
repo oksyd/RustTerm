@@ -1251,7 +1251,7 @@ impl RdpView {
             && self.config.audio_output.local()
             && self.state == State::Connected
         {
-            self.audio_muted = !self.audio_muted;
+            self.audio.muted = !self.audio.muted;
             self.sync_audio_mute(cx);
             cx.emit(PaneEvent::Activity);
             cx.notify();

@@ -26,8 +26,30 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
+pub(super) struct PortSource {
+    pub id: Uuid,
+    pub name: String,
+    pub detail: Option<String>,
+    pub controller: ForwardController,
+}
+
+impl PortSource {
+    pub fn label(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{} · {detail}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+enum RuleDetail {
+    Qr(String, Arc<RenderImage>),
+    Remove { rule: PortForward, epoch: u64 },
+}
+
 pub struct TunnelPanel {
-    connections: Vec<(String, ForwardController)>,
+    connections: Vec<PortSource>,
     selected_connection: usize,
     controller: ForwardController,
     state: WindowState,
@@ -37,18 +59,28 @@ pub struct TunnelPanel {
     editor: Option<Entity<PortEditor>>,
     editor_subscription: Option<Subscription>,
     choosing_connection: bool,
+    manual_source: bool,
     expanded: Option<Uuid>,
     rule_cursor: Option<Uuid>,
     source_cursor: usize,
     list_focus: FocusHandle,
     scroll: gpui::ScrollHandle,
-    qr: Option<(String, Arc<RenderImage>)>,
+    detail: Option<RuleDetail>,
     error: Option<String>,
     focus: FocusHandle,
     _poll: Task<()>,
 }
 impl TunnelPanel {
-    pub fn new(controller: ForwardController, state: WindowState, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        connections: Vec<PortSource>,
+        controller: ForwardController,
+        state: WindowState,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selected_connection = connections
+            .iter()
+            .position(|source| source.controller.same_instance(&controller))
+            .unwrap_or_default();
         let statuses = controller.statuses();
         let settings = controller.settings();
         let discovery = controller.discovery();
@@ -67,8 +99,8 @@ impl TunnelPanel {
                             || this.settings != settings
                             || this.discovery != discovery
                         {
-                            this.set_statuses(statuses);
                             this.settings = settings;
+                            this.set_statuses(statuses);
                             this.discovery = discovery;
                             cx.notify();
                         }
@@ -80,12 +112,12 @@ impl TunnelPanel {
             }
         });
         Self {
-            connections: Vec::new(),
-            selected_connection: 0,
+            connections,
+            selected_connection,
             controller,
             state,
             rule_cursor: statuses.first().map(|status| status.rule.id),
-            source_cursor: 0,
+            source_cursor: selected_connection,
             list_focus: cx.focus_handle().tab_stop(true),
             scroll: gpui::ScrollHandle::new(),
             statuses,
@@ -94,51 +126,68 @@ impl TunnelPanel {
             editor: None,
             editor_subscription: None,
             choosing_connection: false,
+            manual_source: false,
             expanded: None,
-            qr: None,
+            detail: None,
             error: None,
             focus: cx.focus_handle(),
             _poll: poll,
         }
     }
-    pub fn connections(
-        connections: Vec<(String, ForwardController)>,
-        state: WindowState,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut panel = Self::new(connections[0].1.clone(), state, cx);
-        panel.connections = connections;
-        panel
+    pub(super) fn selected_source(&self) -> Option<&PortSource> {
+        self.connections.get(self.selected_connection)
     }
-    pub fn update_connections(
+
+    pub(super) fn update_connections(
         &mut self,
-        connections: Vec<(String, ForwardController)>,
+        connections: &[PortSource],
+        preferred: Option<&ForwardController>,
+        entering: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.connections.len() == connections.len()
-            && self
-                .connections
-                .iter()
-                .zip(&connections)
-                .all(|(a, b)| a.0 == b.0 && a.1.same_instance(&b.1))
-        {
-            return;
+        if entering && self.detail.take().is_some() {
+            cx.notify();
         }
         let selected = connections
             .iter()
-            .position(|(_, controller)| self.controller.same_instance(controller));
+            .position(|source| self.controller.same_instance(&source.controller));
+        if selected.is_none() || (entering && self.editor.is_none()) {
+            self.manual_source = false;
+            self.choosing_connection = false;
+        }
+        let requested = preferred
+            .filter(|_| !self.manual_source && !self.choosing_connection)
+            .filter(|_| selected.is_none() || self.editor.is_none())
+            .filter(|source| !self.controller.same_instance(source))
+            .and_then(|source| {
+                connections
+                    .iter()
+                    .position(|candidate| source.same_instance(&candidate.controller))
+            });
+        if requested.is_none()
+            && self.connections.len() == connections.len()
+            && self.connections.iter().zip(connections).all(|(a, b)| {
+                a.name == b.name
+                    && a.detail == b.detail
+                    && a.controller.same_instance(&b.controller)
+            })
+        {
+            return;
+        }
         self.source_cursor = self
             .connections
             .get(self.source_cursor)
-            .and_then(|(_, old)| {
+            .and_then(|old| {
                 connections
                     .iter()
-                    .position(|(_, new)| new.same_instance(old))
+                    .position(|new| new.controller.same_instance(&old.controller))
             })
             .or(selected)
             .unwrap_or(0);
-        self.connections = connections;
-        if let Some(selected) = selected {
+        connections.clone_into(&mut self.connections);
+        if let Some(index) = requested {
+            self.switch_connection(index);
+        } else if let Some(selected) = selected {
             self.selected_connection = selected;
             self.choosing_connection &= self.connections.len() > 1;
         } else {
@@ -146,22 +195,30 @@ impl TunnelPanel {
         }
         cx.notify();
     }
+
+    fn choose_source(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.manual_source = true;
+        self.switch_connection(index);
+        self.focus_rules(window);
+        cx.notify();
+    }
+
     fn switch_connection(&mut self, index: usize) {
-        let Some((_, controller)) = self.connections.get(index) else {
+        let Some(source) = self.connections.get(index) else {
             return;
         };
         self.selected_connection = index;
-        self.controller = controller.clone();
-        self.settings = controller.settings();
-        self.discovery = controller.discovery();
-        let statuses = controller.statuses();
+        self.controller = source.controller.clone();
+        self.settings = self.controller.settings();
+        self.discovery = self.controller.discovery();
+        let statuses = self.controller.statuses();
         self.rule_cursor = None;
         self.set_statuses(statuses);
         self.choosing_connection = false;
         self.expanded = None;
         self.editor = None;
         self.editor_subscription = None;
-        self.qr = None;
+        self.detail = None;
         self.error = None;
     }
 
@@ -171,7 +228,14 @@ impl TunnelPanel {
         }
         if !statuses.iter().any(|s| Some(s.rule.id) == self.expanded) {
             self.expanded = None;
-            self.qr = None;
+            self.detail = None;
+        } else if let Some(RuleDetail::Remove { rule, .. }) = &self.detail
+            && (!self.settings.rules.contains(rule)
+                || !statuses
+                    .iter()
+                    .any(|s| s.service.is_none() && s.rule == *rule))
+        {
+            self.detail = None;
         }
         self.statuses = statuses;
     }
@@ -193,7 +257,7 @@ impl TunnelPanel {
         }
         self.rule_cursor = Some(id);
         self.expanded = (self.expanded != Some(id)).then_some(id);
-        self.qr = None;
+        self.detail = None;
         self.focus_rules(window);
         cx.notify();
     }
@@ -215,9 +279,7 @@ impl TunnelPanel {
         if matches!(key, "enter" | "return") {
             if !event.is_held {
                 if self.choosing_connection {
-                    self.switch_connection(self.source_cursor);
-                    self.focus_rules(window);
-                    cx.notify();
+                    self.choose_source(self.source_cursor, window, cx);
                 } else if let Some(id) = self.rule_cursor {
                     self.toggle_rule_details(id, window, cx);
                 }
@@ -249,7 +311,7 @@ impl TunnelPanel {
             let id = self.statuses[index].rule.id;
             if self.rule_cursor != Some(id) {
                 self.expanded = None;
-                self.qr = None;
+                self.detail = None;
             }
             self.rule_cursor = Some(id);
         }
@@ -352,7 +414,7 @@ impl TunnelPanel {
             );
         editor.read(cx).focus(window, cx);
         self.editor = Some(editor);
-        self.qr = None;
+        self.detail = None;
         cx.notify();
     }
     fn toggle(&mut self, status: &ForwardStatus, cx: &mut Context<Self>) {
@@ -374,23 +436,48 @@ impl TunnelPanel {
         }
         self.apply(settings, cx);
     }
-    fn remove(&mut self, status: &ForwardStatus, cx: &mut Context<Self>) {
-        let mut settings = self.settings.clone();
-        if let Some(identity) = &status.service {
-            // Keep an explicit disabled policy so the next discovery cannot
-            // recreate a rule that the user deliberately removed.
-            if let Some(policy) = settings
-                .automatic
-                .services
-                .iter_mut()
-                .find(|p| &p.service == identity)
+    pub(super) fn pending_removal(&self) -> Option<&PortForward> {
+        match &self.detail {
+            Some(RuleDetail::Remove { rule, epoch })
+                if *epoch == self.state.prompts.lock_epoch() && self.expanded == Some(rule.id) =>
             {
-                policy.enabled = false;
+                Some(rule)
             }
-        } else {
-            settings.rules.retain(|r| r.id != status.rule.id);
+            _ => None,
         }
-        self.apply(settings, cx);
+    }
+
+    fn request_removal(&mut self, rule: &PortForward, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.is_locked()
+            || self.expanded != Some(rule.id)
+            || !self.controller.settings().rules.contains(rule)
+        {
+            return;
+        }
+        self.detail = Some(RuleDetail::Remove {
+            rule: rule.clone(),
+            epoch: self.state.prompts.lock_epoch(),
+        });
+        self.focus_rules(window);
+        cx.notify();
+    }
+
+    fn finish_removal(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(RuleDetail::Remove { rule, epoch }) = self.detail.take() else {
+            return;
+        };
+        self.focus_rules(window);
+        cx.notify();
+        if !confirm || self.state.is_locked() || self.state.prompts.lock_epoch() != epoch {
+            return;
+        }
+        // A different window can edit this rule between the two clicks, even
+        // before the panel receives the next controller snapshot.
+        let mut settings = self.controller.settings();
+        if let Some(index) = settings.rules.iter().position(|current| *current == rule) {
+            settings.rules.remove(index);
+            self.apply(settings, cx);
+        }
     }
     fn forward(&mut self, service: &DiscoveredService, cx: &mut Context<Self>) {
         if !self.controller.protection().allows_enhancements() {

@@ -6,7 +6,6 @@ mod connection_progress;
 mod data_workspace;
 mod database_view;
 mod diagnostics;
-mod docker_view;
 mod download_location;
 mod elasticsearch_view;
 mod file_transfer;

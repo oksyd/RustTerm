@@ -32,11 +32,16 @@ impl OpenMenu {
     }
 }
 
+fn is_back_key(key: &str) -> bool {
+    matches!(key, "escape" | "left" | "backspace")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Actions,
     SharedFolders,
     ConnectionInfo,
+    KeyboardHelp,
     Display,
     Sessions,
 }
@@ -128,7 +133,7 @@ const DISPLAY_ACTIONS: [Action; 7] = [
 impl Page {
     fn button_index(self) -> usize {
         match self {
-            Self::Actions | Self::SharedFolders => 0,
+            Self::Actions | Self::SharedFolders | Self::KeyboardHelp => 0,
             Self::Display => 1,
             Self::Sessions => 2,
             Self::ConnectionInfo => 3,
@@ -143,7 +148,7 @@ impl Page {
             Self::Display if fullscreen => &DISPLAY_ACTIONS,
             Self::Display => &DISPLAY_ACTIONS[1..],
             Self::ConnectionInfo if fullscreen => &[Action::Back, Action::ToolbarMetrics],
-            Self::ConnectionInfo => &[Action::Back],
+            Self::ConnectionInfo | Self::KeyboardHelp => &[Action::Back],
             Self::Sessions => &[],
         }
     }
@@ -167,6 +172,7 @@ impl Action {
         match self {
             Self::Display => Some(Page::Display),
             Self::ConnectionInfo => Some(Page::ConnectionInfo),
+            Self::KeyboardHelp => Some(Page::KeyboardHelp),
             Self::SharedFolders => Some(Page::SharedFolders),
             _ => None,
         }
@@ -499,6 +505,19 @@ impl RdpView {
         self.scroll_to_menu_selection();
     }
 
+    pub(super) fn hover_menu_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.menu_index == index {
+            return;
+        }
+        // Row activation belongs to the original selection. Back and Escape
+        // still apply to the page even if the pointer crosses another row.
+        if let Some(menu) = &mut self.menu {
+            menu.pressed_key.take_if(|key| !is_back_key(key));
+        }
+        self.menu_index = index;
+        cx.notify();
+    }
+
     fn scroll_to_menu_selection(&self) {
         if self.menu_page == Page::Sessions {
             self.menu_scroll.scroll_to_item(self.menu_index);
@@ -726,9 +745,9 @@ impl RdpView {
             Action::CopyRemote => self.copy_clipboard(cx),
             Action::MuteAudio => self.toggle_audio_mute(cx),
             Action::Microphone => {
-                let enabled = !self.microphone_enabled;
-                if self.send(RdpCommand::SetMicrophoneEnabled(enabled), cx) {
-                    self.microphone_enabled = enabled;
+                let pause = !self.audio.microphone_paused;
+                if self.send(RdpCommand::SetMicrophoneEnabled(!pause), cx) {
+                    self.audio.microphone_paused = pause;
                 }
             }
             Action::SecureAttention => self.send_secure_attention(cx),
@@ -736,11 +755,9 @@ impl RdpView {
             | Action::ToolbarMetrics
             | Action::Display
             | Action::SharedFolders
+            | Action::KeyboardHelp
             | Action::ConnectionInfo => {
                 return;
-            }
-            Action::KeyboardHelp => {
-                self.notice = Some(i18n_key::RDP_CONTROL_CLIPBOARD_HELP);
             }
             Action::Disconnect => self.request_disconnect_or_reconnect(window, cx),
         }
@@ -775,8 +792,8 @@ impl RdpView {
         // Commit on key-up so holding the menu key cannot type into the desktop
         // or activate the parent menu after leaving the information page.
         let nested = self.menu_page != menu.trigger;
-        let activate = matches!(key, "escape" | "enter" | "return" | "space")
-            || (nested && matches!(key, "left" | "backspace"))
+        let activate = matches!(key, "enter" | "return" | "space")
+            || (is_back_key(key) && (nested || key == "escape"))
             || (key == "right"
                 && self
                     .menu_page
@@ -785,6 +802,10 @@ impl RdpView {
                     .is_some_and(|action| action.submenu().is_some()));
         if menu.pressed_key.is_none() && activate && !event.is_held {
             menu.pressed_key = Some(key.to_owned());
+        } else if menu.pressed_key.is_none() && self.menu_page == Page::KeyboardHelp {
+            if shortcuts::scroll(&self.menu_scroll, key) {
+                cx.notify();
+            }
         } else if menu.pressed_key.is_none() && !activate {
             let enabled: Vec<_> = if self.menu_page == Page::Sessions {
                 vec![true; self.session_rows()]
@@ -826,9 +847,7 @@ impl RdpView {
             && window.is_window_active()
             && self.menu_focus.is_focused(window)
         {
-            if matches!(key.as_str(), "escape" | "left" | "backspace")
-                && self.menu_page != menu.trigger
-            {
+            if is_back_key(key) && self.menu_page != menu.trigger {
                 self.back_to_actions(cx);
             } else if key == "escape" {
                 if self.fullscreen && (menu.from_toolbar || menu.trigger == Page::ConnectionInfo) {
@@ -922,6 +941,9 @@ impl RdpView {
                     Action::Back if self.menu_page == Page::ConnectionInfo => {
                         (i18n_key::RDP_CONNECTION_INFORMATION, Icon::ChevronLeft)
                     }
+                    Action::Back if self.menu_page == Page::KeyboardHelp => {
+                        (i18n_key::RDP_RDP_KEYBOARD_SHORTCUTS, Icon::ChevronLeft)
+                    }
                     Action::Back if self.menu_page == Page::SharedFolders => {
                         (i18n_key::RDP_SESSION_FOLDERS, Icon::ChevronLeft)
                     }
@@ -979,10 +1001,10 @@ impl RdpView {
                     Action::CopyRemote => (i18n_key::RDP_COPY_FROM_REMOTE, Icon::ChevronDown),
                     Action::MuteAudio => (i18n_key::RDP_MUTE_REMOTE_AUDIO, Icon::Check),
                     Action::Microphone => (
-                        if self.microphone_enabled {
-                            i18n_key::RDP_PAUSE_MICROPHONE
-                        } else {
+                        if self.audio.microphone_paused {
                             i18n_key::RDP_RESUME_MICROPHONE
+                        } else {
+                            i18n_key::RDP_PAUSE_MICROPHONE
                         },
                         Icon::Key,
                     ),
@@ -1057,10 +1079,7 @@ impl RdpView {
                         .when(enabled, |item| {
                             item.cursor_pointer().on_mouse_move(cx.listener(
                                 move |this, _, _, cx| {
-                                    if this.menu_index != index {
-                                        this.menu_index = index;
-                                        cx.notify();
-                                    }
+                                    this.hover_menu_item(index, cx);
                                 },
                             ))
                         })
@@ -1079,7 +1098,7 @@ impl RdpView {
                         .child(
                             ui::icon(icon)
                                 .when(
-                                    (action == Action::MuteAudio && !self.audio_muted)
+                                    (action == Action::MuteAudio && !self.audio.muted)
                                         || (action == Action::RelativeMouse
                                             && !self.relative.enabled)
                                         || (action == Action::ToolbarMetrics
@@ -1101,12 +1120,12 @@ impl RdpView {
                         })),
                 );
             }
-            if self.menu_page == Page::ConnectionInfo {
-                popup = popup.child(self.connection_information());
-            }
-            if self.menu_page == Page::Display && self.fullscreen {
-                popup = popup.child(self.display_summary());
-            }
+            popup = match self.menu_page {
+                Page::ConnectionInfo => popup.child(self.connection_information()),
+                Page::KeyboardHelp => popup.child(shortcuts::reference()),
+                Page::Display if self.fullscreen => popup.child(self.display_summary()),
+                _ => popup,
+            };
         }
         let entity = cx.entity();
         let index = trigger.button_index();

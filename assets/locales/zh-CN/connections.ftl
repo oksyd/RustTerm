@@ -338,6 +338,11 @@ connections-profile-ids-must-be-unique-and-nonempty = 会话 ID 重复或为空
 connections-rdp-tls-and-nla-authentication-succeeded-desktop-activation-was-not = RDP TLS 与 NLA 认证通过，未验证桌面激活。
 
 connections-read-host-from-ssh-config = 从 ~/.ssh/config 读取主机
+connections-ssh-import-review = 应用 ~/.ssh/config 中的以下更改？
+connections-ssh-import-apply = 应用更改
+connections-ssh-import-credentials = 连接目标或认证方式将改变，如有需要请重新输入密码或私钥口令。
+connections-ssh-import-jump-auth = 跳板机的认证信息将改变。
+connections-ssh-import-retry = 连接信息已变更，请重新读取 SSH 配置。
 
 connections-remove-argument = 移除参数
 
@@ -398,6 +403,7 @@ connections-ssh-agent-socket-optional = SSH Agent 套接字（可选）
 connections-ssh-authentication = SSH 认证
 
 connections-ssh-authentication-failed = SSH 认证失败
+connections-ssh-password-rejected = SSH 服务器拒绝了密码，请重新输入。
 
 auth-challenge-response-too-long = 认证回答不能超过 4096 字节。
 
@@ -750,6 +756,8 @@ connections-production-reconnect-required = 待重连
 connections-invalid-vpn-gateway = 请输入 HTTPS VPN 网关地址，不含内嵌凭据、查询参数或片段。
 connections-vpn-route-conflict = 请选择 SSH 隧道或 Cisco AnyConnect VPN 网关中的一种。
 connections-cstp-failed = VPN 连接失败：{ $reason }
+connections-find-group = 查找分组…
+connections-picker-no-matches = 无匹配项
 connections-network-route = 网络路由
 connections-cstp-vpn = Cisco AnyConnect VPN
 connections-cstp-gateway-url = HTTPS 网关地址

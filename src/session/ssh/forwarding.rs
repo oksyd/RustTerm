@@ -1,5 +1,6 @@
 use crate::i18n::messages as i18n_key;
 mod discovery;
+mod docker;
 mod managed;
 mod registry;
 use crate::config::Uuid;

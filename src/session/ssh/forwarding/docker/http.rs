@@ -1,17 +1,18 @@
-use super::{Endpoint, Error, Result};
 use crate::session::exec::ExecClient;
-use http_body_util::{BodyExt, Full};
+use anyhow::{Result, ensure};
+use http_body_util::{BodyExt, Empty};
 use hyper::{
-    Request, Response,
+    Request,
     body::{Bytes, Incoming},
     client::conn::http1::SendRequest,
 };
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+const COMMAND: &str = "DOCKER_CONTEXT= DOCKER_HOST= DOCKER_TLS= DOCKER_TLS_VERIFY= DOCKER_CERT_PATH= DOCKER_API_VERSION= docker --host 'unix:///var/run/docker.sock' system dial-stdio";
+
 pub(super) struct Connection {
-    send: SendRequest<Full<Bytes>>,
+    send: SendRequest<Empty<Bytes>>,
     driver: tokio::task::JoinHandle<()>,
     diagnostic: Arc<Mutex<Vec<u8>>>,
 }
@@ -21,16 +22,15 @@ impl Drop for Connection {
     }
 }
 impl Connection {
-    pub(super) async fn open(exec: &ExecClient, endpoint: &Endpoint) -> Result<Self> {
-        let io = exec.open(endpoint.command()).await?;
+    pub(super) async fn open(exec: &ExecClient) -> Result<Self> {
+        let io = exec.open(COMMAND.to_owned()).await?;
         let diagnostic = io.diagnostic();
         let (send, connection) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(64 * 1024)
             .handshake(TokioIo::new(io))
-            .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
+            .await?;
         let driver = tokio::spawn(async move {
-            let _ = connection.with_upgrades().await;
+            let _ = connection.await;
         });
         Ok(Self {
             send,
@@ -41,75 +41,42 @@ impl Connection {
     pub(super) fn is_closed(&self) -> bool {
         self.send.is_closed()
     }
-    pub(super) async fn send(
-        &mut self,
-        method: &str,
-        path: &str,
-        body: Option<Value>,
-        upgrade: bool,
-    ) -> Result<Response<Incoming>> {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
+    pub(super) async fn get(&mut self, path: &str) -> Result<Incoming> {
+        let request = Request::get(path)
             .header("Host", "docker")
-            .header("Content-Type", "application/json");
-        if upgrade {
-            request = request
-                .header("Connection", "Upgrade")
-                .header("Upgrade", "tcp");
-        }
-        let body = body.map(|v| v.to_string()).unwrap_or_default();
-        let request = request
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|_| Error::InvalidResponse)?;
-        let response = async {
-            // Consuming a response body can finish before the driver makes its
-            // dispatcher reusable. Wait for readiness before sending, including
-            // on a freshly opened connection; never retry a submitted mutation.
-            self.send.ready().await?;
-            self.send.send_request(request).await
-        }
-        .await;
-        response.map_err(|error| {
+            .body(Empty::new())?;
+        // The previous response body can finish before the driver becomes reusable.
+        self.send.ready().await?;
+        let response = self.send.send_request(request).await.map_err(|error| {
             let stderr = self.diagnostic.lock().unwrap_or_else(|e| e.into_inner());
-            let diagnostic = String::from_utf8_lossy(&stderr);
-            Error::Transport(if diagnostic.trim().is_empty() {
-                error.to_string()
+            if stderr.is_empty() {
+                anyhow::Error::new(error)
             } else {
-                diagnostic.trim().to_owned()
-            })
-        })
+                anyhow::Error::new(error)
+                    .context(String::from_utf8_lossy(&stderr).trim().to_owned())
+            }
+        })?;
+        ensure!(
+            response.status().is_success(),
+            "Docker HTTP {}",
+            response.status()
+        );
+        Ok(response.into_body())
     }
 }
-pub(super) async fn collect(response: Response<Incoming>, limit: usize) -> Result<Vec<u8>> {
-    let status = response.status();
-    let mut body = response.into_body();
-    let limit = if status.is_success() || status.as_u16() == 304 {
-        limit
-    } else {
-        limit.min(64 * 1024)
-    };
+
+pub(super) async fn collect(mut body: Incoming, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| Error::Transport(e.to_string()))?;
-        if let Ok(data) = frame.into_data() {
-            if bytes.len().saturating_add(data.len()) > limit {
-                return Err(Error::Limit);
-            }
+        if let Ok(data) = frame?.into_data() {
+            ensure!(
+                bytes.len().saturating_add(data.len()) <= limit,
+                "Docker response too large"
+            );
             bytes.extend_from_slice(&data);
         }
     }
-    if status.is_success() || status.as_u16() == 304 {
-        return Ok(bytes);
-    }
-    let message = serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| v["message"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
-    Err(Error::Api {
-        status: status.as_u16(),
-        message,
-    })
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -128,7 +95,7 @@ mod tests {
             let mut connection = Connection {
                 send,
                 driver: tokio::spawn(async move {
-                    connection.with_upgrades().await.unwrap();
+                    connection.await.unwrap();
                 }),
                 diagnostic: Arc::new(Mutex::new(Vec::new())),
             };
@@ -139,7 +106,7 @@ mod tests {
                 for path in ["/first", "/second"] {
                     let mut line = String::new();
                     peer.read_line(&mut line).await.unwrap();
-                    assert_eq!(line, format!("POST {path} HTTP/1.1\r\n"));
+                    assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
                     loop {
                         line.clear();
                         assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
@@ -156,11 +123,8 @@ mod tests {
                     peer.write_all(b"ok").await.unwrap();
                 }
             });
-            let first = connection
-                .send("POST", "/first", None, false)
-                .await
-                .unwrap();
-            let second = connection.send("POST", "/second", None, false);
+            let first = connection.get("/first").await.unwrap();
+            let second = connection.get("/second");
             tokio::pin!(second);
             // Pause the peer mid-response so the next request must wait for
             // readiness, independent of how the runtime schedules the driver.

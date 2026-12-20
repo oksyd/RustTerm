@@ -92,7 +92,6 @@ impl RdpView {
         self.applications.shell.clear(window);
         self.applications = remote_app::Applications::default();
         self.cancel_file_clipboard_read();
-        self.microphone_enabled = self.config.audio_input;
         self.clipboard = clipboard::ClipboardState::default();
         // Resolve automatic DPI for this session without changing the saved profile.
         self.device_scale = window.scale_factor();
@@ -118,6 +117,7 @@ impl RdpView {
             ssh,
             rustterm::rdp::RdpLocalDevices {
                 audio_muted: self.effective_audio_mute(),
+                microphone_paused: self.audio.microphone_paused,
                 keyboard: keyboard::layout(cx),
                 #[cfg(any(windows, target_os = "linux"))]
                 pen_input: self.touch.has_pen(),

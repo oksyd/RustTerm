@@ -296,6 +296,9 @@ impl Workspace {
         self.persist_workspace(cx);
         self.lock_git_sync();
         self.lock_screen.locked = true;
+        for ui in self.pane_ui.values_mut() {
+            ui.login_saves.clear();
+        }
         self.primary.history.cancel();
         self.primary.ui.suspend();
         for auth in std::iter::once(&self.probe_auth).chain(self.session_auth.values()) {

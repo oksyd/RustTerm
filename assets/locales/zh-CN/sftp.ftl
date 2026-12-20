@@ -6,6 +6,9 @@ sftp-a-transfer-source-changed-type-restart-the-transfer = 传输源的类型已
 
 sftp-additional-item-count = { "\u000A" }以及另外 { $count } 项
 
+sftp-back-to-files = 返回文件列表（Esc）
+sftp-collapse-transfers = 收起传输列表
+sftp-expand-transfers = 展开传输列表
 sftp-queue = 传输中
 sftp-history = 历史
 sftp-show-upload = 在远程文件夹中显示
@@ -44,6 +47,8 @@ sftp-merge = 合并
 sftp-apply-batch = 应用于本批次同类冲突
 sftp-conflict-upload = 远程已有同名项
 sftp-conflict-download = 本机已有同名项
+sftp-conflict-incoming = 传入
+sftp-conflict-existing = 已有
 
 sftp-failed-transfer-count = { $count } 项失败
 sftp-transfer-failed = 失败
@@ -72,6 +77,7 @@ sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = 仅可�
 
 sftp-preview = 预览
 sftp-preview-truncated = 仅显示前 64 KiB。下载文件可查看完整内容。
+sftp-preview-limit = 仅前 64 KiB
 
 sftp-preview-line-count = { $count } 行 · 只读
 

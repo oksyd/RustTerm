@@ -24,6 +24,8 @@ use rustterm::session::{Session, SshOptions};
 use std::collections::HashMap;
 use std::time::Duration;
 
+mod remember;
+
 #[derive(Clone, Copy)]
 enum LaunchMode {
     Interactive(Option<Reconnect>),
@@ -411,8 +413,10 @@ impl Workspace {
                 self.add_session(profile, session, slot, window, cx);
             }
         });
-        if attempt.is_some() && self.panes.contains_key(&id) {
-            self.pane_ui.entry(id).or_default().attempt = attempt;
+        if self.panes.contains_key(&id) {
+            let ui = self.pane_ui.entry(id).or_default();
+            ui.login_saves.clear();
+            ui.attempt = attempt;
         }
     }
 
@@ -531,6 +535,24 @@ impl Workspace {
             );
             return;
         }
+        let rejected = reconnect
+            .filter(|id| {
+                self.pane_ui
+                    .get(id)
+                    .and_then(|ui| ui.attempt.as_ref())
+                    .is_some_and(|attempt| attempt.ssh_password_rejected())
+            })
+            .and_then(|id| self.pane_profiles.ssh_login(id));
+        let rejected_password = |target: &Profile| {
+            rejected.is_some_and(|(id, previous)| {
+                matches!(&target.connection, Connection::Ssh(ssh)
+                    if id == target.id
+                        && matches!(ssh.auth, AuthMethod::Password { credential: Some(_) })
+                        && ssh.auth == previous.auth
+                        && ssh.same_auth_identity(previous))
+            })
+        };
+        let mut reenter_tunnel = false;
         let tunnel = match profile.connection.ssh_profile() {
             Some(id) => {
                 let Some(ssh) = self
@@ -550,32 +572,45 @@ impl Workspace {
                     cx.notify();
                     return;
                 };
+                reenter_tunnel = rejected_password(&ssh);
                 Some(Box::new(TunnelAuth {
                     profile: ssh,
-                    secret: cx.new(|cx| TextInput::new("", true, cx)),
+                    secret: cx.new(|cx| {
+                        secret_field(
+                            reenter_tunnel.then_some(i18n_key::CONNECTIONS_SSH_PASSWORD_REJECTED),
+                            cx,
+                        )
+                    }),
                     remember: false,
                 }))
             }
             None => None,
         };
-        let reenter_password = matches!(
+        let rejection = matches!(
             (&profile.connection, reconnect.and_then(|id| self.panes.get(&id))),
             (Connection::Rdp(target), Some(crate::app::pane::Pane::Rdp(view)))
                 if view.read(cx).prompts_for_password(target)
-        );
-        let field = cx.new(|cx| target_secret_field(reenter_password, cx));
+        )
+        .then_some(i18n_key::RDP_CREDENTIALS_REJECTED)
+        .or_else(|| {
+            rejected_password(&profile).then_some(i18n_key::CONNECTIONS_SSH_PASSWORD_REJECTED)
+        });
+        let field = cx.new(|cx| secret_field(rejection, cx));
         let mut references = vec![(
-            profile_reference(&profile).filter(|_| !reenter_password),
+            profile_reference(&profile).filter(|_| rejection.is_none()),
             field.clone(),
         )];
-        if let Some(tunnel) = &tunnel {
+        if let Some(tunnel) = &tunnel
+            && !reenter_tunnel
+        {
             references.push((profile_reference(&tunnel.profile), tunnel.secret.clone()));
         }
         self.remember_popup_focus(window, cx);
         let secondary_secret = (matches!(&profile.connection, Connection::Redis(config) if config.topology == rustterm::config::RedisTopology::Sentinel)
             || profile.connection.rdp_gateway_account().is_some_and(|a|a.credential.is_none()))
             .then(|| cx.new(|cx| TextInput::new("", true, cx)));
-        let auto_connect = !reenter_password
+        let auto_connect = rejection.is_none()
+            && !reenter_tunnel
             && can_connect_with_saved_credentials(
                 &profile,
                 tunnel.as_ref().map(|tunnel| &tunnel.profile),
@@ -805,18 +840,18 @@ impl Workspace {
         let profile = *profile;
         let reconnect = retry.map(Reconnect::pane);
         let value = take_secret(secret, cx);
+        let mut requests = Vec::new();
         if remember && self.can_save_connection_credential(&profile) && !value.expose().is_empty() {
-            self.remember_credential(&profile, Secret::new(value.expose().to_owned()), cx);
+            requests.push((profile.clone(), Secret::new(value.expose().to_owned())));
         }
         let slot = self.reserve_pane(reconnect, split);
         let tunnel = tunnel.map(|tunnel| {
             let secret = take_secret(tunnel.secret, cx);
             if tunnel.remember && !secret.expose().is_empty() {
-                self.remember_credential(
-                    &tunnel.profile,
+                requests.push((
+                    tunnel.profile.clone(),
                     Secret::new(secret.expose().to_owned()),
-                    cx,
-                );
+                ));
             }
             (tunnel.profile, secret)
         });
@@ -835,6 +870,9 @@ impl Workspace {
             window,
             cx,
         );
+        for (owner, value) in requests {
+            self.remember_after_login(slot.id, owner, value, cx);
+        }
         self.restore_focus(window, cx);
     }
 
@@ -910,6 +948,7 @@ impl Workspace {
                 i18n_key::WORKSPACE_THE_CREDENTIAL_SERVICE_IS_BUSY_CREDENTIALS_WILL_BE_USED_FOR
                     .into(),
             );
+            cx.notify();
         }
     }
 
@@ -965,10 +1004,10 @@ impl Workspace {
     }
 }
 
-fn target_secret_field(rdp_login_rejected: bool, cx: &mut Context<TextInput>) -> TextInput {
+fn secret_field(rejection: Option<&'static str>, cx: &mut Context<TextInput>) -> TextInput {
     let mut field = TextInput::new("", true, cx);
-    if rdp_login_rejected {
-        field.set_validation_error(i18n_key::RDP_CREDENTIALS_REJECTED.into(), cx);
+    if let Some(message) = rejection {
+        field.set_validation_error(message.into(), cx);
     }
     field
 }
@@ -1003,7 +1042,12 @@ fn attach_credential(
     original: &Connection,
     reference: CredentialRef,
 ) -> bool {
-    let compatible = match (&profile.connection, original) {
+    same_credential_owner(&profile.connection, original)
+        && profile.connection.set_credential(Some(reference))
+}
+
+fn same_credential_owner(current: &Connection, original: &Connection) -> bool {
+    match (current, original) {
         (Connection::Ssh(current), Connection::Ssh(before)) => current.same_auth_identity(before),
         (Connection::Rdp(current), Connection::Rdp(before)) => current.same_auth_identity(before),
         (Connection::Mysql(current), Connection::Mysql(before))
@@ -1016,36 +1060,10 @@ fn attach_credential(
             current.same_auth_identity(before)
         }
         (Connection::Redis(current), Connection::Redis(before)) => {
-            current.host == before.host
-                && current.port == before.port
-                && current.username == before.username
-                && current.tls == before.tls
-                && current.ssh_profile == before.ssh_profile
+            current.same_auth_identity(before)
         }
         _ => false,
-    };
-    if !compatible {
-        return false;
     }
-    match &mut profile.connection {
-        Connection::Ssh(config) => match &mut config.auth {
-            AuthMethod::Password { credential } => *credential = Some(reference),
-            AuthMethod::PrivateKey { passphrase, .. }
-            | AuthMethod::ManagedKey { passphrase, .. } => *passphrase = Some(reference),
-            AuthMethod::Agent { .. }
-            | AuthMethod::KeyboardInteractive
-            | AuthMethod::UnboundPrivateKey => return false,
-        },
-        Connection::Redis(config) => config.credential = Some(reference),
-        Connection::Pve(config) => config.credential = Some(reference),
-        Connection::Elasticsearch(config) => config.credential = Some(reference),
-        Connection::Mysql(config)
-        | Connection::Postgres(config)
-        | Connection::ClickHouse(config) => config.credential = Some(reference),
-        Connection::Rdp(config) => config.credential = Some(reference),
-        Connection::Local(_) | Connection::Telnet(_) | Connection::Sqlite(_) => return false,
-    }
-    true
 }
 
 fn trust_server_certificate(original: &Profile, current: &mut Profile, fingerprint: &str) -> bool {
@@ -1601,7 +1619,8 @@ mod tests {
     fn rejected_rdp_credentials_explain_reentry_until_the_password_is_edited(
         app: &mut gpui::TestAppContext,
     ) {
-        let (field, cx) = app.add_window_view(|_, cx| target_secret_field(true, cx));
+        let (field, cx) =
+            app.add_window_view(|_, cx| secret_field(Some(i18n_key::RDP_CREDENTIALS_REJECTED), cx));
         cx.update(|window, cx| {
             window.activate_window();
             field.read(cx).focus(window);

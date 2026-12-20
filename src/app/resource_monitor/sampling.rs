@@ -6,22 +6,9 @@ const VISIBILITY_INTERVAL: Duration = Duration::from_millis(500);
 const DISK_INTERVAL: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
-enum Sample {
-    Host(ResourceSnapshot),
-    Container(Stats),
-}
-
-#[derive(Debug, thiserror::Error)]
-enum SampleError {
-    #[error(transparent)]
-    Host(ResourceError),
-    #[error(transparent)]
-    Container(rustterm::docker::Error),
-}
-
 impl ResourceMonitor {
     pub(super) fn start_sampling(&mut self, cx: &mut Context<Self>) {
-        let source = self.source.clone();
+        let client = self.client.clone();
         let interests = self.interests.clone();
         let window = self.window_state.clone();
         let mut visibility = window.visibility.subscribe();
@@ -32,7 +19,7 @@ impl ResourceMonitor {
             let mut last_disk = None::<Instant>;
             let mut failed = false;
             loop {
-                if !source.connected() {
+                if !client.is_connected() {
                     let _ = this.update(cx, |this, cx| {
                         this.set_state(ResourceState::Disconnected, cx);
                     });
@@ -47,18 +34,11 @@ impl ResourceMonitor {
                         }).is_err() {
                             break;
                         }
-                        tokio::select! {
-                            _ = source.release_idle() => {},
-                            _ = interests.changed(&mut visibility) => {},
-                            _ = Timer::after(VISIBILITY_INTERVAL) => {},
-                        }
                     }
                     // Minimized windows and unused monitors sleep until an event.
-                    if !visible() {
-                        tokio::select! {
-                            _ = interests.changed(&mut visibility) => {},
-                            _ = Timer::after(VISIBILITY_INTERVAL), if interests.demand() > 0 && window.visibility.is_visible() => {},
-                        }
+                    tokio::select! {
+                        _ = interests.changed(&mut visibility) => {},
+                        _ = Timer::after(VISIBILITY_INTERVAL), if interests.demand() > 0 && window.visibility.is_visible() => {},
                     }
                     continue;
                 }
@@ -73,22 +53,14 @@ impl ResourceMonitor {
                         break;
                     }
                 }
-                let include_disks = matches!(source, Source::Host(_))
-                    && interests.demand() > 1
+                let include_disks = interests.demand() > 1
                     && last_disk.is_none_or(|at| at.elapsed() >= DISK_INTERVAL);
                 let interval = if failed { RETRY_INTERVAL } else { SAMPLE_INTERVAL };
                 if last_attempt.is_none_or(|at| at.elapsed() >= interval)
                     || (include_disks && !failed && last_disk.is_none())
                 {
                     last_attempt = Some(Instant::now());
-                    let sample = async {
-                        match &source {
-                            Source::Host(client) => client.sample(include_disks).await
-                                .map(Sample::Host).map_err(SampleError::Host),
-                            Source::Container(client, id) => client.stats(id).await
-                                .map(Sample::Container).map_err(SampleError::Container),
-                        }
-                    };
+                    let sample = client.sample(include_disks);
                     futures_util::pin_mut!(sample);
                     let result = loop {
                         tokio::select! {
@@ -106,7 +78,7 @@ impl ResourceMonitor {
                     };
                     // Dropping an unfinished sample closes its SSH channel only.
                     let Some(result) = result else { continue; };
-                    if matches!(result, Err(SampleError::Host(ResourceError::Unsupported))) {
+                    if matches!(result, Err(ResourceError::Unsupported)) {
                         let _ = this.update(cx, |this, cx| this.set_state(ResourceState::Unsupported, cx));
                         break;
                     }
@@ -117,12 +89,11 @@ impl ResourceMonitor {
                     }
                     if this.update(cx, |this, cx| {
                         match result {
-                            Ok(Sample::Host(snapshot)) => this.accept_host(snapshot, cx),
-                            Ok(Sample::Container(stats)) => this.accept_container(stats, Instant::now(), cx),
+                            Ok(snapshot) => this.accept(snapshot, cx),
                             Err(error) => {
                                 this.reset_rates();
                                 this.error = Some(error.to_string());
-                                this.set_state(if source.connected() { ResourceState::Failed } else { ResourceState::Disconnected }, cx);
+                                this.set_state(if client.is_connected() { ResourceState::Failed } else { ResourceState::Disconnected }, cx);
                                 cx.notify();
                             },
                         }

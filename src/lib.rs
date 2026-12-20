@@ -21,7 +21,6 @@ pub mod connection_probe;
 pub mod connection_progress;
 mod connection_route;
 pub mod database;
-pub mod docker;
 pub mod elasticsearch;
 mod http_transport;
 pub mod i18n;

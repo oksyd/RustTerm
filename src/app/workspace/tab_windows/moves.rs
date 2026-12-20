@@ -45,7 +45,7 @@ pub(in crate::app::workspace) enum Destination {
 
 pub(super) struct MovePlan {
     pub(super) incoming: Tab,
-    remainder: Option<PaneNode>,
+    remainder: Option<Tab>,
     pub(super) split: Option<Split>,
 }
 
@@ -96,7 +96,7 @@ impl Workspace {
                 if !tab.layout.is_split() || !tab.layout.contains(pane) {
                     return None;
                 }
-                let remaining = tab.layout.clone().remove(pane)?;
+                let remaining = tab.clone().remove_pane(pane)?;
                 (
                     Tab::single(
                         self.next_id,
@@ -132,7 +132,7 @@ impl Workspace {
                     return None;
                 }
                 let base = if target.id == tab.id {
-                    plan.remainder.as_ref()?
+                    &plan.remainder.as_ref()?.layout
                 } else {
                     &target.layout
                 };
@@ -205,11 +205,10 @@ impl Workspace {
 }
 
 impl MovePlan {
-    pub(super) fn remove_source(&self, tabs: &mut Vec<Tab>, active: &mut usize, source: usize) {
-        if let Some(layout) = &self.remainder {
+    pub(super) fn remove_source(&mut self, tabs: &mut Vec<Tab>, active: &mut usize, source: usize) {
+        if let Some(remaining) = self.remainder.take() {
             if let Some(tab) = tabs.iter_mut().find(|t| t.id == source) {
-                tab.layout = layout.clone();
-                tab.reconcile_after_removal();
+                *tab = remaining;
             }
         } else {
             take_tab(tabs, active, source);
@@ -331,7 +330,11 @@ mod tests {
             assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, b, a]);
             ws.move_content(single, None, Destination::Strip(None), window, cx);
             assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, b]);
-            assert!(ws.primary.tabs[0].layout.contains(ws.primary.focused()));
+            assert_eq!(
+                ws.primary.focused(),
+                b,
+                "the sibling takes over the vacated pane"
+            );
             let host = ws.tab_host_for_pane(a).unwrap();
             assert_eq!(
                 ws.detached[&host].selected().map(|tab| tab.focused),

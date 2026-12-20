@@ -174,11 +174,19 @@ impl TextInput {
         self.move_cursor(grapheme_boundary(&self.content, end), true, cx);
     }
 
+    // A read-only preview can be scrolled independently of its selection.
+    // Explicit caret movement still schedules a reveal through move_cursor.
+    fn reveal_edit_cursor(&mut self) {
+        if !self.read_only || !self.multiline {
+            self.reveal_cursor = true;
+        }
+    }
+
     pub fn set_multiline_height(&mut self, height: f32, cx: &mut Context<Self>) {
         let height = height.clamp(80., 2000.);
         if (self.multiline_height - height).abs() > 0.5 {
             self.multiline_height = height;
-            self.reveal_cursor = true;
+            self.reveal_edit_cursor();
             cx.notify();
         }
     }
@@ -287,6 +295,16 @@ impl TextInput {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.set_value("", cx);
+    }
+
+    /// Start a plain-text preview at its first line, with an empty selection.
+    pub(super) fn read_only_preview(text: &str, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new("", false, cx);
+        input.set_literal(true, cx);
+        input.set_value(text, cx);
+        input.select_prefix(0, cx);
+        input.set_read_only(true, cx);
+        input
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -420,7 +438,7 @@ impl TextInput {
             self.cursor = cursor;
         }
         self.marked = None;
-        self.reveal_cursor = true;
+        self.reveal_edit_cursor();
         if let Some(editor) = &mut self.sql {
             editor.refresh(&self.content);
         }
@@ -1065,7 +1083,7 @@ impl Render for TextInput {
             self.scroll_on_focus = self.focus.is_focused(window);
             self.focus_subscription = Some(cx.on_focus(&self.focus, window, |this, _, cx| {
                 this.scroll_on_focus = true;
-                this.reveal_cursor = true;
+                this.reveal_edit_cursor();
                 cx.notify();
             }));
             self.activation_subscription =
@@ -1130,7 +1148,7 @@ impl Render for TextInput {
             }))
             .when(self.borderless, |d| d.border_0().rounded_none())
             .bg(rgb(crate::app::ui::colors().input))
-            .when(self.read_only, |d| d.opacity(0.65))
+            .when(self.read_only && !self.multiline, |d| d.opacity(0.65))
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
             .tab_index(0)
@@ -1575,6 +1593,50 @@ fn to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn preview_keeps_the_reading_position_until_the_user_moves_the_cursor(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (input, cx) = app.add_window_view(|_, cx| {
+            let mut input = TextInput::new("", false, cx);
+            input.set_literal(true, cx);
+            input.set_value("example line\n".repeat(100), cx);
+            input.select_prefix(7, cx);
+            input.set_read_only(true, cx);
+            input.set_multiline_height(190., cx);
+            input
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            input.read(cx).focus(window);
+        });
+        cx.run_until_parked();
+        let position = input.read_with(cx, |input, _| input.bounds.unwrap().center());
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-350.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let offset = input.read_with(cx, |input, _| input.scroll_y);
+        assert!(offset > px(0.));
+        input.update_in(cx, |input, _, cx| input.set_multiline_height(110., cx));
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| assert_eq!(input.scroll_y, offset, "resize"));
+        cx.update(|window, _| window.blur());
+        cx.run_until_parked();
+        cx.update(|window, cx| input.read(cx).focus(window));
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.scroll_y, offset, "refocus");
+            assert_eq!(input.selected_text(), Some("example"));
+        });
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| assert_eq!(input.scroll_y, px(0.)));
+    }
+
     #[test]
     fn wheel_axes_stay_independent_and_stop_at_content_edges() {
         assert_eq!(scrolled_offset(px(25.), px(0.), px(10.)), px(25.));

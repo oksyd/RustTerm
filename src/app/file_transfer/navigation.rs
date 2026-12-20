@@ -362,8 +362,8 @@ impl FileTransferView {
     }
 
     fn replace_listing(&mut self, directory: String, mut entries: Vec<SftpEntry>) {
-        if self.sort != listing::FileSort::default() {
-            self.sort.apply(&mut entries);
+        if self.sort != ui::file_sort::FileSort::default() {
+            listing::sort_entries(&mut entries, self.sort);
         }
         let offset = self.scroll.0.borrow().base_handle.offset();
         if directory == self.directory {
@@ -605,25 +605,26 @@ impl DirectoryHistory {
         (cursor, visit.map_or(0., |v| v.scroll.restore(entries)))
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn finish_listing(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestContext) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if !files.read_with(cx, |files, _| files.loading || files.mutating) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "SFTP file operation timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "linux")]
-    fn finish_listing(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestContext) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            cx.run_until_parked();
-            if !files.read_with(cx, |files, _| files.loading || files.mutating) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "SFTP file operation timed out"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -790,6 +791,14 @@ mod tests {
             }
             assert!(cx.debug_bounds("sftp-conflict-keep").is_some());
             assert!(cx.debug_bounds("sftp-conflict-overwrite").is_some());
+            let incoming = cx
+                .debug_bounds("sftp-conflict-incoming")
+                .expect("incoming path and metadata");
+            let existing = cx
+                .debug_bounds("sftp-conflict-existing")
+                .expect("existing path and metadata");
+            assert!(incoming.bottom() <= existing.top());
+            assert!(existing.bottom() <= cx.debug_bounds("sftp-conflict-keep").unwrap().top());
             if iteration == 0 {
                 let apply = cx.debug_bounds("sftp-conflict-apply").unwrap();
                 cx.simulate_click(apply.center(), Default::default());

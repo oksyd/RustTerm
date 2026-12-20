@@ -1,5 +1,6 @@
 use crate::i18n::messages as i18n_key;
 
+use super::conflicts::{Collision, ConflictItem};
 use super::{
     CHUNK, CLEANUP_TIMEOUT, ClientInner, Connection, MAX_ENTRIES, MAX_LIST_BYTES, REQUEST_TIMEOUT,
     SftpConflictKind, SftpConflictPolicy, SftpDecision, SftpError, SftpTransferOutcome,
@@ -48,6 +49,53 @@ struct Job {
     directory: bool,
     replace: bool,
     size: u64,
+}
+
+impl Collision {
+    fn inspect(
+        local: &Path,
+        local_attrs: &std::fs::Metadata,
+        remote: &str,
+        remote_attrs: &FileAttributes,
+        upload: bool,
+    ) -> Self {
+        let remote_type = remote_attrs.file_type();
+        let local = ConflictItem {
+            path: local.to_string_lossy().as_ref().into(),
+            size: local_attrs.is_file().then_some(local_attrs.len()),
+            modified: local_attrs
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs()),
+        };
+        let remote = ConflictItem {
+            path: remote.into(),
+            size: remote_attrs.size.filter(|_| remote_type.is_file()),
+            modified: remote_attrs.mtime.map(u64::from),
+        };
+        if upload {
+            Self {
+                kind: SftpConflictKind::classify(
+                    local_attrs.is_dir(),
+                    remote_type.is_dir(),
+                    remote_type.is_file(),
+                ),
+                incoming: local,
+                existing: remote,
+            }
+        } else {
+            Self {
+                kind: SftpConflictKind::classify(
+                    remote_type.is_dir(),
+                    local_attrs.is_dir(),
+                    local_attrs.is_file(),
+                ),
+                incoming: remote,
+                existing: local,
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -386,16 +434,11 @@ impl TransferPlan {
                 self.inspect(raw, local, remote),
             )
             .await?;
-            if let Some(kind) = collision {
-                let target = if self.upload {
-                    std::borrow::Cow::Borrowed(job.remote.as_str())
-                } else {
-                    job.local.to_string_lossy()
-                };
+            if let Some(collision) = collision {
                 // The scan has one I/O deadline. Time waiting for this user or
                 // an earlier question in the same batch is not server latency.
                 let waiting = tokio::time::Instant::now();
-                let choice = self.policy.resolve(kind, &target, state).await?;
+                let choice = self.policy.resolve(collision, state).await?;
                 deadline += waiting.elapsed();
                 match choice {
                     SftpDecision::Skip => {
@@ -448,25 +491,26 @@ impl TransferPlan {
         raw: &RawSftpSession,
         local: PathBuf,
         remote: String,
-    ) -> Result<(Job, Option<SftpConflictKind>), SftpError> {
+    ) -> Result<(Job, Option<Collision>), SftpError> {
         let (directory, size, collision) = if self.upload {
             let source = tokio::fs::symlink_metadata(&local).await?;
             if !source.is_dir() && !source.is_file() {
                 return Err(failure(i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES));
             }
-            let collision = remote_metadata(raw, &remote).await?.map(|attrs| {
-                let kind = attrs.file_type();
-                SftpConflictKind::classify(source.is_dir(), kind.is_dir(), kind.is_file())
-            });
+            let collision = remote_metadata(raw, &remote)
+                .await?
+                .map(|attrs| Collision::inspect(&local, &source, &remote, &attrs, self.upload));
             (source.is_dir(), source.len(), collision)
         } else {
             let source = raw.lstat(remote.clone()).await?.attrs;
             regular_or_directory(&source)?;
             let collision = match tokio::fs::symlink_metadata(&local).await {
-                Ok(attrs) => Some(SftpConflictKind::classify(
-                    source.is_dir(),
-                    attrs.is_dir(),
-                    attrs.is_file(),
+                Ok(attrs) => Some(Collision::inspect(
+                    &local,
+                    &attrs,
+                    &remote,
+                    &source,
+                    self.upload,
                 )),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),

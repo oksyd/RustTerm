@@ -17,6 +17,8 @@ use rustterm::session::{Session, SessionState};
 pub(super) enum PaneMenuAction {
     Pane(PaneCommand),
     Disconnect,
+    Reconnect,
+    ReturnToLive,
     PreviousRun,
     FinalScreen,
     Details,
@@ -28,10 +30,10 @@ pub(super) enum PaneMenuAction {
     ShowLastDownload,
 }
 
-struct PaneMenuItem {
+pub(in crate::app) struct PaneMenuItem {
     action: PaneMenuAction,
-    label: &'static str,
-    shortcut: &'static str,
+    pub(in crate::app) label: &'static str,
+    pub(in crate::app) shortcut: &'static str,
     icon: Icon,
 }
 
@@ -156,6 +158,41 @@ impl TerminalView {
         cx.notify();
     }
 
+    pub(in crate::app) fn connection_menu_item(&self) -> PaneMenuItem {
+        if !self.is_running() {
+            return PaneMenuItem {
+                action: PaneMenuAction::Reconnect,
+                label: i18n_key::COMMON_RECONNECT,
+                shortcut: rustterm::config::ShortcutChord::fixed_label(
+                    i18n_key::TERMINAL_RECONNECT_ENDED_SESSION,
+                ),
+                icon: Icon::Refresh,
+            };
+        }
+        if self.viewing_archive() {
+            return PaneMenuItem {
+                action: PaneMenuAction::ReturnToLive,
+                label: i18n_key::TERMINAL_RETURN_TO_LIVE_CONNECTION,
+                shortcut: "",
+                icon: Icon::ChevronRight,
+            };
+        }
+        PaneMenuItem {
+            action: PaneMenuAction::Disconnect,
+            label: i18n_key::COMMON_DISCONNECT,
+            shortcut: "",
+            icon: Icon::Disconnect,
+        }
+    }
+
+    pub(in crate::app) fn run_connection_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu_action(self.connection_menu_item().action, window, cx);
+    }
+
     fn menu_items(&self) -> Vec<PaneMenuItem> {
         use PaneMenuAction::*;
         let mut items = vec![
@@ -253,24 +290,7 @@ impl TerminalView {
             shortcut: "",
             icon: Icon::More,
         });
-        items.push(PaneMenuItem {
-            action: Disconnect,
-            label: if self.is_running() {
-                i18n_key::COMMON_DISCONNECT
-            } else {
-                i18n_key::COMMON_RECONNECT
-            },
-            shortcut: if self.is_running() {
-                ""
-            } else {
-                "Ctrl+Shift+R"
-            },
-            icon: if self.is_running() {
-                Icon::Disconnect
-            } else {
-                Icon::Refresh
-            },
-        });
+        items.push(self.connection_menu_item());
         items.push(PaneMenuItem {
             action: Pane(PaneCommand::Close),
             label: i18n_key::TERMINAL_CLOSE_PANE,
@@ -301,6 +321,9 @@ impl TerminalView {
     fn menu_action_enabled(&self, action: PaneMenuAction) -> bool {
         match action {
             PaneMenuAction::Pane(command) => self.layout_actions.disabled_reason(command).is_none(),
+            PaneMenuAction::ReturnToLive => self.viewing_archive() && self.visible,
+            PaneMenuAction::Disconnect => self.is_running() && !self.viewing_archive(),
+            PaneMenuAction::Reconnect => !self.is_running(),
             PaneMenuAction::PreviousFailedCommand => {
                 !self.show_final_alternate
                     && self
@@ -329,7 +352,9 @@ impl TerminalView {
         cx.emit(PaneEvent::Focused(self.index));
         match action {
             PaneMenuAction::Pane(command) => cx.emit(command.event(self.index)),
-            PaneMenuAction::Disconnect => self.disconnect_or_reconnect(cx),
+            PaneMenuAction::Disconnect => cx.emit(PaneEvent::DisconnectTerminal(self.index)),
+            PaneMenuAction::Reconnect => cx.emit(PaneEvent::Reconnect(self.index)),
+            PaneMenuAction::ReturnToLive => self.choose_run(self.runs.len() - 1, window, cx),
             PaneMenuAction::PreviousRun => self.choose_run(
                 if self.viewed_run == 0 {
                     self.runs.len() - 1
@@ -568,7 +593,7 @@ impl TerminalView {
                     })),
                 )
             })
-            .when(self.viewed_run + 1 < self.runs.len(), |d| {
+            .when(self.viewing_archive(), |d| {
                 d.child(
                     ui::icon_button_with_reason(
                         ("live", index),
@@ -586,20 +611,14 @@ impl TerminalView {
                             .child(tr(i18n_key::TERMINAL_LIVE))
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.visible && !this.chrome_blocked(cx) {
-                            this.focus.focus(window);
-                            this.choose_run(this.runs.len() - 1, window, cx);
-                        }
+                        this.menu_action(PaneMenuAction::ReturnToLive, window, cx);
                     })),
                 )
             })
-            .when(self.kind != TerminalKind::Container, |d| {
-                d.child(self.tool_button(SessionTool::Commands, cx))
+            .child(self.tool_button(SessionTool::Commands, cx))
+            .when(self.is_ssh(), |d| {
+                d.child(self.tool_button(SessionTool::Resources, cx))
             })
-            .when(
-                matches!(self.kind, TerminalKind::Ssh | TerminalKind::Container),
-                |d| d.child(self.tool_button(SessionTool::Resources, cx)),
-            )
             .child(
                 ui::icon_button_enabled(
                     ("search-open", index),
@@ -627,7 +646,7 @@ impl TerminalView {
                     ("more", index),
                     Icon::More,
                     if interactive {
-                        i18n_key::TERMINAL_PANE_ACTIONS_SHIFT_F10
+                        i18n_key::WORKSPACE_PANE_ACTIONS
                     } else {
                         i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST
                     },
@@ -654,7 +673,7 @@ impl TerminalView {
         if tool == SessionTool::Commands {
             return None;
         }
-        if self.viewed_run + 1 < self.runs.len() {
+        if self.viewing_archive() {
             return Some(i18n_key::COMMON_RETURN_TO_THE_LIVE_CONNECTION_TO_USE_THIS_TOOL);
         }
         match self.runs.get(self.viewed_run).map(Session::state) {
@@ -674,17 +693,14 @@ impl TerminalView {
             SessionTool::Files if self.sftp_client().is_none() => {
                 Some(i18n_key::COMMON_SFTP_IS_NOT_AVAILABLE_FOR_THIS_CONNECTION)
             }
-            SessionTool::Resources
-                if self.production_protected() && self.kind == TerminalKind::Ssh =>
-            {
+            SessionTool::Resources if self.production_protected() => {
                 Some(i18n_key::CONNECTIONS_PRODUCTION_BLOCKED)
             }
             SessionTool::Resources
-                if self.kind == TerminalKind::Ssh
-                    && self
-                        .resource_session()
-                        .and_then(Session::resources)
-                        .is_none() =>
+                if self
+                    .resource_session()
+                    .and_then(Session::resources)
+                    .is_none() =>
             {
                 Some(i18n_key::COMMON_RESOURCE_MONITORING_IS_NOT_AVAILABLE_FOR_THIS_CONNECTION)
             }
@@ -694,7 +710,6 @@ impl TerminalView {
 
     fn tool_button(&self, tool: SessionTool, cx: &Context<Self>) -> AnyElement {
         let (id, label, glyph) = match tool {
-            SessionTool::Docker => ("session-docker", i18n_key::DOCKER_TITLE, Icon::Container),
             SessionTool::Ports => ("session-ports", i18n_key::PORTS_TITLE, Icon::Link),
             SessionTool::Files => ("session-files", i18n_key::TERMINAL_FILES, Icon::Folder),
             SessionTool::Commands => (
@@ -903,6 +918,93 @@ fn ssh_recovery_visible(
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn archived_ssh_pane_returns_to_the_live_shell_before_allowing_disconnect(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::interaction::WindowState;
+        use rustterm::config::{AppPaths, Profile, Settings};
+
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
+        let (_server, config, [previous, current]) =
+            crate::app::test_ssh::sessions(directory.path());
+        let live = current.id();
+        let (pane, cx) = app.add_window_view(|window, cx| {
+            let mut pane = TerminalView::new(
+                2,
+                "Build".into(),
+                Ok(previous),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            );
+            pane.set_profile(&Profile::ssh("Build", config), cx);
+            pane
+        });
+        let mut events = cx.cx.events(&pane);
+        pane.update_in(cx, |pane, window, cx| {
+            window.activate_window();
+            pane.reconnect(current, cx);
+            pane.choose_run(1, window, cx);
+            pane.menu_action(PaneMenuAction::PreviousRun, window, cx);
+            pane.toggle_menu(window, cx);
+            let items = pane.menu_items();
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| item.label == i18n_key::COMMON_DISCONNECT)
+            );
+            let item = items
+                .iter()
+                .find(|item| item.label == i18n_key::TERMINAL_RETURN_TO_LIVE_CONNECTION)
+                .unwrap();
+            pane.menu_action(item.action, window, cx);
+            assert_eq!(pane.history_run(), Some(live));
+            assert!(pane.focus.is_focused(window));
+
+            // A delayed disconnect must not follow the user into an archive.
+            let disconnect = pane.connection_menu_item();
+            pane.menu_action(PaneMenuAction::PreviousRun, window, cx);
+            pane.menu_action(disconnect.action, window, cx);
+            assert_ne!(pane.history_run(), Some(live));
+            pane.run_connection_action(window, cx);
+            assert_eq!(pane.history_run(), Some(live));
+        });
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, PaneEvent::DisconnectTerminal(_)))
+        );
+        pane.update_in(cx, |pane, window, cx| {
+            assert_eq!(
+                pane.connection_menu_item().label,
+                i18n_key::COMMON_DISCONNECT
+            );
+            pane.run_connection_action(window, cx);
+        });
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, PaneEvent::DisconnectTerminal(2)))
+        );
+        pane.update_in(cx, |pane, _, cx| pane.close(cx));
+    }
+
+    #[test]
+    fn shift_f10_is_listed_for_the_terminal_context_menu_only() {
+        use rustterm::config::ShortcutChord;
+        assert_eq!(
+            ShortcutChord::fixed_label(i18n_key::TERMINAL_CONTEXT_MENU),
+            "Shift+F10"
+        );
+        assert_eq!(
+            ShortcutChord::fixed_label(i18n_key::WORKSPACE_PANE_ACTIONS),
+            ""
+        );
+    }
+
     #[test]
     fn changed_host_has_a_review_action_even_on_the_first_connection_attempt() {
         let mut state = SessionState::WaitingHostKey {

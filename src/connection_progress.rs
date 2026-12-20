@@ -32,6 +32,8 @@ pub struct Path {
     pub current: Option<Step>,
     pub ready: bool,
     pub ssh_outage: Option<SshOutage>,
+    /// Only a negative SSH password reply, never an I/O or MFA failure.
+    pub ssh_password_rejected: bool,
 }
 
 /// Like a tracing span, the reporter is scoped to a single future. Propagate
@@ -108,6 +110,14 @@ impl Progress {
         });
     }
 
+    pub(crate) fn ssh_password_rejected() {
+        Self::update(|path| {
+            if path.current == Some(Step::SshAuthentication) {
+                path.ssh_password_rejected = true;
+            }
+        });
+    }
+
     pub(crate) fn tunnel_lost(&self) {
         if let Some(send) = &self.0 {
             send.send_if_modified(|path| {
@@ -151,6 +161,7 @@ impl Step {
                 path.completed.truncate(restart);
             }
             path.ssh_outage = None;
+            path.ssh_password_rejected = false;
             path.current = Some(self);
         });
     }
