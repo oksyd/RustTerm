@@ -1,3 +1,8 @@
+## [0.1.49] - 2026-12-21
+
+### 🚀 Features
+
+- Improve SSH and RDP session controls and streamline SFTP transfers
 ## [0.1.48] - 2026-12-20
 
 ### ⚡ Performance
@@ -7,6 +12,7 @@
 ### ⚙️ Miscellaneous Tasks
 
 - *(docs)* Update
+- Release rustterm version 0.1.48
 ## [0.1.47] - 2026-12-18
 
 ### ⚙️ Miscellaneous Tasks
