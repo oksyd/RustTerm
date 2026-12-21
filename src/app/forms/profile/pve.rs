@@ -91,7 +91,7 @@ impl ProfileForm {
                 &get(key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS),
             )?,
             ssh_profile: self.ssh_profile,
-            vpn: self.vpn_config(profiles, cx),
+            vpn: self.vpn_config(profiles, cx)?,
             ..PveConfig::default()
         };
         if let Some(previous) = profiles.iter().find(|p| p.id == self.id)

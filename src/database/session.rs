@@ -49,20 +49,20 @@ impl Connection {
     pub(super) async fn open(
         config: DatabaseConfig,
         secret: Secret,
-        tunnel: Option<crate::session::TunnelConnector>,
+        route: crate::connection_route::NetworkRoute,
         stop: CancellationToken,
     ) -> Result<Self> {
         match config {
             DatabaseConfig::ClickHouse(config) => {
-                clickhouse::Connection::open(config, secret, tunnel, stop)
+                clickhouse::Connection::open(config, secret, route, stop)
                     .await
                     .map(Self::ClickHouse)
             }
-            DatabaseConfig::Mysql(config) => mysql::Connection::open(config, secret, tunnel, stop)
+            DatabaseConfig::Mysql(config) => mysql::Connection::open(config, secret, route, stop)
                 .await
                 .map(Self::Mysql),
             DatabaseConfig::Postgres(config) => {
-                postgres::Connection::open(config, secret, tunnel, stop)
+                postgres::Connection::open(config, secret, route, stop)
                     .await
                     .map(Self::Postgres)
             }

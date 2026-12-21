@@ -2,6 +2,7 @@ use super::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::mpsc,
 };
 
 const INFO: &str = r#"{"cluster_name":"fixture","version":{"number":"8.19.0"}}"#;
@@ -531,7 +532,7 @@ async fn rejected_credentials_malformed_json_and_large_responses_fail_cleanly() 
                 Err(error) => error,
             };
         assert!(matches!(
-            (expected, error),
+            (expected, &error),
             ("auth", ElasticsearchError::Unauthorized)
                 | ("json", ElasticsearchError::Protocol)
                 | ("size", ElasticsearchError::TooLarge)

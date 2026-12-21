@@ -42,7 +42,7 @@ impl Profile {
             .chain(
                 self.connection
                     .vpn_gateway()
-                    .and_then(|gateway| gateway.credential),
+                    .and_then(|gateway| gateway.credential()),
             )
             .chain(
                 self.connection
@@ -171,7 +171,10 @@ impl Connection {
             (Self::Local(a), Self::Local(b)) => a == b,
             (Self::Ssh(a), Self::Ssh(b)) => a.same_auth_identity(b),
             (Self::Telnet(a), Self::Telnet(b)) => {
-                a.host == b.host && a.port == b.port && a.ssh_profile == b.ssh_profile
+                a.host == b.host
+                    && a.port == b.port
+                    && a.ssh_profile == b.ssh_profile
+                    && super::VpnGateway::same_route(a.vpn.as_ref(), b.vpn.as_ref())
             }
             (Self::Rdp(a), Self::Rdp(b)) => a.same_auth_identity(b) && a.remote_app == b.remote_app,
             (Self::Mysql(a), Self::Mysql(b))
@@ -260,21 +263,29 @@ impl Connection {
             _ => None,
         }
     }
-    pub fn vpn_gateway(&self) -> Option<&super::CstpGateway> {
+    pub fn vpn_gateway(&self) -> Option<&super::VpnGateway> {
         match self {
             Self::Ssh(c) => c.vpn.as_ref(),
             Self::Rdp(c) => c.vpn.as_ref(),
             Self::Pve(c) => c.vpn.as_ref(),
-            _ => None,
+            Self::Telnet(c) => c.vpn.as_ref(),
+            Self::Redis(c) => c.vpn.as_ref(),
+            Self::Elasticsearch(c) => c.vpn.as_ref(),
+            Self::Mysql(c) | Self::Postgres(c) | Self::ClickHouse(c) => c.vpn.as_ref(),
+            Self::Local(_) | Self::Sqlite(_) => None,
         }
     }
 
-    pub fn vpn_gateway_mut(&mut self) -> Option<&mut super::CstpGateway> {
+    pub fn vpn_gateway_mut(&mut self) -> Option<&mut super::VpnGateway> {
         match self {
             Self::Ssh(c) => c.vpn.as_mut(),
             Self::Rdp(c) => c.vpn.as_mut(),
             Self::Pve(c) => c.vpn.as_mut(),
-            _ => None,
+            Self::Telnet(c) => c.vpn.as_mut(),
+            Self::Redis(c) => c.vpn.as_mut(),
+            Self::Elasticsearch(c) => c.vpn.as_mut(),
+            Self::Mysql(c) | Self::Postgres(c) | Self::ClickHouse(c) => c.vpn.as_mut(),
+            Self::Local(_) | Self::Sqlite(_) => None,
         }
     }
 

@@ -858,6 +858,11 @@ impl Session {
         self.is_active() && self.channels.clipboard_ready()
     }
 
+    /// Take the most recent clipboard length discrepancy, even if processing failed.
+    pub fn take_clipboard_length_mismatch(&mut self) -> Option<crate::ClipboardLengthMismatch> {
+        self.channels.take_clipboard_length_mismatch()
+    }
+
     /// Whether the open clipboard channel is ready and both peers enabled file streaming.
     pub fn clipboard_file_streams_available(&self) -> bool {
         !matches!(self.state, State::Closed) && self.channels.clipboard_file_streams_available()
@@ -2708,6 +2713,66 @@ mod tests {
         ] {
             assert_eq!(result.unwrap_err(), Error::Invalid("closed session"));
         }
+    }
+
+    #[test]
+    fn remote_copy_rejects_mismatched_lengths_and_keeps_the_desktop_usable() {
+        let mut session = bulk_session(None);
+        let ready = channel_packet(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        let accepted = channel_packet(&[3, 0, 1, 0, 0, 0, 0, 0]);
+        session.process(&ready).unwrap();
+        session.process(&accepted).unwrap();
+
+        let mut list = vec![2, 0, 0, 0, 36, 0, 0, 0, 13]; // CF_UNICODETEXT.
+        list.resize(8 + 36, 0);
+        let mut bad_list = list.clone();
+        bad_list.extend_from_slice(&[0, 0]);
+        let events = session.process(&channel_packet(&bad_list)).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::ClipboardOffer, Event::ClipboardUnavailable, Event::Send(reply)]
+                if reply.ends_with(&[3, 0, 2, 0, 0, 0, 0, 0])
+        ));
+        let issue = session.take_clipboard_length_mismatch().unwrap();
+        assert_eq!(
+            (issue.message_type, issue.flags, issue.format_id),
+            (2, 0, None)
+        );
+        assert_eq!((issue.declared, issue.received), (36, 38));
+        assert!(session.take_clipboard_length_mismatch().is_none());
+
+        session.process(&channel_packet(&list)).unwrap();
+        let mut data = vec![5, 0, 1, 0, 4, 0, 0, 0, b'A', 0, 0, 0];
+        // A valid prefix followed by an undeclared second PDU is not a valid copy.
+        data.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            session.process(&channel_packet(&data)).unwrap(),
+            [Event::ClipboardUnavailable]
+        );
+        let issue = session.take_clipboard_length_mismatch().unwrap();
+        assert_eq!(
+            (issue.message_type, issue.flags, issue.format_id),
+            (5, 1, Some(13))
+        );
+        assert_eq!((issue.declared, issue.received), (4, 12));
+
+        session.process(&channel_packet(&list)).unwrap();
+        let next = channel_packet(&[5, 0, 1, 0, 4, 0, 0, 0, b'B', 0, 0, 0]);
+        assert_eq!(
+            session.process(&next).unwrap(),
+            [Event::ClipboardText("B".into())]
+        );
+        assert!(session.take_clipboard_length_mismatch().is_none());
+        let input = session.input(Input::Pointer { x: 1, y: 1 }).unwrap();
+        assert!(matches!(input.as_slice(), [Event::Send(_)]));
+
+        session.set_clipboard("local".into()).unwrap();
+        assert_eq!(
+            session.process(&accepted).unwrap(),
+            [Event::ClipboardPublished]
+        );
+        assert!(session.clipboard_ready());
+        assert!(!session.input(Input::Paste).unwrap().is_empty());
     }
 
     #[test]

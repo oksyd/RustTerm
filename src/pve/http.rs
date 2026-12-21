@@ -3,8 +3,8 @@ use super::{
     auth::{Authentication, Login},
 };
 use crate::{
-    connection_route::Prepared,
-    session::{CstpRoute, TunnelConnector, stream::NetworkStream},
+    connection_route::{NetworkRoute, OpenError, Prepared},
+    session::stream::NetworkStream,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -16,7 +16,6 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 use url::{Position, Url};
@@ -30,11 +29,6 @@ pub(super) enum ApiCall {
     SubmitTask,
 }
 
-enum Route {
-    Direct,
-    Ssh(TunnelConnector),
-    Vpn(CstpRoute),
-}
 pub(super) struct Transport {
     pub(super) endpoint: Endpoint,
     pub(super) authentication: Authentication,
@@ -42,7 +36,7 @@ pub(super) struct Transport {
 
 pub(super) struct Endpoint {
     pub(super) origin: Url,
-    route: Route,
+    route: NetworkRoute,
     tls: super::tls::ClientTls,
     timeout: Duration,
 }
@@ -59,29 +53,19 @@ impl Transport {
         config.validate()?;
         let origin = config.url()?;
         let login = Login::new(&config.auth, secret)?;
-        let prepared = Prepared::resolve(config, ssh).map_err(|_| PveError::Route)?;
+        let prepared = match probe {
+            Some(secret) => Prepared::for_probe(config, ssh, secret),
+            None => Prepared::resolve(config, ssh),
+        }
+        .map_err(|_| PveError::Route)?;
+        let stop = CancellationToken::new();
+        let guard = stop.clone().drop_guard();
         let (config, route) = prepared
-            .try_map_ssh(async |(options, trust)| {
-                let stop = CancellationToken::new();
-                let guard = stop.clone().drop_guard();
-                let tunnel = crate::session::connect_tunnel(options, trust, stop)
-                    .await
-                    .map_err(|(_, m)| PveError::Gateway(m))?;
-                guard.disarm();
-                Ok::<_, PveError>(tunnel)
-            })
-            .await?
-            .into_parts();
+            .connect_ssh(stop)
+            .await
+            .map_err(|(_, m)| PveError::Gateway(m))?;
+        guard.disarm();
         crate::connection_progress::Step::Service.begin();
-        let route = match (route.into_option(), config.vpn) {
-            (Some(tunnel), None) => Route::Ssh(tunnel),
-            (None, Some(gateway)) => Route::Vpn(match probe {
-                Some(password) => CstpRoute::for_probe(gateway, password),
-                None => gateway.into(),
-            }),
-            (None, None) => Route::Direct,
-            (Some(_), Some(_)) => return Err(PveError::Route),
-        };
         let tls = tokio::task::spawn_blocking(move || {
             super::tls::ClientTls::new(
                 config.ca_file.as_deref(),
@@ -188,18 +172,13 @@ impl Endpoint {
             .ok_or(PveError::Response)?;
         self.tls
             .connect(host, port, self.timeout, async {
-                match &self.route {
-                    Route::Direct => TcpStream::connect((host, port))
-                        .await
-                        .map(NetworkStream::Tcp)
-                        .map_err(|_| PveError::Network),
-                    Route::Ssh(t) => t
-                        .open(host.to_owned(), port)
-                        .await
-                        .map(NetworkStream::Ssh)
-                        .map_err(|(_, m)| PveError::Gateway(m)),
-                    Route::Vpn(vpn) => vpn.open(host, port).await.map_err(PveError::Gateway),
-                }
+                self.route
+                    .open(host, port)
+                    .await
+                    .map_err(|error| match error {
+                        OpenError::Direct(_) => PveError::Network,
+                        OpenError::Ssh(_, m) | OpenError::Vpn(m) => PveError::Gateway(m),
+                    })
             })
             .await
     }

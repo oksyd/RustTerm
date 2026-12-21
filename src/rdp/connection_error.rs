@@ -7,6 +7,7 @@ use std::{fmt, io::ErrorKind};
 pub enum ConnectionStage {
     Resolve,
     Connect,
+    SshTunnel,
     SocketSetup,
     Negotiation,
     Tls,
@@ -21,6 +22,7 @@ impl ConnectionStage {
         match self {
             Self::Resolve => "resolve",
             Self::Connect => "tcp-connect",
+            Self::SshTunnel => "ssh-tunnel",
             Self::SocketSetup => "socket-setup",
             Self::Negotiation => "rdp-negotiation",
             Self::Tls => "tls-handshake",
@@ -37,6 +39,7 @@ impl fmt::Display for ConnectionStage {
         f.write_str(tr(match self {
             Self::Resolve => key::RDP_STAGE_RESOLVE,
             Self::Connect => key::RDP_STAGE_CONNECT,
+            Self::SshTunnel => key::RDP_STAGE_SSH_TUNNEL,
             Self::SocketSetup => key::RDP_STAGE_SOCKET_SETUP,
             Self::Negotiation => key::RDP_STAGE_NEGOTIATION,
             Self::Tls => key::RDP_STAGE_TLS,
@@ -118,6 +121,21 @@ impl RdpError {
         Self::network(stage, error.kind().into())
     }
 
+    pub(super) fn with_ssh_failure(self, failure: Option<ErrorKind>) -> Self {
+        use crate::session::FailureKind;
+        let Some(kind) = failure else { return self };
+        match self {
+            Self::Network { .. }
+            | Self::Connection
+            | Self::Timeout
+            | Self::Ssh {
+                kind: FailureKind::Network | FailureKind::Timeout,
+                ..
+            } => Self::network(ConnectionStage::SshTunnel, kind.into()),
+            other => other,
+        }
+    }
+
     pub(super) fn at_stage(self, stage: ConnectionStage) -> Self {
         match self {
             Self::Network { failure, .. } => Self::network(stage, failure),
@@ -177,6 +195,36 @@ pub(super) fn disconnect_message(code: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_loss_during_channel_open_requires_positive_transport_evidence() {
+        use crate::session::FailureKind;
+
+        let opening = RdpError::Ssh {
+            kind: FailureKind::Network,
+            message: "cancelled".into(),
+        };
+        assert_eq!(opening.clone().with_ssh_failure(None), opening);
+        assert_eq!(
+            opening.with_ssh_failure(Some(ErrorKind::TimedOut)),
+            RdpError::network(ConnectionStage::SshTunnel, ConnectionFailure::TimedOut)
+        );
+        for error in [
+            RdpError::Ssh {
+                kind: FailureKind::Authentication,
+                message: String::new(),
+            },
+            RdpError::ServerDisconnect { code: 5 },
+            RdpError::CertificateRejected,
+        ] {
+            assert_eq!(
+                error
+                    .clone()
+                    .with_ssh_failure(Some(ErrorKind::UnexpectedEof)),
+                error
+            );
+        }
+    }
 
     #[test]
     fn credssp_errors_preserve_public_status_without_exposing_sspi_descriptions() {

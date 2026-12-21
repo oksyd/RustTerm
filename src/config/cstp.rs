@@ -56,13 +56,4 @@ impl CstpGateway {
     pub fn same_identity(&self, other: &Self) -> bool {
         self.username == other.username && self.url == other.url
     }
-
-    /// Whether two routes reach the same gateway group with the same VPN account.
-    pub fn same_route(left: Option<&Self>, right: Option<&Self>) -> bool {
-        match (left, right) {
-            (Some(a), Some(b)) => a.same_identity(b),
-            (None, None) => true,
-            _ => false,
-        }
-    }
 }

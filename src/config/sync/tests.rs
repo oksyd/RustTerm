@@ -531,6 +531,50 @@ fn sync_does_not_grant_a_remote_host_access_to_another_machines_devices() {
 }
 
 #[test]
+fn redis_restores_the_wireguard_route_separately_from_its_login() {
+    use crate::config::{CredentialRef, Secret};
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let (va, vb) = (TestVault::default(), TestVault::default());
+    let login = CredentialRef::new();
+    let gateway = CredentialRef::new();
+    va.set(login, &Secret::new("redis-value".into())).unwrap();
+    va.set(gateway, &Secret::new("gateway-value".into()))
+        .unwrap();
+    let profile = Profile::redis(
+        "Cache",
+        toml::from_str(&format!(
+            "credential = '{}'\n[vpn]\nendpoint = 'vpn.test:51820'\ncredential = '{}'",
+            login.0, gateway.0
+        ))
+        .unwrap(),
+    );
+    let id = profile.id;
+    let mut config = AppConfig::default();
+    config.profiles.push(profile);
+    let portable = capture(&config, &pa);
+    let data = serde_json::to_string(&portable).unwrap();
+    assert!(data.contains("vpn.test:51820"));
+    for reference in [login, gateway] {
+        assert!(!data.contains(&reference.0.to_string()));
+    }
+    let remote = Snapshot::capture(&config, &pa, &va, true, false).unwrap();
+    let restored = remote
+        .restore(&AppConfig::default(), &pb, &vb, true, false)
+        .unwrap();
+    let profile = restored.profiles.iter().find(|p| p.id == id).unwrap();
+    for (role, expected) in [
+        (Role::Login, "redis-value"),
+        (Role::Gateway, "gateway-value"),
+    ] {
+        assert_eq!(
+            vb.get(role.reference(profile).unwrap()).unwrap().expose(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn rdp_gateway_and_desktop_restore_as_separate_secrets() {
     use crate::config::{CredentialRef, RdpConfig, RdpGatewayAccount, Secret};
     let (_a, pa) = machine();

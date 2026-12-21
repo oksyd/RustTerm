@@ -317,6 +317,20 @@ impl RdpView {
                 return;
             }
             RdpEvent::RemoteApp(event) => self.remote_app_event(event, window, cx),
+            RdpEvent::ClipboardLengthMismatch(issue) => {
+                self.window_state.record_values(
+                    "rdp-clipboard-length-mismatch",
+                    [
+                        self.index as u64,
+                        u64::from(issue.message_type),
+                        u64::from(issue.flags),
+                        u64::from(issue.declared),
+                        issue.received as u64,
+                        u64::from(issue.format_id.unwrap_or_default()),
+                    ],
+                );
+                return;
+            }
             RdpEvent::Performance(sample) => {
                 performance::record_backend(&self.window_state, self.index, &sample);
                 self.quality = Some(self.performance.quality(sample));
@@ -459,7 +473,7 @@ impl RdpView {
                 self.reconnect_ticket = None;
                 self.close_application_windows(cx);
                 self.content_publication = None;
-                self.performance.flush(&self.window_state, self.index);
+                self.flush_connection_metrics();
                 self.reconnect_policy = ReconnectPolicy::Manual;
                 self.incoming_files = None;
                 self.file_export_snapshot = None;
@@ -482,7 +496,7 @@ impl RdpView {
                 self.keyboard.clear_remote();
                 self.close_application_windows(cx);
                 self.content_publication = None;
-                self.performance.flush(&self.window_state, self.index);
+                self.flush_connection_metrics();
                 self.reconnect_policy = ReconnectPolicy::after(&error);
                 if self.reconnect_policy != ReconnectPolicy::Automatic {
                     self.reconnect_ticket = None;
@@ -1341,6 +1355,34 @@ mod tests {
         session.paint_frame(&view, cx, 1, 10);
         session.paint_frame(&view, cx, 2, 30);
         assert_eq!(fps(cx), Some(2));
+    }
+
+    #[test]
+    fn tunnel_network_loss_can_reconnect_but_login_and_trust_failures_cannot() {
+        use rustterm::rdp::{ConnectionFailure, ConnectionStage, RdpError};
+        use rustterm::session::FailureKind;
+        for failure in [
+            ConnectionFailure::Closed,
+            ConnectionFailure::Reset,
+            ConnectionFailure::TimedOut,
+        ] {
+            let error = RdpError::Network {
+                stage: ConnectionStage::SshTunnel,
+                failure,
+            };
+            assert_eq!(ReconnectPolicy::after(&error), ReconnectPolicy::Automatic);
+        }
+        for kind in [
+            FailureKind::Authentication,
+            FailureKind::HostKeyRejected,
+            FailureKind::HostKeyMismatch,
+        ] {
+            let error = RdpError::Ssh {
+                kind,
+                message: String::new(),
+            };
+            assert_eq!(ReconnectPolicy::after(&error), ReconnectPolicy::Manual);
+        }
     }
 
     #[test]

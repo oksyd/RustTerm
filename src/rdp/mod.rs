@@ -553,6 +553,7 @@ pub enum RdpEvent {
     Disconnected,
     Failed(RdpError),
     Performance(RdpPerformance),
+    ClipboardLengthMismatch(rustrdp::ClipboardLengthMismatch),
     /// A local request was rejected; the desktop connection remains usable.
     RequestRejected(RdpError),
     FileTransfer {
@@ -1376,10 +1377,7 @@ impl RdpClient {
             reconnect,
             physical_layout: physical_layout.clone(),
             local_devices: devices,
-            tunnel: config
-                .vpn
-                .clone()
-                .map(|gateway| protocol::Tunnel::Vpn(gateway.into())),
+            tunnel: None,
             pointer: pointer_tx,
             display_updates,
             directories: directories.into(),
@@ -1395,11 +1393,25 @@ impl RdpClient {
                 biased;
                 _ = stop.cancelled() => Ok(()),
                 result = async {
-                    if let crate::connection_route::Route::Ssh(ssh) = route {
-                        let tunnel = open_ssh_tunnel(ssh, &events_tx, stop.clone(), latency_tx).await?;
-                        redirection.tunnel = Some(protocol::Tunnel::Ssh(tunnel));
+                    use crate::connection_route::Route;
+                    let gateway = match route {
+                        Route::Ssh(ssh) => {
+                            // Stopping the desktop closes its SSH connection, never the reverse.
+                            let tunnel = open_ssh_tunnel(ssh, &events_tx, stop.child_token(), latency_tx).await?;
+                            redirection.tunnel = Some(protocol::Tunnel::Ssh(tunnel.clone()));
+                            Some(tunnel)
+                        }
+                        Route::Vpn(vpn) => {
+                            redirection.tunnel = Some(protocol::Tunnel::Vpn(vpn));
+                            None
+                        }
+                        Route::Direct => None,
+                    };
+                    let desktop = protocol::run(config, password, commands, &events_tx, frames_tx, presented, redirection);
+                    match gateway {
+                        Some(ssh) => run_over_ssh(ssh, desktop).await,
+                        None => desktop.await,
                     }
-                    protocol::run(config, password, commands, &events_tx, frames_tx, presented, redirection).await
                 } => result,
             };
             // Cancellation drops the socket even during TLS/NLA, writes, or a trust prompt.
@@ -1425,25 +1437,20 @@ impl RdpClient {
 pub(crate) async fn probe(
     connection: crate::connection_route::Prepared<RdpConfig, crate::session::TunnelConnector>,
     password: Secret,
-    vpn_secret: Option<Secret>,
+    gateway: Option<Secret>,
     events: &mpsc::Sender<RdpEvent>,
 ) -> Result<()> {
+    use crate::connection_route::Route;
     let (mut config, route) = connection.into_parts();
-    let mut vpn_secret = vpn_secret;
     let password = RdpSecrets {
         desktop: password,
-        gateway: if config.gateway_account.is_some() {
-            vpn_secret.take()
-        } else {
-            None
-        },
+        gateway,
     };
-    let tunnel = route.into_option().map(protocol::Tunnel::Ssh).or_else(|| {
-        config
-            .vpn
-            .clone()
-            .map(|g| protocol::Tunnel::Vpn(crate::session::CstpRoute::for_probe(g, vpn_secret)))
-    });
+    let tunnel = match route {
+        Route::Direct => None,
+        Route::Ssh(ssh) => Some(protocol::Tunnel::Ssh(ssh)),
+        Route::Vpn(vpn) => Some(protocol::Tunnel::Vpn(vpn)),
+    };
     config.validate().map_err(|_| RdpError::InvalidConfig)?;
     config.host = crate::config::known_hosts::normalize_host(&config.host)
         .map_err(|_| RdpError::InvalidConfig)?;
@@ -1472,6 +1479,20 @@ fn create_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .thread_name("rustterm-rdp")
         .enable_all()
         .build()
+}
+
+async fn run_over_ssh(
+    ssh: crate::session::TunnelConnector,
+    desktop: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    // A gateway failure also wakes the RDP reader with EOF. Preserve explicit
+    // RDP results (including logoff), but attribute transport EOF to its source.
+    let result = tokio::select! {
+        biased;
+        result = desktop => result,
+        () = ssh.closed() => Err(RdpError::network(ConnectionStage::SshTunnel, ConnectionFailure::Closed)),
+    };
+    result.map_err(|error| error.with_ssh_failure(ssh.failure()))
 }
 
 async fn open_ssh_tunnel(

@@ -31,6 +31,58 @@ fn channel_fragment(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipboard_length_diagnostic_uses_the_complete_message_and_survives_a_fatal_error() {
+    let (socket, _peer) = tokio::io::duplex(65536);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, mut received) = mpsc::channel(16);
+    let (_presenter, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames: watch::channel(None).0,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let mut worker = Worker::start(
+        ready(crate::rdp::input_worker::test_session(), socket),
+        &mut commands,
+        frontend,
+    )
+    .await
+    .unwrap();
+    worker.clipboard_packet(1, 0, &[]).await;
+    worker.clipboard_packet(3, 1, &[]).await;
+    let mut list = [0; 36];
+    list[0] = 13;
+    worker.clipboard_packet(2, 0, &list).await;
+    while received.try_recv().is_ok() {}
+
+    let first = channel_fragment(1004, 14, 1, &[5, 0, 1, 0, 4, 0, 0, 0, b'A']);
+    worker.process_packet(first, None).await.unwrap();
+    assert!(received.try_recv().is_err());
+    let last = channel_fragment(1004, 14, 2, &[0; 5]);
+    worker.process_packet(last, None).await.unwrap();
+    let Ok(RdpEvent::ClipboardLengthMismatch(issue)) = received.try_recv() else {
+        panic!("missing clipboard length diagnostic");
+    };
+    assert_eq!(
+        (issue.message_type, issue.flags, issue.format_id),
+        (5, 1, Some(13))
+    );
+    assert_eq!((issue.declared, issue.received), (4, 6));
+    assert!(worker.session.is_active());
+
+    let short = channel_fragment(1004, 8, 3, &[2, 0, 0, 0, 36, 0, 0, 0]);
+    assert!(worker.process_packet(short, None).await.is_err());
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::ClipboardLengthMismatch(issue))
+            if issue.message_type == 2 && issue.declared == 36 && issue.received == 0
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_paste_preserves_shift_for_local_and_remote_clipboards() {
     let mut session = crate::rdp::input_worker::test_session();
     for (kind, flags) in [(1u16, 0u16), (3, 1)] {

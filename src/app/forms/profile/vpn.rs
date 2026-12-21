@@ -5,9 +5,24 @@ use gpui::{AnyElement, App, Context, Entity, EventEmitter, div, prelude::*};
 
 impl EventEmitter<ProbeScope> for ProfileForm {}
 use rustterm::{
-    config::{CstpGateway, Profile, Secret},
+    config::{CstpGateway, Profile, Secret, VpnGateway},
     i18n::messages as key,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VpnKind {
+    AnyConnect,
+    WireGuard,
+}
+
+impl From<&VpnGateway> for VpnKind {
+    fn from(gateway: &VpnGateway) -> Self {
+        match gateway {
+            VpnGateway::AnyConnect(_) => Self::AnyConnect,
+            VpnGateway::WireGuard(_) => Self::WireGuard,
+        }
+    }
+}
 
 const GATEWAY_FIELDS: [&str; 2] = [
     key::CONNECTIONS_CSTP_GATEWAY_URL,
@@ -16,12 +31,16 @@ const GATEWAY_FIELDS: [&str; 2] = [
 
 impl ProfileForm {
     pub(super) fn is_vpn_field(field: &str) -> bool {
-        GATEWAY_FIELDS.contains(&field) || field == key::CONNECTIONS_CSTP_PASSWORD
+        GATEWAY_FIELDS.contains(&field)
+            || matches!(
+                field,
+                key::CONNECTIONS_CSTP_PASSWORD | key::CONNECTIONS_WG_PROFILE
+            )
     }
 
     pub(super) fn advanced_field_inputs(&self, fields: &[&str]) -> Vec<Entity<TextInput>> {
         let mut inputs = Vec::new();
-        if self.vpn_enabled {
+        if self.vpn_kind == Some(VpnKind::AnyConnect) {
             inputs.extend(self.fields.selected_inputs(&GATEWAY_FIELDS));
             inputs.push(self.vpn_password.clone());
         }
@@ -29,32 +48,45 @@ impl ProfileForm {
         inputs
     }
 
-    pub(super) fn vpn_config(&self, profiles: &[Profile], cx: &App) -> Option<CstpGateway> {
-        if !self.vpn_enabled {
-            return None;
-        }
-        let mut gateway = CstpGateway {
-            url: self.fields.get(GATEWAY_FIELDS[0], cx).trim().to_owned(),
-            username: self.fields.get(GATEWAY_FIELDS[1], cx).trim().to_owned(),
-            credential: None,
-        };
-        gateway.credential = profiles
+    pub(super) fn vpn_config(
+        &self,
+        profiles: &[Profile],
+        cx: &App,
+    ) -> anyhow::Result<Option<VpnGateway>> {
+        let saved = profiles
             .iter()
             .find(|p| p.id == self.id)
-            .and_then(|p| p.connection.vpn_gateway())
-            .filter(|g| g.same_identity(&gateway))
-            .and_then(|g| g.credential);
-        Some(gateway)
+            .and_then(|p| p.connection.vpn_gateway());
+        match self.vpn_kind {
+            None => Ok(None),
+            Some(VpnKind::AnyConnect) => {
+                let mut gateway = VpnGateway::AnyConnect(CstpGateway {
+                    url: self.fields.get(GATEWAY_FIELDS[0], cx).trim().to_owned(),
+                    username: self.fields.get(GATEWAY_FIELDS[1], cx).trim().to_owned(),
+                    credential: None,
+                });
+                let saved = saved.filter(|g| g.same_identity(&gateway));
+                gateway.set_credential(saved.and_then(VpnGateway::credential));
+                Ok(Some(gateway))
+            }
+            Some(VpnKind::WireGuard) => {
+                let gateway = self
+                    .wireguard
+                    .gateway(saved)
+                    .map_err(|message| field_error(key::CONNECTIONS_WG_PROFILE, message))?;
+                Ok(Some(VpnGateway::WireGuard(gateway)))
+            }
+        }
     }
 
-    /// A gateway result remains valid while editing only the SSH or desktop destination.
+    /// A gateway result remains valid while editing only the destination.
     pub fn test_affected_by_edit(&self, input: Option<&Entity<TextInput>>) -> bool {
         self.test.as_ref().is_some_and(|test| match test.scope {
             ProbeScope::Destination => {
                 input.is_none_or(|field| field != self.fields.field(key::COMMON_NAME))
             }
             ProbeScope::Gateway => {
-                !self.vpn_enabled
+                self.vpn_kind.is_none()
                     || input.is_some_and(|input| {
                         input == &self.vpn_password
                             || GATEWAY_FIELDS
@@ -69,8 +101,8 @@ impl ProfileForm {
         &self,
         profiles: &[Profile],
         cx: &App,
-    ) -> anyhow::Result<(CstpGateway, Option<Secret>)> {
-        let gateway = self.vpn_config(profiles, cx).ok_or_else(|| {
+    ) -> anyhow::Result<(VpnGateway, Option<Secret>)> {
+        let gateway = self.vpn_config(profiles, cx)?.ok_or_else(|| {
             field_error(
                 key::CONNECTIONS_CSTP_GATEWAY_URL,
                 key::CONNECTIONS_INVALID_VPN_GATEWAY,
@@ -86,18 +118,21 @@ impl ProfileForm {
         profiles: &[Profile],
         cx: &App,
     ) -> anyhow::Result<Option<Secret>> {
-        let Some(gateway) = self.vpn_config(profiles, cx) else {
+        let Some(gateway) = self.vpn_config(profiles, cx)? else {
             return Ok(None);
         };
         self.gateway_password(&gateway, cx)
     }
 
-    fn gateway_password(&self, gateway: &CstpGateway, cx: &App) -> anyhow::Result<Option<Secret>> {
+    fn gateway_password(&self, gateway: &VpnGateway, cx: &App) -> anyhow::Result<Option<Secret>> {
+        if matches!(gateway, VpnGateway::WireGuard(_)) {
+            return Ok(self.wireguard.secret());
+        }
         let value = self.vpn_password.read(cx).value();
         if !value.is_empty() {
             return Ok(Some(Secret::new(value.to_owned())));
         }
-        if self.vpn_password_cleared || gateway.credential.is_none() {
+        if self.vpn_password_cleared || gateway.credential().is_none() {
             return Err(field_error(
                 key::CONNECTIONS_CSTP_PASSWORD,
                 if self.vpn_password_cleared {
@@ -111,16 +146,6 @@ impl ProfileForm {
     }
 
     pub(super) fn vpn_fields(&self, cx: &mut Context<Self>) -> AnyElement {
-        let saved = self
-            .vpn_config(self.original.as_slice(), cx)
-            .is_some_and(|g| g.credential.is_some());
-        let placeholder = if saved {
-            key::CONNECTIONS_CSTP_PASSWORD_SAVED
-        } else {
-            key::CONNECTIONS_CSTP_PASSWORD
-        };
-        self.vpn_password
-            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
         let running = self
             .test
             .as_ref()
@@ -137,7 +162,21 @@ impl ProfileForm {
             ui::ButtonStyle::Neutral,
             (running == Some(ProbeScope::Destination)).then_some(key::CONNECTIONS_WAIT_FOR_TEST),
         )
+        .debug_selector(|| "test-vpn-gateway".into())
         .on_click(cx.listener(|_, _, _, cx| cx.emit(ProbeScope::Gateway)));
+        if self.vpn_kind == Some(VpnKind::WireGuard) {
+            return self.wireguard_fields(action, cx);
+        }
+        let saved = self
+            .vpn_config(self.original.as_slice(), cx)
+            .is_ok_and(|vpn| vpn.is_some_and(|gateway| gateway.credential().is_some()));
+        let placeholder = if saved {
+            key::CONNECTIONS_CSTP_PASSWORD_SAVED
+        } else {
+            key::CONNECTIONS_CSTP_PASSWORD
+        };
+        self.vpn_password
+            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
         column()
             .child(row(
                 GATEWAY_FIELDS[0],
@@ -175,7 +214,7 @@ fn gateway_test_accepts_an_unfinished_destination_and_unsaved_vpn_credentials() 
                 ProfileForm::new(None, kind, vec![], vec![], None, Default::default(), cx)
             });
             form.update(cx, |form, cx| {
-                form.vpn_enabled = true;
+                form.vpn_kind = Some(VpnKind::AnyConnect);
                 form.fields
                     .field(GATEWAY_FIELDS[0])
                     .update(cx, |input, cx| {
@@ -189,6 +228,9 @@ fn gateway_test_accepts_an_unfinished_destination_and_unsaved_vpn_credentials() 
                     .update(cx, |input, cx| input.set_value("draft-vpn-password", cx));
                 assert!(form.profile(&[], cx).is_err());
                 let (gateway, password) = form.gateway_for_test(&[], cx).unwrap();
+                let VpnGateway::AnyConnect(gateway) = gateway else {
+                    panic!("expected AnyConnect")
+                };
                 assert_eq!(gateway.username, "vpn-user");
                 assert!(gateway.credential.is_none());
                 assert_eq!(password.unwrap().expose(), "draft-vpn-password");

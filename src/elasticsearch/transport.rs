@@ -1,13 +1,13 @@
 use super::{ElasticsearchError, Result, runtime};
 use crate::http_transport::{HttpConnector, RemoteResolver};
-use crate::{config::ElasticsearchConfig, session::TunnelConnector};
+use crate::{config::ElasticsearchConfig, connection_route::NetworkRoute};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use ureq::unversioned::transport::{Connector, RustlsConnector};
 
 pub(super) fn agent(
     config: &ElasticsearchConfig,
-    tunnel: Option<TunnelConnector>,
+    route: NetworkRoute,
     stop: CancellationToken,
 ) -> Result<ureq::Agent> {
     let mut certs: Vec<_> = rustls_native_certs::load_native_certs()
@@ -54,7 +54,7 @@ pub(super) fn agent(
     Ok(ureq::Agent::with_parts(
         config,
         HttpConnector {
-            tunnel,
+            route,
             stop,
             handle: runtime()?.handle().clone(),
         }
@@ -66,6 +66,8 @@ pub(super) fn agent(
 pub(super) fn error(error: ureq::Error, stop: &CancellationToken) -> ElasticsearchError {
     if stop.is_cancelled() {
         ElasticsearchError::Cancelled
+    } else if let Some(message) = crate::http_transport::vpn_failure(&error) {
+        ElasticsearchError::Vpn(message)
     } else if matches!(error, ureq::Error::Timeout(_)) {
         ElasticsearchError::Timeout
     } else if matches!(error, ureq::Error::BodyExceedsLimit(_)) {

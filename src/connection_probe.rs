@@ -1,7 +1,8 @@
 use crate::i18n::messages as i18n_key;
 
 use crate::{
-    config::{Connection, CstpGateway, Profile, Secret, SqlEngine},
+    config::{Connection, Profile, Secret, SqlEngine, VpnGateway},
+    connection_route::{OpenError, Prepared},
     database::{DatabaseClient, DatabaseError, QueryOutput},
     pve::CertificateChallenge,
     rdp::{RdpError, RdpEvent},
@@ -192,14 +193,14 @@ pub async fn test_with_prompts(
     on_probe_runtime(stop.clone(), run(request, prompts, stop)).await
 }
 
-/// Authenticate to a VPN gateway and establish a fresh CSTP session. No destination socket is opened.
+/// Verify the VPN gateway. No destination socket is opened.
 pub async fn test_gateway(
-    gateway: CstpGateway,
+    gateway: VpnGateway,
     password: Option<Secret>,
     cancel: CancellationToken,
 ) -> Result<ProbeOutcome, ProbeError> {
     on_probe_runtime(cancel.child_token(), async move {
-        let route = crate::session::CstpRoute::for_probe(gateway, password);
+        let route = crate::session::VpnRoute::for_probe(gateway, password);
         tokio::time::timeout(Duration::from_secs(30), route.verify_gateway())
             .await
             .map_err(|_| ProbeError::Timeout)?
@@ -258,7 +259,7 @@ async fn run(
             let mut options = ssh.ok_or(ProbeError::InvalidConfig)?;
             options.vpn = config
                 .vpn
-                .map(|gateway| crate::session::CstpRoute::for_probe(gateway, vpn_secret));
+                .map(|gateway| crate::session::VpnRoute::for_probe(gateway, vpn_secret));
             let connection = crate::session::connect_tunnel(options, host_keys, stop.child_token())
                 .await
                 .map_err(|(kind, message)| ProbeError::Ssh { kind, message })?;
@@ -272,31 +273,27 @@ async fn run(
             Ok(outcome)
         }
         Connection::Telnet(config) => {
-            let (config, route) = crate::connection_route::Prepared::resolve(config, ssh)
-                .map_err(|_| ProbeError::InvalidConfig)?
-                .into_parts();
             config.validate().map_err(|_| ProbeError::InvalidConfig)?;
             let host = crate::config::known_hosts::normalize_host(&config.host)
                 .map_err(|_| ProbeError::InvalidConfig)?;
-            if let crate::connection_route::Route::Ssh(ssh) = route {
-                let tunnel = crate::session::connect_tunnel(ssh, host_keys, stop.clone())
+            let (config, route) =
+                Prepared::for_probe(config, ssh.map(|ssh| (ssh, host_keys)), vpn_secret)
+                    .map_err(|_| ProbeError::InvalidConfig)?
+                    .connect_ssh(stop)
                     .await
                     .map_err(|(kind, message)| ProbeError::Ssh { kind, message })?;
-                let stream = tunnel
-                    .open(host, config.port)
-                    .await
-                    .map_err(|(kind, message)| ProbeError::Ssh { kind, message })?;
-                drop(stream);
-                return Ok(ProbeOutcome::new(ProbeKind::TelnetReachable));
-            }
             crate::connection_progress::Step::Destination.begin();
             let socket = tokio::time::timeout(
                 Duration::from_secs(config.timeout_secs),
-                tokio::net::TcpStream::connect((host, config.port)),
+                route.open(&host, config.port),
             )
             .await
             .map_err(|_| ProbeError::Timeout)?
-            .map_err(|_| ProbeError::Network)?;
+            .map_err(|error| match error {
+                OpenError::Direct(_) => ProbeError::Network,
+                OpenError::Ssh(kind, message) => ProbeError::Ssh { kind, message },
+                OpenError::Vpn(message) => ProbeError::Vpn(message),
+            })?;
             drop(socket);
             Ok(ProbeOutcome::new(ProbeKind::TelnetReachable))
         }
@@ -318,7 +315,12 @@ async fn run(
         }
         Connection::Rdp(config) => {
             crate::rdp::check_support(&config)?;
-            let connection = crate::connection_route::Prepared::resolve(*config, ssh)
+            let (vpn_secret, gateway_secret) = if config.gateway_account.is_some() {
+                (None, vpn_secret)
+            } else {
+                (vpn_secret, None)
+            };
+            let connection = Prepared::for_probe(*config, ssh, vpn_secret)
                 .map_err(|_| ProbeError::InvalidConfig)?;
             let connection = connection
                 .try_map_ssh(async |ssh| {
@@ -327,7 +329,7 @@ async fn run(
                         .map_err(|(kind, message)| ProbeError::Ssh { kind, message })
                 })
                 .await?;
-            crate::rdp::probe(connection, secret, vpn_secret, &rdp_certificates).await?;
+            crate::rdp::probe(connection, secret, gateway_secret, &rdp_certificates).await?;
             Ok(ProbeOutcome::new(ProbeKind::RdpAuthenticated))
         }
         Connection::Redis(config) => {
@@ -335,7 +337,7 @@ async fn run(
             let password =
                 (!secret.expose().is_empty() || config.credential.is_some()).then_some(secret);
             let connection =
-                crate::connection_route::Prepared::resolve(config, ssh.map(|ssh| (ssh, host_keys)))
+                Prepared::for_probe(config, ssh.map(|ssh| (ssh, host_keys)), vpn_secret)
                     .map_err(|_| ProbeError::InvalidConfig)?;
             let client =
                 RedisClient::connect_prepared(connection, password, sentinel_secret).await?;
@@ -362,7 +364,7 @@ async fn run(
         }
         Connection::Elasticsearch(config) => {
             let connection =
-                crate::connection_route::Prepared::resolve(config, ssh.map(|ssh| (ssh, host_keys)))
+                Prepared::for_probe(config, ssh.map(|ssh| (ssh, host_keys)), vpn_secret)
                     .map_err(|_| ProbeError::InvalidConfig)?;
             let client =
                 crate::elasticsearch::ElasticsearchClient::connect_prepared(connection, secret)
@@ -383,7 +385,7 @@ async fn run(
             let config = connection.database().expect("database connection");
             let engine = config.engine();
             let connection =
-                crate::connection_route::Prepared::resolve(config, ssh.map(|ssh| (ssh, host_keys)))
+                Prepared::for_probe(config, ssh.map(|ssh| (ssh, host_keys)), vpn_secret)
                     .map_err(|_| ProbeError::InvalidConfig)?;
             let client = DatabaseClient::connect_prepared(connection, secret).await?;
             let result = client.execute("SELECT 1".into(), 1).await;
@@ -429,6 +431,9 @@ fn runtime() -> Result<&'static Runtime, ProbeError> {
         .as_ref()
         .map_err(|_| ProbeError::Runtime)
 }
+
+#[cfg(test)]
+mod vpn_tests;
 
 #[cfg(test)]
 mod tests {
@@ -571,11 +576,11 @@ mod tests {
                 port: target.local_addr().unwrap().port(),
                 username: "desktop".into(),
                 timeout_secs: 1,
-                vpn: Some(crate::config::CstpGateway {
+                vpn: Some(VpnGateway::AnyConnect(crate::config::CstpGateway {
                     url: "https://vpn.example.test/".into(),
                     username: "vpn-user".into(),
                     credential: None,
-                }),
+                })),
                 ..Default::default()
             },
         );
@@ -599,11 +604,11 @@ mod tests {
             for cancel_handshake in [false, true] {
                 let cancel = CancellationToken::new();
                 let probe = test_gateway(
-                    crate::config::CstpGateway {
+                    VpnGateway::AnyConnect(crate::config::CstpGateway {
                         url: format!("https://{}/staff", gateway.local_addr().unwrap()),
                         username: "vpn-user".into(),
                         credential: None,
-                    },
+                    }),
                     Some(Secret::new("draft-password".into())),
                     cancel.clone(),
                 );
@@ -628,19 +633,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssh_first_hop_rdp_and_pve_probes_use_the_vpn_gateway() {
+    async fn all_network_probes_use_the_vpn_gateway_without_direct_fallback() {
         use crate::config::{CstpGateway, SshConfig, SshJumpHost};
-        for protocol in ["ssh", "ssh-with-jump", "rdp", "pve"] {
+        for protocol in [
+            "telnet",
+            "redis",
+            "elasticsearch",
+            "mysql",
+            "postgres",
+            "clickhouse",
+            "ssh",
+            "ssh-with-jump",
+            "rdp",
+            "pve",
+        ] {
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = target.local_addr().unwrap().port();
             let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let vpn = Some(CstpGateway {
+            let vpn = Some(VpnGateway::AnyConnect(CstpGateway {
                 url: format!("https://{}/", gateway.local_addr().unwrap()),
                 username: "vpn-user".into(),
                 credential: None,
-            });
+            }));
             let secret = Secret::new("target-secret".into());
-            let (profile, options) = if protocol == "pve" {
+            let (profile, options) = if let Some(profile) =
+                super::vpn_tests::service_profile(protocol, "127.0.0.1", port, vpn.clone())
+            {
+                (profile, None)
+            } else if protocol == "pve" {
                 (
                     Profile::pve(
                         "Datacenter",
@@ -731,6 +751,12 @@ mod tests {
                     ProbeError::Ssh { .. }
                         | ProbeError::Rdp(RdpError::Vpn(_))
                         | ProbeError::Pve(crate::pve::PveError::Gateway(_))
+                        | ProbeError::Vpn(_)
+                        | ProbeError::Database(DatabaseError::Vpn(_))
+                        | ProbeError::Redis(RedisError::Vpn(_))
+                        | ProbeError::Elasticsearch(crate::elasticsearch::ElasticsearchError::Vpn(
+                            _
+                        ))
                 ),
                 "{failure}"
             );

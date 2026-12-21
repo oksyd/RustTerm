@@ -53,7 +53,7 @@ impl RttSample {
 #[derive(PartialEq, Eq)]
 enum TunnelReading {
     Reply(Option<RttSample>),
-    Waiting(u64),
+    Waiting(Duration),
 }
 
 impl TunnelReading {
@@ -61,7 +61,7 @@ impl TunnelReading {
         if let Some(start) = ssh.pending_since {
             let elapsed = now.saturating_duration_since(start);
             if elapsed >= SSH_WAIT {
-                return Self::Waiting(elapsed.as_secs());
+                return Self::Waiting(elapsed);
             }
         }
         Self::Reply(RttSample::at(now, ssh.last_reply))
@@ -76,9 +76,17 @@ pub(super) fn recent_rtt(
     Some((sample.current()?, sample.age))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SshAlert {
+    High,
+    Severe,
+    Waiting,
+}
+
 #[derive(Default)]
 pub(super) struct Cadence {
     revision: Option<u64>,
+    ssh_alert: Option<(SshAlert, Duration)>,
     // End time and interval since the previous distinct desktop paint.
     frames: VecDeque<(Instant, Option<Duration>)>,
 }
@@ -115,6 +123,43 @@ impl Cadence {
 
     pub fn suspend(&mut self) {
         self.frames.clear();
+    }
+
+    pub fn ssh_diagnostic(&mut self, next: &Readout) -> Option<(&'static str, Duration)> {
+        let (alert, value) = match next.ssh.as_ref()? {
+            TunnelReading::Waiting(elapsed) => (Some(SshAlert::Waiting), *elapsed),
+            TunnelReading::Reply(_) => {
+                // A stale sample or closed probe is not evidence of recovery.
+                let rtt = next.current_rtt()?;
+                let level = match next.latency_level() {
+                    LatencyLevel::Normal => None,
+                    LatencyLevel::High => Some(SshAlert::High),
+                    LatencyLevel::Severe => Some(SshAlert::Severe),
+                };
+                (level, rtt)
+            }
+        };
+        let previous = self.ssh_alert.map(|(level, _)| level);
+        self.ssh_alert = alert.map(|level| (level, value));
+        if alert == previous {
+            return None;
+        }
+        let event = match alert {
+            Some(SshAlert::Waiting) => "rdp-ssh-wait-us",
+            Some(SshAlert::High) => "rdp-ssh-rtt-high-us",
+            Some(SshAlert::Severe) => "rdp-ssh-rtt-severe-us",
+            None => "rdp-ssh-rtt-recovered-us",
+        };
+        Some((event, value))
+    }
+
+    pub fn finish_ssh_diagnostic(&mut self) -> Option<(&'static str, Duration)> {
+        let (alert, value) = self.ssh_alert.take()?;
+        let event = match alert {
+            SshAlert::Waiting => "rdp-ssh-last-wait-us",
+            SshAlert::High | SshAlert::Severe => "rdp-ssh-last-rtt-us",
+        };
+        Some((event, value))
     }
 
     pub fn read(
@@ -161,7 +206,7 @@ impl Readout {
 
     pub fn waiting_seconds(&self) -> Option<u64> {
         match self.ssh {
-            Some(TunnelReading::Waiting(seconds)) => Some(seconds),
+            Some(TunnelReading::Waiting(elapsed)) => Some(elapsed.as_secs()),
             _ => None,
         }
     }
@@ -238,6 +283,73 @@ impl Readout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_diagnostics_only_report_changes_and_never_use_the_desktop_rtt() {
+        let now = Instant::now();
+        let mut cadence = Cadence::default();
+        let sample = |ms| SshLatency {
+            last_reply: Some((now, Duration::from_millis(ms))),
+            pending_since: None,
+        };
+        let mut step = |at, ssh| {
+            let reading = cadence.read(at, Some((now, Duration::from_secs(1))), ssh);
+            cadence.ssh_diagnostic(&reading)
+        };
+        assert_eq!(step(now, None), None);
+        assert_eq!(step(now, Some(sample(18))), None);
+        assert_eq!(
+            step(now, Some(sample(150))),
+            Some(("rdp-ssh-rtt-high-us", Duration::from_millis(150)))
+        );
+        assert_eq!(step(now, Some(sample(395))), None);
+        assert_eq!(
+            step(now, Some(sample(400))),
+            Some(("rdp-ssh-rtt-severe-us", Duration::from_millis(400)))
+        );
+        let pending = Some(SshLatency {
+            pending_since: Some(now),
+            ..sample(400)
+        });
+        let elapsed = Duration::from_millis(2150);
+        assert_eq!(
+            step(now + elapsed, pending),
+            Some(("rdp-ssh-wait-us", elapsed))
+        );
+        assert_eq!(step(now + Duration::from_secs(5), pending), None);
+        let later = now + Duration::from_secs(6);
+        assert_eq!(step(later, Some(sample(18))), None);
+        assert_eq!(step(later, Some(SshLatency::default())), None);
+        let recovered = Some(SshLatency {
+            last_reply: Some((later, Duration::from_millis(23))),
+            pending_since: None,
+        });
+        assert_eq!(
+            step(later, recovered),
+            Some(("rdp-ssh-rtt-recovered-us", Duration::from_millis(23)))
+        );
+        assert_eq!(step(later, recovered), None);
+    }
+
+    #[test]
+    fn ssh_diagnostics_keep_the_last_stalled_sample_once_at_disconnect() {
+        let mut cadence = Cadence::default();
+        assert_eq!(cadence.finish_ssh_diagnostic(), None);
+        let start = Instant::now();
+        let waiting = Some(SshLatency {
+            pending_since: Some(start),
+            last_reply: None,
+        });
+        for seconds in 2..=10 {
+            let reading = cadence.read(start + Duration::from_secs(seconds), None, waiting);
+            assert_eq!(cadence.ssh_diagnostic(&reading).is_some(), seconds == 2);
+        }
+        assert_eq!(
+            cadence.finish_ssh_diagnostic(),
+            Some(("rdp-ssh-last-wait-us", Duration::from_secs(10)))
+        );
+        assert_eq!(cadence.finish_ssh_diagnostic(), None);
+    }
 
     #[test]
     fn tunnel_rtt_has_independent_thresholds_and_never_falls_back_to_a_stale_rdp_value() {

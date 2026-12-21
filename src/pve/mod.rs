@@ -9,8 +9,9 @@ mod tests;
 
 use crate::{
     config::{PveConfig, Secret},
+    connection_route::SshRoute,
     i18n::{messages as key, tr},
-    session::{AuthenticationChallenge, HostKeyChallenge, SshOptions},
+    session::AuthenticationChallenge,
 };
 use http::Transport;
 use hyper::Method;
@@ -22,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 pub type Result<T> = std::result::Result<T, PveError>;
 type CertificateSender = mpsc::Sender<CertificateChallenge>;
 type PromptSender = mpsc::Sender<AuthenticationChallenge>;
-type SshRoute = (SshOptions, mpsc::Sender<HostKeyChallenge>);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PveError {

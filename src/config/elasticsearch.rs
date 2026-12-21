@@ -1,4 +1,4 @@
-use super::{CredentialRef, Result, invalid, validate_text};
+use super::{CredentialRef, Result, VpnGateway, invalid, validate_text};
 use crate::i18n::messages as msg;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -24,6 +24,8 @@ pub struct ElasticsearchConfig {
     pub query_timeout_secs: u64,
     pub credential: Option<CredentialRef>,
     pub ssh_profile: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnGateway>,
 }
 
 impl Default for ElasticsearchConfig {
@@ -37,6 +39,7 @@ impl Default for ElasticsearchConfig {
             query_timeout_secs: 30,
             credential: None,
             ssh_profile: None,
+            vpn: None,
         }
     }
 }
@@ -92,8 +95,8 @@ impl ElasticsearchConfig {
         {
             return Err(invalid(msg::ES_INVALID_CA).at_field(msg::ES_CA_FILE));
         }
-        super::credentials::validate_reference(&self.credential)?;
-        Ok(())
+        super::vpn::validate_route(self.ssh_profile, self.vpn.as_ref())?;
+        super::credentials::validate_reference(&self.credential)
     }
 
     pub fn same_auth_identity(&self, other: &Self) -> bool {
@@ -102,6 +105,7 @@ impl ElasticsearchConfig {
             && self.username == other.username
             && self.ca_file == other.ca_file
             && self.ssh_profile == other.ssh_profile
+            && VpnGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
     }
 }
 

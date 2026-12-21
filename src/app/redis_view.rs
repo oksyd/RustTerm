@@ -470,7 +470,10 @@ impl RedisView {
             self.database,
             if self.config.tls { "TLS" } else { "TCP" }
         );
-        if let Some(host) = &self.ssh_route {
+        if let Some(vpn) = &self.config.vpn {
+            details.push_str(" · ");
+            details.push_str(vpn.protocol_name());
+        } else if let Some(host) = &self.ssh_route {
             details.push_str(" · ");
             details.push_str(&rustterm::trf!(i18n_key::REDIS_VIA_SSH_HOST, host = host));
         }
@@ -807,6 +810,7 @@ impl RedisView {
         self.retryable_failure = matches!(
             error,
             RedisError::Connection
+                | RedisError::Vpn(_)
                 | RedisError::Disconnected
                 | RedisError::Timeout
                 | RedisError::SshConnection

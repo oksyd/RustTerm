@@ -216,14 +216,20 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     snapshot_error = Some(error);
                 }
             };
-            let mut outputs = decode_packet(|| {
+            let decoded = decode_packet(|| {
                 if let Some(protocol) = tunnel {
                     self.session
                         .process_tunnel_with_frames(protocol, &packet, on_frame)
                 } else {
                     self.session.process_with_frames(&packet, on_frame)
                 }
-            })?;
+            });
+            if let Some(issue) = self.session.take_clipboard_length_mismatch() {
+                let _ = self
+                    .events
+                    .try_send(RdpEvent::ClipboardLengthMismatch(issue));
+            }
+            let mut outputs = decoded?;
             if let Some(error) = snapshot_error {
                 return Err(error);
             }

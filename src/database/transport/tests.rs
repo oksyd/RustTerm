@@ -78,7 +78,7 @@ async fn sql_tls_keeps_target_identity_and_rejects_wrong_names_before_authentica
                     let mut options = mysql::Connection::options(
                         config,
                         Secret::new(String::new()),
-                        None,
+                        NetworkRoute::Direct,
                         CancellationToken::new(),
                     )
                     .unwrap();
@@ -103,7 +103,7 @@ async fn sql_tls_keeps_target_identity_and_rejects_wrong_names_before_authentica
                     let mut options = postgres::Connection::options(
                         config,
                         Secret::new(String::new()),
-                        None,
+                        NetworkRoute::Direct,
                         CancellationToken::new(),
                     )
                     .unwrap();

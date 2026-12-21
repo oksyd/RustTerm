@@ -40,7 +40,23 @@ const MAX_LOCKS: usize = 4;
 const MAX_FILE_REQUESTS: usize = 16;
 const FILE_DESCRIPTOR_SIZE: usize = 592;
 
+/// Metadata for an inconsistent CLIPRDR header. Neither length includes the header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardLengthMismatch {
+    /// CLIPRDR_HEADER.msgType.
+    pub message_type: u16,
+    /// CLIPRDR_HEADER.msgFlags.
+    pub flags: u16,
+    /// CLIPRDR_HEADER.dataLen, in bytes.
+    pub declared: u32,
+    /// Bytes following the header after channel reassembly.
+    pub received: usize,
+    /// Requested format for an outstanding format data response, if any.
+    pub format_id: Option<u32>,
+}
+
 pub(super) struct Clipboard {
+    pub(super) length_mismatch: Option<ClipboardLengthMismatch>,
     limit: usize,
     max_message: usize,
     files_enabled: bool,
@@ -100,6 +116,15 @@ enum RemoteFormat {
     Text,
     Files(u32),
     Content(u32, ContentFormat),
+}
+
+impl RemoteFormat {
+    fn id(self) -> u32 {
+        match self {
+            Self::Text => UNICODE_TEXT,
+            Self::Files(id) | Self::Content(id, _) => id,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +189,7 @@ impl Formats {
 impl Clipboard {
     pub(super) fn new(limit: usize, files_enabled: bool, max_message: usize) -> Self {
         Self {
+            length_mismatch: None,
             limit,
             max_message,
             files_enabled,
@@ -197,12 +223,34 @@ impl Clipboard {
         let mut reader = Reader::new(data);
         let kind = reader.u16_le()?;
         let flags = reader.u16_le()?;
-        let length = reader.u32_le()? as usize;
-        let body = reader.take(length)?;
-        // MS-RDPECLIP section 6 permits an extra four-byte Windows trailer.
-        if !reader.is_empty() && reader.remaining_len() != 4 {
-            return Err(Error::Invalid("clipboard PDU length"));
-        }
+        let declared = reader.u32_le()?;
+        let received = reader.remaining_len();
+        let length = declared as usize;
+        // MS-RDPECLIP 3.1.5.1 and Appendix A allow for a four-byte Windows trailer.
+        let valid_length = matches!(received.checked_sub(length), Some(0 | 4));
+        let body = if valid_length {
+            reader.take(length)?
+        } else {
+            self.length_mismatch = Some(ClipboardLengthMismatch {
+                message_type: kind,
+                flags,
+                declared,
+                received,
+                format_id: match (&self.requested, kind) {
+                    (Some(request), DATA_RESPONSE) => Some(request.format.id()),
+                    _ => None,
+                },
+            });
+            if received < length {
+                return Err(Error::Truncated);
+            }
+            if !(self.ready && matches!(kind, FORMAT_LIST | DATA_RESPONSE)) {
+                return Err(Error::Invalid("clipboard PDU length"));
+            }
+            // Local recovery only for an already delimited remote copy. Retire
+            // the offer or response as failed without exposing even its prefix.
+            &[][..]
+        };
         let mut actions = match kind {
             CAPABILITIES => {
                 require_flags(flags, 0)?;
@@ -234,7 +282,11 @@ impl Clipboard {
                 if flags & !4 != 0 {
                     return Err(Error::Invalid("clipboard format list flags"));
                 }
-                let formats = parse_formats(body, self.long_names, flags & 4 != 0)?;
+                let (formats, status) = if valid_length {
+                    (parse_formats(body, self.long_names, flags & 4 != 0)?, OK)
+                } else {
+                    (Formats::default(), FAIL)
+                };
                 self.invalidate()?;
                 let mut actions = Vec::new();
                 self.release_remote(&mut actions);
@@ -263,7 +315,7 @@ impl Clipboard {
                 actions.extend([
                     Action::Event(ChannelEvent::ClipboardOffer),
                     Action::Event(ChannelEvent::ClipboardUnavailable),
-                    Action::Send(pdu(FORMAT_LIST_RESPONSE, OK, &[])),
+                    Action::Send(pdu(FORMAT_LIST_RESPONSE, status, &[])),
                 ]);
                 if self.files_enabled
                     && self.peer_flags & FILE_STREAMS != 0
@@ -347,13 +399,14 @@ impl Clipboard {
                 };
                 let mut actions = Vec::new();
                 if request.generation == self.generation {
+                    let success = valid_length && flags == OK;
                     match request.format {
                         RemoteFormat::Text if self.remote_unicode => {
                             self.wanted = self.remaining_formats.pop_front();
-                            if length > self.wire_limit() {
+                            if body.len() > self.wire_limit() {
                                 return Err(Error::Limit("clipboard text"));
                             }
-                            if flags == OK {
+                            if success {
                                 let text = decode_text(body, self.limit)?;
                                 if self.remote_rich {
                                     self.remote_content.text = Some(text);
@@ -369,7 +422,7 @@ impl Clipboard {
                         }
                         RemoteFormat::Content(_, format) => {
                             self.wanted = self.remaining_formats.pop_front();
-                            if flags == OK {
+                            if success {
                                 if body.len() > self.max_message.saturating_sub(8)
                                     || self.remote_content.len().saturating_add(body.len())
                                         > self.max_message.saturating_sub(8)
@@ -397,7 +450,7 @@ impl Clipboard {
                         }
                         RemoteFormat::Files(_) if self.remote_files.is_some() => {
                             self.wanted = None;
-                            let files = if flags == OK {
+                            let files = if success {
                                 parse_file_descriptors(body, self.max_message, self.peer_flags)
                             } else {
                                 Err(Error::Invalid("remote clipboard file list unavailable"))
@@ -970,12 +1023,11 @@ impl Clipboard {
                 generation: self.generation,
                 format,
             });
-            let format_id = match format {
-                RemoteFormat::Text => UNICODE_TEXT,
-                RemoteFormat::Files(id) => id,
-                RemoteFormat::Content(id, _) => id,
-            };
-            actions.push(Action::Send(pdu(DATA_REQUEST, 0, &format_id.to_le_bytes())));
+            actions.push(Action::Send(pdu(
+                DATA_REQUEST,
+                0,
+                &format.id().to_le_bytes(),
+            )));
         }
     }
 
@@ -2005,14 +2057,89 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_the_documented_windows_trailer() {
-        let mut clipboard = Clipboard::new(1024, false, 4 * 1024 * 1024);
+    fn monitor_ready_accepts_only_the_documented_windows_trailer() {
+        let fresh = || Clipboard::new(1024, false, 4 * 1024 * 1024);
         let mut data = pdu(MONITOR_READY, 0, &[]);
         data.extend_from_slice(&[0; 4]);
-        assert!(clipboard.receive(&data).is_ok());
+        assert!(fresh().receive(&data).is_ok());
         data.push(0);
-        assert!(clipboard.receive(&data).is_err());
+        assert!(matches!(
+            fresh().receive(&data),
+            Err(Error::Invalid("clipboard PDU length"))
+        ));
     }
+
+    #[test]
+    fn remote_copy_still_requires_the_entire_declared_body() {
+        let mut clipboard = ready_clipboard();
+        let mut list = format_list();
+        list.pop();
+        assert!(matches!(clipboard.receive(&list), Err(Error::Truncated)));
+
+        clipboard.receive(&format_list()).unwrap();
+        let mut data = pdu(DATA_RESPONSE, OK, b"A\0\0\0");
+        data.pop();
+        assert!(matches!(clipboard.receive(&data), Err(Error::Truncated)));
+    }
+
+    #[test]
+    fn remote_copy_cannot_use_a_trailer_to_complete_a_format_or_text() {
+        let mut clipboard = ready_clipboard();
+        let mut list = format_list();
+        list[4..8].copy_from_slice(&34u32.to_le_bytes());
+        let actions = clipboard.receive(&list).unwrap();
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::Event(ChannelEvent::ClipboardOffer),
+                Action::Event(ChannelEvent::ClipboardUnavailable),
+                Action::Send(reply)
+            ] if *reply == pdu(FORMAT_LIST_RESPONSE, FAIL, &[])
+        ));
+
+        clipboard.receive(&format_list()).unwrap();
+        let mut data = pdu(DATA_RESPONSE, OK, b"A\0");
+        data.extend_from_slice(&[0, 0]);
+        assert!(matches!(
+            clipboard.receive(&data).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::ClipboardUnavailable)]
+        ));
+        assert_eq!(
+            sent(&clipboard.receive(&format_list()).unwrap(), DATA_REQUEST),
+            1
+        );
+        let next = clipboard
+            .receive(&pdu(DATA_RESPONSE, OK, &encoded("next")))
+            .unwrap();
+        assert!(matches!(
+            next.as_slice(),
+            [Action::Event(ChannelEvent::ClipboardText(text))] if text == "next"
+        ));
+    }
+
+    #[test]
+    fn remote_copy_rejects_only_the_mismatched_formats_even_with_a_valid_prefix() {
+        let mut clipboard = ready_clipboard();
+        let mut formats = Vec::new();
+        append_format(&mut formats, UNICODE_TEXT, "", false);
+        append_format(&mut formats, HTML, "HTML Format", false);
+        append_format(&mut formats, PNG, "PNG", false);
+        clipboard.receive(&pdu(FORMAT_LIST, 4, &formats)).unwrap();
+        clipboard
+            .receive(&pdu(DATA_RESPONSE, OK, &encoded("plain")))
+            .unwrap();
+        let mut html = pdu(DATA_RESPONSE, OK, &encode_html("<b>plain</b>").unwrap());
+        html.extend_from_slice(&[0, 0]);
+        assert_eq!(sent(&clipboard.receive(&html).unwrap(), DATA_REQUEST), 1);
+        let mut png = pdu(DATA_RESPONSE, OK, b"opaque PNG");
+        png.push(1);
+        assert!(matches!(
+            clipboard.receive(&png).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::ClipboardContent(content))]
+                if content.text.as_deref() == Some("plain") && content.html.is_none() && content.png.is_none()
+        ));
+    }
+
     fn file_clipboard(features: u32) -> Clipboard {
         let mut clipboard = Clipboard::new(1024, true, 4 * 1024 * 1024);
         let mut capabilities = vec![1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0];

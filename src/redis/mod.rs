@@ -68,6 +68,8 @@ pub enum RedisError {
         crate::i18n::tr(i18n_key::REDIS_INVALID_REDIS_CONNECTION_SETTINGS)
     )]
     InvalidConfig,
+    #[error("{0}")]
+    Vpn(String),
     #[error("{}", crate::i18n::tr(i18n_key::REDIS_COULD_NOT_CONNECT_TO_REDIS))]
     Connection,
     #[error(
@@ -187,6 +189,7 @@ impl RedisError {
             Self::CrossSlot => "redis-error-cross-slot",
             Self::InvalidConfig => "redis-error-invalid-config",
             Self::Connection => "redis-error-connection",
+            Self::Vpn(_) => "redis-error-vpn",
             Self::Tls => "redis-error-tls",
             Self::Authentication => "redis-error-authentication",
             Self::Permission => "redis-error-permission",
@@ -356,13 +359,7 @@ struct Request {
     deadline: Instant,
     reply: oneshot::Sender<Result<Response>>,
 }
-type Prepared = crate::connection_route::Prepared<
-    RedisConfig,
-    (
-        crate::session::SshOptions,
-        mpsc::Sender<crate::session::HostKeyChallenge>,
-    ),
->;
+type Prepared = crate::connection_route::Prepared<RedisConfig, crate::connection_route::SshRoute>;
 
 fn runtime() -> Result<&'static Runtime> {
     static RUNTIME: OnceLock<std::result::Result<Runtime, std::io::Error>> = OnceLock::new();
@@ -425,16 +422,15 @@ impl RedisClient {
         ssh: crate::session::SshOptions,
         trust: mpsc::Sender<crate::session::HostKeyChallenge>,
     ) -> Result<Self> {
-        Self::connect_prepared(Prepared::via_ssh(config, (ssh, trust)), secret, None).await
+        let connection =
+            Prepared::via_ssh(config, (ssh, trust)).map_err(|_| RedisError::InvalidConfig)?;
+        Self::connect_prepared(connection, secret, None).await
     }
     pub async fn connect_authenticated(
         config: RedisConfig,
         secret: Option<Secret>,
         sentinel_secret: Option<Secret>,
-        ssh: Option<(
-            crate::session::SshOptions,
-            mpsc::Sender<crate::session::HostKeyChallenge>,
-        )>,
+        ssh: Option<crate::connection_route::SshRoute>,
     ) -> Result<Self> {
         let connection = Prepared::resolve(config, ssh).map_err(|_| RedisError::InvalidConfig)?;
         Self::connect_prepared(connection, secret, sentinel_secret).await
@@ -444,7 +440,7 @@ impl RedisClient {
         secret: Option<Secret>,
         sentinel_secret: Option<Secret>,
     ) -> Result<Self> {
-        let (config, route) = connection.into_parts();
+        let config = connection.destination();
         config.validate().map_err(|_| RedisError::InvalidConfig)?;
         if [secret.as_ref(), sentinel_secret.as_ref()]
             .into_iter()
@@ -462,18 +458,14 @@ impl RedisClient {
         let attempt = crate::connection_progress::Progress::current();
         runtime()?.spawn(async move {
             let open = async {
-                let tunnel = match route {
-                    crate::connection_route::Route::Direct => None,
-                    crate::connection_route::Route::Ssh((options, trust)) => Some(
-                        crate::session::connect_tunnel(options, trust, worker_stop.child_token())
-                            .await
-                            .map_err(|(kind, _)| ssh_error(kind))?,
-                    ),
-                };
+                let (config, route) = connection
+                    .connect_ssh(worker_stop.child_token())
+                    .await
+                    .map_err(|(kind, _)| ssh_error(kind))?;
                 crate::connection_progress::Step::Service.begin();
                 tokio::time::timeout(
                     timeout,
-                    router::Connection::open(config, secret, sentinel_secret, tunnel),
+                    router::Connection::open(config, secret, sentinel_secret, route),
                 )
                 .await
                 .unwrap_or(Err(RedisError::Timeout))

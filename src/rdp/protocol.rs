@@ -44,7 +44,7 @@ type Stream = Framed<TlsStream<NetworkStream>>;
 #[derive(Clone)]
 pub(super) enum Tunnel {
     Ssh(TunnelConnector),
-    Vpn(crate::session::CstpRoute),
+    Vpn(crate::session::VpnRoute),
     #[cfg(feature = "rdp-enterprise")]
     Gateway(Arc<gateway::Gateway>),
 }

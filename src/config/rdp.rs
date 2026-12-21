@@ -75,7 +75,7 @@ pub struct RdpConfig {
     pub parallel_ports: Vec<String>,
     pub host: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub vpn: Option<super::CstpGateway>,
+    pub vpn: Option<super::VpnGateway>,
     pub ssh_profile: Option<super::Uuid>,
     pub port: u16,
     pub username: String,
@@ -323,7 +323,7 @@ impl RdpConfig {
     }
 
     pub fn same_server(&self, other: &Self) -> bool {
-        super::CstpGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
+        super::VpnGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
             && self.security.gateway_mode == other.security.gateway_mode
             && self.gateway == other.gateway
             && self.gateway_account.as_ref().map(|a| &a.username)
@@ -439,15 +439,7 @@ impl RdpConfig {
         if !valid_devices(&self.serial_ports, valid_serial) {
             return Err(invalid(i18n_key::RDP_SERIAL_INVALID).at_field(i18n_key::RDP_SERIAL_PORT));
         }
-        if let Some(vpn) = &self.vpn {
-            vpn.validate()?;
-            if self.ssh_profile.is_some() {
-                return Err(invalid(i18n_key::CONNECTIONS_VPN_ROUTE_CONFLICT));
-            }
-        }
-        if self.ssh_profile.is_some_and(|id| id.is_nil()) {
-            return Err(invalid(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE));
-        }
+        super::vpn::validate_route(self.ssh_profile, self.vpn.as_ref())?;
         if let Some(displays) = &self.local_monitors
             && (displays.len() > usize::from(rustrdp::monitor::MAX_MONITORS)
                 || displays.iter().enumerate().any(|(i, id)| {

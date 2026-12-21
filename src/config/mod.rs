@@ -23,7 +23,9 @@ pub mod ssh;
 pub(crate) mod storage;
 pub mod sync;
 mod telnet;
+mod vpn;
 mod window_placement;
+mod wireguard;
 mod workspace;
 
 pub use credential_process::{ProcessCredentialStore, run_credential_worker};
@@ -54,7 +56,10 @@ pub use storage::ConfigLock;
 pub(crate) use storage::ensure_directory;
 pub use telnet::TelnetConfig;
 pub use uuid::Uuid;
+pub use vpn::VpnGateway;
 pub use window_placement::WindowPlacement;
+pub(crate) use wireguard::WireGuardConfig;
+pub use wireguard::{WIREGUARD_CONFIG_LIMIT, WireGuardGateway};
 pub use workspace::{
     PanePosition, QuickCommand, RdpViewMode, RdpViewState, SavedLayout, SavedTab, SavedWindow,
     SshSessionPosition, WindowPanels, WorkspaceSnapshot,

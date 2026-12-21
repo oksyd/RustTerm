@@ -1,6 +1,6 @@
 use super::connection_kind::{describe, display_authority, host};
 use crate::app::ui;
-use rustterm::config::{Connection, Profile, SshConfig, Uuid};
+use rustterm::config::{Connection, Profile, SshConfig, Uuid, VpnGateway};
 use rustterm::i18n::messages as i18n_key;
 use std::collections::HashMap;
 
@@ -89,7 +89,12 @@ fn route_description(connection: &Connection, tunnel: Option<&SshConfig>) -> Str
         .and_then(|s| s.vpn.as_ref())
         .or_else(|| connection.vpn_gateway())
     {
-        path.push(gateway_label("AnyConnect", &vpn.url, Some(&vpn.username)));
+        path.push(match vpn {
+            VpnGateway::AnyConnect(gateway) => {
+                gateway_label("AnyConnect", &gateway.url, Some(&gateway.username))
+            }
+            VpnGateway::WireGuard(gateway) => gateway_label("WireGuard", &gateway.endpoint, None),
+        });
     }
     if let Some(ssh) = ssh {
         path.extend(
@@ -290,15 +295,26 @@ mod tests {
 
         let route = Connection::Ssh(SshConfig {
             host: "build.example.org".into(),
-            vpn: Some(CstpGateway {
+            vpn: Some(VpnGateway::AnyConnect(CstpGateway {
                 url: "https://vpn.example.org:8443/team?private-query".into(),
                 username: "operator".into(),
                 credential: None,
-            }),
+            })),
             ..Default::default()
         });
         let detail = route_description(&route, None);
         assert!(detail.contains("operator@vpn.example.org:8443"), "{detail}");
         assert!(!detail.contains("private-query"));
+
+        let route = Connection::Ssh(SshConfig {
+            host: "build.example.org".into(),
+            vpn: Some(VpnGateway::WireGuard(rustterm::config::WireGuardGateway {
+                endpoint: "vpn.example:51820".into(),
+                credential: None,
+            })),
+            ..Default::default()
+        });
+        let detail = route_description(&route, None);
+        assert!(detail.contains("WireGuard · vpn.example:51820"), "{detail}");
     }
 }

@@ -18,6 +18,7 @@ mod tests;
 mod tunnel;
 mod validation;
 mod vpn;
+mod wireguard;
 
 pub use credentials::CredentialChange;
 
@@ -46,8 +47,8 @@ pub enum ProfileKind {
 }
 
 impl ProfileKind {
-    fn supports_vpn(self) -> bool {
-        matches!(self, Self::Ssh | Self::Rdp | Self::Pve)
+    fn uses_network(self) -> bool {
+        !matches!(self, Self::Local | Self::Sqlite)
     }
 
     pub fn icon(self) -> ui::Icon {
@@ -104,7 +105,7 @@ struct ConnectionDraft {
     sqlite_read_only: bool,
     redis_topology: rustterm::config::RedisTopology,
     ssh_profile: Option<Uuid>,
-    vpn_enabled: bool,
+    vpn_kind: Option<vpn::VpnKind>,
     rdp: rdp::RdpFormState,
 }
 
@@ -140,7 +141,8 @@ pub struct ProfileForm {
     rdp_view: rdp::RdpFormView,
     ssh_profiles: Vec<Profile>,
     ssh_profile: Option<Uuid>,
-    vpn_enabled: bool,
+    vpn_kind: Option<vpn::VpnKind>,
+    wireguard: wireguard::WireGuardDraft,
     vpn_password: Entity<TextInput>,
     vpn_password_cleared: bool,
     tunnel_focus: FocusHandle,
@@ -200,18 +202,22 @@ impl ProfileForm {
         let mut es_auth = rustterm::config::ElasticsearchAuth::None;
         let mut sqlite_read_only = true;
         let mut redis_topology = rustterm::config::RedisTopology::Standalone;
-        let mut ssh_profile = profile.as_ref().and_then(|p| p.connection.ssh_profile());
+        let ssh_profile = profile.as_ref().and_then(|p| p.connection.ssh_profile());
         let vpn = profile.as_ref().and_then(|p| p.connection.vpn_gateway());
-        let vpn_enabled = vpn.is_some();
-        if kind.supports_vpn() {
+        let vpn_kind = vpn.map(vpn::VpnKind::from);
+        if kind.uses_network() {
+            let anyconnect = match vpn {
+                Some(rustterm::config::VpnGateway::AnyConnect(gateway)) => Some(gateway),
+                _ => None,
+            };
             values.extend([
                 (
                     i18n_key::CONNECTIONS_CSTP_GATEWAY_URL,
-                    vpn.map_or_else(String::new, |g| g.url.clone()),
+                    anyconnect.map_or_else(String::new, |g| g.url.clone()),
                 ),
                 (
                     i18n_key::CONNECTIONS_CSTP_USERNAME,
-                    vpn.map_or_else(String::new, |g| g.username.clone()),
+                    anyconnect.map_or_else(String::new, |g| g.username.clone()),
                 ),
             ]);
         }
@@ -276,8 +282,7 @@ impl ProfileForm {
             }
             ProfileKind::Pve => pve_auth = pve::initial_fields(profile.as_ref(), &mut values),
             ProfileKind::Elasticsearch => {
-                (es_auth, ssh_profile) =
-                    elasticsearch::initial_fields(profile.as_ref(), &mut values);
+                es_auth = elasticsearch::initial_fields(profile.as_ref(), &mut values);
             }
             ProfileKind::Redis => {
                 let settings = profile
@@ -289,7 +294,6 @@ impl ProfileForm {
                     .unwrap_or_default();
                 database_tls = settings.tls;
                 redis_topology = settings.topology;
-                ssh_profile = settings.ssh_profile;
                 values.extend([
                     (i18n_key::WORKSPACE_HOST, settings.host),
                     (
@@ -352,7 +356,6 @@ impl ProfileForm {
                         }
                     });
                 database_tls = settings.tls;
-                ssh_profile = settings.ssh_profile;
                 values.extend([
                     (i18n_key::WORKSPACE_HOST, settings.host),
                     (i18n_key::WORKSPACE_PORT, settings.port.to_string()),
@@ -436,7 +439,8 @@ impl ProfileForm {
                 .filter(|profile| matches!(profile.connection, Connection::Ssh(_)))
                 .collect(),
             ssh_profile,
-            vpn_enabled,
+            vpn_kind,
+            wireguard: Default::default(),
             vpn_password: cx
                 .new(|cx| TextInput::new(i18n_key::CONNECTIONS_CSTP_PASSWORD, true, cx)),
             vpn_password_cleared: false,
@@ -541,7 +545,7 @@ impl ProfileForm {
             sqlite_read_only: self.sqlite_read_only,
             redis_topology: self.redis_topology,
             ssh_profile: self.ssh_profile,
-            vpn_enabled: self.vpn_enabled,
+            vpn_kind: self.vpn_kind,
             rdp: self.rdp.clone(),
         }
     }
@@ -569,7 +573,8 @@ impl ProfileForm {
             return true;
         }
         self.credential_dirty(cx)
-            || (self.vpn_enabled
+            || !matches!(self.wireguard, wireguard::WireGuardDraft::Unchanged)
+            || (self.vpn_kind == Some(vpn::VpnKind::AnyConnect)
                 && (self.vpn_password_cleared || !self.vpn_password.read(cx).value().is_empty()))
     }
 
@@ -603,6 +608,7 @@ impl ProfileForm {
             ProfileKind::Telnet => {
                 let config = TelnetConfig {
                     ssh_profile: self.ssh_profile,
+                    vpn: self.vpn_config(current_profiles, cx)?,
                     host: get(i18n_key::WORKSPACE_HOST),
                     port: parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?,
                     timeout_secs: parse_value(

@@ -17,7 +17,9 @@ impl ProfileForm {
             return;
         }
         self.picker.close();
-        if self.ssh_profile.is_some() && crate::app::connection_progress::gateway_step(step) {
+        if (self.ssh_profile.is_some() && crate::app::connection_progress::gateway_step(step))
+            || (step == Step::Vpn && self.vpn_kind == Some(super::vpn::VpnKind::WireGuard))
+        {
             if self.kind == ProfileKind::Rdp {
                 self.rdp_view.page = super::rdp::RdpPage::Advanced;
             } else {
@@ -91,6 +93,13 @@ impl ProfileForm {
         };
         if field == i18n_key::CONNECTIONS_PORT_FORWARDS_SEMICOLON_SEPARATED {
             return self.reveal_pending_forward(window, cx);
+        }
+        if field == i18n_key::CONNECTIONS_WG_PROFILE {
+            self.reveal_field_page(field, cx);
+            self.wireguard = super::wireguard::WireGuardDraft::Error(message);
+            self.tunnel_focus.focus(window);
+            cx.notify();
+            return true;
         }
         if field == i18n_key::ES_CA_FILE
             && self.kind == ProfileKind::Elasticsearch

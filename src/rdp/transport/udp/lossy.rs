@@ -109,14 +109,7 @@ pub(super) async fn connect(
         },
     )
     .await?;
-    let local = socket
-        .socket
-        .local_addr()
-        .map_err(|_| RdpError::Connection)?;
-    let peer = socket
-        .socket
-        .peer_addr()
-        .map_err(|_| RdpError::Connection)?;
+    let (local, peer) = socket.addresses().map_err(|_| RdpError::Connection)?;
     let config = handshake_config(peer, name, fingerprint)?;
     let endpoint = Endpoint::new(local, rtc_shared::TransportProtocol::UDP, None);
     let (send, receive) = mpsc::channel(64);
@@ -124,7 +117,7 @@ pub(super) async fn connect(
     let (ready, completed) = oneshot::channel();
     let task = Arc::new(Task(tokio::spawn(async move {
         if let Err(error) = drive(
-            (socket, udp),
+            (socket, udp, peer),
             request,
             endpoint,
             config,
@@ -152,7 +145,7 @@ pub(super) async fn connect(
 }
 
 async fn drive(
-    (mut socket, mut udp): (Datagram, Connection),
+    (mut socket, mut udp, peer): (Datagram, Connection, SocketAddr),
     request: Request,
     mut dtls: Endpoint,
     config: Arc<rtc_dtls::config::HandshakeConfig>,
@@ -160,10 +153,6 @@ async fn drive(
     incoming: mpsc::Sender<Result<Bytes>>,
     ready: oneshot::Sender<Result<()>>,
 ) -> Result<()> {
-    let peer = socket
-        .socket
-        .peer_addr()
-        .map_err(|_| RdpError::Connection)?;
     let started = Instant::now();
     let mut secured = false;
     let mut ready = Some(ready);

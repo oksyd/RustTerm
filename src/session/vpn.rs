@@ -1,7 +1,8 @@
 //! A VPN lives as long as a route or one of its target streams. Concurrent
-//! connections with the same saved gateway identity share one TLS login.
-use super::stream::NetworkStream;
-use crate::config::{CredentialStore, CstpGateway, ProcessCredentialStore, Secret};
+//! connections with the same saved gateway identity share one authenticated session.
+use super::{stream::NetworkStream, wireguard};
+use crate::config::{CredentialStore, ProcessCredentialStore, Secret, VpnGateway, WireGuardConfig};
+use crate::i18n::{messages as key, tr};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -9,9 +10,18 @@ use std::{
     sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
 };
 
-pub(crate) type SessionSlot = tokio::sync::Mutex<Option<cstp::Session>>;
+#[derive(Clone)]
+pub(crate) enum Session {
+    AnyConnect(cstp::Session),
+    WireGuard(wireguard::Session),
+}
+pub(crate) type SessionSlot = tokio::sync::Mutex<Option<Session>>;
 type Slot = Arc<SessionSlot>;
-type LoginKey = (url::Url, String, [u8; 32]);
+#[derive(PartialEq, Eq, Hash)]
+enum LoginKey {
+    AnyConnect(url::Url, String, [u8; 32]),
+    WireGuard([u8; 32], [u8; 32]),
+}
 
 #[derive(Clone)]
 enum Login {
@@ -20,14 +30,14 @@ enum Login {
 }
 
 #[derive(Clone)]
-pub struct CstpRoute {
-    gateway: CstpGateway,
+pub struct VpnRoute {
+    gateway: VpnGateway,
     login: Login,
     slot: Arc<OnceLock<Slot>>,
 }
 
-impl From<CstpGateway> for CstpRoute {
-    fn from(gateway: CstpGateway) -> Self {
+impl From<VpnGateway> for VpnRoute {
+    fn from(gateway: VpnGateway) -> Self {
         Self {
             gateway,
             login: Login::Saved,
@@ -36,12 +46,12 @@ impl From<CstpGateway> for CstpRoute {
     }
 }
 
-impl CstpRoute {
-    pub(super) fn gateway(&self) -> &CstpGateway {
+impl VpnRoute {
+    pub(super) fn gateway(&self) -> &VpnGateway {
         &self.gateway
     }
 
-    pub(crate) fn for_probe(gateway: CstpGateway, password: Option<Secret>) -> Self {
+    pub(crate) fn for_probe(gateway: VpnGateway, password: Option<Secret>) -> Self {
         Self {
             gateway,
             login: Login::Probe(password.map(Arc::new)),
@@ -49,14 +59,17 @@ impl CstpRoute {
         }
     }
 
-    async fn password(&self) -> io::Result<Arc<Secret>> {
+    async fn secret(&self) -> io::Result<Arc<Secret>> {
         if let Login::Probe(Some(password)) = &self.login {
             return Ok(password.clone());
         }
-        let reference = self.gateway.credential.ok_or_else(|| {
+        let reference = self.gateway.credential().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                crate::i18n::tr(crate::i18n::messages::CONNECTIONS_ENTER_CSTP_PASSWORD),
+                tr(match self.gateway {
+                    VpnGateway::AnyConnect(_) => key::CONNECTIONS_ENTER_CSTP_PASSWORD,
+                    VpnGateway::WireGuard(_) => key::CONNECTIONS_WG_IMPORT_REQUIRED,
+                }),
             )
         })?;
         tokio::task::spawn_blocking(move || ProcessCredentialStore::new().get(reference))
@@ -68,68 +81,119 @@ impl CstpRoute {
 
     pub(crate) async fn open(&self, host: &str, port: u16) -> Result<NetworkStream, String> {
         let (session, slot) = crate::connection_progress::Step::Vpn
-            .during(self.connect())
+            .during(Box::pin(self.connect(false)))
             .await
             .map_err(vpn_error)?;
-        let stream = session.open_tcp(host, port).await.map_err(vpn_error)?;
-        Ok(NetworkStream::Cstp {
-            stream,
-            _session: slot,
-        })
+        match session {
+            Session::AnyConnect(session) => Ok(NetworkStream::Cstp {
+                stream: session.open_tcp(host, port).await.map_err(vpn_error)?,
+                _session: slot,
+            }),
+            Session::WireGuard(session) => {
+                let (stream, peer) = session.open_tcp(host, port).await.map_err(vpn_error)?;
+                Ok(NetworkStream::WireGuard {
+                    stream,
+                    session,
+                    peer,
+                    _session: slot,
+                })
+            }
+        }
     }
 
     pub(crate) async fn verify_gateway(&self) -> Result<(), String> {
         crate::connection_progress::Step::Vpn
-            .during(self.connect())
+            .during(Box::pin(self.connect(true)))
             .await
             .map(drop)
             .map_err(vpn_error)
     }
 
-    async fn connect(&self) -> io::Result<(cstp::Session, Slot)> {
-        let endpoint = self.gateway.endpoint().map_err(io::Error::other)?;
-        let password = self.password().await?;
-        let slot = self.slot.get_or_init(|| match self.login {
-            Login::Saved => shared_slot(&endpoint, &self.gateway.username, &password),
-            Login::Probe(_) => Slot::default(),
-        });
-        let session = {
-            let mut current = slot.lock().await;
-            if let Some(session) = current.as_ref().filter(|session| !session.is_closed()) {
-                session.clone()
-            } else {
-                let session =
-                    cstp::Session::connect(&endpoint, &self.gateway.username, password.expose())
-                        .await?;
+    async fn connect(&self, verify: bool) -> io::Result<(Session, Slot)> {
+        let secret = self.secret().await?;
+        match &self.gateway {
+            VpnGateway::AnyConnect(gateway) => {
+                let url = gateway.endpoint().map_err(io::Error::other)?;
+                let slot = self.slot.get_or_init(|| match self.login {
+                    Login::Saved => shared_slot(LoginKey::AnyConnect(
+                        url.clone(),
+                        gateway.username.clone(),
+                        digest(&secret),
+                    )),
+                    Login::Probe(_) => Slot::default(),
+                });
+                let mut current = slot.lock().await;
+                if let Some(Session::AnyConnect(session)) = current.as_ref()
+                    && !session.is_closed()
+                {
+                    return Ok((Session::AnyConnect(session.clone()), slot.clone()));
+                }
+                let session = Session::AnyConnect(
+                    cstp::Session::connect(&url, &gateway.username, secret.expose()).await?,
+                );
                 *current = Some(session.clone());
-                session
+                Ok((session, slot.clone()))
             }
-        };
-        Ok((session, slot.clone()))
+            VpnGateway::WireGuard(gateway) => {
+                let config = WireGuardConfig::parse(secret.expose()).map_err(io::Error::other)?;
+                if config.endpoint != gateway.endpoint {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        tr(key::CONNECTIONS_WG_IMPORT_REQUIRED),
+                    ));
+                }
+                // A second tunnel with this key pair would move the peer's return
+                // traffic to another UDP port, including during a settings probe.
+                let slot = self.slot.get_or_init(|| {
+                    shared_slot(LoginKey::WireGuard(
+                        config.local_public(),
+                        config.public_key,
+                    ))
+                });
+                let mut current = slot.lock().await;
+                if let Some(Session::WireGuard(session)) = current.as_ref()
+                    && !session.is_closed()
+                {
+                    if !session.matches(&config) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            tr(key::CONNECTIONS_WG_CONFLICT),
+                        ));
+                    }
+                    let session = session.clone();
+                    drop(current);
+                    if verify {
+                        session.verify().await?;
+                    }
+                    return Ok((Session::WireGuard(session), slot.clone()));
+                }
+                let session = Session::WireGuard(wireguard::Session::connect(config).await?);
+                *current = Some(session.clone());
+                Ok((session, slot.clone()))
+            }
+        }
     }
 }
 
 fn vpn_error(error: io::Error) -> String {
-    crate::trf!(
-        crate::i18n::messages::CONNECTIONS_CSTP_FAILED,
-        reason = error.to_string()
-    )
+    crate::trf!(key::CONNECTIONS_VPN_FAILED, reason = error.to_string())
 }
 
-fn shared_slot(endpoint: &url::Url, username: &str, password: &Secret) -> Slot {
+fn digest(password: &Secret) -> [u8; 32] {
     static SALT: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
-    static SESSIONS: LazyLock<Mutex<HashMap<LoginKey, Weak<SessionSlot>>>> =
-        LazyLock::new(Mutex::default);
-    let digest = Sha256::new()
+    Sha256::new()
         .chain_update(SALT.as_bytes())
         .chain_update(password.expose().as_bytes())
         .finalize()
-        .into();
+        .into()
+}
+
+fn shared_slot(key: LoginKey) -> Slot {
+    static SESSIONS: LazyLock<Mutex<HashMap<LoginKey, Weak<SessionSlot>>>> =
+        LazyLock::new(Mutex::default);
     let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
     sessions.retain(|_, slot| slot.strong_count() > 0);
-    let entry = sessions
-        .entry((endpoint.clone(), username.to_owned(), digest))
-        .or_default();
+    let entry = sessions.entry(key).or_default();
     if let Some(slot) = entry.upgrade() {
         return slot;
     }

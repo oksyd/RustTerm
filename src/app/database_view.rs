@@ -374,7 +374,10 @@ impl DatabaseView {
                 })
             ),
         };
-        if let Some(route) = &self.ssh_route {
+        if let Some(vpn) = self.config.server().and_then(|server| server.vpn.as_ref()) {
+            detail.push_str(" · ");
+            detail.push_str(vpn.protocol_name());
+        } else if let Some(route) = &self.ssh_route {
             detail.push_str(&format!(
                 " · {}",
                 rustterm::trf!(i18n_key::REDIS_VIA_SSH_HOST, host = route)

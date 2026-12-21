@@ -118,7 +118,7 @@ impl Note {
 
 fn stage_label(step: Step) -> String {
     tr(match step {
-        Step::Vpn => key::CONNECTIONS_CSTP_VPN,
+        Step::Vpn => key::CONNECTIONS_STEP_VPN,
         Step::Jump(hop) => return rustterm::trf!(key::CONNECTIONS_STEP_JUMP, hop = hop),
         Step::Ssh => key::CONNECTIONS_STEP_SSH,
         Step::SshAuthentication => key::CONNECTIONS_SSH_AUTHENTICATION,

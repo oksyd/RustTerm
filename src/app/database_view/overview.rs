@@ -250,18 +250,23 @@ impl DatabaseView {
         let Some(server) = self.config.server() else {
             return details;
         };
-        let transport = match (self.ssh_route.is_some(), server.tls) {
-            (true, true) => "SSH · TLS",
-            (true, false) => "SSH",
-            (false, true) => "TLS",
-            _ => tr(i18n_key::DATABASE_DIRECT),
+        let route = server
+            .vpn
+            .as_ref()
+            .map(|vpn| vpn.protocol_name())
+            .or_else(|| self.ssh_route.as_ref().map(|_| "SSH"));
+        let transport = match (route, server.tls) {
+            (Some(name), true) => format!("{name} · TLS"),
+            (Some(name), false) => name.to_owned(),
+            (None, true) => "TLS".to_owned(),
+            (None, false) => tr(i18n_key::DATABASE_DIRECT).to_owned(),
         };
         details
             .child(detail(
                 i18n_key::DATABASE_ENDPOINT,
                 format!("{}:{}", server.host, server.port),
             ))
-            .child(detail(i18n_key::DATABASE_TRANSPORT, transport.into()))
+            .child(detail(i18n_key::DATABASE_TRANSPORT, transport))
     }
 }
 

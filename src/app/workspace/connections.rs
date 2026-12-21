@@ -395,12 +395,8 @@ impl Workspace {
                 self.add_database(profile, launch, slot, window, cx);
             }
             Connection::Telnet(config) => {
-                let session = Session::spawn_telnet_with_ssh(
-                    rustterm::session::TelnetOptions {
-                        host: config.host.clone(),
-                        port: config.port,
-                        timeout_secs: config.timeout_secs,
-                    },
+                let session = Session::spawn_telnet_profile(
+                    config.clone(),
                     ssh,
                     80,
                     24,

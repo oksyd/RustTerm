@@ -85,7 +85,7 @@ pub struct SshOptions {
     pub port: u16,
     pub username: String,
     pub auth: SshAuth,
-    pub vpn: Option<super::CstpRoute>,
+    pub vpn: Option<super::VpnRoute>,
     pub known_hosts_path: PathBuf,
     pub timeout_secs: u64,
     pub keepalive_secs: u64,

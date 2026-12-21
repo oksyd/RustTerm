@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     config::{Secret, SqlConfig},
-    session::TunnelConnector,
+    connection_route::NetworkRoute,
 };
 use futures_util::TryStreamExt;
 use std::{error::Error as _, sync::Arc};
@@ -65,16 +65,16 @@ impl Connection {
     pub async fn open(
         config: SqlConfig,
         secret: Secret,
-        tunnel: Option<TunnelConnector>,
+        route: NetworkRoute,
         stop: CancellationToken,
     ) -> Result<Self> {
-        Self::options(config, secret, tunnel, stop)?.connect().await
+        Self::options(config, secret, route, stop)?.connect().await
     }
 
     pub(super) fn options(
         config: SqlConfig,
         secret: Secret,
-        tunnel: Option<TunnelConnector>,
+        route: NetworkRoute,
         stop: CancellationToken,
     ) -> Result<Options> {
         let host = crate::config::known_hosts::normalize_host(&config.host)
@@ -109,7 +109,7 @@ impl Connection {
         Ok(Options {
             driver: Arc::new(driver),
             tls,
-            route: Route::new(tunnel, host, config.port, stop),
+            route: Route::new(route, host, config.port, stop),
         })
     }
 

@@ -314,7 +314,7 @@ impl ProfileForm {
     ) -> anyhow::Result<SshConfig> {
         let get = |key| self.fields.get(key, cx);
         let mut config = SshConfig {
-            vpn: self.vpn_config(current_profiles, cx),
+            vpn: self.vpn_config(current_profiles, cx)?,
             host: get(i18n_key::WORKSPACE_HOST),
             port: parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?,
             username: get(i18n_key::WORKSPACE_USERNAME),

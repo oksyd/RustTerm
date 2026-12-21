@@ -8,8 +8,8 @@ mod transport;
 
 use crate::{
     config::{ElasticsearchAuth, ElasticsearchConfig, Secret},
+    connection_route::{NetworkRoute, SshRoute},
     i18n::messages as msg,
-    session::{HostKeyChallenge, SshOptions, TunnelConnector},
 };
 use base64::Engine;
 use serde::Deserialize;
@@ -18,10 +18,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{
-    runtime::Runtime,
-    sync::{Semaphore, mpsc},
-};
+use tokio::{runtime::Runtime, sync::Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -30,12 +27,14 @@ pub const MAX_INDICES: usize = 2000;
 pub const DEFAULT_QUERY: &str =
     "{\n  \"size\": 100,\n  \"query\": {\n    \"match_all\": {}\n  }\n}";
 
-#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ElasticsearchError {
     #[error("{}", crate::i18n::tr(msg::ES_INVALID_CONFIG))]
     InvalidConfig,
     #[error("{}", crate::i18n::tr(msg::ES_NETWORK))]
     Network,
+    #[error("{0}")]
+    Vpn(String),
     #[error("{}", crate::i18n::tr(msg::ES_UNAUTHORIZED))]
     Unauthorized,
     #[error("{}", crate::i18n::tr(msg::ES_PROTOCOL))]
@@ -106,7 +105,7 @@ impl IndicesApi {
 struct Inner {
     config: ElasticsearchConfig,
     authorization: Secret,
-    tunnel: Option<TunnelConnector>,
+    route: NetworkRoute,
     stop: CancellationToken,
     busy: Arc<Semaphore>,
 }
@@ -129,17 +128,14 @@ impl ElasticsearchClient {
     pub async fn connect(
         config: ElasticsearchConfig,
         secret: Secret,
-        ssh: Option<(SshOptions, mpsc::Sender<HostKeyChallenge>)>,
+        ssh: Option<SshRoute>,
     ) -> Result<Self> {
         let connection = crate::connection_route::Prepared::resolve(config, ssh)
             .map_err(|_| ElasticsearchError::InvalidConfig)?;
         Self::connect_prepared(connection, secret).await
     }
     pub(crate) async fn connect_prepared(
-        connection: crate::connection_route::Prepared<
-            ElasticsearchConfig,
-            (SshOptions, mpsc::Sender<HostKeyChallenge>),
-        >,
+        connection: crate::connection_route::Prepared<ElasticsearchConfig, SshRoute>,
         secret: Secret,
     ) -> Result<Self> {
         connection
@@ -151,21 +147,16 @@ impl ElasticsearchClient {
         let result = runtime()?
             .spawn(crate::connection_progress::Progress::inherit(async move {
                 let (config, route) = connection
-                    .try_map_ssh(async |(options, trust)| {
-                        crate::session::connect_tunnel(options, trust, stop.child_token())
-                            .await
-                            .map_err(|_| ElasticsearchError::Network)
-                    })
-                    .await?
-                    .into_parts();
-                let tunnel = route.into_option();
+                    .connect_ssh(stop.child_token())
+                    .await
+                    .map_err(|_| ElasticsearchError::Network)?;
                 crate::connection_progress::Step::Service.begin();
                 let authorization = authorization(&config, &secret)?;
                 let mut client = Self {
                     inner: Arc::new(Inner {
                         config,
                         authorization,
-                        tunnel,
+                        route,
                         stop,
                         busy: Arc::new(Semaphore::new(1)),
                     }),
@@ -224,10 +215,11 @@ impl ElasticsearchClient {
         let cancel = self.inner.stop.child_token();
         let _guard = cancel.clone().drop_guard();
         let inner = self.inner.clone();
+        let attempt = crate::connection_progress::Progress::current();
         runtime()?
             .spawn_blocking(move || {
                 let _permit = permit;
-                execute(&inner, request, cancel)
+                attempt.enter(|| execute(&inner, request, cancel))
             })
             .await
             .map_err(|_| ElasticsearchError::Network)?
@@ -374,7 +366,7 @@ pub fn format_json(value: &Value) -> Result<String> {
 fn execute(inner: &Inner, request: Request, cancel: CancellationToken) -> Result<Response> {
     let url = request_url(&inner.config, &request)?;
     let started = Instant::now();
-    let agent = transport::agent(&inner.config, inner.tunnel.clone(), cancel.clone())?;
+    let agent = transport::agent(&inner.config, inner.route.clone(), cancel.clone())?;
     let (method, body) = match &request {
         Request::Search { body, .. } => ("POST", body.as_bytes()),
         _ => ("GET", &[][..]),

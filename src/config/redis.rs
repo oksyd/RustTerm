@@ -1,13 +1,12 @@
 use crate::i18n::messages as i18n_key;
 
 use super::credentials::{CredentialRef, validate_reference};
-use super::{ConfigError, Result, invalid, known_hosts, validate_text};
+use super::{ConfigError, Result, VpnGateway, invalid, known_hosts, validate_text};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// A connection to one Redis server, directly or through a saved SSH profile.
-/// Passwords live only in the
-/// credential store; TLS always validates the server certificate and hostname.
+/// Redis uses the same direct, SSH or VPN route for every node.
+/// Passwords live only in the credential store. TLS validates the server certificate and hostname.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RedisConfig {
@@ -20,6 +19,8 @@ pub struct RedisConfig {
     pub timeout_secs: u64,
     /// When set, Redis host/port are resolved and reached from this SSH server.
     pub ssh_profile: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnGateway>,
     pub topology: RedisTopology,
     pub nodes: Vec<RedisEndpoint>,
     pub sentinel_service: Option<String>,
@@ -79,6 +80,7 @@ impl Default for RedisConfig {
             tls: false,
             timeout_secs: 10,
             ssh_profile: None,
+            vpn: None,
             topology: RedisTopology::Standalone,
             nodes: Vec::new(),
             sentinel_service: None,
@@ -94,6 +96,7 @@ impl RedisConfig {
             && self.username == other.username
             && self.tls == other.tls
             && self.ssh_profile == other.ssh_profile
+            && VpnGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
             && self.topology == other.topology
             && self.nodes == other.nodes
             && self.sentinel_service == other.sentinel_service
@@ -156,11 +159,7 @@ impl RedisConfig {
             validate_text(username, 256, i18n_key::REDIS_REDIS_ACL_USERNAME)
                 .map_err(|error| error.at_field(i18n_key::REDIS_ACL_USERNAME_OPTIONAL))?;
         }
-        if self.ssh_profile.is_some_and(|id| id.is_nil()) {
-            return Err(invalid(
-                i18n_key::REDIS_THE_SSH_TUNNEL_PROFILE_ID_CANNOT_BE_NIL,
-            ));
-        }
+        super::vpn::validate_route(self.ssh_profile, self.vpn.as_ref())?;
         validate_reference(&self.credential)
     }
 }

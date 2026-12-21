@@ -1,5 +1,5 @@
 use super::{DatabaseError, Result};
-use crate::session::TunnelConnector;
+use crate::connection_route::NetworkRoute;
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::{
     io::{AsyncRead, AsyncWrite, copy_bidirectional},
@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(super) struct Route {
-    tunnel: Option<TunnelConnector>,
+    network: NetworkRoute,
     host: String,
     port: u16,
     stop: CancellationToken,
@@ -21,14 +21,9 @@ impl Route {
         self.port
     }
 
-    pub fn new(
-        tunnel: Option<TunnelConnector>,
-        host: String,
-        port: u16,
-        stop: CancellationToken,
-    ) -> Self {
+    pub fn new(network: NetworkRoute, host: String, port: u16, stop: CancellationToken) -> Self {
         Self {
-            tunnel,
+            network,
             host,
             port,
             stop,
@@ -39,13 +34,20 @@ impl Route {
         if self.stop.is_cancelled() {
             return Err(DatabaseError::Disconnected);
         }
-        let Some(tunnel) = &self.tunnel else {
+        if matches!(self.network, NetworkRoute::Direct) {
             return Ok(None);
-        };
+        }
         let stream = tokio::select! {
             biased;
             _ = self.stop.cancelled() => return Err(DatabaseError::Disconnected),
-            stream = tunnel.open(self.host.clone(), self.port) => stream.map_err(|(kind, _)| super::ssh_error(kind))?,
+            stream = self.network.open(&self.host, self.port) => stream.map_err(|error| {
+                use crate::connection_route::OpenError;
+                match error {
+                    OpenError::Ssh(kind, _) => super::ssh_error(kind),
+                    OpenError::Vpn(message) => DatabaseError::Vpn(message),
+                    OpenError::Direct(_) => DatabaseError::Connection,
+                }
+            })?,
         };
         Forward::start(stream, self.stop.clone()).await.map(Some)
     }

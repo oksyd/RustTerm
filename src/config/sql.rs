@@ -1,7 +1,7 @@
 use crate::i18n::messages as i18n_key;
 
 use super::credentials::{CredentialRef, validate_reference};
-use super::{Result, invalid, known_hosts, validate_text};
+use super::{Result, VpnGateway, invalid, known_hosts, validate_text};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -43,6 +43,8 @@ pub struct SqlConfig {
     pub query_timeout_secs: u64,
     pub credential: Option<CredentialRef>,
     pub ssh_profile: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnGateway>,
 }
 
 impl SqlConfig {
@@ -69,6 +71,7 @@ impl SqlConfig {
             query_timeout_secs: query_timeout(),
             credential: None,
             ssh_profile: None,
+            vpn: None,
         }
     }
 
@@ -98,11 +101,7 @@ impl SqlConfig {
                 i18n_key::DATABASE_QUERY_TIMEOUT_SECONDS
             }));
         }
-        if self.ssh_profile.is_some_and(|id| id.is_nil()) {
-            return Err(invalid(
-                i18n_key::REDIS_THE_SSH_TUNNEL_PROFILE_ID_CANNOT_BE_NIL,
-            ));
-        }
+        super::vpn::validate_route(self.ssh_profile, self.vpn.as_ref())?;
         validate_reference(&self.credential)
     }
 
@@ -113,6 +112,7 @@ impl SqlConfig {
             && self.database == other.database
             && self.tls == other.tls
             && self.ssh_profile == other.ssh_profile
+            && VpnGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
     }
 }
 

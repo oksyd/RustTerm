@@ -12,7 +12,7 @@ mod sqlite;
 pub mod table;
 #[cfg(test)]
 #[path = "../../tests/database/wire.rs"]
-mod test_wire;
+pub(crate) mod test_wire;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -21,7 +21,7 @@ pub use session::TransactionStatus;
 use session::{CancelHandle, Command, Connection, QueryRows, TransactionAction, actor};
 
 use crate::config::{DatabaseConfig, Secret, SqlEngine, SqliteConfig};
-use crate::session::{HostKeyChallenge, SshOptions};
+use crate::connection_route::SshRoute;
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
@@ -49,6 +49,8 @@ pub enum DatabaseError {
         crate::i18n::tr(i18n_key::DATABASE_INVALID_DATABASE_CONNECTION_SETTINGS)
     )]
     InvalidConfig,
+    #[error("{0}")]
+    Vpn(String),
     #[error(
         "{}",
         crate::i18n::tr(i18n_key::DATABASE_THE_SQLITE_FILE_ALREADY_EXISTS_CHOOSE_ANOTHER_PATH)
@@ -273,25 +275,22 @@ impl DatabaseClient {
     pub async fn connect(
         config: DatabaseConfig,
         secret: Secret,
-        ssh: Option<(SshOptions, mpsc::Sender<HostKeyChallenge>)>,
+        ssh: Option<SshRoute>,
     ) -> Result<Self> {
         let connection = crate::connection_route::Prepared::resolve(config, ssh)
             .map_err(|_| DatabaseError::InvalidConfig)?;
         Self::connect_prepared(connection, secret).await
     }
     pub(crate) async fn connect_prepared(
-        connection: crate::connection_route::Prepared<
-            DatabaseConfig,
-            (SshOptions, mpsc::Sender<HostKeyChallenge>),
-        >,
+        connection: crate::connection_route::Prepared<DatabaseConfig, SshRoute>,
         secret: Secret,
     ) -> Result<Self> {
-        let (config, route) = connection.into_parts();
+        let config = connection.destination();
         config
             .validate()
             .map_err(|_| DatabaseError::InvalidConfig)?;
         let engine = config.engine();
-        let read_only = matches!(&config, DatabaseConfig::Sqlite(config) if config.read_only);
+        let read_only = matches!(config, DatabaseConfig::Sqlite(config) if config.read_only);
         let server = config.server();
         if secret.expose().len() > 65_536 || (server.is_none() && !secret.expose().is_empty()) {
             return Err(DatabaseError::InvalidConfig);
@@ -308,21 +307,17 @@ impl DatabaseClient {
         let monitor_timeout =
             Duration::from_secs(config.server().map_or(10, |c| c.timeout_secs).clamp(1, 30));
         let attempt = crate::connection_progress::Progress::current();
+        let query_timeout = Duration::from_secs(config.query_timeout_secs());
+        let connection_timeout =
+            Duration::from_secs(config.server().map_or(10, |config| config.timeout_secs));
         runtime()?.spawn(async move {
             let guard = worker_stop.clone().drop_guard();
-            let query_timeout = Duration::from_secs(config.query_timeout_secs());
-            let connection_timeout =
-                Duration::from_secs(config.server().map_or(10, |config| config.timeout_secs));
             let opening_stop = worker_stop.clone();
             let open = async move {
-                let tunnel = match route {
-                    crate::connection_route::Route::Ssh((options, trust)) => Some(
-                        crate::session::connect_tunnel(options, trust, opening_stop.child_token())
-                            .await
-                            .map_err(|(kind, _)| ssh_error(kind))?,
-                    ),
-                    crate::connection_route::Route::Direct => None,
-                };
+                let (config, route) = connection
+                    .connect_ssh(opening_stop.child_token())
+                    .await
+                    .map_err(|(kind, _)| ssh_error(kind))?;
                 let step = if matches!(config, DatabaseConfig::Sqlite(_)) {
                     crate::connection_progress::Step::DatabaseFile
                 } else {
@@ -331,7 +326,7 @@ impl DatabaseClient {
                 step.begin();
                 tokio::time::timeout(
                     connection_timeout,
-                    Connection::open(config, secret, tunnel, opening_stop.clone()),
+                    Connection::open(config, secret, route, opening_stop.clone()),
                 )
                 .await
                 .map_err(|_| DatabaseError::Timeout)?

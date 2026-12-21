@@ -22,6 +22,7 @@ use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 
 #[derive(Default)]
 struct Events {
+    gateway: Mutex<Option<server::Handle>>,
     routes: Mutex<std::collections::HashMap<(String, u32), std::net::SocketAddr>>,
     authentications: AtomicUsize,
     shell_channels: AtomicUsize,
@@ -88,7 +89,7 @@ impl server::Handler for Handler {
         _originator: &str,
         _originator_port: u32,
         reply: server::ChannelOpenHandle,
-        _session: &mut server::Session,
+        session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         self.events
             .destinations
@@ -105,6 +106,7 @@ impl server::Handler for Handler {
                 .copied();
             if let Some(target) = target {
                 let mut remote = tokio::net::TcpStream::connect(target).await?;
+                *self.events.gateway.lock().unwrap() = Some(session.handle());
                 reply.accept().await;
                 tokio::spawn(async move {
                     let mut channel = channel.into_stream();

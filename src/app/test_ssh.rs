@@ -95,29 +95,31 @@ pub fn with_session_outputs<const N: usize>(
     let bytes =
         outputs.map(|(path, output)| format!("\x1b]7;file://test{path}\x07{output}").into_bytes());
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (config, sessions) = runtime.block_on(async {
+    let path = dir.join("ssh/known_hosts.toml");
+    let config = runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let path = dir.join("ssh/known_hosts.toml");
-        let config = serve(listener, &path, bytes);
-        let sessions: [Session; N] = std::array::from_fn(|_| {
-            let mut options =
-                SshOptions::from_config(&config, &Secret::new("test".into()), path.clone());
-            configure(&mut options);
-            Session::spawn_ssh(options, 80, 24, 100).unwrap()
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while sessions
-                .iter()
-                .any(|session| session.sftp().is_none() || session.current_directory().is_none())
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        serve(listener, &path, bytes)
+    });
+    // The server assigns outputs in accept order. Wait for each shell's OSC 7
+    // before spawning the next client so the returned array keeps that order.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let sessions = std::array::from_fn(|_| {
+        let mut options =
+            SshOptions::from_config(&config, &Secret::new("test".into()), path.clone());
+        configure(&mut options);
+        let session = Session::spawn_ssh(options, 80, 24, 100).unwrap();
+        let mut changes = session.subscribe_changes();
+        runtime.block_on(async {
+            while session.sftp().is_none() || session.current_directory().is_none() {
+                tokio::time::timeout_at(deadline, changes.changed())
+                    .await
+                    .expect("SSH fixture did not publish its working directory")
+                    .unwrap();
             }
-        })
-        .await
-        .unwrap();
-        (config, sessions)
+        });
+        session
     });
     (runtime, config, sessions)
 }

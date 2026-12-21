@@ -209,7 +209,10 @@ impl Role {
     fn reference(self, profile: &Profile) -> Option<crate::config::CredentialRef> {
         match self {
             Self::Login => profile.connection.credential_ref(),
-            Self::Gateway => profile.connection.vpn_gateway().and_then(|g| g.credential),
+            Self::Gateway => profile
+                .connection
+                .vpn_gateway()
+                .and_then(|g| g.credential()),
             Self::RdpGateway => profile
                 .connection
                 .rdp_gateway_account()
@@ -228,7 +231,7 @@ impl Role {
             }
             Self::Gateway => {
                 if let Some(vpn) = profile.connection.vpn_gateway_mut() {
-                    vpn.credential = value;
+                    vpn.set_credential(value);
                 }
             }
         }

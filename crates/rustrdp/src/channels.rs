@@ -317,6 +317,10 @@ impl Channels {
         self.clipboard.local_ready()
     }
 
+    pub fn take_clipboard_length_mismatch(&mut self) -> Option<crate::ClipboardLengthMismatch> {
+        self.clipboard.length_mismatch.take()
+    }
+
     pub fn clipboard_file_streams_available(&self) -> bool {
         self.channel_id(Kind::Clipboard).is_ok() && self.clipboard.file_streams_available()
     }

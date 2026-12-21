@@ -2,7 +2,6 @@ redis-a-redis-ssh-tunnel-must-reference-an-existing-ssh-profile = Redis SSH 隧�
 
 redis-acl-username-optional = ACL 用户名（可选）
 
-redis-add-an-ssh-profile-first-to-connect-through-a-tunnel = 要通过隧道连接，请先添加 SSH 配置。
 
 redis-add-entry = 添加条目
 
@@ -363,7 +362,6 @@ redis-the-selected-ssh-profile-is-no-longer-available-choose-another = 所选 SS
 
 redis-the-ssh-profile-for-this-redis-connection-is-unavailable-edit = 此 Redis 连接使用的 SSH 配置不可用。请先修改隧道设置再重新连接。
 
-redis-the-ssh-tunnel-profile-id-cannot-be-nil = SSH 隧道配置 ID 不能为空
 
 redis-this-change-cannot-be-undone = 此操作无法撤销。
 

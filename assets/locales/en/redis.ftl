@@ -2,7 +2,6 @@ redis-a-redis-ssh-tunnel-must-reference-an-existing-ssh-profile = A Redis SSH tu
 
 redis-acl-username-optional = ACL username (optional)
 
-redis-add-an-ssh-profile-first-to-connect-through-a-tunnel = Add an SSH profile first to connect through a tunnel.
 
 redis-add-entry = Add entry
 
@@ -379,7 +378,6 @@ redis-the-selected-ssh-profile-is-no-longer-available-choose-another = The selec
 
 redis-the-ssh-profile-for-this-redis-connection-is-unavailable-edit = The SSH profile for this Redis connection is unavailable. Edit its tunnel settings before reconnecting.
 
-redis-the-ssh-tunnel-profile-id-cannot-be-nil = The SSH tunnel profile ID cannot be nil
 
 redis-this-change-cannot-be-undone = This change cannot be undone.
 

@@ -1,4 +1,4 @@
-use crate::session::state::LifecycleEvent;
+use crate::{connection_route::Route, session::state::LifecycleEvent};
 
 use crate::i18n::messages as i18n_key;
 
@@ -31,14 +31,14 @@ type TelnetResult<T> = std::result::Result<T, (FailureKind, String)>;
 
 pub(super) async fn run(
     options: TelnetOptions,
-    ssh: Option<SshOptions>,
+    route: Route<SshOptions>,
     terminal: Terminal,
     columns: u16,
     rows: u16,
     commands: mpsc::Receiver<ActorCommand>,
     shared: Arc<Shared>,
 ) {
-    let transport = match connect(options, ssh, columns, rows, shared.clone()).await {
+    let transport = match connect(options, route, columns, rows, shared.clone()).await {
         Ok(transport) => Some(transport),
         Err((kind, message)) => {
             if !matches!(shared.current_state(), SessionState::Failed { .. }) {
@@ -56,27 +56,36 @@ pub(super) async fn run(
 
 async fn connect(
     options: TelnetOptions,
-    ssh: Option<SshOptions>,
+    route: Route<SshOptions>,
     columns: u16,
     rows: u16,
     shared: Arc<Shared>,
 ) -> TelnetResult<Transport> {
-    if let Some(ssh) = ssh {
-        let tunnel = super::ssh::connection::connect_tunnel_ui(
-            ssh,
-            super::ssh::connection::Ui::Terminal(shared.clone()),
-            shared.io_stop.child_token(),
-            None,
-        )
-        .await?;
-        crate::connection_progress::Step::Destination.begin();
-        let stream = tunnel.open(options.host, options.port).await?;
-        return Ok(transport(NetworkStream::Ssh(stream), columns, rows, shared));
-    }
+    let vpn = match route {
+        Route::Direct => None,
+        Route::Vpn(vpn) => Some(vpn),
+        Route::Ssh(ssh) => {
+            let tunnel = super::ssh::connection::connect_tunnel_ui(
+                ssh,
+                super::ssh::connection::Ui::Terminal(shared.clone()),
+                shared.io_stop.child_token(),
+                None,
+            )
+            .await?;
+            crate::connection_progress::Step::Destination.begin();
+            let stream = tunnel.open(options.host, options.port).await?;
+            return Ok(transport(NetworkStream::Ssh(stream), columns, rows, shared));
+        }
+    };
     crate::connection_progress::Step::Destination.begin();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(options.timeout_secs.clamp(1, 600));
     let connect = async {
+        if let Some(vpn) = vpn {
+            return Box::pin(vpn.open(&options.host, options.port))
+                .await
+                .map_err(|reason| (FailureKind::Network, reason));
+        }
         let addresses: Vec<_> = tokio::net::lookup_host((options.host.as_str(), options.port))
             .await
             .map_err(|error| (FailureKind::Dns, error.to_string()))?
@@ -87,14 +96,14 @@ async fn connect(
         stream
             .set_nodelay(true)
             .map_err(|error| (FailureKind::Network, error.to_string()))?;
-        Ok::<_, (FailureKind, String)>(stream)
+        Ok(NetworkStream::Tcp(stream))
     };
     let stream = tokio::select! {
         _ = shared.io_stop.cancelled() => return Err((FailureKind::Network, String::new())),
         result = tokio::time::timeout_at(deadline, connect) => result
             .map_err(|_| (FailureKind::Timeout, crate::i18n::tr(i18n_key::CONNECTIONS_TELNET_CONNECTION_TIMED_OUT).into()))??,
     };
-    Ok(transport(NetworkStream::Tcp(stream), columns, rows, shared))
+    Ok(transport(stream, columns, rows, shared))
 }
 
 fn transport(stream: NetworkStream, columns: u16, rows: u16, shared: Arc<Shared>) -> Transport {
@@ -674,6 +683,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wireguard_profile_with_no_import_fails_instead_of_opening_telnet_directly() {
+        use crate::{
+            config::{TelnetConfig, VpnGateway, WireGuardGateway},
+            connection_progress::{Progress, Step},
+            session::Session,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = TelnetConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            vpn: Some(VpnGateway::WireGuard(WireGuardGateway {
+                endpoint: "vpn.example:51820".into(),
+                credential: None,
+            })),
+            ..Default::default()
+        };
+        let (attempt, path) = Progress::channel();
+        let session = attempt
+            .enter(|| Session::spawn_telnet_profile(config, None, 80, 24, 0))
+            .unwrap();
+        let mut changes = session.subscribe_changes();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session.state() == SessionState::Connecting {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(session.state(), SessionState::Failed { .. }));
+        assert_eq!(path.borrow().current, Some(Step::Vpn));
+        session.close();
+    }
+
+    #[tokio::test]
     async fn loopback_transports_input_resize_and_retains_output_before_eof() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -706,7 +750,7 @@ mod tests {
                     port: address.port(),
                     timeout_secs: 1,
                 },
-                None,
+                Route::Direct,
                 80,
                 24,
                 shared.clone(),

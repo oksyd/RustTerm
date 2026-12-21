@@ -90,6 +90,7 @@ rdp-could-not-connect-to-the-rdp-server = Could not connect to the RDP server
 rdp-connection-failed = RDP connection failed
 rdp-stage-resolve = Resolving the server address
 rdp-stage-connect = Connecting to the server port
+rdp-stage-ssh-tunnel = SSH tunnel
 rdp-stage-socket-setup = Configuring the network connection
 rdp-stage-negotiation = Negotiating the RDP connection
 rdp-stage-tls = Establishing the secure connection

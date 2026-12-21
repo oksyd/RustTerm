@@ -128,7 +128,7 @@ pub use reconnect::AutoReconnectCookie;
 
 pub use channels::audio::{AudioEvent, AudioFormat, AudioSamples, AudioToken};
 pub use channels::audio_input::{CaptureEvent, CaptureRequest};
-pub use channels::clipboard::encode_clipboard_file_descriptors;
+pub use channels::clipboard::{ClipboardLengthMismatch, encode_clipboard_file_descriptors};
 pub use channels::rdpei::{
     PenAttributes, PenFrame, PenPhase, TouchAttributes, TouchContact, TouchFrame, TouchPhase,
 };

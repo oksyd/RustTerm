@@ -1297,11 +1297,11 @@ fn vpn_gateway_changes_reset_target_identity_and_reject_ambiguous_routes() {
         );
     }
     let ssh = SshConfig {
-        vpn: Some(gateway.clone()),
+        vpn: Some(VpnGateway::AnyConnect(gateway.clone())),
         ..Default::default()
     };
     let rdp = RdpConfig {
-        vpn: Some(gateway.clone()),
+        vpn: Some(VpnGateway::AnyConnect(gateway.clone())),
         username: "desktop".into(),
         ..Default::default()
     };
@@ -1331,14 +1331,14 @@ fn vpn_gateway_changes_reset_target_identity_and_reject_ambiguous_routes() {
     ] {
         assert_eq!(
             ssh.same_auth_identity(&SshConfig {
-                vpn: new.clone(),
+                vpn: new.clone().map(VpnGateway::AnyConnect),
                 ..ssh.clone()
             }),
             keep_identity
         );
         assert_eq!(
             rdp.same_server(&RdpConfig {
-                vpn: new,
+                vpn: new.map(VpnGateway::AnyConnect),
                 ..rdp.clone()
             }),
             keep_identity
@@ -1473,11 +1473,11 @@ fn pve_route_credentials_and_guest_links_round_trip_and_reject_dangling_referenc
     tunnelled.set_vm_connection(101, Some(gateway.id));
     let vpn = PveConfig {
         ssh_profile: None,
-        vpn: Some(CstpGateway {
+        vpn: Some(VpnGateway::AnyConnect(CstpGateway {
             url: "https://vpn.example".into(),
             username: "operator".into(),
             credential: Some(vpn_password),
-        }),
+        })),
         ..tunnelled.clone()
     };
     let mut config = AppConfig {
@@ -1544,4 +1544,92 @@ fn managed_ssh_auth_marks_saved_profiles_as_newer_than_the_path_only_reader() {
             ..
         })
     ));
+}
+
+#[test]
+fn network_profiles_bind_the_session_and_vault_to_their_vpn_route() {
+    let ssh = Profile::ssh(
+        "Gateway",
+        SshConfig {
+            host: "gateway.test".into(),
+            username: "operator".into(),
+            ..Default::default()
+        },
+    );
+    let reference = CredentialRef::new();
+    for direct in [
+        Connection::Telnet(TelnetConfig {
+            host: "console.test".into(),
+            ..Default::default()
+        }),
+        Connection::Redis(RedisConfig::default()),
+        Connection::Elasticsearch(ElasticsearchConfig::default()),
+        Connection::Mysql(SqlConfig::mysql()),
+        Connection::Postgres(SqlConfig::postgres()),
+        Connection::ClickHouse(SqlConfig::clickhouse()),
+    ] {
+        let options = toml::to_string(&direct).unwrap();
+        assert!(!options.contains("vpn"));
+        let text = format!(
+            "{options}\n[options.vpn]\nendpoint = 'vpn.test:51820'\ncredential = '{}'\n",
+            reference.0
+        );
+        let connection: Connection = toml::from_str(&text).unwrap();
+        assert!(!direct.same_session_target(&connection));
+        let mut app = AppConfig {
+            profiles: vec![
+                ssh.clone(),
+                Profile {
+                    id: Uuid::new_v4(),
+                    name: "Internal".into(),
+                    group: None,
+                    connection: connection.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+        app.validate().unwrap();
+        assert!(app.uses_credential(reference));
+        let saved: AppConfig = toml::from_str(&toml::to_string(&app).unwrap()).unwrap();
+        assert_eq!(saved.profiles[1].connection, connection);
+        let conflicting = text.replace(
+            "[options.vpn]",
+            &format!("ssh_profile = '{}'\n[options.vpn]", ssh.id),
+        );
+        app.profiles[1].connection = toml::from_str(&conflicting).unwrap();
+        assert!(app.validate().is_err());
+        app.profiles[1].connection = toml::from_str(&text.replace(":51820", ":0")).unwrap();
+        assert!(app.validate().is_err());
+    }
+}
+
+#[test]
+fn wireguard_profiles_round_trip_only_endpoint_and_gateway_vault_reference() {
+    let id = CredentialRef::new();
+    let text = format!(
+        "type='rdp'\n[options]\nhost='desktop.test'\nusername='test'\n[options.vpn]\nendpoint='vpn.test:51820'\ncredential='{}'\n",
+        id.0
+    );
+    let connection: Connection = toml::from_str(&text).unwrap();
+    let profile = Profile::rdp(
+        "Office",
+        match connection {
+            Connection::Rdp(rdp) => *rdp,
+            _ => panic!("RDP profile expected"),
+        },
+    );
+    assert_eq!(profile.credential_references().collect::<Vec<_>>(), [id]);
+    let encoded = toml::to_string(&profile).unwrap();
+    assert!(encoded.contains("vpn.test:51820"));
+    assert_eq!(
+        toml::from_str::<Profile>(&encoded).unwrap().connection,
+        profile.connection
+    );
+    for extra in [
+        "private_key='sensitive'",
+        "url='https://vpn.test'",
+        "username='operator'",
+    ] {
+        assert!(toml::from_str::<Connection>(&format!("{text}{extra}")).is_err());
+    }
 }

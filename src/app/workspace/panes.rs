@@ -11,7 +11,7 @@ use crate::app::redis_view::{RedisLaunch, RedisView};
 use crate::app::terminal_view::TerminalView;
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Window};
-use rustterm::config::{Connection, LocalConfig, Profile, RdpViewState, SqlEngine};
+use rustterm::config::{Connection, LocalConfig, Profile, RdpViewState, SqlEngine, VpnGateway};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
 use rustterm::session::{LocalOptions, Session};
@@ -208,7 +208,10 @@ impl Workspace {
             .and_then(|(_, ssh)| ssh.vpn.as_ref())
             .or(rdp.vpn.as_ref())
         {
-            labels.push(display_name(display_authority(&vpn.url)));
+            labels.push(display_name(display_authority(match vpn {
+                VpnGateway::AnyConnect(gateway) => &gateway.url,
+                VpnGateway::WireGuard(gateway) => &gateway.endpoint,
+            })));
         }
         if let Some(gateway) = &rdp.gateway {
             labels.push(display_name(display_authority(gateway)));
@@ -821,18 +824,19 @@ impl Workspace {
     ) {
         let id = slot.id;
         let refocus = self.reconnect_focus(id, window, cx);
-        let (preview, audio) = match self.panes.get(&id) {
+        let (preview, audio, bar_position) = match self.panes.get(&id) {
             Some(Pane::Rdp(previous)) => previous.update(cx, |view, _| {
                 launch.view = Some(view.view_state());
                 (
                     view.take_desktop_preview(&launch.config),
                     view.session_audio(),
+                    Some(view.fullscreen_bar_position()),
                 )
             }),
-            _ => (None, Default::default()),
+            _ => Default::default(),
         };
         let view = cx.new(|cx| {
-            RdpView::new(
+            let mut view = RdpView::new(
                 id,
                 profile.name.clone(),
                 launch,
@@ -840,11 +844,15 @@ impl Workspace {
                 self.host_state(window).clone(),
                 window,
                 cx,
-            )
+            );
+            if let Some(position) = bar_position {
+                view.set_fullscreen_bar_position(position, cx);
+            }
+            if let Some(preview) = preview {
+                view.restore_desktop_preview(preview, cx);
+            }
+            view
         });
-        if let Some(preview) = preview {
-            view.update(cx, |view, cx| view.restore_desktop_preview(preview, cx));
-        }
         self.install_pane(id, Pane::Rdp(view), cx);
         self.mount_pane(slot, profile, refocus, window, cx);
     }
@@ -1439,7 +1447,7 @@ pub(super) fn same_ssh_target(previous: &Connection, next: &Connection) -> bool 
     let (Connection::Ssh(previous), Connection::Ssh(next)) = (previous, next) else {
         return false;
     };
-    rustterm::config::CstpGateway::same_route(previous.vpn.as_ref(), next.vpn.as_ref())
+    VpnGateway::same_route(previous.vpn.as_ref(), next.vpn.as_ref())
         && previous.host == next.host
         && previous.port == next.port
         && previous.username == next.username
@@ -1497,6 +1505,51 @@ mod tests {
             };
             view.clone()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn fullscreen_reconnect_keeps_the_dragged_connection_bar_in_place(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let profile = Profile::rdp(
+            "Desktop",
+            rustterm::config::RdpConfig {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                username: "test".into(),
+                ..Default::default()
+            },
+        );
+        let id = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_test_desktop(&profile, None, window, cx);
+            window.toggle_fullscreen();
+            cx.notify();
+            ws.primary.focused()
+        });
+        cx.run_until_parked();
+        let handle = cx.debug_bounds("rdp-session-title").unwrap().center();
+        let destination = handle + gpui::point(gpui::px(80.), gpui::px(0.));
+        let button = gpui::MouseButton::Left;
+        cx.simulate_mouse_down(handle, button, Default::default());
+        cx.simulate_mouse_move(destination, button, Default::default());
+        cx.simulate_mouse_up(destination, button, Default::default());
+        assert_eq!(
+            cx.debug_bounds("rdp-session-title").unwrap().center(),
+            destination
+        );
+        owner.update_in(cx, |ws, window, cx| {
+            ws.panes[&id].close(cx);
+            ws.open_test_desktop(&profile, Some(id), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("rdp-session-title").unwrap().center(),
+            destination
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1842,7 +1895,12 @@ mod tests {
         cx.run_until_parked();
         let host = cx.read(|cx| ws.read(cx).pane_window(id).unwrap());
         host.update(&mut cx.cx, |_, window, cx| {
-            ws.read(cx).panes[&id].focus_handle(cx).focus(window)
+            let Pane::Rdp(view) = &ws.read(cx).panes[&id] else {
+                panic!("expected desktop")
+            };
+            let view = view.clone();
+            view.read(cx).focus_handle().focus(window);
+            view.update(cx, |view, cx| view.set_fullscreen_bar_position(0.25, cx));
         })
         .unwrap();
         ws.update_in(cx, |ws, window, cx| {
@@ -1886,6 +1944,7 @@ mod tests {
             let Pane::Rdp(view) = &ws.panes[&id] else {
                 panic!("expected desktop")
             };
+            assert_eq!(view.read(cx).fullscreen_bar_position(), 0.25);
             view.update(cx, |view, cx| {
                 view.close(cx);
                 cx.emit(PaneEvent::Close(id));
@@ -2264,11 +2323,11 @@ mod tests {
                 "jump_user" => changed.jump_hosts[0].username = "other-user".into(),
                 "jump_count" => changed.jump_hosts.clear(),
                 "vpn" => {
-                    changed.vpn = Some(rustterm::config::CstpGateway {
+                    changed.vpn = Some(VpnGateway::AnyConnect(rustterm::config::CstpGateway {
                         url: "https://vpn.example.test".into(),
                         username: "office".into(),
                         credential: None,
-                    })
+                    }))
                 }
                 _ => unreachable!(),
             }

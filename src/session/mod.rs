@@ -2,6 +2,7 @@
 //! Hiding only suppresses snapshots; disconnecting freezes a readable archive;
 //! closing releases the actor and its retained history.
 
+use crate::connection_route::{Prepared, Route};
 use crate::session::state::LifecycleEvent;
 
 use crate::i18n::messages as i18n_key;
@@ -24,7 +25,8 @@ pub(crate) mod stream;
 mod telnet;
 mod transport;
 mod vpn;
-pub use vpn::CstpRoute;
+pub(crate) mod wireguard;
+pub use vpn::VpnRoute;
 mod zmodem;
 
 pub use crate::terminal::SelectionKind;
@@ -434,8 +436,35 @@ impl Session {
         Self::spawn_telnet_with_ssh(options, None, columns, rows, history)
     }
     pub fn spawn_telnet_with_ssh(
-        mut options: TelnetOptions,
+        options: TelnetOptions,
         ssh: Option<SshOptions>,
+        columns: u16,
+        rows: u16,
+        history: usize,
+    ) -> Result<Self> {
+        let route = ssh.map_or(Route::Direct, Route::Ssh);
+        Self::spawn_telnet_routed(options, route, columns, rows, history)
+    }
+    pub fn spawn_telnet_profile(
+        config: crate::config::TelnetConfig,
+        ssh: Option<SshOptions>,
+        columns: u16,
+        rows: u16,
+        history: usize,
+    ) -> Result<Self> {
+        let (config, route) = Prepared::resolve(config, ssh)
+            .map_err(|_| anyhow::anyhow!(crate::i18n::tr(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE)))?
+            .into_parts();
+        let options = TelnetOptions {
+            host: config.host,
+            port: config.port,
+            timeout_secs: config.timeout_secs,
+        };
+        Self::spawn_telnet_routed(options, route, columns, rows, history)
+    }
+    fn spawn_telnet_routed(
+        mut options: TelnetOptions,
+        route: Route<SshOptions>,
         columns: u16,
         rows: u16,
         history: usize,
@@ -450,7 +479,7 @@ impl Session {
         handle.shared.local_echo.store(true, Ordering::Release);
         runtime.spawn(crate::connection_progress::Progress::inherit(telnet::run(
             options,
-            ssh,
+            route,
             terminal,
             columns,
             rows,

@@ -1,6 +1,7 @@
-use crate::session::TunnelConnector;
+use crate::connection_route::NetworkRoute;
+use crate::session::stream::NetworkStream;
 use std::{fmt, future::Future, io, time::Duration};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use ureq::unversioned::{
     resolver::{ResolvedSocketAddrs, Resolver},
@@ -14,7 +15,7 @@ pub(crate) fn tls_config(roots: ureq::tls::RootCerts) -> ureq::tls::TlsConfig {
         .build()
 }
 
-/// DNS is performed by the connector (or SSH server), never by the HTTP layer.
+/// DNS is performed by the selected route, never by the HTTP layer.
 #[derive(Debug)]
 pub(crate) struct RemoteResolver;
 impl Resolver for RemoteResolver {
@@ -32,7 +33,7 @@ impl Resolver for RemoteResolver {
 
 pub(crate) struct HttpConnector {
     pub(crate) handle: tokio::runtime::Handle,
-    pub(crate) tunnel: Option<TunnelConnector>,
+    pub(crate) route: NetworkRoute,
     pub(crate) stop: CancellationToken,
 }
 impl fmt::Debug for HttpConnector {
@@ -40,8 +41,16 @@ impl fmt::Debug for HttpConnector {
         f.write_str("HttpConnector")
     }
 }
-trait Socket: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Socket for T {}
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct VpnFailure(String);
+
+pub(crate) fn vpn_failure(error: &ureq::Error) -> Option<String> {
+    let ureq::Error::Io(error) = error else {
+        return None;
+    };
+    Some(error.get_ref()?.downcast_ref::<VpnFailure>()?.0.clone())
+}
 
 impl Connector for HttpConnector {
     type Out = HttpTransport;
@@ -60,20 +69,16 @@ impl Connector for HttpConnector {
         let port = url
             .port_or_known_default()
             .ok_or(ureq::Error::ConnectionFailed)?;
-        let stream: Box<dyn Socket> = wait(&self.handle, details.timeout, &self.stop, async {
-            if let Some(tunnel) = &self.tunnel {
-                Ok(Box::new(
-                    tunnel
-                        .open(host, port)
-                        .await
-                        .map_err(|_| io::Error::other("SSH channel failed"))?,
-                ) as Box<dyn Socket>)
-            } else {
-                Ok(
-                    Box::new(tokio::net::TcpStream::connect((host.as_str(), port)).await?)
-                        as Box<dyn Socket>,
-                )
-            }
+        let stream = wait(&self.handle, details.timeout, &self.stop, async {
+            use crate::connection_route::OpenError;
+            self.route
+                .open(&host, port)
+                .await
+                .map_err(|error| match error {
+                    OpenError::Direct(error) => error,
+                    OpenError::Ssh(..) => io::Error::other("SSH channel failed"),
+                    OpenError::Vpn(message) => io::Error::other(VpnFailure(message)),
+                })
         })?;
         Ok(Some(HttpTransport {
             stream,
@@ -86,7 +91,7 @@ impl Connector for HttpConnector {
 
 pub(crate) struct HttpTransport {
     handle: tokio::runtime::Handle,
-    stream: Box<dyn Socket>,
+    stream: NetworkStream,
     buffers: LazyBuffers,
     pub(crate) stop: CancellationToken,
 }

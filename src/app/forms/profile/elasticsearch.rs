@@ -3,14 +3,14 @@ use super::ProfileForm;
 use crate::app::ui;
 use gpui::{AnyElement, App, Context, div, prelude::*};
 use rustterm::{
-    config::{Connection, ElasticsearchAuth, ElasticsearchConfig, Profile, Uuid},
+    config::{Connection, ElasticsearchAuth, ElasticsearchConfig, Profile},
     i18n::messages as msg,
 };
 
 pub(super) fn initial_fields(
     profile: Option<&Profile>,
     fields: &mut Vec<(&'static str, String)>,
-) -> (ElasticsearchAuth, Option<Uuid>) {
+) -> ElasticsearchAuth {
     let config = profile
         .and_then(|profile| match &profile.connection {
             Connection::Elasticsearch(config) => Some(config.clone()),
@@ -36,7 +36,7 @@ pub(super) fn initial_fields(
             config.query_timeout_secs.to_string(),
         ),
     ]);
-    (config.auth, config.ssh_profile)
+    config.auth
 }
 
 impl ProfileForm {
@@ -74,16 +74,8 @@ impl ProfileForm {
             )?,
             credential: None,
             ssh_profile: self.ssh_profile,
+            vpn: self.vpn_config(profiles, cx)?,
         };
-        if config.ssh_profile.is_some_and(|id| {
-            !profiles
-                .iter()
-                .any(|profile| profile.id == id && matches!(profile.connection, Connection::Ssh(_)))
-        }) {
-            anyhow::bail!(rustterm::i18n::Message::new(
-                msg::REDIS_THE_SELECTED_SSH_PROFILE_IS_NO_LONGER_AVAILABLE_CHOOSE_ANOTHER
-            ));
-        }
         if config.auth != ElasticsearchAuth::None
             && let Some(previous) = self
                 .original

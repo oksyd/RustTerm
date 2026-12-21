@@ -103,13 +103,31 @@ mod profile_picker {
         assert_eq!(popup.left(), trigger.left());
         assert!(popup.right() <= px(520.) && popup.bottom() <= px(425.));
         cx.simulate_input("south");
-        let hit = cx.debug_bounds("profile-option-3").unwrap();
+        let hit = cx.debug_bounds("profile-option-0").unwrap();
         assert!(popup.contains(&hit.center()));
         cx.simulate_click(hit.center(), Default::default());
         cx.run_until_parked();
         view.update_in(cx, |form, window, _| {
             assert_eq!(form.ssh_profile, Some(id));
             assert!(form.tunnel_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn selecting_wireguard_offers_import_and_a_separate_test_without_password_fields(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _) = picker(app, true);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("wireguard");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let import = cx.debug_bounds("import-wireguard").unwrap();
+        let probe = cx.debug_bounds("test-vpn-gateway").unwrap();
+        assert!(!import.contains(&probe.center()));
+        view.read_with(cx, |form, cx| {
+            assert!(!form.inputs(cx).contains(&form.vpn_password));
+            assert!(form.gateway_for_test(&[], cx).is_err());
         });
     }
 
@@ -183,6 +201,38 @@ fn database_form(
     app.add_window_view(|_, cx| {
         ProfileForm::new(profile, kind, vec![], vec![], None, Default::default(), cx)
     })
+}
+
+#[gpui::test]
+fn advanced_routes_are_available_only_for_network_destinations(app: &mut gpui::TestAppContext) {
+    for kind in [ProfileKind::Local, ProfileKind::Sqlite, ProfileKind::Redis] {
+        let (view, cx) = database_form(app, kind, None);
+        cx.simulate_resize(size(px(880.), px(530.)));
+        view.update_in(cx, |form, window, cx| {
+            window.activate_window();
+            form.select_page(true, window, cx);
+        });
+        cx.run_until_parked();
+        let route = cx.debug_bounds("ssh-tunnel");
+        if kind != ProfileKind::Redis {
+            assert!(route.is_none());
+            continue;
+        }
+        cx.simulate_click(route.unwrap().center(), Default::default());
+        cx.run_until_parked();
+        cx.simulate_input("wireguard");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("import-wireguard").is_some());
+        assert!(cx.debug_bounds("test-vpn-gateway").is_some());
+        view.update_in(cx, |form, window, cx| {
+            form.select_page(false, window, cx);
+            let error = form.profile(&[], cx).unwrap_err();
+            assert!(form.reveal_validation_error(&error, window, cx));
+            assert!(form.advanced);
+            assert!(form.tunnel_focus.is_focused(window));
+        });
+    }
 }
 
 #[gpui::test]

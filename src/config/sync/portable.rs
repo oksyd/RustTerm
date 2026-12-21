@@ -83,7 +83,7 @@ pub(super) fn portable_profile(original: &Profile) -> Option<Profile> {
         account.credential = None;
     }
     if let Some(vpn) = profile.connection.vpn_gateway_mut() {
-        vpn.credential = None;
+        vpn.set_credential(None);
     }
     Some(profile)
 }
@@ -150,7 +150,7 @@ pub fn same_portable_config(a: &AppConfig, b: &AppConfig) -> bool {
                     p.connection.credential_ref(),
                     p.connection
                         .vpn_gateway()
-                        .and_then(|g| g.credential)
+                        .and_then(|g| g.credential())
                         .or_else(|| {
                             p.connection
                                 .rdp_gateway_account()

@@ -18,6 +18,9 @@ impl RdpView {
                 }
             }),
         );
+        if let Some((event, value)) = self.cadence.ssh_diagnostic(&next) {
+            self.record_ssh_latency(event, value);
+        }
         // Do not repaint an idle desktop for unseen RTT or FPS fluctuations.
         let latency_visible =
             self.metrics_on_bar || self.live_metrics.tunnel_warning() || next.tunnel_warning();
@@ -25,6 +28,18 @@ impl RdpView {
             || (self.metrics_on_bar && self.live_metrics.fps != next.fps);
         self.live_metrics = next;
         changed
+    }
+
+    fn record_ssh_latency(&self, event: &'static str, value: Duration) {
+        self.window_state
+            .record_values(event, [self.index as u64, micros(value)]);
+    }
+
+    pub(super) fn flush_connection_metrics(&mut self) {
+        if let Some((event, value)) = self.cadence.finish_ssh_diagnostic() {
+            self.record_ssh_latency(event, value);
+        }
+        self.performance.flush(&self.window_state, self.index);
     }
 
     pub(super) fn suspend_metrics(&mut self) {

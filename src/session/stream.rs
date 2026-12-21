@@ -1,4 +1,4 @@
-//! TCP transports for remote connections. Tunneled streams have no direct peer address.
+//! TCP transports for remote connections. A WireGuard peer is the resolved address inside the tunnel.
 use super::ssh::connection::DirectTcpStream;
 use std::{
     io,
@@ -20,20 +20,16 @@ pub(crate) enum NetworkStream {
         _stop: tokio_util::sync::DropGuard,
     },
     Ssh(DirectTcpStream),
+    WireGuard {
+        stream: super::wireguard::TcpStream,
+        session: super::wireguard::Session,
+        peer: SocketAddr,
+        _session: std::sync::Arc<super::vpn::SessionSlot>,
+    },
     Cstp {
         stream: cstp::Stream,
         _session: std::sync::Arc<super::vpn::SessionSlot>,
     },
-}
-impl NetworkStream {
-    pub fn peer_addr(&self) -> io::Result<Option<SocketAddr>> {
-        match self {
-            Self::Tcp(stream) => stream.peer_addr().map(Some),
-            #[cfg(feature = "rdp-enterprise")]
-            Self::Gateway { .. } => Ok(None),
-            Self::Ssh(_) | Self::Cstp { .. } => Ok(None),
-        }
-    }
 }
 impl AsyncRead for NetworkStream {
     fn poll_read(
@@ -47,6 +43,7 @@ impl AsyncRead for NetworkStream {
             Self::Gateway { stream, .. } => Pin::new(stream).poll_read(cx, buf),
             Self::Ssh(s) => Pin::new(s).poll_read(cx, buf),
             Self::Cstp { stream, .. } => Pin::new(stream).poll_read(cx, buf),
+            Self::WireGuard { stream, .. } => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -62,6 +59,7 @@ impl AsyncWrite for NetworkStream {
             Self::Gateway { stream, .. } => Pin::new(stream).poll_write(cx, buf),
             Self::Ssh(s) => Pin::new(s).poll_write(cx, buf),
             Self::Cstp { stream, .. } => Pin::new(stream).poll_write(cx, buf),
+            Self::WireGuard { stream, .. } => Pin::new(stream).poll_write(cx, buf),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -71,6 +69,7 @@ impl AsyncWrite for NetworkStream {
             Self::Gateway { stream, .. } => Pin::new(stream).poll_flush(cx),
             Self::Ssh(s) => Pin::new(s).poll_flush(cx),
             Self::Cstp { stream, .. } => Pin::new(stream).poll_flush(cx),
+            Self::WireGuard { stream, .. } => Pin::new(stream).poll_flush(cx),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -80,6 +79,7 @@ impl AsyncWrite for NetworkStream {
             Self::Gateway { stream, .. } => Pin::new(stream).poll_shutdown(cx),
             Self::Ssh(s) => Pin::new(s).poll_shutdown(cx),
             Self::Cstp { stream, .. } => Pin::new(stream).poll_shutdown(cx),
+            Self::WireGuard { stream, .. } => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }

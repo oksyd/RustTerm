@@ -2,7 +2,6 @@ use super::super::{column, hint, parse_value};
 use super::{ProfileForm, ProfileKind};
 use crate::app::ui;
 use gpui::{AnyElement, App, Context, prelude::*};
-use rustterm::i18n::Message;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
     config::{Connection, Profile, SqlConfig, SqlEngine, Uuid},
@@ -33,16 +32,8 @@ impl ProfileForm {
             )?,
             credential: None,
             ssh_profile: self.ssh_profile,
+            vpn: self.vpn_config(current_profiles, cx)?,
         };
-        if config.ssh_profile.is_some_and(|id| {
-            !current_profiles
-                .iter()
-                .any(|profile| profile.id == id && matches!(profile.connection, Connection::Ssh(_)))
-        }) {
-            anyhow::bail!(Message::new(
-                i18n_key::REDIS_THE_SELECTED_SSH_PROFILE_IS_NO_LONGER_AVAILABLE_CHOOSE_ANOTHER
-            ));
-        }
         preserve_sql_credential_reference(
             &mut config,
             engine,

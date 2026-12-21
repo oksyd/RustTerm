@@ -2,8 +2,8 @@
 use super::*;
 use crate::{
     config::SqlConfig,
+    connection_route::NetworkRoute,
     http_transport::{HttpConnector, RemoteResolver},
-    session::TunnelConnector,
 };
 use base64::Engine as _;
 mod response;
@@ -14,7 +14,7 @@ use ureq::unversioned::transport::{Connector, RustlsConnector};
 pub(super) struct Connection {
     config: SqlConfig,
     authorization: Arc<Secret>,
-    tunnel: Option<TunnelConnector>,
+    route: NetworkRoute,
     stop: CancellationToken,
     session: String,
     server_limits: bool,
@@ -24,7 +24,7 @@ impl Connection {
     pub(super) async fn open(
         config: SqlConfig,
         secret: Secret,
-        tunnel: Option<TunnelConnector>,
+        route: NetworkRoute,
         stop: CancellationToken,
     ) -> Result<Self> {
         // Basic auth is encoded in a sensitive header, never in the URL.
@@ -39,7 +39,7 @@ impl Connection {
         let mut connection = Self {
             config,
             authorization: Arc::new(authorization),
-            tunnel,
+            route,
             stop,
             session: uuid::Uuid::new_v4().to_string(),
             server_limits: true,
@@ -215,9 +215,10 @@ impl Connection {
         let this = self.clone();
         let stop = self.stop.child_token();
         let _guard = stop.clone().drop_guard();
+        let attempt = crate::connection_progress::Progress::current();
         tokio::task::spawn_blocking(move || {
             let _completion = completion;
-            this.blocking_request(sql, limit, query_id, mode, stop)
+            attempt.enter(|| this.blocking_request(sql, limit, query_id, mode, stop))
         })
         .await
         .map_err(|_| DatabaseError::Runtime)?
@@ -311,7 +312,7 @@ impl Connection {
         let agent = ureq::Agent::with_parts(
             config,
             HttpConnector {
-                tunnel: self.tunnel.clone(),
+                route: self.route.clone(),
                 stop: stop.clone(),
                 handle: runtime()?.handle().clone(),
             }
@@ -411,6 +412,8 @@ enum RequestMode {
 fn transport_error(error: ureq::Error, stop: &CancellationToken) -> DatabaseError {
     if stop.is_cancelled() {
         DatabaseError::Cancelled
+    } else if let Some(message) = crate::http_transport::vpn_failure(&error) {
+        DatabaseError::Vpn(message)
     } else {
         match error {
             ureq::Error::Timeout(_) => DatabaseError::Timeout,

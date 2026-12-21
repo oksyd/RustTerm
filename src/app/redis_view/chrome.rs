@@ -45,17 +45,18 @@ impl RedisView {
     }
 
     fn connection_detail(&self) -> String {
-        let mut detail = format!(
-            "{}\n{}",
-            self.title,
-            tr(if self.config.tls {
-                i18n_key::REDIS_TLS_CONNECTION
-            } else if self.ssh_route.is_some() {
-                i18n_key::REDIS_SSH_TUNNEL
-            } else {
-                i18n_key::REDIS_DIRECT_CONNECTION
-            })
-        );
+        let route = if let Some(vpn) = &self.config.vpn {
+            vpn.protocol_name()
+        } else if self.ssh_route.is_some() {
+            tr(i18n_key::REDIS_SSH_TUNNEL)
+        } else {
+            tr(i18n_key::REDIS_DIRECT_CONNECTION)
+        };
+        let mut detail = format!("{}\n{route}", self.title);
+        if self.config.tls {
+            detail.push_str(" · ");
+            detail.push_str(tr(i18n_key::REDIS_TLS_CONNECTION));
+        }
         if let Some(host) = &self.ssh_route {
             detail.push('\n');
             detail.push_str(&rustterm::trf!(i18n_key::REDIS_VIA_SSH_HOST, host = host));

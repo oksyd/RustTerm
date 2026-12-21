@@ -387,7 +387,7 @@ impl ProfileForm {
         let item = picker.options.get(index)?;
         Some(
             popup::row(("profile-option", index), true, picker.cursor == row)
-                .debug_selector(move || format!("profile-option-{index}"))
+                .debug_selector(move || format!("profile-option-{row}"))
                 .h(px(picker.row_height()))
                 .tooltip(ui::hint(item.caption()))
                 .child(

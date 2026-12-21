@@ -24,6 +24,7 @@ use russh::{
 };
 use std::{
     future::Future,
+    io::ErrorKind,
     pin::Pin,
     task::{Context as TaskContext, Poll},
 };
@@ -53,7 +54,7 @@ pub struct HostKeyChallenge {
 }
 
 // Keep network credit separate from queued application output. The library's
-// receive-window default supports high-bandwidth links; queued SSH messages
+// receive-window default supports high-bandwidth links; queued terminal messages
 // remain bounded to one MiB of maximum-size data packets per channel.
 pub(super) fn receive_config() -> client::Config {
     client::Config {
@@ -63,14 +64,30 @@ pub(super) fn receive_config() -> client::Config {
     }
 }
 
+// russh awaits channel delivery on the SSH read loop. A dedicated tunnel
+// must be able to absorb a window of full-size packets before the consumer
+// runs, or even replies to SSH control requests can get stuck behind it.
+pub(super) fn tunnel_receive_config() -> client::Config {
+    let mut config = receive_config();
+    config.channel_buffer_size = config.window_size.div_ceil(config.maximum_packet_size) as usize;
+    config
+}
+
 pub(super) type SshResult<T> = std::result::Result<T, (FailureKind, String)>;
+
+#[derive(Default)]
+pub(in crate::session) struct TunnelInfo {
+    server_identification: OnceLock<String>,
+    failure: OnceLock<ErrorKind>,
+}
+
 #[derive(Clone)]
 pub(in crate::session) enum Ui {
     Terminal(Arc<Shared>),
     Tunnel {
         trust: mpsc::Sender<HostKeyChallenge>,
         closed: CancellationToken,
-        server_identification: Arc<OnceLock<String>>,
+        info: Arc<TunnelInfo>,
     },
     Forwarding {
         controller: ForwardController,
@@ -246,13 +263,13 @@ impl client::Handler for HostVerifier {
         _: &russh::Names,
         session: &mut client::Session,
     ) -> Result<()> {
-        if let Ui::Tunnel {
-            server_identification,
-            ..
-        } = &self.verification.ui
+        if !self.is_jump
+            && let Ui::Tunnel { info, .. } = &self.verification.ui
             && let Ok(id) = std::str::from_utf8(session.remote_sshid())
         {
-            let _ = server_identification.set(id.chars().take(255).collect());
+            let _ = info
+                .server_identification
+                .set(id.chars().take(255).collect());
         }
         Ok(())
     }
@@ -301,6 +318,11 @@ impl client::Handler for HostVerifier {
 
     async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<()> {
         if !self.verification.stop.is_cancelled() {
+            if let Ui::Tunnel { info, .. } = &self.verification.ui {
+                // Record the first hop failure before waking the broker or
+                // releasing channel readers. Don't retain the peer's text.
+                let _ = info.failure.set(tunnel_failure(&reason));
+            }
             self.progress.tunnel_lost();
         }
         if let Ui::Tunnel { closed, .. } | Ui::Forwarding { closed, .. } = &self.verification.ui {
@@ -326,6 +348,22 @@ impl client::Handler for HostVerifier {
                 Err(error)
             }
         }
+    }
+}
+
+fn tunnel_failure(reason: &client::DisconnectReason<anyhow::Error>) -> ErrorKind {
+    let client::DisconnectReason::Error(error) = reason else {
+        return ErrorKind::UnexpectedEof;
+    };
+    match error.downcast_ref::<russh::Error>() {
+        Some(russh::Error::KeepaliveTimeout | russh::Error::InactivityTimeout) => {
+            ErrorKind::TimedOut
+        }
+        Some(russh::Error::Disconnect) => ErrorKind::UnexpectedEof,
+        Some(russh::Error::IO(error)) => error.kind(),
+        _ => error
+            .downcast_ref::<std::io::Error>()
+            .map_or(ErrorKind::Other, std::io::Error::kind),
     }
 }
 
@@ -429,19 +467,10 @@ pub(super) async fn connect_authenticated(
             forwarding_registry: None,
             authentication: options.authentication.clone(),
         };
-        let mut hop_ui = ui.clone();
-        if let Ui::Tunnel {
-            server_identification,
-            ..
-        } = &mut hop_ui
-        {
-            // Only the destination server's identification belongs in the result.
-            *server_identification = Arc::new(OnceLock::new());
-        }
         parents.push(
             connect_one(
                 hop_options,
-                hop_ui,
+                ui.clone(),
                 stop.clone(),
                 stream,
                 Vec::new(),
@@ -541,7 +570,10 @@ async fn connect_one(
             .then(|| Duration::from_secs(options.keepalive_secs)),
         keepalive_max: options.keepalive_max.max(1),
         nodelay: true,
-        ..receive_config()
+        ..match &ui {
+            Ui::Tunnel { .. } => tunnel_receive_config(),
+            _ => receive_config(),
+        }
     });
     let verification = Arc::new(Verification {
         ui,
@@ -692,7 +724,7 @@ pub(crate) struct TunnelConnector(Arc<TunnelConnection>);
 struct TunnelConnection {
     requests: mpsc::Sender<TcpRequest>,
     stop: CancellationToken,
-    server_identification: Arc<OnceLock<String>>,
+    info: Arc<TunnelInfo>,
 }
 impl Drop for TunnelConnection {
     fn drop(&mut self) {
@@ -701,7 +733,13 @@ impl Drop for TunnelConnection {
 }
 impl TunnelConnector {
     pub(crate) fn server_identification(&self) -> Option<&str> {
-        self.0.server_identification.get().map(String::as_str)
+        self.0.info.server_identification.get().map(String::as_str)
+    }
+    pub(crate) fn failure(&self) -> Option<ErrorKind> {
+        self.0.info.failure.get().copied()
+    }
+    pub(crate) async fn closed(&self) {
+        self.0.stop.cancelled().await;
     }
     pub(crate) async fn open(&self, host: String, port: u16) -> SshResult<DirectTcpStream> {
         Step::Destination
@@ -772,7 +810,7 @@ pub(crate) async fn connect_tunnel_with_latency(
     let ui = Ui::Tunnel {
         trust,
         closed: stop.child_token(),
-        server_identification: Arc::new(OnceLock::new()),
+        info: Arc::default(),
     };
     connect_tunnel_ui(options, ui, stop, latency).await
 }
@@ -784,21 +822,17 @@ pub(in crate::session) async fn connect_tunnel_ui(
     latency: Option<tokio::sync::watch::Sender<super::SshLatency>>,
 ) -> SshResult<TunnelConnector> {
     let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
-    let (closed, server_identification) = match &ui {
-        Ui::Tunnel {
-            closed,
-            server_identification,
-            ..
-        } => (closed.clone(), server_identification.clone()),
-        Ui::Terminal(shared) => (shared.io_stop.clone(), Arc::new(OnceLock::new())),
-        Ui::Forwarding { closed, .. } => (closed.clone(), Arc::new(OnceLock::new())),
+    let (closed, info) = match &ui {
+        Ui::Tunnel { closed, info, .. } => (closed.clone(), info.clone()),
+        Ui::Terminal(shared) => (shared.io_stop.clone(), Arc::default()),
+        Ui::Forwarding { closed, .. } => (closed.clone(), Arc::default()),
     };
     let mut handle = connect_authenticated(options, ui, stop.clone()).await?;
     let (requests, receiver) = mpsc::channel::<TcpRequest>(32);
     let connection = TunnelConnector(Arc::new(TunnelConnection {
         requests,
         stop: stop.clone(),
-        server_identification,
+        info,
     }));
     tokio::spawn(async move {
         let _guard = stop.clone().drop_guard();
@@ -1235,6 +1269,24 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_failure_preserves_timeout_and_reset_categories_without_error_text() {
+        for (error, kind) in [
+            (russh::Error::KeepaliveTimeout, ErrorKind::TimedOut),
+            (russh::Error::InactivityTimeout, ErrorKind::TimedOut),
+            (
+                russh::Error::IO(ErrorKind::ConnectionReset.into()),
+                ErrorKind::ConnectionReset,
+            ),
+            (russh::Error::Disconnect, ErrorKind::UnexpectedEof),
+        ] {
+            assert_eq!(
+                tunnel_failure(&client::DisconnectReason::Error(error.into())),
+                kind
+            );
+        }
+    }
+
+    #[test]
     fn duplicate_forward_options_are_rejected_before_connection_io() {
         use futures_util::FutureExt as _;
 
@@ -1248,7 +1300,7 @@ mod tests {
             Ui::Tunnel {
                 trust,
                 closed: stop.child_token(),
-                server_identification: Arc::new(OnceLock::new()),
+                info: Arc::default(),
             },
             stop.clone(),
         )

@@ -15,7 +15,7 @@ use std::{collections::HashSet, path::PathBuf};
 pub struct SshConfig {
     pub host: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub vpn: Option<super::CstpGateway>,
+    pub vpn: Option<super::VpnGateway>,
     pub port: u16,
     pub username: String,
     pub auth: AuthMethod,
@@ -53,7 +53,7 @@ impl SshConfig {
     /// Identity of the destination and authentication method, independent of
     /// rotating vault references and connection timing preferences.
     pub fn same_auth_identity(&self, other: &Self) -> bool {
-        super::CstpGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
+        super::VpnGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
             && self.host == other.host
             && self.port == other.port
             && self.username == other.username

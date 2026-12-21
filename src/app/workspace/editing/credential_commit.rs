@@ -87,17 +87,15 @@ fn commit(
                 }
             }
             if let Some(password) = changes.route_password {
-                let credential = if let Some(account) = profile.connection.rdp_gateway_account_mut()
-                {
-                    &mut account.credential
+                if let Some(account) = profile.connection.rdp_gateway_account_mut() {
+                    account.credential = Some(save_secret(password)?);
                 } else {
-                    &mut profile
+                    profile
                         .connection
                         .vpn_gateway_mut()
                         .ok_or(SaveError::InvalidTarget)?
-                        .credential
-                };
-                *credential = Some(save_secret(password)?);
+                        .set_credential(Some(save_secret(password)?));
+                }
             }
         }
         save_config(&config).map_err(SaveError::from)
@@ -230,35 +228,44 @@ mod tests {
     }
     #[test]
     fn destination_and_gateway_passwords_commit_together_under_distinct_references() {
-        let (mut config, id, _, vault) = fixture();
-        let rustterm::config::Connection::Ssh(ssh) = &mut config.profiles[0].connection else {
-            panic!("fixture is SSH");
-        };
-        ssh.vpn = Some(rustterm::config::CstpGateway {
-            url: "https://vpn.example".into(),
-            username: "vpn-user".into(),
-            credential: None,
-        });
-        let outcome = commit(
-            config,
-            Some(ProfileCredentials {
-                id,
-                destination: CredentialChange::Store(Secret::new("destination".into())),
-                route_password: Some(Secret::new("gateway".into())),
+        use rustterm::config::{CstpGateway, VpnGateway, WireGuardGateway};
+        for route in [
+            VpnGateway::AnyConnect(CstpGateway {
+                url: "https://vpn.example".into(),
+                username: "vpn-user".into(),
+                credential: None,
             }),
-            &vault,
-            |candidate| {
-                let connection = &candidate.profiles[0].connection;
-                let target = connection.credential_ref().unwrap();
-                let gateway = connection.vpn_gateway().unwrap().credential.unwrap();
-                assert_ne!(target, gateway);
-                assert_eq!(vault.get(target).unwrap().expose(), "destination");
-                assert_eq!(vault.get(gateway).unwrap().expose(), "gateway");
-                Err(ConfigError::Io(std::io::Error::other("rollback")))
-            },
-        );
-        assert!(outcome.result.is_err());
-        assert_eq!(outcome.unused_credentials.len(), 2);
+            VpnGateway::WireGuard(WireGuardGateway {
+                endpoint: "vpn.example:51820".into(),
+                credential: None,
+            }),
+        ] {
+            let (mut config, id, _, vault) = fixture();
+            let rustterm::config::Connection::Ssh(ssh) = &mut config.profiles[0].connection else {
+                panic!("fixture is SSH");
+            };
+            ssh.vpn = Some(route);
+            let outcome = commit(
+                config,
+                Some(ProfileCredentials {
+                    id,
+                    destination: CredentialChange::Store(Secret::new("destination".into())),
+                    route_password: Some(Secret::new("gateway".into())),
+                }),
+                &vault,
+                |candidate| {
+                    let connection = &candidate.profiles[0].connection;
+                    let target = connection.credential_ref().unwrap();
+                    let gateway = connection.vpn_gateway().unwrap().credential().unwrap();
+                    assert_ne!(target, gateway);
+                    assert_eq!(vault.get(target).unwrap().expose(), "destination");
+                    assert_eq!(vault.get(gateway).unwrap().expose(), "gateway");
+                    Err(ConfigError::Io(std::io::Error::other("rollback")))
+                },
+            );
+            assert!(outcome.result.is_err());
+            assert_eq!(outcome.unused_credentials.len(), 2);
+        }
     }
 
     #[test]

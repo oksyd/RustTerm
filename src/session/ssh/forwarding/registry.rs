@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{CstpGateway, SshJumpHost};
+use crate::config::{SshJumpHost, VpnGateway};
 use std::collections::HashMap;
 
 /// Workspace ownership keeps forwarding independent of individual terminal tabs.
@@ -17,7 +17,7 @@ struct Target {
     port: u16,
     username: String,
     jump_hosts: Vec<SshJumpHost>,
-    vpn: Option<CstpGateway>,
+    vpn: Option<VpnGateway>,
 }
 
 impl Target {
@@ -27,13 +27,13 @@ impl Target {
         port: u16,
         username: &str,
         jumps: &[SshJumpHost],
-        vpn: Option<&CstpGateway>,
+        vpn: Option<&VpnGateway>,
     ) -> bool {
         self.host == host
             && self.port == port
             && self.username == username
             && self.jump_hosts == jumps
-            && CstpGateway::same_route(self.vpn.as_ref(), vpn)
+            && VpnGateway::same_route(self.vpn.as_ref(), vpn)
     }
 }
 
@@ -187,24 +187,31 @@ mod tests {
             |config: &SshConfig| SshOptions::from_config(config, &secret, Default::default());
         let direct = registry.acquire(id, options(&profile)).await;
         assert!(registry.matches_target(id, &profile));
-        profile.vpn = Some(CstpGateway {
+        profile.vpn = Some(VpnGateway::AnyConnect(CstpGateway {
             url: "https://vpn.example.test/staff".into(),
             username: "vpn-user".into(),
             credential: None,
-        });
+        }));
         assert!(!registry.matches_target(id, &profile));
         let vpn = registry.acquire(id, options(&profile)).await;
         assert!(!vpn.same_instance(&direct));
         assert!(registry.matches_target(id, &profile));
 
-        profile.vpn.as_mut().unwrap().credential = Some(CredentialRef::new());
+        profile
+            .vpn
+            .as_mut()
+            .unwrap()
+            .set_credential(Some(CredentialRef::new()));
         assert!(
             registry
                 .acquire(id, options(&profile))
                 .await
                 .same_instance(&vpn)
         );
-        profile.vpn.as_mut().unwrap().username = "another-user".into();
+        let Some(VpnGateway::AnyConnect(gateway)) = &mut profile.vpn else {
+            panic!()
+        };
+        gateway.username = "another-user".into();
         assert!(!registry.matches_target(id, &profile));
         assert!(
             !registry

@@ -11,6 +11,9 @@ use crate::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
 use wire::{MTU, WINDOW};
 
+/// Size of the initial SYN datagram, excluding UDP and IP headers, in bytes.
+pub const DATAGRAM_MTU: usize = MTU;
+
 // MS-RDPEUDP2 3.1.1.2.3 permits a fixed reordering distance.
 const UDP2_REORDER_DISTANCE: u64 = 3;
 

@@ -5,7 +5,6 @@ use rustrdp::multitransport::{
 };
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinSet, time::timeout};
@@ -76,14 +75,14 @@ impl Sidebands {
     }
 
     pub fn new(
-        peer: Option<SocketAddr>,
+        peer: Option<udp::Route>,
         name: String,
         fingerprint: String,
         deadline: Duration,
     ) -> Self {
         let (sender, events) = mpsc::channel(EVENT_CAPACITY);
         Self {
-            peer: peer.map(udp::Route::Direct),
+            peer,
             name,
             fingerprint,
             deadline,
@@ -94,11 +93,6 @@ impl Sidebands {
         }
     }
 
-    #[cfg(feature = "rdp-enterprise")]
-    pub fn via_gateway(mut self, gateway: std::sync::Arc<udp::GatewayUdp>) -> Self {
-        self.peer = Some(udp::Route::Gateway(gateway));
-        self
-    }
     pub fn open(
         &mut self,
         request: Request,
@@ -357,7 +351,7 @@ mod tests {
         // dropping the handshake, without ICMP producing an immediate failure.
         let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut tunnels = Sidebands::new(
-            Some(blackhole.local_addr().unwrap()),
+            Some(udp::Route::Direct(blackhole.local_addr().unwrap())),
             "localhost".into(),
             "unused".into(),
             Duration::from_secs(20),

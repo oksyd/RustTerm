@@ -1,6 +1,7 @@
 //! TLS/authentication and activation. Early graphics, channel requests and UDP
 //! data belong to this attempt and move into the runtime only after activation.
 use super::*;
+use crate::rdp::transport::udp;
 use rayon_core::{ThreadPool, ThreadPoolBuilder};
 use std::sync::LazyLock;
 
@@ -76,7 +77,7 @@ enum Advance {
 
 pub(super) fn client_config(
     config: &RdpConfig,
-    tunneled: bool,
+    udp_route: Option<&udp::Route>,
     physical_layout: Option<&monitors::PhysicalLayout>,
     devices: RdpLocalDevices,
 ) -> Result<ClientConfig> {
@@ -149,7 +150,7 @@ pub(super) fn client_config(
         avc_decoder: Some(crate::rdp::video::create),
         #[cfg(not(any(windows, target_os = "linux")))]
         avc_decoder: None,
-        multitransport: !tunneled,
+        multitransport: udp_route.is_some(),
         frame_acknowledgements: if config.remote_app.is_some() && !uses_graphics_pipeline(config) {
             None
         } else {
@@ -217,27 +218,15 @@ pub(super) async fn connect(
         NetworkStream::Gateway { policy, .. } => Some(gateway::apply_policy(&mut config, policy)),
         _ => None,
     };
-    let mut client_config = client_config(&config, tunnel.is_some(), physical_layout, devices)?;
+    let udp_route = udp::Route::from_stream(socket)
+        .map_err(|error| RdpError::io(ConnectionStage::SocketSetup, error))?;
+    let mut client_config = client_config(&config, udp_route.as_ref(), physical_layout, devices)?;
     #[cfg(feature = "rdp-enterprise")]
     if let Some(ref policy) = policy {
         client_config.live_drives &= policy.live_drives;
     }
     let delegated = matches!(handoff, Some(handoff::Handoff::RdsTls(_)));
     client_config.auto_reconnect &= !delegated;
-    let peer = socket
-        .peer_addr()
-        .map_err(|error| RdpError::io(ConnectionStage::SocketSetup, error))?;
-    #[cfg(feature = "rdp-enterprise")]
-    let gateway = match socket {
-        NetworkStream::Gateway {
-            sideband: Some(gateway),
-            ..
-        } => {
-            client_config.multitransport = true;
-            Some(gateway.clone())
-        }
-        _ => None,
-    };
     let deadline = Instant::now() + duration;
     tokio::time::timeout_at(
         deadline,
@@ -285,13 +274,7 @@ pub(super) async fn connect(
         .and_then(|chain| chain.first())
         .ok_or(RdpError::Tls)?;
     let fingerprint = tls::fingerprint(certificate.as_ref());
-    let sidebands = Sidebands::new(peer, config.host.clone(), fingerprint, duration);
-    #[cfg(feature = "rdp-enterprise")]
-    let sidebands = if let Some(gateway) = gateway {
-        sidebands.via_gateway(gateway)
-    } else {
-        sidebands
-    };
+    let sidebands = Sidebands::new(udp_route, config.host.clone(), fingerprint, duration);
     let (connector, bitmap_cache) = if persistent
         && let Some(directory) = directories.cache.as_deref()
         && let Some((store, entries)) =
@@ -600,10 +583,28 @@ impl Handshake<'_> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn multitransport_is_advertised_only_with_a_udp_route_for_the_connected_peer() {
+        use crate::rdp::transport::udp::Route;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let socket = NetworkStream::Tcp(TcpStream::connect(peer).await.unwrap());
+        let route = Route::from_stream(&socket).unwrap();
+        assert!(matches!(route, Some(Route::Direct(addr)) if addr == peer));
+        let profile = RdpConfig::default();
+        let advertises = |route| {
+            client_config(&profile, route, None, Default::default())
+                .unwrap()
+                .multitransport
+        };
+        assert!(advertises(route.as_ref()));
+        assert!(!advertises(None));
+    }
+
     #[test]
     fn qoe_is_an_explicit_graphics_diagnostics_option() {
         let mut profile: RdpConfig = toml::from_str("").unwrap();
-        let options = |p: &RdpConfig| client_config(p, false, None, Default::default()).unwrap();
+        let options = |p: &RdpConfig| client_config(p, None, None, Default::default()).unwrap();
         assert!(!options(&profile).graphics_qoe);
         profile.session.graphics_qoe = true;
         let restored = toml::from_str(&toml::to_string(&profile).unwrap()).unwrap();
@@ -617,7 +618,7 @@ mod tests {
                 compression,
                 ..Default::default()
             };
-            let client = client_config(&config, false, None, Default::default()).unwrap();
+            let client = client_config(&config, None, None, Default::default()).unwrap();
             assert_eq!(
                 client.bulk_compression,
                 compression.then_some(BulkCompression::Rdp61)
@@ -629,7 +630,7 @@ mod tests {
     fn time_zone_is_only_disclosed_for_opted_in_profiles() {
         let mut profile: RdpConfig = toml::from_str("").unwrap();
         let zone = |profile: &RdpConfig| {
-            client_config(profile, false, None, Default::default())
+            client_config(profile, None, None, Default::default())
                 .unwrap()
                 .time_zone
         };
@@ -647,7 +648,7 @@ mod tests {
                 allow_lossy_bitmaps,
                 ..Default::default()
             };
-            let client = client_config(&config, false, None, RdpLocalDevices::default()).unwrap();
+            let client = client_config(&config, None, None, RdpLocalDevices::default()).unwrap();
             assert_eq!(client.allow_lossy_bitmaps, allow_lossy_bitmaps);
             assert!(client.avc_decoder.is_some());
         }
@@ -683,7 +684,7 @@ mod tests {
         )
         .unwrap();
         let client =
-            client_config(&settings, false, Some(&layout), RdpLocalDevices::default()).unwrap();
+            client_config(&settings, None, Some(&layout), RdpLocalDevices::default()).unwrap();
         assert_eq!((client.width, client.height), (3360, 2560));
         assert_eq!(
             (
@@ -721,7 +722,7 @@ mod tests {
         assert_eq!(
             client_config(
                 &desktop,
-                false,
+                None,
                 None,
                 RdpLocalDevices {
                     touch_max_contacts: 0,
@@ -735,7 +736,7 @@ mod tests {
         assert_eq!(
             client_config(
                 &desktop,
-                true,
+                None,
                 None,
                 RdpLocalDevices {
                     touch_max_contacts: 10,
@@ -759,7 +760,7 @@ mod tests {
         };
         for depth in [32, 16] {
             config.color_depth = depth;
-            let client = client_config(&config, false, None, Default::default()).unwrap();
+            let client = client_config(&config, None, None, Default::default()).unwrap();
             assert_eq!(client.graphics_pipeline, depth == 32);
             assert_eq!(client.frame_acknowledgements.is_some(), depth == 32);
         }
@@ -770,7 +771,7 @@ mod tests {
     fn multiparty_is_only_requested_for_explicit_sharing_profiles() {
         let mut config = RdpConfig::default();
         let channels = |config: &RdpConfig| {
-            client_config(config, false, None, Default::default())
+            client_config(config, None, None, Default::default())
                 .unwrap()
                 .static_channels
         };
@@ -793,7 +794,7 @@ mod tests {
         assert_eq!(
             client_config(
                 &config,
-                false,
+                None,
                 None,
                 RdpLocalDevices {
                     touch_max_contacts: 10,
@@ -810,7 +811,7 @@ mod tests {
     fn administrative_session_requests_session_zero_without_overriding_broker_session() {
         let mut settings = RdpConfig::default();
         settings.session.admin = true;
-        let client = client_config(&settings, false, None, Default::default()).unwrap();
+        let client = client_config(&settings, None, None, Default::default()).unwrap();
         for id in [None, Some(42u32)] {
             let mut connector = Connector::new(client.clone(), SecurityProtocol::Hybrid).unwrap();
             if id.is_some() {
@@ -831,7 +832,7 @@ mod tests {
             monitor_count: 3,
             ..Default::default()
         };
-        let client = client_config(&settings, false, None, Default::default()).unwrap();
+        let client = client_config(&settings, None, None, Default::default()).unwrap();
         assert_eq!((client.width, client.height), (11520, 2160));
         assert_eq!(
             rustrdp::monitor::validate(&client.monitors, client.limits).unwrap(),
@@ -849,13 +850,13 @@ mod tests {
             height: 1080,
             ..Default::default()
         };
-        let client = client_config(&profile, false, None, Default::default()).unwrap();
+        let client = client_config(&profile, None, None, Default::default()).unwrap();
         assert_eq!(client.monitors.len(), 16);
         assert_eq!(client.monitors[15].left, 28800);
         assert_eq!((client.width, client.height), (30720, 1080));
 
         profile.width = 8192;
-        assert!(client_config(&profile, false, None, Default::default()).is_err());
+        assert!(client_config(&profile, None, None, Default::default()).is_err());
     }
 
     #[test]
@@ -867,7 +868,7 @@ mod tests {
         let initial = (config.width, config.height);
         let negotiated = client_config(
             &config,
-            false,
+            None,
             None,
             RdpLocalDevices {
                 touch_max_contacts: 0,
@@ -882,7 +883,7 @@ mod tests {
         assert!(
             client_config(
                 &config,
-                false,
+                None,
                 None,
                 RdpLocalDevices {
                     touch_max_contacts: 0,

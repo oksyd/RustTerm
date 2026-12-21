@@ -180,20 +180,11 @@ impl ProfileForm {
     }
 
     pub(super) fn network_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tunneled = matches!(
-            self.kind,
-            ProfileKind::Rdp
-                | ProfileKind::Telnet
-                | ProfileKind::Mysql
-                | ProfileKind::Postgres
-                | ProfileKind::ClickHouse
-                | ProfileKind::Redis
-                | ProfileKind::Elasticsearch
-                | ProfileKind::Pve
-        );
         column()
             .gap(px(16.))
-            .when(tunneled, |body| body.child(self.tunnel_picker(cx)))
+            .when(self.kind.uses_network(), |body| {
+                body.child(self.tunnel_picker(cx))
+            })
             .child(self.fields.selected_rows(&self.advanced_fields(cx)))
             .into_any_element()
     }

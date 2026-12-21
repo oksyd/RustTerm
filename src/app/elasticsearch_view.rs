@@ -296,7 +296,12 @@ impl ElasticsearchView {
         }
     }
     pub fn status_details(&self) -> String {
-        format!("Elasticsearch · {}", self.config.endpoint)
+        let mut details = format!("Elasticsearch · {}", self.config.endpoint);
+        if let Some(vpn) = &self.config.vpn {
+            details.push_str(" · ");
+            details.push_str(vpn.protocol_name());
+        }
+        details
     }
     pub fn input_composing(&self, cx: &App) -> bool {
         self.query.read(cx).is_composing()

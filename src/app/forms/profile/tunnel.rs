@@ -1,6 +1,7 @@
-//! Route selection for direct connections, saved SSH tunnels and AnyConnect VPNs.
+//! Route selection for direct connections, saved SSH tunnels and VPNs.
 use super::super::{column, hint, row};
 use super::picker::{Choice, Field};
+use super::vpn::VpnKind;
 use super::{ProfileForm, ProfileKind};
 use gpui::{AnyElement, Context, prelude::*};
 use rustterm::i18n::messages as i18n_key;
@@ -12,7 +13,7 @@ use rustterm::{
 #[derive(Clone, Copy)]
 enum Route<'a> {
     Direct,
-    Vpn,
+    Vpn(VpnKind),
     Ssh(&'a Profile),
 }
 
@@ -20,18 +21,24 @@ impl Route<'_> {
     fn choice<'a>(self, path: impl FnOnce(&Profile) -> &'a str) -> Choice {
         match self {
             Self::Direct => Choice::label(tr(i18n_key::REDIS_DIRECT_CONNECTION)),
-            Self::Vpn => Choice::label(tr(i18n_key::CONNECTIONS_CSTP_VPN)),
+            Self::Vpn(VpnKind::AnyConnect) => Choice::label(tr(i18n_key::CONNECTIONS_CSTP_VPN)),
+            Self::Vpn(VpnKind::WireGuard) => Choice::label(tr(i18n_key::CONNECTIONS_WIREGUARD)),
             Self::Ssh(profile) => match &profile.connection {
-                Connection::Ssh(ssh) => Choice {
-                    title: profile.name.clone(),
-                    detail: Some(format!(
-                        "{} · {}@{}:{}",
-                        path(profile),
-                        ssh.username,
-                        ssh.host,
-                        ssh.port
-                    )),
-                },
+                Connection::Ssh(ssh) => {
+                    let route = ssh.vpn.as_ref().map_or_else(String::new, |vpn| {
+                        format!("{} → SSH · ", vpn.protocol_name())
+                    });
+                    Choice {
+                        title: profile.name.clone(),
+                        detail: Some(format!(
+                            "{route}{} · {}@{}:{}",
+                            path(profile),
+                            ssh.username,
+                            ssh.host,
+                            ssh.port
+                        )),
+                    }
+                }
                 _ => Choice::label(&profile.name),
             },
         }
@@ -45,32 +52,39 @@ impl ProfileForm {
         } else {
             self.ssh_profiles.as_slice()
         };
-        std::iter::once(Route::Direct)
-            .chain(self.kind.supports_vpn().then_some(Route::Vpn))
-            .chain(ssh_profiles.iter().map(Route::Ssh))
+        [
+            Route::Direct,
+            Route::Vpn(VpnKind::AnyConnect),
+            Route::Vpn(VpnKind::WireGuard),
+        ]
+        .into_iter()
+        .chain(ssh_profiles.iter().map(Route::Ssh))
+        .filter(|_| self.kind.uses_network())
     }
 
     pub(super) fn selected_route_index(&self) -> Option<usize> {
         self.routes().position(|route| match route {
-            Route::Direct => !self.vpn_enabled && self.ssh_profile.is_none(),
-            Route::Vpn => self.vpn_enabled,
+            Route::Direct => self.vpn_kind.is_none() && self.ssh_profile.is_none(),
+            Route::Vpn(kind) => self.vpn_kind == Some(kind),
             Route::Ssh(p) => self.ssh_profile == Some(p.id),
         })
     }
 
     pub(super) fn select_route(&mut self, index: usize, cx: &mut Context<Self>) {
         let (vpn, ssh) = match self.routes().nth(index) {
-            Some(Route::Direct) => (false, None),
-            Some(Route::Vpn) => (true, None),
-            Some(Route::Ssh(p)) => (false, Some(p.id)),
+            Some(Route::Direct) => (None, None),
+            Some(Route::Vpn(kind)) => (Some(kind), None),
+            Some(Route::Ssh(p)) => (None, Some(p.id)),
             None => return,
         };
-        self.vpn_enabled = vpn;
-        self.ssh_profile = ssh;
-        if !vpn {
+        if self.vpn_kind != vpn {
+            self.test = None;
+            self.wireguard = Default::default();
             self.vpn_password.update(cx, |input, cx| input.clear(cx));
             self.vpn_password_cleared = false;
         }
+        self.vpn_kind = vpn;
+        self.ssh_profile = ssh;
     }
 
     pub(super) fn route_choices(&self) -> Vec<Choice> {
@@ -103,40 +117,77 @@ impl ProfileForm {
             .unwrap_or_else(|| tr(i18n_key::REDIS_UNAVAILABLE_SSH_PROFILE).to_owned());
         let picker = self.picker_button(Field::Route, label, cx);
         column()
-            .child(row(
-                if self.kind.supports_vpn() {
-                    i18n_key::CONNECTIONS_NETWORK_ROUTE
-                } else {
-                    i18n_key::REDIS_SSH_TUNNEL
-                },
-                picker,
-            ))
-            .when(self.vpn_enabled, |body| body.child(self.vpn_fields(cx)))
+            .child(row(i18n_key::CONNECTIONS_NETWORK_ROUTE, picker))
+            .when(self.vpn_kind.is_some(), |body| {
+                body.child(self.vpn_fields(cx))
+            })
             .when(self.ssh_profile.is_some(), |body| {
                 body.child(hint(i18n_key::CONNECTIONS_SSH_ROUTE_HELP))
             })
-            .when(
-                !self.kind.supports_vpn() && self.ssh_profiles.is_empty(),
-                |body| {
-                    body.child(hint(
-                        i18n_key::REDIS_ADD_AN_SSH_PROFILE_FIRST_TO_CONNECT_THROUGH_A_TUNNEL,
-                    ))
-                },
-            )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn wireguard_is_available_for_each_vpn_capable_profile_and_never_reuses_a_vpn_password(
+    app: &mut gpui::TestAppContext,
+) {
+    for kind in [
+        ProfileKind::Ssh,
+        ProfileKind::Rdp,
+        ProfileKind::Pve,
+        ProfileKind::Telnet,
+        ProfileKind::Redis,
+        ProfileKind::Elasticsearch,
+        ProfileKind::Mysql,
+        ProfileKind::Postgres,
+        ProfileKind::ClickHouse,
+    ] {
+        let form = app
+            .new(|cx| ProfileForm::new(None, kind, vec![], vec![], None, Default::default(), cx));
+        form.update(app, |form, cx| {
+            let choices = form.route_choices();
+            let wireguard = choices
+                .iter()
+                .position(|choice| choice.title == "WireGuard")
+                .expect("WireGuard route in network settings");
+            let anyconnect = choices
+                .iter()
+                .position(|choice| choice.title == tr(i18n_key::CONNECTIONS_CSTP_VPN))
+                .unwrap();
+            form.select_route(anyconnect, cx);
+            form.fields
+                .field(i18n_key::CONNECTIONS_CSTP_GATEWAY_URL)
+                .update(cx, |input, cx| input.set_value("https://vpn.example", cx));
+            form.fields
+                .field(i18n_key::CONNECTIONS_CSTP_USERNAME)
+                .update(cx, |input, cx| input.set_value("vpn-user", cx));
+            form.vpn_password
+                .update(cx, |input, cx| input.set_value("draft-vpn-password", cx));
+            let (_, password) = form.gateway_for_test(&[], cx).unwrap();
+            assert_eq!(password.unwrap().expose(), "draft-vpn-password");
+            form.select_route(wireguard, cx);
+            assert_eq!(form.selected_route_index(), Some(wireguard));
+            assert!(form.vpn_password.read(cx).value().is_empty());
+            assert!(form.gateway_for_test(&[], cx).is_err());
+            assert!(form.route_password_override(&[], cx).is_err());
+            form.select_route(0, cx);
+            assert!(form.route_password_override(&[], cx).unwrap().is_none());
+        });
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn editing_gateway_identity_requires_its_own_password_for_ssh_and_rdp() {
-    use rustterm::config::{CredentialRef, CstpGateway, RdpConfig, SshConfig};
+    use rustterm::config::{CredentialRef, CstpGateway, RdpConfig, SshConfig, VpnGateway};
     gpui::Application::headless().run(|cx| {
-        let gateway = CstpGateway {
+        let gateway = VpnGateway::AnyConnect(CstpGateway {
             url: "https://vpn.example".into(),
             username: "employee".into(),
             credential: Some(CredentialRef::new()),
-        };
+        });
         let ssh = Profile::ssh(
             "Shell",
             SshConfig {
@@ -171,7 +222,7 @@ fn editing_gateway_identity_requires_its_own_password_for_ssh_and_rdp() {
                 assert!(matches!(
                     form.selected_route_index()
                         .and_then(|i| form.routes().nth(i)),
-                    Some(Route::Vpn)
+                    Some(Route::Vpn(VpnKind::AnyConnect))
                 ));
                 assert!(form.vpn_password_override(&profiles, cx).unwrap().is_none());
                 assert_eq!(
@@ -191,7 +242,7 @@ fn editing_gateway_identity_requires_its_own_password_for_ssh_and_rdp() {
                         .connection
                         .vpn_gateway()
                         .unwrap()
-                        .credential
+                        .credential()
                         .is_none()
                 );
                 form.vpn_password

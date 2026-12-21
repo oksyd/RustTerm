@@ -1,6 +1,6 @@
 use super::{KeyPage, MAX_PAGE_ITEMS, PAGE_SIZE, RedisError, Result, transport};
 use crate::config::{RedisConfig, RedisEndpoint, RedisTopology, Secret};
-use crate::session::TunnelConnector;
+use crate::connection_route::NetworkRoute;
 use redis::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -11,7 +11,7 @@ pub(super) struct Connection {
     config: RedisConfig,
     secret: Option<Secret>,
     sentinel_secret: Option<Secret>,
-    tunnel: Option<TunnelConnector>,
+    route: NetworkRoute,
     nodes: HashMap<RedisEndpoint, transport::Connection>,
     primary: RedisEndpoint,
     slots: Vec<RedisEndpoint>,
@@ -33,7 +33,7 @@ impl Connection {
         config: RedisConfig,
         secret: Option<Secret>,
         sentinel_secret: Option<Secret>,
-        tunnel: Option<TunnelConnector>,
+        route: NetworkRoute,
     ) -> Result<Self> {
         let primary = RedisEndpoint {
             host: config.host.clone(),
@@ -43,7 +43,7 @@ impl Connection {
             config,
             secret,
             sentinel_secret,
-            tunnel,
+            route,
             nodes: HashMap::new(),
             primary,
             slots: Vec::new(),
@@ -84,7 +84,7 @@ impl Connection {
             config,
             secret: None,
             sentinel_secret: None,
-            tunnel: None,
+            route: NetworkRoute::Direct,
             nodes: HashMap::from([(primary.clone(), node)]),
             primary,
             slots: Vec::new(),
@@ -118,18 +118,9 @@ impl Connection {
         let mut config = self.config.clone();
         config.host = self.primary.host.clone();
         config.port = self.primary.port;
-        let mut subscription = if let Some(tunnel) = &self.tunnel {
-            let stream = tunnel
-                .open(config.host.clone(), config.port)
-                .await
-                .map_err(|(kind, _)| super::ssh_error(kind))?;
-            transport::Subscription::open(&config, self.secret.as_ref(), stream, &pattern).await?
-        } else {
-            let stream = tokio::net::TcpStream::connect((config.host.as_str(), config.port))
-                .await
-                .map_err(|_| RedisError::Connection)?;
-            transport::Subscription::open(&config, self.secret.as_ref(), stream, &pattern).await?
-        };
+        let stream = self.open_stream(&config).await?;
+        let mut subscription =
+            transport::Subscription::open(&config, self.secret.as_ref(), stream, &pattern).await?;
         let stop = self.subscriptions_stop.child_token();
         let worker_stop = stop.clone();
         let (sender, receiver) = tokio::sync::mpsc::channel(32);
@@ -162,15 +153,32 @@ impl Connection {
         let secret = secret
             .as_ref()
             .map(|secret| Secret::new(secret.expose().to_owned()));
-        if let Some(tunnel) = &self.tunnel {
-            let stream = tunnel
-                .open(endpoint.host.clone(), endpoint.port)
-                .await
-                .map_err(|(kind, _)| super::ssh_error(kind))?;
-            transport::Connection::over_stream(config, secret, stream).await
-        } else {
-            transport::Connection::open(config, secret).await
+        let stream = self.open_stream(&config).await?;
+        transport::Connection::over_stream(config, secret, stream).await
+    }
+
+    async fn open_stream(
+        &self,
+        config: &RedisConfig,
+    ) -> Result<crate::session::stream::NetworkStream> {
+        use crate::{connection_route::OpenError, session::stream::NetworkStream};
+        let host = crate::config::known_hosts::normalize_host(&config.host)
+            .map_err(|_| RedisError::InvalidConfig)?;
+        let socket = self
+            .route
+            .open(&host, config.port)
+            .await
+            .map_err(|error| match error {
+                OpenError::Direct(_) => RedisError::Connection,
+                OpenError::Ssh(kind, _) => super::ssh_error(kind),
+                OpenError::Vpn(message) => RedisError::Vpn(message),
+            })?;
+        if let NetworkStream::Tcp(stream) = &socket {
+            stream
+                .set_nodelay(true)
+                .map_err(|_| RedisError::Connection)?;
         }
+        Ok(socket)
     }
 
     async fn ensure(&mut self, endpoint: RedisEndpoint) -> Result<()> {
@@ -707,7 +715,9 @@ mod tests {
             topology: RedisTopology::Cluster,
             ..Default::default()
         };
-        let mut connection = Connection::open(config, None, None, None).await.unwrap();
+        let mut connection = Connection::open(config, None, None, NetworkRoute::Direct)
+            .await
+            .unwrap();
         let page = connection.scan(0, b"*".to_vec(), None).await.unwrap();
         assert_ne!(page.next_cursor, 0);
         assert_eq!(
@@ -763,7 +773,9 @@ mod tests {
                     topology: RedisTopology::Cluster,
                     ..Default::default()
                 };
-                let mut connection = Connection::open(config, None, None, None).await.unwrap();
+                let mut connection = Connection::open(config, None, None, NetworkRoute::Direct)
+                    .await
+                    .unwrap();
                 for _ in 0..2 {
                     assert_eq!(
                         connection
@@ -849,7 +861,9 @@ mod tests {
                 sentinel_service: Some("service".into()),
                 ..Default::default()
             };
-            let mut connection = Connection::open(config, None, None, None).await.unwrap();
+            let mut connection = Connection::open(config, None, None, NetworkRoute::Direct)
+                .await
+                .unwrap();
             connection.select(0).await.unwrap();
             connection
                 .query(vec![b"SET".to_vec(), b"key".to_vec(), b"first".to_vec()])

@@ -17,6 +17,7 @@ type HeldChannel = (Channel<server::Msg>, server::ChannelOpenHandle);
 #[derive(Default)]
 struct Peer {
     sessions: AtomicUsize,
+    tunnel_burst: Mutex<Option<Vec<u8>>>,
     held: Mutex<Vec<HeldChannel>>,
     closed: Mutex<HashSet<ChannelId>>,
     changed: Notify,
@@ -95,7 +96,8 @@ impl server::Handler for Server {
                 .extend_from_slice(data);
             return Ok(());
         }
-        session.data(channel, data.to_vec())?;
+        let burst = self.0.tunnel_burst.lock().unwrap().take();
+        session.data(channel, burst.unwrap_or_else(|| data.to_vec()))?;
         Ok(())
     }
 
@@ -195,6 +197,21 @@ impl Fixture {
         tunnel_mode: bool,
         protection: crate::session::SessionProtection,
     ) -> Self {
+        Self::with_config(
+            tunnel_mode,
+            protection,
+            client::Config::default(),
+            Duration::from_millis(40),
+        )
+        .await
+    }
+
+    async fn with_config(
+        tunnel_mode: bool,
+        protection: crate::session::SessionProtection,
+        client_config: client::Config,
+        open_timeout: Duration,
+    ) -> Self {
         let peer = Arc::new(Peer::default());
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let config = Arc::new(server::Config {
@@ -211,7 +228,7 @@ impl Fixture {
                 .unwrap();
             let _ = connection.await;
         });
-        let mut handle = client::connect_stream(Arc::new(client::Config::default()), local, Client)
+        let mut handle = client::connect_stream(Arc::new(client_config), local, Client)
             .await
             .unwrap();
         assert!(
@@ -235,7 +252,7 @@ impl Fixture {
                     &handle,
                     tunnel_rx,
                     &cancelled,
-                    Duration::from_millis(40),
+                    open_timeout,
                     Some(latency_tx),
                 )
                 .await;
@@ -244,7 +261,7 @@ impl Fixture {
                 // transport isolation is tested with distinct connections.
                 tokio::join!(
                     run_shell(&handle, sftp_rx, resources_rx, protection, &cancelled),
-                    run_forwarding(&handle, forwards_rx, &cancelled, Duration::from_millis(40)),
+                    run_forwarding(&handle, forwards_rx, &cancelled, open_timeout),
                 );
             }
             let _ = handle
@@ -537,6 +554,46 @@ async fn tunnel_latency_uses_the_authenticated_session_and_stops_with_it() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn rdp_window_burst_keeps_the_same_ssh_session_responsive_before_reading() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let config = crate::session::ssh::connection::tunnel_receive_config();
+        let mut expected = vec![0; config.window_size as usize];
+        for (index, chunk) in expected
+            .chunks_mut(config.maximum_packet_size as usize)
+            .enumerate()
+        {
+            chunk.fill(index as u8);
+        }
+        let mut fixture =
+            Fixture::with_config(true, Default::default(), config, Duration::from_secs(2)).await;
+        let (reply, ready) = oneshot::channel();
+        fixture
+            .tunnel
+            .send(TcpRequest {
+                host: "desktop.example".into(),
+                port: 3389,
+                reply,
+            })
+            .await
+            .unwrap();
+        let mut desktop = ready.await.unwrap().unwrap();
+        *fixture.peer.tunnel_burst.lock().unwrap() = Some(expected.clone());
+        desktop.write_all(b"frame").await.unwrap();
+        // The peer queues its echo after the entire window on the same SSH transport.
+        fixture.echo().await;
+        let mut received = vec![0; expected.len()];
+        desktop.read_exact(&mut received).await.unwrap();
+        assert!(received == expected);
+        drop(desktop);
+        fixture.finish().await;
+    })
+    .await
+    .expect("an unread desktop frame blocked other traffic on the SSH session");
 }
 
 #[tokio::test]

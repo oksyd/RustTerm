@@ -90,6 +90,7 @@ rdp-could-not-connect-to-the-rdp-server = 无法连接 RDP 服务器
 rdp-connection-failed = RDP 连接失败
 rdp-stage-resolve = 解析服务器地址
 rdp-stage-connect = 连接服务器端口
+rdp-stage-ssh-tunnel = SSH 隧道
 rdp-stage-socket-setup = 设置网络连接
 rdp-stage-negotiation = 协商 RDP 连接
 rdp-stage-tls = 建立安全连接

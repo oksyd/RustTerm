@@ -1,5 +1,5 @@
 //! Proxmox VE API profiles and optional links to saved guest connections.
-use super::{CredentialRef, CstpGateway, Result, Uuid, credentials::validate_reference, invalid};
+use super::{CredentialRef, Result, Uuid, VpnGateway, credentials::validate_reference, invalid};
 use crate::i18n::messages as key;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf};
@@ -82,7 +82,7 @@ pub struct PveConfig {
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     pub ssh_profile: Option<Uuid>,
-    pub vpn: Option<CstpGateway>,
+    pub vpn: Option<VpnGateway>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vm_connections: Vec<PveVmConnection>,
 }
@@ -151,15 +151,7 @@ impl PveConfig {
             super::validate_path(path, key::PVE_CA_FILE)
                 .map_err(|e| e.at_field(key::PVE_CA_FILE))?;
         }
-        if self.ssh_profile.is_some_and(|id| id.is_nil()) {
-            return Err(invalid(key::CONNECTIONS_INVALID_SSH_ROUTE));
-        }
-        if let Some(vpn) = &self.vpn {
-            if self.ssh_profile.is_some() {
-                return Err(invalid(key::CONNECTIONS_VPN_ROUTE_CONFLICT));
-            }
-            vpn.validate()?;
-        }
+        super::vpn::validate_route(self.ssh_profile, self.vpn.as_ref())?;
         let mut ids = HashSet::new();
         for link in &self.vm_connections {
             if !Self::VM_IDS.contains(&link.vmid) || !ids.insert(link.vmid) || link.profile.is_nil()
@@ -174,7 +166,7 @@ impl PveConfig {
         matches!((self.url(), other.url()), (Ok(a), Ok(b)) if a == b)
             && self.ca_file == other.ca_file
             && self.ssh_profile == other.ssh_profile
-            && CstpGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
+            && VpnGateway::same_route(self.vpn.as_ref(), other.vpn.as_ref())
     }
 
     pub fn same_auth_identity(&self, other: &Self) -> bool {

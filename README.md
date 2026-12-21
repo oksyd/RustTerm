@@ -29,7 +29,7 @@
 - **Workspace** — Split panes, group SSH tabs, and move sessions between windows without disconnecting. Reopen closed tabs with their split layouts.
 - **Remote desktop** — Connect to Windows and GNOME desktops over RDP with clipboard sharing, multiple monitors, and hardware-accelerated H.264 decoding where available.
 - **File transfers** — Drag files into the SFTP browser to upload, double-click to download, or use `rz` and `sz` with built-in ZMODEM.
-- **Networking** — Tunnel RDP and database connections over SSH, forward development ports automatically, or use Cisco AnyConnect for individual connections.
+- **Networking** — Forward development ports automatically and choose an SSH tunnel, WireGuard, or Cisco AnyConnect for individual connections.
 - **Proxmox VE** — Start and stop QEMU guests, open a VNC console, or connect through a linked SSH or RDP profile.
 - **Databases** — Query MySQL, PostgreSQL, ClickHouse, and SQLite, browse Redis keys, and search Elasticsearch indices.
 
@@ -85,7 +85,9 @@ cargo build --release --locked --features rdp-enterprise
 
 - **Tunnels** — Use jump hosts for SSH. Route RDP, Telnet, Proxmox VE, Redis, Elasticsearch, MySQL, PostgreSQL, or ClickHouse through a saved SSH profile. The SSH server resolves hostnames. RDP over SSH uses TCP.
 - **Port forwarding** — Open **Ports** in an SSH session. Host service discovery requires Linux and `ss`. To discover published Docker and Compose ports, the SSH user needs the Docker CLI and access to the Docker socket. Forwarding defaults to loopback. To share a service with a phone, select a LAN interface and scan the QR code.
-- **VPN** — For SSH, RDP, or Proxmox VE, select **Network route → Cisco AnyConnect VPN**. Run **Test VPN gateway**, then **Test connection**. [CSTP](crates/cstp/README.md#protocol-coverage) supports IPv4 TCP and password authentication without changing system routes.
+- **VPN** — In any remote connection profile, open **Network route** and select **WireGuard** or **Cisco AnyConnect VPN**. Run **Test VPN gateway**, then **Test connection**. To chain a VPN and an SSH tunnel, set the VPN on the SSH profile and select that profile as the destination’s tunnel. System routes stay unchanged.
+- **WireGuard** — Import a single-peer `.conf` file (up to 1,280 bytes) with an IPv4 interface address. Include the destination and any VPN DNS servers in `AllowedIPs`. RustTerm uses [BoringTun](https://github.com/cloudflare/boringtun) and stores the configuration in the system credential vault. Shell hooks are unsupported. RDP can negotiate UDP when the server supports it and the tunnel MTU is at least 1,260 bytes.
+- **AnyConnect** — [CSTP](crates/cstp/README.md#protocol-coverage) supports IPv4 TCP and password authentication.
 
 **Closing SSH tabs leaves forwarded ports active.** Stop them from the status bar or quit RustTerm.
 

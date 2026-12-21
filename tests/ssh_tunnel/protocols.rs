@@ -48,13 +48,14 @@ async fn telnet_routes_session_and_probe_without_local_dns_or_a_remote_shell() {
         let fixture = Fixture::new(None, false).await;
         let directory = private_directory();
         let listener = target(&fixture, "telnet.internal.invalid", 23).await;
-        let options = TelnetOptions {
+        let config = rustterm::config::TelnetConfig {
             host: "telnet.internal.invalid".into(),
-            port: 23,
+            ssh_profile: Some(Uuid::new_v4()),
             timeout_secs: 2,
+            ..Default::default()
         };
-        let session = Session::spawn_telnet_with_ssh(
-            options,
+        let session = Session::spawn_telnet_profile(
+            config.clone(),
             Some(ssh(&fixture, directory.path())),
             80,
             24,
@@ -82,15 +83,7 @@ async fn telnet_routes_session_and_probe_without_local_dns_or_a_remote_shell() {
         drop(socket);
         let (trust, _) = mpsc::channel(1);
         let (certificates, _) = mpsc::channel(1);
-        let profile = rustterm::config::Profile::telnet(
-            "fixture",
-            rustterm::config::TelnetConfig {
-                host: "telnet.internal.invalid".into(),
-                port: 23,
-                ssh_profile: Some(Uuid::new_v4()),
-                ..Default::default()
-            },
-        );
+        let profile = rustterm::config::Profile::telnet("fixture", config);
         let request = rustterm::connection_probe::ProbeRequest {
             profile,
             secret: Secret::new(String::new()),
@@ -121,6 +114,92 @@ async fn telnet_routes_session_and_probe_without_local_dns_or_a_remote_shell() {
     .unwrap();
 }
 
+fn connect_rdp(ssh: SshOptions) -> rustterm::rdp::RdpHandle {
+    RdpClient::connect_with_ssh(
+        RdpConfig {
+            host: "rdp.internal.invalid".into(),
+            username: "user".into(),
+            ssh_profile: Some(Uuid::new_v4()),
+            ..Default::default()
+        },
+        Secret::new("rdp-secret".into()),
+        None,
+        Some(ssh),
+    )
+    .unwrap()
+}
+
+async fn accept_rdp_request(listener: &TcpListener) -> tokio::net::TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).await.unwrap();
+    let mut request = vec![0; u16::from_be_bytes([header[2], header[3]]) as usize - 4];
+    stream.read_exact(&mut request).await.unwrap();
+    stream
+}
+
+#[tokio::test]
+async fn rdp_distinguishes_gateway_loss_from_target_eof_and_user_close() {
+    use rustterm::rdp::ConnectionFailure;
+
+    enum Close {
+        User,
+        Target,
+        Gateway,
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for cause in [Close::User, Close::Target, Close::Gateway] {
+            let fixture = Fixture::new(None, false).await;
+            let directory = private_directory();
+            let listener = target(&fixture, "rdp.internal.invalid", 3389).await;
+            let mut handle = connect_rdp(ssh(&fixture, directory.path()));
+            let desktop = accept_rdp_request(&listener).await;
+            let expected = match cause {
+                Close::Gateway => {
+                    let gateway = fixture.events.gateway.lock().unwrap().take().unwrap();
+                    gateway
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "private diagnostic".into(),
+                            "en".into(),
+                        )
+                        .await
+                        .unwrap();
+                    Some("ssh-tunnel")
+                }
+                Close::Target => {
+                    drop(desktop);
+                    Some("rdp-negotiation")
+                }
+                Close::User => {
+                    handle.close();
+                    None
+                }
+            };
+            let stage = loop {
+                match handle.events.recv().await.unwrap() {
+                    RdpEvent::Disconnected => break None,
+                    RdpEvent::Failed(error) => {
+                        assert!(!error.to_string().contains("private diagnostic"));
+                        assert!(matches!(
+                            error,
+                            RdpError::Network {
+                                failure: ConnectionFailure::Closed,
+                                ..
+                            }
+                        ));
+                        break error.diagnostic_context();
+                    }
+                    _ => {}
+                }
+            };
+            assert_eq!(stage, expected);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn rdp_waits_for_ssh_trust_and_reports_the_tunneled_servers_negotiation_error() {
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -132,21 +211,7 @@ async fn rdp_waits_for_ssh_trust_and_reports_the_tunneled_servers_negotiation_er
             SshAuth::Password("ssh-secret".into()),
         );
         let (attempt, path) = Progress::channel();
-        let mut handle = attempt
-            .enter(|| {
-                RdpClient::connect_with_ssh(
-                    RdpConfig {
-                        host: "rdp.internal.invalid".into(),
-                        username: "user".into(),
-                        ssh_profile: Some(Uuid::new_v4()),
-                        ..Default::default()
-                    },
-                    Secret::new("rdp-secret".into()),
-                    None,
-                    Some(ssh),
-                )
-            })
-            .unwrap();
+        let mut handle = attempt.enter(|| connect_rdp(ssh));
         let challenge = loop {
             if let RdpEvent::SshHostKey(challenge) = handle.events.recv().await.unwrap() {
                 break challenge;
@@ -154,11 +219,7 @@ async fn rdp_waits_for_ssh_trust_and_reports_the_tunneled_servers_negotiation_er
         };
         assert_eq!(fixture.events.authentications.load(Ordering::SeqCst), 0);
         challenge.reply.send(true).unwrap();
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut header = [0; 4];
-        stream.read_exact(&mut header).await.unwrap();
-        let mut request = vec![0; u16::from_be_bytes([header[2], header[3]]) as usize - 4];
-        stream.read_exact(&mut request).await.unwrap();
+        let mut stream = accept_rdp_request(&listener).await;
         stream
             .write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 3, 0, 8, 0, 1, 0, 0, 0])
             .await
@@ -209,11 +270,7 @@ async fn rdp_certificate_retry_keeps_the_ssh_route_and_reports_the_targets_creds
         .await;
         let server = tokio::spawn(async move {
             for trusted in [false, true] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut header = [0; 4];
-                stream.read_exact(&mut header).await.unwrap();
-                let mut request = vec![0; u16::from_be_bytes([header[2], header[3]]) as usize - 4];
-                stream.read_exact(&mut request).await.unwrap();
+                let mut stream = accept_rdp_request(&listener).await;
                 stream
                     .write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 2, 0, 0, 0])
                     .await

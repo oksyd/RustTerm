@@ -12,7 +12,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
     task::JoinHandle,
 };
 
@@ -184,19 +183,7 @@ impl Connection {
     pub async fn closed(&mut self) {
         let _ = (&mut self.driver).await;
     }
-    pub async fn open(config: RedisConfig, secret: Option<Secret>) -> Result<Self> {
-        let host = crate::config::known_hosts::normalize_host(&config.host)
-            .map_err(|_| RedisError::InvalidConfig)?;
-        let socket = TcpStream::connect((host.as_str(), config.port))
-            .await
-            .map_err(|_| RedisError::Connection)?;
-        socket
-            .set_nodelay(true)
-            .map_err(|_| RedisError::Connection)?;
-        Self::over_stream(config, secret, socket).await
-    }
-    /// Applies the same TLS identity and RESP limits to TCP and SSH channels.
-    /// The certificate identity is always the original Redis host, never SSH.
+    /// TLS always verifies the Redis host, independent of the selected network route.
     pub async fn over_stream<S>(
         config: RedisConfig,
         secret: Option<Secret>,
