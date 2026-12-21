@@ -1,8 +1,17 @@
+## [0.1.50] - 2026-12-21
+
+### 🚀 Features
+
+- Add WireGuard tunnels and improve RDP session reliability
 ## [0.1.49] - 2026-12-21
 
 ### 🚀 Features
 
 - Improve SSH and RDP session controls and streamline SFTP transfers
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.49
 ## [0.1.48] - 2026-12-20
 
 ### ⚡ Performance
