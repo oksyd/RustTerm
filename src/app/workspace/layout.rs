@@ -327,12 +327,16 @@ impl Workspace {
         }
         host.active = index;
         host.regroup(profiles, changed);
+        self.sync_tab_selection(true, window, cx);
+    }
+
+    pub(super) fn sync_tab_selection(&mut self, activate: bool, window: &mut Window, cx: &mut App) {
         self.sync_visibility(cx);
         if self.lock_screen.locked {
             return;
         }
         self.sync_session_title(window);
-        if let Some(tab) = self.host(window).selected() {
+        if activate && let Some(tab) = self.host(window).selected() {
             self.acknowledge_command(tab.focused);
             self.activate_pane(window, cx);
         }

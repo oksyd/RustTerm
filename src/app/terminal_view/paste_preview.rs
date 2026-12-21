@@ -13,7 +13,8 @@ pub(super) struct PastePreview {
     pub generation: usize,
     pub filtered: bool,
     pub send_error: Option<rustterm::i18n::Message>,
-    pub _input_subscriptions: [gpui::Subscription; 2],
+    pub confirm_pressed: bool,
+    pub _input_subscriptions: [gpui::Subscription; 3],
 }
 
 impl PastePreview {
@@ -59,21 +60,45 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .paste_preview
-            .as_ref()
-            .is_some_and(|preview| preview.input.read(cx).is_composing())
-        {
+        let Some(preview) = &mut self.paste_preview else {
+            return;
+        };
+        if preview.input.read(cx).is_composing() {
+            preview.confirm_pressed = false;
             return;
         }
         let key = &event.keystroke;
-        if key.key == "escape"
-            || (key.key == "enter"
-                && key.modifiers.control
-                && !key.modifiers.alt
-                && !key.modifiers.platform)
+        if key.key == "escape" {
+            if !event.is_held {
+                self.finish_paste(false, window, cx);
+            }
+        } else if matches!(key.key.as_str(), "enter" | "return")
+            && (key.modifiers == gpui::Modifiers::control() || preview.confirm_pressed)
         {
-            self.finish_paste(key.key == "enter", window, cx);
+            if !preview.confirm_pressed && self.window_state.shortcuts.press(event, cx) {
+                preview.confirm_pressed = window.is_window_active() && preview.can_confirm(cx);
+            }
+        } else {
+            preview.confirm_pressed = false;
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    fn paste_preview_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event.keystroke.key.as_str(), "enter" | "return")
+            && let Some(preview) = &mut self.paste_preview
+            && std::mem::take(&mut preview.confirm_pressed)
+            && window.is_window_active()
+            && preview.input.read(cx).focus_handle().is_focused(window)
+        {
+            self.finish_paste(true, window, cx);
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -130,6 +155,7 @@ impl TerminalView {
                     can_confirm,
                 )
                 .debug_selector(|| "paste-confirm".into())
+                .tooltip(ui::hint("Ctrl+Enter"))
                 .on_click(cx.listener(|this, _, window, cx| this.finish_paste(true, window, cx))),
             );
         let content = div().flex().flex_col().gap(px(10.)).flex_shrink_0()
@@ -173,6 +199,7 @@ impl TerminalView {
                 .on_mouse_move(|_, _, cx| cx.stop_propagation())
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .capture_key_down(cx.listener(Self::paste_preview_key))
+                .capture_key_up(cx.listener(Self::paste_preview_key_up))
                 .child(ui::scrollable(card, None))
                 .into_any_element(),
         )
@@ -218,6 +245,124 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pending_paste_cannot_interrupt_subsequent_input_or_follow_a_focus_change(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::clipboard;
+        let (_dir, _server, pane, cx) = open_preview(app);
+        cx.simulate_keystrokes("escape");
+        let start_paste = |cx: &mut gpui::VisualTestContext| {
+            let copy = cx.update(|window, cx| {
+                assert!(pane.read(cx).accepts_text_input(window));
+                clipboard::SelectionBuffer::Clipboard.request(cx)
+            });
+            cx.simulate_keystrokes("ctrl-shift-v");
+            copy
+        };
+
+        let copy = start_paste(cx);
+        cx.update(|window, _| window.blur());
+        cx.run_until_parked();
+        cx.update(|window, cx| pane.read(cx).focus.focus(window));
+        cx.update(|_, cx| copy.publish("after\nblur".into(), cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
+
+        let copy = start_paste(cx);
+        cx.simulate_input("a");
+        cx.update(|_, cx| copy.publish("after\ntyping".into(), cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
+
+        cx.simulate_keystrokes("ctrl-shift-v");
+        pane.read_with(cx, |view, cx| {
+            let preview = view.paste_preview.as_ref().unwrap();
+            assert_eq!(preview.input.read(cx).value(), "after\ntyping");
+        });
+    }
+
+    #[gpui::test]
+    fn pending_paste_ignores_an_intervening_clipboard_write(app: &mut gpui::TestAppContext) {
+        use crate::app::clipboard;
+        let (_dir, _server, pane, cx) = open_preview(app);
+        cx.simulate_keystrokes("escape");
+        let copy = cx.update(|_, cx| clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-shift-v");
+        cx.update(|_, cx| {
+            copy.publish("superseded\nselection".into(), cx);
+            clipboard::write(cx, gpui::ClipboardItem::new_string("new\nitem".into()));
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
+        cx.simulate_keystrokes("ctrl-shift-v");
+        pane.read_with(cx, |view, cx| {
+            let preview = view.paste_preview.as_ref().unwrap();
+            assert_eq!(preview.input.read(cx).value(), "new\nitem");
+        });
+    }
+
+    #[gpui::test]
+    fn paste_confirmation_requires_a_fresh_exact_ctrl_enter(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, cx) = open_preview(app);
+        for (chord, is_held) in [
+            ("ctrl-shift-enter", false),
+            ("ctrl-alt-enter", false),
+            ("ctrl-enter", true),
+        ] {
+            cx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(chord).unwrap(),
+                is_held,
+            });
+            pane.read_with(cx, |view, cx| {
+                let preview = view.paste_preview.as_ref().expect("paste must stay open");
+                assert_eq!(preview.input.read(cx).value(), "first\nsecond\n");
+            });
+        }
+        cx.simulate_keystrokes("ctrl-enter");
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_some()));
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
+    }
+
+    fn confirm(cx: &mut gpui::VisualTestContext) {
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-enter").unwrap(),
+        });
+    }
+
+    #[gpui::test]
+    fn paste_release_after_blur_or_edit_does_not_approve_the_preview(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _server, pane, cx) = open_preview(app);
+        let input = pane.read_with(cx, |view, _| {
+            view.paste_preview.as_ref().unwrap().input.clone()
+        });
+        for change in ["blur", "edit"] {
+            cx.simulate_keystrokes("ctrl-enter");
+            if change == "blur" {
+                cx.update(|window, _| window.blur());
+                cx.run_until_parked();
+                cx.update(|window, cx| input.read(cx).focus(window));
+            } else {
+                cx.simulate_input("x");
+            }
+            cx.run_until_parked();
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            pane.read_with(cx, |view, _| {
+                assert!(view.paste_preview.is_some(), "{change}")
+            });
+        }
+        confirm(cx);
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
+    }
+
+    #[gpui::test]
     fn rejected_paste_survives_cancelled_ime_preedit(app: &mut gpui::TestAppContext) {
         let (_dir, _server, pane, cx) = open_preview(app);
         let input = pane.read_with(cx, |view, _| {
@@ -230,7 +375,7 @@ mod tests {
             editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
             assert!(editor.is_composing());
         });
-        cx.simulate_keystrokes("ctrl-enter");
+        confirm(cx);
         input.update_in(cx, |editor, window, cx| {
             let marked = editor.marked_text_range(window, cx).unwrap();
             editor.replace_text_in_range(Some(marked), "", window, cx);
@@ -241,13 +386,13 @@ mod tests {
                 "cancelled preedit must not approve the old command"
             );
         });
-        cx.simulate_keystrokes("ctrl-enter");
+        confirm(cx);
         pane.update_in(cx, |view, _, _| assert!(view.paste_preview.is_some()));
         input.update_in(cx, |editor, window, cx| {
             editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
             editor.replace_text_in_range(None, "你", window, cx);
         });
-        cx.simulate_keystrokes("ctrl-enter");
+        confirm(cx);
         pane.update_in(cx, |view, _, _| assert!(view.paste_preview.is_none()));
     }
 
@@ -255,7 +400,8 @@ mod tests {
     fn rejected_paste_survives_noop_delete(app: &mut gpui::TestAppContext) {
         let (_dir, _server, pane, cx) = open_preview(app);
         cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("bad\x1b".into())));
-        cx.simulate_keystrokes("ctrl-v delete ctrl-enter");
+        cx.simulate_keystrokes("ctrl-v delete");
+        confirm(cx);
         pane.update_in(cx, |view, _, _| assert!(view.paste_preview.is_some()));
     }
 
@@ -269,7 +415,7 @@ mod tests {
                 let input = view.paste_preview.as_ref().unwrap().input.read(cx);
                 assert!(input.validation_message().is_some());
             });
-            cx.simulate_keystrokes("ctrl-enter");
+            confirm(cx);
             pane.update_in(cx, |view, _, _| assert!(view.paste_preview.is_some()));
             for button in ["paste-trim-newline", "paste-confirm"] {
                 let bounds = cx.debug_bounds(button).unwrap();
@@ -290,7 +436,7 @@ mod tests {
             assert_eq!(input.value(), "new\nvalue\n");
             assert!(input.validation_message().is_none());
         });
-        cx.simulate_keystrokes("ctrl-enter");
+        confirm(cx);
         pane.update_in(cx, |view, _, _| assert!(view.paste_preview.is_none()));
     }
 }

@@ -8,7 +8,7 @@ use super::Workspace;
 use super::connection_kind::describe;
 use super::menus::MenuAction;
 use crate::app::forms::SettingsSection;
-use crate::app::pane::{Pane, PaneCommand, SessionTool};
+use crate::app::pane::{Pane, PaneCommand, PaneEvent, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
@@ -106,7 +106,7 @@ enum Action {
     },
     PasteSaved {
         run: Uuid,
-        text: String,
+        command: QuickCommand,
     },
     OpenHistory(usize),
     History(HistoryRecord),
@@ -140,9 +140,16 @@ impl Action {
             ) => a == b && pa == pb,
             (Self::Connect { id: a, .. }, Self::Connect { id: b, .. })
             | (Self::Edit(a), Self::Edit(b)) => a == b,
-            (Self::PasteSaved { run: a, text: ta }, Self::PasteSaved { run: b, text: tb }) => {
-                a == b && ta == tb
-            }
+            (
+                Self::PasteSaved {
+                    run: a,
+                    command: ca,
+                },
+                Self::PasteSaved {
+                    run: b,
+                    command: cb,
+                },
+            ) => a == b && ca == cb,
             (Self::OpenHistory(a), Self::OpenHistory(b))
             | (Self::SyncFiles(a), Self::SyncFiles(b)) => a == b,
             (Self::AddCommand, Self::AddCommand) => true,
@@ -346,9 +353,14 @@ impl Workspace {
             && key.modifiers.control
             && !key.modifiers.alt
             && !key.modifiers.platform;
-        if !cycling {
-            let cancelled = self.cancel_tab_switch(window, cx);
-            if cancelled && key.key == "escape" {
+        if !cycling && self.host(window).history.preview().is_some() {
+            // The original pane still owns focus until Ctrl is released.
+            if Self::is_lock_shortcut(event) {
+                self.cancel_tab_switch(window, cx);
+            } else {
+                if key.key == "escape" {
+                    self.cancel_tab_switch(window, cx);
+                }
                 window.prevent_default();
                 cx.stop_propagation();
                 return;
@@ -406,7 +418,14 @@ impl Workspace {
         } else if let Some(command @ (PaneCommand::NextPane | PaneCommand::Zoom)) =
             PaneCommand::from_key(&event.keystroke)
         {
-            self.pane_event(&command.event(self.window_focus(window)), window, cx);
+            if let Some(action) = command.key_event(
+                event,
+                self.window_focus(window),
+                self.host_state(window),
+                cx,
+            ) {
+                self.pane_event(&action, window, cx);
+            }
         } else {
             return false;
         }
@@ -429,9 +448,9 @@ impl Workspace {
             && !modifiers.alt
             && !modifiers.platform
         {
-            self.open_general_settings(window, cx);
-            window.prevent_default();
-            cx.stop_propagation();
+            if self.host_state(window).shortcuts.consume(event, window, cx) {
+                self.open_general_settings(window, cx);
+            }
         } else if let Some(action) = self.config.settings.shortcuts.action(&event.keystroke)
             && self.modal_in(window).is_none()
             && !self.host_state(window).prompts.is_busy()
@@ -459,37 +478,45 @@ impl Workspace {
                     {
                         return;
                     }
-                    if !event.is_held {
+                    if self.host_state(window).shortcuts.consume(event, window, cx) {
                         pane.open_search(window, cx);
                     }
-                    window.prevent_default();
-                    cx.stop_propagation();
                     return;
                 }
                 _ => return,
             };
-            if !event.is_held {
+            if self.host_state(window).shortcuts.consume(event, window, cx) {
                 self.menu_action(command, window, cx);
             }
-            window.prevent_default();
-            cx.stop_propagation();
         } else if is_reconnect_shortcut(&event.keystroke)
             && !ui.palette.is_open()
             && self.modal_in(window).is_none()
             && !self.window_dock(window).overlay
-            && let Some(Pane::Terminal(view)) = self.panes.get(&self.window_focus(window))
+            && let Some(pane) = self.panes.get(&self.window_focus(window))
         {
-            // Capture before terminal input so the application shortcut never
-            // degrades into Ctrl+R in the remote shell, even while connected.
-            if !event.is_held
-                && window.is_window_active()
+            let ready = window.is_window_active()
                 && !self.closing
                 && !self.modal_saving
                 && !self.input_composing(window, cx)
                 && !self.host_state(window).prompts.is_busy()
                 && !self.primary.state.prompts.is_blocked()
-                && view.update(cx, |view, cx| view.reconnect_ended(None, window, cx))
-            {
+                && self.host_state(window).shortcuts.press(event, cx);
+            let started = match pane {
+                // Even on a live terminal, don't let the chord become Ctrl+R.
+                Pane::Terminal(view) => {
+                    ready && view.update(cx, |view, cx| view.reconnect_ended(None, window, cx))
+                }
+                Pane::Rdp(view)
+                    if ready
+                        && view.read(cx).can_retry_now()
+                        && pane.focus_handle(cx).contains_focused(window, cx) =>
+                {
+                    self.pane_event(&PaneEvent::Reconnect(self.window_focus(window)), window, cx);
+                    true
+                }
+                _ => return,
+            };
+            if started {
                 self.ui_for_mut(window).menu.open = None;
                 cx.notify();
             }
@@ -658,27 +685,26 @@ impl Workspace {
             Some(Pane::Terminal(terminal)) => terminal.read(cx).history_run(),
             _ => None,
         };
+        let names = commands::CommandNames::new(&self.config.quick_commands);
         for command in &self.config.quick_commands {
+            let name = names.label(command);
             if let Some(run) = terminal_run {
                 items.push(Item {
                     label: rustterm::trf!(
                         i18n_key::WORKSPACE_PASTE_SAVED_COMMAND_NAME,
-                        name = command.name
+                        name = name
                     )
                     .into(),
                     detail: tr(i18n_key::WORKSPACE_SAVED_COMMAND).into(),
                     action: Action::PasteSaved {
                         run,
-                        text: command.command.clone(),
+                        command: command.clone(),
                     },
                 });
             }
             items.push(Item {
-                label: rustterm::trf!(
-                    i18n_key::WORKSPACE_EDIT_SAVED_COMMAND_NAME,
-                    name = command.name
-                )
-                .into(),
+                label: rustterm::trf!(i18n_key::WORKSPACE_EDIT_SAVED_COMMAND_NAME, name = name)
+                    .into(),
                 detail: SharedString::default(),
                 action: Action::Edit(command.id),
             });
@@ -802,6 +828,12 @@ impl Workspace {
                 self.edit_quick_command(None, String::new(), window, cx);
                 return;
             }
+            Action::PasteSaved { ref command, .. }
+                if !self.config.quick_commands.contains(command) =>
+            {
+                cx.notify();
+                return;
+            }
             Action::Edit(id) => {
                 self.edit_quick_command(Some(id), String::new(), window, cx);
                 return;
@@ -831,11 +863,11 @@ impl Workspace {
             _ => self.close_palette(window, cx),
         }
         match action {
-            Action::PasteSaved { run, text } => {
+            Action::PasteSaved { run, command } => {
                 if let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window)) {
                     terminal.update(cx, |terminal, cx| {
                         if terminal.can_insert_history_command(run) {
-                            terminal.send_text(&text, window, cx);
+                            terminal.send_text(&command.command, window, cx);
                         }
                     });
                 }
@@ -881,19 +913,43 @@ impl Workspace {
     }
     fn palette_description(
         &self,
-        scope: PaletteScope,
+        window: &Window,
         item: &Item,
         index: usize,
         selected: bool,
         cx: &Context<Self>,
     ) -> gpui::Div {
+        let scope = self.ui_for(window).palette.scope;
         let connection = scope != PaletteScope::Commands;
-        div()
+        let target = self.palette_connection(item);
+        let saved_ssh = match (&item.action, target) {
+            (Action::Connect { .. }, Some(Connection::Ssh(ssh))) => Some(ssh),
+            _ => None,
+        };
+        let (protected, pending) = if let Action::Switch { pane, .. } = item.action
+            && let Some(Pane::Terminal(view)) = self.panes.get(&pane)
+        {
+            let terminal = view.read(cx);
+            (
+                terminal.production_protected(),
+                terminal.protection_pending(),
+            )
+        } else {
+            (
+                saved_ssh.is_some_and(|ssh| ssh.production_protection),
+                false,
+            )
+        };
+        let title = div()
             .flex()
             .items_center()
             .gap_2()
-            .when_some(self.quick_open_icon(scope, item), |row, icon| {
-                row.child(ui::icon(icon).size(px(14.)).flex_shrink_0())
+            .when_some(target.filter(|_| connection), |row, target| {
+                row.child(
+                    ui::icon(ui::Icon::for_connection(target))
+                        .size(px(14.))
+                        .flex_shrink_0(),
+                )
             })
             .child(
                 div()
@@ -903,38 +959,57 @@ impl Workspace {
                     .truncate()
                     .child(item.label.clone()),
             )
-            .child(
-                div()
-                    .when(connection, |detail| detail.flex_1().min_w_0())
-                    .when(!connection, |detail| detail.max_w(gpui::relative(0.65)))
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(rgb(ui::colors().muted))
-                    .child(item.detail.clone()),
-            )
-            .when(
-                scope == PaletteScope::Connections && self.new_ssh_item(item),
-                |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(11.))
-                            .text_color(rgb(ui::colors().accent))
-                            .child(tr(i18n_key::WORKSPACE_QUICK_OPEN_NEW_SSH)),
-                    )
-                },
-            )
-            .when_some(item.history_record(), |row, record| {
+            .when(protected, |row| {
                 row.child(
-                    self.history_buttons(record, selected, cx)
-                        .when(!selected, |buttons| {
-                            buttons
-                                .opacity(0.)
-                                .group_hover("palette-history-row", |style| style.opacity(1.))
-                        }),
+                    ui::production_badge()
+                        .debug_selector(move || format!("palette-production-{index}")),
                 )
             })
+            .when(pending, |row| {
+                row.child(
+                    ui::protection_pending_badge()
+                        .debug_selector(move || format!("palette-reconnect-{index}")),
+                )
+            });
+        let detail = div()
+            .debug_selector(move || format!("palette-detail-{index}"))
+            .when(connection, |detail| detail.flex_1().min_w_0())
+            .when(!connection, |detail| detail.max_w(gpui::relative(0.65)))
+            .truncate()
+            .text_size(px(11.))
+            .text_color(rgb(ui::colors().muted))
+            .child(item.detail.clone());
+        let new_session = (scope == PaletteScope::Connections && saved_ssh.is_some()).then(|| {
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(11.))
+                .text_color(rgb(ui::colors().accent))
+                .child(tr(i18n_key::WORKSPACE_QUICK_OPEN_NEW_SSH))
+        });
+        let row = if connection && window.viewport_size().width < px(560.) {
+            div().flex().flex_col().gap_1().child(title).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(22.))
+                    .child(detail)
+                    .children(new_session),
+            )
+        } else {
+            title.child(detail).children(new_session)
+        };
+        row.when_some(item.history_record(), |row, record| {
+            row.child(
+                self.history_buttons(record, selected, cx)
+                    .when(!selected, |buttons| {
+                        buttons
+                            .opacity(0.)
+                            .group_hover("palette-history-row", |style| style.opacity(1.))
+                    }),
+            )
+        })
     }
 
     pub(super) fn render_palette(
@@ -1038,7 +1113,7 @@ impl Workspace {
                         let selected = Some(index) == panel.selected;
                         let history = item.history_record();
                         let section = quick_open::section(panel.scope, &items, index);
-                        let description = self.palette_description(panel.scope, item, index, selected, cx);
+                        let description = self.palette_description(window, item, index, selected, cx);
                         let row = div()
                             .id(item.element_id(index))
                             .tooltip(ui::hint(format!("{}\n{}", item.label, item.detail)))
@@ -1144,6 +1219,37 @@ impl Workspace {
 mod shortcut_tests {
     use super::*;
     use gpui::{Keystroke, Modifiers};
+
+    #[gpui::test]
+    fn a_held_workspace_shortcut_cannot_reopen_or_dismiss_a_panel(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        cx.update(|window, _| window.activate_window());
+        for chord in ["ctrl-shift-space", "ctrl-shift-p", "ctrl-,"] {
+            let keystroke = Keystroke::parse(chord).unwrap();
+            let press = |cx: &mut gpui::VisualTestContext, is_held| {
+                cx.simulate_event(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held,
+                });
+                cx.run_until_parked();
+            };
+            let open = |cx: &mut gpui::VisualTestContext| {
+                owner.read_with(cx, |ws, _| {
+                    ws.primary.ui.palette.is_open() || ws.primary.ui.dialog.modal.is_some()
+                })
+            };
+            press(cx, false);
+            assert!(open(cx), "{chord}");
+            press(cx, true);
+            assert!(open(cx), "{chord}");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(!open(cx), "{chord}");
+            press(cx, true);
+            assert!(!open(cx), "{chord} repeated after dismiss");
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -1587,6 +1693,105 @@ mod shortcut_tests {
             assert!(ws.modal_in(window).is_none());
             assert_eq!(ws.panes.len(), 1);
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn quick_open_returns_to_the_previous_ssh_instance_when_no_query_is_given(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, ssh, sessions) = crate::app::test_ssh::with_output::<3>(dir.path(), "Ready");
+        let profile = rustterm::config::Profile::ssh("build", ssh);
+        let [first, second, third] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.profiles = vec![profile.clone()];
+            sessions.map(|session| {
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile.clone(), Ok(session), slot, window, cx);
+                slot.id
+            })
+        });
+        cx.run_until_parked();
+        for id in [second, third, first] {
+            owner.update_in(cx, |ws, window, cx| ws.focus_pane(id, window, cx));
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let items = ws.palette_items(window, cx);
+            let names = items
+                .iter()
+                .map(|item| item.label.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["build:3", "build:2", "build", "build"]);
+            assert!(matches!(items[3].action, Action::Connect { id, .. } if id == profile.id));
+            ws.config.settings.quick_open_order = QuickOpenOrder::ConnectionList;
+            let list = ws.session_items(None, "", window, cx);
+            assert_eq!(
+                list.iter()
+                    .map(|item| item.label.as_ref())
+                    .collect::<Vec<_>>(),
+                ["build:2", "build:3", "build"]
+            );
+            ws.config.settings.quick_open_order = QuickOpenOrder::RecentlyUsed;
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.focused(), third);
+            assert_eq!(ws.panes.len(), 4);
+        });
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.simulate_input("build:3");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let items = ws.palette_items(window, cx);
+            assert!(matches!(items[0].action, Action::Switch { pane, .. } if pane == third));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn quick_open_distinguishes_active_ssh_protection_from_saved_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, ssh, [session]) = crate::app::test_ssh::with_output(dir.path(), "Ready");
+        let profile = rustterm::config::Profile::ssh("build", ssh);
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.profiles = vec![profile.clone()];
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(profile, Ok(session), slot, window, cx);
+            let mut config = ws.config.clone();
+            let Connection::Ssh(ssh) = &mut config.profiles[0].connection else {
+                panic!("expected SSH")
+            };
+            ssh.production_protection = true;
+            ws.adopt_committed_config(config, true, cx);
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+            let items = ws.palette_items(window, cx);
+            assert!(matches!(items[0].action, Action::Switch { .. }));
+            assert!(matches!(items[1].action, Action::Connect { .. }));
+        });
+        cx.simulate_resize(gpui::size(px(440.), px(590.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("palette-production-0").is_none());
+        assert!(cx.debug_bounds("palette-reconnect-0").is_some());
+        assert!(cx.debug_bounds("palette-production-1").is_some());
+        assert!(cx.debug_bounds("palette-reconnect-1").is_none());
+        for (name, detail) in [
+            ("palette-name-0", "palette-detail-0"),
+            ("palette-name-1", "palette-detail-1"),
+        ] {
+            let name = cx.debug_bounds(name).unwrap();
+            let detail = cx.debug_bounds(detail).unwrap();
+            assert!(name.size.width >= px(64.), "{name:?}");
+            assert!(detail.size.width >= px(64.), "{detail:?}");
+            assert!(detail.top() >= name.bottom());
+        }
     }
 
     #[cfg(target_os = "linux")]

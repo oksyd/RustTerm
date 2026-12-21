@@ -18,6 +18,12 @@ pub(super) struct SessionShares {
     selecting: bool,
 }
 
+#[derive(Clone, Copy)]
+enum FilePicker {
+    Clipboard,
+    SharedFolder,
+}
+
 pub(super) struct OpenMenu {
     trigger: Page,
     transfer: Option<TransferSource>,
@@ -229,28 +235,71 @@ impl RdpView {
     }
 
     pub(super) fn choose_session_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_share_session_folder() {
+            self.choose_local_paths(FilePicker::SharedFolder, self.menu_control(), window, cx);
+        }
+    }
+
+    fn choose_local_paths(
+        &mut self,
+        picker: FilePicker,
+        resume: Option<control::ResumeControl>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::app::local_picker::{self, Purpose};
-        if !self.can_share_session_folder() || !self.input_enabled() {
+        if !self.input_enabled() {
             return;
         }
-        let Some(permit) = self.window_state.prompts.acquire() else {
+        let Some(permit) = self.begin_local_prompt(resume, cx) else {
             return;
         };
-        self.release_control(cx);
-        self.shares.selecting = true;
-        let response = local_picker::pick(Purpose::ShareReadOnlyFolder, &self.title, window, cx);
-        cx.spawn(async move |this, cx| {
+        let purpose = match picker {
+            FilePicker::Clipboard => {
+                self.clipboard.accepts_file_selection = true;
+                Purpose::CopyToRemoteClipboard
+            }
+            FilePicker::SharedFolder => {
+                self.shares.selecting = true;
+                Purpose::ShareReadOnlyFolder
+            }
+        };
+        let response = local_picker::pick(purpose, &self.title, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
             let paths = response.await;
             let valid = permit.is_valid();
             drop(permit);
-            let _ = this.update(cx, |this, cx| {
-                if std::mem::take(&mut this.shares.selecting)
-                    && valid
-                    && this.input_enabled()
-                    && this.can_share_session_folder()
-                    && let Some(path) = paths.and_then(|mut paths| paths.pop())
-                {
-                    this.send(RdpCommand::ShareFolder(path), cx);
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.window_state.handle != window.window_handle() {
+                    return;
+                }
+                let current = match picker {
+                    FilePicker::Clipboard => {
+                        std::mem::take(&mut this.clipboard.accepts_file_selection)
+                    }
+                    FilePicker::SharedFolder => std::mem::take(&mut this.shares.selecting),
+                };
+                if !current || !valid || !this.input_enabled() {
+                    this.prompt_resume = None;
+                    return;
+                }
+                this.resume_after_prompt(window, cx);
+                let Some(mut paths) = paths else { return };
+                match picker {
+                    FilePicker::Clipboard => {
+                        if this.menu_action_enabled(Action::SendFiles)
+                            && let Some(revision) = this.begin_clipboard(cx)
+                        {
+                            this.publish_files(revision, paths.into(), None, true, cx);
+                        }
+                    }
+                    FilePicker::SharedFolder => {
+                        if this.can_share_session_folder()
+                            && let Some(path) = paths.pop()
+                        {
+                            this.send(RdpCommand::ShareFolder(path), cx);
+                        }
+                    }
                 }
             });
         })
@@ -407,12 +456,16 @@ impl RdpView {
             .filter(|activity| activity.source == source)
     }
 
+    pub(super) fn local_action_available(&self, window: &Window) -> bool {
+        self.surface_visible()
+            && window.is_window_active()
+            && !self.closed
+            && self.preedit.is_empty()
+            && !self.window_state.prompts.is_busy()
+    }
+
     pub(super) fn toggle_menu(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.surface_visible()
-            || !window.is_window_active()
-            || self.closed
-            || !self.preedit.is_empty()
-            || self.window_state.prompts.is_busy()
+        if !self.local_action_available(window)
             || (page == Page::Sessions && (!self.fullscreen || !self.can_switch_desktop()))
             || (page == Page::ConnectionInfo
                 && (!self.fullscreen || !self.show_toolbar_metrics(window)))
@@ -467,7 +520,7 @@ impl RdpView {
             )
             .filter(|(_, action)| match action {
                 Action::SharedFolders => self.shares.enabled,
-                Action::RefreshDesktop => self.displays.refresh_ready,
+                Action::RefreshDesktop => self.can_refresh_desktop(),
                 #[cfg(feature = "rdp-enterprise")]
                 Action::SharingControl => self.sharing.is_some(),
                 Action::Monitors => self.displays.ready,
@@ -519,7 +572,11 @@ impl RdpView {
     }
 
     fn scroll_to_menu_selection(&self) {
-        if self.menu_page == Page::Sessions {
+        if self.menu_index == 0
+            && matches!(self.menu_page, Page::ConnectionInfo | Page::KeyboardHelp)
+        {
+            self.menu_scroll.set_offset(Default::default());
+        } else if self.menu_page == Page::Sessions {
             self.menu_scroll.scroll_to_item(self.menu_index);
         } else if let Some(row) = self
             .menu_rows()
@@ -529,6 +586,37 @@ impl RdpView {
                 || (self.menu_page == Page::Actions && self.menu_transfer().is_some());
             self.menu_scroll.scroll_to_item(row + usize::from(summary));
         }
+    }
+
+    fn scroll_menu_details(&self, key: &str) -> bool {
+        if !matches!(self.menu_page, Page::ConnectionInfo | Page::KeyboardHelp) {
+            return false;
+        }
+        let scroll = &self.menu_scroll;
+        let bottom = -scroll.max_offset().height;
+        if bottom >= px(0.) {
+            return false;
+        }
+        let mut offset = scroll.offset();
+        // In fullscreen, Down first reaches the metrics toggle. Up walks back
+        // through the controls once the information has scrolled to the top.
+        let last = self
+            .menu_page
+            .actions(self.fullscreen)
+            .len()
+            .saturating_sub(1);
+        let page = scroll.bounds().size.height;
+        offset.y = match key {
+            "up" if offset.y < px(0.) => offset.y + px(24.),
+            "down" if offset.y < px(0.) || self.menu_index == last => offset.y - px(24.),
+            "pageup" => offset.y + page,
+            "pagedown" => offset.y - page,
+            "end" => bottom,
+            _ => return false,
+        }
+        .clamp(bottom, px(0.));
+        scroll.set_offset(offset);
+        true
     }
 
     fn back_to_actions(&mut self, cx: &mut Context<Self>) {
@@ -550,14 +638,15 @@ impl RdpView {
         restore: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(menu) = self.dismiss_menu(cx) else {
-            return;
-        };
+    ) -> Option<control::ResumeControl> {
+        let menu = self.dismiss_menu(cx)?;
         self.focus.focus(window);
-        if restore && let Some(previous) = menu.resume {
-            self.resume_control(previous, window, cx);
+        let previous = menu.resume?;
+        if !restore {
+            return Some(previous);
         }
+        self.resume_control(previous, window, cx);
+        None
     }
 
     fn dismiss_menu(&mut self, cx: &mut Context<Self>) -> Option<OpenMenu> {
@@ -640,7 +729,7 @@ impl RdpView {
                 self.state == State::Connected
                     && self.sharing.is_some_and(|s| s.joined && !s.paused)
             }
-            Action::RefreshDesktop => self.displays.refresh_ready && self.state == State::Connected,
+            Action::RefreshDesktop => self.can_refresh_desktop(),
             Action::SecureAttention | Action::ConnectionInfo => self.state == State::Connected,
             Action::SendClipboard | Action::CopyRemote => {
                 self.state == State::Connected && self.config.clipboard
@@ -693,7 +782,7 @@ impl RdpView {
                 | Action::Disconnect
                 | Action::Release
         );
-        self.return_from_menu(restore, window, cx);
+        let deferred = self.return_from_menu(restore, window, cx);
         match action {
             Action::Release => self.release_control(cx),
             Action::RelativeMouse => {
@@ -709,9 +798,7 @@ impl RdpView {
                     self.send(RdpCommand::RequestInteraction(!status.interactive), cx);
                 }
             }
-            Action::RefreshDesktop => {
-                self.send(RdpCommand::RefreshDesktop, cx);
-            }
+            Action::RefreshDesktop => self.request_desktop_refresh(cx),
             Action::Monitors => self.select_local_displays(cx),
             Action::VirtualMonitors => self.request_virtual_layout(cx),
             Action::Dynamic if !self.follows_window() => self.request_window_layout(cx),
@@ -736,8 +823,12 @@ impl RdpView {
                 self.request_resize(cx);
             }
             Action::SendClipboard => self.send_clipboard(window, cx),
-            Action::SendFiles => self.choose_files(window, cx),
-            Action::ShareFolder => self.choose_session_folder(window, cx),
+            Action::SendFiles => {
+                self.choose_local_paths(FilePicker::Clipboard, deferred, window, cx)
+            }
+            Action::ShareFolder => {
+                self.choose_local_paths(FilePicker::SharedFolder, deferred, window, cx)
+            }
             Action::UnshareFolder(id) => {
                 self.send(RdpCommand::UnshareFolder(id), cx);
             }
@@ -759,7 +850,7 @@ impl RdpView {
             | Action::ConnectionInfo => {
                 return;
             }
-            Action::Disconnect => self.request_disconnect_or_reconnect(window, cx),
+            Action::Disconnect => self.request_disconnect(deferred, window, cx),
         }
         cx.emit(PaneEvent::Activity);
         cx.notify();
@@ -802,30 +893,34 @@ impl RdpView {
                     .is_some_and(|action| action.submenu().is_some()));
         if menu.pressed_key.is_none() && activate && !event.is_held {
             menu.pressed_key = Some(key.to_owned());
-        } else if menu.pressed_key.is_none() && self.menu_page == Page::KeyboardHelp {
-            if shortcuts::scroll(&self.menu_scroll, key) {
-                cx.notify();
-            }
         } else if menu.pressed_key.is_none() && !activate {
-            let enabled: Vec<_> = if self.menu_page == Page::Sessions {
-                vec![true; self.session_rows()]
-            } else {
-                let mut enabled = Vec::new();
-                for (index, action) in self.menu_rows() {
-                    enabled.resize(index + 1, false);
-                    enabled[index] = self.menu_action_enabled(action);
-                }
-                enabled
-            };
-            if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
-                self.menu_index = index;
-                self.scroll_to_menu_selection();
-                cx.notify();
-            }
+            self.navigate_menu(event, cx);
         }
         window.prevent_default();
         cx.stop_propagation();
         true
+    }
+
+    fn navigate_menu(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.scroll_menu_details(&event.keystroke.key) {
+            cx.notify();
+            return;
+        }
+        let enabled = if self.menu_page == Page::Sessions {
+            vec![true; self.session_rows()]
+        } else {
+            let mut enabled = Vec::new();
+            for (index, action) in self.menu_rows() {
+                enabled.resize(index + 1, false);
+                enabled[index] = self.menu_action_enabled(action);
+            }
+            enabled
+        };
+        if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
+            self.menu_index = index;
+            self.scroll_to_menu_selection();
+            cx.notify();
+        }
     }
 
     pub(super) fn menu_key_up(

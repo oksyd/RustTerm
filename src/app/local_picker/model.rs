@@ -1,6 +1,6 @@
 use crate::app::ui::file_sort::{FileKey, FileSort};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -31,7 +31,7 @@ impl PickerMode {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Entry {
     pub path: PathBuf,
     pub name: String,
@@ -40,7 +40,13 @@ pub(super) struct Entry {
     pub modified: Option<SystemTime>,
 }
 
-#[derive(Debug)]
+impl Entry {
+    fn identity(&self) -> (&OsStr, bool) {
+        (self.path.as_os_str(), self.is_dir)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Directory {
     pub path: PathBuf,
     entries: Vec<Entry>,
@@ -154,6 +160,47 @@ impl Directory {
         self.entries.get(*self.order.get(row)?)
     }
 
+    /// A typed file path deliberately replaces the selection. Reopening a
+    /// directory keeps entries by native path and kind, never by row number.
+    pub(super) fn restore(
+        &mut self,
+        previous: &Self,
+        cursor: Option<usize>,
+        top: usize,
+    ) -> Option<(Option<usize>, usize)> {
+        if self.path != previous.path || self.proposed.is_some() || !self.selected.is_empty() {
+            return None;
+        }
+        let identity = |i: usize| previous.entries.get(i).map(Entry::identity);
+        let selected: HashSet<_> = previous
+            .selected
+            .iter()
+            .copied()
+            .filter_map(identity)
+            .collect();
+        let anchor = previous.anchor.and_then(identity);
+        let current = cursor.and_then(|i| previous.row(i)).map(Entry::identity);
+        let first = previous.row(top).map(Entry::identity);
+        let mut cursor = None;
+        let mut top = top.min(self.len().saturating_sub(1));
+        for (row, &index) in self.order.iter().enumerate() {
+            let key = self.entries[index].identity();
+            if selected.contains(&key) {
+                self.selected.insert(index);
+            }
+            if Some(key) == anchor {
+                self.anchor = Some(index);
+            }
+            if Some(key) == current {
+                cursor = Some(row);
+            }
+            if Some(key) == first {
+                top = row;
+            }
+        }
+        Some((cursor, top))
+    }
+
     pub(super) fn sort(&mut self, sort: FileSort, cursor: Option<usize>) -> Option<usize> {
         let current = cursor.and_then(|row| self.order.get(row).copied());
         let key = |index: usize| {
@@ -225,12 +272,21 @@ impl Directory {
         );
     }
 
+    pub(super) fn selected_directory(&self) -> Option<&Path> {
+        (self.mode == PickerMode::Directory).then(|| {
+            self.selected
+                .first()
+                .and_then(|&i| self.entries.get(i))
+                .map_or(self.path.as_path(), |entry| entry.path.as_path())
+        })
+    }
+
     pub(super) fn selection(&self) -> Vec<PathBuf> {
         if let Some(path) = &self.proposed {
             return vec![path.clone()];
         }
-        if self.mode == PickerMode::Directory && self.selected.is_empty() {
-            return vec![self.path.clone()];
+        if let Some(path) = self.selected_directory() {
+            return vec![path.to_owned()];
         }
         self.order
             .iter()

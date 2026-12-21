@@ -865,7 +865,7 @@ impl Terminal {
     }
     pub fn scroll(&mut self, lines: i32) {
         self.shell.snapshot.focused_command = None;
-        self.shell.snapshot.command_unavailable = false;
+        self.shell.snapshot.command_unavailable = None;
         let offset = self.viewport().offset.saturating_add_signed(lines as isize);
         self.scroll_projected(offset);
         self.viewport_evicted = false;
@@ -883,7 +883,7 @@ impl Terminal {
         self.scroll_projected(offset);
         self.scroll_fraction = (offset as f64 - position).clamp(0., 1.);
         self.shell.snapshot.focused_command = None;
-        self.shell.snapshot.command_unavailable = false;
+        self.shell.snapshot.command_unavailable = None;
         self.viewport_evicted = false;
         self.anchor_viewport();
         self.version = self.version.wrapping_add(1);

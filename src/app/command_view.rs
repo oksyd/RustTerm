@@ -32,6 +32,9 @@ pub enum CommandHistoryEvent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
     Latest,
+    // Keep the expanded command stable while scrolling. Only an explicit
+    // selection remains pinned once the list is back at the top.
+    Browsing(u64),
     Reading(u64),
     Expired,
 }
@@ -159,24 +162,39 @@ impl CommandHistoryView {
     fn selected_id(&self) -> Option<u64> {
         match self.selection {
             Selection::Latest => self.records.last().map(|record| record.id),
-            Selection::Reading(id) => Some(id),
+            Selection::Reading(id) | Selection::Browsing(id) => Some(id),
             Selection::Expired => None,
         }
     }
 
-    fn update_records(&mut self, run: Option<Uuid>, records: Arc<[ShellCommand]>) {
+    fn selection_on_update(&self, run: Option<Uuid>) -> Selection {
         if self.run != run {
-            self.selection = Selection::Latest;
-            self.run = run;
-        } else if let Some(menu) = self.menu {
-            self.selection = Selection::Reading(menu.command);
+            return Selection::Latest;
+        }
+        if let Some(menu) = self.menu {
+            return Selection::Reading(menu.command);
         }
         match self.selection {
+            Selection::Latest if self.scroll.offset().y < px(0.) => self
+                .records
+                .last()
+                .map_or(Selection::Latest, |last| Selection::Browsing(last.id)),
+            Selection::Browsing(_) if self.scroll.offset().y >= px(0.) => Selection::Latest,
+            selection => selection,
+        }
+    }
+
+    fn update_records(&mut self, run: Option<Uuid>, records: Arc<[ShellCommand]>) {
+        self.selection = self.selection_on_update(run);
+        self.run = run;
+        match self.selection {
             Selection::Latest => self.scroll.scroll_to_top_of_item(0),
-            Selection::Reading(id) if !records.iter().any(|record| record.id == id) => {
+            Selection::Reading(id) | Selection::Browsing(id)
+                if !records.iter().any(|record| record.id == id) =>
+            {
                 self.selection = Selection::Expired;
             }
-            Selection::Reading(id) => {
+            Selection::Reading(id) | Selection::Browsing(id) => {
                 // Commands are prepended. Measure a collapsed row, since the
                 // selected command can wrap and its height is not representative.
                 if let Some(previous) = self.records.last()
@@ -523,12 +541,81 @@ mod tests {
     use rustterm::terminal::Terminal;
 
     #[cfg(target_os = "linux")]
+    fn open_history<'a>(
+        app: &'a mut gpui::TestAppContext,
+        session: rustterm::session::Session,
+        paths: &rustterm::config::AppPaths,
+    ) -> (Entity<CommandHistoryView>, &'a mut gpui::VisualTestContext) {
+        use crate::app::interaction::WindowState;
+        use rustterm::config::Settings;
+        app.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| {
+                TerminalView::new(
+                    1,
+                    "Build".into(),
+                    Ok(session),
+                    &Settings::default(),
+                    WindowState::new(window, paths),
+                    window,
+                    cx,
+                )
+            });
+            CommandHistoryView::new(terminal, window, cx)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn scrolling_without_clicking_keeps_the_same_history_row(app: &mut gpui::TestAppContext) {
+        use rustterm::config::AppPaths;
+        use std::fmt::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(dir.path().into())).unwrap();
+        let mut output = String::from("\x1b]133;P;RustTerm=bash\x07");
+        for id in 1..=20 {
+            write!(
+                output,
+                "\x1b]133;A\x07$ \x1b]133;B\x07cmd{id}\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07"
+            )
+            .unwrap();
+        }
+        let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), &output);
+        let (history, cx) = open_history(app, session, &paths);
+        cx.simulate_resize(gpui::size(px(310.), px(410.)));
+        cx.run_until_parked();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: history.read_with(cx, |v, _| v.scroll.bounds().center()),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-257.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        history.update_in(cx, |view, _, _| {
+            let (top, offset) = view.scroll.logical_scroll_top();
+            assert!(top > 0);
+            let mut records = view.records.to_vec();
+            let mut append = |view: &mut CommandHistoryView| {
+                let mut command = records.last().unwrap().clone();
+                command.id += 1;
+                records.push(command);
+                view.update_records(view.run, records.clone().into());
+            };
+            let selected = view.selected_id();
+            append(view);
+            assert_eq!(view.scroll.logical_scroll_top(), (top + 1, offset));
+            assert_eq!(view.selected_id(), selected, "keep the open output");
+            view.scroll.set_offset(Default::default());
+            append(view);
+            assert_eq!(view.selected_id(), view.records.last().map(|r| r.id));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     #[gpui::test]
     fn history_shows_the_full_selection_and_copies_only_the_highlighted_output(
         app: &mut gpui::TestAppContext,
     ) {
-        use crate::app::interaction::WindowState;
-        use rustterm::config::{AppPaths, Settings};
+        use rustterm::config::AppPaths;
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::discover(Some(dir.path().into())).unwrap();
         let long = "printf '%s' alpha beta gamma delta epsilon zeta eta theta iota kappa";
@@ -539,20 +626,7 @@ mod tests {
         let records = session.command_history();
         assert_eq!(records.len(), 2);
         assert_eq!(records[1].command, long);
-        let (history, cx) = app.add_window_view(|window, cx| {
-            let terminal = cx.new(|cx| {
-                TerminalView::new(
-                    1,
-                    "Build".into(),
-                    Ok(session),
-                    &Settings::default(),
-                    WindowState::new(window, &paths),
-                    window,
-                    cx,
-                )
-            });
-            CommandHistoryView::new(terminal, window, cx)
-        });
+        let (history, cx) = open_history(app, session, &paths);
         cx.simulate_resize(gpui::size(px(275.), px(390.)));
         history.update_in(cx, |view, _, cx| {
             // Replay the panel's previous frame before the second command completed.

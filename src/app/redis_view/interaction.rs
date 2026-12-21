@@ -129,7 +129,9 @@ impl RedisView {
                 let Some(command) = crate::app::pane::PaneCommand::from_key(stroke) else {
                     return;
                 };
-                cx.emit(command.event(self.index));
+                if let Some(action) = command.key_event(event, self.index, &self.window_state, cx) {
+                    cx.emit(action);
+                }
             }
             ("f", true, false) => self.find_in(area, window, cx),
             ("s", true, false) if area == Area::Editor => self.save_editor(cx),

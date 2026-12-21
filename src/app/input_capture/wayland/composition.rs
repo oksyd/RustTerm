@@ -33,9 +33,9 @@ impl Seat {
         manager: Option<&(u32, ZwpTextInputManagerV3)>,
         handle: &QueueHandle<State>,
     ) {
-        let Some((_, manager)) =
-            manager.filter(|_| self.has_keyboard && mode == KeyboardMode::Remote)
-        else {
+        let Some((_, manager)) = manager.filter(|_| {
+            self.has_keyboard && matches!(mode, KeyboardMode::Remote | KeyboardMode::Password)
+        }) else {
             self.composition = None;
             return;
         };
@@ -48,6 +48,12 @@ impl Seat {
             composition.input.commit();
             composition.focus = Focus::Paused;
         }
+    }
+}
+
+impl Composition {
+    pub(super) fn paused(&self) -> bool {
+        matches!(self.focus, Focus::Paused)
     }
 }
 

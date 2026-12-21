@@ -8,12 +8,23 @@ use std::time::Duration;
 pub(super) struct LiveDisplays {
     pub(super) ready: bool,
     pub(super) refresh_ready: bool,
+    pub(super) first_frame: FirstFrame,
     single_window: bool,
     watch: Option<Task<()>>,
     pending: Option<Pending>,
     viewport: LastResize,
     debounce: Option<Task<()>>,
     response: Option<Task<()>>,
+}
+
+#[derive(Default)]
+pub(super) enum FirstFrame {
+    #[default]
+    Idle,
+    Waiting {
+        _timer: Task<()>,
+    },
+    Delayed,
 }
 
 struct Pending {
@@ -62,6 +73,33 @@ fn same_layout(local: &[[i32; 4]], remote: &[[i32; 4]]) -> bool {
 }
 
 impl RdpView {
+    pub(super) fn wait_for_first_frame(&mut self, cx: &mut Context<Self>) {
+        if !self.has_desktop() || self.has_live_desktop() {
+            return;
+        }
+        // Only a new connection starts this timer. Idle desktops never rearm it.
+        let delay = cx.background_executor().timer(Duration::from_secs(3));
+        self.displays.first_frame = FirstFrame::Waiting {
+            _timer: cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.displays.first_frame = FirstFrame::Delayed;
+                    cx.notify();
+                });
+            }),
+        };
+    }
+
+    pub(super) fn can_refresh_desktop(&self) -> bool {
+        self.state == State::Connected && self.displays.refresh_ready
+    }
+
+    pub(super) fn request_desktop_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.can_refresh_desktop() {
+            self.send(RdpCommand::RefreshDesktop, cx);
+        }
+    }
+
     pub(super) fn request_resize(&mut self, cx: &mut Context<Self>) {
         // Returning to the last sent size must also cancel an intermediate size
         // still waiting in the debounce timer.

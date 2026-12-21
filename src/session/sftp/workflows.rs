@@ -23,7 +23,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
 const MAX_DEPTH: usize = 64;
-const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 pub(super) struct TransferPlan {
     local: PathBuf,
@@ -997,34 +996,6 @@ fn rename_error(error: ProtocolError) -> SftpError {
         }
         error => error.into(),
     }
-}
-
-pub(super) async fn read_text(raw: &RawSftpSession, path: String) -> Result<String, SftpError> {
-    let attrs = raw.lstat(path.clone()).await?.attrs;
-    regular_or_directory(&attrs)?;
-    let unsupported = || failure(i18n_key::SFTP_PREVIEW_SUPPORTS_UTF_8_TEXT_FILES_UP_TO_1_MIB);
-    if attrs.is_dir() || attrs.size.is_some_and(|size| size > MAX_TEXT_BYTES as u64) {
-        return Err(unsupported());
-    }
-    let handle = raw
-        .open(path, OpenFlags::READ, FileAttributes::empty())
-        .await?
-        .handle;
-    let result = async {
-        let mut data = Vec::new();
-        while let Some(chunk) = read_chunk(raw, &handle, data.len() as u64, CHUNK as u32).await? {
-            if data.len() + chunk.len() > MAX_TEXT_BYTES || chunk.contains(&0) {
-                return Err(unsupported());
-            }
-            data.extend(chunk);
-        }
-        String::from_utf8(data).map_err(|_| unsupported())
-    }
-    .await;
-    let closed = raw.close(handle).await;
-    let text = result?;
-    closed?;
-    Ok(text)
 }
 
 #[cfg(test)]

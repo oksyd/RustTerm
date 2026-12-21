@@ -58,10 +58,24 @@ pub enum SftpError {
     #[error("{}", crate::trf!(i18n_key::CONNECTIONS_INVALID_PATH_ERROR, error = .0))]
     InvalidPath(String),
     #[error("{}", crate::trf!(i18n_key::CONNECTIONS_SFTP_ERROR, error = .0))]
+    MissingPath(String),
+    #[error("{}", crate::trf!(i18n_key::CONNECTIONS_SFTP_ERROR, error = .0))]
     Remote(String),
     #[error("{}", crate::trf!(i18n_key::CONNECTIONS_LOCAL_FILE_ERROR, error = .0.to_string()))]
     Local(#[from] io::Error),
 }
+
+// Only a failed path lookup confirms absence. READDIR and CLOSE operate
+// on a handle, so their status cannot invalidate a directory in history.
+fn lookup_error(error: ProtocolError) -> SftpError {
+    if matches!(&error, ProtocolError::Status(status) if status.status_code == StatusCode::NoSuchFile)
+    {
+        SftpError::MissingPath(error.to_string())
+    } else {
+        error.into()
+    }
+}
+
 impl From<ProtocolError> for SftpError {
     fn from(error: ProtocolError) -> Self {
         match error {
@@ -228,14 +242,12 @@ enum Request {
     Mkdir(String),
     Rename(String, String),
     Remove(String, bool),
-    ReadText(String),
 }
 enum Response {
     Entries(Vec<SftpEntry>),
     Path(String),
     IsDirectory(bool),
     Done,
-    Text(String),
 }
 
 impl SftpClient {
@@ -250,15 +262,6 @@ impl SftpClient {
         }
     }
 
-    pub async fn read_text(&self, path: &str) -> Result<String, SftpError> {
-        validate_path(path)?;
-        match self.request(Request::ReadText(path.into())).await? {
-            Response::Text(document) => Ok(document),
-            _ => Err(SftpError::Remote(
-                "unexpected response to read text request".into(),
-            )),
-        }
-    }
     pub fn upload_tree(
         &self,
         local: PathBuf,
@@ -603,7 +606,7 @@ impl Drop for Connection {
 }
 
 async fn list_directory(raw: &RawSftpSession, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
-    let handle = raw.opendir(path).await?.handle;
+    let handle = raw.opendir(path).await.map_err(lookup_error)?.handle;
     let result = async {
         let mut entries = Vec::new();
         let mut bytes = 0usize;
@@ -654,9 +657,8 @@ async fn list_directory(raw: &RawSftpSession, path: &str) -> Result<Vec<SftpEntr
 
 async fn execute_request(raw: &RawSftpSession, request: Request) -> Result<Response, SftpError> {
     match request {
-        Request::ReadText(path) => workflows::read_text(raw, path).await.map(Response::Text),
         Request::Canonicalize(path) => {
-            let response = raw.realpath(path).await?;
+            let response = raw.realpath(path).await.map_err(lookup_error)?;
             let path = response
                 .files
                 .into_iter()
@@ -1138,6 +1140,11 @@ mod tests {
             }
 
             async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+                match path.as_str() {
+                    "/gone" => return Err(StatusCode::NoSuchFile),
+                    "/private" => return Err(StatusCode::PermissionDenied),
+                    _ => {}
+                }
                 Ok(Handle {
                     id,
                     handle: test_handle(&path),
@@ -1148,6 +1155,7 @@ mod tests {
                 let path = handle_path(path);
                 let files = match path.as_str() {
                     "/read-failure" => return Err(StatusCode::PermissionDenied),
+                    "/lost-handle" => return Err(StatusCode::NoSuchFile),
                     "/empty-page" => Vec::new(),
                     "/invalid-name" => vec![File::dummy("../outside")],
                     _ => return Err(StatusCode::Eof),
@@ -1176,6 +1184,9 @@ mod tests {
         let raw = RawSftpSession::new(client_stream);
         tokio::time::timeout(Duration::from_secs(2), async {
             raw.init().await.unwrap();
+            assert!(matches!(list_directory(&raw, "/gone").await, Err(SftpError::MissingPath(_))));
+            assert!(matches!(list_directory(&raw, "/private").await, Err(SftpError::Remote(_))));
+            assert!(matches!(list_directory(&raw, "/lost-handle").await, Err(SftpError::Remote(_))));
             assert!(list_directory(&raw, "/empty-directory").await.unwrap().is_empty());
             let error = list_directory(&raw, "/read-failure").await.unwrap_err();
             assert!(matches!(error, SftpError::Remote(message) if message.starts_with(&StatusCode::PermissionDenied.to_string())));
@@ -1185,7 +1196,7 @@ mod tests {
             assert!(matches!(error, SftpError::Remote(message) if message.starts_with(&StatusCode::Failure.to_string())));
             assert_eq!(
                 *closed.lock().unwrap(),
-                ["/empty-directory", "/read-failure", "/empty-page", "/invalid-name", "/close-failure"]
+                ["/lost-handle", "/empty-directory", "/read-failure", "/empty-page", "/invalid-name", "/close-failure"]
             );
             raw.close_session().unwrap();
             server.await.unwrap();
@@ -1970,24 +1981,6 @@ mod tests {
             .unwrap();
         assert_eq!(canonical, "/home/test");
 
-        {
-            let mut files = remote.files.lock().unwrap();
-            files.insert(
-                "/home/test/preview".into(),
-                "第一行\r\nlog".as_bytes().to_vec(),
-            );
-            files.insert("/home/test/oversize".into(), vec![b'x'; 1024 * 1024 + 1]);
-        }
-        let preview: String = client.read_text("/home/test/preview").await.unwrap();
-        assert_eq!(preview, "第一行\r\nlog");
-        *remote.last_closed.lock().unwrap() = None;
-        *remote.fail_read_offset.lock().unwrap() = Some(0);
-        assert!(client.read_text("/home/test/preview").await.is_err());
-        assert_eq!(
-            remote.last_closed.lock().unwrap().as_deref(),
-            Some("/home/test/preview")
-        );
-        assert!(client.read_text("/home/test/oversize").await.is_err());
         client.mkdir("/home/test/sub").await.unwrap();
         assert!(
             client
@@ -2009,7 +2002,6 @@ mod tests {
             SftpTransferState::Completed(SftpTransferOutcome::single("a".into()))
         );
         assert_eq!(upload.progress().bytes_done, bytes.len() as u64);
-        assert!(client.read_text("/home/test/sub/a").await.is_err());
         assert_eq!(
             remote.files.lock().unwrap().get("/home/test/sub/a"),
             Some(&bytes)
@@ -2083,8 +2075,8 @@ mod tests {
             SftpTransferState::Completed(_)
         ));
         assert_eq!(
-            client.read_text("/home/test/sub/b").await.unwrap(),
-            "updated locally"
+            remote.files.lock().unwrap()["/home/test/sub/b"],
+            b"updated locally"
         );
 
         remote.pause_write.store(true, Ordering::Release);
@@ -2474,7 +2466,6 @@ mod tests {
     struct MemoryRemote {
         files: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
         omitted_modes: Mutex<std::collections::BTreeSet<String>>,
-        last_closed: Mutex<Option<String>>,
         reported_sizes: Mutex<std::collections::BTreeMap<String, u64>>,
         directories: Mutex<std::collections::BTreeSet<String>>,
         links: Mutex<std::collections::BTreeMap<String, String>>,
@@ -2730,8 +2721,7 @@ mod tests {
             id: u32,
             handle: SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
-            let handle = handle_path(handle);
-            *self.remote.last_closed.lock().unwrap() = Some(handle);
+            handle_path(handle);
             Ok(ok_status(id))
         }
         async fn read(

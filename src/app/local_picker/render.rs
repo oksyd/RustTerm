@@ -63,7 +63,7 @@ impl Picker {
         })
     }
 
-    fn clear_hint(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_hint(&mut self, cx: &mut Context<Self>) {
         if self.hint.take().is_some_and(|hint| hint.visible) {
             cx.notify();
         }
@@ -159,7 +159,7 @@ impl Picker {
                                     if last {
                                         this.edit_path(window, cx);
                                     } else {
-                                        this.leave_path(window);
+                                        this.focus_control(Control::List, window, cx);
                                         this.navigate(parent.clone(), window, cx);
                                     }
                                 })),
@@ -168,6 +168,7 @@ impl Picker {
             }
             path.into_any_element()
         };
+        let can_refresh = self.directory.is_some() && self.listing_state == ListingState::Ready;
         div()
             .h(px(38.))
             .w_full()
@@ -182,6 +183,22 @@ impl Picker {
             .child(locations)
             .child(div().w_px().h(px(18.)).bg(rgb(c.border)))
             .child(contents)
+            .child(
+                ui::icon_button_enabled(
+                    "picker-refresh",
+                    ui::Icon::Refresh,
+                    key::COMMON_REFRESH,
+                    can_refresh,
+                )
+                .debug_selector(|| "picker-refresh".into())
+                .mr_1()
+                .on_hover(Self::hover_hint(
+                    format!("{} · F5", tr(key::COMMON_REFRESH)),
+                    cx,
+                ))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
     }
 
     fn places_menu(
@@ -329,7 +346,10 @@ impl Picker {
                             .min_w_0()
                             .flex_1()
                             .debug_selector(|| format!("picker-name-{i}"))
-                            .child(div().truncate().child(name))
+                            .child(div().truncate().child(ui::speed_search::highlighted(
+                                name,
+                                self.query.read(cx).value(),
+                            )))
                             .when(stacked, |d| {
                                 let detail = if self.sort.by_time() {
                                     modified_time(modified, true)
@@ -398,8 +418,13 @@ impl Picker {
             .into_any_element()
     }
 
-    fn listing(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    fn listing(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
         let c = ui::colors();
+        let searching = ui::speed_search::active(&self.query, window, cx);
+        let position = self
+            .cursor
+            .and_then(|i| self.matches.binary_search(&i).ok())
+            .map_or(0, |i| i + 1);
         let layout = if width >= 550. {
             Columns::Wide
         } else if width >= 360. {
@@ -435,7 +460,7 @@ impl Picker {
                     .flex_none(),
             )
             .child(header(Column::Size).w(layout.size_width()).flex_none());
-        let n = self.directory.as_ref().map_or(0, super::Directory::len);
+        let n = self.directory.as_deref().map_or(0, super::Directory::len);
         let body = if n == 0 {
             let msg = if self.listing_state != ListingState::Ready {
                 key::TERMINAL_LOADING_FILES
@@ -478,6 +503,7 @@ impl Picker {
                 .into_any_element()
         };
         div()
+            .relative()
             .min_h_0()
             .flex_1()
             .w_full()
@@ -488,6 +514,14 @@ impl Picker {
             .border_color(rgb(c.border))
             .child(columns)
             .child(body)
+            .child(ui::speed_search::field(
+                ui::RenderPolicy::for_window(window, cx),
+                &self.query,
+                searching,
+                position,
+                self.matches.len(),
+                -1.,
+            ))
     }
 
     fn footer(&self, cx: &mut Context<Self>) -> Div {
@@ -498,14 +532,20 @@ impl Picker {
             .map_or(0, |dir| dir.selected_count());
         let label = match self.purpose {
             Purpose::UploadFiles => rustterm::trf!(key::PICKER_UPLOAD_FILES, count = count),
-            Purpose::UploadItems => rustterm::trf!(key::PICKER_UPLOAD_ITEMS, count = count),
+            Purpose::UploadItems(_) => rustterm::trf!(key::PICKER_UPLOAD_ITEMS, count = count),
             Purpose::CopyToRemoteClipboard => tr(key::COMMON_COPY).into(),
             Purpose::ShareReadOnlyFolder => tr(key::PICKER_CONFIRM_SHARE).into(),
             Purpose::DownloadDirectory => tr(key::PICKER_SELECT_FOLDER).into(),
+            Purpose::DownloadItems(count) => {
+                rustterm::trf!(key::PICKER_DOWNLOAD_ITEMS, count = count)
+            }
             Purpose::OpenRdp => tr(key::RDP_FILE_OPEN).into(),
             Purpose::SaveFile(_) | Purpose::SaveRdp(_) => tr(key::COMMON_SAVE).into(),
         };
-        let unavailable = self.accept_unavailable(cx);
+        let target = self.local_target(cx);
+        let unavailable = target.as_ref().err().copied();
+        let over_capacity = self.capacity_error(cx);
+        let enabled = unavailable.is_none() && over_capacity.is_none();
         let info = if self.purpose.selects_sources() && count != 0 {
             self.directory
                 .as_ref()
@@ -524,6 +564,16 @@ impl Picker {
             .flex()
             .flex_col()
             .gap_2()
+            .children(self.destination_row(target, cx))
+            .when_some(over_capacity, |footer, error| {
+                footer.child(
+                    div()
+                        .debug_selector(|| "picker-over-capacity".into())
+                        .text_size(px(12.))
+                        .text_color(rgb(c.danger))
+                        .child(error.render()),
+                )
+            })
             .when(matches!(self.purpose, Purpose::SaveRdp(_)), |d| {
                 d.child(
                     div()
@@ -585,19 +635,74 @@ impl Picker {
                             "picker-accept",
                             label,
                             ui::ButtonStyle::Primary,
-                            unavailable.is_none(),
+                            enabled,
                         )
                         .when_some(unavailable, |button, reason| {
                             button.on_hover(Self::hover_hint(tr(reason), cx))
                         })
                         .debug_selector(|| "picker-accept".into())
-                        .when(
-                            self.control == Control::Accept && unavailable.is_none(),
-                            |d| d.border_color(rgb(c.on_accent)),
-                        )
+                        .when(self.control == Control::Accept && enabled, |d| {
+                            d.border_color(rgb(c.on_accent))
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.accept(cx))),
                     ),
             )
+    }
+
+    fn destination_row(
+        &self,
+        target: Result<Option<std::path::PathBuf>, &'static str>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let label = match self.purpose {
+            Purpose::UploadItems(_) => key::PICKER_REMOTE_FOLDER,
+            Purpose::ShareReadOnlyFolder => key::PICKER_SHARED_FOLDER,
+            Purpose::SaveFile(_) | Purpose::DownloadItems(_) | Purpose::DownloadDirectory => {
+                key::PICKER_SAVE_TO
+            }
+            _ => return None,
+        };
+        let c = ui::colors();
+        let row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(12.))
+            .text_color(rgb(c.muted))
+            .child(div().flex_none().child(tr(label)));
+        let (path, separator) = match (&self.purpose, target) {
+            (Purpose::UploadItems(remote), _) => (escaped_name(remote).into_owned(), '/'),
+            (_, Ok(Some(path))) => (
+                escaped_name(&path.to_string_lossy()).into_owned(),
+                std::path::MAIN_SEPARATOR,
+            ),
+            (_, Err(reason)) => {
+                return Some(row.child(div().min_w_0().truncate().child(tr(reason))));
+            }
+            (_, Ok(None)) => return None,
+        };
+        // Give the last component priority over the parent when space is tight.
+        let split = path
+            .trim_end_matches(separator)
+            .rfind(separator)
+            .unwrap_or(0);
+        let (parent, name) = path.split_at(split);
+        Some(
+            row.child(
+                div()
+                    .id("picker-destination")
+                    .debug_selector(|| "picker-destination".into())
+                    .flex()
+                    .min_w_0()
+                    .justify_end()
+                    .overflow_hidden()
+                    .text_color(rgb(c.text))
+                    .child(div().min_w_0().truncate().child(parent.to_owned()))
+                    .child(div().flex_none().whitespace_nowrap().child(name.to_owned()))
+                    .on_hover(Self::hover_hint(path, cx)),
+            ),
+        )
     }
 }
 
@@ -659,7 +764,7 @@ impl Render for Picker {
                         .child(err),
                 )
             })
-            .child(self.listing(width, cx))
+            .child(self.listing(width, window, cx))
             .child(self.footer(cx))
             .when(self.menu.is_some(), |d| {
                 d.child(div().absolute().inset_0().occlude().on_mouse_down(
@@ -692,6 +797,7 @@ impl Render for Picker {
                 // The platform commits ordinary text via the focused input handler
                 // only when the underlying key event propagates.
                 if !this.editing
+                    && !this.query.read(cx).focus_handle().is_focused(window)
                     && !this
                         .filename
                         .as_ref()
@@ -732,9 +838,87 @@ impl Render for Picker {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Purpose, pick};
+    use super::super::{Picker, Purpose, pick};
     use futures_util::FutureExt;
-    use gpui::{TestAppContext, px, size};
+    use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+    use std::{cell::RefCell, rc::Rc};
+
+    fn assert_destination(view: &Entity<Picker>, cx: &mut VisualTestContext, expected: &str) {
+        let target = cx
+            .debug_bounds("picker-destination")
+            .expect("visible transfer destination");
+        assert!(target.size.width > px(0.));
+        cx.simulate_mouse_move(target.center(), None, Default::default());
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ui-tooltip").is_some());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.hint.as_ref().unwrap().text.as_ref(), expected);
+        });
+        cx.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn transfer_destination_follows_the_checked_folder_and_matches_submission(
+        app: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("项目资料");
+        std::fs::create_dir(&child).unwrap();
+        let output = Rc::new(RefCell::new(None));
+        let (view, cx) = app.add_window_view(|w, cx| {
+            Picker::new(
+                Purpose::ShareReadOnlyFolder,
+                "Share".into(),
+                output.clone(),
+                Some(dir.path().to_owned()),
+                w,
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(340.), px(390.)));
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        assert_destination(&view, cx, dir.path().to_str().unwrap());
+        let row = cx.debug_bounds("picker-row-0").unwrap();
+        cx.simulate_click(row.center(), Default::default());
+        cx.run_until_parked();
+        assert_destination(&view, cx, child.to_str().unwrap());
+        let accept = cx.debug_bounds("picker-accept").unwrap();
+        cx.simulate_click(accept.center(), Default::default());
+        assert_eq!(*output.borrow(), Some(vec![child]));
+    }
+
+    #[gpui::test]
+    fn transfer_destination_keeps_the_remote_folder_when_browsing_local_files(
+        app: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.txt");
+        std::fs::write(&file, "").unwrap();
+        let remote = "/srv/reports/monthly/部门/查阅/年度汇总/归档";
+        let (view, cx) = app.add_window_view(|w, cx| {
+            Picker::new(
+                Purpose::UploadItems(remote.into()),
+                "Upload".into(),
+                Rc::new(RefCell::new(None)),
+                Some(dir.path().to_owned()),
+                w,
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(310.), px(390.)));
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        assert_destination(&view, cx, remote);
+        let row = cx.debug_bounds("picker-row-0").unwrap();
+        cx.simulate_click(row.center(), Default::default());
+        cx.run_until_parked();
+        assert_destination(&view, cx, remote);
+    }
 
     #[gpui::test]
     fn locations_fit_a_narrow_picker_and_escape_returns_to_the_list(app: &mut TestAppContext) {
@@ -755,8 +939,7 @@ mod tests {
     }
     #[gpui::test]
     fn delayed_path_lookup_does_not_replace_a_rerouted_save_name(app: &mut TestAppContext) {
-        use super::super::{Directory, Picker, PickerMode};
-        use std::{cell::RefCell, rc::Rc};
+        use super::super::{Directory, PickerMode};
         let dir = tempfile::tempdir().unwrap();
         let stale = dir.path().join("stale");
         let output = Rc::new(RefCell::new(None));
@@ -781,6 +964,7 @@ mod tests {
                         gate.await.unwrap();
                         Directory::open(&stale, PickerMode::SaveFile)
                     },
+                    Some(view.path_input.read(cx).value().to_owned()),
                     w,
                     cx,
                 );
@@ -792,6 +976,7 @@ mod tests {
         cx.simulate_keystrokes("ctrl-a t y p e d");
         release.send(()).unwrap();
         cx.run_until_parked();
+        assert_destination(&view, cx, dir.path().join("typed").to_str().unwrap());
         let accept = cx.debug_bounds("picker-accept").unwrap();
         cx.simulate_click(accept.center(), Default::default());
         assert_eq!(*output.borrow(), Some(vec![dir.path().join("typed")]));

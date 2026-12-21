@@ -128,6 +128,34 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn tab_preview_blocks_paste_until_control_is_released(app: &mut gpui::TestAppContext) {
+        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, config, sessions) = crate::app::test_ssh::sessions(dir.path());
+        let [destination, origin] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            crate::app::clipboard::write(cx, gpui::ClipboardItem::new_string("one\ntwo".into()));
+            sessions.map(|session| {
+                let profile = rustterm::config::Profile::ssh("Build", config.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Ok(session), slot, window, cx);
+                slot.id
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-shift-tab ctrl-shift-v");
+        assert!(cx.debug_bounds("paste-confirm").is_none());
+        owner.read_with(cx, |ws, _| assert_eq!(ws.primary.focused(), origin));
+        cx.simulate_modifiers_change(Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| assert_eq!(ws.primary.focused(), destination));
+        assert!(cx.debug_bounds("paste-confirm").is_none());
+        cx.simulate_keystrokes("ctrl-shift-v");
+        assert!(cx.debug_bounds("paste-confirm").is_some());
+    }
+
     #[gpui::test]
     fn only_releasing_control_acknowledges_the_destination(app: &mut gpui::TestAppContext) {
         use super::super::test_support::workspace;
@@ -182,7 +210,8 @@ mod tests {
                 assert_eq!(ws.primary.focused(), origin);
             });
             assert!(cx.update(|window, _| initial.is_focused(window)));
-            assert_ne!(cx.debug_bounds("active-workspace-tab").unwrap(), strip);
+            assert_eq!(cx.debug_bounds("active-workspace-tab").unwrap(), strip);
+            assert_ne!(cx.debug_bounds("preview-workspace-tab").unwrap(), strip);
             cx.simulate_keystrokes("ctrl-tab");
             assert_eq!(owner.read_with(cx, |ws, _| ws.command_notices.len()), 2);
             cx.simulate_modifiers_change(Default::default());
@@ -203,6 +232,7 @@ mod tests {
             });
             cx.simulate_modifiers_change(control);
             cx.simulate_keystrokes("ctrl-shift-tab escape");
+            owner.read_with(cx, |ws, _| assert!(ws.primary.history.preview().is_none()));
             cx.simulate_modifiers_change(Default::default());
             cx.run_until_parked();
             owner.read_with(cx, |ws, _| {

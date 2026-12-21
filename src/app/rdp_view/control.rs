@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::input_capture::{CaptureStatus, InputCapture};
+use crate::app::interaction::PromptPermit;
 use rustterm::i18n::messages as i18n_key;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
@@ -133,10 +134,6 @@ impl RdpView {
     }
 
     pub fn release_control(&mut self, cx: &mut Context<Self>) {
-        if let Some(menu) = &mut self.menu {
-            menu.resume = None;
-            self.toolbar_focus.reset_return();
-        }
         if self.fullscreen {
             self.show_fullscreen_bar(cx);
         }
@@ -149,6 +146,11 @@ impl RdpView {
     }
 
     pub(super) fn drop_control(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            menu.resume = None;
+        }
+        self.toolbar_focus.reset_return();
+        self.prompt_resume = None;
         self.keyboard.release();
         self.toolbar_position.release();
         self.cursor.suspend_native();
@@ -263,6 +265,30 @@ impl RdpView {
         cx: &mut Context<Self>,
     ) {
         self.acquire_control(Some(previous), window, cx);
+    }
+
+    pub(super) fn begin_local_prompt(
+        &mut self,
+        resume: Option<ResumeControl>,
+        cx: &mut Context<Self>,
+    ) -> Option<PromptPermit> {
+        let permit = self.window_state.prompts.acquire()?;
+        // The desktop menu has already released its input. Direct actions have not.
+        if self.captures_keyboard() {
+            self.release_control(cx);
+        }
+        self.prompt_resume = resume;
+        Some(permit)
+    }
+
+    pub(super) fn resume_after_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Only renew existing control after GPUI returns focus to this desktop.
+        if let Some(previous) = self.prompt_resume.take()
+            && self.focus.is_focused(window)
+            && !window.modifiers().modified()
+        {
+            self.resume_control(previous, window, cx);
+        }
     }
 
     fn acquire_control(

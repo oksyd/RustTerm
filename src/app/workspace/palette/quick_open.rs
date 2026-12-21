@@ -1,6 +1,7 @@
 use super::super::connection_kind::matches_connection;
 use super::*;
 use std::cell::OnceCell;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 type Groups = HashMap<Uuid, (usize, String)>;
@@ -153,6 +154,24 @@ impl Workspace {
         cx: &App,
     ) -> Vec<Item> {
         let query = query.trim().to_lowercase();
+        let initial = profile.is_none() && query.is_empty();
+        let current = self.window_focus(window);
+        let by_visit =
+            initial && self.config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed;
+        let list_order = if initial && !by_visit {
+            let groups = self.ui_for(window).palette.quick_open.groups(&self.config);
+            self.config
+                .profiles
+                .iter()
+                .enumerate()
+                .map(|(index, profile)| {
+                    let group = profile.group.and_then(|id| groups.get(&id));
+                    (profile.id, (group.map_or(0, |(index, _)| *index), index))
+                })
+                .collect::<HashMap<_, _>>()
+        } else {
+            HashMap::new()
+        };
         let mut items = self
             .picker_sessions(profile)
             .filter_map(|(host, pane, opened, view)| {
@@ -213,7 +232,22 @@ impl Workspace {
                     },
                 };
                 let other_window = host != window.window_handle().window_id();
-                Some(((self.session_rank(&item, &query, cx), other_window), item))
+                let visited = if by_visit {
+                    self.pane_ui.get(&pane).and_then(|ui| ui.last_visit)
+                } else {
+                    None
+                };
+                let rank = (
+                    self.session_rank(&item, &query, cx),
+                    initial && pane == current,
+                    Reverse(visited),
+                    list_order
+                        .get(&opened.id)
+                        .copied()
+                        .unwrap_or((usize::MAX, usize::MAX)),
+                    other_window,
+                );
+                Some((rank, item))
             })
             .collect::<Vec<_>>();
         items.sort_by_key(|(rank, _)| *rank);
@@ -285,20 +319,13 @@ impl Workspace {
         first.into()
     }
 
-    pub(super) fn new_ssh_item(&self, item: &Item) -> bool {
-        matches!(item.action, Action::Connect { index, id }
-            if self.config.profiles.get(index).is_some_and(|p| p.id == id && matches!(p.connection, Connection::Ssh(_))))
-    }
-
-    pub(super) fn quick_open_icon(&self, scope: PaletteScope, item: &Item) -> Option<ui::Icon> {
+    pub(super) fn palette_connection(&self, item: &Item) -> Option<&Connection> {
         let profile = match item.action {
             Action::Switch { pane, .. } => self.pane_profiles.get(&pane),
-            Action::Connect { index, id } if scope == PaletteScope::Connections => {
-                self.config.profiles.get(index).filter(|p| p.id == id)
-            }
+            Action::Connect { index, id } => self.config.profiles.get(index).filter(|p| p.id == id),
             _ => None,
         }?;
-        Some(ui::Icon::for_connection(&profile.connection))
+        Some(&profile.connection)
     }
 }
 

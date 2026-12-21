@@ -28,7 +28,7 @@
 - **Terminal** — Search scrollback, fold command output, and show line numbers and timestamps in local shells and SSH sessions.
 - **Workspace** — Split panes, group SSH tabs, and move sessions between windows without disconnecting. Reopen closed tabs with their split layouts.
 - **Remote desktop** — Connect to Windows and GNOME desktops over RDP with clipboard sharing, multiple monitors, and hardware-accelerated H.264 decoding where available.
-- **File transfers** — Drag files into the SFTP browser, preview text, or use `rz` and `sz` with built-in ZMODEM.
+- **File transfers** — Drag files into the SFTP browser to upload, double-click to download, or use `rz` and `sz` with built-in ZMODEM.
 - **Networking** — Tunnel RDP and database connections over SSH, forward development ports automatically, or use Cisco AnyConnect for individual connections.
 - **Proxmox VE** — Start and stop QEMU guests, open a VNC console, or connect through a linked SSH or RDP profile.
 - **Databases** — Query MySQL, PostgreSQL, ClickHouse, and SQLite, browse Redis keys, and search Elasticsearch indices.

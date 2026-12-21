@@ -121,6 +121,7 @@ settings-shortcut-customizable = 可自定义
 settings-shortcut-workspace = 工作区
 settings-shortcut-previous-tab = 上一个标签
 settings-shortcut-edit-profile = 编辑选中的连接或分组
+settings-shortcut-reconnect = 重连已断开的终端或 RDP 会话
 settings-shortcut-release = 释放远程控制
 settings-shortcut-focus-bar = 聚焦全屏连接栏
 settings-shortcut-record = 请按下快捷键…

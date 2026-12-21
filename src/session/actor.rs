@@ -610,20 +610,12 @@ fn command_effect(
             }
             return None;
         }
-        ActorCommand::CopySelection {
-            search_query,
-            reply,
-        } => {
+        ActorCommand::CopySelection { read, reply } => {
             if !reply.is_closed()
                 && !shared.evicted.load(Ordering::Acquire)
                 && !shared.actor_stop.is_cancelled()
             {
-                let text = if search_query {
-                    terminal.selection_search_query()
-                } else {
-                    terminal.selected_text()
-                };
-                let _ = reply.send(text);
+                let _ = reply.send(read(terminal));
             }
             return None;
         }
@@ -1124,7 +1116,7 @@ mod tests {
         let (reply, mut receipt) = tokio::sync::oneshot::channel();
         command_effect(
             ActorCommand::CopySelection {
-                search_query: false,
+                read: Terminal::selected_text,
                 reply,
             },
             &mut terminal,
@@ -1174,6 +1166,31 @@ mod tests {
             commands.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn whole_history_paste_respects_the_byte_limit_without_truncating_explicit_copy() {
+        let (session, mut terminal, mut commands) = Session::create(500, 200, 0).unwrap();
+        let mut text = "x".repeat(crate::session::MAX_INPUT_BYTES - "好".len());
+        text.push('好');
+        terminal.feed(text.as_bytes());
+        for oversized in [false, true] {
+            if oversized {
+                terminal.feed(b"x");
+                text.push('x');
+            }
+            session.send(Command::SelectAll).unwrap();
+            let mut paste = session.selection_for_paste().unwrap();
+            let mut explicit = session.copy_selection().unwrap();
+            while let Ok(command) = commands.try_recv() {
+                command_effect(command, &mut terminal, &session.shared, false);
+            }
+            assert_eq!(
+                paste.try_recv().unwrap().as_deref(),
+                (!oversized).then_some(text.as_str())
+            );
+            assert_eq!(explicit.try_recv().unwrap().as_deref(), Some(text.as_str()));
+        }
     }
 
     #[test]

@@ -122,7 +122,11 @@ pub(super) fn read(cancel: Arc<AtomicBool>, files: bool, _sequence: Option<u32>)
     }
     #[cfg(target_os = "linux")]
     {
-        x11::read(cancel, files).map(|data| (data, None))
+        x11::read(cancel, |fetch| match fetch {
+            Some(fetch) => x11::read_selection(files, fetch),
+            None => Ok(None),
+        })
+        .map(|data| (data, None))
     }
     #[cfg(windows)]
     {
@@ -136,8 +140,21 @@ pub(super) fn read(cancel: Arc<AtomicBool>, files: bool, _sequence: Option<u32>)
     }
 }
 
+/// Check clipboard references on the cleanup worker without requesting file contents.
+#[cfg(target_os = "linux")]
+pub(super) fn current_file_paths() -> Result<Vec<PathBuf>, ReadError> {
+    x11::read(Arc::new(AtomicBool::new(false)), |fetch| {
+        x11::read_file_paths(fetch.ok_or(ReadError::Unavailable)?)
+    })
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn parse(mime: &str, bytes: &[u8]) -> Result<Vec<PathBuf>, ReadError> {
+    parse_list(mime, bytes, true)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_list(mime: &str, bytes: &[u8], for_paste: bool) -> Result<Vec<PathBuf>, ReadError> {
     if bytes.len() > MAX_LIST_BYTES {
         return Err(ReadError::TooLarge);
     }
@@ -146,6 +163,7 @@ pub(super) fn parse(mime: &str, bytes: &[u8]) -> Result<Vec<PathBuf>, ReadError>
     match mime {
         "x-special/gnome-copied-files" => match lines.next() {
             Some("copy") => {}
+            Some("cut") if !for_paste => {}
             Some("cut") => return Err(ReadError::Cut),
             _ => return Err(ReadError::Invalid),
         },
@@ -158,7 +176,10 @@ pub(super) fn parse(mime: &str, bytes: &[u8]) -> Result<Vec<PathBuf>, ReadError>
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let path = local_uri(line)?;
+        let path = match local_uri(line) {
+            Err(ReadError::Nonlocal) if !for_paste => continue,
+            path => path?,
+        };
         if seen.insert(path.clone()) {
             if paths.len() == MAX_FILES {
                 return Err(ReadError::TooLarge);
@@ -166,7 +187,7 @@ pub(super) fn parse(mime: &str, bytes: &[u8]) -> Result<Vec<PathBuf>, ReadError>
             paths.push(path);
         }
     }
-    if paths.is_empty() {
+    if for_paste && paths.is_empty() {
         return Err(ReadError::Invalid);
     }
     Ok(paths)
@@ -262,6 +283,7 @@ mod x11 {
     };
 
     const TIMEOUT: Duration = Duration::from_secs(3);
+    type Fetch<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>> + 'a;
 
     struct Deadline {
         end: Instant,
@@ -555,14 +577,17 @@ mod x11 {
             }
         }
 
-        fn read(&self, files: bool) -> Result<Option<SelectionData>> {
+        fn read<T: Default>(
+            &self,
+            inspect: impl FnOnce(Option<&mut Fetch<'_>>) -> Result<T>,
+        ) -> Result<T> {
             let owner = self
                 .connection
                 .get_selection_owner(self.clipboard)?
                 .reply()?
                 .owner;
             if owner == NONE {
-                return Ok(None);
+                return Ok(T::default());
             }
             let targets = self
                 .connection
@@ -570,7 +595,9 @@ mod x11 {
                 .reply()?
                 .atom;
             let Some(reply) = self.request(targets, AtomEnum::ATOM.into(), 32)? else {
-                return Ok(None);
+                self.verify_owner(owner)?;
+                // An owner that won't enumerate formats must block cleanup.
+                return inspect(None);
             };
             if reply.type_ != u32::from(AtomEnum::ATOM) || reply.format != 32 {
                 return Err(ReadError::Invalid.into());
@@ -584,7 +611,7 @@ mod x11 {
                 .collect::<HashSet<_>>();
             self.verify_owner(owner)?;
             let mut total = 0usize;
-            let fetch = |mime: &str| -> Result<Option<Vec<u8>>> {
+            let mut fetch = |mime: &str| -> Result<Option<Vec<u8>>> {
                 let target = self
                     .connection
                     .intern_atom(false, mime.as_bytes())?
@@ -611,7 +638,7 @@ mod x11 {
                 }
                 Ok(Some(reply.value))
             };
-            read_selection(files, fetch)
+            inspect(Some(&mut fetch))
         }
 
         fn verify_owner(&self, owner: u32) -> Result<()> {
@@ -705,10 +732,25 @@ mod x11 {
         Ok((!content.is_empty()).then_some(SelectionData::Content(content)))
     }
 
-    pub(super) fn read(
+    pub(super) fn read_file_paths(
+        mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Vec<PathBuf>> {
+        // A clipboard manager can republish different lists for the same selection.
+        let mut paths = Vec::new();
+        for mime in MIME_TYPES {
+            if let Some(bytes) = fetch(mime)? {
+                paths.extend(parse_list(mime, &bytes, false)?);
+            }
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    pub(super) fn read<T: Default>(
         cancelled: Arc<AtomicBool>,
-        files: bool,
-    ) -> Result<Option<SelectionData>, ReadError> {
+        inspect: impl FnOnce(Option<&mut Fetch<'_>>) -> Result<T>,
+    ) -> Result<T, ReadError> {
         if std::env::var_os("DISPLAY").is_none() {
             return Err(ReadError::Unavailable);
         }
@@ -718,7 +760,7 @@ mod x11 {
         });
         let result = connect(deadline.clone())
             .and_then(Selection::new)
-            .and_then(|selection| selection.read(files));
+            .and_then(|selection| selection.read(inspect));
         result.map_err(|error| {
             error
                 .downcast_ref::<ReadError>()
@@ -738,6 +780,34 @@ impl std::error::Error for ReadError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_lookup_only_requests_file_lists_and_preserves_restored_uris() {
+        let empty = x11::read_file_paths(|mime| {
+            assert!(
+                MIME_TYPES.contains(&mime),
+                "unexpected clipboard read: {mime}"
+            );
+            Ok(None)
+        })
+        .unwrap();
+        assert!(empty.is_empty());
+        let paths = x11::read_file_paths(|mime| {
+            Ok(Some(match mime {
+                "x-special/gnome-copied-files" => b"cut\nfile:///a%20b".to_vec(),
+                "text/uri-list" => b"https://example.org/\r\nfile:///c\r\nfile:///a%20b".to_vec(),
+                _ => panic!("unexpected clipboard read: {mime}"),
+            }))
+        })
+        .unwrap();
+        assert_eq!(paths, [PathBuf::from("/a b"), PathBuf::from("/c")]);
+        let invalid = x11::read_file_paths(|_| Ok(Some(b"copy\nfile:///%ZZ".to_vec())));
+        assert_eq!(
+            invalid.unwrap_err().downcast_ref::<ReadError>(),
+            Some(&ReadError::Invalid)
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

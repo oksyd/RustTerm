@@ -1063,12 +1063,16 @@ impl Terminal {
     }
 
     pub fn selected_text(&self) -> Option<String> {
+        self.selected_text_bounded(usize::MAX)
+    }
+
+    pub(crate) fn selected_text_bounded(&self, limit: usize) -> Option<String> {
         if !self.selection_valid(0) {
             return None;
         }
         let a = self.selection_anchor.as_ref()?;
         if let Some(output) = self.selected_command_output(a) {
-            return Some(output.to_owned());
+            return (output.len() <= limit).then(|| output.to_owned());
         }
         let first = self.point_for(a.start.0, a.start.1)?;
         let last = self.point_for(a.end.0, a.end.1)?;
@@ -1104,12 +1108,19 @@ impl Terminal {
             } else {
                 end + 1
             };
-            text.push_str(&self.row_text(Line(line), start..end, false));
+            let row = self.row_text(Line(line), start..end, false);
+            if row.len() > limit - text.len() {
+                return None;
+            }
+            text.push_str(&row);
             if (line < last.line.0 || trailing_newline)
                 && !self.term.grid()[Point::new(Line(line), Column(self.size.columns as usize - 1))]
                     .flags
                     .contains(Flags::WRAPLINE)
             {
+                if text.len() == limit {
+                    return None;
+                }
                 text.push('\n');
             }
         }

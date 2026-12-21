@@ -64,8 +64,10 @@ pub struct ShellSnapshot {
     pub focused_command: Option<u64>,
     /// An earlier failed command can be reached from this viewport.
     pub can_navigate_to_previous_failure: bool,
-    pub command_unavailable: bool,
-    pub command_insert_blocked: bool,
+    /// Grid revision at the last unsuccessful lookup, until navigation recovers.
+    pub command_unavailable: Option<u64>,
+    /// Grid revision at the last rejected insertion, until insertion recovers.
+    pub command_insert_blocked: Option<u64>,
     pub cwd: Option<String>,
     pub commands: Arc<[ShellCommand]>,
 }
@@ -251,8 +253,8 @@ impl Terminal {
             "C" => {
                 self.shell.snapshot.at_prompt = false;
                 self.shell.snapshot.interaction = ShellInteraction::Executing;
-                self.shell.snapshot.command_unavailable = false;
-                self.shell.snapshot.command_insert_blocked = false;
+                self.shell.snapshot.command_unavailable = None;
+                self.shell.snapshot.command_insert_blocked = None;
                 self.shell.started_at = Some(Instant::now());
                 self.shell.command_start = self
                     .shell
@@ -462,11 +464,11 @@ impl Terminal {
                 text.filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
         {
             let bytes = self.encode_paste(text);
-            self.shell.snapshot.command_insert_blocked = false;
+            self.shell.snapshot.command_insert_blocked = None;
             return bytes;
         }
-        self.shell.snapshot.command_insert_blocked = true;
         self.version = self.version.wrapping_add(1);
+        self.shell.snapshot.command_insert_blocked = Some(self.version);
         Vec::new()
     }
 
@@ -505,7 +507,7 @@ impl Terminal {
             self.viewport().physical_extent().start,
         );
         if let Some((id, row)) = target {
-            self.shell.snapshot.command_unavailable = false;
+            self.shell.snapshot.command_unavailable = None;
             self.shell.snapshot.focused_command = Some(id);
             self.viewport_anchor = Some(row);
             self.restore_viewport();
@@ -514,8 +516,8 @@ impl Terminal {
         } else if !previous && !failed_only {
             self.scroll_to_bottom();
         } else {
-            self.shell.snapshot.command_unavailable = true;
             self.version = self.version.wrapping_add(1);
+            self.shell.snapshot.command_unavailable = Some(self.version);
         }
     }
 
@@ -565,15 +567,15 @@ impl Terminal {
             .and_then(|command| command.anchors.command)
             .filter(|stamp| self.stamp_valid(*stamp));
         if let Some(row) = row {
-            self.shell.snapshot.command_unavailable = false;
+            self.shell.snapshot.command_unavailable = None;
             self.viewport_anchor = Some(row.id);
             self.restore_viewport();
             self.shell.snapshot.focused_command = Some(id);
             self.viewport_evicted = false;
             self.version = self.version.wrapping_add(1);
         } else {
-            self.shell.snapshot.command_unavailable = true;
             self.version = self.version.wrapping_add(1);
+            self.shell.snapshot.command_unavailable = Some(self.version);
         }
     }
 
@@ -605,7 +607,7 @@ impl Terminal {
             })
         }) else {
             self.clear_selection();
-            self.shell.snapshot.command_unavailable = true;
+            self.shell.snapshot.command_unavailable = Some(self.version);
             return;
         };
         let (Some(start), Some(end)) = (
@@ -623,7 +625,7 @@ impl Terminal {
         self.selection_anchor = Some(anchor);
         self.selection_kind = Some(SelectionKind::Character);
         self.selection_invalidated = false;
-        self.shell.snapshot.command_unavailable = false;
+        self.shell.snapshot.command_unavailable = None;
         self.term.selection = Some(selection);
         self.shell.snapshot.focused_command = id;
         self.version = self.version.wrapping_add(1);
@@ -754,7 +756,7 @@ mod tests {
         terminal.select_command_output(Some(second.id));
         assert_eq!(terminal.selected_text().as_deref(), Some("uncached"));
         terminal.reveal_command(second.id);
-        assert!(!terminal.snapshot().shell.command_unavailable);
+        assert!(terminal.snapshot().shell.command_unavailable.is_none());
 
         terminal.set_command_output_cache(true);
         terminal.feed(b"\x1b]133;B\x07third\r\n\x1b]133;C\x07cached again\r\n\x1b]133;D;0\x07");
@@ -865,7 +867,7 @@ mod tests {
         terminal.feed(b"\x1b[?2004h");
         assert!(terminal.can_insert_command());
         assert_eq!(terminal.command_draft(1), b"\x1b[200~printf one\x1b[201~");
-        assert!(!terminal.snapshot().shell.command_insert_blocked);
+        assert!(terminal.snapshot().shell.command_insert_blocked.is_none());
         assert!(terminal.command_draft(999).is_empty());
         terminal.feed(b"long-running\r\n\x1b]133;C\x07");
         assert!(!terminal.can_insert_command());

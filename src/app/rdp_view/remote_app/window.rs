@@ -11,6 +11,7 @@ use std::sync::Weak;
 pub(super) struct ApplicationWindow {
     pub remote: RemoteWindow,
     pub window_state: WindowState,
+    shortcuts: crate::app::interaction::ShortcutKeys,
     surface: surface::Surface,
     pub limits: SizeLimits,
     pub(super) follow_layout: bool,
@@ -119,6 +120,7 @@ impl ApplicationWindow {
             ime: None,
             sender,
             window_state,
+            shortcuts: Default::default(),
             clipboard,
             limits: ((1, 1), (32767, 32767)),
             focus,
@@ -201,6 +203,7 @@ impl ApplicationWindow {
     }
 
     pub fn release(&mut self) {
+        self.shortcuts.clear();
         #[cfg(windows)]
         {
             self.ime = None;
@@ -476,12 +479,12 @@ impl ApplicationWindow {
         if let Some(shortcut) =
             super::super::input::paste_shortcut(&key.key, key.modifiers, self.clipboard)
         {
-            let _ = self.owner.update(cx, |owner, cx| {
-                owner.applications.active = Some(self.remote.id);
-                owner.start_clipboard_action(Some(shortcut), window, cx);
-            });
-            window.prevent_default();
-            cx.stop_propagation();
+            if self.shortcuts.consume(event, window, cx) {
+                let _ = self.owner.update(cx, |owner, cx| {
+                    owner.applications.active = Some(self.remote.id);
+                    owner.start_clipboard_action(Some(shortcut), window, cx);
+                });
+            }
             return;
         }
         if let Some((scancode, modifiers)) =
@@ -502,6 +505,7 @@ impl ApplicationWindow {
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts.release(&event.keystroke.key);
         if let Some((scancode, _)) =
             super::super::input::key_scancode(&event.keystroke, self.modifiers)
             && self.keys.remove(&scancode)

@@ -86,13 +86,9 @@ impl Drop for Transfer {
     }
 }
 
-// URI selections have no destination-copy completion event. Retain published
-// sources until application exit so changing the clipboard or closing a pane
-// cannot delete a source while a file manager is still copying it.
 #[derive(Default)]
 struct FileClipboard {
     current: Option<Arc<Export>>,
-    sources: Vec<Arc<TempDir>>,
 }
 impl gpui::Global for FileClipboard {}
 
@@ -508,6 +504,7 @@ impl RdpView {
         }
         let publishing = export.clone();
         let retained = directory.clone();
+        let bytes = transfer.total;
         let pending = cx
             .background_executor()
             .spawn(async move { publishing.publish(directory, paths) });
@@ -521,7 +518,7 @@ impl RdpView {
                     // A successful native publication may already have handed
                     // the URI to a file manager, even if ownership changed or
                     // the originating pane closed before this callback ran.
-                    cx.global_mut::<FileClipboard>().sources.push(retained);
+                    staging::Staging::retain(retained, bytes, current.cancellation(), cx);
                     if current.is_current() {
                         cx.global_mut::<FileClipboard>().current = Some(current);
                     }

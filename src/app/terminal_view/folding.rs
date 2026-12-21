@@ -184,15 +184,7 @@ impl TerminalView {
     }
 
     pub(super) fn select_block(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.chrome_blocked(cx) || self.show_final_alternate {
-            return;
-        }
-        self.selection_drag = None;
-        self.selection_pointer = None;
-        self.primary_copy_task.take();
-        self.send(Command::SelectCommandBlock { id }, cx);
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        self.copy_primary(cx);
+        self.select(Command::SelectCommandBlock { id }, cx);
     }
 
     pub(super) fn render_command_guides(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

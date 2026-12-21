@@ -130,14 +130,15 @@ fn titlebar_button(
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabAppearance {
+    Inactive,
+    Active,
+    Preview,
+}
+
 impl SessionWindow {
     // Traverse folded groups without changing the saved layout or activating a pane.
-    fn strip_selection(&self) -> Option<usize> {
-        self.history
-            .preview()
-            .or_else(|| self.selected().map(|tab| tab.id))
-    }
-
     fn group_folded(&self, group: &TabGroup) -> bool {
         group
             .profile
@@ -645,11 +646,12 @@ impl Workspace {
     fn render_workspace_tab(
         &self,
         tab: &Tab,
-        active: bool,
+        appearance: TabAppearance,
         group_color: Option<u32>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = tab.id;
+        let active = appearance == TabAppearance::Active;
         let leaves = tab.layout.leaves();
         let close_ids = leaves.clone();
         let activity = self.tab_activity_color(&leaves, cx);
@@ -671,12 +673,10 @@ impl Workspace {
             .relative()
             .occlude()
             .h_full()
-            .debug_selector(move || {
-                if active {
-                    "active-workspace-tab".into()
-                } else {
-                    format!("workspace-tab-{id}")
-                }
+            .debug_selector(move || match appearance {
+                TabAppearance::Active => "active-workspace-tab".into(),
+                TabAppearance::Preview => "preview-workspace-tab".into(),
+                TabAppearance::Inactive => format!("workspace-tab-{id}"),
             })
             .w(px(MAX_TAB_WIDTH))
             .min_w(px(MIN_TAB_WIDTH))
@@ -685,10 +685,10 @@ impl Workspace {
             .items_center()
             .gap(px(8.))
             .cursor_pointer()
-            .bg(rgb(if active {
-                ui::colors().bg
-            } else {
-                ui::colors().chrome
+            .bg(rgb(match appearance {
+                TabAppearance::Active => ui::colors().bg,
+                TabAppearance::Preview => ui::colors().selected,
+                TabAppearance::Inactive => ui::colors().chrome,
             }))
             .border_b_2()
             .border_color(if active {
@@ -696,13 +696,23 @@ impl Workspace {
             } else {
                 rgba(0)
             })
-            .text_color(rgb(if active {
+            .text_color(rgb(if appearance != TabAppearance::Inactive {
                 ui::colors().text
             } else {
                 ui::colors().muted
             }))
             .hover(|s| s.bg(rgb(ui::colors().hover)))
             .tooltip(Self::tab_hint(id, title.clone(), cx))
+            .when(appearance == TabAppearance::Preview, |tab| {
+                tab.child(
+                    div()
+                        .absolute()
+                        .inset(px(3.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgb(ui::colors().accent)),
+                )
+            })
             .child(
                 icon(glyph)
                     .when(matches!(glyph, Icon::Shield), |icon| {
@@ -841,8 +851,8 @@ impl Workspace {
         let (name, short_name) = self.tab_group_label(host, group);
         let collapsed = host.group_folded(group);
         let active = host
-            .strip_selection()
-            .is_some_and(|id| group.tabs.contains(&id));
+            .selected()
+            .is_some_and(|tab| group.tabs.contains(&tab.id));
         let activity = host
             .tabs
             .iter()
@@ -980,7 +990,8 @@ impl Workspace {
         let menu = Menu::Tabs(host);
         let owner = self.host(window);
         let tabs = &owner.tabs;
-        let selected_tab = owner.strip_selection();
+        let selected_tab = owner.selected().map(|tab| tab.id);
+        let preview = owner.history.preview();
         let groups = group_tabs(tabs, &self.pane_profiles);
         let entries: Vec<_> = groups
             .iter()
@@ -1007,7 +1018,7 @@ impl Workspace {
                     })
             })
             .collect();
-        let active = selected_tab.map(|id| {
+        let active = preview.or(selected_tab).map(|id| {
             groups
                 .iter()
                 .find(|group| group.tabs.contains(&id) && owner.group_folded(group))
@@ -1045,7 +1056,13 @@ impl Workspace {
                 strip = strip.child(
                     self.render_workspace_tab(
                         tab,
-                        selected_tab == Some(tab.id),
+                        if selected_tab == Some(tab.id) {
+                            TabAppearance::Active
+                        } else if preview == Some(tab.id) {
+                            TabAppearance::Preview
+                        } else {
+                            TabAppearance::Inactive
+                        },
                         entry
                             .profile
                             .map(|profile| owner.tab_group_colors.color(profile)),

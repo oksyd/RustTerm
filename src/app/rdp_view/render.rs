@@ -396,6 +396,9 @@ impl Render for RdpView {
         let refresh_in_prepaint = self.has_live_desktop();
         if self.config.remote_app.is_none() && !refresh_in_prepaint {
             self.refresh_images(window);
+            if self.has_live_desktop() {
+                self.displays.first_frame = Default::default();
+            }
         }
         let index = self.index;
         let fullscreen = window.is_fullscreen();
@@ -403,20 +406,17 @@ impl Render for RdpView {
         self.observe_monitor_fullscreen(fullscreen, window, cx);
         let immersive = fullscreen && self.config.remote_app.is_none();
         if self.fullscreen != immersive {
-            if self.menu.is_some() {
-                self.return_from_menu(false, window, cx);
-            }
-            if self.toolbar_focus.focused(window).is_some() {
-                self.focus.focus(window);
-            }
-            self.toolbar_focus.reset_return();
             self.menu_anchors.fill(None);
             self.windowed_fullscreen_button = None;
             let shortcuts = self.config.session.shortcuts;
             let reroute = self.captures_keyboard()
                 && shortcuts.redirect(self.fullscreen) != shortcuts.redirect(immersive);
             self.fullscreen = immersive;
-            if reroute {
+            if self.menu.is_some() {
+                self.close_menu(window, cx);
+            } else if self.toolbar_focus.focused(window).is_some() {
+                self.return_from_toolbar(window, cx);
+            } else if reroute {
                 // Release held input before transferring ownership of system keys.
                 self.drop_control();
                 self.request_control(window, cx);
@@ -481,14 +481,7 @@ impl Render for RdpView {
                         window.prevent_default();
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.display_action_available(window) {
-                            this.toggle_desktop_fullscreen(window, cx);
-                            this.focus.focus(window);
-                            cx.emit(PaneEvent::Activity);
-                            cx.notify();
-                        }
-                    })),
+                    .on_click(cx.listener(Self::fullscreen_button_clicked)),
                 )
             })
             .when(self.pane_close_visible, |header| {
@@ -752,12 +745,24 @@ impl RdpView {
             }
         });
     }
-    fn display_action_available(&self, window: &Window) -> bool {
-        self.surface_visible()
-            && window.is_window_active()
-            && !self.closed
-            && self.preedit.is_empty()
-            && !self.window_state.prompts.is_busy()
+
+    pub(super) fn fullscreen_button_clicked(
+        &mut self,
+        _: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.fullscreen && !self.local_action_available(window) {
+            return;
+        }
+        // Keep the local control's return state until the window confirms the
+        // change. Keyboard redirection depends on the resulting display mode.
+        if self.menu.is_none() && self.toolbar_focus.focused(window).is_none() {
+            self.focus.focus(window);
+        }
+        self.toggle_desktop_fullscreen(window, cx);
+        cx.emit(PaneEvent::Activity);
+        cx.notify();
     }
 
     pub(super) fn render_menu_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {

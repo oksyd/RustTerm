@@ -231,6 +231,7 @@ terminal-paste-edit-too-large = Text unchanged. Edit the preview or paste up to 
 terminal-paste-edit-unsupported = Text unchanged. Edit the preview or paste text without control characters.
 
 terminal-paste-not-sent-a-single-paste-is-limited-to-64 = Paste not sent: a single paste is limited to 64 KiB
+terminal-primary-paste-unavailable = No text available for middle-click paste. Use Ctrl+Shift+C to copy selections over 64 KiB.
 
 terminal-paste-preview-truncated = { "\u000A" }… (preview truncated; the full text will be sent)
 
@@ -411,7 +412,6 @@ terminal-zmodem-select-a-download-folder = ZMODEM: select a download folder
 terminal-zmodem-select-files-to-upload = ZMODEM: select files to upload
 
 terminal-reconnect-in-this-tab = Reconnect (Ctrl+Shift+R) in this tab; previous output remains available in earlier connections.
-terminal-reconnect-ended-session = Reconnect the disconnected terminal session
 terminal-retry-plain-shell = Retry with plain shell
 terminal-retry-session-changed = The session or its destination has changed. Reconnect using the current connection settings.
 terminal-retry-plain-shell-once = Reconnect in this tab with shell integration off for this attempt only

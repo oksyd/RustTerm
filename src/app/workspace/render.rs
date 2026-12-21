@@ -398,6 +398,14 @@ impl Workspace {
             .capture_key_down(
                 cx.listener(|this, event, window, cx| this.workspace_shortcuts(event, window, cx)),
             )
+            .when(cx.compositor_name() == "X11", |root| {
+                let shortcuts = host.state.shortcuts.clone();
+                // Native prompts and other windows can receive the matching key-up.
+                if !window.is_window_active() || !host.ui.root.contains_focused(window, cx) {
+                    shortcuts.clear();
+                }
+                root.capture_key_up(move |event, _, _| shortcuts.release(&event.keystroke.key))
+            })
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
                 if this.lock_screen.locked {
                     cx.stop_propagation();
@@ -477,8 +485,10 @@ impl Workspace {
                 .is_focused(window)
             && !self.session_filter.read(cx).is_composing()
         {
-            self.clear_connection_filter(cx);
-            self.restore_focus(window, cx);
+            if !event.is_held {
+                self.escape_connection_filter(window, cx);
+            }
+            window.prevent_default();
             cx.stop_propagation();
             return;
         }

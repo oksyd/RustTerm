@@ -125,7 +125,7 @@ impl Workspace {
     }
 }
 
-fn visible_rows(
+pub(super) fn visible_rows(
     config: &rustterm::config::AppConfig,
     collapsed: &super::LibraryFolds,
     query: &str,

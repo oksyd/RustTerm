@@ -60,6 +60,7 @@ fn sharing_text(status: rustrdp::multiparty::Status) -> &'static str {
 }
 mod remote_files;
 mod render;
+pub(super) mod staging;
 pub(super) use render::retire_images;
 mod shortcuts;
 pub(super) use shortcuts::DESKTOP_SHORTCUTS;
@@ -205,6 +206,7 @@ pub struct RdpView {
     focus: FocusHandle,
     menu_focus: FocusHandle,
     menu: Option<menu::OpenMenu>,
+    prompt_resume: Option<control::ResumeControl>,
     menu_keys_down: BTreeSet<String>,
     menu_page: menu::Page,
     menu_anchors: [Option<Bounds<Pixels>>; 4],
@@ -343,6 +345,7 @@ impl RdpView {
             focus,
             menu_focus,
             menu: None,
+            prompt_resume: None,
             menu_keys_down: BTreeSet::new(),
             menu_page: menu::Page::Actions,
             menu_anchors: [None; 4],
@@ -523,6 +526,7 @@ impl RdpView {
                 }
                 this.physical_modifiers = window.modifiers();
                 if !window.is_window_active() {
+                    this.prompt_resume = None;
                     if this.menu_focus.is_focused(window)
                         || this.toolbar_focus.focused(window).is_some()
                     {
@@ -582,8 +586,7 @@ impl RdpView {
                             this.suspend_metrics();
                         }
                         this.invalidate_frame_acknowledgements();
-                        this.sync_display_updates();
-                        this.sync_monitor_watch(cx);
+                        this.sync_surface_visibility(cx);
                         // Repaint the retained desktop on restore even if the
                         // server is waiting for outstanding frame ACKs.
                         if visible && this.surface_visible() {
@@ -643,8 +646,7 @@ impl RdpView {
                 .progress
                 .enter(|| self.connect_after_layout(pending.secret, pending.ssh, window, cx));
         }
-        self.sync_display_updates();
-        self.sync_monitor_watch(cx);
+        self.sync_surface_visibility(cx);
         self.request_resize(cx);
         cx.notify();
     }
@@ -769,7 +771,7 @@ impl RdpView {
     fn effective_audio_mute(&self) -> bool {
         self.config.playback_muted(
             self.audio.muted,
-            self.visible,
+            self.surface_visible(),
             self.window_state.is_locked(),
         )
     }
@@ -780,9 +782,23 @@ impl RdpView {
         }
     }
 
-    pub fn set_background_audio_mute(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.config.mute_audio_in_background != enabled {
-            self.config.mute_audio_in_background = enabled;
+    pub(in crate::app) fn apply_live_profile(
+        &mut self,
+        title: &str,
+        saved: &RdpConfig,
+        cx: &mut Context<Self>,
+    ) {
+        title.clone_into(&mut self.title);
+        if self.config.mute_audio_in_background != saved.mute_audio_in_background {
+            self.config.mute_audio_in_background = saved.mute_audio_in_background;
+            self.sync_audio_mute(cx);
+        }
+    }
+
+    fn sync_surface_visibility(&mut self, cx: &mut Context<Self>) {
+        self.sync_display_updates();
+        self.sync_monitor_watch(cx);
+        if self.config.mute_audio_in_background {
             self.sync_audio_mute(cx);
         }
     }
@@ -796,12 +812,9 @@ impl RdpView {
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
-            self.sync_monitor_watch(cx);
-            self.sync_display_updates();
-            if self.config.mute_audio_in_background {
-                self.sync_audio_mute(cx);
-            }
+            self.sync_surface_visibility(cx);
             if !visible {
+                self.prompt_resume = None;
                 self.flush_pending_view(cx);
                 #[cfg(target_os = "linux")]
                 self.clear_monitor_windows();
@@ -854,6 +867,8 @@ impl RdpView {
     }
 
     pub fn apply_settings(&mut self, _: &Settings, cx: &mut Context<Self>) {
+        // Desktop, group and tunnel labels can change without replacing a live session.
+        self.desktop_sessions.clear();
         cx.notify();
     }
 
@@ -885,8 +900,20 @@ impl RdpView {
     }
 
     pub fn request_disconnect_or_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_disconnect(self.menu_control(), window, cx);
+    }
+
+    fn request_disconnect(
+        &mut self,
+        resume: Option<control::ResumeControl>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((source, direction)) = self.active_transfer() else {
             self.disconnect_or_reconnect(cx);
+            return;
+        };
+        let Some(permit) = self.begin_local_prompt(resume, cx) else {
             return;
         };
         let mut warnings = Vec::new();
@@ -894,11 +921,20 @@ impl RdpView {
         transfer::confirm_disconnect(
             &ui::display_name(&self.title),
             warnings,
-            &self.window_state.prompts,
+            permit,
             window,
             cx,
-            move |view, cx| {
-                if view.is_running()
+            move |view, decision, window, cx| {
+                if view.window_state.handle != window.window_handle() {
+                    return;
+                }
+                if decision == transfer::DisconnectDecision::Cancel {
+                    view.resume_after_prompt(window, cx);
+                    return;
+                }
+                view.prompt_resume = None;
+                if decision == transfer::DisconnectDecision::Confirm
+                    && view.is_running()
                     && view
                         .active_transfer()
                         .is_none_or(|(current, _)| current == source)

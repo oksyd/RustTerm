@@ -979,7 +979,9 @@ impl DatabaseView {
         }
         if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform {
             if let Some(command) = crate::app::pane::PaneCommand::from_key(&event.keystroke) {
-                cx.emit(command.event(self.index));
+                if let Some(action) = command.key_event(event, self.index, &self.window_state, cx) {
+                    cx.emit(action);
+                }
             } else if key == "c" {
                 self.copy_selection(window, cx);
             } else {

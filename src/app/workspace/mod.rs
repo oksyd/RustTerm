@@ -158,6 +158,7 @@ pub struct Workspace {
     save_confirmation: Option<gpui::Task<()>>,
     panes: HashMap<usize, Pane>,
     pane_ui: HashMap<usize, window_ui::PaneUi>,
+    last_visited_pane: Option<usize>,
     pane_profiles: targets::PaneProfiles,
     session_names: session_names::SessionNames,
     subscriptions: HashMap<usize, Subscription>,
@@ -191,6 +192,7 @@ pub struct Workspace {
     resources: resources::Resources,
     ports: ports::Ports,
     library_selection: Option<sidebar::LibraryItem>,
+    library_filter_origin: Option<sidebar::LibraryPosition>,
     library_search: sidebar::LibrarySearch,
     sidebar_focus: FocusHandle,
     sidebar_scroll: gpui::ScrollHandle,
@@ -285,6 +287,8 @@ impl Workspace {
         let lock_screen = locking::LockState::new(&config.app_lock, cx);
         let updates = cx.new(|cx| crate::app::updates::Updates::new(&config.settings, cx));
         let updates_subscription = cx.observe(&updates, |_, _, cx| cx.notify());
+        cx.observe_global::<crate::app::rdp_view::staging::Staging>(|_, cx| cx.notify())
+            .detach();
         let (local, state_status) = std::mem::take(&mut startup.workspace);
         let panels = local
             .snapshot
@@ -312,6 +316,7 @@ impl Workspace {
             save_confirmation: None,
             panes: HashMap::new(),
             pane_ui: HashMap::new(),
+            last_visited_pane: None,
             pane_profiles: targets::PaneProfiles::default(),
             session_names: session_names::SessionNames::default(),
             subscriptions: HashMap::new(),
@@ -345,6 +350,7 @@ impl Workspace {
             resources: resources::Resources::default(),
             ports: ports::Ports::default(),
             library_selection: None,
+            library_filter_origin: None,
             library_search: sidebar::LibrarySearch::new(window, cx),
             sidebar_focus: cx.focus_handle(),
             sidebar_scroll: gpui::ScrollHandle::new(),

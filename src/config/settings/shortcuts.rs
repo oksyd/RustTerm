@@ -139,12 +139,12 @@ impl ShortcutChord {
         (key::WORKSPACE_NEXT_PANE, "Ctrl+Shift+J"),
         (key::WORKSPACE_ZOOM_RESTORE_PANE, "Ctrl+Shift+Enter"),
         (key::SETTINGS_SHORTCUT_EDIT_PROFILE, "F2"),
+        (key::SETTINGS_SHORTCUT_RECONNECT, "Ctrl+Shift+R"),
         (key::COMMON_SETTINGS_DIALOG, "Ctrl+,"),
         (key::SETTINGS_LOCK_RUSTTERM, "Ctrl+Shift+L"),
     ];
 
     pub const TERMINAL: &[(&str, &str)] = &[
-        (key::TERMINAL_RECONNECT_ENDED_SESSION, "Ctrl+Shift+R"),
         (key::WORKSPACE_SFTP_FILE_MANAGER, "Ctrl+Shift+S"),
         (key::WORKSPACE_COPY_SELECTION, "Ctrl+Shift+C"),
         (key::COMMON_PASTE, "Ctrl+Shift+V"),

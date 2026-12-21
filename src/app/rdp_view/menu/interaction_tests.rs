@@ -10,6 +10,7 @@ struct PaintedMetrics {
     fps: String,
     rtt: String,
     ssh: String,
+    clipboard: String,
 }
 
 impl gpui::Global for PaintedMetrics {}
@@ -26,6 +27,7 @@ pub(super) fn observe_metric(
         i18n_key::RDP_QUALITY_DESKTOP_FPS
             | i18n_key::RDP_QUALITY_NETWORK_RTT
             | i18n_key::RDP_QUALITY_SSH_RTT
+            | i18n_key::RDP_CLIPBOARD_CONTENT
     ) {
         return cell;
     }
@@ -39,6 +41,7 @@ pub(super) fn observe_metric(
             let cell = match label {
                 i18n_key::RDP_QUALITY_DESKTOP_FPS => &mut metrics.fps,
                 i18n_key::RDP_QUALITY_SSH_RTT => &mut metrics.ssh,
+                i18n_key::RDP_CLIPBOARD_CONTENT => &mut metrics.clipboard,
                 _ => &mut metrics.rtt,
             };
             *cell = if visible {
@@ -284,6 +287,51 @@ fn release(cx: &mut VisualTestContext, key: &str) {
 }
 
 #[gpui::test]
+fn connection_information_scrolls_in_a_short_window(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    cx.update(|_, cx| cx.set_global(PaintedMetrics::default()));
+    cx.simulate_resize(size(px(540.), px(204.)));
+    cx.run_until_parked();
+    open_menu(&view, cx, Page::Actions);
+    let tap = |cx: &mut VisualTestContext, key: &str| {
+        press(cx, key, false);
+        release(cx, key);
+        cx.run_until_parked();
+    };
+    for key in ["end", "up", "up", "enter"] {
+        tap(cx, key);
+    }
+    let scroll = view.read_with(cx, |view, _| {
+        assert!(view.menu_page == Page::ConnectionInfo);
+        view.menu_scroll.clone()
+    });
+    let bottom = -scroll.max_offset().height;
+    assert!(bottom < px(0.));
+    assert_eq!(scroll.offset().y, px(0.));
+    cx.update(|_, cx| assert!(cx.global::<PaintedMetrics>().clipboard.is_empty()));
+    tap(cx, "down");
+    let line = scroll.offset().y;
+    assert!(line < px(0.));
+    tap(cx, "up");
+    assert_eq!(scroll.offset().y, px(0.));
+    tap(cx, "pagedown");
+    assert!(scroll.offset().y < line);
+    tap(cx, "pageup");
+    assert_eq!(scroll.offset().y, px(0.));
+    tap(cx, "end");
+    assert_eq!(scroll.offset().y, bottom);
+    cx.update(|_, cx| assert!(!cx.global::<PaintedMetrics>().clipboard.is_empty()));
+    tap(cx, "home");
+    assert_eq!(scroll.offset().y, px(0.));
+    tap(cx, "escape");
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert!(view.menu_page == Page::Actions && view.menu_focus.is_focused(window));
+        assert!(view.pressed_keys.is_empty());
+    });
+}
+
+#[gpui::test]
 fn keyboard_help_stays_readable_and_esc_returns_to_the_menu(app: &mut gpui::TestAppContext) {
     let (view, cx, _connection) = connected_desktop(app);
     open_menu(&view, cx, Page::Actions);
@@ -402,11 +450,11 @@ fn actual_viewport_pans_both_axes_only_after_release(app: &mut gpui::TestAppCont
         view.control = control::KeyboardControl::LocalShortcuts;
         view.scroll(&wheel, window, cx);
         assert_eq!(view.remote_position(bounds.origin, false), Some((10, 48)));
-        view.release_control(cx);
         view.relative.enabled = true;
+        view.release_control(cx);
+        assert!(view.relative.enabled && !view.relative.captured());
         view.scroll(&wheel, window, cx);
-        assert_eq!(view.remote_position(bounds.origin, false), Some((10, 48)));
-        view.relative.enabled = false;
+        assert_eq!(view.remote_position(bounds.origin, false), Some((20, 48)));
         view.scroll(
             &gpui::ScrollWheelEvent {
                 modifiers: Modifiers::control() | Modifiers::shift() | Modifiers::alt(),
@@ -415,7 +463,8 @@ fn actual_viewport_pans_both_axes_only_after_release(app: &mut gpui::TestAppCont
             window,
             cx,
         );
-        assert_eq!(view.remote_position(bounds.origin, false), Some((16, 48)));
+        assert_eq!(view.remote_position(bounds.origin, false), Some((26, 48)));
+        assert!(view.relative.enabled);
     });
 }
 
@@ -558,6 +607,7 @@ fn control_hint_keeps_the_fullscreen_title_and_controls_in_place(app: &mut gpui:
 #[gpui::test]
 fn cancelling_the_file_picker_keeps_an_incoming_transfer(app: &mut gpui::TestAppContext) {
     let (view, cx, _session) = connected_desktop(app);
+    take_control(&view, cx);
     let revision = cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let revision = view.clipboard.revision();
@@ -594,6 +644,93 @@ fn cancelling_the_file_picker_keeps_an_incoming_transfer(app: &mut gpui::TestApp
             assert_eq!(view.incoming_files.as_ref().unwrap().offer_id, 7);
             assert_eq!(view.clipboard.revision(), revision);
             assert_eq!(view.window_state.prompts.is_busy(), !cancel);
+            assert_eq!(view.remote_input_enabled(), cancel);
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn picker_dismissal_keys_cannot_repeat_into_the_desktop(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    take_control(&view, cx);
+    for key in ["escape", "enter", "space"] {
+        open_menu(&view, cx, Page::Actions);
+        run(&view, cx, Action::SendFiles);
+        cx.run_until_parked();
+        if key != "escape" {
+            cx.simulate_keystrokes("tab"); // Focus Cancel from the file list.
+        }
+        press(cx, key, false);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.remote_input_enabled()), "{key}");
+        press(cx, key, true);
+        assert!(
+            view.read_with(cx, |v, _| v.pressed_keys.is_empty()),
+            "{key} repeated remotely"
+        );
+        release(cx, key);
+        press(cx, key, false);
+        assert!(
+            view.read_with(cx, |v, _| !v.pressed_keys.is_empty()),
+            "fresh {key}"
+        );
+        press(cx, key, true);
+        assert!(view.read_with(cx, |v, _| !v.pressed_keys.is_empty()));
+        release(cx, key);
+    }
+}
+
+#[gpui::test]
+fn folder_picker_only_returns_control_to_the_original_active_desktop(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    view.update_in(cx, |view, _, cx| {
+        view.update_shared_folders(true, vec![], cx)
+    });
+    for change in [
+        "released", "switched", "hidden", "explicit", "cancel", "confirm",
+    ] {
+        if change != "released" {
+            take_control(&view, cx);
+        }
+        open_menu(&view, cx, Page::Actions);
+        view.update_in(cx, |view, window, cx| {
+            view.run_menu_action(Action::SharedFolders, window, cx)
+        });
+        run(&view, cx, Action::ShareFolder);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("local-picker").is_some());
+        assert!(!view.read_with(cx, |v, _| v.captures_keyboard()));
+        match change {
+            "switched" => {
+                cx.deactivate_window();
+                cx.run_until_parked();
+                cx.update(|window, _| window.activate_window());
+                cx.run_until_parked();
+            }
+            "hidden" => view.update_in(cx, |v, _, cx| {
+                v.set_visible(false, cx);
+                v.set_visible(true, cx);
+            }),
+            "explicit" => view.update_in(cx, |v, _, cx| v.release_control(cx)),
+            _ => {}
+        }
+        if change == "confirm" {
+            let button = cx.debug_bounds("picker-accept").unwrap();
+            cx.simulate_click(button.center(), Modifiers::default());
+        } else {
+            cx.simulate_keystrokes("escape");
+        }
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(!v.window_state.prompts.is_busy(), "{change}");
+            assert_eq!(
+                v.remote_input_enabled(),
+                matches!(change, "cancel" | "confirm"),
+                "{change}"
+            );
         });
     }
 }
@@ -736,6 +873,69 @@ fn a_server_display_limit_uses_local_scaling_until_a_late_frame_matches(
 }
 
 #[gpui::test]
+fn cancelling_disconnect_only_returns_typing_to_the_same_controlled_desktop(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    cx.update(|_, cx| ui::prompt::install(cx));
+    for change in [
+        "released", "hidden", "explicit", "locked", "switched", "cancel", "escape", "confirm",
+    ] {
+        if change != "released" {
+            take_control(&view, cx);
+        }
+        view.update_in(cx, |view, _, cx| {
+            let revision = view.clipboard.begin();
+            view.clipboard.publish_files(None);
+            view.update_file_upload(revision, 1, 512, rustterm::rdp::RdpFileStage::Reading, cx);
+        });
+        open_menu(&view, cx, Page::Actions);
+        run(&view, cx, Action::Disconnect);
+        cx.run_until_parked();
+        view.update_in(cx, |v, _, cx| {
+            assert!(v.window_state.prompts.is_busy());
+            assert!(!v.captures_keyboard());
+            match change {
+                "hidden" => {
+                    v.set_visible(false, cx);
+                    v.set_visible(true, cx);
+                }
+                "explicit" => v.release_control(cx),
+                "locked" => {
+                    v.window_state.set_locked(true);
+                    v.window_state.set_locked(false);
+                }
+                _ => {}
+            }
+        });
+        if change == "switched" {
+            cx.deactivate_window();
+            cx.run_until_parked();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes(match change {
+            "cancel" => "enter",
+            "confirm" => "right enter",
+            _ => "escape",
+        });
+        cx.run_until_parked();
+        press(cx, "a", false);
+        view.read_with(cx, |view, _| {
+            assert!(!view.window_state.prompts.is_busy());
+            assert_eq!(view.is_running(), change != "confirm", "{change}");
+            assert!(view.prompt_resume.is_none(), "stale return after {change}");
+            assert_eq!(
+                view.pressed_keys.contains(&0x1e),
+                matches!(change, "cancel" | "escape"),
+                "{change}"
+            );
+        });
+        release(cx, "a");
+    }
+}
+
+#[gpui::test]
 fn disconnect_protects_an_active_file_read_but_not_the_lingering_counter(
     app: &mut gpui::TestAppContext,
 ) {
@@ -850,6 +1050,7 @@ fn selected_files_only_replace_the_clipboard_that_opened_the_picker(
     let file = dir.path().join("send.txt");
     std::fs::write(&file, b"selected").unwrap();
     for change in ["remote copy", "reconnect", "confirm"] {
+        take_control(&view, cx);
         cx.update(|_, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(file.display().to_string()))
         });
@@ -886,7 +1087,68 @@ fn selected_files_only_replace_the_clipboard_that_opened_the_picker(
                 view.clipboard.revision(),
                 revision + u64::from(change == "confirm")
             );
+            assert_eq!(view.remote_input_enabled(), change == "confirm", "{change}");
         });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn picker_paste_waits_for_its_own_confirmation_and_respects_later_input(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    for change in ["no key", "typing", "clipboard", "release", "paste"] {
+        take_control(&view, cx);
+        let revision = view.update_in(cx, |v, _, cx| {
+            let revision = v.clipboard.begin();
+            v.clipboard.publish_files(Some(v.read_clipboard(cx)));
+            v.update_file_upload(
+                revision,
+                1,
+                0,
+                rustterm::rdp::RdpFileStage::Offered { expects_read: true },
+                cx,
+            );
+            revision
+        });
+        if change != "no key" {
+            cx.simulate_keystrokes("ctrl-v");
+        }
+        match change {
+            "typing" => cx.simulate_keystrokes("a"),
+            "clipboard" => cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("changed".into()))
+            }),
+            "release" => view.update_in(cx, |v, _, cx| v.release_control(cx)),
+            _ => {}
+        }
+        for published in [revision - 1, revision] {
+            view.update_in(cx, |v, window, cx| {
+                v.handle_event(
+                    RdpEvent::Clipboard {
+                        revision: published,
+                        event: RdpClipboardEvent::Published,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(400));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| {
+                assert_eq!(
+                    matches!(
+                        v.clipboard.feedback,
+                        Some(clipboard::Feedback::WaitingForRead)
+                    ),
+                    change == "paste" && published == revision,
+                    "{change}"
+                );
+            });
+        }
     }
 }
 
@@ -1023,7 +1285,7 @@ fn held_menu_activation_cannot_move_to_a_different_desktop(app: &mut gpui::TestA
         view.update(cx, |view, cx| {
             view.toolbar_pinned = true;
             let first = view.desktop_session(cx.entity_id(), view.desktop_status(false, None));
-            view.set_desktop_sessions(vec![first, second], window, cx);
+            view.set_desktop_sessions(vec![first, second], |_| Vec::new(), window, cx);
         });
     });
     cx.run_until_parked();
@@ -1119,6 +1381,55 @@ fn clicking_the_performance_readout_opens_and_dismisses_its_own_information_page
         assert!(!view.view_state().toolbar_metrics);
         assert!(view.menu_page == Page::ConnectionInfo && view.menu_focus.is_focused(window));
         assert!(view.menu_trigger() == Some(Page::Actions));
+    });
+}
+
+#[gpui::test]
+fn fullscreen_restores_typing_after_using_local_controls(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    take_control(&view, cx);
+    for (enter, button) in [
+        (true, "rdp-enter-fullscreen"),
+        (false, "rdp-exit-fullscreen"),
+    ] {
+        if enter {
+            open_menu(&view, cx, Page::Actions);
+        } else {
+            press(cx, "ctrl-alt-home", false);
+            release(cx, "home");
+        }
+        assert!(!view.read_with(cx, |v, _| v.captures_keyboard()));
+        let position = cx.debug_bounds(button).unwrap().center();
+        cx.simulate_click(position, Modifiers::default());
+        cx.run_until_parked();
+        press(cx, "a", false);
+        cx.update(|window, cx| {
+            assert_eq!(window.is_fullscreen(), enter);
+            let view = view.read(cx);
+            assert!(view.focus.is_focused(window));
+            assert!(view.pressed_keys.contains(&0x1e), "A lost after {button}");
+        });
+        release(cx, "a");
+    }
+}
+
+#[gpui::test]
+fn fullscreen_respects_control_released_while_using_the_toolbar(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    cx.update(|window, cx| {
+        window.toggle_fullscreen();
+        view.update(cx, |_, cx| cx.notify());
+    });
+    take_control(&view, cx);
+    press(cx, "ctrl-alt-home", false);
+    release(cx, "home");
+    view.update_in(cx, |view, _, cx| view.release_control(cx));
+    let exit = cx.debug_bounds("rdp-exit-fullscreen").unwrap();
+    cx.simulate_click(exit.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(!window.is_fullscreen());
+        assert!(!view.read(cx).captures_keyboard());
     });
 }
 

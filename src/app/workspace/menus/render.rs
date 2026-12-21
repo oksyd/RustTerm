@@ -328,6 +328,7 @@ impl Workspace {
                                 d.when_some(
                                     match action {
                                         MenuAction::FilterType(Some(kind)) => Some(kind.icon()),
+                                        MenuAction::ReviewRdpFiles => Some(Icon::Copy),
                                         MenuAction::ShowTransfers(target) => {
                                             Some(target.source.icon())
                                         }

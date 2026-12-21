@@ -1,11 +1,21 @@
 use super::{Workspace, menus::Menu};
 use crate::app::{
+    file_transfer::format_bytes,
     pane::{Pane, SessionTool},
+    rdp_view::staging::{Cleanup, Staging},
     transfer::{Activity, Source},
     ui::{self, Icon},
 };
 use gpui::{AnyElement, App, Context, EntityId, Window, div, prelude::*, px, rgb};
-use rustterm::i18n::messages as i18n_key;
+use rustterm::i18n::{Message, messages as i18n_key, tr};
+
+fn staged_label(bytes: u64) -> String {
+    rustterm::trf!(i18n_key::RDP_STAGED_FILES, size = format_bytes(bytes))
+}
+
+pub(super) fn storage_label(cx: &App) -> Option<String> {
+    Staging::usage(cx).map(staged_label)
+}
 
 /// The same pane can have both an SFTP queue and a terminal transfer.
 /// A reconnect can also replace a view without replacing its pane id.
@@ -157,6 +167,65 @@ impl Workspace {
         });
     }
 
+    pub(super) fn review_rdp_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(review) = Staging::review(cx) else {
+            return;
+        };
+        let Some(permit) = self.host_state(window).prompts.acquire() else {
+            return;
+        };
+        let title = staged_label(review.total);
+        let answer = if review.can_clean() {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                &title,
+                Some(&rustterm::trf!(
+                    i18n_key::RDP_STAGED_CONFIRM,
+                    size = format_bytes(review.removable)
+                )),
+                &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::RDP_STAGED_CLEAN)],
+                cx,
+            )
+        } else {
+            window.prompt(
+                gpui::PromptLevel::Info,
+                &title,
+                Some(tr(i18n_key::RDP_STAGED_CURRENT)),
+                &[tr(i18n_key::COMMON_OK)],
+                cx,
+            )
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let confirmed = answer.await == Ok(1) && permit.is_valid() && review.can_clean();
+            drop(permit);
+            let Ok(Some(task)) = this.update_in(cx, |ws, window, cx| {
+                if ws.lock_screen.locked || ws.closing {
+                    return None;
+                }
+                ws.restore_focus(window, cx);
+                confirmed.then(|| review.clean(cx))
+            }) else {
+                return;
+            };
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                let source = super::NoticeSource::RdpStaging;
+                match result {
+                    Cleanup::Stale => return,
+                    Cleanup::Complete => ws.notices.resolve(source),
+                    Cleanup::OnClipboard => ws
+                        .notices
+                        .report(source, Message::new(i18n_key::RDP_STAGED_CURRENT)),
+                    Cleanup::Failed => ws
+                        .notices
+                        .report(source, Message::new(i18n_key::RDP_STAGED_FAILED)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_transfer_status(
         &self,
         width: f32,
@@ -164,15 +233,23 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let entries = self.collect_transfers(window.window_handle().window_id(), cx, false);
-        let first = entries.first()?;
+        let storage = Staging::usage(cx);
+        if entries.is_empty() && storage.is_none() {
+            return None;
+        }
         let failed = entries.iter().any(|entry| entry.failed > 0);
         let count: usize = entries.iter().map(|entry| entry.count).sum();
+        let staged = storage.map(staged_label);
         let tooltip = entries
             .iter()
             .map(|entry| entry.label.as_str())
+            .chain(staged.as_deref())
             .collect::<Vec<_>>()
             .join("\n");
-        let target = (count == 1).then_some(first.target);
+        let single = entries.first().filter(|_| count == 1);
+        let target = single
+            .filter(|_| storage.is_none())
+            .map(|entry| entry.target);
         let color = if failed {
             ui::colors().warning
         } else {
@@ -180,13 +257,24 @@ impl Workspace {
         };
         let icon = if failed {
             Icon::Warning
-        } else if let Some(target) = target {
-            target.source.icon()
+        } else if count == 0 {
+            Icon::Copy
+        } else if let Some(entry) = single {
+            entry.target.source.icon()
         } else {
             Icon::Folder
         };
         let menu = Menu::Transfers(window.window_handle().window_id());
-        let metric = if count == 1 && width >= 80. {
+        let metric = if count == 0 {
+            let size = format_bytes(storage?);
+            if width >= 120. {
+                format!("RDP · {size}")
+            } else {
+                size
+            }
+        } else if let Some(first) = single
+            && width >= 80.
+        {
             first
                 .metric
                 .clone()
@@ -214,14 +302,17 @@ impl Workspace {
                 .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
                 .child(self.menu_button_bounds(menu, cx))
                 .child(ui::icon(icon).size(px(12.)).text_color(rgb(color)))
-                .when(width >= 120. && target.is_some(), |button| {
-                    button.child(self.session_label(first.target.pane, ""))
+                .when_some(target.filter(|_| width >= 120.), |button, target| {
+                    button.child(self.session_label(target.pane, ""))
                 })
                 .child(div().min_w_0().truncate().child(metric))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(target) = target
-                        && this.menu_in(window) != Some(menu)
-                    {
+                    if this.menu_in(window) == Some(menu) {
+                        this.dismiss_menu(window, cx);
+                        cx.notify();
+                    } else if count == 0 {
+                        this.review_rdp_files(window, cx);
+                    } else if let Some(target) = target {
                         this.show_transfers(target, window, cx);
                     } else {
                         this.toggle_menu(menu, window, cx);

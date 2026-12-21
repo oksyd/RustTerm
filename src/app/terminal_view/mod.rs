@@ -8,6 +8,7 @@ mod colors;
 mod completion;
 mod context_menu;
 pub(super) use context_menu::Action as TerminalAction;
+mod feedback;
 mod folding;
 mod input;
 mod lifecycle;
@@ -18,6 +19,8 @@ mod render;
 mod search;
 mod shell;
 mod snapshot;
+#[cfg(test)]
+mod test_support;
 mod transfer;
 pub use render::TerminalHeader;
 #[cfg(test)]
@@ -69,7 +72,7 @@ pub struct TerminalView {
     selection_drag: Option<input::SelectionDrag>,
     selection_pointer: Option<Point<Pixels>>,
     search_input: Entity<TextInput>,
-    search_seed_task: Option<Task<()>>,
+    search_seed: search::Seed,
     search_origin: Option<search::Origin>,
     search_case: bool,
     search_scope: search::Scope,
@@ -83,6 +86,7 @@ pub struct TerminalView {
     focus: FocusHandle,
     menu_focus: FocusHandle,
     menu_open: bool,
+    menu_pressed: Option<(chrome::MenuKey, u64)>,
     context_menu_position: Option<Point<Pixels>>,
     context_block: Option<(rustterm::config::Uuid, u64)>,
     selected_pane_action: chrome::PaneMenuAction,
@@ -105,7 +109,6 @@ pub struct TerminalView {
     font: Font,
     metrics_font_size: Option<f32>,
     font_size: f32,
-    initial_font_size: f32,
     cell_width: Pixels,
     line_height: Pixels,
     bounds: Option<Bounds<Pixels>>,
@@ -115,8 +118,7 @@ pub struct TerminalView {
     resize_receipt: Option<ResizeReceipt>,
     requested_revision: u64,
     state: String,
-    error: Option<rustterm::i18n::Message>,
-    dismissed_feedback: Option<String>,
+    notices: feedback::Notices,
     visible: bool,
     surface_visible: bool,
     preedit: String,
@@ -124,6 +126,7 @@ pub struct TerminalView {
     hovered_link: Option<rustterm::terminal::TerminalLink>,
     link_press: Option<links::LinkPress>,
     paste_preview: Option<paste_preview::PastePreview>,
+    pending_paste: Option<Task<()>>,
     copy_task: Option<Task<()>>,
     primary_copy_task: Option<Task<()>>,
     mouse_button: Option<u8>,

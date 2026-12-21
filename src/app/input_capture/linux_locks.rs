@@ -4,6 +4,7 @@ use gpui::Window;
 use rustrdp::KeyboardLocks;
 use std::{
     cell::RefCell,
+    collections::HashMap,
     rc::{Rc, Weak},
 };
 use tokio::sync::watch;
@@ -32,6 +33,13 @@ pub(super) fn from_indicators(
 #[derive(Clone, Default)]
 pub(crate) struct Source(Rc<RefCell<Shared>>);
 
+// Password inputs move between windows and don't own the workspace. Borrow the
+// same seat as the desktop so a late release can't undo the next owner's mode.
+#[derive(Default)]
+struct WindowSources(HashMap<gpui::WindowId, Weak<RefCell<Shared>>>);
+
+impl gpui::Global for WindowSources {}
+
 #[derive(Default)]
 struct Shared {
     backend: Option<Backend>,
@@ -49,6 +57,7 @@ pub(super) enum KeyboardMode {
     Inactive,
     Observe,
     Remote,
+    Password,
 }
 
 impl Backend {
@@ -69,14 +78,38 @@ impl Backend {
     fn set_mode(&mut self, mode: KeyboardMode) {
         match self {
             Self::Wayland(source) => source.set_keyboard_mode(mode),
-            Self::X11(source) if mode == KeyboardMode::Inactive => *source = None,
+            Self::X11(source) if !mode.observes_keys() => *source = None,
             Self::X11(source) if source.is_none() => *source = x11::Observer::new(),
             _ => {}
         }
     }
 }
 
+impl KeyboardMode {
+    pub(super) fn observes_keys(self) -> bool {
+        matches!(self, Self::Observe | Self::Remote)
+    }
+}
+
 impl Source {
+    pub(crate) fn register(&self, id: gpui::WindowId, cx: &mut gpui::App) {
+        let sources = &mut cx.default_global::<WindowSources>().0;
+        sources.retain(|_, source| source.strong_count() != 0);
+        sources.insert(id, Rc::downgrade(&self.0));
+    }
+
+    pub(crate) fn password(window: &Window, cx: &gpui::App) -> Option<Lease> {
+        if cx.compositor_name() != "Wayland" || !wayland::supports_shared_text_input() {
+            return None;
+        }
+        let source = cx
+            .try_global::<WindowSources>()?
+            .0
+            .get(&window.window_handle().window_id())?
+            .upgrade()?;
+        Some(Self(source).lease(KeyboardMode::Password, || Backend::for_window(window)))
+    }
+
     pub(crate) fn observe(&self, window: &Window) -> Lease {
         self.lease(KeyboardMode::Observe, || Backend::for_window(window))
     }
@@ -108,6 +141,16 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    pub(crate) fn waiting_for_password_focus(&self) -> bool {
+        let mut shared = self.source.0.borrow_mut();
+        if self.owns(&shared)
+            && let Some(Backend::Wayland(source)) = &mut shared.backend
+        {
+            return source.waiting_for_password_focus();
+        }
+        false
+    }
+
     fn owns(&self, shared: &Shared) -> bool {
         shared.owner.ptr_eq(&Rc::downgrade(&self.token))
     }

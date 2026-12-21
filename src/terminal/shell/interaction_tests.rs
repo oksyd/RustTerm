@@ -7,7 +7,7 @@ fn integrated_search() -> Terminal {
     terminal.feed(b"\x1b]133;P;RustTermInput=history-search\x07");
     assert!(!terminal.can_insert_command());
     assert!(terminal.command_draft(1).is_empty());
-    assert!(terminal.snapshot().shell.command_insert_blocked);
+    assert!(terminal.snapshot().shell.command_insert_blocked.is_some());
     terminal
 }
 

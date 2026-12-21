@@ -121,6 +121,7 @@ settings-shortcut-customizable = Customizable
 settings-shortcut-workspace = Workspace
 settings-shortcut-previous-tab = Previous tab
 settings-shortcut-edit-profile = Edit selected connection or group
+settings-shortcut-reconnect = Reconnect a disconnected terminal or RDP session
 settings-shortcut-release = Release remote control
 settings-shortcut-focus-bar = Focus connection bar in full screen
 settings-shortcut-record = Press a shortcut…

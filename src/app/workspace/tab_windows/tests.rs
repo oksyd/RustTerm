@@ -1925,6 +1925,51 @@ fn a_pending_file_result_follows_the_session_when_its_window_is_closed(
 }
 
 #[gpui::test]
+fn holding_a_pane_shortcut_cannot_repeat_zoom_split_or_new_tab(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, 1);
+    cx.simulate_resize(size(px(1760.), px(980.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.split(Axis::Horizontal, window, cx);
+    });
+    cx.run_until_parked();
+    let press = |cx: &mut gpui::VisualTestContext, key: &str, is_held: bool| {
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held,
+        });
+        cx.run_until_parked();
+    };
+    let layout = |cx: &mut gpui::VisualTestContext| {
+        owner.read_with(cx, |ws, _| {
+            (ws.primary.tabs.len(), ws.primary.visible_ids().count())
+        })
+    };
+    assert_eq!(layout(cx), (1, 2));
+    press(cx, "ctrl-shift-enter", false);
+    assert_eq!(layout(cx), (1, 1));
+    press(cx, "ctrl-shift-enter", true);
+    assert_eq!(layout(cx), (1, 1));
+    cx.simulate_keystrokes("ctrl-shift-enter");
+    cx.run_until_parked();
+    assert_eq!(layout(cx), (1, 2));
+    for key in [
+        "ctrl-shift-d",
+        "ctrl-shift-e",
+        "ctrl-shift-w",
+        "ctrl-shift-t",
+    ] {
+        press(cx, key, true);
+        assert_eq!(layout(cx), (1, 2), "{key}");
+        assert!(!cx.cx.has_pending_prompt(), "{key}");
+    }
+    press(cx, "ctrl-shift-t", false);
+    assert_eq!(layout(cx), (2, 1));
+    press(cx, "ctrl-shift-t", true);
+    assert_eq!(layout(cx), (2, 1));
+}
+
+#[gpui::test]
 fn split_zoom_follows_its_tab_until_the_focused_pane_closes(app: &mut gpui::TestAppContext) {
     let (_dir, owner, cx) = workspace(app, 4);
     cx.simulate_resize(size(px(1580.), px(900.)));

@@ -341,7 +341,7 @@ impl ResizeReceipt {
 enum ActorCommand {
     User(Command),
     CopySelection {
-        search_query: bool,
+        read: fn(&Terminal) -> Option<String>,
         reply: oneshot::Sender<Option<String>>,
     },
     CopyCommandBlock {
@@ -790,18 +790,25 @@ impl Session {
     pub fn copy_selection(
         &self,
     ) -> std::result::Result<oneshot::Receiver<Option<String>>, SendError> {
-        self.selection_text(false)
+        self.selection_text(Terminal::selected_text)
+    }
+
+    /// Automatic whole-history selection must not allocate a second copy of the scrollback.
+    pub fn selection_for_paste(
+        &self,
+    ) -> std::result::Result<oneshot::Receiver<Option<String>>, SendError> {
+        self.selection_text(|terminal| terminal.selected_text_bounded(MAX_INPUT_BYTES))
     }
 
     pub fn selection_search_query(
         &self,
     ) -> std::result::Result<oneshot::Receiver<Option<String>>, SendError> {
-        self.selection_text(true)
+        self.selection_text(Terminal::selection_search_query)
     }
 
     fn selection_text(
         &self,
-        search_query: bool,
+        read: fn(&Terminal) -> Option<String>,
     ) -> std::result::Result<oneshot::Receiver<Option<String>>, SendError> {
         if self.shared.actor_stop.is_cancelled() {
             return Err(SendError::Closed);
@@ -809,7 +816,7 @@ impl Session {
         let (sender, receiver) = oneshot::channel();
         self.commands
             .try_send(ActorCommand::CopySelection {
-                search_query,
+                read,
                 reply: sender,
             })
             .map_err(map_send_error)?;

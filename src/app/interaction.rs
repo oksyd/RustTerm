@@ -74,6 +74,21 @@ impl Drop for PromptPermit {
 mod tests {
     use super::*;
 
+    #[test]
+    fn x11_shortcuts_need_a_release_before_the_next_press() {
+        let first = ShortcutKeys::default();
+        let other = ShortcutKeys::default();
+        assert!(first.press_x11("V"));
+        assert!(!first.press_x11("v"));
+        assert!(other.press_x11("v"));
+        assert!(first.press_x11("enter"));
+        first.release("v");
+        assert!(!first.press_x11("enter"));
+        assert!(first.press_x11("v"));
+        first.clear();
+        assert!(first.press_x11("enter"));
+    }
+
     #[gpui::test]
     fn detached_window_detects_its_own_renderer(app: &mut gpui::TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
@@ -205,9 +220,52 @@ mod tests {
     }
 }
 
+/// A one-shot shortcut stays pressed across changes of the active pane.
+#[derive(Default)]
+pub(super) struct ShortcutKeys(std::cell::RefCell<Vec<String>>);
+
+impl ShortcutKeys {
+    pub fn press(&self, event: &gpui::KeyDownEvent, cx: &gpui::App) -> bool {
+        // GPUI's X11 backend coalesces auto-repeat releases but reports every
+        // key down as a new press. Other backends supply the repeat flag.
+        !event.is_held && (cx.compositor_name() != "X11" || self.press_x11(&event.keystroke.key))
+    }
+
+    pub fn consume(
+        &self,
+        event: &gpui::KeyDownEvent,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        window.prevent_default();
+        cx.stop_propagation();
+        self.press(event, cx)
+    }
+
+    fn press_x11(&self, key: &str) -> bool {
+        let mut keys = self.0.borrow_mut();
+        if keys.iter().any(|held| held.eq_ignore_ascii_case(key)) {
+            return false;
+        }
+        keys.push(key.to_owned());
+        true
+    }
+
+    pub fn release(&self, key: &str) {
+        self.0
+            .borrow_mut()
+            .retain(|held| !held.eq_ignore_ascii_case(key));
+    }
+
+    pub fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
 #[derive(Clone)]
 pub struct WindowState {
     pub handle: gpui::AnyWindowHandle,
+    pub(super) shortcuts: std::rc::Rc<ShortcutKeys>,
     pub prompts: PromptGate,
     #[cfg(target_os = "linux")]
     pub keyboard_source: super::input_capture::linux_locks::Source,
@@ -224,6 +282,7 @@ impl WindowState {
     pub fn for_window(&self, window: &mut gpui::Window) -> Self {
         Self {
             handle: window.window_handle(),
+            shortcuts: Default::default(),
             prompts: self.prompts.for_window(),
             #[cfg(target_os = "linux")]
             keyboard_source: Default::default(),
@@ -235,6 +294,7 @@ impl WindowState {
     pub fn new(window: &gpui::Window, paths: &rustterm::config::AppPaths) -> Self {
         Self {
             handle: window.window_handle(),
+            shortcuts: Default::default(),
             prompts: PromptGate::default(),
             #[cfg(target_os = "linux")]
             keyboard_source: Default::default(),
@@ -271,6 +331,9 @@ impl WindowState {
     }
 
     pub fn set_locked(&self, locked: bool) {
+        if locked {
+            self.shortcuts.clear();
+        }
         self.prompts.set_locked(locked);
     }
 

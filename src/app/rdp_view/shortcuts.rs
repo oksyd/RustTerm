@@ -1,5 +1,5 @@
 use super::{i18n_key as key, tr, ui};
-use gpui::{Div, ScrollHandle, div, prelude::*, px, rgb};
+use gpui::{Div, div, prelude::*, px, rgb};
 
 pub(in crate::app) const DESKTOP_SHORTCUTS: &[(&str, &str)] = &[
     (key::SETTINGS_SHORTCUT_RELEASE, "Ctrl+Alt"),
@@ -69,20 +69,4 @@ pub(super) fn reference() -> Div {
                         )
                 }))
         }))
-}
-
-pub(super) fn scroll(handle: &ScrollHandle, key: &str) -> bool {
-    let mut offset = handle.offset();
-    let page = handle.bounds().size.height;
-    offset.y = match key {
-        "up" => offset.y + px(24.),
-        "down" => offset.y - px(24.),
-        "pageup" => offset.y + page,
-        "pagedown" => offset.y - page,
-        "home" => px(0.),
-        "end" => -handle.max_offset().height,
-        _ => return false,
-    };
-    handle.set_offset(offset);
-    true
 }

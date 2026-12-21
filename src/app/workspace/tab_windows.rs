@@ -48,6 +48,8 @@ impl SessionWindow {
         panels: rustterm::config::WindowPanels,
         cx: &mut Context<Workspace>,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        state.keyboard_source.register(state.handle.window_id(), cx);
         Self {
             ui: window_ui::WindowUi::new(state.handle, panels, cx),
             dock: utilities::SessionDock::new(cx),
@@ -721,14 +723,22 @@ impl Workspace {
         }
         let order = self.config.settings.tab_switch_order;
         self.remember_closed_tabs(host_id, ids, cx);
-        self.host_mut(window).remove_panes(ids, order);
+        let Some((host, profiles)) = self.host_and_profiles(host_id) else {
+            return;
+        };
+        // A background close can change the selected tab's index without changing
+        // its pane. Only a replacement pane should take focus from the current input.
+        let previous = host.focused();
+        host.remove_panes(ids, order);
+        let changed = host.focused() != previous;
+        host.regroup(profiles, changed);
+        let empty = host.tabs.is_empty();
         self.delete_pane_resources(ids, cx);
-        let host = self.host(window);
-        if host.tabs.is_empty() && window.window_handle() != self.primary.state.handle {
+        if empty && window.window_handle() != self.primary.state.handle {
             self.remove_empty_host(host_id, window, cx);
             self.sync_visibility(cx);
         } else {
-            self.set_active(host.active, window, cx);
+            self.sync_tab_selection(changed, window, cx);
         }
         self.mark_workspace_dirty(cx);
         cx.notify();

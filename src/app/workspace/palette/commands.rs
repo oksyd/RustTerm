@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{Div, PromptLevel};
+use std::collections::HashMap;
 
 // A saved command can be edited from multiple windows or replaced by a sync.
 #[derive(Clone, PartialEq, Eq)]
@@ -21,18 +22,60 @@ impl Draft {
     }
 }
 
-// Keep copies distinguishable in both the paste and edit menus. Respect a
-// new name entered by the user, and the config's UTF-8 byte limit.
-fn copy_name(base: String, commands: &[QuickCommand]) -> String {
-    let mut name = base.clone();
-    let mut number = 2;
-    while commands.iter().any(|command| command.name == name) {
-        let suffix = format!(" ({number})");
-        let end = base.floor_char_boundary(256 - suffix.len());
-        name = format!("{}{suffix}", base[..end].trim_end());
-        number += 1;
+// Existing or synced profiles can contain duplicates. Use the same comparison
+// as palette search and keep display numbering out of the saved name.
+pub(super) struct CommandNames(HashMap<String, Vec<Uuid>>);
+
+impl CommandNames {
+    pub(super) fn new(commands: &[QuickCommand]) -> Self {
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for command in commands {
+            groups
+                .entry(Self::key(&command.name))
+                .or_default()
+                .push(command.id);
+        }
+        Self(groups)
     }
-    name
+
+    fn key(name: &str) -> String {
+        name.trim().to_lowercase()
+    }
+
+    fn conflicts(&self, name: &str, draft: &Draft) -> bool {
+        let Some(group) = self.0.get(&Self::key(name)) else {
+            return false;
+        };
+        match draft {
+            Draft::New(_) => true,
+            Draft::Saved(original) => {
+                name != original.name.trim() && group.as_slice() != [original.id]
+            }
+        }
+    }
+
+    pub(super) fn label(&self, command: &QuickCommand) -> String {
+        let name = command.name.trim();
+        if let Some(group) = self.0.get(&Self::key(name))
+            && group.len() > 1
+            && let Some(index) = group.iter().position(|id| *id == command.id)
+        {
+            return format!("[{}/{}] {name}", index + 1, group.len());
+        }
+        name.to_owned()
+    }
+
+    fn copy_name(&self, base: String) -> String {
+        let mut name = base.clone();
+        let mut number = 2;
+        while self.0.contains_key(&Self::key(&name)) {
+            let suffix = format!(" ({number})");
+            let end = base.floor_char_boundary(256 - suffix.len());
+            name = format!("{}{suffix}", base[..end].trim_end());
+            number += 1;
+        }
+        name
+    }
 }
 
 impl Palette {
@@ -114,7 +157,7 @@ impl Workspace {
                 (
                     rustterm::trf!(
                         i18n_key::WORKSPACE_DELETE_COMMAND,
-                        name = original.name.clone()
+                        name = CommandNames::new(&self.config.quick_commands).label(original)
                     ),
                     [tr(i18n_key::COMMON_CANCEL), tr(i18n_key::COMMON_DELETE)],
                 )
@@ -196,6 +239,14 @@ impl Workspace {
             });
             return;
         }
+        let names = CommandNames::new(&self.config.quick_commands);
+        if !copy && names.conflicts(&name, draft) {
+            panel.name.update(cx, |input, cx| {
+                input.set_validation_error(i18n_key::WORKSPACE_COMMAND_NAME_IN_USE.into(), cx);
+                input.focus(window);
+            });
+            return;
+        }
         let mut candidate = self.config.clone();
         if let Draft::Saved(original) = draft
             && !copy
@@ -219,11 +270,7 @@ impl Workspace {
                 });
                 return;
             }
-            let name = if copy {
-                copy_name(name, &candidate.quick_commands)
-            } else {
-                name
-            };
+            let name = if copy { names.copy_name(name) } else { name };
             candidate.quick_commands.push(QuickCommand {
                 id: Uuid::new_v4(),
                 name,

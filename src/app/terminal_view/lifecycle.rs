@@ -122,11 +122,11 @@ impl TerminalView {
         let search_subscription = cx.subscribe(&search_input, |this, _input, event, cx| {
             match event {
                 InputEvent::Changed if this.search_origin.is_some() => {
-                    this.search_seed_task.take();
+                    this.search_seed = super::search::Seed::Idle;
                     this.sync_search(cx);
                 }
                 InputEvent::Submit => this.next_match(false, cx),
-                InputEvent::Rejected(message) => this.error = Some((*message).into()),
+                InputEvent::Rejected(message) => this.notices.report((*message).into()),
                 InputEvent::Changed => {}
             }
             cx.notify();
@@ -169,7 +169,7 @@ impl TerminalView {
             selection_drag: None,
             selection_pointer: None,
             search_input,
-            search_seed_task: None,
+            search_seed: super::search::Seed::Idle,
             search_origin: None,
             search_case: false,
             search_scope: Default::default(),
@@ -183,6 +183,7 @@ impl TerminalView {
             focus,
             menu_focus,
             menu_open: false,
+            menu_pressed: None,
             context_menu_position: None,
             context_block: None,
             layout_actions: Default::default(),
@@ -207,7 +208,6 @@ impl TerminalView {
             font,
             metrics_font_size: None,
             font_size,
-            initial_font_size: font_size,
             cell_width,
             line_height,
             bounds: None,
@@ -217,8 +217,7 @@ impl TerminalView {
             resize_receipt: None,
             requested_revision: 0,
             state: i18n_key::COMMON_CONNECTING.into(),
-            error,
-            dismissed_feedback: None,
+            notices: super::feedback::Notices::new(error),
             visible: true,
             surface_visible: true,
             preedit: String::new(),
@@ -226,6 +225,7 @@ impl TerminalView {
             hovered_link: None,
             link_press: None,
             paste_preview: None,
+            pending_paste: None,
             copy_task: None,
             primary_copy_task: None,
             mouse_button: None,
@@ -265,6 +265,7 @@ impl TerminalView {
             this.poll_wake.notify_one();
             let active = window.is_window_active();
             if !active {
+                this.primary_copy_task.take();
                 this.release_input();
             }
             if this.visible && this.focus.is_focused(window) {
@@ -274,8 +275,7 @@ impl TerminalView {
         });
         let menu_blur = cx.on_blur(menu_focus, window, |this: &mut Self, _, cx| {
             if this.menu_open {
-                this.menu_open = false;
-                this.context_menu_position = None;
+                this.dismiss_menu();
                 cx.notify();
             }
         });
@@ -338,10 +338,10 @@ impl TerminalView {
     }
 
     pub(in crate::app) fn leave_window(&mut self) {
+        self.primary_copy_task.take();
         self.release_input();
         self.report_focus(false);
-        self.menu_open = false;
-        self.context_menu_position = None;
+        self.dismiss_menu();
     }
 
     pub(in crate::app) fn rehost(
@@ -434,13 +434,13 @@ impl TerminalView {
                 state => state_label(state),
             })
             .unwrap_or_else(|| {
-                if self.is_ssh() && self.error.is_some() {
+                if self.is_ssh() && self.notices.error().is_some() {
                     tr(i18n_key::COMMON_CONNECTION_FAILED).to_owned()
                 } else {
                     tr(&self.state).to_owned()
                 }
             });
-        if self.error.is_some() && !(self.is_ssh() && self.runs.is_empty()) {
+        if self.notices.error().is_some() && !(self.is_ssh() && self.runs.is_empty()) {
             label.push_str(tr(i18n_key::TERMINAL_STATUS_ATTENTION_NEEDED));
         }
         if self.show_final_alternate {
@@ -451,7 +451,7 @@ impl TerminalView {
             .is_some_and(Session::is_read_only)
         {
             label.push_str(tr(i18n_key::TERMINAL_STATUS_READ_ONLY_HISTORY));
-        } else if self.error.is_none()
+        } else if self.notices.error().is_none()
             && self
                 .runs
                 .get(self.viewed_run)
@@ -479,7 +479,7 @@ impl TerminalView {
         let run = self.runs.get(self.viewed_run);
         visible_shell_interaction(
             run.map(Session::state),
-            self.error.is_some()
+            self.notices.error().is_some()
                 || self.show_final_alternate
                 || run.is_some_and(Session::is_read_only),
             self.snapshot.as_deref(),
@@ -487,7 +487,7 @@ impl TerminalView {
     }
 
     pub fn status_color(&self) -> u32 {
-        if self.error.is_some()
+        if self.notices.error().is_some()
             || self
                 .status_session()
                 .is_some_and(|run| matches!(run.state(), SessionState::Failed { .. }))
@@ -661,7 +661,7 @@ impl TerminalView {
             self.resize = ResizeScheduler::new((0, 0));
             self.resize_receipt = None;
             self.watch_snapshot(cx);
-            self.error = Some(
+            self.notices.report(
                 i18n_key::TERMINAL_HISTORY_FROM_AN_EARLIER_CONNECTION_WAS_EVICTED_BY_THE_HISTORY
                     .into(),
             );
@@ -734,7 +734,7 @@ impl TerminalView {
         }
         self.release_input();
         if !visible {
-            self.search_seed_task.take();
+            self.search_seed = super::search::Seed::Idle;
             self.row_cache.clear();
             self.gutter_cache = Default::default();
             self.paste_preview = None;
@@ -743,8 +743,7 @@ impl TerminalView {
         self.visible = visible;
         self.poll_wake.notify_one();
         if !visible {
-            self.menu_open = false;
-            self.context_menu_position = None;
+            self.dismiss_menu();
         }
         self.surface_visible =
             visible && self.window_state.visibility.is_visible() && !self.window_state.is_locked();
@@ -771,12 +770,16 @@ impl TerminalView {
     }
 
     pub fn apply_settings(&mut self, settings: &Settings, cx: &mut Context<Self>) {
+        if self.settings.font_family != settings.font_family {
+            self.font = terminal_font(&settings.font_family);
+            self.metrics_font_size = None;
+        }
+        // Zoom belongs to this pane until the configured default size changes.
+        if self.settings.font_size != settings.font_size {
+            self.font_size = settings.font_size;
+        }
         self.settings = settings.clone();
         self.search_input.update(cx, |_, cx| cx.notify());
-        self.font = terminal_font(&settings.font_family);
-        self.metrics_font_size = None;
-        self.font_size = settings.font_size;
-        self.initial_font_size = settings.font_size;
         for run in &self.runs {
             apply_view_settings(run, settings);
         }
@@ -819,7 +822,7 @@ impl TerminalView {
         self.observed_view_revision = 0;
         self.resize = ResizeScheduler::new((0, 0));
         self.resize_receipt = None;
-        self.error = None;
+        self.notices.clear_error();
         self.resume_search(cx);
         self.trust_prompt = None;
         self.apply_history_budget();
@@ -863,7 +866,7 @@ impl TerminalView {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.frame_motion.discard();
-        self.search_seed_task.take();
+        self.search_seed = super::search::Seed::Idle;
         self.paste_preview = None;
         self.link_press = None;
         self.copy_task.take();
@@ -995,13 +998,13 @@ impl TerminalView {
             self.choose_run(self.runs.len() - 1, window, cx);
         }
         if self.window_state.is_locked() {
-            self.search_seed_task.take();
+            self.search_seed = super::search::Seed::Idle;
             self.paste_preview = None;
             self.link_press = None;
+            self.hovered_link = None;
             self.copy_task.take();
             self.primary_copy_task.take();
-            self.menu_open = false;
-            self.context_menu_position = None;
+            self.dismiss_menu();
             self.selection_drag = None;
             self.selection_pointer = None;
         } else if self.menu_open && !window.is_window_active() {
@@ -1181,56 +1184,65 @@ impl TerminalView {
             self.paste_preview = None;
             return false;
         }
-        if self.show_final_alternate
-            && matches!(
-                command,
-                Command::Input(_)
-                    | Command::Key { .. }
-                    | Command::Paste(_)
-                    | Command::AlternateScroll(_)
-                    | Command::InsertCommandDraft { .. }
-                    | Command::Mouse { .. }
-                    | Command::BeginSelection { .. }
-                    | Command::BeginSelectionAt { .. }
-                    | Command::UpdateSelectionAt(..)
-                    | Command::SelectAll
-                    | Command::UpdateSelection { .. }
-                    | Command::Search { .. }
-                    | Command::SearchScoped { .. }
-                    | Command::RevealCommandBlock { .. }
-                    | Command::NextMatch { .. }
-                    | Command::Scroll(_)
-                    | Command::ScrollFractional(_)
-                    | Command::ScrollTo(_)
-                    | Command::ScrollToBottom
-                    | Command::NavigateCommand { .. }
-                    | Command::SelectCommandOutput { .. }
-                    | Command::RevealCommand { .. }
-                    | Command::ToggleCommandFold { .. }
-                    | Command::SelectCommandBlock { .. }
-            )
-        {
-            return false;
-        }
-        if self.viewed_run + 1 < self.runs.len()
-            && matches!(
-                command,
-                Command::Input(_)
-                    | Command::Key { .. }
-                    | Command::Paste(_)
-                    | Command::AlternateScroll(_)
-                    | Command::InsertCommandDraft { .. }
-                    | Command::Mouse { .. }
-            )
+        let remote_input = matches!(
+            command,
+            Command::Input(_)
+                | Command::Key { .. }
+                | Command::Paste(_)
+                | Command::AlternateScroll(_)
+                | Command::InsertCommandDraft { .. }
+                | Command::Mouse { .. }
+        );
+        let selecting = matches!(
+            command,
+            Command::BeginSelection { .. }
+                | Command::BeginSelectionAt { .. }
+                | Command::UpdateSelectionAt(..)
+                | Command::UpdateSelection { .. }
+                | Command::SelectAll
+                | Command::SelectCommandOutput { .. }
+                | Command::SelectCommandBlock { .. }
+        );
+        if remote_input {
+            if self.show_final_alternate || self.viewed_run + 1 < self.runs.len() {
+                return false;
+            }
+            if !matches!(command, Command::Mouse { motion: true, .. }) {
+                self.pending_paste.take();
+            }
+        } else if self.show_final_alternate
+            && (selecting
+                || matches!(
+                    command,
+                    Command::Search { .. }
+                        | Command::SearchScoped { .. }
+                        | Command::RevealCommandBlock { .. }
+                        | Command::NextMatch { .. }
+                        | Command::Scroll(_)
+                        | Command::ScrollFractional(_)
+                        | Command::ScrollTo(_)
+                        | Command::ScrollToBottom
+                        | Command::NavigateCommand { .. }
+                        | Command::RevealCommand { .. }
+                        | Command::ToggleCommandFold { .. }
+                ))
         {
             return false;
         }
         if let Some(session) = self.runs.get(self.viewed_run) {
+            let clearing = matches!(command, Command::ClearSelection);
             let result = match command {
                 Command::Paste(text) if confirmed => session.paste_confirmed(text),
                 command => session.send(command),
             };
             let accepted = result.is_ok();
+            if accepted && self.search_origin.is_some() {
+                if selecting {
+                    self.search_seed = super::search::Seed::Pending;
+                } else if clearing {
+                    self.search_seed = super::search::Seed::Idle;
+                }
+            }
             if let Err(error) = result {
                 let message = rustterm::i18n::Message::with_arg(
                     i18n_key::TERMINAL_INPUT_WAS_NOT_ACCEPTED_ERROR,
@@ -1240,11 +1252,11 @@ impl TerminalView {
                 if confirmed && let Some(preview) = &mut self.paste_preview {
                     preview.send_error = Some(message);
                 } else {
-                    self.error = Some(message);
+                    self.notices.report(message);
                     cx.emit(PaneEvent::Activity);
                 }
                 cx.notify();
-            } else if self.error.take().is_some() {
+            } else if self.notices.clear_error() {
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             }
@@ -1339,6 +1351,116 @@ pub(super) fn state_label(state: SessionState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn link_hover_tracks_ctrl_under_a_stationary_pointer(app: &mut gpui::TestAppContext) {
+        use super::super::PADDING;
+        use gpui::{Modifiers, point, px};
+        use rustterm::config::AppPaths;
+        use rustterm::terminal::TerminalLink;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let url = "https://example.org";
+        let (_server, _, [session]) =
+            crate::app::test_ssh::with_output(dir.path(), &format!("{url}\r\n"));
+        let (pane, cx) = app.add_window_view(|window, cx| {
+            TerminalView::new(
+                1,
+                "Build".into(),
+                Ok(session),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            pane.read(cx).focus.focus(window);
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let pointer = loop {
+            cx.run_until_parked();
+            if let Some(hit) = pane.update_in(cx, |view, window, cx| {
+                view.poll(window, cx);
+                let area = view.bounds?;
+                let hit = point(
+                    area.left() + px(PADDING) + view.gutter_width() + view.cell_width * 4.5,
+                    area.top() + px(PADDING) + view.line_height * 0.5,
+                );
+                view.link_at_position(hit, cx).map(|_| hit)
+            }) {
+                break hit;
+            }
+            assert!(Instant::now() < deadline, "URL did not reach the terminal");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        cx.simulate_mouse_move(pointer, None, Modifiers::default());
+        for modifiers in [Modifiers::control(), Modifiers::default()] {
+            cx.simulate_modifiers_change(modifiers);
+            cx.run_until_parked();
+            pane.read_with(cx, |v, _| {
+                let expected = modifiers.control.then(|| TerminalLink::Url(url.into()));
+                assert_eq!(v.hovered_link, expected);
+            });
+        }
+        cx.simulate_modifiers_change(Modifiers::control());
+        pane.update(cx, |view, cx| {
+            assert!(view.hovered_link.is_some());
+            view.set_visible(false, cx);
+            assert!(view.hovered_link.is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn pane_zoom_survives_other_settings_and_resets_to_the_new_default(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let (_server, _, [session]) = crate::app::test_ssh::with_output::<1>(dir.path(), "Ready");
+        let mut settings = Settings::default();
+        let (pane, cx) = app.add_window_view(|window, cx| {
+            TerminalView::new(
+                1,
+                "Build".into(),
+                Ok(session),
+                &settings,
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        pane.update_in(cx, |view, window, _| {
+            window.activate_window();
+            view.focus.focus(window);
+        });
+        cx.run_until_parked();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(120.)),
+            modifiers: gpui::Modifiers::control(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+            ..Default::default()
+        });
+        pane.update_in(cx, |view, _, cx| {
+            let enlarged = settings.font_size + 1.;
+            assert_eq!(view.font_size, enlarged);
+            settings.line_numbers = !settings.line_numbers;
+            view.apply_settings(&settings, cx);
+            assert_eq!(view.font_size, enlarged, "line numbers reset the zoom");
+            settings.font_size += 3.;
+            view.apply_settings(&settings, cx);
+            assert_eq!(view.font_size, settings.font_size);
+        });
+        cx.simulate_keystrokes("ctrl-=");
+        pane.read_with(cx, |view, _| {
+            assert_eq!(view.font_size, settings.font_size + 1.)
+        });
+        cx.simulate_keystrokes("ctrl-0");
+        pane.read_with(cx, |view, _| assert_eq!(view.font_size, settings.font_size));
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -1513,6 +1635,85 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         pane.update_in(cx, |view, _, cx| view.close(cx));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn search_shortcuts_follow_focus_between_the_bar_and_ssh(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let output = format!("match\r\nmatch\r\nmatch\r\n{}", "line\r\n".repeat(80));
+        let (_server, config, [session]) = crate::app::test_ssh::with_output(dir.path(), &output);
+        let (pane, cx) = app.add_window_view(|window, cx| {
+            let mut view = TerminalView::new(
+                0,
+                "Build".into(),
+                Ok(session),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            );
+            view.set_profile(&rustterm::config::Profile::ssh("Build", config), cx);
+            view
+        });
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("match");
+        let wait = |cx: &mut gpui::VisualTestContext, current: Option<usize>, live: bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                cx.run_until_parked();
+                let snapshot = pane.update_in(cx, |view, window, cx| {
+                    view.poll(window, cx);
+                    assert!(
+                        view.search_origin.is_some(),
+                        "search closed while typing in SSH"
+                    );
+                    view.snapshot.clone().unwrap()
+                });
+                if snapshot.search.complete
+                    && snapshot.search.matches == 3
+                    && snapshot.search.current == current
+                    && (snapshot.display_offset == 0) == live
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{:?} offset={}",
+                    snapshot.search,
+                    snapshot.display_offset
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(cx, None, true);
+        for (find, current, key) in [
+            ("f3", 0, "escape"),
+            ("shift-f3", 2, "f3"),
+            ("f3", 0, "shift-f3"),
+        ] {
+            cx.simulate_keystrokes(find);
+            wait(cx, Some(current), false);
+            let canvas = pane.read_with(cx, |view, _| view.bounds.unwrap());
+            cx.simulate_click(canvas.center(), Default::default());
+            cx.simulate_keystrokes(key);
+            // Input returns to the live prompt without navigating the search results.
+            wait(cx, Some(current), true);
+            let input = cx.debug_bounds("terminal-search-input").unwrap();
+            cx.simulate_click(input.center(), Default::default());
+        }
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        pane.update_in(cx, |view, window, cx| {
+            assert!(view.search_origin.is_none());
+            assert!(view.focus.is_focused(window));
+            view.close(cx);
+        });
     }
 
     #[cfg(target_os = "linux")]

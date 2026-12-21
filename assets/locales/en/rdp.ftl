@@ -634,6 +634,11 @@ rdp-enable-input = Enable microphone redirection in the connection settings.
 rdp-relative-unavailable = Relative mouse input is unavailable in this session.
 rdp-display-unavailable = Display reconfiguration is unavailable in this session.
 rdp-no-files-in-progress = No file transfer is in progress.
+rdp-staged-files = RDP clipboard files · { $size }
+rdp-staged-clean = Clear old copies
+rdp-staged-confirm = Clear up to { $size } of old copies? First make sure your file manager has finished copying. Files on the current clipboard will be kept.
+rdp-staged-current = These files are still on the clipboard. Copy something else before clearing them.
+rdp-staged-failed = Some temporary copies could not be cleared. Try again after the copy finishes.
 rdp-sharing-unavailable = Shared folders are unavailable in this session.
 
 rdp-logon-busy = Session { $id } is busy. Check the remote sign-in screen.

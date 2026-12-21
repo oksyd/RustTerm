@@ -38,6 +38,24 @@ impl LinkPress {
 }
 
 impl TerminalView {
+    pub(super) fn update_link_hover(
+        &mut self,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        dragging: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let link = if !dragging && link_modifier(modifiers) {
+            self.link_at_position(position, cx)
+        } else {
+            None
+        };
+        if self.hovered_link != link {
+            self.hovered_link = link;
+            cx.notify();
+        }
+    }
+
     pub(super) fn link_at_position(
         &self,
         position: Point<Pixels>,

@@ -35,11 +35,10 @@ fn select_context_target(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FileAction {
+enum FileAction {
     Travel(NavigationDirection),
     Upload,
     NewFolder,
-    Preview,
     Download,
     CopyPath,
     Rename,
@@ -51,21 +50,6 @@ impl FileAction {
     const HISTORY: [NavigationDirection; 2] =
         [NavigationDirection::Back, NavigationDirection::Forward];
     const DIRECTORY_ACTIONS: [Self; 2] = [Self::Upload, Self::NewFolder];
-    const LIST_SHORTCUTS: &[(Self, &str)] = &[(Self::Preview, "F4")];
-
-    pub(super) fn for_list_key(key: &str) -> Option<Self> {
-        Self::LIST_SHORTCUTS
-            .iter()
-            .find(|(_, shortcut)| key.eq_ignore_ascii_case(shortcut))
-            .map(|(action, _)| *action)
-    }
-
-    fn shortcut(self) -> Option<&'static str> {
-        Self::LIST_SHORTCUTS
-            .iter()
-            .find(|(action, _)| *action == self)
-            .map(|(_, shortcut)| *shortcut)
-    }
 
     fn for_selection<'a>(mut selected: impl Iterator<Item = &'a SftpEntry>) -> Vec<Self> {
         let Some(first) = selected.next() else {
@@ -73,10 +57,7 @@ impl FileAction {
         };
         let mut rest = selected.peekable();
         let single = rest.peek().is_none();
-        let mut actions = Vec::with_capacity(5);
-        if single && !first.is_dir && !first.is_symlink {
-            actions.push(Self::Preview);
-        }
+        let mut actions = Vec::with_capacity(4);
         if !first.is_symlink && rest.all(|entry| !entry.is_symlink) {
             actions.push(Self::Download);
         }
@@ -96,7 +77,6 @@ impl FileAction {
             }
             Self::Upload => (Icon::Upload, i18n_key::TERMINAL_UPLOAD),
             Self::NewFolder => (Icon::Folder, i18n_key::TERMINAL_NEW_FOLDER),
-            Self::Preview => (Icon::Eye, i18n_key::SFTP_PREVIEW),
             Self::Download => (Icon::Download, i18n_key::TERMINAL_DOWNLOAD),
             Self::CopyPath => (Icon::Copy, i18n_key::SFTP_COPY_REMOTE_PATH),
             Self::Rename => (Icon::Edit, i18n_key::TERMINAL_RENAME),
@@ -108,7 +88,7 @@ impl FileAction {
         }
     }
 
-    pub(super) fn activate(
+    fn activate(
         self,
         view: &mut FileTransferView,
         window: &mut Window,
@@ -118,8 +98,7 @@ impl FileAction {
             Self::Travel(direction) => view.travel(direction, cx),
             Self::Upload => view.choose_upload(window, cx),
             Self::NewFolder => view.begin_name(false, window, cx),
-            Self::Preview => view.preview_selected(cx),
-            Self::Download => view.download_entries(view.selected_entries(), window, cx),
+            Self::Download => view.download_selection(window, cx),
             Self::CopyPath => copy_remote_paths(&view.entries, &view.selected, cx),
             Self::Rename => view.begin_name(true, window, cx),
             Self::Delete => view.confirm_delete(window, cx),
@@ -192,14 +171,6 @@ impl FileTransferView {
             .focus(|s| s.bg(rgb(ui::colors().selected)))
             .child(ui::icon(icon).size(px(14.)))
             .child(div().flex_1().child(tr(label)))
-            .when_some(action.shortcut(), |row, shortcut| {
-                row.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(ui::colors().muted))
-                        .child(shortcut),
-                )
-            })
             .when_some(reason, |row, reason| {
                 row.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(reason).into())).into())
             })
@@ -336,7 +307,7 @@ mod tests {
 
     #[test]
     fn context_menu_offers_actions_for_the_chosen_entries() {
-        use FileAction::{CopyPath, Delete, Download, Preview, Rename};
+        use FileAction::{CopyPath, Delete, Download, Rename};
         let file = SftpEntry {
             name: "a.txt".into(),
             path: "/a.txt".into(),
@@ -353,14 +324,12 @@ mod tests {
             is_symlink: true,
             ..file.clone()
         };
-        assert_eq!(
-            FileAction::for_selection([&file].into_iter()),
-            [Preview, Download, CopyPath, Rename, Delete]
-        );
-        assert_eq!(
-            FileAction::for_selection([&dir].into_iter()),
-            [Download, CopyPath, Rename, Delete]
-        );
+        for entry in [&file, &dir] {
+            assert_eq!(
+                FileAction::for_selection([entry].into_iter()),
+                [Download, CopyPath, Rename, Delete]
+            );
+        }
         assert_eq!(
             FileAction::for_selection([&link].into_iter()),
             [CopyPath, Rename, Delete]
@@ -409,13 +378,5 @@ mod tests {
             FileAction::for_selection([].into_iter()),
             [FileAction::Upload, FileAction::NewFolder]
         );
-    }
-
-    #[test]
-    fn list_keys_do_not_rename_or_delete_remote_entries() {
-        assert_eq!(FileAction::for_list_key("delete"), None);
-        assert_eq!(FileAction::for_list_key("backspace"), None);
-        assert_eq!(FileAction::for_list_key("f2"), None);
-        assert_eq!(FileAction::for_list_key("f4"), Some(FileAction::Preview));
     }
 }

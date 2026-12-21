@@ -33,13 +33,14 @@ pub(super) struct NativeCopy {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) enum TextSource {
+pub(super) enum PasteSource {
     Sequence(u32),
     Text(String),
+    SelectedFiles(Option<u32>),
 }
 
-impl TextSource {
-    pub(super) fn capture(
+impl PasteSource {
+    pub(super) fn capture_text(
         sequence: Option<u32>,
         files: bool,
         local: &ClipboardRead,
@@ -53,11 +54,11 @@ impl TextSource {
     }
 }
 
-pub(super) struct PendingTextPaste {
-    pub(super) source: TextSource,
+pub(super) struct PendingPaste {
+    pub(super) source: PasteSource,
     pub(super) application: Option<u32>,
     pub(super) input: CancellationToken,
-    pub(super) repeats: Vec<RdpPasteShortcut>,
+    pub(super) shortcuts: Vec<RdpPasteShortcut>,
 }
 
 #[derive(Default)]
@@ -143,7 +144,7 @@ pub(super) struct ClipboardState {
     pub(super) remote: Option<String>,
     pub(super) remote_content: Option<Arc<rustrdp::ClipboardContent>>,
     pub(super) feedback: Option<Feedback>,
-    pub(super) pending_paste: Option<PendingTextPaste>,
+    pub(super) pending_paste: Option<PendingPaste>,
     remote_offer_seen: bool,
     export: Option<Export>,
 }
@@ -186,8 +187,8 @@ impl ClipboardState {
         // Delayed rendering can advance the sequence inside the native reader's
         // clipboard lock. Its final sequence still identifies this selection.
         if let Some(number) = observed.filter(|number| *number != 0)
-            && let Some(PendingTextPaste {
-                source: TextSource::Sequence(sequence),
+            && let Some(PendingPaste {
+                source: PasteSource::Sequence(sequence),
                 ..
             }) = &mut self.pending_paste
         {
@@ -644,19 +645,19 @@ mod tests {
     #[test]
     fn delayed_rendering_keeps_repeat_pastes_with_the_validated_clipboard_read() {
         let mut clipboard = ClipboardState {
-            pending_paste: Some(PendingTextPaste {
-                source: TextSource::Sequence(12),
+            pending_paste: Some(PendingPaste {
+                source: PasteSource::Sequence(12),
                 application: None,
                 input: CancellationToken::new(),
-                repeats: vec![RdpPasteShortcut::CtrlShiftV],
+                shortcuts: vec![RdpPasteShortcut::CtrlShiftV],
             }),
             ..Default::default()
         };
         assert!(clipboard.accept_read_sequence(Some(13), Some(13)));
         assert!(!clipboard.accept_read_sequence(Some(13), Some(14)));
         let pending = clipboard.pending_paste.unwrap();
-        assert!(matches!(pending.source, TextSource::Sequence(13)));
-        assert_eq!(pending.repeats, [RdpPasteShortcut::CtrlShiftV]);
+        assert!(matches!(pending.source, PasteSource::Sequence(13)));
+        assert_eq!(pending.shortcuts, [RdpPasteShortcut::CtrlShiftV]);
     }
     use rustterm::rdp::RdpEvent;
     use tokio::sync::mpsc;

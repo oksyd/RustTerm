@@ -23,6 +23,22 @@ pub(super) enum LibraryItem {
     Profile(Uuid),
 }
 
+impl LibraryItem {
+    fn height(self, details: bool) -> gpui::Pixels {
+        match self {
+            Self::Profile(_) if details => px(44.),
+            _ => px(32.),
+        }
+    }
+}
+
+pub(super) struct LibraryPosition {
+    selection: Option<LibraryItem>,
+    top: Option<LibraryItem>,
+    index: usize,
+    offset: gpui::Pixels,
+}
+
 // None is the ungrouped section. A new query opens its results without
 // changing how the user left the unfiltered tree.
 #[derive(Default)]
@@ -230,18 +246,56 @@ impl Workspace {
         }
     }
 
+    pub(super) fn escape_connection_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection_type.is_some() && !self.session_filter.read(cx).value().is_empty() {
+            self.session_filter.update(cx, |input, cx| input.clear(cx));
+            self.connection_filter_changed(cx);
+        } else {
+            self.clear_connection_filter(cx);
+            self.restore_focus(window, cx);
+        }
+    }
+
     pub(super) fn clear_connection_filter(&mut self, cx: &mut Context<Self>) {
+        self.connection_type = None;
         self.session_filter.update(cx, |input, cx| input.clear(cx));
         self.connection_filter_changed(cx);
     }
 
     pub(super) fn connection_filter_changed(&mut self, cx: &mut Context<Self>) {
         self.library_folds.filtered.clear();
-        self.library_selection = None;
         if LibraryFolds::filtering(self.session_filter.read(cx).value(), self.connection_type) {
+            self.library_filter_origin.get_or_insert_with(|| {
+                // The input already contains the new query, but the scroll handle
+                // still describes the unfiltered tree.
+                let rows = search::visible_rows(&self.config, &self.library_folds, "", None);
+                let (index, offset) = self.sidebar_scroll.logical_scroll_top();
+                LibraryPosition {
+                    selection: self.library_selection,
+                    top: rows.get(index).map(|row| row.item),
+                    index,
+                    offset,
+                }
+            });
+            self.library_selection = None;
             self.move_filter_selection(false, cx);
-        } else {
-            self.sidebar_scroll.scroll_to_item(0);
+        } else if let Some(origin) = self.library_filter_origin.take() {
+            let rows = self.library_rows(cx);
+            self.library_selection = origin
+                .selection
+                .filter(|id| rows.iter().any(|row| row.item == *id));
+            let index = rows
+                .iter()
+                .position(|row| Some(row.item) == origin.top)
+                .unwrap_or(origin.index);
+            let details = self.config.settings.sidebar_connection_details;
+            let offset = rows
+                .iter()
+                .take(index)
+                .fold(origin.offset, |y, row| y - row.item.height(details));
+            // A pending scroll request for the filtered results is no longer valid.
+            self.sidebar_scroll = gpui::ScrollHandle::new();
+            self.sidebar_scroll.set_offset(gpui::point(px(0.), offset));
         }
         cx.notify();
     }
@@ -637,16 +691,20 @@ impl Workspace {
                                 this.toggle_menu(Menu::ConnectionType, window, cx)
                             })),
                     )
-                    .when(!query.is_empty(), |d| {
+                    .when(LibraryFolds::filtering(&query, self.connection_type), |d| {
                         d.child(
                             icon_button(
                                 "clear-filter",
                                 Icon::Close,
-                                tr(i18n_key::WORKSPACE_CLEAR_FILTER),
+                                i18n_key::WORKSPACE_CLEAR_FILTER,
                             )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.clear_connection_filter(cx)),
-                            ),
+                            .debug_selector(|| "clear-filter".into())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.clear_connection_filter(cx);
+                                    this.session_filter.read(cx).focus(window);
+                                },
+                            )),
                         )
                     }),
             );
@@ -697,7 +755,7 @@ impl Workspace {
                 .id(("library-group", group_index))
                 .debug_selector(move || format!("group-row-{group_index}"))
                 .relative()
-                .h(px(32.))
+                .h(LibraryItem::Group(group).height(show_details))
                 .pl(px(12. + indent))
                 .pr_3()
                 .when(
@@ -884,7 +942,7 @@ impl Workspace {
                 tree = tree.child(
                     div()
                         .id(("profile", index))
-                        .h(px(if show_details { 44. } else { 32. }))
+                        .h(LibraryItem::Profile(id).height(show_details))
                         .mx_2()
                         .pl(px(24. + indent))
                         .pr_2()
@@ -1135,6 +1193,101 @@ mod tests {
         ws.read_with(cx, |ws, _| {
             assert!(matches!(ws.primary.ui.dialog.modal,
                 Some(super::super::Modal::Group { editing: Some(id), .. }) if id == group));
+        });
+    }
+
+    #[gpui::test]
+    fn filter_restores_selected_connection_and_partial_top_row_after_an_insertion(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let mut config = AppConfig::default();
+        config.settings.sidebar_connection_details = true;
+        config.profiles = (0..48)
+            .map(|i| Profile::local(format!("Build {i}"), LocalConfig::default()))
+            .collect();
+        let selected = config.profiles.last().unwrap().id;
+        let (_dir, owner, cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.selected_library_profile(), Some(selected));
+            let mut offset = ws.sidebar_scroll.offset();
+            assert!(offset.y < px(-100.));
+            offset.y += px(7.);
+            ws.sidebar_scroll.set_offset(offset);
+            ws.session_filter.read(cx).focus(window);
+        });
+        cx.run_until_parked();
+        let position = |ws: &Workspace, cx: &App| {
+            let (index, offset) = ws.sidebar_scroll.logical_scroll_top();
+            (ws.library_rows(cx)[index].item, offset)
+        };
+        let before = owner.read_with(cx, position);
+        cx.simulate_input("missing");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, _, cx| {
+            assert!(ws.library_rows(cx).is_empty());
+            ws.config
+                .profiles
+                .insert(0, Profile::local("New", LocalConfig::default()));
+        });
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.selected_library_profile(), Some(selected));
+            assert_eq!(position(ws, cx), before);
+        });
+    }
+
+    #[gpui::test]
+    fn filter_escape_removes_one_layer_and_clear_resets_both_without_selecting_a_deleted_item(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = filter_workspace(app, library());
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("end");
+        let filter_type = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            ws.menu_action(
+                MenuAction::FilterType(Some(ConnectionKind::Local)),
+                window,
+                cx,
+            );
+        };
+        owner.update_in(cx, filter_type);
+        cx.simulate_input("app");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let field = ws.session_filter.read(cx);
+            assert!(field.value().is_empty() && field.focus_handle().is_focused(window));
+            assert_eq!(ws.connection_type, Some(ConnectionKind::Local));
+        });
+        assert!(cx.debug_bounds("clear-filter").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.connection_type.is_none());
+            assert_eq!(
+                ws.selected_library_profile(),
+                Some(ws.config.profiles[1].id)
+            );
+            filter_type(ws, window, cx);
+        });
+        cx.simulate_input("missing");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, _, _| {
+            ws.config.profiles.remove(1);
+        });
+        let clear = cx.debug_bounds("clear-filter").unwrap();
+        cx.simulate_click(clear.center(), Default::default());
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.connection_type.is_none());
+            let field = ws.session_filter.read(cx);
+            assert!(field.value().is_empty() && field.focus_handle().is_focused(window));
+            assert!(ws.library_selection.is_none());
+            assert_eq!(ws.library_rows(cx).len(), 5);
         });
     }
 

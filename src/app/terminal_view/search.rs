@@ -16,6 +16,14 @@ pub(super) struct Origin {
     final_alternate: bool,
 }
 
+// Opening Find consumes one selection. Refocusing it must not replace edits
+// with the same, still-highlighted text. Replacing Reading cancels the request.
+pub(super) enum Seed {
+    Idle,
+    Pending,
+    Reading { _request: gpui::Task<()> },
+}
+
 #[derive(Default)]
 pub(super) enum Scope {
     #[default]
@@ -120,7 +128,7 @@ fn destination(
 
 impl TerminalView {
     pub(super) fn resume_search(&mut self, cx: &mut Context<Self>) {
-        self.search_seed_task.take();
+        self.search_seed = Seed::Idle;
         if self.search_origin.is_none() {
             return;
         }
@@ -137,7 +145,7 @@ impl TerminalView {
             // restart the scan or queue another command on every hidden run.
             history.steps = 0;
             history.counts.current = None;
-            self.search_seed_task.take();
+            self.search_seed = Seed::Idle;
         } else {
             self.resume_search(cx);
         }
@@ -258,7 +266,8 @@ impl TerminalView {
                 }
             };
             if let Err(error) = run.send(command) {
-                self.error = Some(rustterm::i18n::Message::from_error(error));
+                self.notices
+                    .report(rustterm::i18n::Message::from_error(error));
                 cx.emit(PaneEvent::Activity);
                 break;
             }
@@ -345,7 +354,7 @@ impl TerminalView {
         return_to_origin: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
-        self.search_seed_task.take();
+        self.search_seed = Seed::Idle;
         let Some(origin) = self.search_origin.take() else {
             return;
         };
@@ -362,7 +371,8 @@ impl TerminalView {
                 Command::CancelSearch
             };
             if let Err(error) = run.send(command) {
-                self.error = Some(rustterm::i18n::Message::from_error(error));
+                self.notices
+                    .report(rustterm::i18n::Message::from_error(error));
                 cx.emit(PaneEvent::Activity);
             }
         }
@@ -396,6 +406,9 @@ impl TerminalView {
             }
             self.search_origin = Some(origin);
             self.sync_search(cx);
+            self.search_seed = Seed::Pending;
+        }
+        if matches!(self.search_seed, Seed::Pending) {
             self.seed_search(cx);
         }
         cx.emit(PaneEvent::Focused(self.index));
@@ -406,10 +419,10 @@ impl TerminalView {
     }
 
     fn seed_search(&mut self, cx: &mut Context<Self>) {
-        self.search_seed_task.take();
         if !self.flush_motion(cx) {
             return;
         }
+        self.search_seed = Seed::Idle;
         let Some(run) = self.runs.get(self.viewed_run) else {
             return;
         };
@@ -420,7 +433,7 @@ impl TerminalView {
         let generation = self.generation;
         let lock_epoch = self.window_state.prompts.lock_epoch();
         let previous_query = self.search_input.read(cx).value().to_owned();
-        self.search_seed_task = Some(cx.spawn(async move |this, cx| {
+        let request = cx.spawn(async move |this, cx| {
             let Ok(Some(query)) = receipt.await else {
                 return;
             };
@@ -445,7 +458,8 @@ impl TerminalView {
                 this.sync_search(cx);
                 cx.notify();
             });
-        }));
+        });
+        self.search_seed = Seed::Reading { _request: request };
     }
 
     pub(super) fn search_status_label(&self, cx: &Context<Self>) -> String {
@@ -481,6 +495,63 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn reopening_search_picks_up_a_new_terminal_selection_once(app: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), "alpha beta");
+        let (pane, cx) = super::super::test_support::terminal(app, session, &dir);
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.open_search(window, cx);
+            view.change_search_scope(Scope::Retained(Default::default()), window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("alpha");
+        pane.update_in(cx, |view, window, cx| {
+            view.focus.focus(window);
+            view.send(
+                Command::BeginSelection {
+                    column: 7,
+                    row: 0,
+                    kind: rustterm::terminal::SelectionKind::Word,
+                },
+                cx,
+            );
+        });
+        cx.simulate_keystrokes("ctrl-shift-f");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            cx.run_until_parked();
+            let query =
+                pane.read_with(cx, |view, cx| view.search_input.read(cx).value().to_owned());
+            if query == "beta" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected selected word beta, got {query}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.simulate_input("custom");
+        pane.update_in(cx, |view, window, cx| {
+            view.focus.focus(window);
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |view, cx| {
+            assert_eq!(view.search_input.read(cx).value(), "custom");
+            assert!(view.search_scope.includes_history());
+        });
+        cx.simulate_keystrokes("escape");
+        pane.update_in(cx, |view, _, cx| {
+            assert!(view.search_origin.is_none());
+            view.close(cx);
+        });
+    }
 
     #[test]
     fn search_skips_empty_runs_wraps_and_coalesces_multiple_steps() {

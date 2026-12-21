@@ -1315,7 +1315,7 @@ mod tests {
         });
     }
 
-    fn disconnected_rdp(
+    fn add_test_desktop(
         ws: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -1340,7 +1340,15 @@ mod tests {
             window,
             cx,
         );
-        let id = ws.primary.focused();
+        (ws.primary.focused(), profile)
+    }
+
+    fn disconnected_rdp(
+        ws: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> (usize, Profile) {
+        let (id, profile) = add_test_desktop(ws, window, cx);
         ws.panes[&id].close(cx);
         (id, profile)
     }
@@ -1451,6 +1459,59 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn reconnect_shortcut_passes_through_to_a_live_desktop(app: &mut gpui::TestAppContext) {
+        let (_directory, workspace, cx) = workspace(app);
+        let (id, _publish) = workspace.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let (id, _) = add_test_desktop(ws, window, cx);
+            let Pane::Rdp(view) = &ws.panes[&id] else {
+                panic!("expected a desktop");
+            };
+            let publish = view.update(cx, |view, _| view.simulate_desktop());
+            publish(1, 255);
+            view.read(cx).focus_handle().focus(window);
+            (id, publish)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-r");
+        workspace.update_in(cx, |ws, window, cx| {
+            assert!(!window.default_prevented());
+            assert!(ws.panes[&id].is_running(cx));
+            assert!(ws.modal_in(window).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn reconnect_shortcut_reopens_the_disconnected_desktop_in_its_own_tab(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, workspace, cx) = workspace(app);
+        let id = workspace.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let (id, _) = disconnected_rdp(ws, window, cx);
+            ws.panes[&id].focus_handle(cx).focus(window);
+            id
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-r");
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-shift-r").unwrap(),
+            is_held: true,
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-reconnect").is_some());
+        workspace.update_in(cx, |ws, window, _| assert!(ws.modal_in(window).is_none()));
+        cx.simulate_keystrokes("ctrl-shift-r");
+        cx.run_until_parked();
+        workspace.update_in(cx, |ws, window, _| {
+            assert!(matches!(ws.modal_in(window), Some(Modal::Auth { .. })));
+            assert_eq!(ws.window_focus(window), id);
+            assert_eq!(ws.primary.tabs.len(), 2);
+        });
+    }
+
     #[gpui::test]
     fn rdp_retry_countdown_stop_and_manual_retry_share_one_card(app: &mut gpui::TestAppContext) {
         let (_directory, workspace, cx) = workspace(app);
@@ -1528,6 +1589,13 @@ mod tests {
                 "restart error leaked into the workspace"
             );
             assert!(ws.render_reconnect_progress(id, cx).is_some());
+            let Pane::Terminal(view) = &ws.panes[&id] else {
+                panic!("expected a terminal");
+            };
+            assert_eq!(
+                view.read(cx).connection_menu_item().shortcut,
+                "Ctrl+Shift+R"
+            );
             ws.pane_event(&PaneEvent::Reconnect(id), window, cx);
             assert!(ws.render_reconnect_progress(id, cx).is_none());
             assert!(ws.notices.latest().is_none());

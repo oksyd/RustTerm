@@ -11,6 +11,8 @@ pub(super) struct ClosedTab {
     id: usize,
     window: gpui::WindowId,
     kind: Option<ConnectionKind>,
+    // The live SSH label belongs to history. Keep the saved title for reopening.
+    display_title: String,
     // Adjacent tabs can close together and reopen in a different order.
     following: Vec<usize>,
     tab: SavedTab,
@@ -48,13 +50,17 @@ impl Workspace {
                 TargetChange::Edited => skipped.changed += 1,
             }
         }
+        let profile = self.pane_profiles.get(&tab.focused);
         Some(ClosedTab {
             id: tab.id,
             window,
-            kind: self
-                .pane_profiles
-                .get(&tab.focused)
-                .map(|p| ConnectionKind::of(&p.connection)),
+            kind: profile.map(|p| ConnectionKind::of(&p.connection)),
+            display_title: match profile {
+                Some(p) if self.session_names.contains(tab.focused) => {
+                    self.session_names.name(tab.focused, &p.name)
+                }
+                _ => tab.title.clone(),
+            },
             following: order[order.iter().position(|id| *id == tab.id)? + 1..].to_vec(),
             tab: tab.saved(&positions)?,
             panes,
@@ -107,14 +113,14 @@ impl Workspace {
         self.recovery
             .closed
             .back()
-            .map(|entry| (entry.id, entry.tab.title.as_str()))
+            .map(|entry| (entry.id, entry.display_title.as_str()))
     }
 
     pub(in crate::app::workspace) fn recent_tabs(
         &self,
     ) -> impl ExactSizeIterator<Item = (usize, String)> + '_ {
         self.recovery.closed.iter().rev().map(|entry| {
-            let title = &entry.tab.title;
+            let title = &entry.display_title;
             let count = entry.panes.len() + entry.skipped.missing + entry.skipped.changed;
             let caption = if count > 1 {
                 let split = rustterm::trf!(i18n_key::WORKSPACE_CLOSED_SPLIT, count = count);

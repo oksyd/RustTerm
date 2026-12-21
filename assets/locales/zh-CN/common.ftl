@@ -20,6 +20,9 @@ common-byte-size = { $bytes } 字节
 
 common-cancel = 取消
 
+common-caps-lock = 大写
+common-caps-lock-on = 大写锁定已开启
+
 common-cli-help =
     RustTerm — Ubuntu/Linux 原生终端
 

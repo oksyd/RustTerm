@@ -3,6 +3,7 @@
 //! to the clipboard, IME surrounding text or emitted events.
 
 use rustterm::i18n::messages as i18n_key;
+mod password_ime;
 mod sql;
 
 use crate::app::ui;
@@ -62,6 +63,7 @@ pub struct TextInput {
     content: Zeroizing<String>,
     placeholder: SharedString,
     password: bool,
+    password_ime: Option<password_ime::Guard>,
     password_visibility_toggle: bool,
     password_revealed: bool,
     read_only: bool,
@@ -106,6 +108,7 @@ impl TextInput {
             content: Zeroizing::new(String::new()),
             placeholder: placeholder.into(),
             password,
+            password_ime: None,
             password_visibility_toggle: false,
             password_revealed: false,
             read_only: false,
@@ -314,6 +317,7 @@ impl TextInput {
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         if self.read_only != read_only {
             if read_only {
+                self.password_ime = None;
                 self.cancel_composition();
                 self.hide_password();
             }
@@ -444,7 +448,32 @@ impl TextInput {
         }
     }
 
+    fn accepts_text(&self, window: &Window) -> bool {
+        !self.read_only && window.is_window_active() && self.focus.is_focused(window)
+    }
+
+    fn blocks_ime(&self) -> bool {
+        password_ime::ENABLED && self.password
+    }
+
+    fn protect_password_input(&self, window: &Window, cx: &mut Context<Self>) {
+        if !self.blocks_ime() || self.password_ime.is_some() || !self.accepts_text(window) {
+            return;
+        }
+        // Let the previous field or RDP view release its IME context first.
+        // Focus listeners can run in either order within the same frame.
+        cx.defer_in(window, |this, window, cx| {
+            if this.bound_window == Some(window.window_handle().window_id())
+                && this.accepts_text(window)
+            {
+                this.password_ime
+                    .get_or_insert_with(|| password_ime::Guard::new(window, cx));
+            }
+        });
+    }
+
     fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
+        self.password_ime = None;
         self.cancel_composition();
         self.selecting = false;
         if let Some(editor) = &mut self.sql {
@@ -1119,6 +1148,8 @@ impl Render for TextInput {
             InputSize::Large => 10.,
         };
         let completions = self.render_sql_completions(window, cx);
+        let password_focused = self.password && self.accepts_text(window);
+        let caps_lock = password_focused && window.capslock().on;
         let field = div()
             .relative()
             .w_full()
@@ -1152,6 +1183,17 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
             .tab_index(0)
+            .when(password_focused, |field| {
+                field.on_modifiers_changed(cx.listener(
+                    move |this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                        if event.capslock.on != caps_lock {
+                            this.reveal_edit_cursor();
+                            cx.notify();
+                        }
+                    },
+                ))
+            })
+            .when(caps_lock, |field| field.flex().items_center().gap_1())
             .on_key_down(cx.listener(Self::key_down))
             .on_scroll_wheel(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
             .on_mouse_down(
@@ -1197,6 +1239,7 @@ impl Render for TextInput {
                     move |bounds, _, window, cx| {
                         paint_input.update(cx, |this, cx| {
                             if !this.read_only {
+                                this.protect_password_input(window, cx);
                                 window.handle_input(
                                     &this.focus,
                                     ElementInputHandler::new(bounds, paint_input.clone()),
@@ -1208,6 +1251,7 @@ impl Render for TextInput {
                     },
                 )
                 .size_full()
+                .when(caps_lock, |canvas| canvas.flex_1().min_w_0())
                 // A percentage height can collapse to zero in the SQL pane's
                 // flex layout. The editor already has a fixed outer height.
                 .when(self.multiline, |canvas| {
@@ -1238,6 +1282,19 @@ impl Render for TextInput {
                             .right_0()
                             .child(self.render_scrollbar(ui::ScrollAxis::Vertical, cx)),
                     )
+            })
+            .when(caps_lock, |field| {
+                field.child(
+                    div()
+                        .id("password-caps-lock")
+                        .debug_selector(|| "password-caps-lock".into())
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(11.))
+                        .text_color(rgb(ui::colors().warning))
+                        .tooltip(ui::hint(tr(i18n_key::COMMON_CAPS_LOCK_ON)))
+                        .child(tr(i18n_key::COMMON_CAPS_LOCK)),
+                )
             })
             .when(self.password_visibility_toggle, |field| {
                 let (icon, label) = if self.password_revealed {
@@ -1360,7 +1417,12 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only || !window.is_window_active() || !self.focus.is_focused(window) {
+        if !self.accepts_text(window) {
+            return;
+        }
+        // Win32 can finish cancelling a previous field's composition with an
+        // empty replacement. It must not delete the selected password.
+        if self.blocks_ime() && text.is_empty() && range.is_none() {
             return;
         }
         let explicit_range = range.is_some();
@@ -1405,7 +1467,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only || !window.is_window_active() || !self.focus.is_focused(window) {
+        if !self.accepts_text(window) || self.blocks_ime() {
             return;
         }
         if text.chars().any(char::is_control) {
@@ -1593,6 +1655,161 @@ fn to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn password_input_rejects_preedit_but_accepts_typing_and_paste(app: &mut gpui::TestAppContext) {
+        let (input, cx) = app.add_window_view(|_, cx| TextInput::new("", true, cx));
+        cx.update(|window, cx| {
+            window.activate_window();
+            input.read(cx).focus(window);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("abc");
+        input.update_in(cx, |field, window, cx| {
+            assert_eq!(field.value(), "abc");
+            field.select_all(cx);
+            for revealed in [false, true] {
+                field.password_revealed = revealed;
+                field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                assert!(!field.is_composing());
+                field.replace_text_in_range(None, "", window, cx);
+                assert_eq!(field.selection(), 0..3);
+                assert_eq!(field.value(), "abc");
+            }
+            cx.write_to_clipboard(ClipboardItem::new_string("中!😀".into()));
+        });
+        cx.simulate_keystrokes("ctrl-v");
+        input.read_with(cx, |field, _| assert_eq!(field.value(), "中!😀"));
+    }
+
+    #[gpui::test]
+    fn caps_lock_hint_tracks_the_active_password_field(app: &mut gpui::TestAppContext) {
+        let (password, cx) = app.add_window_view(|_, cx| {
+            let mut field = TextInput::new("", true, cx);
+            field.set_password_visibility_toggle(true, cx);
+            field
+        });
+        cx.simulate_resize(size(px(180.), px(52.)));
+        cx.update(|window, cx| {
+            window.activate_window();
+            password.read(cx).focus(window);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("password-caps-lock").is_none());
+        let normal = password.read_with(cx, |field, _| field.bounds.unwrap());
+        cx.simulate_input("long-password-for-a-narrow-field");
+        cx.simulate_capslock_change(true);
+        cx.run_until_parked();
+        let hint = cx.debug_bounds("password-caps-lock").expect("Caps Lock on");
+        assert!(hint.right() <= normal.right());
+        password.read_with(cx, |field, _| {
+            let text = field.bounds.unwrap();
+            assert!(text.right() <= hint.left());
+            assert_eq!(text.size.height, normal.size.height);
+            let caret = field.line_x(&field.layout[0], field.cursor) - field.scroll_x;
+            assert!(caret < text.size.width);
+            assert!(field.password_masked());
+        });
+        cx.update(|window, _| window.blur());
+        cx.run_until_parked();
+        password.read_with(cx, |field, _| assert_eq!(field.bounds, Some(normal)));
+        cx.update(|window, cx| password.read(cx).focus(window));
+        cx.run_until_parked();
+        password.read_with(cx, |field, _| {
+            assert!(field.bounds.unwrap().right() <= hint.left())
+        });
+        cx.simulate_capslock_change(false);
+        cx.run_until_parked();
+        password.read_with(cx, |field, _| {
+            assert_eq!(field.bounds, Some(normal));
+            assert_eq!(field.value(), "long-password-for-a-narrow-field");
+        });
+    }
+
+    #[gpui::test]
+    fn ime_follows_focus_between_tunnel_password_desktop_password_and_username(
+        app: &mut gpui::TestAppContext,
+    ) {
+        struct Fields(Vec<gpui::Entity<TextInput>>);
+        impl Render for Fields {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().flex_col().children(self.0.iter().cloned())
+            }
+        }
+
+        let (form, cx) = app.add_window_view(|window, cx| {
+            let fields =
+                [true, true, false].map(|secret| cx.new(|cx| TextInput::new("", secret, cx)));
+            window.activate_window();
+            fields[0].read(cx).focus(window);
+            Fields(fields.into())
+        });
+        let fields = form.read_with(cx, |form, _| form.0.clone());
+        let check = |cx: &mut gpui::VisualTestContext, expected: [bool; 3]| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert_eq!(
+                    fields
+                        .iter()
+                        .map(|input| input.read(cx).password_ime.is_some())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            });
+        };
+        check(cx, [true, false, false]);
+        cx.update(|window, cx| fields[1].read(cx).focus(window));
+        check(cx, [false, true, false]);
+        cx.deactivate_window();
+        check(cx, [false; 3]);
+        cx.update(|window, _| window.activate_window());
+        check(cx, [false, true, false]);
+        cx.update(|window, cx| fields[0].read(cx).focus(window));
+        check(cx, [true, false, false]);
+        // A dismissed dialog can retain its inputs without rendering them.
+        form.update_in(cx, |form, _, cx| {
+            form.0.remove(0);
+            cx.notify();
+        });
+        check(cx, [false; 3]);
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        check(cx, [false; 3]);
+        cx.update(|window, cx| fields[2].read(cx).focus(window));
+        check(cx, [false; 3]);
+        fields[2].update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(field.is_composing());
+            field.replace_text_in_range(None, "你", window, cx);
+            assert_eq!(field.value(), "你");
+        });
+    }
+
+    #[gpui::test]
+    fn read_only_text_allows_copy_and_rejects_keyboard_paste_and_ime_edits(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let source = "name=数据库\nlog_level=debug";
+        let (input, cx) = app.add_window_view(|_, cx| TextInput::read_only_preview(source, cx));
+        cx.update(|window, cx| {
+            window.activate_window();
+            input.read(cx).focus(window);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(source)
+            );
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("replacement".into()));
+        });
+        cx.simulate_keystrokes("backspace ctrl-v enter");
+        cx.simulate_input("改");
+        cx.update(|_, cx| assert_eq!(input.read(cx).value(), source));
+    }
 
     #[gpui::test]
     fn preview_keeps_the_reading_position_until_the_user_moves_the_cursor(

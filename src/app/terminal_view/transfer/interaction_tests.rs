@@ -1,11 +1,7 @@
+use super::super::test_support::{connected_pair, terminal};
 use super::*;
-use crate::app::interaction::WindowState;
 use gpui::size;
-use rustterm::{
-    config::{AppPaths, Settings},
-    session::TelnetOptions,
-};
-use std::{io::Write, net::TcpListener};
+use std::io::Write;
 
 fn wait_for_transfer(session: &Session, ready: impl Fn(&ZmodemStatus) -> bool) -> ZmodemStatus {
     let mut changes = session.subscribe_changes();
@@ -29,23 +25,6 @@ fn wait_for_transfer(session: &Session, ready: impl Fn(&ZmodemStatus) -> bool) -
         })
 }
 
-fn connected_pair() -> (Session, std::net::TcpStream) {
-    let server = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let session = Session::spawn_telnet(
-        TelnetOptions {
-            host: std::net::Ipv4Addr::LOCALHOST.to_string(),
-            port: server.local_addr().unwrap().port(),
-            timeout_secs: 5,
-        },
-        80,
-        24,
-        100,
-    )
-    .unwrap();
-    let (peer, _) = server.accept().unwrap();
-    (session, peer)
-}
-
 pub(crate) fn upload_request() -> (Session, std::net::TcpStream, ZmodemStatus) {
     let (session, mut peer) = connected_pair();
     // A receiving peer requests an upload and waits for the file offer.
@@ -55,26 +34,71 @@ pub(crate) fn upload_request() -> (Session, std::net::TcpStream, ZmodemStatus) {
 }
 
 #[gpui::test]
+fn open_details_follow_progress_and_cancellation(app: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let files = ["first.txt", "second.txt"].map(|name| directory.path().join(name));
+    for file in &files {
+        std::fs::write(file, b"test").unwrap();
+    }
+    let (session, mut peer, request) = upload_request();
+    let run = session.id();
+    session
+        .accept_zmodem(request.id, ZmodemSelection::UploadFiles(files.into()))
+        .unwrap();
+    wait_for_transfer(&session, |s| s.progress.total_bytes == Some(8));
+    let (view, cx) = terminal(app, session, &directory);
+    let details = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| ui::prompt::open_detail(window, cx).unwrap())
+    };
+    view.update_in(cx, |v, window, cx| {
+        v.transfer_details(run, request.id, window, cx)
+    });
+    assert!(details(cx).contains("· 0%"));
+    // Accept the first file via ZRPOS(0) and pause before the second one.
+    peer.write_all(b"**\x18B0900000000a87c\r\x8a\x11").unwrap();
+    view.update_in(cx, |v, window, cx| {
+        wait_for_transfer(&v.runs[0], |s| s.progress.bytes_transferred == 4);
+        v.poll_transfer(window, cx);
+    });
+    assert!(details(cx).contains("· 50%"));
+    view.update_in(cx, |v, window, cx| {
+        v.cancel_transfer(run, request.id, cx);
+        wait_for_transfer(&v.runs[0], |s| s.phase == ZmodemPhase::Cancelled);
+        v.poll_transfer(window, cx);
+    });
+    let cancelled = details(cx);
+    assert!(cancelled.contains(tr(i18n_key::TERMINAL_CANCELLED)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.update_in(cx, |v, window, cx| {
+        assert!(!v.window_state.prompts.is_busy());
+        v.transfer_details(run, request.id, window, cx);
+    });
+    assert_eq!(details(cx), cancelled);
+    // A new batch must not reuse a stale dialog or leave its file picker blocked.
+    peer.write_all(b"**\x18B0100000063f694\r\x8a\x11").unwrap();
+    view.update_in(cx, |v, window, cx| {
+        wait_for_transfer(&v.runs[0], |s| {
+            s.phase == ZmodemPhase::Waiting && s.id != request.id
+        });
+        v.poll_transfer(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|w, cx| ui::prompt::open_detail(w, cx)).is_none());
+    view.read_with(cx, |v, _| v.runs[0].close());
+}
+
+#[gpui::test]
 fn browsing_an_archive_keeps_the_live_upload_discoverable_without_opening_the_picker(
     app: &mut gpui::TestAppContext,
 ) {
     let directory = tempfile::tempdir().unwrap();
-    let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
     let (archived, _old) = connected_pair();
     let previous = archived.id();
     let (session, _peer, status) = upload_request();
     let run = session.id();
-    let (view, cx) = app.add_window_view(|window, cx| {
-        TerminalView::new(
-            0,
-            "test".into(),
-            Ok(archived),
-            &Settings::default(),
-            WindowState::new(window, &paths),
-            window,
-            cx,
-        )
-    });
+    let (view, cx) = terminal(app, archived, &directory);
     view.update_in(cx, |view, window, cx| {
         view.reconnect(session, cx);
         view.choose_run(0, window, cx);
@@ -103,20 +127,9 @@ fn browsing_an_archive_keeps_the_live_upload_discoverable_without_opening_the_pi
 #[gpui::test]
 fn cancelling_the_rz_file_picker_cancels_the_transfer(app: &mut gpui::TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
-    let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
     let (session, _peer, request) = upload_request();
     let run_id = session.id();
-    let (view, cx) = app.add_window_view(|window, cx| {
-        TerminalView::new(
-            0,
-            "test".into(),
-            Ok(session),
-            &Settings::default(),
-            WindowState::new(window, &paths),
-            window,
-            cx,
-        )
-    });
+    let (view, cx) = terminal(app, session, &directory);
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.choose_transfer_files(run_id, request.id, window, cx)
@@ -141,7 +154,6 @@ fn narrow_terminal_keeps_the_transfer_above_output_and_cancel_clickable(
     app: &mut gpui::TestAppContext,
 ) {
     let directory = tempfile::tempdir().unwrap();
-    let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
     let file = directory
         .path()
         .join(format!("{}.txt", "document".repeat(12)));
@@ -151,17 +163,7 @@ fn narrow_terminal_keeps_the_transfer_above_output_and_cancel_clickable(
         .accept_zmodem(request.id, ZmodemSelection::UploadFiles(vec![file]))
         .unwrap();
     wait_for_transfer(&session, |s| s.progress.total_bytes == Some(4));
-    let (view, cx) = app.add_window_view(|window, cx| {
-        TerminalView::new(
-            0,
-            "test".into(),
-            Ok(session),
-            &Settings::default(),
-            WindowState::new(window, &paths),
-            window,
-            cx,
-        )
-    });
+    let (view, cx) = terminal(app, session, &directory);
     cx.simulate_resize(size(px(256.), px(320.)));
     cx.run_until_parked();
     let row = cx.debug_bounds("zmodem-bar").unwrap();

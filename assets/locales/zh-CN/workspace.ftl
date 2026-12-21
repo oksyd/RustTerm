@@ -78,6 +78,7 @@ workspace-close-workspace-tab-and-all-its-panes = 关闭工作区标签及其中
 workspace-closing-connections-and-saving-settings = 正在结束连接并保存设置…
 
 workspace-command-name = 命令名称
+workspace-command-name-in-use = 已有同名命令，请更换名称
 
 workspace-command-palette = 命令面板…
 

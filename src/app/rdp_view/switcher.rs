@@ -16,7 +16,57 @@ pub(in crate::app) struct DesktopSession {
     status: DesktopStatus,
 }
 
+fn distinguish_desktops(sessions: &mut [DesktopSession], context: impl Fn(usize) -> Vec<String>) {
+    let mut names = std::collections::HashMap::<_, Vec<_>>::new();
+    for (index, session) in sessions.iter().enumerate() {
+        names.entry(session.title.clone()).or_default().push(index);
+    }
+    for (title, rows) in names.into_iter().filter(|(_, rows)| rows.len() > 1) {
+        let labels: Vec<_> = rows
+            .iter()
+            .map(|&row| context(sessions[row].pane))
+            .collect();
+        // A shorter group suffix may also belong to another, more deeply nested group.
+        let mut counts = std::collections::HashMap::new();
+        for options in &labels {
+            for label in options.iter().collect::<BTreeSet<_>>() {
+                *counts.entry(label.as_str()).or_insert(0) += 1;
+            }
+        }
+        for (row, options) in rows.into_iter().zip(&labels) {
+            let session = &mut sessions[row];
+            session.title = match options
+                .iter()
+                .find(|label| !label.is_empty() && counts.get(label.as_str()) == Some(&1))
+            {
+                Some(label) => format!("{label} · {title}"),
+                None => format!("#{} · {title}", session.pane),
+            }
+            .into();
+        }
+    }
+}
+
 impl RdpView {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::app) fn desktop_titles(&self) -> (&str, Vec<&str>) {
+        (
+            &self.title,
+            self.desktop_sessions
+                .iter()
+                .map(|row| row.title.as_ref())
+                .collect(),
+        )
+    }
+
+    pub(super) fn fullscreen_title(&self) -> SharedString {
+        self.desktop_sessions
+            .iter()
+            .find(|session| session.pane == self.index)
+            .map(|session| session.title.clone())
+            .unwrap_or_else(|| self.title.clone().into())
+    }
+
     pub(in crate::app) fn desktop_status(
         &self,
         other_window: bool,
@@ -75,6 +125,7 @@ impl RdpView {
     pub(in crate::app) fn set_desktop_sessions(
         &mut self,
         mut sessions: Vec<DesktopSession>,
+        context: impl Fn(usize) -> Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -88,19 +139,7 @@ impl RdpView {
             cx.notify();
             return;
         }
-        // Two profiles can share both their display name and their network endpoint.
-        let mut seen = std::collections::HashMap::new();
-        let mut ambiguous = BTreeSet::new();
-        for session in &sessions {
-            if let Some(previous) = seen.insert((&session.title, &session.target), session.pane) {
-                ambiguous.extend([previous, session.pane]);
-            }
-        }
-        for session in &mut sessions {
-            if ambiguous.contains(&session.pane) {
-                session.target = format!("{} · #{}", session.target, session.pane).into();
-            }
-        }
+        distinguish_desktops(&mut sessions, context);
         let selected = self
             .desktop_sessions
             .get(self.menu_index)
@@ -281,6 +320,80 @@ impl DesktopStatus {
                 )
             })
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[gpui::test]
+fn fullscreen_desktop_labels_distinguish_same_named_groups_and_tunnels(
+    app: &mut gpui::TestAppContext,
+) {
+    use crate::app::workspace::test_support::workspace;
+    use rustterm::config::{AppConfig, Group, Profile, SshConfig};
+
+    let east = Group::new("East");
+    let west = Group::new("West");
+    let mut prod = Group::new("Production");
+    prod.parent = Some(east.id);
+    let mut other = Group::new("Production");
+    other.parent = Some(west.id);
+    let mut test = Group::new("Test");
+    test.parent = Some(east.id);
+    let blue = Profile::ssh("Blue", SshConfig::default());
+    let green = Profile::ssh("Green", SshConfig::default());
+    let desktop = |name: &str, group, ssh_profile| {
+        let mut profile = Profile::rdp(
+            name,
+            RdpConfig {
+                host: "127.0.0.1".into(),
+                username: "user".into(),
+                ssh_profile,
+                ..Default::default()
+            },
+        );
+        profile.group = group;
+        profile
+    };
+    let profiles = [
+        desktop("Desktop", Some(prod.id), None),
+        desktop("Desktop", Some(other.id), None),
+        desktop("Desktop", Some(test.id), None),
+        desktop("Lab", None, Some(blue.id)),
+        desktop("Office", Some(east.id), None),
+        desktop("Lab", None, Some(green.id)),
+    ];
+    let config = AppConfig {
+        profiles: vec![blue, green],
+        groups: vec![east, west, prod, other, test],
+        ..Default::default()
+    };
+    let (_dir, ws, cx) = workspace(app, config);
+    let current = ws.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let views = profiles.each_ref().map(|profile| {
+            let view = ws.open_test_desktop(profile, None, window, cx);
+            view.update(cx, |view, _| view.simulate_desktop())(1, 255);
+            view
+        });
+        window.toggle_fullscreen();
+        cx.notify();
+        views.last().unwrap().clone()
+    });
+    cx.run_until_parked();
+    current.read_with(cx, |view, _| {
+        let (_, titles) = view.desktop_titles();
+        assert_eq!(
+            titles,
+            [
+                "East / Production · Desktop",
+                "West / Production · Desktop",
+                "Test · Desktop",
+                "Blue · Lab",
+                "Office",
+                "Green · Lab",
+            ]
+        );
+        assert_eq!(view.fullscreen_title().as_ref(), "Green · Lab");
+    });
 }
 
 #[cfg(all(test, not(windows)))]

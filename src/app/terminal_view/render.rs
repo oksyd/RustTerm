@@ -10,16 +10,6 @@ use rustterm::i18n::tr;
 use rustterm::session::Command;
 use rustterm::terminal::Snapshot;
 
-fn needs_notice(error: bool, snapshot: Option<&Snapshot>) -> bool {
-    error
-        || snapshot.is_some_and(|s| {
-            s.shell.command_insert_blocked
-                || s.shell.command_unavailable
-                || s.viewport_evicted
-                || s.selection_invalidated
-        })
-}
-
 fn history_action(snapshot: &Snapshot) -> Option<&'static str> {
     (snapshot.display_offset > 0 && !snapshot.alternate_screen).then_some(if snapshot.new_output {
         i18n_key::TERMINAL_NEW_OUTPUT
@@ -112,15 +102,10 @@ impl TerminalView {
 
 impl TerminalView {
     fn header_notice(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !needs_notice(
-            self.error.is_some() && !(self.is_ssh() && self.runs.is_empty()),
+        let text = self.notices.header(
             self.snapshot.as_deref(),
-        ) {
-            return None;
-        }
-        let text = self
-            .feedback_text()
-            .filter(|text| self.dismissed_feedback.as_ref() != Some(text))?;
+            !(self.is_ssh() && self.runs.is_empty()),
+        )?;
         Some(
             div()
                 .flex()
@@ -148,12 +133,12 @@ impl TerminalView {
                     .on_click(cx.listener(|this, _, window, cx| this.show_feedback(window, cx))),
                 )
                 .child(
-                    pane_button("feedback-dismiss", self.index, Icon::Close).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.dismissed_feedback = this.feedback_text();
+                    pane_button("feedback-dismiss", self.index, Icon::Close)
+                        .debug_selector(|| "terminal-dismiss-notice".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notices.dismiss(this.snapshot.as_deref());
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
                 .into_any_element(),
         )
@@ -442,17 +427,12 @@ impl Render for TerminalView {
                     }),
                 )
                 .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                    let link = if super::links::link_modifier(event.modifiers)
-                        && event.pressed_button.is_none()
-                    {
-                        this.link_at_position(event.position, cx)
-                    } else {
-                        None
-                    };
-                    if this.hovered_link != link {
-                        this.hovered_link = link;
-                        cx.notify();
-                    }
+                    this.update_link_hover(
+                        event.position,
+                        event.modifiers,
+                        event.pressed_button.is_some(),
+                        cx,
+                    );
                     let button = match event.pressed_button {
                         Some(MouseButton::Left) => 0,
                         Some(MouseButton::Middle) => 1,
@@ -519,15 +499,20 @@ impl Render for TerminalView {
             .bg(rgb(self.settings.theme.background))
             .text_color(rgb(ui::colors().text))
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::search_key))
             .on_key_down(cx.listener(Self::key_down))
-            .on_modifiers_changed(
-                cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, _| {
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, window, cx| {
                     if !super::links::link_modifier(event.modifiers) {
                         this.link_press = None;
                     }
-                }),
-            )
+                    this.update_link_hover(
+                        window.mouse_position(),
+                        event.modifiers,
+                        this.selection_drag.is_some() || this.mouse_button.is_some(),
+                        cx,
+                    );
+                },
+            ))
             .when(!self.header_external, |root| {
                 root.child(self.render_header(window, cx))
             })
@@ -541,8 +526,21 @@ impl Render for TerminalView {
                     .header_bounds
                     .map_or(viewport, |b| b.size.width.min(viewport))
                     < px(520.);
+                // Mouse clicks keep the edit and IME composition in place. Tab can
+                // still focus each button independently for keyboard activation.
+                let query = self.search_input.read(cx).focus_handle();
+                let search_button = |button: gpui::Stateful<gpui::Div>| {
+                    let query = query.clone();
+                    button
+                        .tab_index(0)
+                        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                            window.prevent_default();
+                            query.focus(window);
+                        })
+                };
                 d.child(
                     div()
+                        .capture_key_down(cx.listener(Self::search_key))
                         .h(px(ui::SEARCH_HEIGHT))
                         .flex_shrink_0()
                         .flex()
@@ -582,7 +580,8 @@ impl Render for TerminalView {
                         .child(
                             div()
                                 .id(("case", pane_index))
-                                .tab_index(0)
+                                .debug_selector(|| "terminal-search-case".into())
+                                .map(search_button)
                                 .h(px(24.))
                                 .min_w(px(28.))
                                 .flex_shrink_0()
@@ -616,12 +615,14 @@ impl Render for TerminalView {
                         )
                         .child(
                             pane_button("prev", pane_index, Icon::ChevronUp)
-                                .tab_index(0)
+                                .debug_selector(|| "terminal-search-prev".into())
+                                .map(search_button)
                                 .on_click(cx.listener(|this, _, _, cx| this.next_match(true, cx))),
                         )
                         .child(
                             pane_button("next", pane_index, Icon::ChevronDown)
-                                .tab_index(0)
+                                .debug_selector(|| "terminal-search-next".into())
+                                .map(search_button)
                                 .on_click(cx.listener(|this, _, _, cx| this.next_match(false, cx))),
                         )
                         .child(
@@ -680,6 +681,98 @@ mod tests {
     use super::*;
     use rustterm::terminal::{SearchHighlight, Terminal};
 
+    #[gpui::test]
+    fn dismissing_a_notice_does_not_hide_the_next_failed_paste(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{connected_pair, terminal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, cx) = terminal(app, session, &dir);
+        let fail_paste = |cx: &mut gpui::VisualTestContext| {
+            pane.update_in(cx, |view, window, cx| {
+                window.activate_window();
+                view.paste_text(
+                    "x".repeat(rustterm::session::MAX_INPUT_BYTES + 1),
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        };
+        fail_paste(cx);
+        let dismiss = cx.debug_bounds("terminal-dismiss-notice").unwrap().center();
+        cx.simulate_click(dismiss, Default::default());
+        pane.update_in(cx, |_, _, cx| cx.notify());
+        cx.run_until_parked();
+        pane.update_in(cx, |view, _, cx| assert!(view.header_notice(cx).is_none()));
+        fail_paste(cx);
+        pane.update_in(cx, |view, _, cx| assert!(view.header_notice(cx).is_some()));
+        pane.update_in(cx, |view, _, cx| view.close(cx));
+    }
+
+    #[gpui::test]
+    fn repeated_failed_command_navigation_shows_the_notice_again(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{connected_pair, terminal};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, cx) = terminal(app, session, &dir);
+        let navigate = |cx: &mut gpui::VisualTestContext| {
+            let version = pane.update_in(cx, |view, window, cx| {
+                window.activate_window();
+                view.navigate_command(true, false, cx);
+                view.snapshot.as_ref().unwrap().version
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                cx.run_until_parked();
+                if pane.read_with(cx, |view, _| {
+                    view.runs[0].request_snapshot();
+                    view.snapshot.as_ref().is_some_and(|s| {
+                        s.version != version && s.shell.command_unavailable.is_some()
+                    })
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "command navigation did not settle"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        navigate(cx);
+        let dismiss = cx.debug_bounds("terminal-dismiss-notice").unwrap().center();
+        cx.simulate_click(dismiss, Default::default());
+        pane.update_in(cx, |view, _, cx| assert!(view.header_notice(cx).is_none()));
+        navigate(cx);
+        pane.update_in(cx, |view, _, cx| {
+            assert!(view.header_notice(cx).is_some());
+            view.close(cx);
+        });
+    }
+
+    #[test]
+    fn a_dismissed_shell_warning_returns_only_after_recovery() {
+        let mut term = Terminal::new(80, 24, 100);
+        let mut notices = super::super::feedback::Notices::default();
+        term.navigate_command(true, false);
+        let snapshot = term.snapshot();
+        let message = notices.header(Some(&snapshot), true).unwrap();
+        notices.dismiss(Some(&snapshot));
+        term.feed(b"ordinary output");
+        let refreshed = term.snapshot();
+        notices.retain_warnings(Some(&refreshed));
+        assert!(notices.header(Some(&refreshed), true).is_none());
+        term.scroll_to_bottom();
+        notices.retain_warnings(Some(&term.snapshot()));
+        term.navigate_command(true, false);
+        let repeated = term.snapshot();
+        notices.retain_warnings(Some(&repeated));
+        assert_eq!(notices.header(Some(&repeated), true), Some(message));
+    }
+
     #[test]
     fn navigating_to_a_match_on_the_last_row_keeps_history_out_of_canvas_notices() {
         let mut terminal = Terminal::new(12, 3, 32);
@@ -699,7 +792,11 @@ mod tests {
                 snapshot.lines[2].cells[0].search_highlight,
                 Some(SearchHighlight::Current)
             );
-            assert!(!needs_notice(false, Some(&snapshot)));
+            assert!(
+                super::super::feedback::Notices::default()
+                    .header(Some(&snapshot), true)
+                    .is_none()
+            );
             assert_eq!(
                 history_action(&snapshot),
                 Some(if output.is_empty() {

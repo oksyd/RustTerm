@@ -28,6 +28,9 @@ common-byte-size =
 
 common-cancel = Cancel
 
+common-caps-lock = Caps
+common-caps-lock-on = Caps Lock is on
+
 common-cli-help =
     RustTerm — native Ubuntu/Linux terminal
 

@@ -1,15 +1,16 @@
 use super::TerminalView;
-use crate::app::clipboard::{self, CopyTicket};
+use crate::app::clipboard::SelectionBuffer;
 use crate::app::pane::PaneEvent;
-use gpui::{AppContext, ClipboardItem, Context, Window};
+use gpui::{AppContext, Context, Window};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::session::{Command, MAX_INPUT_BYTES};
 
 #[derive(Clone, Copy)]
-enum SelectionBuffer {
-    Clipboard,
+enum CopySource {
+    Selection,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    Primary,
+    WholeHistory,
+    Block(u64, rustterm::terminal::BlockCopy),
 }
 
 fn copy_reply(
@@ -29,12 +30,30 @@ fn copy_reply(
 
 impl TerminalView {
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        self.copy_to(SelectionBuffer::Clipboard, None, cx);
+        self.copy_to(SelectionBuffer::Clipboard, CopySource::Selection, cx);
+    }
+
+    pub(super) fn select(&mut self, command: Command, cx: &mut Context<Self>) {
+        if self.chrome_blocked(cx) || self.show_final_alternate {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let source = if matches!(command, Command::SelectAll) {
+            CopySource::WholeHistory
+        } else {
+            CopySource::Selection
+        };
+        if self.flush_motion(cx) && self.send_input(command, false, cx) {
+            self.selection_drag = None;
+            self.selection_pointer = None;
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            self.copy_to(SelectionBuffer::Primary, source, cx);
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(super) fn copy_primary(&mut self, cx: &mut Context<Self>) {
-        self.copy_to(SelectionBuffer::Primary, None, cx);
+        self.copy_to(SelectionBuffer::Primary, CopySource::Selection, cx);
     }
 
     pub(super) fn copy_block(
@@ -43,15 +62,10 @@ impl TerminalView {
         part: rustterm::terminal::BlockCopy,
         cx: &mut Context<Self>,
     ) {
-        self.copy_to(SelectionBuffer::Clipboard, Some((id, part)), cx);
+        self.copy_to(SelectionBuffer::Clipboard, CopySource::Block(id, part), cx);
     }
 
-    fn copy_to(
-        &mut self,
-        target: SelectionBuffer,
-        block: Option<(u64, rustterm::terminal::BlockCopy)>,
-        cx: &mut Context<Self>,
-    ) {
+    fn copy_to(&mut self, target: SelectionBuffer, source: CopySource, cx: &mut Context<Self>) {
         match target {
             SelectionBuffer::Clipboard => self.copy_task.take(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -73,21 +87,21 @@ impl TerminalView {
             .as_ref()
             .is_some_and(|snapshot| snapshot.has_selection || snapshot.selection_invalidated);
         let lock_epoch = self.window_state.prompts.lock_epoch();
-        let ticket = match target {
-            SelectionBuffer::Clipboard => Some(clipboard::request(cx)),
+        let ticket = target.request(cx);
+        let receipt = match source {
+            CopySource::Selection => run.copy_selection(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            SelectionBuffer::Primary => None,
+            CopySource::WholeHistory => run.selection_for_paste(),
+            CopySource::Block(id, part) => run.copy_command_block(id, part),
         };
-        let receipt = match block.map_or_else(
-            || run.copy_selection(),
-            |(id, part)| run.copy_command_block(id, part),
-        ) {
+        let receipt = match receipt {
             Ok(receipt) => receipt,
             Err(error) => {
                 if !matches!(target, SelectionBuffer::Clipboard) {
+                    ticket.publish(String::new(), cx);
                     return;
                 }
-                self.error = Some(rustterm::i18n::Message::with_arg(
+                self.notices.report(rustterm::i18n::Message::with_arg(
                     i18n_key::TERMINAL_COPY_FAILED_ERROR,
                     "error",
                     rustterm::i18n::Message::from_error(error),
@@ -97,7 +111,7 @@ impl TerminalView {
                 return;
             }
         };
-        if matches!(target, SelectionBuffer::Clipboard) && self.error.take().is_some() {
+        if matches!(target, SelectionBuffer::Clipboard) && self.notices.clear_error() {
             cx.emit(PaneEvent::Activity);
             cx.notify();
         }
@@ -107,36 +121,34 @@ impl TerminalView {
                 if this.generation == generation
                     && this.window_state.prompts.lock_epoch() == lock_epoch
                     && !this.window_state.is_locked()
-                    && ticket.as_ref().is_none_or(CopyTicket::is_current)
+                    && ticket.is_current(cx)
                     && (matches!(target, SelectionBuffer::Clipboard)
-                        || (this.visible
-                            && this.window_state.visibility.is_visible()
-                            && !this.chrome_blocked(cx)))
+                        || (this.window_state.visibility.is_visible() && !this.chrome_blocked(cx)))
                     && !this.show_final_alternate
                     && this
                         .runs
                         .get(this.viewed_run)
                         .is_some_and(|run| run.id() == run_id && !run.is_evicted())
                 {
-                    let text = match copy_reply(result, block.is_some(), expected_selection) {
+                    let text = match copy_reply(
+                        result,
+                        matches!(source, CopySource::Block(..)),
+                        expected_selection,
+                    ) {
                         Ok(Some(text)) => text,
+                        // An unavailable or oversized selection must not paste its predecessor.
+                        Ok(None) | Err(_) if !matches!(target, SelectionBuffer::Clipboard) => {
+                            String::new()
+                        }
                         Ok(None) => return,
                         Err(message) => {
-                            if !matches!(target, SelectionBuffer::Clipboard) {
-                                return;
-                            }
-                            this.error = Some(message.into());
+                            this.notices.report(message.into());
                             cx.emit(PaneEvent::Activity);
                             cx.notify();
                             return;
                         }
                     };
-                    let item = ClipboardItem::new_string(text);
-                    match target {
-                        SelectionBuffer::Clipboard => crate::app::clipboard::write(cx, item),
-                        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                        SelectionBuffer::Primary => cx.write_to_primary(item),
-                    }
+                    ticket.publish(text, cx);
                 }
             });
         });
@@ -148,29 +160,64 @@ impl TerminalView {
     }
 
     pub fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.accepts_text_input(window) {
-            return;
-        }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
-        self.paste_text(text, window, cx);
+        self.paste_from(SelectionBuffer::Clipboard, window, cx);
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(super) fn paste_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_from(SelectionBuffer::Primary, window, cx);
+    }
+
+    fn paste_from(&mut self, buffer: SelectionBuffer, window: &mut Window, cx: &mut Context<Self>) {
         if !self.accepts_text_input(window) {
             return;
         }
-        if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
-            self.paste_text(text, window, cx);
+        self.pending_paste.take();
+        if let Some(copy) = buffer.pending_paste(cx) {
+            let epoch = self.window_state.prompts.lock_epoch();
+            let generation = self.generation;
+            self.pending_paste = Some(cx.spawn_in(window, async move |this, cx| {
+                let Ok(selection) = copy.await else { return };
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if view.generation == generation
+                        && view.window_state.prompts.lock_epoch() == epoch
+                        && view.accepts_text_input(window)
+                        && !view.input_composing(cx)
+                        && let Some(text) = selection.current(cx)
+                    {
+                        view.paste_selection(buffer, text, window, cx);
+                    }
+                });
+            }));
+            return;
+        }
+        if let Some(text) = buffer.read_text(cx) {
+            self.paste_selection(buffer, text, window, cx);
         }
     }
 
+    fn paste_selection(
+        &mut self,
+        buffer: SelectionBuffer,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() && !matches!(buffer, SelectionBuffer::Clipboard) {
+            self.notices
+                .report(i18n_key::TERMINAL_PRIMARY_PASTE_UNAVAILABLE.into());
+            cx.emit(PaneEvent::Activity);
+            cx.notify();
+            return;
+        }
+        self.paste_text(text, window, cx);
+    }
+
     pub(super) fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_paste.take();
         if text.len() > MAX_INPUT_BYTES {
-            self.error =
-                Some(i18n_key::TERMINAL_PASTE_NOT_SENT_A_SINGLE_PASTE_IS_LIMITED_TO_64.into());
+            self.notices
+                .report(i18n_key::TERMINAL_PASTE_NOT_SENT_A_SINGLE_PASTE_IS_LIMITED_TO_64.into());
             cx.emit(PaneEvent::Activity);
             cx.notify();
             return;
@@ -214,9 +261,15 @@ impl TerminalView {
             }
             if let Some(preview) = &mut this.paste_preview {
                 preview.send_error = None;
+                preview.confirm_pressed = false;
             }
         });
         let observer = cx.observe(&input, |_, _, cx| cx.notify());
+        let blur = cx.on_blur(&input.read(cx).focus_handle(), window, |this, _, _| {
+            if let Some(preview) = &mut this.paste_preview {
+                preview.confirm_pressed = false;
+            }
+        });
         input.read(cx).focus(window);
         self.paste_preview = Some(super::paste_preview::PastePreview {
             input,
@@ -225,7 +278,8 @@ impl TerminalView {
             run: self.runs[self.viewed_run].id(),
             filtered,
             send_error: None,
-            _input_subscriptions: [subscription, observer],
+            confirm_pressed: false,
+            _input_subscriptions: [subscription, observer, blur],
         });
         cx.notify();
     }
@@ -244,6 +298,210 @@ fn clean_paste(mut clean: String) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::app::clipboard;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn select_all_then_middle_paste_uses_the_new_selection_without_changing_clipboard(
+        app: &mut gpui::TestAppContext,
+    ) {
+        check_primary_paste(
+            app,
+            "new first\r\nnew second\r\n",
+            |pane, window, cx| {
+                pane.key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("ctrl-shift-a").unwrap(),
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+            },
+            Some("new first\nnew second"),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn oversized_select_all_cannot_replay_the_previous_primary_text(
+        app: &mut gpui::TestAppContext,
+    ) {
+        check_primary_paste(
+            app,
+            &"x".repeat(MAX_INPUT_BYTES + 1),
+            |pane, _, cx| pane.select(Command::SelectAll, cx),
+            None,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn selecting_command_output_publishes_just_the_output(app: &mut gpui::TestAppContext) {
+        check_primary_paste(
+            app,
+            "\x1b]133;A\x07$ \x1b]133;B\x07list\r\n\x1b]133;C\x07new first\r\nnew second\r\n\x1b]133;D;0\x07",
+            |pane, _, cx| pane.select_command_output(cx),
+            Some("new first\nnew second"),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_primary_paste(
+        app: &mut gpui::TestAppContext,
+        output: &str,
+        select: impl FnOnce(&mut TerminalView, &mut Window, &mut Context<TerminalView>),
+        expected: Option<&str>,
+    ) {
+        use super::super::test_support::{connected_pair, terminal};
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (session, mut peer) = connected_pair();
+        let (pane, cx) = terminal(app, session, &dir);
+        cx.update(|window, cx| {
+            window.activate_window();
+            pane.read(cx).focus.focus(window);
+            cx.write_to_primary(gpui::ClipboardItem::new_string("old\nselection".into()));
+            clipboard::write(cx, gpui::ClipboardItem::new_string("regular".into()));
+        });
+        cx.run_until_parked();
+        // Reflow invalidates command anchors. Produce output after the initial layout.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while pane.update_in(cx, |pane, _, _| {
+            pane.flush_resize();
+            pane.resize.is_pending()
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "initial terminal layout did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        write!(peer, "{output}\x1b]7;file://test/ready\x07").unwrap();
+        while !pane.read_with(cx, |pane, _| {
+            pane.runs[0].current_directory().as_deref() == Some("/ready")
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "terminal did not receive the fixture"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pane.update_in(cx, |pane, window, cx| {
+            assert!(pane.accepts_text_input(window));
+            select(pane, window, cx);
+            pane.paste_primary(window, cx);
+            assert!(
+                pane.paste_preview.is_none(),
+                "pasted the old primary selection"
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            cx.run_until_parked();
+            if pane.read_with(cx, |view, cx| {
+                let primary = cx.read_from_primary().unwrap().text().unwrap();
+                if let Some(expected) = expected {
+                    let Some(preview) = &view.paste_preview else {
+                        return false;
+                    };
+                    let text = preview.input.read(cx).value();
+                    assert_eq!(text.trim_end(), expected);
+                    assert_eq!(primary, text);
+                } else {
+                    assert!(view.paste_preview.is_none());
+                    if primary == "old\nselection" || view.notices.error().is_none() {
+                        return false;
+                    }
+                    assert!(primary.is_empty());
+                    assert!(view.feedback_text().unwrap().contains("Ctrl+Shift+C"));
+                }
+                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "regular");
+                true
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing middle-click paste");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pane.update_in(cx, |pane, _, cx| pane.close(cx));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn cross_tab_paste_waits_for_the_selected_output_and_keeps_multiline_confirmation(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::interaction::WindowState;
+        use rustterm::config::{AppPaths, Settings};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(dir.path().to_owned())).unwrap();
+        let (_server, _, [first, second]) =
+            crate::app::test_ssh::with_output(dir.path(), "new first\r\nnew second\r\n");
+        let (target, cx) = app.add_window_view(|window, cx| {
+            TerminalView::new(
+                1,
+                "Target".into(),
+                Ok(second),
+                &Settings::default(),
+                WindowState::new(window, &paths),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            target.read(cx).focus.focus(window);
+        });
+        cx.run_until_parked();
+        // Copy and paste in one UI turn so the selection reply is still in flight.
+        let source = target.update_in(cx, |view, window, cx| {
+            clipboard::write(cx, gpui::ClipboardItem::new_string("old\nclipboard".into()));
+            let source = cx.new(|cx| {
+                TerminalView::new(
+                    0,
+                    "Source".into(),
+                    Ok(first),
+                    &Settings::default(),
+                    view.window_state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            source.update(cx, |source, cx| {
+                source.send(Command::SelectAll, cx);
+                source.copy_selection(cx);
+                source.set_visible(false, cx);
+            });
+            view.paste(window, cx);
+            assert!(
+                view.paste_preview.is_none(),
+                "pasted the previous clipboard"
+            );
+            source
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            cx.run_until_parked();
+            if let Some(text) = target.read_with(cx, |view, cx| {
+                view.paste_preview
+                    .as_ref()
+                    .map(|p| p.input.read(cx).value().to_owned())
+            }) {
+                assert_eq!(text.trim_end(), "new first\nnew second");
+                break;
+            }
+            assert!(Instant::now() < deadline, "paste did not reach the new tab");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        source.update_in(cx, |view, _, cx| view.close(cx));
+        target.update_in(cx, |view, _, cx| view.close(cx));
+    }
 
     #[test]
     fn explicit_copy_reports_interruption_and_expiry_but_keeps_empty_selection_quiet() {

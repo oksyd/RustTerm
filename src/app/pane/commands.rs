@@ -53,6 +53,18 @@ impl PaneCommand {
             .unwrap_or_default()
     }
 
+    /// Consume recognized shortcuts even when a repeated press has no action.
+    /// Only pane navigation is continuous.
+    pub fn key_event(
+        self,
+        event: &gpui::KeyDownEvent,
+        pane: usize,
+        host: &crate::app::interaction::WindowState,
+        cx: &gpui::App,
+    ) -> Option<PaneEvent> {
+        (self == Self::NextPane || host.shortcuts.press(event, cx)).then(|| self.event(pane))
+    }
+
     pub fn event(self, pane: usize) -> PaneEvent {
         match self {
             Self::NewTab => PaneEvent::NewTab,

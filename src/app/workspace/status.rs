@@ -22,6 +22,7 @@ pub(super) enum NoticeSource {
     Save,
     Sync,
     RdpFile,
+    RdpStaging,
     Session(usize),
     Profile(rustterm::config::Uuid),
 }
@@ -205,6 +206,7 @@ impl Workspace {
                 .iter()
                 .find(|p| p.id == id)
                 .map(|p| p.name.clone()),
+            NoticeSource::RdpStaging => Some("RDP".to_owned()),
             NoticeSource::RdpFile => Some(".rdp".to_owned()),
             NoticeSource::Save => Some(tr(i18n_key::WORKSPACE_GLOBAL_SETTINGS).into()),
             NoticeSource::Sync => Some("Git".to_owned()),

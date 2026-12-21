@@ -56,6 +56,7 @@ pub(super) enum MenuAction {
     FilterType(Option<super::connection_kind::ConnectionKind>),
     ActivateTab(usize),
     ShowTransfers(super::transfers::TransferTarget),
+    ReviewRdpFiles,
     ShowNotice { id: u64, pane: Option<usize> },
     Palette,
     QuickOpen,
@@ -515,6 +516,12 @@ impl Workspace {
                     shortcut: "",
                     action: MenuAction::ShowTransfers(entry.target),
                 })
+                .chain(super::transfers::storage_label(cx).map(|label| MenuItem {
+                    label: label.into(),
+                    details: Vec::new(),
+                    shortcut: "",
+                    action: MenuAction::ReviewRdpFiles,
+                }))
                 .collect(),
             Menu::Tabs(host) => self.tab_menu_entries(host, cx),
             Menu::Profile(_)
@@ -945,6 +952,7 @@ impl Workspace {
                 self.session_filter.read(cx).focus_handle().focus(window);
             }
             ShowTransfers(id) => self.show_transfers(id, window, cx),
+            ReviewRdpFiles => self.review_rdp_files(window, cx),
             ShowNotice { id, .. } => self.reveal_notice(id, window, cx),
             ActivateTab(id) => self.select_hosted_tab(id, window, cx),
             NewTabSession | SessionAlias | SetTabPinned(_) | CloseTab | CloseOtherTabs

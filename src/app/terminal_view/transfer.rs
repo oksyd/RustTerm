@@ -135,15 +135,21 @@ impl TerminalView {
             self.disconnect(cx);
             return;
         }
+        let Some(permit) = self.window_state.prompts.acquire() else {
+            return;
+        };
         let generation = self.generation;
         transfer::confirm_disconnect(
             &self.operation_target(),
             warnings,
-            &self.window_state.prompts,
+            permit,
             window,
             cx,
-            move |view, cx| {
-                if generation == view.generation && view.is_running() {
+            move |view, decision, _, cx| {
+                if decision == transfer::DisconnectDecision::Confirm
+                    && generation == view.generation
+                    && view.is_running()
+                {
                     view.disconnect(cx);
                 }
             },
@@ -205,7 +211,7 @@ impl TerminalView {
         if !self.window_state.is_locked()
             && let Some((_, location)) = self.last_download()
         {
-            locations::show_from(location, cx, |this, error| this.error = Some(error));
+            locations::show_from(location, cx, |this, error| this.notices.report(error));
         }
     }
 
@@ -267,7 +273,7 @@ impl TerminalView {
                             | rustterm::session::SendError::Closed
                     )
                 {
-                    this.error = Some(rustterm::i18n::Message::with_arg(
+                    this.notices.report(rustterm::i18n::Message::with_arg(
                         i18n_key::TERMINAL_FILE_TRANSFER_REQUEST_WAS_NOT_ACCEPTED_ERROR,
                         "error",
                         rustterm::i18n::Message::from_error(error),
@@ -284,7 +290,7 @@ impl TerminalView {
             && let Err(error) = run.cancel_zmodem(id)
             && error != rustterm::session::SendError::NoTransfer
         {
-            self.error = Some(rustterm::i18n::Message::with_arg(
+            self.notices.report(rustterm::i18n::Message::with_arg(
                 i18n_key::TERMINAL_COULD_NOT_CANCEL_FILE_TRANSFER_ERROR,
                 "error",
                 rustterm::i18n::Message::from_error(error),
@@ -313,9 +319,26 @@ impl TerminalView {
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
-        let result = show_transfer_details(&status, window, cx);
+        let (result, dialog) = show_transfer_details(&status, window, cx);
+        let updates = dialog.map(|dialog| {
+            cx.subscribe_self(move |view, event, cx| {
+                if !matches!(event, crate::app::pane::PaneEvent::TransferChanged) {
+                    return;
+                }
+                match &view.zmodem {
+                    Some((run, status)) if (*run, status.id) == (run_id, id) => {
+                        let (detail, error) = transfer_details(status);
+                        dialog.update(detail, error, cx);
+                    }
+                    // Expiring the success banner should not interrupt reading the result.
+                    None if view.history_run() == Some(run_id) => {}
+                    _ => dialog.close(cx),
+                }
+            })
+        });
         cx.spawn_in(window, async move |_, _| {
             let _ = result.await;
+            drop(updates);
             drop(permit);
         })
         .detach();
@@ -587,9 +610,12 @@ fn show_transfer_details(
     status: &ZmodemStatus,
     window: &mut Window,
     cx: &mut gpui::App,
-) -> impl Future<Output = Option<usize>> + use<> {
+) -> (
+    impl Future<Output = Option<usize>> + use<>,
+    Option<ui::prompt::TransferDialog>,
+) {
     let (detail, error) = transfer_details(status);
-    ui::prompt::transfer_details(
+    ui::prompt::TransferDialog::open(
         tr(i18n_key::TERMINAL_FILE_TRANSFER),
         &detail,
         error,
@@ -829,7 +855,7 @@ mod presentation_tests {
         status.files.push("saved/path".into());
         let response = cx.update(|window, cx| {
             ui::prompt::install(cx);
-            show_transfer_details(&status, window, cx)
+            show_transfer_details(&status, window, cx).0
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("home enter");

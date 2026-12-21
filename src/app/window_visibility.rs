@@ -132,6 +132,11 @@ impl WindowVisibility {
         self.monitor.state.visible.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn simulate_visibility(&self, visible: bool) {
+        self.monitor.state.set_visible(visible);
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.monitor.state.changes.subscribe()
     }

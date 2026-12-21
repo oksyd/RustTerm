@@ -196,16 +196,17 @@ impl Workspace {
                     .iter()
                     .find(|profile| profile.id == original.id)
             });
-            match (pane, saved.map(|profile| &profile.connection)) {
-                (crate::app::pane::Pane::Terminal(view), Some(Connection::Ssh(config))) => {
+            match (
+                pane,
+                saved.map(|profile| (&profile.name, &profile.connection)),
+            ) {
+                (crate::app::pane::Pane::Terminal(view), Some((_, Connection::Ssh(config)))) => {
                     view.update(cx, |view, cx| {
                         view.set_configured_production(config.production_protection, cx)
                     });
                 }
-                (crate::app::pane::Pane::Rdp(view), Some(Connection::Rdp(config))) => {
-                    view.update(cx, |view, cx| {
-                        view.set_background_audio_mute(config.mute_audio_in_background, cx)
-                    });
+                (crate::app::pane::Pane::Rdp(view), Some((title, Connection::Rdp(config)))) => {
+                    view.update(cx, |view, cx| view.apply_live_profile(title, config, cx));
                 }
                 _ => {}
             }
@@ -1037,6 +1038,48 @@ mod tests {
     use super::*;
     use rustterm::config::CredentialRef;
     use rustterm::config::{RedisConfig, SqlConfig, SshConfig};
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn renaming_a_live_desktop_updates_the_switcher_until_the_target_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let profile = Profile::rdp("Lab", rustterm::config::RdpConfig::default());
+        let config = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let desktop = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let view = ws.open_test_desktop(&profile, None, window, cx);
+            view.update(cx, |view, _| view.simulate_desktop())(1, 255);
+            window.toggle_fullscreen();
+            cx.notify();
+            view
+        });
+        cx.run_until_parked();
+        desktop.read_with(cx, |view, _| {
+            assert_eq!(view.desktop_titles(), ("Lab", vec!["Lab"]))
+        });
+        for (name, replace) in [("Work", false), ("Other", true)] {
+            owner.update_in(cx, |ws, _, cx| {
+                let mut config = ws.config.clone();
+                let saved = &mut config.profiles[0];
+                saved.name = name.into();
+                if replace && let Connection::Rdp(config) = &mut saved.connection {
+                    config.host = "other.example.org".into();
+                }
+                ws.adopt_committed_config(config, true, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            desktop.read_with(cx, |view, _| {
+                assert_eq!(view.diagnostic_state(), "connected");
+                assert_eq!(view.desktop_titles(), ("Work", vec!["Work"]));
+            });
+        }
+    }
 
     #[gpui::test]
     fn editing_a_target_cannot_redirect_a_previously_saved_session(app: &mut gpui::TestAppContext) {

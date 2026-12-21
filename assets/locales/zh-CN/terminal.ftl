@@ -223,6 +223,7 @@ terminal-paste-edit-too-large = 预览未更改。请修改内容或重新粘贴
 terminal-paste-edit-unsupported = 预览未更改。请修改内容或重新粘贴不含控制字符的文本。
 
 terminal-paste-not-sent-a-single-paste-is-limited-to-64 = 粘贴未发送：单次粘贴上限为 64 KiB
+terminal-primary-paste-unavailable = 没有可用的中键粘贴内容。全选超过 64 KiB 时请按 Ctrl+Shift+C 复制。
 
 terminal-paste-preview-truncated = { "\u000A" }…（预览截断，发送完整文本）
 
@@ -379,7 +380,6 @@ terminal-zmodem-select-a-download-folder = ZMODEM：选择下载保存目录
 terminal-zmodem-select-files-to-upload = ZMODEM：选择上传文件
 
 terminal-reconnect-in-this-tab = 重新连接（Ctrl+Shift+R）：复用当前标签，之前的输出可在早期连接记录中查看。
-terminal-reconnect-ended-session = 重新连接当前已断开的终端会话
 terminal-status-executing = { " " }· 执行命令中
 terminal-status-history-search = { " " }· 历史搜索中
 terminal-interaction-history-supported = 当前 Shell 支持在状态栏显示增量历史搜索。

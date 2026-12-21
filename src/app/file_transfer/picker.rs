@@ -52,9 +52,9 @@ impl TransferRequest {
 
     fn purpose(&self) -> Purpose {
         match self {
-            Self::UploadTo(_) => Purpose::UploadItems,
+            Self::UploadTo(directory) => Purpose::UploadItems(directory.clone()),
             Self::SaveAs(entry) => Purpose::SaveFile(entry.name.clone()),
-            Self::DownloadInto(_) => Purpose::DownloadDirectory,
+            Self::DownloadInto(entries) => Purpose::DownloadItems(entries.len()),
         }
     }
 
@@ -134,6 +134,10 @@ impl FileTransferView {
         );
     }
 
+    pub(super) fn download_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.download_entries(self.selected_entries(), window, cx);
+    }
+
     pub(super) fn download_entries(
         &mut self,
         entries: Vec<SftpEntry>,
@@ -163,6 +167,12 @@ impl FileTransferView {
             cx.notify();
             return;
         }
+        if entries.len() > self.queue.available() {
+            self.blocked_download = Some(entries.len());
+            self.error = None;
+            cx.notify();
+            return;
+        }
         self.pick_transfer(TransferRequest::download(entries), window, cx);
     }
 
@@ -172,7 +182,7 @@ impl FileTransferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editor_unavailable_reason().is_some() {
+        if self.unavailable_reason(false).is_some() {
             return;
         }
         let Some(row) = self
@@ -269,9 +279,24 @@ impl FileTransferView {
         self.prompt_pending = true;
         let generation = self.generation;
         let connection = self.terminal.read(cx).operation_target();
-        let response = local_picker::pick(request.purpose(), &connection, window, cx);
+        let capacity = cx.new(|_| self.queue.available());
+        let slots = capacity.clone();
+        let observer = cx.observe_self(move |view, cx| {
+            let available = view.queue.available();
+            if available != *slots.read(cx) {
+                slots.write(cx, available);
+            }
+        });
+        let response = local_picker::pick_with_capacity(
+            request.purpose(),
+            &connection,
+            Some(capacity),
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let paths = response.await;
+            drop(observer);
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
                     return;
@@ -311,6 +336,17 @@ mod tests {
     }
 
     #[test]
+    fn upload_uses_the_same_remote_folder_for_the_picker_and_jobs() {
+        let plan = TransferRequest::UploadTo("/srv/reports".into());
+        let Purpose::UploadItems(folder) = plan.purpose() else {
+            panic!("expected an upload picker");
+        };
+        assert_eq!(folder, "/srv/reports");
+        let jobs = plan.jobs(&[PathBuf::from("report.txt")]).unwrap();
+        assert_eq!(jobs[0].remote, format!("{folder}/report.txt"));
+    }
+
+    #[test]
     fn a_single_file_keeps_the_chosen_save_name_while_folders_and_batches_keep_remote_names() {
         let folder = PathBuf::from("destination");
         let remote_file = entry("source.txt", false);
@@ -330,7 +366,9 @@ mod tests {
 
         for batch in [vec![remote_dir.clone()], vec![remote_dir, remote_file]] {
             let plan = TransferRequest::download(batch.clone());
-            assert!(matches!(plan.purpose(), Purpose::DownloadDirectory));
+            assert!(
+                matches!(plan.purpose(), Purpose::DownloadItems(count) if count == batch.len())
+            );
             let jobs = plan.jobs(std::slice::from_ref(&folder)).unwrap();
             let destinations: Vec<_> = jobs.into_iter().map(|job| job.local).collect();
             assert_eq!(

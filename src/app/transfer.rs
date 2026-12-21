@@ -1,5 +1,5 @@
 //! Read-only transfer summaries. The protocol views own their jobs and controls.
-use crate::app::{file_transfer::format_bytes, interaction::PromptGate, ui::Icon};
+use crate::app::{file_transfer::format_bytes, interaction::PromptPermit, ui::Icon};
 use gpui::{Context, PromptLevel, Task, Window};
 use rustterm::config::Uuid;
 use rustterm::i18n::{messages as key, tr};
@@ -23,18 +23,22 @@ impl Direction {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DisconnectDecision {
+    Confirm,
+    Cancel,
+    Invalidated,
+}
+
 /// Only an explicit disconnect with work at risk needs an extra confirmation.
 pub(super) fn confirm_disconnect<V: 'static>(
     name: &str,
     warnings: Vec<&'static str>,
-    gate: &PromptGate,
+    permit: PromptPermit,
     window: &mut Window,
     cx: &mut Context<V>,
-    finish: impl FnOnce(&mut V, &mut Context<V>) + 'static,
+    finish: impl FnOnce(&mut V, DisconnectDecision, &mut Window, &mut Context<V>) + 'static,
 ) {
-    let Some(permit) = gate.acquire() else {
-        return;
-    };
     let answer = window.prompt(
         PromptLevel::Warning,
         &rustterm::trf!(key::WORKSPACE_DISCONNECT_NAMED_SESSION, name = name),
@@ -42,14 +46,16 @@ pub(super) fn confirm_disconnect<V: 'static>(
         &[tr(key::COMMON_CANCEL), tr(key::COMMON_DISCONNECT)],
         cx,
     );
-    cx.spawn(async move |this, cx| {
-        let yes = answer.await == Ok(1);
-        let _ = this.update(cx, |this, cx| {
-            let valid = permit.is_valid();
+    cx.spawn_in(window, async move |this, cx| {
+        let answer = answer.await;
+        let _ = this.update_in(cx, |this, window, cx| {
+            let decision = match (permit.is_valid(), answer) {
+                (true, Ok(1)) => DisconnectDecision::Confirm,
+                (true, Ok(0)) => DisconnectDecision::Cancel,
+                _ => DisconnectDecision::Invalidated,
+            };
             drop(permit);
-            if yes && valid {
-                finish(this, cx);
-            }
+            finish(this, decision, window, cx);
             cx.notify();
         });
     })

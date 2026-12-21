@@ -20,7 +20,8 @@ impl TerminalView {
         if let Some(run) = self.runs.get(self.viewed_run)
             && let Err(error) = run.send_shell_action(action)
         {
-            self.error = Some(rustterm::i18n::Message::from_error(error));
+            self.notices
+                .report(rustterm::i18n::Message::from_error(error));
             cx.notify();
         }
     }
@@ -78,9 +79,7 @@ impl TerminalView {
     }
 
     pub(super) fn select_command_output(&mut self, cx: &mut Context<Self>) {
-        if !self.chrome_blocked(cx) && !self.show_final_alternate {
-            self.send(Command::SelectCommandOutput { id: None }, cx);
-        }
+        self.select(Command::SelectCommandOutput { id: None }, cx);
     }
 
     pub fn offer_restore_directory(&mut self, path: Option<String>, cx: &mut Context<Self>) {
@@ -255,7 +254,7 @@ impl TerminalView {
         if let Some(output) = command.and_then(|command| command.output.as_deref()) {
             crate::app::clipboard::write(cx, ClipboardItem::new_string(output.to_string()));
         } else {
-            self.error = Some(
+            self.notices.report(
                 if command.is_some_and(|command| command.output_cache_disabled) {
                     i18n_key::TERMINAL_COMMAND_OUTPUT_CACHE_WAS_DISABLED
                 } else {

@@ -1,6 +1,5 @@
 use super::clipboard::{ClipboardRead, Feedback};
 use super::*;
-use crate::app::local_picker::{self, Purpose};
 use crate::app::text_input::alt_gr_text;
 use gpui::{
     ClipboardEntry, ClipboardItem, DispatchPhase, EntityInputHandler, KeyDownEvent, KeyUpEvent,
@@ -473,8 +472,9 @@ impl RdpView {
             && window.is_window_active()
             && !self.closed
         {
-            self.toolbar_focus.resume_remote = self.menu_control();
+            let resume = self.menu_control();
             self.release_control(cx);
+            self.toolbar_focus.resume_remote = resume;
             self.toolbar_focus
                 .handle(if self.can_switch_desktop() {
                     fullscreen::ToolbarButton::Session
@@ -489,8 +489,10 @@ impl RdpView {
         // Local workspace shortcuts are available only after releasing control.
         if !self.captures_keyboard() && mods.control && !mods.alt && !mods.platform {
             if let Some(command) = crate::app::pane::PaneCommand::from_key(key) {
-                self.release_input();
-                cx.emit(command.event(self.index));
+                if let Some(action) = command.key_event(event, self.index, &self.window_state, cx) {
+                    self.release_input();
+                    cx.emit(action);
+                }
                 window.prevent_default();
                 cx.stop_propagation();
                 return;
@@ -525,9 +527,9 @@ impl RdpView {
             return;
         }
         if let Some(shortcut) = paste {
-            self.start_clipboard_action(Some(shortcut), window, cx);
-            window.prevent_default();
-            cx.stop_propagation();
+            if self.window_state.shortcuts.consume(event, window, cx) {
+                self.start_clipboard_action(Some(shortcut), window, cx);
+            }
             return;
         }
         if self.config.clipboard && copy_shortcut(&key.key, mods) && !self.start_remote_copy(cx) {
@@ -550,7 +552,10 @@ impl RdpView {
             .local
             .map_or_else(|| window.capslock().on, |locks| locks.caps_lock);
         if let Some((scancode, mods)) = key_scancode_with_caps(key, window.modifiers(), caps) {
-            if self.sync_modifiers(mods, cx)
+            // A picker can close on key-down. Repeat only a press that this
+            // desktop received, never the local key that dismissed the picker.
+            if (!event.is_held || self.pressed_keys.contains(&scancode))
+                && self.sync_modifiers(mods, cx)
                 && self.send(
                     RdpCommand::Key {
                         scancode,
@@ -581,12 +586,7 @@ impl RdpView {
             && self.fullscreen
             && self.toolbar_focus.focused(window).is_some()
         {
-            let resume = self.toolbar_focus.resume_remote.take();
-            self.focus.focus(window);
-            if let Some(previous) = resume {
-                self.resume_control(previous, window, cx);
-            }
-            self.hide_fullscreen_bar_later(cx);
+            self.return_from_toolbar(window, cx);
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -753,7 +753,7 @@ impl RdpView {
         if self.zoom != Zoom::Actual
             || !self.has_desktop()
             || !self.input_enabled()
-            || self.relative.enabled
+            || self.relative.captured()
             || self.toolbar_position.is_pressed()
         {
             return;
@@ -914,7 +914,15 @@ impl RdpView {
                     if self.send(RdpCommand::PasteRemote(shortcut), cx) {
                         self.wait_for_remote_file_read(cx);
                     }
-                } else {
+                } else if let Some(sender) = &self.sender {
+                    // The picker publishes only the file list. Coalesce explicit
+                    // paste gestures until this offer is acknowledged.
+                    self.clipboard.pending_paste = Some(clipboard::PendingPaste {
+                        source: clipboard::PasteSource::SelectedFiles(sequence),
+                        application: self.applications.active,
+                        input: sender.watch_paste_input(),
+                        shortcuts: vec![shortcut],
+                    });
                     self.clipboard.feedback = Some(Feedback::Waiting);
                 }
                 cx.emit(PaneEvent::Activity);
@@ -922,8 +930,8 @@ impl RdpView {
                 return;
             }
         }
-        let source =
-            paste.and_then(|_| clipboard::TextSource::capture(sequence, files_enabled, &local));
+        let source = paste
+            .and_then(|_| clipboard::PasteSource::capture_text(sequence, files_enabled, &local));
         if let Some(shortcut) = paste
             && let Some(pending) = &mut self.clipboard.pending_paste
             && Some(&pending.source) == source.as_ref()
@@ -932,8 +940,8 @@ impl RdpView {
         {
             // Keep the first publication alive while its clipboard formats are
             // being read or acknowledged. Every accepted gesture keeps its chord.
-            if pending.repeats.len() < 32 {
-                pending.repeats.push(shortcut);
+            if pending.shortcuts.len() < 32 {
+                pending.shortcuts.push(shortcut);
             } else {
                 self.clipboard.feedback =
                     Some(Feedback::Rejected(rustterm::rdp::RdpError::InputBusy));
@@ -947,11 +955,11 @@ impl RdpView {
         };
         let Some(sender) = &self.sender else { return };
         let input = sender.watch_paste_input();
-        self.clipboard.pending_paste = source.map(|source| clipboard::PendingTextPaste {
+        self.clipboard.pending_paste = source.map(|source| clipboard::PendingPaste {
             source,
             application: self.applications.active,
             input: input.clone(),
-            repeats: Vec::new(),
+            shortcuts: Vec::new(),
         });
         let cancel = Arc::new(AtomicBool::new(false));
         let read_cancel = cancel.clone();
@@ -1069,15 +1077,11 @@ impl RdpView {
         cx.notify();
     }
 
-    pub(super) fn confirmed_text_pastes(
-        &mut self,
-        window: &Window,
-        cx: &App,
-    ) -> Vec<RdpPasteShortcut> {
+    pub(super) fn confirmed_pastes(&mut self, window: &Window, cx: &App) -> Vec<RdpPasteShortcut> {
         let Some(pending) = self.clipboard.pending_paste.take() else {
             return Vec::new();
         };
-        if pending.repeats.is_empty()
+        if pending.shortcuts.is_empty()
             || pending.input.is_cancelled()
             || self.applications.active != pending.application
             || !self.input_enabled()
@@ -1087,12 +1091,24 @@ impl RdpView {
             return Vec::new();
         }
         let current = match &pending.source {
-            clipboard::TextSource::Sequence(number) => file_clipboard::sequence() == Some(*number),
-            clipboard::TextSource::Text(text) => {
+            clipboard::PasteSource::SelectedFiles(sequence) => {
+                self.remote_input_enabled()
+                    && self.clipboard.files_ready()
+                    && self.config.clipboard
+                    && self.config.clipboard_files
+                    && file_clipboard::sequence() == *sequence
+                    && self.clipboard.prefers_files(&self.read_clipboard(cx))
+            }
+            clipboard::PasteSource::Sequence(number) => file_clipboard::sequence() == Some(*number),
+            clipboard::PasteSource::Text(text) => {
                 matches!(self.read_clipboard(cx), Ok(Some(current)) if current == *text)
             }
         };
-        if current { pending.repeats } else { Vec::new() }
+        if current {
+            pending.shortcuts
+        } else {
+            Vec::new()
+        }
     }
 
     fn finish_text_paste(
@@ -1167,7 +1183,7 @@ impl RdpView {
         }
     }
 
-    fn publish_files(
+    pub(super) fn publish_files(
         &mut self,
         revision: u64,
         files: rustterm::rdp::RdpClipboardFiles,
@@ -1195,36 +1211,6 @@ impl RdpView {
             cx.emit(PaneEvent::Activity);
             cx.notify();
         }
-    }
-
-    pub(super) fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.config.clipboard || !self.config.clipboard_files || !self.input_enabled() {
-            return;
-        }
-        let Some(permit) = self.window_state.prompts.acquire() else {
-            return;
-        };
-        self.release_control(cx);
-        self.clipboard.accepts_file_selection = true;
-        let response = local_picker::pick(Purpose::CopyToRemoteClipboard, &self.title, window, cx);
-        cx.spawn(async move |this, cx| {
-            let paths = response.await;
-            let valid = permit.is_valid();
-            drop(permit);
-            let _ = this.update(cx, |this, cx| {
-                if std::mem::take(&mut this.clipboard.accepts_file_selection)
-                    && valid
-                    && this.input_enabled()
-                    && this.config.clipboard
-                    && this.config.clipboard_files
-                    && let Some(paths) = paths
-                    && let Some(revision) = this.begin_clipboard(cx)
-                {
-                    this.publish_files(revision, paths.into(), None, true, cx);
-                }
-            });
-        })
-        .detach();
     }
 
     pub(super) fn cancel_file_transfer(&mut self, cx: &mut Context<Self>) {

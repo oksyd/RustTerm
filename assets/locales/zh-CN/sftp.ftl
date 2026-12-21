@@ -6,7 +6,6 @@ sftp-a-transfer-source-changed-type-restart-the-transfer = 传输源的类型已
 
 sftp-additional-item-count = { "\u000A" }以及另外 { $count } 项
 
-sftp-back-to-files = 返回文件列表（Esc）
 sftp-collapse-transfers = 收起传输列表
 sftp-expand-transfers = 展开传输列表
 sftp-queue = 传输中
@@ -14,6 +13,9 @@ sftp-history = 历史
 sftp-show-upload = 在远程文件夹中显示
 sftp-dismiss-failure = 移除失败记录
 sftp-retry-failed = 重试失败项
+sftp-cancel-all = 全部取消
+sftp-keep-transferring = 继续传输
+sftp-cancel-batch-confirmation = 确定取消全部 { $count } 项未完成的传输吗？已传完的文件会保留。
 sftp-retry-overwrite = 将按原设置重试 { $count } 项传输，可能覆盖已有文件。
 sftp-queue-full = 这批文件未加入队列。队列上限为 { $limit } 项，请等待传输完成或处理失败项后重新选择。
 
@@ -21,11 +23,10 @@ sftp-could-not-create-folder-error = 新建文件夹失败：{ $error }
 
 sftp-copy-remote-path = 复制远程路径
 
-sftp-could-not-preview-file-error = 无法预览文件：{ $error }
-
 sftp-could-not-read-directory-error = 读取目录失败：{ $error }
 
 sftp-previous-directory-unavailable = 无法重新打开上次浏览的目录（{ $path }）。
+sftp-skipped-missing-folders = 已跳过历史记录中不存在的目录。
 
 sftp-could-not-rename-item-error = 重命名失败：{ $error }
 
@@ -37,9 +38,7 @@ sftp-edit-remote-path = 编辑远程路径（Ctrl+L）
 sftp-back = 后退（Alt+←）
 sftp-forward = 前进（Alt+→）
 
-sftp-close-preview-before-browsing = 关闭文件预览后可继续浏览。
-
-sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = 双击打开 · 输入文件名定位 · F4 预览 · Ctrl/Shift 多选
+sftp-file-list-help = 双击文件下载，双击文件夹进入 · 输入文件名定位 · Ctrl/Shift 多选
 
 sftp-conflict = 同名冲突
 sftp-keep-both = 保留两者
@@ -52,6 +51,8 @@ sftp-conflict-existing = 已有
 
 sftp-failed-transfer-count = { $count } 项失败
 sftp-transfer-failed = 失败
+sftp-finishing = 正在收尾
+sftp-remaining = { $percent } · 剩余 { $size }
 
 sftp-failed-error = 失败：{ $error }
 
@@ -74,14 +75,6 @@ sftp-overwrite = 覆盖
 sftp-overwrite-existing-local-file = 替换已有的本机文件？
 
 sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = 仅可覆盖普通文件。
-
-sftp-preview = 预览
-sftp-preview-truncated = 仅显示前 64 KiB。下载文件可查看完整内容。
-sftp-preview-limit = 仅前 64 KiB
-
-sftp-preview-line-count = { $count } 行 · 只读
-
-sftp-preview-supports-utf-8-text-files-up-to-1-mib = 预览支持不超过 1 MiB 的 UTF-8 文本文件。
 
 sftp-remote-files-session = 远端文件 · { $session }
 

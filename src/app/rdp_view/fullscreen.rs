@@ -259,7 +259,8 @@ impl RdpView {
 
     fn render_session_title(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let can_switch = self.can_switch_desktop();
-        let title = self.title.clone();
+        let title = self.fullscreen_title();
+        let tooltip_title = title.clone();
         let dragged = self
             .toolbar_position
             .press
@@ -289,7 +290,7 @@ impl RdpView {
                 cx.new(|_| {
                     ui::Tooltip(format!(
                         "{}\n{}",
-                        title,
+                        tooltip_title,
                         tr(if can_switch {
                             i18n_key::RDP_SWITCH_OR_MOVE_BAR
                         } else {
@@ -317,12 +318,7 @@ impl RdpView {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .child(
-                        div()
-                            .truncate()
-                            .line_height(px(14.))
-                            .child(self.title.clone()),
-                    )
+                    .child(div().truncate().line_height(px(14.)).child(title))
                     .when(
                         !self.captures_keyboard()
                             && self.input_enabled()
@@ -359,6 +355,15 @@ impl RdpView {
                         }
                     }))
             })
+    }
+
+    pub(super) fn return_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let resume = self.toolbar_focus.resume_remote.take();
+        self.focus.focus(window);
+        if let Some(previous) = resume {
+            self.resume_control(previous, window, cx);
+        }
+        self.hide_fullscreen_bar_later(cx);
     }
 
     pub(super) fn toolbar_navigation(
@@ -578,12 +583,7 @@ impl RdpView {
                 .when(touch, touch_button)
                 .track_focus(self.toolbar_focus.handle(ToolbarButton::Exit))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.focus.focus(window);
-                    this.toggle_desktop_fullscreen(window, cx);
-                    cx.emit(PaneEvent::Activity);
-                    cx.notify();
-                })),
+                .on_click(cx.listener(Self::fullscreen_button_clicked)),
             );
         let actions = actions
             .child(

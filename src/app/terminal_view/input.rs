@@ -340,13 +340,12 @@ impl TerminalView {
             || !self.window_state.visibility.is_visible()
             || !window.is_window_active()
             || self.chrome_blocked(cx)
-            || !self.focus.contains_focused(window, cx)
         {
             return;
         }
         let input_focused = self.search_input.read(cx).focus_handle().is_focused(window);
         if input_focused {
-            self.search_seed_task.take();
+            self.search_seed = super::search::Seed::Idle;
         }
         let key = &event.keystroke;
         let modifiers = key.modifiers;
@@ -409,9 +408,14 @@ impl TerminalView {
     }
 
     pub(super) fn release_input(&mut self) {
+        self.menu_pressed = None;
+        if let Some(preview) = &mut self.paste_preview {
+            preview.confirm_pressed = false;
+        }
+        self.pending_paste.take();
         self.frame_motion.discard();
         self.link_press = None;
-        self.primary_copy_task.take();
+        self.hovered_link = None;
         self.wheel = WheelState::default();
         self.preedit.clear();
         self.preedit_selection = 0..0;
@@ -456,11 +460,9 @@ impl TerminalView {
         let key = &event.keystroke;
         let mods = key.modifiers;
         if self.settings.shortcuts.action(key) == Some(rustterm::config::ShortcutAction::Search) {
-            if !event.is_held {
+            if self.window_state.shortcuts.consume(event, window, cx) {
                 self.open_search(window, cx);
             }
-            cx.stop_propagation();
-            window.prevent_default();
             return;
         }
         if mods.platform {
@@ -489,11 +491,21 @@ impl TerminalView {
             window.prevent_default();
             return;
         }
+        if !mods.alt
+            && mods.shift
+            && matches!(
+                (mods.control, key.key.as_str()),
+                (false, "insert") | (true, "v" | "V")
+            )
+        {
+            if self.window_state.shortcuts.consume(event, window, cx) {
+                self.paste(window, cx);
+            }
+            return;
+        }
         if !mods.alt && key.key == "insert" {
             if mods.control && !mods.shift {
                 self.copy_selection(cx);
-            } else if mods.shift && !mods.control {
-                self.paste(window, cx);
             } else {
                 self.send(
                     Command::Key {
@@ -531,7 +543,10 @@ impl TerminalView {
             }
         }
         if let Some(command) = PaneCommand::from_key(key) {
-            cx.emit(command.event(self.index));
+            if let Some(action) = command.key_event(event, self.index, &self.window_state, cx) {
+                cx.emit(action);
+            }
+            window.prevent_default();
             cx.stop_propagation();
             return;
         }
@@ -554,14 +569,15 @@ impl TerminalView {
                     return;
                 }
                 "a" => {
-                    self.send(Command::SelectAll, cx);
+                    self.select(Command::SelectAll, cx);
                     cx.stop_propagation();
                     window.prevent_default();
                     return;
                 }
                 "s" => {
-                    cx.emit(PaneEvent::Tool(SessionTool::Files));
-                    cx.stop_propagation();
+                    if self.window_state.shortcuts.consume(event, window, cx) {
+                        cx.emit(PaneEvent::Tool(SessionTool::Files));
+                    }
                     return;
                 }
                 _ => {}
@@ -571,15 +587,10 @@ impl TerminalView {
             // The workspace handles both directions, including Ctrl+Shift+Tab.
             return;
         }
-        if mods.control && mods.shift && !mods.alt && key.key.eq_ignore_ascii_case("v") {
-            self.paste(window, cx);
-            cx.stop_propagation();
-            return;
-        }
         if mods.control && !mods.alt && matches!(key.key.as_str(), "+" | "=" | "-" | "0") {
             self.font_size = match key.key.as_str() {
                 "-" => (self.font_size - 1.).max(8.),
-                "0" => self.initial_font_size,
+                "0" => self.settings.font_size,
                 _ => (self.font_size + 1.).min(40.),
             };
             cx.stop_propagation();
@@ -1077,7 +1088,7 @@ impl EntityInputHandler for TerminalView {
         if self.preedit.len() - bytes.len() + text.len() > 8192
             || text.chars().any(char::is_control)
         {
-            self.error = Some(
+            self.notices.report(
                 i18n_key::TERMINAL_IME_COMPOSITION_WAS_NOT_SENT_TOO_LONG_OR_CONTAINS_CONTROL.into(),
             );
             cx.notify();
@@ -1145,7 +1156,70 @@ fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{captured_input, connected_pair, terminal};
     use super::*;
+
+    #[gpui::test]
+    fn paste_shortcuts_send_once_per_press(app: &mut gpui::TestAppContext) {
+        let sent = captured_input(app, |cx| {
+            for (shortcut, text) in [("ctrl-shift-v", "a"), ("shift-insert", "b")] {
+                cx.update(|_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into()))
+                });
+                for is_held in [false, true, true, false] {
+                    cx.simulate_event(KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(shortcut).unwrap(),
+                        is_held,
+                    });
+                }
+            }
+            cx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("tab").unwrap(),
+                is_held: true,
+            });
+        });
+        assert_eq!(sent, b"aabb\t");
+    }
+
+    #[gpui::test]
+    fn search_buttons_preserve_the_query_selection(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (view, cx) = terminal(app, session, &dir);
+        view.update_in(cx, |v, window, cx| {
+            window.activate_window();
+            v.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("errorX");
+        cx.simulate_keystrokes("shift-left");
+        for button in [
+            "terminal-search-case",
+            "terminal-search-prev",
+            "terminal-search-next",
+        ] {
+            let center = cx.debug_bounds(button).unwrap().center();
+            cx.simulate_click(center, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let field = view.read(cx).search_input.read(cx);
+                assert!(field.focus_handle().is_focused(window), "{button}");
+                assert_eq!(field.selected_text(), Some("X"));
+            });
+        }
+        cx.simulate_input("500");
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.search_case);
+            assert_eq!(v.search_input.read(cx).value(), "error500");
+        });
+        cx.update(|window, _| window.focus_next());
+        cx.run_until_parked();
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert!(!view.read_with(cx, |v, _| v.search_case));
+    }
 
     #[test]
     fn frame_motion_respects_scroll_boundaries_and_copies_the_release_endpoint() {

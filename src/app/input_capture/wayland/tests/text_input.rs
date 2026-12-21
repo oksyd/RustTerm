@@ -44,7 +44,7 @@ impl Peer {
         );
     }
 
-    fn take_control(&mut self, observer: &mut Capture) -> (u32, u32) {
+    fn bind_seat(&mut self, observer: &mut Capture) -> (u32, u32) {
         global(&mut self.stream, self.registry, 2, "wl_seat", 7);
         global(
             &mut self.stream,
@@ -63,12 +63,17 @@ impl Peer {
         let seat = bound[&2];
         event(&mut self.stream, seat, 0, &words(&[2]));
         self.dispatch(observer);
+        (seat, bound[&3])
+    }
+
+    fn take_control(&mut self, observer: &mut Capture) -> (u32, u32) {
+        let (seat, manager) = self.bind_seat(observer);
         let (id, opcode, _) = request(&mut self.stream);
         assert_eq!((id, opcode), (seat, 1));
         self.expect_empty();
         observer.set_keyboard_mode(KeyboardMode::Remote);
         let (id, opcode, args) = request(&mut self.stream);
-        assert_eq!((id, opcode, word(&args, 1)), (bound[&3], 1, seat));
+        assert_eq!((id, opcode, word(&args, 1)), (manager, 1, seat));
         self.expect_empty();
         (seat, word(&args, 0))
     }
@@ -89,6 +94,64 @@ impl Peer {
         assert_eq!(request(&mut self.stream), (input, 2, vec![])); // disable
         assert_eq!(request(&mut self.stream), (input, 7, vec![])); // commit
         self.expect_empty();
+    }
+}
+
+#[test]
+fn password_setup_finishes_when_the_compositor_has_no_text_input_protocol() {
+    let (mut peer, mut observer) = Peer::new("ubuntu:GNOME");
+    observer.set_keyboard_mode(KeyboardMode::Password);
+    assert!(observer.waiting_for_password_focus());
+    let (id, opcode, payload) = request(&mut peer.stream);
+    assert_eq!((id, opcode), (1, 0)); // asynchronous wl_display.sync
+    let callback = word(&payload, 0);
+    event(&mut peer.stream, callback, 0, &words(&[0]));
+    event(&mut peer.stream, 1, 1, &words(&[callback]));
+    assert!(read_ready(&peer.original, &mut peer.queue, 0));
+    assert!(!observer.waiting_for_password_focus());
+    observer.set_keyboard_mode(KeyboardMode::Observe);
+    assert!(observer.needs_lock_dispatch());
+    peer.expect_empty();
+}
+
+#[test]
+fn password_blur_before_enter_never_disables_the_next_field() {
+    let (mut peer, mut observer) = Peer::new("GNOME");
+    observer.set_keyboard_mode(KeyboardMode::Inactive);
+    let (_, manager) = peer.bind_seat(&mut observer);
+    observer.set_keyboard_mode(KeyboardMode::Password);
+    let (id, _, args) = request(&mut peer.stream);
+    assert_eq!(id, manager);
+    let input = word(&args, 0);
+    peer.focus(input, true);
+    assert!(read_ready(&peer.original, &mut peer.queue, 0));
+    observer.set_keyboard_mode(KeyboardMode::Inactive);
+    assert!(!observer.waiting_for_password_focus());
+    assert_eq!(request(&mut peer.stream), (input, 0, vec![])); // destroy only
+    peer.expect_empty();
+}
+
+#[test]
+fn password_focus_pauses_only_text_input_and_reuses_the_same_seat() {
+    let (mut peer, mut observer) = Peer::new("ubuntu:GNOME");
+    observer.set_keyboard_mode(KeyboardMode::Inactive);
+    let (seat, manager) = peer.bind_seat(&mut observer);
+    peer.expect_empty();
+    for _ in 0..2 {
+        observer.set_keyboard_mode(KeyboardMode::Password);
+        let (id, opcode, args) = request(&mut peer.stream);
+        assert_eq!((id, opcode, word(&args, 1)), (manager, 1, seat));
+        let input = word(&args, 0);
+        peer.expect_empty(); // no wl_keyboard or shortcut inhibitor
+        assert!(observer.waiting_for_password_focus());
+        peer.pause(&mut observer, input);
+        assert!(!observer.waiting_for_password_focus());
+        observer.set_keyboard_mode(KeyboardMode::Inactive);
+        assert_eq!(request(&mut peer.stream), (input, 1, vec![])); // enable
+        assert_eq!(request(&mut peer.stream), (input, 5, words(&[0, 0])));
+        assert_eq!(request(&mut peer.stream), (input, 7, vec![]));
+        assert_eq!(request(&mut peer.stream), (input, 0, vec![])); // destroy
+        peer.expect_empty();
     }
 }
 

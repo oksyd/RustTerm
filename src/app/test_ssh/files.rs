@@ -102,7 +102,9 @@ impl russh_sftp::server::Handler for Files {
         }
         let mut files = Vec::new();
         if path.as_bytes() == b"/data" {
-            files.push(File::dummy("report.txt"));
+            let mut report = File::dummy("report.txt");
+            report.attrs = self.stat(id, "/data/report.txt".into()).await?.attrs;
+            files.push(report);
         }
         for folder in self.folders.lock().unwrap().iter() {
             if let Some((parent, name)) = folder.rsplit_once('/')

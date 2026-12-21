@@ -51,6 +51,19 @@ impl RdpView {
         self.is_connecting() && self.retry.is_none()
     }
 
+    fn first_frame_delayed(&self) -> bool {
+        self.state == State::Connected
+            && matches!(self.displays.first_frame, displays::FirstFrame::Delayed)
+    }
+
+    fn can_act_on_delayed_frame(&self, window: &Window) -> bool {
+        self.first_frame_delayed()
+            && self.surface_visible()
+            && window.is_window_active()
+            && !self.window_state.prompts.is_busy()
+            && self.menu.is_none()
+    }
+
     fn connection_detail(&self) -> String {
         let detail = match self.state {
             State::Connecting => i18n_key::RDP_NEGOTIATING_A_SECURE_REMOTE_DESKTOP_CONNECTION,
@@ -63,6 +76,39 @@ impl RdpView {
         tr(detail).into()
     }
 
+    fn first_frame_actions(&self, mut row: Div, cx: &mut Context<Self>) -> Div {
+        if self.can_refresh_desktop() {
+            row = row.child(
+                ui::text_button(
+                    ("rdp-wait-refresh", self.index),
+                    i18n_key::RDP_REFRESH_DESKTOP,
+                    ButtonStyle::Primary,
+                )
+                .debug_selector(|| "rdp-wait-refresh".into())
+                .tab_index(0)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.can_act_on_delayed_frame(window) {
+                        this.request_desktop_refresh(cx);
+                    }
+                })),
+            );
+        }
+        row.child(
+            ui::text_button(
+                ("rdp-wait-disconnect", self.index),
+                i18n_key::COMMON_DISCONNECT,
+                ButtonStyle::Neutral,
+            )
+            .debug_selector(|| "rdp-wait-disconnect".into())
+            .tab_index(0)
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.can_act_on_delayed_frame(window) {
+                    this.request_disconnect_or_reconnect(window, cx);
+                }
+            })),
+        )
+    }
+
     fn connection_actions(&self, cx: &mut Context<Self>) -> Div {
         let mut row = div()
             .flex()
@@ -71,6 +117,9 @@ impl RdpView {
             .items_center()
             .justify_center()
             .gap(px(8.));
+        if self.first_frame_delayed() {
+            return self.first_frame_actions(row, cx);
+        }
         if self.can_retry_now() {
             let (id, label) = match self.retry {
                 Some(DesktopRetry::Progress(RetryProgress::TargetChanged)) => (
@@ -83,6 +132,9 @@ impl RdpView {
             row = row.child(
                 ui::text_button((id, self.index), label, ButtonStyle::Primary)
                     .debug_selector(move || id.into())
+                    .tooltip(ui::hint(rustterm::config::ShortcutChord::fixed_label(
+                        i18n_key::SETTINGS_SHORTCUT_RECONNECT,
+                    )))
                     .tab_index(0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.can_retry_now() {
@@ -250,9 +302,10 @@ impl RdpView {
                     })),
                 )
             })
-            .when(self.retry.is_some() || !self.is_running(), |card| {
-                card.child(self.connection_actions(cx))
-            });
+            .when(
+                self.first_frame_delayed() || self.retry.is_some() || !self.is_running(),
+                |card| card.child(self.connection_actions(cx)),
+            );
         div()
             .absolute()
             .inset_0()
@@ -269,6 +322,71 @@ impl RdpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[gpui::test]
+    fn first_frame_recovery_waits_for_a_slow_desktop_and_honors_refresh_support(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, connection) = super::super::test_support::connected_desktop(app);
+        connection.frames.send_replace(None);
+        view.update_in(cx, |view, window, cx| {
+            view.clear_images(window);
+            view.handle_event(RdpEvent::Connecting, window, cx);
+            view.handle_event(RdpEvent::Connected, window, cx);
+        });
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-connection-state").is_some());
+        assert!(cx.debug_bounds("rdp-wait-disconnect").is_none());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-wait-disconnect").is_some());
+        assert!(cx.debug_bounds("rdp-wait-refresh").is_none());
+
+        view.update_in(cx, |view, window, cx| {
+            view.handle_event(RdpEvent::RefreshReady(true), window, cx);
+        });
+        cx.run_until_parked();
+        let refresh = cx.debug_bounds("rdp-wait-refresh").unwrap();
+        let disconnect = cx.debug_bounds("rdp-wait-disconnect").unwrap();
+        cx.simulate_click(refresh.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.first_frame_delayed()));
+        connection.paint_frame(&view, cx, 2, 44);
+        view.read_with(cx, |view, _| {
+            assert!(view.has_live_desktop());
+            assert!(!view.first_frame_delayed());
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        // The old button's position must now belong to the desktop.
+        cx.simulate_click(disconnect.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.has_live_desktop()));
+    }
+
+    #[gpui::test]
+    fn first_frame_recovery_can_disconnect_over_the_previous_session_image(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, connection) = super::super::test_support::connected_desktop(app);
+        connection.frames.send_replace(None);
+        view.update_in(cx, |view, window, cx| {
+            view.handle_event(RdpEvent::Connecting, window, cx);
+            view.handle_event(RdpEvent::Connected, window, cx);
+        });
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        let disconnect = cx.debug_bounds("rdp-wait-disconnect").unwrap();
+        cx.simulate_click(disconnect.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-reconnect").is_some());
+        view.read_with(cx, |view, _| assert!(view.state == State::Disconnected));
+    }
 
     #[gpui::test]
     fn cancelling_a_desktop_handshake_keeps_the_tab_ready_to_reconnect(

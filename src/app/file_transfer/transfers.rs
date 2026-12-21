@@ -176,7 +176,7 @@ impl TransferRow {
             connected && (failed || matches!(self.progress.state, SftpTransferState::Cancelled));
         let cancel = !waiting && !self.cancel_requested && !finished(&self.progress.state);
         [
-            (waiting && view.editor_unavailable_reason().is_none()).then_some(Name),
+            (waiting && view.unavailable_reason(false).is_none()).then_some(Name),
             waiting.then_some(Skip),
             cancel.then_some(Cancel),
             (retry && self.transfer.is_some()).then_some(Resume),
@@ -500,11 +500,6 @@ impl FileTransferView {
             self.submit_retry(retry, cx);
             return;
         }
-        let Some(permit) = self.prompts.acquire() else {
-            return;
-        };
-        let generation = self.generation;
-        self.prompt_pending = true;
         let mut detail = rustterm::trf!(i18n_key::SFTP_RETRY_OVERWRITE, count = retry.ids().len());
         for row in overwrites.by_ref().take(5) {
             detail.push_str("\n\n");
@@ -517,14 +512,71 @@ impl FileTransferView {
                 count = more
             ));
         }
-        let result = window.prompt(
-            PromptLevel::Warning,
-            tr(retry.label()),
-            Some(&self.terminal.read(cx).operation_detail(&detail)),
-            &[
+        self.confirm_queue_action(
+            retry.label(),
+            &detail,
+            [
                 gpui::PromptButton::cancel(tr(i18n_key::COMMON_CANCEL)),
                 gpui::PromptButton::new(tr(i18n_key::COMMON_RETRY)),
             ],
+            window,
+            cx,
+            move |view, cx| view.submit_retry(retry, cx),
+        );
+    }
+
+    fn request_cancel_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.queue_actions_allowed() || self.input_composing(cx) {
+            return;
+        }
+        let ids = self.queue.cancellable_ids().collect::<BTreeSet<_>>();
+        if ids.len() < 2 {
+            return;
+        }
+        let detail = rustterm::trf!(i18n_key::SFTP_CANCEL_BATCH_CONFIRMATION, count = ids.len());
+        self.confirm_queue_action(
+            i18n_key::TERMINAL_CANCEL_ALL_UNFINISHED_TRANSFERS,
+            &detail,
+            [
+                gpui::PromptButton::cancel(tr(i18n_key::SFTP_KEEP_TRANSFERRING)),
+                gpui::PromptButton::new(tr(i18n_key::SFTP_CANCEL_ALL)),
+            ],
+            window,
+            cx,
+            move |view, cx| {
+                if let Some(NameEditor {
+                    action: NameAction::Download { id, .. },
+                    ..
+                }) = &view.editor
+                    && ids.contains(id)
+                {
+                    view.editor = None;
+                }
+                view.queue.cancel_selected(&ids);
+                cx.emit(FileTransferEvent::Updated);
+            },
+        );
+    }
+
+    fn confirm_queue_action(
+        &mut self,
+        title: &'static str,
+        detail: &str,
+        buttons: [gpui::PromptButton; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let Some(permit) = self.prompts.acquire() else {
+            return;
+        };
+        let generation = self.generation;
+        self.prompt_pending = true;
+        let result = window.prompt(
+            PromptLevel::Warning,
+            tr(title),
+            Some(&self.terminal.read(cx).operation_detail(detail)),
+            &buttons,
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -536,8 +588,8 @@ impl FileTransferView {
                 view.prompt_pending = false;
                 let valid = permit.is_valid();
                 drop(permit);
-                if accepted && valid {
-                    view.submit_retry(retry, cx);
+                if accepted && valid && view.queue_actions_allowed() {
+                    apply(view, cx);
                 }
                 view.refresh_completed_uploads(cx);
                 cx.notify();
@@ -662,28 +714,23 @@ impl FileTransferView {
             return header;
         }
         match self.transfer_page {
-            TransferPage::Queue
-                if self
-                    .queue
-                    .active_transfers()
-                    .any(|row| !row.cancel_requested) =>
-            {
-                header.child(
-                    icon_button(
-                        "cancel-all-transfers",
-                        Icon::Stop,
-                        i18n_key::TERMINAL_CANCEL_ALL_UNFINISHED_TRANSFERS,
-                    )
-                    .tab_index(0)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if view.queue_actions_allowed() {
-                            view.cancel_all();
-                            cx.emit(FileTransferEvent::Updated);
-                            cx.notify();
-                        }
-                    })),
+            TransferPage::Queue if self.queue.cancellable_ids().nth(1).is_some() => header.child(
+                text_button(
+                    "cancel-all-transfers",
+                    i18n_key::SFTP_CANCEL_ALL,
+                    ButtonStyle::Neutral,
                 )
-            }
+                .debug_selector(|| "cancel-all-transfers".into())
+                .flex_shrink_0()
+                .min_h(px(ui::metrics::CONTROL_COMPACT))
+                .px_1()
+                .py_0()
+                .text_size(px(11.))
+                .tooltip(ui::hint(tr(
+                    i18n_key::TERMINAL_CANCEL_ALL_UNFINISHED_TRANSFERS,
+                )))
+                .on_click(cx.listener(|view, _, window, cx| view.request_cancel_all(window, cx))),
+            ),
             TransferPage::Failed
                 if self.client.is_connected() && self.queue.failed_jobs().nth(1).is_some() =>
             {

@@ -57,6 +57,16 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_context_menu(position, self.block_at_position(position), window, cx);
+    }
+
+    fn show_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        block: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.visible
             || !self.window_state.visibility.is_visible()
             || self.window_state.is_locked()
@@ -64,11 +74,16 @@ impl TerminalView {
         {
             return;
         }
+        self.menu_pressed = None;
         self.menu_open = true;
         self.context_menu_position = Some(position);
-        self.context_block = self.history_run().zip(self.block_at_position(position));
-        self.context_menu_index = self.context_menu_enabled_index(0, false);
-        self.menu_scroll.scroll_to_item(0);
+        self.context_block = self.history_run().zip(block);
+        let first = self
+            .context_actions()
+            .position(|(action, _, _)| self.context_action_enabled(action))
+            .unwrap_or(0);
+        self.context_menu_index = first;
+        self.menu_scroll.scroll_to_item(first);
         cx.emit(PaneEvent::Focused(self.index));
         self.menu_focus.focus(window);
         cx.notify();
@@ -84,11 +99,7 @@ impl TerminalView {
             .as_ref()
             .and_then(|snapshot| super::folding::keyboard_block(snapshot));
         if let Some(bounds) = self.cursor_bounds().or(self.bounds) {
-            self.open_context_menu(bounds.origin, window, cx);
-            if self.context_menu_position.is_some() {
-                self.context_block = self.history_run().zip(target);
-                self.context_menu_index = self.context_menu_enabled_index(0, false);
-            }
+            self.show_context_menu(bounds.origin, target, window, cx);
         }
     }
 
@@ -155,17 +166,14 @@ impl TerminalView {
         }
     }
 
-    fn context_menu_enabled_index(&self, start: usize, backwards: bool) -> usize {
-        (0..ACTIONS.len())
-            .map(|step| {
-                if backwards {
-                    (start + ACTIONS.len() - step) % ACTIONS.len()
-                } else {
-                    (start + step) % ACTIONS.len()
-                }
-            })
-            .find(|&index| self.context_action_enabled(ACTIONS[index].0))
-            .unwrap_or(start)
+    fn context_actions(&self) -> impl Iterator<Item = (Action, &'static str, &'static str)> {
+        ACTIONS.into_iter().filter(|(action, _, _)| {
+            self.context_block.is_some()
+                || !matches!(
+                    action,
+                    Action::SelectBlock | Action::CopyCommand | Action::CopyOutput
+                )
+        })
     }
 
     fn context_menu_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,7 +188,7 @@ impl TerminalView {
         match action {
             Action::Copy => self.copy_selection(cx),
             Action::Paste => self.paste(window, cx),
-            Action::SelectAll => self.send(Command::SelectAll, cx),
+            Action::SelectAll => self.select(Command::SelectAll, cx),
             Action::CopyCommand | Action::CopyOutput => {
                 if let Some(id) = block {
                     self.copy_block(
@@ -204,36 +212,22 @@ impl TerminalView {
         }
     }
 
-    pub(super) fn context_menu_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.context_menu_index = self.context_menu_index.min(ACTIONS.len() - 1);
-        let key = event.keystroke.key.as_str();
-        match key {
-            "escape" => self.close_menu(window, cx),
-            "up" | "down" | "tab" | "home" | "end" => {
-                let enabled: Vec<_> = ACTIONS
-                    .iter()
-                    .map(|(action, _, _)| self.context_action_enabled(*action))
-                    .collect();
-                if let Some(index) = ui::popup::next_index(event, self.context_menu_index, &enabled)
-                {
-                    self.context_menu_index = index;
-                }
-            }
-            "enter" | "return" | "space" => {
-                self.context_menu_action(ACTIONS[self.context_menu_index].0, window, cx)
-            }
-            _ => {}
+    pub(super) fn navigate_context_menu(&mut self, event: &KeyDownEvent) {
+        let enabled: Vec<_> = self
+            .context_actions()
+            .map(|(action, _, _)| self.context_action_enabled(action))
+            .collect();
+        if let Some(index) = ui::popup::next_index(event, self.context_menu_index, &enabled) {
+            self.context_menu_index = index;
+            self.menu_scroll.scroll_to_item(index);
         }
-        self.menu_scroll.scroll_to_item(self.context_menu_index);
-        cx.stop_propagation();
-        window.prevent_default();
-        cx.notify();
-        true
+    }
+
+    pub(super) fn activate_context_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.context_actions().nth(self.context_menu_index);
+        if let Some((action, _, _)) = selected {
+            self.context_menu_action(action, window, cx);
+        }
     }
 
     pub(super) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -247,7 +241,7 @@ impl TerminalView {
         let width = (f32::from(bounds.size.width) - 8.).clamp(1., 296.);
         let height = (f32::from(bounds.size.height) - 8.).clamp(
             1.,
-            ACTIONS.len() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING,
+            self.context_actions().count() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING,
         );
         let position = ui::popup::fit(position, gpui::size(px(width), px(height)), bounds).origin;
         let rendering = self.window_state.rendering(cx);
@@ -258,8 +252,9 @@ impl TerminalView {
             .map(ui::preserve_scroll_axes)
             .track_scroll(&self.menu_scroll)
             .track_focus(&self.menu_focus)
+            .on_key_up(cx.listener(Self::menu_key_up))
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
-        for (index, (action, label, shortcut)) in ACTIONS.into_iter().enumerate() {
+        for (index, (action, label, shortcut)) in self.context_actions().enumerate() {
             let shortcut = if matches!(action, Action::Find) {
                 self.settings
                     .shortcuts
@@ -267,13 +262,6 @@ impl TerminalView {
             } else {
                 shortcut
             };
-            if matches!(
-                action,
-                Action::SelectBlock | Action::CopyCommand | Action::CopyOutput
-            ) && self.context_block.is_none()
-            {
-                continue;
-            }
             let enabled = self.context_action_enabled(action);
             popup = popup.child(
                 ui::popup::row(
@@ -287,6 +275,7 @@ impl TerminalView {
                 .when(enabled, |d| {
                     d.on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.context_menu_index != index {
+                            this.menu_pressed = None;
                             this.context_menu_index = index;
                             cx.notify();
                         }
@@ -328,5 +317,57 @@ impl TerminalView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{connected_pair, terminal};
+    use super::*;
+
+    #[gpui::test]
+    fn plain_context_menu_fits_at_the_bottom_and_end_reveals_search_in_a_short_pane(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, cx) = terminal(app, session, &dir);
+        cx.update(|window, cx| {
+            window.activate_window();
+            pane.read(cx).focus.focus(window);
+        });
+        cx.run_until_parked();
+        pane.update_in(cx, |pane, window, cx| {
+            let bounds = pane.bounds.unwrap();
+            pane.open_context_menu(
+                gpui::point(bounds.left() + px(8.), bounds.bottom() - px(2.)),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            let bottom_gap = pane.bounds.unwrap().bottom() - pane.menu_scroll.bounds().bottom();
+            assert!(
+                bottom_gap.abs() < px(2.),
+                "hidden commands left a {bottom_gap:?} gap"
+            );
+        });
+        pane.update_in(cx, |pane, window, cx| pane.close_menu(window, cx));
+        cx.simulate_resize(gpui::size(px(440.), px(130.)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-f10 end");
+        pane.read_with(cx, |pane, _| {
+            let menu = &pane.menu_scroll;
+            let search = menu.bounds_for_item(3).unwrap();
+            assert!(search.bottom() + menu.offset().y <= menu.bounds().bottom());
+        });
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert!(pane.read_with(cx, |pane, _| pane.search_origin.is_some()));
+        pane.update_in(cx, |pane, _, cx| pane.close(cx));
     }
 }

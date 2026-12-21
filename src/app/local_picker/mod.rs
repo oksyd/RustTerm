@@ -18,6 +18,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 use ui::file_sort::{Column, FileSort};
 
@@ -27,10 +28,11 @@ pub(super) enum Purpose {
     UploadFiles,
     OpenRdp,
     SaveRdp(String),
-    UploadItems,
+    UploadItems(String),
     CopyToRemoteClipboard,
     ShareReadOnlyFolder,
     DownloadDirectory,
+    DownloadItems(usize),
     SaveFile(String),
 }
 
@@ -38,8 +40,10 @@ impl Purpose {
     fn mode(&self) -> PickerMode {
         match self {
             Self::UploadFiles => PickerMode::Files,
-            Self::UploadItems | Self::CopyToRemoteClipboard => PickerMode::FilesAndDirectories,
-            Self::DownloadDirectory | Self::ShareReadOnlyFolder => PickerMode::Directory,
+            Self::UploadItems(_) | Self::CopyToRemoteClipboard => PickerMode::FilesAndDirectories,
+            Self::DownloadDirectory | Self::DownloadItems(_) | Self::ShareReadOnlyFolder => {
+                PickerMode::Directory
+            }
             Self::OpenRdp => PickerMode::RdpFile,
             Self::SaveFile(_) | Self::SaveRdp(_) => PickerMode::SaveFile,
         }
@@ -63,19 +67,43 @@ struct PickerHistory {
 
 impl Global for PickerHistory {}
 
+pub(super) fn capacity_error(required: usize, available: usize) -> Option<rustterm::i18n::Message> {
+    (required > available).then(|| {
+        rustterm::i18n::Message::with_args(
+            key::PICKER_OVER_CAPACITY,
+            vec![
+                ("selected", required.into()),
+                ("available", available.into()),
+            ],
+        )
+    })
+}
+
 pub(super) fn pick(
     purpose: Purpose,
     connection: &str,
     window: &mut Window,
     cx: &mut App,
 ) -> impl Future<Output = Option<Vec<PathBuf>>> + use<> {
+    pick_with_capacity(purpose, connection, None, window, cx)
+}
+
+pub(super) fn pick_with_capacity(
+    purpose: Purpose,
+    connection: &str,
+    capacity: Option<Entity<usize>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = Option<Vec<PathBuf>>> + use<> {
     let key = match purpose {
         Purpose::OpenRdp => key::RDP_FILE_IMPORT,
         Purpose::SaveRdp(_) => key::RDP_FILE_EXPORT,
-        Purpose::UploadFiles | Purpose::UploadItems => key::PICKER_UPLOAD_TO,
+        Purpose::UploadFiles | Purpose::UploadItems(_) => key::PICKER_UPLOAD_TO,
         Purpose::CopyToRemoteClipboard => key::PICKER_COPY_TO_REMOTE_CLIPBOARD,
         Purpose::ShareReadOnlyFolder => key::PICKER_SHARE_READ_ONLY,
-        Purpose::DownloadDirectory | Purpose::SaveFile(_) => key::PICKER_DOWNLOAD_FROM,
+        Purpose::DownloadDirectory | Purpose::DownloadItems(_) | Purpose::SaveFile(_) => {
+            key::PICKER_DOWNLOAD_FROM
+        }
     };
     let title = rustterm::trf!(key, connection = connection);
     let history = cx.default_global::<PickerHistory>();
@@ -90,7 +118,18 @@ pub(super) fn pick(
     }
     .clone();
     let output = Rc::new(RefCell::new(None));
-    let view = cx.new(|cx| Picker::new(purpose, title, output.clone(), last, window, cx));
+    let view = cx.new(|cx| {
+        let mut picker = Picker::new(purpose, title, output.clone(), last, window, cx);
+        if let Some(available) = capacity {
+            cx.observe(&available, |picker, _, cx| {
+                picker.clear_hint(cx);
+                cx.notify();
+            })
+            .detach();
+            picker.capacity = Some(available);
+        }
+        picker
+    });
     // GPUI builds the prompt synchronously; only this parent window gets the picker.
     cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
         ui::prompt::register_cancel(&view, 0, window, cx);
@@ -139,14 +178,17 @@ enum RowAction {
 
 struct Picker {
     purpose: Purpose,
+    capacity: Option<Entity<usize>>,
     title: String,
     output: Rc<RefCell<Option<Vec<PathBuf>>>>,
     focus: FocusHandle,
     control: Control,
+    query: Entity<TextInput>,
+    matches: Vec<usize>,
     path_input: Entity<TextInput>,
     filename: Option<Entity<TextInput>>,
     editing: bool,
-    directory: Option<Directory>,
+    directory: Option<Arc<Directory>>,
     crumbs: Vec<(String, PathBuf)>,
     crumb_scroll: ScrollHandle,
     scroll: UniformListScrollHandle,
@@ -181,6 +223,18 @@ impl Picker {
                 input
             })
         };
+        let query = ui::speed_search::input(cx);
+        cx.subscribe(&query, |this: &mut Self, _, event, cx| {
+            if matches!(event, InputEvent::Changed) {
+                this.update_matches(cx);
+            }
+        })
+        .detach();
+        cx.observe(&query, |_, _, cx| cx.notify()).detach();
+        cx.on_blur(&query.read(cx).focus_handle(), window, |this, _, cx| {
+            this.clear_search(cx)
+        })
+        .detach();
         let path_input = input(key::PICKER_EDIT_PATH, "", cx);
         let filename = if let Purpose::SaveFile(name) | Purpose::SaveRdp(name) = &purpose {
             Some(input(key::PICKER_FILENAME, name, cx))
@@ -208,10 +262,13 @@ impl Picker {
         }
         let mut picker = Self {
             purpose,
+            capacity: None,
             title,
             output,
             focus: cx.focus_handle(),
             control: Control::List,
+            query,
+            matches: Vec::new(),
             path_input,
             filename,
             editing: false,
@@ -234,6 +291,7 @@ impl Picker {
         let mode = picker.purpose.mode();
         picker.load(
             async move { Directory::initial(last.as_deref(), mode) },
+            None,
             window,
             cx,
         );
@@ -243,21 +301,23 @@ impl Picker {
     fn load(
         &mut self,
         read: impl Future<Output = io::Result<Directory>> + Send + 'static,
+        submitted: Option<String>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_search(cx);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.listing_state = if self.editing {
+        self.listing_state = if submitted.is_some() {
             ListingState::ResolvingInput
         } else {
             ListingState::Browsing
         };
         self.error = None;
         self.menu = None;
-        let submitted = self
-            .editing
-            .then(|| self.path_input.read(cx).value().to_owned());
+        let previous = self.directory.clone();
+        let previous_cursor = self.cursor;
+        let offset = (-f32::from(self.scroll.0.borrow().base_handle.offset().y)).max(0.);
         let sort = self.sort;
         let task = cx.background_executor().spawn(async move {
             let mut dir = read.await?;
@@ -265,7 +325,10 @@ impl Picker {
             if sort != FileSort::default() {
                 cursor = dir.sort(sort, cursor);
             }
-            Ok::<_, io::Error>((dir, cursor))
+            let restored = previous
+                .as_deref()
+                .and_then(|old| dir.restore(old, previous_cursor, (offset / ROW_HEIGHT) as usize));
+            Ok::<_, io::Error>((dir, cursor, restored))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -282,22 +345,33 @@ impl Picker {
                     return;
                 }
                 match result {
-                    Ok((dir, cursor)) => {
-                        this.crumbs = model::breadcrumbs(&dir.path);
-                        this.crumb_scroll
-                            .scroll_to_item(this.crumbs.len().saturating_sub(1));
-                        this.cursor = cursor;
-                        this.scroll
-                            .scroll_to_item_strict(this.cursor.unwrap_or(0), ScrollStrategy::Top);
-                        if let Some(field) = &this.filename
-                            && let Some(path) = dir.selection().first()
-                            && let Some(name) = path.file_name().and_then(|s| s.to_str())
-                        {
-                            field.update(cx, |f, cx| f.set_value(name, cx));
+                    Ok((dir, cursor, restored)) => {
+                        if let Some((cursor, top)) = restored {
+                            this.cursor = cursor;
+                            let mut scroll = this.scroll.0.borrow_mut();
+                            scroll.deferred_scroll_to_item = None;
+                            let y = top as f32 * ROW_HEIGHT + offset % ROW_HEIGHT;
+                            scroll
+                                .base_handle
+                                .set_offset(gpui::point(gpui::px(0.), gpui::px(-y)));
+                        } else {
+                            this.crumbs = model::breadcrumbs(&dir.path);
+                            this.crumb_scroll
+                                .scroll_to_item(this.crumbs.len().saturating_sub(1));
+                            this.cursor = cursor;
+                            this.scroll
+                                .scroll_to_item_strict(cursor.unwrap_or(0), ScrollStrategy::Top);
+                            if let Some(field) = &this.filename
+                                && let Some(path) = dir.selection().first()
+                                && let Some(name) = path.file_name().and_then(|s| s.to_str())
+                            {
+                                field.update(cx, |f, cx| f.set_value(name, cx));
+                            }
                         }
-                        this.directory = Some(dir);
+                        this.directory = Some(Arc::new(dir));
+                        this.update_matches(cx);
                         if this.editing && submitted.is_some() {
-                            this.leave_path(window);
+                            this.focus_control(Control::List, window, cx);
                         }
                     }
                     Err(err) => this.error = Some(err.to_string()),
@@ -311,21 +385,34 @@ impl Picker {
 
     fn navigate(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
         let mode = self.purpose.mode();
-        self.load(async move { Directory::browse(&path, mode) }, window, cx);
+        self.load(
+            async move { Directory::browse(&path, mode) },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.listing_state == ListingState::Ready
+            && let Some(dir) = &self.directory
+        {
+            self.navigate(dir.path.clone(), window, cx);
+        }
     }
 
     fn sort_files(&mut self, column: Column, window: &mut Window, cx: &mut Context<Self>) {
         if self.listing_state != ListingState::Ready {
             return;
         }
-        let Some(dir) = &mut self.directory else {
+        let Some(dir) = self.directory.as_mut().map(Arc::make_mut) else {
             return;
         };
         self.generation = self.generation.wrapping_add(1);
         self.sort.select(column);
         self.cursor = dir.sort(self.sort, self.cursor);
         if !self.editing {
-            self.leave_path(window);
+            self.focus_control(Control::List, window, cx);
         }
         self.scroll.scroll_to_item_strict(
             self.cursor.unwrap_or(0),
@@ -359,6 +446,7 @@ impl Picker {
 
     fn submit_path(&mut self, window: &Window, cx: &mut Context<Self>) {
         let path = self.path_input.read(cx).value().to_owned();
+        let submitted = Some(path.clone());
         let current = self.directory.as_ref().map(|d| d.path.clone());
         let mode = self.purpose.mode();
         self.load(
@@ -366,6 +454,7 @@ impl Picker {
                 let current = current.unwrap_or_else(|| model::initial_directory(mode));
                 Directory::open(&model::resolve_path(&current, &path)?, mode)
             },
+            submitted,
             window,
             cx,
         );
@@ -379,15 +468,26 @@ impl Picker {
         self.editing = false;
     }
 
-    fn leave_path(&mut self, window: &mut Window) {
+    fn focus_control(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_editing_path();
-        self.control = Control::List;
-        self.focus.focus(window);
+        self.control = control;
+        match control {
+            Control::List => {
+                self.clear_search(cx);
+                self.query.read(cx).focus(window);
+            }
+            Control::Path => self.edit_path(window, cx),
+            Control::Name => {
+                if let Some(field) = &self.filename {
+                    field.read(cx).focus(window);
+                }
+            }
+            _ => self.focus.focus(window),
+        }
     }
 
     fn open_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_path(window);
-        self.control = Control::Places;
+        self.focus_control(Control::Places, window, cx);
         if self.menu.take().is_none() {
             self.menu = Some(0);
             self.places_scroll.scroll_to_top_of_item(0);
@@ -407,7 +507,7 @@ impl Picker {
     fn activate_place(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(place) = self.places.get(index) {
             let path = place.path.clone();
-            self.leave_path(window);
+            self.focus_control(Control::List, window, cx);
             self.navigate(path, window, cx);
         }
     }
@@ -422,7 +522,7 @@ impl Picker {
         if self.listing_state != ListingState::Ready {
             return;
         }
-        let Some(dir) = &mut self.directory else {
+        let Some(dir) = self.directory.as_mut().map(Arc::make_mut) else {
             return;
         };
         let Some(entry) = dir.row(index) else {
@@ -430,8 +530,21 @@ impl Picker {
         };
         if action == RowAction::Open && entry.is_dir {
             let path = entry.path.clone();
-            self.leave_path(window);
+            self.focus_control(Control::List, window, cx);
             self.navigate(path, window, cx);
+            return;
+        }
+        if action == RowAction::Open
+            && self.purpose.mode() != PickerMode::SaveFile
+            && dir.is_selected(index)
+        {
+            if dir.selected_count() == 1 {
+                self.accept(cx);
+            } else if self.can_accept(cx) {
+                // Confirm the entire batch explicitly, never via an individual row.
+                self.focus_control(Control::Accept, window, cx);
+                cx.notify();
+            }
             return;
         }
         self.cursor = Some(index);
@@ -444,46 +557,53 @@ impl Picker {
         } else {
             dir.toggle(index);
         }
-        self.leave_path(window);
+        self.focus_control(Control::List, window, cx);
         self.error = None;
         cx.notify();
     }
 
-    fn accept_unavailable(&self, cx: &App) -> Option<&'static str> {
+    // Source pickers have no local destination. Defer collecting their potentially
+    // large selections until confirmation.
+    fn local_target(&self, cx: &App) -> Result<Option<PathBuf>, &'static str> {
         if self.listing_state != ListingState::Ready {
-            return Some(key::TERMINAL_LOADING_FILES);
+            return Err(key::TERMINAL_LOADING_FILES);
         }
         let Some(dir) = self.directory.as_ref().filter(|_| !self.editing) else {
-            return Some(key::PICKER_CONFIRM_PATH_FIRST);
+            return Err(key::PICKER_CONFIRM_PATH_FIRST);
         };
         if let Some(field) = &self.filename {
             return model::save_target(&dir.path, field.read(cx).value())
-                .err()
-                .map(|_| key::SFTP_INVALID_LOCAL_NAME);
+                .map(Some)
+                .map_err(|_| key::SFTP_INVALID_LOCAL_NAME);
         }
-        (dir.selected_count() == 0 && self.purpose.mode() != PickerMode::Directory)
-            .then_some(key::COMMON_SELECT_AT_LEAST_ONE_ITEM)
+        if dir.selected_count() == 0 {
+            return Err(key::COMMON_SELECT_AT_LEAST_ONE_ITEM);
+        }
+        Ok(dir.selected_directory().map(Path::to_owned))
+    }
+
+    fn capacity_error(&self, cx: &App) -> Option<rustterm::i18n::Message> {
+        let slots = *self.capacity.as_ref()?.read(cx);
+        let required = match self.purpose {
+            Purpose::DownloadItems(count) => count,
+            Purpose::SaveFile(_) => 1,
+            _ => self.directory.as_ref()?.selected_count(),
+        };
+        capacity_error(required, slots)
+    }
+
+    fn can_accept(&self, cx: &App) -> bool {
+        self.local_target(cx).is_ok() && self.capacity_error(cx).is_none()
     }
 
     fn accept(&mut self, cx: &mut Context<Self>) {
-        if self.accept_unavailable(cx).is_some() {
+        let (Ok(target), None) = (self.local_target(cx), self.capacity_error(cx)) else {
             return;
-        }
+        };
         let Some(dir) = &self.directory else {
             return;
         };
-        let paths = if let Some(field) = &self.filename {
-            match model::save_target(&dir.path, field.read(cx).value()) {
-                Ok(target) => vec![target],
-                Err(error) => {
-                    self.error = Some(error.to_string());
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            dir.selection()
-        };
+        let paths = target.map_or_else(|| dir.selection(), |path| vec![path]);
         if paths.is_empty() {
             return;
         }
@@ -511,7 +631,7 @@ impl Picker {
             controls.push(Control::Name);
         }
         controls.push(Control::Cancel);
-        if self.accept_unavailable(cx).is_none() {
+        if self.can_accept(cx) {
             controls.push(Control::Accept);
         }
         let current = if self
@@ -532,16 +652,35 @@ impl Picker {
         } else {
             (pos + 1) % controls.len()
         };
-        self.leave_path(window);
-        self.control = controls[next];
-        match self.control {
-            Control::Path => self.edit_path(window, cx),
-            Control::Name => {
-                if let Some(field) = &self.filename {
-                    field.read(cx).focus(window);
-                }
-            }
-            _ => {}
+        self.focus_control(controls[next], window, cx);
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.matches.clear();
+        let query = self.query.read(cx);
+        if !query.value().is_empty() || query.is_composing() {
+            self.query.update(cx, |input, cx| input.clear(cx));
+        }
+    }
+
+    fn update_matches(&mut self, cx: &App) {
+        self.matches.clear();
+        let query = self.query.read(cx).value();
+        if !query.is_empty()
+            && let Some(dir) = &self.directory
+        {
+            let names = (0..dir.len())
+                .filter_map(|i| dir.row(i))
+                .map(|entry| ui::escaped_name(&entry.name));
+            self.matches = ui::speed_search::matching_names(names, query);
+            self.reveal_match(ui::speed_search::nearest_match(&self.matches, self.cursor));
+        }
+    }
+
+    fn reveal_match(&mut self, index: Option<usize>) {
+        if let Some(index) = index {
+            self.cursor = Some(index);
+            self.scroll.scroll_to_item(index, ScrollStrategy::Center);
         }
     }
 
@@ -553,19 +692,23 @@ impl Picker {
             .filter(|f| f.read(cx).focus_handle().is_focused(window));
         if self.path_input.read(cx).is_composing()
             || name.is_some_and(|f| f.read(cx).is_composing())
+            || self.query.read(cx).is_composing()
         {
             return;
         }
         let simple = !k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform;
         let command =
             !k.modifiers.alt && !k.modifiers.shift && (k.modifiers.control || k.modifiers.platform);
+        let searching = ui::speed_search::active(&self.query, window, cx);
         match k.key.as_str() {
+            "enter" | "return" if simple && event.is_held => {}
             "l" if command => self.edit_path(window, cx),
+            "escape" if simple && searching => self.clear_search(cx),
             "escape" if simple => {
                 if self.menu.take().is_none() {
                     if self.editing {
                         self.error = None;
-                        self.leave_path(window);
+                        self.focus_control(Control::List, window, cx);
                     } else {
                         cx.emit(PromptResponse(0));
                     }
@@ -583,9 +726,30 @@ impl Picker {
                 }
             }
             "tab" if simple => self.tab(k.modifiers.shift, window, cx),
+            "f5" if !k.modifiers.modified() => {
+                if !event.is_held {
+                    self.refresh(window, cx);
+                }
+            }
             "enter" | "return" if simple && self.editing => self.submit_path(window, cx),
             "enter" | "return" if simple && name.is_some() => self.accept(cx),
             _ if self.editing || name.is_some() => return,
+            "up" | "down" if simple && searching => {
+                self.reveal_match(ui::speed_search::next_match(
+                    &self.matches,
+                    self.cursor.unwrap_or(usize::MAX),
+                    k.key == "up",
+                ));
+            }
+            "enter" | "return" if simple && searching => {
+                if let Some(i) = self
+                    .cursor
+                    .filter(|i| self.matches.binary_search(i).is_ok())
+                {
+                    self.choose(i, RowAction::Open, window, cx);
+                }
+            }
+            _ if searching => return,
             "v" if command => {
                 self.edit_path(window, cx);
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -624,7 +788,7 @@ impl Picker {
         if self.listing_state != ListingState::Ready || modifiers.alt || (additive && !extend) {
             return false;
         }
-        let Some(dir) = &mut self.directory else {
+        let Some(dir) = self.directory.as_mut().map(Arc::make_mut) else {
             return false;
         };
         let height = self.scroll.0.borrow().base_handle.bounds().size.height;
@@ -643,7 +807,7 @@ impl Picker {
 
 impl EventEmitter<PromptResponse> for Picker {}
 impl Focusable for Picker {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.query.read(cx).focus_handle()
     }
 }

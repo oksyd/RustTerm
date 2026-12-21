@@ -147,6 +147,11 @@ pub(crate) fn match_ranges(name: &str, query: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+pub(crate) fn nearest_match(matches: &[usize], cursor: Option<usize>) -> Option<usize> {
+    let start = matches.partition_point(|&index| index < cursor.unwrap_or(0));
+    matches.get(start).or(matches.first()).copied()
+}
+
 pub(crate) fn next_match(matches: &[usize], current: usize, backwards: bool) -> Option<usize> {
     if matches.is_empty() {
         return None;

@@ -62,6 +62,19 @@ struct CancelablePrompts(HashMap<AnyWindowHandle, CancelAction>);
 
 impl Global for CancelablePrompts {}
 
+fn current_dialog(window: &Window, cx: &App) -> Option<Entity<Dialog>> {
+    let action = cx
+        .try_global::<CancelablePrompts>()?
+        .0
+        .get(&window.window_handle())?;
+    action.view.upgrade()?.downcast::<Dialog>().ok()
+}
+
+#[cfg(test)]
+pub(crate) fn open_detail(window: &Window, cx: &App) -> Option<String> {
+    current_dialog(window, cx)?.read(cx).detail.clone()
+}
+
 pub(crate) fn register_cancel<V: EventEmitter<PromptResponse> + 'static>(
     view: &Entity<V>,
     cancel: usize,
@@ -100,7 +113,7 @@ pub(crate) fn dismiss(window: &Window, cx: &mut App) -> bool {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct CopyField {
     label: String,
     value: String,
@@ -162,13 +175,7 @@ fn confirm_with_fields(
     async move { answer.await == Some(1) }
 }
 
-pub(crate) fn transfer_details(
-    title: &str,
-    detail: &str,
-    error: Option<&str>,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl Future<Output = Option<usize>> + use<> {
+fn transfer_fields(error: Option<&str>) -> (PromptLevel, Vec<CopyField>) {
     let level = if error.is_some() {
         PromptLevel::Warning
     } else {
@@ -182,6 +189,17 @@ pub(crate) fn transfer_details(
         })
         .into_iter()
         .collect();
+    (level, fields)
+}
+
+pub(crate) fn transfer_details(
+    title: &str,
+    detail: &str,
+    error: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = Option<usize>> + use<> {
+    let (level, fields) = transfer_fields(error);
     prompt_with_fields(
         level,
         title,
@@ -191,6 +209,48 @@ pub(crate) fn transfer_details(
         window,
         cx,
     )
+}
+
+/// Only the dialog that opened for this transfer may receive subsequent updates.
+pub(crate) struct TransferDialog(gpui::WeakEntity<Dialog>);
+
+impl TransferDialog {
+    pub(crate) fn open(
+        title: &str,
+        detail: &str,
+        error: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (impl Future<Output = Option<usize>> + use<>, Option<Self>) {
+        let answer = transfer_details(title, detail, error, window, cx);
+        let dialog = current_dialog(window, cx).map(|view| Self(view.downgrade()));
+        (answer, dialog)
+    }
+
+    pub(crate) fn update(&self, detail: String, error: Option<&str>, cx: &mut App) {
+        let _ = self.0.update(cx, |dialog, cx| {
+            let (level, fields) = transfer_fields(error);
+            if dialog.fields == fields
+                && dialog.detail.as_ref() == Some(&detail)
+                && dialog.level == level
+            {
+                return;
+            }
+            dialog.detail = Some(detail);
+            dialog.level = level;
+            if dialog.fields != fields {
+                // If a failure adds a copy button, Enter must still mean Close.
+                dialog.selected = fields.len();
+                dialog.fields = fields;
+                dialog.copied = None;
+            }
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn close(&self, cx: &mut App) {
+        let _ = self.0.update(cx, |_, cx| cx.emit(PromptResponse(0)));
+    }
 }
 
 fn prompt_with_fields(
@@ -311,6 +371,7 @@ fn dangerous(label: &str) -> bool {
         key::WORKSPACE_QUIT,
         key::WORKSPACE_QUIT_ANYWAY,
         key::WORKSPACE_DISCARD_CHANGES,
+        key::SFTP_CANCEL_ALL,
         key::COMMON_DELETE,
     ]
     .iter()
@@ -672,6 +733,34 @@ mod tests {
         assert!(ok.now_or_never().is_none());
         cx.simulate_keystrokes("enter");
     }
+    #[gpui::test]
+    fn failure_keeps_close_selected_and_does_not_affect_the_next_transfer(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let cx = app.add_empty_window();
+        let (answer, dialog) =
+            cx.update(|w, cx| TransferDialog::open("Files", "Running", None, w, cx));
+        let dialog = dialog.unwrap();
+        cx.update(|_, cx| dialog.update("Failed".into(), Some("disk full"), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(answer.now_or_never(), Some(Some(0)));
+
+        let next = cx.update(|w, cx| transfer_details("Files", "Next", None, w, cx));
+        cx.update(|_, cx| {
+            dialog.update("Late".into(), None, cx);
+            dialog.close(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|w, cx| open_detail(w, cx)).as_deref(),
+            Some("Next")
+        );
+        cx.simulate_keystrokes("escape");
+        assert_eq!(next.now_or_never(), Some(Some(0)));
+    }
+
     #[gpui::test]
     fn copying_error_details_keeps_the_dialog_open_and_omits_context(
         app: &mut gpui::TestAppContext,

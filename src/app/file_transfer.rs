@@ -4,10 +4,11 @@
 use rustterm::i18n::messages as i18n_key;
 mod actions;
 mod drop_upload;
+#[cfg(all(test, target_os = "linux"))]
+mod interaction_tests;
 mod listing;
 mod navigation;
 mod picker;
-mod preview;
 mod queue;
 mod transfers;
 use queue::TransferQueue;
@@ -39,11 +40,12 @@ use rustterm::session::{
 use std::{
     collections::{BTreeSet, VecDeque},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_TRANSFER_ROWS: usize = 128;
 const ACTIVE_TRANSFERS: usize = 2;
+const UPLOAD_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const FILE_ROW_HEIGHT: f32 = 28.;
 
 #[derive(Clone, Copy, Debug)]
@@ -117,15 +119,30 @@ impl TransferRow {
         }
     }
 
-    fn progress_text(&self) -> String {
-        match self.progress.total_bytes {
-            Some(total) => format!(
-                "{} / {}",
-                format_bytes(self.progress.bytes_done),
-                format_bytes(total)
-            ),
-            None => format_bytes(self.progress.bytes_done),
+    fn progress_metric(&self) -> String {
+        let p = &self.progress;
+        if p.total_bytes == Some(p.bytes_done) {
+            return tr(i18n_key::SFTP_FINISHING).into();
         }
+        crate::app::transfer::progress(p.bytes_done, p.total_bytes)
+    }
+
+    fn progress_text(&self) -> String {
+        let metric = self.progress_metric();
+        let done = self.progress.bytes_done;
+        let Some(total) = self.progress.total_bytes.filter(|total| *total > done) else {
+            return metric;
+        };
+        let sent = format_bytes(done);
+        let size = format_bytes(total);
+        if sent == size {
+            return rustterm::trf!(
+                i18n_key::SFTP_REMAINING,
+                percent = metric,
+                size = format_bytes(total - done)
+            );
+        }
+        format!("{metric} · {sent} / {size}")
     }
 
     fn new(id: usize, batch: usize, job: TransferJob, policy: SftpConflictPolicy) -> Self {
@@ -157,7 +174,7 @@ impl TransferRow {
     fn update_progress(
         &mut self,
         mut progress: SftpTransferProgress,
-        deferred: &mut VecDeque<(usize, SftpConflictPolicy, TransferJob)>,
+        plans: &mut queue::TransferPlans,
     ) -> Option<String> {
         // A stopped SSH transport also cancels the worker's token. Only an
         // explicit user cancellation should disappear from the failure list.
@@ -174,13 +191,13 @@ impl TransferRow {
             if self.cancel_requested {
                 *skipped += pending.len();
             } else {
-                deferred.extend(pending.iter().cloned().map(|(directory, entry)| {
-                    (
+                for (directory, entry) in pending.iter().cloned() {
+                    plans.defer(
                         self.batch,
                         self.policy.clone(),
                         TransferJob::needs_name(directory, entry),
-                    )
-                }));
+                    );
+                }
             }
         }
         if matches!(progress.state, SftpTransferState::Completed(_)) {
@@ -326,8 +343,10 @@ pub struct FileTransferView {
     actions_focus: FocusHandle,
     editor: Option<NameEditor>,
     error: Option<rustterm::i18n::Message>,
+    blocked_download: Option<usize>,
     notice: Option<rustterm::i18n::Message>,
     listing_task: Option<Task<()>>,
+    last_upload_refresh: Option<Instant>,
     mutation_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
     queue: TransferQueue,
@@ -337,7 +356,6 @@ pub struct FileTransferView {
     transfers_collapsed: bool,
     revealed_transfer: Option<Highlight>,
     apply_conflict: Option<SftpConflict>,
-    preview: Option<preview::TextPreview>,
 }
 
 impl EventEmitter<FileTransferEvent> for FileTransferView {}
@@ -396,8 +414,10 @@ impl FileTransferView {
             actions_focus,
             editor: None,
             error: None,
+            blocked_download: None,
             notice: None,
             listing_task: None,
+            last_upload_refresh: None,
             mutation_task: None,
             progress_task: None,
             queue: TransferQueue::default(),
@@ -407,7 +427,6 @@ impl FileTransferView {
             transfers_collapsed: false,
             revealed_transfer: None,
             apply_conflict: None,
-            preview: None,
         };
         view.open_initial_directory(cx);
         view
@@ -432,13 +451,13 @@ impl FileTransferView {
         self.drop_target = None;
         self.generation = self.generation.wrapping_add(1);
         self.listing_task = None;
+        self.last_upload_refresh = None;
         self.mutation_task = None;
         self.loading = false;
         self.directory_ready = false;
         self.mutating = false;
         self.prompt_pending = false;
         self.menu = None;
-        self.preview = None;
         self.editor = None;
         self.pending_directory = None;
         self.cancel_path_edit(cx);
@@ -623,7 +642,6 @@ impl FileTransferView {
             || self.prompt_pending
             || self.prompts.is_blocked()
             || self.prompts.is_busy()
-            || self.preview.is_some()
             || self.editor.is_some()
             || self.editing_path(cx)
             || self.input_composing(cx)
@@ -738,6 +756,14 @@ impl FileTransferView {
             .collect()
     }
 
+    fn select_range(&mut self, fallback: usize, index: usize, modifiers: gpui::Modifiers) {
+        let anchor = *self.anchor.get_or_insert(fallback);
+        if !modifiers.control && !modifiers.platform {
+            self.selected.clear();
+        }
+        self.selected.extend(anchor.min(index)..=anchor.max(index));
+    }
+
     fn row_mouse_down(
         &mut self,
         index: usize,
@@ -753,11 +779,7 @@ impl FileTransferView {
         self.focus(window, cx);
         self.cursor = Some(index);
         if event.modifiers.shift {
-            let anchor = self.anchor.unwrap_or(index);
-            if !event.modifiers.control && !event.modifiers.platform {
-                self.selected.clear();
-            }
-            self.selected.extend(anchor.min(index)..=anchor.max(index));
+            self.select_range(index, index, event.modifiers);
         } else if event.modifiers.control || event.modifiers.platform {
             if !self.selected.remove(&index) {
                 self.selected.insert(index);
@@ -800,6 +822,7 @@ impl FileTransferView {
                         return;
                     }
                     this.loading = false;
+                    this.listing_task = None;
                     ready(this, result, window, cx);
                     cx.notify();
                 });
@@ -1112,10 +1135,15 @@ impl FileTransferView {
         self.mutating = false;
         match result {
             Ok(path) => {
-                if let Some(editor) = self.editor.take()
-                    && editor.input.read(cx).focus_handle().is_focused(window)
-                {
-                    self.focus(window, cx);
+                if let Some(editor) = self.editor.take() {
+                    if let NameAction::Rename { entry, directory } = &editor.action
+                        && let Some(new) = path.as_deref()
+                    {
+                        self.history.renamed(directory, entry, new);
+                    }
+                    if editor.input.read(cx).focus_handle().is_focused(window) {
+                        self.focus(window, cx);
+                    }
                 }
                 let selected = path.and_then(|path| path.rsplit('/').next().map(str::to_owned));
                 self.refresh_directory_selecting(selected, cx);
@@ -1179,13 +1207,7 @@ impl FileTransferView {
         let changed = self
             .queue
             .poll(self.client.is_connected().then_some(&self.client));
-        let active = self
-            .queue
-            .active_transfers()
-            .any(|row| !row.waiting_for_name());
-        if !active {
-            self.refresh_completed_uploads(cx);
-        }
+        self.refresh_completed_uploads(cx);
         if changed {
             if self.apply_conflict.is_some()
                 && self.apply_conflict.as_ref()
@@ -1196,38 +1218,21 @@ impl FileTransferView {
             cx.emit(FileTransferEvent::Updated);
             cx.notify();
         }
-        active
+        self.queue.has_work()
     }
 
-    fn visible_error(&self) -> Option<&rustterm::i18n::Message> {
-        self.path_error.as_ref().or(self.error.as_ref())
-    }
-
-    fn refresh_completed_uploads(&mut self, cx: &mut Context<Self>) {
-        if self.closed
-            || self.drop_target.is_some()
-            || self.queue.uploaded_directories.is_empty()
-            || self
-                .queue
-                .active_transfers()
-                .any(|row| !row.waiting_for_name())
-            || self.mutating
-            || self.prompt_pending
-            || self.loading
-            || self.editor.is_some()
-            || self.preview.is_some()
-            || self.editing_path(cx)
-        {
-            return;
-        }
-        if !std::mem::take(&mut self.queue.uploaded_directories).contains(&self.directory) {
-            return;
-        }
-        let error = self.error.take();
-        let notice = self.notice.take();
-        self.refresh_directory(cx);
-        self.error = error;
-        self.notice = notice;
+    fn visible_error(&self) -> Option<rustterm::i18n::Message> {
+        self.path_error
+            .as_ref()
+            .or(self.error.as_ref())
+            .cloned()
+            .or_else(|| {
+                let count = self.blocked_download?;
+                if count != self.selected.len() || self.loading {
+                    return None;
+                }
+                super::local_picker::capacity_error(count, self.queue.available())
+            })
     }
 
     fn show_transfer_error(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1295,13 +1300,6 @@ impl FileTransferView {
             }
             cx.stop_propagation();
             window.prevent_default();
-            return;
-        }
-        if self.preview.is_some() && self.editor.is_none() {
-            if key == "escape" {
-                self.close_preview(window, cx);
-            }
-            cx.stop_propagation();
             return;
         }
         let list_focused = self.search.query.read(cx).focus_handle().is_focused(window);
@@ -1392,11 +1390,9 @@ impl FileTransferView {
                     self.navigate(remote_parent(&self.directory), cx)
                 }
                 "enter" => {
-                    if let Some(index) = self
-                        .cursor
-                        .filter(|index| self.selected.contains(index))
-                        .or_else(|| self.selected.first().copied())
-                    {
+                    if self.selected.len() > 1 {
+                        self.download_selection(window, cx);
+                    } else if let Some(&index) = self.selected.first() {
                         self.open_entry(index, window, cx);
                     }
                 }
@@ -1425,23 +1421,13 @@ impl FileTransferView {
                         self.anchor = Some(index);
                         self.selected.insert(index);
                     } else {
-                        let anchor = self.anchor.unwrap_or(current);
-                        self.anchor = Some(anchor);
-                        if !modifiers.control && !modifiers.platform {
-                            self.selected.clear();
-                        }
-                        self.selected.extend(anchor.min(index)..=anchor.max(index));
+                        self.select_range(current, index, modifiers);
                     }
                     self.cursor = Some(index);
                     self.scroll.scroll_to_item(index, ScrollStrategy::Center);
                     cx.notify();
                 }
-                _ => {
-                    let Some(action) = actions::FileAction::for_list_key(key) else {
-                        return;
-                    };
-                    action.activate(self, window, cx);
-                }
+                _ => return,
             }
         } else {
             return;
@@ -1450,7 +1436,7 @@ impl FileTransferView {
         window.prevent_default();
     }
 
-    fn editor_unavailable_reason(&self) -> Option<&'static str> {
+    fn unavailable_reason(&self, needs_directory: bool) -> Option<&'static str> {
         if self.closed || !self.client.is_connected() {
             Some(i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED)
         } else if self.prompt_pending || self.prompts.is_busy() || self.prompts.is_blocked() {
@@ -1459,16 +1445,6 @@ impl FileTransferView {
             Some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_FILE_OPERATION_TO_FINISH)
         } else if self.editor.is_some() {
             Some(i18n_key::SFTP_FINISH_EDITING_BEFORE_CHANGING_FOLDERS)
-        } else {
-            None
-        }
-    }
-
-    fn unavailable_reason(&self, needs_directory: bool) -> Option<&'static str> {
-        if let Some(reason) = self.editor_unavailable_reason() {
-            Some(reason)
-        } else if self.preview.is_some() {
-            Some(i18n_key::SFTP_CLOSE_PREVIEW_BEFORE_BROWSING)
         } else if needs_directory && self.loading {
             Some(i18n_key::COMMON_LOADING_DIRECTORY)
         } else if needs_directory && !self.directory_ready {
@@ -1483,8 +1459,6 @@ impl Focusable for FileTransferView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         let input = if let Some(editor) = &self.editor {
             &editor.input
-        } else if let Some(preview) = &self.preview {
-            &preview.input
         } else {
             &self.search.query
         };
@@ -1658,14 +1632,7 @@ impl FileTransferView {
             .flatten();
         ui::dock_footer()
             .id("file-status")
-            .tooltip(|_, cx| {
-                cx.new(|_| {
-                    ui::Tooltip(
-                        tr(i18n_key::SFTP_DOUBLE_CLICK_TO_OPEN_F4_TO_PREVIEW_CTRL_SHIFT_TO).into(),
-                    )
-                })
-                .into()
-            })
+            .tooltip(ui::hint(tr(i18n_key::SFTP_FILE_LIST_HELP)))
             .child(div().flex_1().min_w_0().truncate().child(if self.mutating {
                 tr(i18n_key::TERMINAL_PROCESSING_FILE_OPERATION).into()
             } else if self.loading && !self.entries.is_empty() {
@@ -1700,12 +1667,9 @@ impl Render for FileTransferView {
             }
         }
         self.navigate_pending(cx);
-        let location = match &self.preview {
-            Some(preview) => preview.header(cx),
-            None => self.directory_location(window, rendering, cx),
-        };
+        self.refresh_completed_uploads(cx);
         let path_bar = ui::dock_toolbar()
-            .child(location)
+            .child(self.directory_location(window, rendering, cx))
             .child(self.follow_button(cx))
             .child(
                 icon_button(
@@ -1815,14 +1779,15 @@ impl Render for FileTransferView {
                     ),
             );
         }
-        panel = match &self.preview {
-            Some(preview) => preview.render(panel),
-            None => self.render_directory(panel, cx),
-        };
+        panel = self.render_directory(panel, cx);
         if !self.queue.rows.is_empty() {
             panel = panel.child(self.render_transfers(cx));
         }
-        if let Some(error) = self.visible_error() {
+        let error = self.visible_error();
+        if error.is_none() {
+            self.blocked_download = None;
+        }
+        if let Some(error) = error {
             panel = panel.child(
                 ui::feedback(error.render(), true)
                     .id("sftp-error")
@@ -1843,7 +1808,7 @@ impl Render for FileTransferView {
             );
         }
         panel
-            .when(self.preview.is_none(), |d| d.child(self.directory_footer()))
+            .child(self.directory_footer())
             .when_some(self.menu, |p, menu| {
                 p.child(self.render_file_actions(menu, rendering, cx))
             })
@@ -2030,7 +1995,7 @@ mod tests {
             SftpConflictPolicy::Rename,
         );
         row.cancel_requested = true;
-        let mut deferred = VecDeque::new();
+        let mut queue = TransferQueue::default();
         let complete = SftpTransferProgress {
             bytes_done: 0,
             total_bytes: Some(0),
@@ -2041,12 +2006,13 @@ mod tests {
                 needs_names: vec![(directory, entry)].into(),
             }),
         };
-        row.update_progress(complete.clone(), &mut deferred);
-        assert!(deferred.is_empty());
+        row.update_progress(complete.clone(), &mut queue.plans);
+        assert!(!queue.publish_deferred_downloads());
         row.cancel_requested = false;
-        row.update_progress(complete, &mut deferred);
-        assert_eq!(deferred.len(), 1);
-        assert_eq!(deferred[0].2.remote, "/remote/x:y");
+        row.update_progress(complete, &mut queue.plans);
+        assert!(queue.publish_deferred_downloads());
+        assert_eq!(queue.rows.len(), 1);
+        assert_eq!(queue.rows[0].remote, "/remote/x:y");
     }
 
     #[test]
@@ -2070,7 +2036,7 @@ mod tests {
                     total_bytes: Some(1024),
                     state: SftpTransferState::Cancelled,
                 },
-                &mut VecDeque::new(),
+                &mut queue::TransferPlans::default(),
             );
             assert_eq!(row.progress.bytes_done, 128);
             assert_eq!(

@@ -2,7 +2,7 @@ use super::*;
 use rustterm::session::sftp_filename_parts as filename_parts;
 use ui::{
     file_sort::{Column, FileKey, FileSort, modified_time},
-    speed_search,
+    speed_search::{self, nearest_match},
 };
 
 pub(super) struct FileSearch {
@@ -40,11 +40,6 @@ fn matching_files(files: &[SftpEntry], query: &str) -> Vec<usize> {
         return Vec::new();
     }
     speed_search::matching_names(files.iter().map(|file| escaped_name(&file.name)), query)
-}
-
-fn nearest_match(matches: &[usize], cursor: Option<usize>) -> Option<usize> {
-    let start = matches.partition_point(|&index| index < cursor.unwrap_or(0));
-    matches.get(start).or(matches.first()).copied()
 }
 
 pub(super) fn sort_entries(entries: &mut [SftpEntry], sort: FileSort) {
@@ -313,6 +308,36 @@ mod tests {
             size,
             modified,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn enter_rejects_a_batch_with_a_symlink_but_can_download_a_search_match(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        navigation::finish_listing(&files, cx);
+        files.update_in(cx, |view, window, cx| {
+            let mut link = entry("link", false, 0, None);
+            link.is_symlink = true;
+            view.entries = vec![link, entry("report.txt", false, 10, None)];
+            view.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a enter");
+        files.read_with(cx, |view, _| {
+            assert!(view.visible_error().is_some());
+            assert!(!view.prompt_pending);
+            assert!(view.queue.rows.is_empty());
+        });
+        cx.simulate_input("report");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("picker-filename").is_some());
+        cx.simulate_keystrokes("escape");
     }
 
     #[cfg(target_os = "linux")]

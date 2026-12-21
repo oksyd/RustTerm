@@ -10,7 +10,6 @@ sftp-additional-item-count =
        *[other] { "\u000A" }and { $count } more items
     }
 
-sftp-back-to-files = Back to files (Esc)
 sftp-collapse-transfers = Collapse transfer list
 sftp-expand-transfers = Expand transfer list
 sftp-queue = Transfers
@@ -18,6 +17,9 @@ sftp-history = History
 sftp-show-upload = Show in remote folder
 sftp-dismiss-failure = Dismiss failed transfer
 sftp-retry-failed = Retry failed transfers
+sftp-cancel-all = Cancel all
+sftp-keep-transferring = Keep transferring
+sftp-cancel-batch-confirmation = Cancel all { $count } unfinished transfers? Completed files will be kept.
 sftp-retry-overwrite =
     { $count ->
         [one] Retrying this transfer may overwrite existing files.
@@ -29,11 +31,10 @@ sftp-could-not-create-folder-error = Could not create folder: { $error }
 
 sftp-copy-remote-path = Copy remote path
 
-sftp-could-not-preview-file-error = Could not preview file: { $error }
-
 sftp-could-not-read-directory-error = Could not read directory: { $error }
 
 sftp-previous-directory-unavailable = Could not reopen the previous directory ({ $path }).
+sftp-skipped-missing-folders = Skipped missing folders in history.
 
 sftp-could-not-rename-item-error = Could not rename item: { $error }
 
@@ -49,9 +50,7 @@ sftp-edit-remote-path = Edit remote path (Ctrl+L)
 sftp-back = Back (Alt+←)
 sftp-forward = Forward (Alt+→)
 
-sftp-close-preview-before-browsing = Close the file preview to browse.
-
-sftp-double-click-to-open-f4-to-preview-ctrl-shift-to = Double-click to open · Type to find a name · F4 to preview · Ctrl/Shift to select
+sftp-file-list-help = Double-click to download files or open folders · Type to find · Ctrl/Shift to select
 
 sftp-conflict = Name conflict
 sftp-keep-both = Keep both
@@ -64,6 +63,8 @@ sftp-conflict-existing = Existing
 
 sftp-failed-transfer-count = { $count } failed
 sftp-transfer-failed = Failed
+sftp-finishing = Finishing
+sftp-remaining = { $percent } · { $size } left
 
 sftp-failed-error = Failed: { $error }
 
@@ -86,18 +87,6 @@ sftp-overwrite = Overwrite
 sftp-overwrite-existing-local-file = Replace the existing local file?
 
 sftp-overwrite-cannot-replace-folders-symbolic-links-or-special-files = Only regular files can be replaced.
-
-sftp-preview = Preview
-sftp-preview-truncated = Showing the first 64 KiB. Download the file to view the rest.
-sftp-preview-limit = First 64 KiB
-
-sftp-preview-line-count =
-    { $count ->
-        [one] { $count } line · Read only
-       *[other] { $count } lines · Read only
-    }
-
-sftp-preview-supports-utf-8-text-files-up-to-1-mib = Preview supports UTF-8 text files up to 1 MiB.
 
 sftp-remote-files-session = Remote files · { $session }
 

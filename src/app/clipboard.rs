@@ -1,39 +1,123 @@
-//! Order asynchronous copies against every clipboard write in this application.
+//! Order asynchronous copies independently for each system selection.
 use gpui::{App, ClipboardItem};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
+use tokio::sync::oneshot;
 
-#[derive(Clone, Default)]
-struct CopyOrder(Rc<Cell<u64>>);
+// The source task owns the ticket. Dropping it cancels the waiting paste
+// without keeping the selection or the source terminal alive.
+#[derive(Default)]
+struct CopyOrder {
+    clipboard: Weak<CopyTicket>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    primary: Weak<CopyTicket>,
+}
 impl gpui::Global for CopyOrder {}
 
-pub(super) struct CopyTicket {
-    order: CopyOrder,
-    number: u64,
+#[derive(Clone, Copy)]
+pub(super) enum SelectionBuffer {
+    Clipboard,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    Primary,
 }
 
-impl CopyOrder {
-    fn start(&self) -> CopyTicket {
-        let number = self.0.get().wrapping_add(1);
-        self.0.set(number);
-        CopyTicket {
-            order: self.clone(),
-            number,
-        }
+impl SelectionBuffer {
+    fn latest(self, cx: &App) -> Option<&Weak<CopyTicket>> {
+        let order = cx.try_global::<CopyOrder>()?;
+        Some(match self {
+            Self::Clipboard => &order.clipboard,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::Primary => &order.primary,
+        })
+    }
+
+    pub(super) fn request(self, cx: &mut App) -> Rc<CopyTicket> {
+        let ticket = Rc::new(CopyTicket {
+            buffer: self,
+            paste: Cell::default(),
+        });
+        let order = cx.default_global::<CopyOrder>();
+        let latest = match self {
+            Self::Clipboard => &mut order.clipboard,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::Primary => &mut order.primary,
+        };
+        *latest = Rc::downgrade(&ticket);
+        ticket
+    }
+
+    pub(super) fn pending_paste(self, cx: &App) -> Option<oneshot::Receiver<CopiedText>> {
+        let copy = self.latest(cx)?.upgrade()?;
+        let (send, receive) = oneshot::channel();
+        copy.paste.set(Some(send));
+        Some(receive)
+    }
+
+    pub(super) fn read_text(self, cx: &App) -> Option<String> {
+        match self {
+            Self::Clipboard => cx.read_from_clipboard(),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::Primary => cx.read_from_primary(),
+        }?
+        .text()
+    }
+}
+
+pub(super) struct CopyTicket {
+    buffer: SelectionBuffer,
+    paste: Cell<Option<oneshot::Sender<CopiedText>>>,
+}
+
+// A newer write can arrive between publishing the selection and the
+// destination window polling its paste task.
+pub(super) struct CopiedText {
+    buffer: SelectionBuffer,
+    source: Weak<CopyTicket>,
+    text: String,
+}
+
+impl CopiedText {
+    pub(super) fn current(self, cx: &App) -> Option<String> {
+        self.buffer
+            .latest(cx)?
+            .ptr_eq(&self.source)
+            .then_some(self.text)
     }
 }
 
 impl CopyTicket {
-    pub(super) fn is_current(&self) -> bool {
-        self.number == self.order.0.get()
+    pub(super) fn is_current(self: &Rc<Self>, cx: &App) -> bool {
+        self.buffer
+            .latest(cx)
+            .is_some_and(|latest| latest.ptr_eq(&Rc::downgrade(self)))
+    }
+
+    pub(super) fn publish(self: Rc<Self>, text: String, cx: &mut App) {
+        if !self.is_current(cx) {
+            return;
+        }
+        if let Some(waiting) = self.paste.take()
+            && !waiting.is_closed()
+        {
+            let _ = waiting.send(CopiedText {
+                buffer: self.buffer,
+                source: Rc::downgrade(&self),
+                text: text.clone(),
+            });
+        }
+        let item = ClipboardItem::new_string(text);
+        match self.buffer {
+            SelectionBuffer::Clipboard => cx.write_to_clipboard(item),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            SelectionBuffer::Primary => cx.write_to_primary(item),
+        }
     }
 }
 
-pub(super) fn request(cx: &mut App) -> CopyTicket {
-    cx.default_global::<CopyOrder>().start()
-}
-
 pub(super) fn write(cx: &mut App, item: ClipboardItem) {
-    let _ = request(cx);
+    cx.default_global::<CopyOrder>().clipboard = Weak::new();
     cx.write_to_clipboard(item);
 }
 
@@ -41,22 +125,54 @@ pub(super) fn write(cx: &mut App, item: ClipboardItem) {
 mod copy_tests {
     use super::*;
 
-    #[test]
-    fn explicit_copies_from_different_sessions_complete_in_request_order() {
-        let clipboard = CopyOrder::default();
-        let other_session = clipboard.clone();
-        let first = clipboard.start();
-        assert!(first.is_current());
-        let second = other_session.start();
-        assert!(second.is_current());
-        assert!(
-            !first.is_current(),
-            "an older late result must not overwrite the latest copy"
-        );
-        drop(second);
-        assert!(
-            !first.is_current(),
-            "cancelling the latest copy must not revive an old request"
-        );
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[gpui::test]
+    fn newer_primary_selection_cancels_only_the_previous_primary_paste(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use SelectionBuffer::{Clipboard, Primary};
+        app.update(|cx| {
+            let clipboard = Clipboard.request(cx);
+            let mut paste = Clipboard.pending_paste(cx).unwrap();
+            let first = Primary.request(cx);
+            let mut middle = Primary.pending_paste(cx).unwrap();
+            first.publish("old".into(), cx);
+            let latest = Primary.request(cx);
+            clipboard.publish("ordinary".into(), cx);
+            latest.publish("new".into(), cx);
+            assert!(middle.try_recv().unwrap().current(cx).is_none());
+            assert_eq!(
+                paste.try_recv().unwrap().current(cx).as_deref(),
+                Some("ordinary")
+            );
+            assert_eq!(Primary.read_text(cx).as_deref(), Some("new"));
+            assert_eq!(Clipboard.read_text(cx).as_deref(), Some("ordinary"));
+        });
+    }
+
+    #[gpui::test]
+    fn explicit_copies_from_different_sessions_complete_in_request_order(
+        app: &mut gpui::TestAppContext,
+    ) {
+        app.update(|cx| {
+            let first = SelectionBuffer::Clipboard.request(cx);
+            assert!(first.is_current(cx));
+            let mut paste = SelectionBuffer::Clipboard.pending_paste(cx).unwrap();
+            let second = SelectionBuffer::Clipboard.request(cx);
+            assert!(second.is_current(cx));
+            assert!(!first.is_current(cx));
+            drop(second);
+            assert!(
+                !first.is_current(cx),
+                "cancelling the latest copy must not revive an old request"
+            );
+            first.publish("late".into(), cx);
+            assert!(matches!(
+                paste.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(SelectionBuffer::Clipboard.pending_paste(cx).is_none());
+            assert!(cx.read_from_clipboard().is_none());
+        });
     }
 }

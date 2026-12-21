@@ -120,7 +120,7 @@ impl Export {
     }
 
     /// File managers can continue copying after the clipboard changes. The caller
-    /// retains the published directory until application exit.
+    /// retains the published directory until explicit cleanup or exit.
     pub(crate) fn publish(
         &self,
         directory: Arc<TempDir>,

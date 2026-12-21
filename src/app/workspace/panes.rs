@@ -15,6 +15,7 @@ use rustterm::config::{Connection, LocalConfig, Profile, RdpViewState, SqlEngine
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
 use rustterm::session::{LocalOptions, Session};
+use std::collections::HashMap;
 
 use super::layout::split_ratio;
 
@@ -153,8 +154,67 @@ impl Workspace {
             .map(|(view, status)| view.read(cx).desktop_session(view.entity_id(), status))
             .collect();
         current.update(cx, |view, cx| {
-            view.set_desktop_sessions(sessions, window, cx)
+            let groups = std::cell::OnceCell::new();
+            view.set_desktop_sessions(
+                sessions,
+                |pane| {
+                    let groups = groups
+                        .get_or_init(|| self.config.groups.iter().map(|g| (g.id, g)).collect());
+                    self.desktop_labels(pane, groups)
+                },
+                window,
+                cx,
+            )
         });
+    }
+
+    fn desktop_labels(
+        &self,
+        pane: usize,
+        groups: &HashMap<rustterm::config::Uuid, &rustterm::config::Group>,
+    ) -> Vec<String> {
+        use super::connection_kind::{display_authority, host};
+        use crate::app::ui::display_name;
+
+        let Some(profile) = self.pane_profiles.get(&pane) else {
+            return Vec::new();
+        };
+        let Connection::Rdp(rdp) = &profile.connection else {
+            return Vec::new();
+        };
+        let mut labels = Vec::new();
+        let mut parent = profile.group;
+        let mut path = String::new();
+        while let Some(group) = parent.and_then(|id| groups.get(&id)) {
+            path = if path.is_empty() {
+                group.name.clone()
+            } else {
+                format!("{} / {path}", group.name)
+            };
+            labels.push(display_name(&path));
+            parent = group.parent;
+        }
+        // Keep the original route if a saved tunnel was edited or deleted.
+        let tunnel = self.pane_profiles.ssh_login(pane);
+        if let Some((id, ssh)) = tunnel {
+            if let Some(saved) = self.config.profiles.iter().find(|p| p.id == id)
+                && matches!(&saved.connection, Connection::Ssh(s) if ssh.same_auth_identity(s))
+            {
+                labels.push(display_name(&saved.name));
+            }
+            labels.push(display_name(&host(&ssh.host, ssh.port)));
+        }
+        if let Some(vpn) = tunnel
+            .and_then(|(_, ssh)| ssh.vpn.as_ref())
+            .or(rdp.vpn.as_ref())
+        {
+            labels.push(display_name(display_authority(&vpn.url)));
+        }
+        if let Some(gateway) = &rdp.gateway {
+            labels.push(display_name(display_authority(gateway)));
+        }
+        labels.push(display_name(&host(&rdp.host, rdp.port)));
+        labels
     }
 
     fn switch_fullscreen_desktop(

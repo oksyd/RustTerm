@@ -157,6 +157,33 @@ pub(super) fn connected_desktop(
 }
 
 #[gpui::test]
+fn minimized_desktop_respects_background_audio_and_manual_mute(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    let visibility = view.update_in(cx, |view, _, cx| {
+        view.config.audio_output = true.into();
+        view.config.mute_audio_in_background = true;
+        view.toggle_audio_mute(cx);
+        assert!(!view.effective_audio_mute());
+        view.window_state.visibility.clone()
+    });
+    let check = |visible, muted, cx: &mut gpui::VisualTestContext| {
+        visibility.simulate_visibility(visible);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.effective_audio_mute(), muted));
+    };
+    check(false, true, cx);
+    check(true, false, cx);
+    view.update_in(cx, |view, _, cx| view.toggle_audio_mute(cx));
+    check(false, true, cx);
+    check(true, true, cx);
+    view.update_in(cx, |view, _, cx| {
+        view.toggle_audio_mute(cx);
+        view.config.mute_audio_in_background = false;
+    });
+    check(false, false, cx);
+}
+
+#[gpui::test]
 fn moving_the_desktop_repaints_the_current_frame_with_the_same_connection(
     app: &mut gpui::TestAppContext,
 ) {

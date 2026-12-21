@@ -342,6 +342,8 @@ impl RdpView {
                 self.close_application_windows(cx);
                 self.applications.shell.clear(window);
                 self.applications = remote_app::Applications::default();
+                self.displays.first_frame = Default::default();
+                self.displays.refresh_ready = false;
                 self.displays.reset_viewport(LastResize::Settled);
                 self.cancel_file_clipboard_read();
                 self.content_publication = None;
@@ -372,6 +374,7 @@ impl RdpView {
                 self.reconnect_ticket = None;
                 self.reconnect_policy = ReconnectPolicy::Manual;
                 self.state = State::Connected;
+                self.wait_for_first_frame(cx);
                 self.error = None;
                 if std::mem::take(&mut self.start_fullscreen)
                     && self.surface_visible()
@@ -741,20 +744,13 @@ impl RdpView {
                 if self.window_state.is_locked() {
                     return;
                 }
-                if revision == self.clipboard.revision() {
-                    match &event {
-                        RdpClipboardEvent::PasteSent => {
-                            for shortcut in self.confirmed_text_pastes(window, cx) {
-                                if !self.send(RdpCommand::PasteRemote(shortcut), cx) {
-                                    break;
-                                }
-                            }
-                        }
-                        RdpClipboardEvent::PasteCancelled | RdpClipboardEvent::Rejected(_) => {
-                            self.clipboard.pending_paste = None;
-                        }
-                        _ => {}
-                    }
+                if revision == self.clipboard.revision()
+                    && matches!(
+                        event,
+                        RdpClipboardEvent::PasteCancelled | RdpClipboardEvent::Rejected(_)
+                    )
+                {
+                    self.clipboard.pending_paste = None;
                 }
                 let received = matches!(
                     &event,
@@ -778,10 +774,19 @@ impl RdpView {
                     &event,
                     RdpClipboardEvent::Unavailable | RdpClipboardEvent::Rejected(_)
                 );
-                let pasted = matches!(event, RdpClipboardEvent::PasteSent);
+                let mut pasted = matches!(event, RdpClipboardEvent::PasteSent);
+                let published = matches!(event, RdpClipboardEvent::Published);
                 let current = self.clipboard.receive(revision, event);
-                if current && pasted {
-                    self.wait_for_remote_file_read(cx);
+                if current && (pasted || (published && self.clipboard.files_ready())) {
+                    for shortcut in self.confirmed_pastes(window, cx) {
+                        if !self.send(RdpCommand::PasteRemote(shortcut), cx) {
+                            break;
+                        }
+                        pasted = true;
+                    }
+                    if pasted {
+                        self.wait_for_remote_file_read(cx);
+                    }
                 }
                 if current && let Some(event) = diagnostic {
                     self.window_state.record(event, self.index);
@@ -980,9 +985,21 @@ mod tests {
                 ));
             });
         });
-        cx.simulate_keystrokes("ctrl-v");
+        let hold = |cx: &mut gpui::VisualTestContext, shortcut| {
+            let keystroke = gpui::Keystroke::parse(shortcut).unwrap();
+            for is_held in [false, true, true] {
+                cx.simulate_event(gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held,
+                });
+            }
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        };
+        hold(cx, "ctrl-v");
         let first = cx.update(|_, cx| view.read(cx).clipboard.revision());
-        cx.simulate_keystrokes("ctrl-shift-v shift-insert");
+        hold(cx, "ctrl-v");
+        hold(cx, "ctrl-shift-v");
+        hold(cx, "shift-insert");
         cx.update(|_, cx| {
             assert_eq!(
                 view.read(cx).clipboard.revision(),
@@ -991,13 +1008,16 @@ mod tests {
             );
         });
         let confirmed = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| {
-                view.update(cx, |view, cx| view.confirmed_text_pastes(window, cx))
-            })
+            cx.update(|window, cx| view.update(cx, |view, cx| view.confirmed_pastes(window, cx)))
         };
         assert_eq!(
             confirmed(cx),
-            [RdpPasteShortcut::CtrlShiftV, RdpPasteShortcut::ShiftInsert]
+            [
+                RdpPasteShortcut::CtrlV,
+                RdpPasteShortcut::CtrlShiftV,
+                RdpPasteShortcut::ShiftInsert,
+            ],
+            "only distinct presses after the first paste should be replayed"
         );
         assert!(confirmed(cx).is_empty());
 

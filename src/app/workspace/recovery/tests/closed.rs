@@ -11,6 +11,70 @@ fn split_first_pair(state: &mut rustterm::config::WorkspaceState) {
 }
 
 #[gpui::test]
+fn background_tab_close_keeps_typing_in_the_connection_filter(app: &mut gpui::TestAppContext) {
+    let (mut config, state) = startup_layout(
+        &[
+            Profile::local("Local", LocalConfig::default()),
+            Profile::ssh("build", Default::default()),
+        ],
+        0,
+    );
+    config.settings.sidebar_visible = true;
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    cx.simulate_resize(gpui::size(gpui::px(1480.), gpui::px(780.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.cancel_workspace_recovery(window, cx);
+    });
+    cx.run_until_parked();
+    let close = cx.debug_bounds("active-tab-close").unwrap().center();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.set_active(1, window, cx);
+        ws.session_filter.read(cx).focus(window);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("bu");
+    cx.simulate_mouse_move(close, None, Default::default());
+    cx.simulate_click(close, Default::default());
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert_eq!(ws.primary.tabs.len(), 1);
+        assert_eq!(ws.primary.selected().unwrap().title, "build");
+        assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+    });
+    cx.simulate_input("ild");
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.session_filter.read(cx).value(), "build");
+    });
+}
+
+#[gpui::test]
+fn recently_closed_preserves_ssh_numbers_and_aliases_only_for_display(
+    app: &mut gpui::TestAppContext,
+) {
+    let profile = Profile::ssh("build", Default::default());
+    let (mut config, state) = startup_layout(&[(); 4].map(|_| profile.clone()), 0);
+    config.profiles.dedup_by_key(|p| p.id);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let [second, third, fourth] = [1, 2, 3].map(|i| ws.primary.tabs[i].focused);
+        ws.session_names.set_alias(fourth, "Logs");
+        for id in [second, third, fourth] {
+            ws.remove_hosted_panes(&[id], window, cx);
+        }
+        let titles = ws.recent_tabs().map(|(_, title)| title).collect::<Vec<_>>();
+        assert_eq!(titles, ["Logs · SSH", "build:3 · SSH", "build:2 · SSH"]);
+        let (closed, title) = ws.last_closed_tab().unwrap();
+        assert_eq!(title, "Logs");
+        ws.reopen_closed_tab(closed, window, cx);
+        let restored = ws.primary.selected().unwrap();
+        assert_eq!(restored.title, "build");
+        assert_eq!(ws.workspace_tab_title(restored), "build:4");
+    });
+}
+
+#[gpui::test]
 fn reopening_a_closed_split_creates_fresh_sessions_in_the_original_layout(
     app: &mut gpui::TestAppContext,
 ) {

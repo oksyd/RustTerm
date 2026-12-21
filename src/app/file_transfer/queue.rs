@@ -1,7 +1,7 @@
 //! Transfer plans belong to the pane, not to a particular SSH transport.
 //! Pass the live client only when dispatching work.
 use super::*;
-use crate::app::transfer::{Activity, progress};
+use crate::app::transfer::Activity;
 
 impl TransferRow {
     fn activity(&self, count: usize, failed: usize) -> Activity {
@@ -22,7 +22,7 @@ impl TransferRow {
             count,
             failed,
             detail: format!("{arrow} {} · {state}", escaped_name(&self.name)),
-            metric: running.then(|| progress(self.progress.bytes_done, self.progress.total_bytes)),
+            metric: running.then(|| self.progress_metric()),
         }
     }
 
@@ -104,17 +104,49 @@ impl FileTransferView {
     }
 }
 
+struct DeferredDownload {
+    id: usize,
+    batch: usize,
+    policy: SftpConflictPolicy,
+    job: TransferJob,
+}
+
+// Give downloads waiting for a visible slot an ID before asking for consent.
+// The same ID follows each job into the list while the prompt is open.
+#[derive(Default)]
+pub(super) struct TransferPlans {
+    next: usize,
+    deferred: VecDeque<DeferredDownload>,
+}
+
+impl TransferPlans {
+    fn allocate(&mut self) -> usize {
+        let id = self.next;
+        self.next = id.wrapping_add(1);
+        id
+    }
+
+    pub(super) fn defer(&mut self, batch: usize, policy: SftpConflictPolicy, job: TransferJob) {
+        let id = self.allocate();
+        self.deferred.push_back(DeferredDownload {
+            id,
+            batch,
+            policy,
+            job,
+        });
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TransferQueue {
     pub(super) rows: Vec<TransferRow>,
-    deferred_downloads: VecDeque<(usize, SftpConflictPolicy, TransferJob)>,
-    next_transfer: usize,
+    pub(super) plans: TransferPlans,
     pub(super) summary_batch: Option<usize>,
     pub(super) uploaded_directories: BTreeSet<String>,
 }
 
 impl TransferQueue {
-    fn available(&self) -> usize {
+    pub(super) fn available(&self) -> usize {
         MAX_TRANSFER_ROWS.saturating_sub(self.rows.iter().filter(|row| row.listed()).count())
     }
 
@@ -142,10 +174,15 @@ impl TransferQueue {
             return false;
         }
         self.make_room(jobs.len());
-        let batch = self.next_transfer;
+        let batch = self.plans.next;
         self.summary_batch = Some(batch);
         for job in jobs {
-            self.push_transfer(job, batch, policy.clone());
+            self.rows.push(TransferRow::new(
+                self.plans.allocate(),
+                batch,
+                job,
+                policy.clone(),
+            ));
         }
         true
     }
@@ -156,18 +193,24 @@ impl TransferQueue {
             .filter(|row| !finished(&row.progress.state))
     }
 
+    pub(super) fn has_work(&self) -> bool {
+        self.active_transfers().any(|row| !row.waiting_for_name())
+    }
+
     pub(super) fn pending_directions(&self) -> impl Iterator<Item = Direction> + '_ {
         self.active_transfers().map(|row| row.direction).chain(
-            self.deferred_downloads
+            self.plans
+                .deferred
                 .iter()
-                .map(|(_, _, job)| job.direction),
+                .map(|pending| pending.job.direction),
         )
     }
 
-    fn push_transfer(&mut self, job: TransferJob, batch: usize, policy: SftpConflictPolicy) {
-        let id = self.next_transfer;
-        self.next_transfer = self.next_transfer.wrapping_add(1);
-        self.rows.push(TransferRow::new(id, batch, job, policy));
+    pub(super) fn cancellable_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.active_transfers()
+            .filter(|row| !row.cancel_requested)
+            .map(|row| row.id)
+            .chain(self.plans.deferred.iter().map(|pending| pending.id))
     }
 
     fn advance_queue(&mut self, client: &SftpClient) -> bool {
@@ -206,7 +249,7 @@ impl TransferQueue {
                     let progress = transfer.progress();
                     row.transfer = Some(transfer);
                     self.uploaded_directories
-                        .extend(row.update_progress(progress, &mut self.deferred_downloads));
+                        .extend(row.update_progress(progress, &mut self.plans));
                     slots -= 1;
                 }
                 // Another channel may still be releasing its permit. Keep the item queued
@@ -232,7 +275,7 @@ impl TransferQueue {
                 let progress = transfer.progress();
                 if progress != row.progress {
                     self.uploaded_directories
-                        .extend(row.update_progress(progress, &mut self.deferred_downloads));
+                        .extend(row.update_progress(progress, &mut self.plans));
                     changed = true;
                 }
             }
@@ -258,18 +301,21 @@ impl TransferQueue {
         changed
     }
     pub(super) fn publish_deferred_downloads(&mut self) -> bool {
-        if self.deferred_downloads.is_empty() {
+        if self.plans.deferred.is_empty() {
             return false;
         }
-        let count = self.available().min(self.deferred_downloads.len());
+        let count = self.available().min(self.plans.deferred.len());
         if count == 0 {
             return false;
         }
         self.make_room(count);
-        for _ in 0..count {
-            if let Some((batch, policy, job)) = self.deferred_downloads.pop_front() {
-                self.push_transfer(job, batch, policy);
-            }
+        for pending in self.plans.deferred.drain(..count) {
+            self.rows.push(TransferRow::new(
+                pending.id,
+                pending.batch,
+                pending.job,
+                pending.policy,
+            ));
         }
         true
     }
@@ -325,8 +371,20 @@ impl TransferQueue {
         }
     }
 
+    pub(super) fn cancel_selected(&mut self, ids: &BTreeSet<usize>) {
+        self.plans
+            .deferred
+            .retain(|pending| !ids.contains(&pending.id));
+        for row in &mut self.rows {
+            if ids.contains(&row.id) {
+                row.cancel();
+            }
+        }
+        self.publish_deferred_downloads();
+    }
+
     pub(super) fn cancel_all(&mut self) {
-        self.deferred_downloads.clear();
+        self.plans.deferred.clear();
         for row in &mut self.rows {
             row.cancel();
         }
@@ -344,6 +402,72 @@ mod tests {
             remote: format!("/packages/{name}"),
             direction: Direction::Upload,
         }
+    }
+
+    #[test]
+    fn almost_finished_transfers_show_the_remaining_bytes_and_the_same_percent() {
+        let mut row = TransferRow::new(1, 0, upload("disk.iso"), SftpConflictPolicy::Rename);
+        let total = 7_u64 << 30;
+        row.progress.state = SftpTransferState::Running;
+        row.progress.total_bytes = Some(total);
+        row.progress.bytes_done = total - (40 << 20);
+        let status = row.status().0;
+        let activity = row.activity(1, 0);
+        assert_eq!(activity.metric.as_deref(), Some("99%"));
+        assert!(
+            status.contains("99%") && status.contains("40.0 MiB"),
+            "{status}"
+        );
+        assert!(activity.detail.contains(&status));
+        row.progress.bytes_done = total;
+        let finishing = row.status().0;
+        assert_ne!(finishing, tr(i18n_key::TERMINAL_COMPLETED));
+        assert!(!finishing.contains("7.0 GiB / 7.0 GiB"), "{finishing}");
+        assert_eq!(row.activity(1, 0).metric.as_ref(), Some(&finishing));
+        row.progress.total_bytes = None;
+        assert_eq!(row.status().0, "7.0 GiB");
+        assert_eq!(row.activity(1, 0).metric.as_deref(), Some("7.0 GiB"));
+    }
+
+    #[test]
+    fn batch_cancel_tracks_deferred_downloads_across_promotion() {
+        let mut queue = TransferQueue::default();
+        let policy = SftpConflictPolicy::Rename;
+        let pending = |name: &str| TransferJob {
+            name: name.into(),
+            remote: format!("/packages/{name}"),
+            local: LocalTarget::NeedsName {
+                directory: "destination".into(),
+                is_dir: false,
+            },
+            direction: Direction::Download,
+        };
+        assert!(
+            queue.enqueue(
+                (0..MAX_TRANSFER_ROWS)
+                    .map(|i| upload(&i.to_string()))
+                    .collect(),
+                policy.clone()
+            )
+        );
+        queue.rows[0].progress.state = SftpTransferState::Failed("offline".into());
+        queue.rows[1].cancel_requested = true;
+        for name in ["promoted", "pending"] {
+            queue.plans.defer(0, policy.clone(), pending(name));
+        }
+        let ids = queue.cancellable_ids().collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), MAX_TRANSFER_ROWS);
+        queue.rows[2].progress.state = SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+        assert!(queue.publish_deferred_downloads());
+        queue.plans.defer(0, policy, pending("new"));
+        queue.cancel_selected(&ids);
+        assert!(matches!(
+            queue.rows[0].progress.state,
+            SftpTransferState::Failed(_)
+        ));
+        let active = queue.cancellable_ids().collect::<Vec<_>>();
+        let remaining = queue.rows.iter().find(|r| r.name == "new").unwrap();
+        assert_eq!(active, [remaining.id]);
     }
 
     #[test]
@@ -367,15 +491,13 @@ mod tests {
                 .all(|row| matches!(row.progress.state, SftpTransferState::Failed(_)))
         );
         assert_eq!(queue.summary_batch, Some(0));
-        queue
-            .deferred_downloads
-            .push_back((0, policy, upload("deferred")));
+        queue.plans.defer(0, policy, upload("deferred"));
         assert!(!queue.publish_deferred_downloads());
-        assert_eq!(queue.deferred_downloads.len(), 1);
+        assert_eq!(queue.plans.deferred.len(), 1);
         assert!(queue.retry(0, true));
         queue.rows[0].progress.state = SftpTransferState::Completed(SftpTransferOutcome::Skipped);
         assert!(queue.publish_deferred_downloads());
-        assert!(queue.deferred_downloads.is_empty());
+        assert!(queue.plans.deferred.is_empty());
         assert_eq!(queue.active_transfers().next().unwrap().name, "deferred");
         assert_eq!(queue.rows.len(), MAX_TRANSFER_ROWS);
     }
@@ -513,9 +635,7 @@ mod tests {
                 directory: dir.path().into(),
                 is_dir: false,
             };
-            queue
-                .deferred_downloads
-                .push_back((0, policy.clone(), waiting));
+            queue.plans.defer(0, policy.clone(), waiting);
             view.enqueue(vec![upload("new")], cx);
             assert!(view.error.is_some());
             let mut warnings = Vec::new();
@@ -597,9 +717,7 @@ mod tests {
             queue.rows[1].progress.state =
                 SftpTransferState::Completed(SftpTransferOutcome::Skipped);
             if deferred {
-                queue
-                    .deferred_downloads
-                    .push_back((0, policy, upload("next")));
+                queue.plans.defer(0, policy, upload("next"));
                 assert!(queue.publish_deferred_downloads());
             } else {
                 queue.enqueue(vec![upload("next")], policy);

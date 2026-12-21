@@ -30,6 +30,10 @@ use composition::Composition;
 pub(crate) use keyboard_indicators::KeyboardIndicators;
 pub(crate) use physical_gesture::PhysicalReleaseGesture;
 
+pub(super) fn supports_shared_text_input() -> bool {
+    composition::supported(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default())
+}
+
 // A compositor may ask the user to approve the request. Do not leave the RDP
 // click waiting indefinitely when that request is ignored or never answered.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -94,7 +98,7 @@ struct Seat {
 
 impl Seat {
     fn update_keyboard(&mut self, id: u32, mode: KeyboardMode, handle: &QueueHandle<State>) {
-        if self.has_keyboard && mode != KeyboardMode::Inactive {
+        if self.has_keyboard && mode.observes_keys() {
             self.keyboard
                 .get_or_insert_with(|| self.proxy.get_keyboard(handle, id));
         } else if let Some(keyboard) = self.keyboard.take() {
@@ -243,7 +247,7 @@ impl Capture {
 
     pub(super) fn needs_lock_dispatch(&self) -> bool {
         !self.released
-            && self.state.keyboard_mode != KeyboardMode::Inactive
+            && self.state.keyboard_mode.observes_keys()
             && self.state.purpose == Purpose::ObserveLocks
     }
 
@@ -269,6 +273,15 @@ impl Capture {
         // moved text focus to another window on GPUI's display.
         if changed || events > 0 {
             let handle = self.queue.handle();
+            if changed
+                && mode == KeyboardMode::Password
+                && self.state.shared_text_input
+                && self.state.text_manager.is_none()
+            {
+                // The registry may still be in flight when the first password
+                // prompt opens. Stop waiting if it never advertised text input.
+                self.connection.display().sync(&handle, ());
+            }
             for (&id, seat) in &mut self.state.seats {
                 seat.update_composition(id, mode, self.state.text_manager.as_ref(), &handle);
                 if changed {
@@ -296,6 +309,20 @@ impl Capture {
             return None;
         }
         keyboard.snapshot()
+    }
+
+    pub(super) fn waiting_for_password_focus(&mut self) -> bool {
+        if self.state.keyboard_mode != KeyboardMode::Password || !self.state.shared_text_input {
+            return false;
+        }
+        self.dispatch_keyboard(KeyboardMode::Password);
+        !self.released
+            && self.state.shared_text_input
+            && !self
+                .state
+                .seats
+                .values()
+                .any(|seat| seat.composition.as_ref().is_some_and(Composition::paused))
     }
 
     pub(super) fn poll_status(&mut self) -> CaptureStatus {
@@ -472,7 +499,9 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if state.manager.is_none() || state.seats.is_empty() {
+        if state.purpose == Purpose::ObserveLocks {
+            state.shared_text_input = state.text_manager.is_some();
+        } else if state.manager.is_none() || state.seats.is_empty() {
             state.deny();
         }
     }

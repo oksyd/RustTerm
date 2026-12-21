@@ -622,6 +622,11 @@ rdp-enable-input = 请在连接设置中开启麦克风重定向。
 rdp-relative-unavailable = 当前会话不支持相对鼠标输入。
 rdp-display-unavailable = 当前会话暂时无法调整显示布局。
 rdp-no-files-in-progress = 当前没有进行中的文件传输。
+rdp-staged-files = RDP 剪贴板暂存 · { $size }
+rdp-staged-clean = 清理旧副本
+rdp-staged-confirm = 最多可清理 { $size } 的旧副本。请先确认文件管理器已完成复制。当前剪贴板中的文件会保留。
+rdp-staged-current = 这些文件仍在剪贴板中，复制其他内容后即可清理。
+rdp-staged-failed = 部分暂存文件未能清理，请在复制完成后重试。
 rdp-sharing-unavailable = 当前会话无法使用共享文件夹。
 
 rdp-logon-busy = 会话 { $id } 正忙，请查看远程登录屏幕。

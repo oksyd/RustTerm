@@ -94,6 +94,7 @@ workspace-close-workspace-tab-and-all-its-panes = Close workspace tab and all it
 workspace-closing-connections-and-saving-settings = Closing connections and saving settings…
 
 workspace-command-name = Command name
+workspace-command-name-in-use = A command with this name already exists.
 
 workspace-command-palette = Command palette…
 

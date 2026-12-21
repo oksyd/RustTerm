@@ -40,6 +40,7 @@ impl MenuState {
         self.index = index;
         self.tracked = match action {
             menus::MenuAction::ShowTransfers(_)
+            | menus::MenuAction::ReviewRdpFiles
             | menus::MenuAction::ShowNotice { .. }
             | menus::MenuAction::ReopenClosedTab(_) => Some(action),
             _ => None,
@@ -82,6 +83,7 @@ impl DialogState {
 
 #[derive(Default)]
 pub(super) struct PaneUi {
+    pub last_visit: Option<std::time::Instant>,
     pub attempt: Option<crate::app::connection_progress::Attempt>,
     pub login_saves: std::collections::HashMap<rustterm::config::Uuid, gpui::Task<()>>,
     input: Option<WeakFocusHandle>,
@@ -196,6 +198,18 @@ impl Workspace {
         }
     }
 
+    // Unlike tab history, quick open spans windows and individual split panes.
+    fn record_pane_visit(&mut self, pane: usize, window: &Window) {
+        if self.last_visited_pane != Some(pane)
+            && window.is_window_active()
+            && !self.lock_screen.locked
+            && self.panes.contains_key(&pane)
+        {
+            self.last_visited_pane = Some(pane);
+            self.pane_ui.entry(pane).or_default().last_visit = Some(std::time::Instant::now());
+        }
+    }
+
     pub(super) fn activate_pane(&mut self, window: &mut Window, cx: &mut App) {
         self.remember_pane_input(window, cx);
         self.sync_tool_selection(window, cx);
@@ -203,6 +217,7 @@ impl Workspace {
             return;
         }
         let id = self.window_focus(window);
+        self.record_pane_visit(id, window);
         let tool = self
             .pane_ui
             .get_mut(&id)
@@ -229,6 +244,7 @@ impl Workspace {
 
     pub(super) fn present_pane(&mut self, window: &mut Window, cx: &mut App) {
         let pane = self.window_focus(window);
+        self.record_pane_visit(pane, window);
         let state = self.ui_for_mut(window);
         state.presented_pane = Some(pane);
         if let Some(restore) = state.pending_focus.take() {
