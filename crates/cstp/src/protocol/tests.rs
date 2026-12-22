@@ -28,6 +28,23 @@ async fn request(stream: &mut (impl AsyncRead + Unpin)) -> (String, String) {
     (header, String::from_utf8(body).unwrap())
 }
 
+const DEVICE_ID: [u8; 16] = 0x0123456789abcdef0011223344556677_u128.to_be_bytes();
+const DEVICE_ID_TEXT: &str = "0123456789abcdef0011223344556677";
+
+fn assert_device_id(xml: &str, expected: Option<&str>) {
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let device = doc
+        .root_element()
+        .children()
+        .find(|node| node.has_tag_name("device-id"))
+        .unwrap();
+    assert_eq!(device.attribute("unique-id-global"), expected);
+    assert_eq!(
+        device.text(),
+        Some(if cfg!(windows) { "win" } else { "linux-64" })
+    );
+}
+
 fn tls_pair() -> (Arc<ClientConfig>, TlsAcceptor) {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -75,11 +92,13 @@ async fn password_gateway_session() {
         let (headers, init) = request(&mut tls).await;
         assert!(headers.starts_with("POST /staff HTTP/1.1"));
         assert!(init.contains("type=\"init\""));
+        assert_device_id(&init, Some(DEVICE_ID_TEXT));
         let body = r#"<?xml version="1.0"?><!DOCTYPE config-auth SYSTEM "config-auth.dtd"><config-auth type="auth-request"><opaque><ticket>relay</ticket></opaque><auth id="main"><form method="post" action="/login"><input name="username" type="text"/><input name="password" type="password"/></form></auth></config-auth>"#;
         tls.write_all(format!("HTTP/1.1 200 OK\r\nSet-Cookie: webvpncontext=round1; Secure; Path=/\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",body.len()).as_bytes()).await.unwrap();
         let (headers, reply) = request(&mut tls).await;
         assert!(headers.starts_with("POST /login HTTP/1.1"));
         assert!(headers.contains("webvpncontext=round1"));
+        assert_device_id(&reply, Some(DEVICE_ID_TEXT));
         assert!(reply.contains("<username>u&amp;v</username>"));
         assert!(reply.contains("<password>p&lt;q</password>"));
         assert!(reply.contains("<opaque><ticket>relay</ticket></opaque>"));
@@ -116,7 +135,9 @@ async fn password_gateway_session() {
         probed.send(()).unwrap();
         crate::stack::tests::serve_peer(tunnel, 22).await;
     });
-    let session = crate::Session::connect_with_tls(&gateway, "u&v", "p<q", trust)
+    let session = crate::Login::new("u&v", "p<q")
+        .with_device_id(DEVICE_ID)
+        .connect_with_tls(&gateway, trust)
         .await
         .unwrap();
     probe_reply.await.unwrap();
@@ -152,6 +173,7 @@ fn password_is_sent_once_and_only_on_a_same_origin_password_form() {
     let username = r#"<input name="username" type="text"/>"#;
     let password = r#"<input name="password" type="password"/>"#;
     let mut login = Login::new("alice", "secret");
+    assert_device_id(&login.init(&gateway).unwrap(), None);
     assert!(
         matches!(login.respond(&form("/first",username),&gateway),Ok(Reply::Form {body,..}) if !body.contains("secret"))
     );
@@ -197,7 +219,7 @@ async fn certificate_from_another_authority_stops_before_the_first_request() {
         );
     });
     assert!(
-        connect_with_tls(&gateway, "user", "pass", wrong_trust)
+        crate::Session::connect_with_tls(&gateway, "user", "pass", wrong_trust)
             .await
             .is_err()
     );
@@ -218,7 +240,8 @@ async fn initial_redirect_can_select_a_group_on_the_same_gateway() {
             .accept(listener.accept().await.unwrap().0)
             .await
             .unwrap();
-        let _ = request(&mut tls).await;
+        let (_, init) = request(&mut tls).await;
+        assert_device_id(&init, Some(DEVICE_ID_TEXT));
         tls.write_all(b"HTTP/1.1 302 Found\r\nLocation: /staff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
         tls.shutdown().await.unwrap();
         let mut tls = acceptor
@@ -228,14 +251,50 @@ async fn initial_redirect_can_select_a_group_on_the_same_gateway() {
         let (head, body) = request(&mut tls).await;
         assert!(head.starts_with("POST /staff "));
         assert!(body.contains("/staff</group-access>"));
+        assert_device_id(&body, Some(DEVICE_ID_TEXT));
         let complete = r#"<config-auth type="complete"><auth id="success"/></config-auth>"#;
         tls.write_all(format!("HTTP/1.1 200 OK\r\nSet-Cookie: webvpn=from-cookie; Secure; Path=/\r\nContent-Length: {}\r\n\r\n{complete}",complete.len()).as_bytes()).await.unwrap();
     });
-    let actual = http::authenticate(&gateway, &TlsConnector::from(trust), "user", "pass")
-        .await
-        .unwrap();
+    let actual = http::authenticate(
+        &gateway,
+        &TlsConnector::from(trust),
+        crate::Login::new("user", "pass").with_device_id(DEVICE_ID),
+    )
+    .await
+    .unwrap();
     assert_eq!(actual.as_str(), "from-cookie");
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_connect_reports_http_status_without_gateway_content() {
+    use io::ErrorKind::{InvalidData, PermissionDenied};
+    for (status, kind) in [
+        (400, InvalidData),
+        (401, PermissionDenied),
+        (403, PermissionDenied),
+        (503, InvalidData),
+    ] {
+        let response = format!(
+            "HTTP/1.1 {status} private-reason\r\nSet-Cookie: webvpn=private-cookie\r\n\r\nprivate-body"
+        );
+        let error = read_lease(&mut response.as_bytes())
+            .await
+            .err()
+            .expect("gateway rejection");
+        assert_eq!(error.kind(), kind);
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crate::TunnelRejected>())
+                .map(|e| e.status),
+            Some(status)
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("VPN gateway rejected CSTP CONNECT (HTTP {status})")
+        );
+    }
 }
 
 #[tokio::test]

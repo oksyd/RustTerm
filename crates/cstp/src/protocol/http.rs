@@ -46,12 +46,10 @@ impl AsRef<[u8]> for Body {
 pub(super) async fn authenticate(
     gateway: &Url,
     connector: &TlsConnector,
-    username: &str,
-    password: &str,
+    mut login: Login<'_>,
 ) -> io::Result<Zeroizing<String>> {
-    let mut login = Login::new(username, password);
     let mut url = gateway.clone();
-    let mut body = auth::init(gateway)?;
+    let mut body = login.init(gateway)?;
     let mut http = None::<Http>;
     let mut cookies = Cookies::default();
     let mut initializing = true;
@@ -105,7 +103,7 @@ pub(super) async fn authenticate(
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| invalid("missing VPN redirect location"))?;
             url = auth::same_gateway(&url, location)?;
-            body = auth::init(&url)?;
+            body = login.init(&url)?;
             http = None;
             continue;
         }

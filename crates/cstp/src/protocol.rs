@@ -37,11 +37,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-pub(crate) async fn connect(
-    gateway: &Url,
-    username: &str,
-    password: &str,
-) -> io::Result<(TlsStream<TcpStream>, Lease)> {
+pub(crate) async fn system_config() -> io::Result<Arc<ClientConfig>> {
     let config = tokio::task::spawn_blocking(|| {
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
@@ -55,13 +51,12 @@ pub(crate) async fn connect(
     })
     .await
     .map_err(io::Error::other)??;
-    connect_with_tls(gateway, username, password, Arc::new(config)).await
+    Ok(Arc::new(config))
 }
 
 pub(crate) async fn connect_with_tls(
     gateway: &Url,
-    username: &str,
-    password: &str,
+    login: crate::Login<'_>,
     config: Arc<ClientConfig>,
 ) -> io::Result<(TlsStream<TcpStream>, Lease)> {
     if gateway.scheme() != "https"
@@ -76,7 +71,7 @@ pub(crate) async fn connect_with_tls(
         ));
     }
     let connector = TlsConnector::from(config);
-    let token = http::authenticate(gateway, &connector, username, password).await?;
+    let token = http::authenticate(gateway, &connector, login).await?;
     let mut stream = open_tls(gateway, &connector).await?;
     let authority = &gateway[Position::BeforeHost..Position::AfterPort];
     let request = Zeroizing::new(format!(
@@ -128,15 +123,15 @@ async fn read_lease(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Lease> 
     {
         return Err(invalid("incomplete VPN tunnel response"));
     }
-    match head.code {
-        Some(200) => {}
-        Some(401 | 403) => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "VPN gateway rejected tunnel credentials",
-            ));
-        }
-        _ => return Err(invalid("VPN gateway rejected CSTP CONNECT")),
+    let status = head
+        .code
+        .ok_or_else(|| invalid("missing VPN tunnel response status"))?;
+    if status != 200 {
+        let kind = match status {
+            401 | 403 => io::ErrorKind::PermissionDenied,
+            _ => io::ErrorKind::InvalidData,
+        };
+        return Err(io::Error::new(kind, crate::TunnelRejected { status }));
     }
     let mut address = None;
     let mut dns = Vec::new();

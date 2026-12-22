@@ -248,6 +248,7 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
         lock
     };
     let lock = lock?;
+    rustterm::session::VpnRoute::configure_device_storage(&paths)?;
     // Load failures also need diagnostics, before a GPUI window exists.
     context.logs_ready = paths.prepare_logs().is_ok();
     let mut config = paths.load_config()?;

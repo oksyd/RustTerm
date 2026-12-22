@@ -760,6 +760,7 @@ connections-find-group = Find a group…
 connections-picker-no-matches = No matches
 connections-network-route = Network route
 connections-cstp-vpn = Cisco AnyConnect VPN
+connections-cstp-rejected = The gateway rejected the CSTP tunnel (HTTP { $status })
 connections-step-vpn = VPN
 connections-wireguard = WireGuard
 connections-wg-profile = WireGuard configuration

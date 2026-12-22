@@ -17,21 +17,31 @@ pub(super) fn migrate_file(source: &Path, destination: &Path) -> Result<()> {
     let Some(contents) = read_optional(source)? else {
         return Ok(());
     };
-    let parent = destination.parent().expect("log destination has a parent");
+    if create_if_absent(destination, contents.as_bytes())? {
+        fs::remove_file(source)?;
+    }
+    Ok(())
+}
+
+/// Publish only a complete file. A concurrent creator keeps its original contents.
+pub(crate) fn create_if_absent(destination: &Path, contents: &[u8]) -> Result<bool> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     ensure_directory(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(contents.as_bytes())?;
+    temporary.write_all(contents)?;
     temporary.as_file().sync_all()?;
     match temporary.persist_noclobber(destination) {
         Ok(_) => {
             #[cfg(unix)]
             fs::File::open(parent)?.sync_all()?;
-            fs::remove_file(source)?;
+            Ok(true)
         }
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.error.into()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error.into()),
     }
-    Ok(())
 }
 
 /// Exclusively owns a configuration directory for the lifetime of this guard.

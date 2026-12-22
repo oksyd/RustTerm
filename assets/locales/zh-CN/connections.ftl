@@ -760,6 +760,7 @@ connections-find-group = 查找分组…
 connections-picker-no-matches = 无匹配项
 connections-network-route = 网络路由
 connections-cstp-vpn = Cisco AnyConnect VPN
+connections-cstp-rejected = 网关拒绝建立 CSTP 隧道（HTTP { $status }）
 connections-step-vpn = VPN
 connections-wireguard = WireGuard
 connections-wg-profile = WireGuard 配置

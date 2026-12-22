@@ -1,5 +1,7 @@
 //! A VPN lives as long as a route or one of its target streams. Concurrent
 //! connections with the same saved gateway identity share one authenticated session.
+mod device;
+
 use super::{stream::NetworkStream, wireguard};
 use crate::config::{CredentialStore, ProcessCredentialStore, Secret, VpnGateway, WireGuardConfig};
 use crate::i18n::{messages as key, tr};
@@ -7,8 +9,11 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io,
+    path::PathBuf,
     sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
 };
+
+static DEVICE_STATE: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Clone)]
 pub(crate) enum Session {
@@ -47,6 +52,14 @@ impl From<VpnGateway> for VpnRoute {
 }
 
 impl VpnRoute {
+    /// Enable persistent, gateway-scoped AnyConnect identities for this application instance.
+    pub fn configure_device_storage(paths: &crate::config::AppPaths) -> io::Result<()> {
+        if DEVICE_STATE.get_or_init(|| paths.state.clone()) != &paths.state {
+            return Err(io::Error::other("VPN device storage is already configured"));
+        }
+        Ok(())
+    }
+
     pub(super) fn gateway(&self) -> &VpnGateway {
         &self.gateway
     }
@@ -128,9 +141,16 @@ impl VpnRoute {
                 {
                     return Ok((Session::AnyConnect(session.clone()), slot.clone()));
                 }
-                let session = Session::AnyConnect(
-                    cstp::Session::connect(&url, &gateway.username, secret.expose()).await?,
-                );
+                let mut login = cstp::Login::new(&gateway.username, secret.expose());
+                if let Some(state) = DEVICE_STATE.get() {
+                    let endpoint = url.clone();
+                    let id =
+                        tokio::task::spawn_blocking(move || device::gateway_id(state, &endpoint))
+                            .await
+                            .map_err(io::Error::other)??;
+                    login = login.with_device_id(id.into_bytes());
+                }
+                let session = Session::AnyConnect(login.connect(&url).await?);
                 *current = Some(session.clone());
                 Ok((session, slot.clone()))
             }
@@ -176,7 +196,17 @@ impl VpnRoute {
 }
 
 fn vpn_error(error: io::Error) -> String {
-    crate::trf!(key::CONNECTIONS_VPN_FAILED, reason = error.to_string())
+    let reason = match error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<cstp::TunnelRejected>())
+    {
+        Some(rejection) => crate::trf!(
+            key::CONNECTIONS_CSTP_REJECTED,
+            status = rejection.status.to_string()
+        ),
+        None => error.to_string(),
+    };
+    crate::trf!(key::CONNECTIONS_VPN_FAILED, reason = reason)
 }
 
 fn digest(password: &Secret) -> [u8; 32] {
@@ -200,4 +230,19 @@ fn shared_slot(key: LoginKey) -> Slot {
     let slot = Slot::default();
     *entry = Arc::downgrade(&slot);
     slot
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_tunnel_reports_the_stage_and_status_in_the_ui_language() {
+    let message = vpn_error(io::Error::new(
+        io::ErrorKind::InvalidData,
+        cstp::TunnelRejected { status: 400 },
+    ));
+    let reason = if crate::i18n::current_language() == crate::i18n::Language::SimplifiedChinese {
+        "网关拒绝建立 CSTP 隧道（HTTP 400）"
+    } else {
+        "The gateway rejected the CSTP tunnel (HTTP 400)"
+    };
+    assert!(message.contains(reason), "{message}");
 }

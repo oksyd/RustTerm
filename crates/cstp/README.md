@@ -19,6 +19,8 @@ async fn connect_ssh(gateway: &Url, username: &str, password: &str) -> io::Resul
 
 Keep the session to open additional streams over the same tunnel. Each stream implements Tokio’s `AsyncRead` and `AsyncWrite` and keeps its session alive. Use an HTTPS gateway URL, including the group path when applicable. By default, the client verifies the gateway’s hostname against the system trust roots. `Session::connect_with_tls` accepts a rustls configuration for applications that manage their own trust roots.
 
+For gateways that reuse device leases, call `Login::new(username, password).with_device_id(id).connect(gateway)`. Supply a stable 16-byte identifier scoped to the gateway. The library leaves storage to the caller and omits the identifier by default.
+
 ## Protocol coverage
 
 - XML username and password authentication, including separate login forms, same-origin group URLs and gateway-selected groups.

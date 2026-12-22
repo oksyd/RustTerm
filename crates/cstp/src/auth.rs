@@ -7,9 +7,11 @@ use zeroize::Zeroizing;
 
 const CLIENT_VERSION: &str = "<version who=\"vpn\">4.10</version>";
 
-pub(crate) struct Login<'a> {
+/// Password login for a single connection attempt.
+pub struct Login<'a> {
     username: &'a str,
     password: &'a str,
+    device_id: Option<[u8; 16]>,
     sent_password: bool,
 }
 
@@ -44,21 +46,6 @@ fn escape(text: &str, output: &mut String) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn envelope(typ: &str) -> Zeroizing<String> {
-    let platform = if cfg!(windows) { "win" } else { "linux-64" };
-    Zeroizing::new(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><config-auth client=\"vpn\" type=\"{typ}\">{CLIENT_VERSION}<device-id>{platform}</device-id>"
-    ))
-}
-
-pub(crate) fn init(gateway: &Url) -> io::Result<Zeroizing<String>> {
-    let mut body = envelope("init");
-    body.push_str("<group-access>");
-    escape(gateway.as_str(), &mut body)?;
-    body.push_str("</group-access></config-auth>");
-    Ok(body)
 }
 
 fn child<'a, 'i>(node: Node<'a, 'i>, tag: &str) -> Option<Node<'a, 'i>> {
@@ -101,12 +88,40 @@ pub(crate) fn same_gateway(base: &Url, endpoint: &str) -> io::Result<Url> {
 }
 
 impl<'a> Login<'a> {
-    pub(crate) fn new(username: &'a str, password: &'a str) -> Self {
+    /// Create a login without a persistent device identifier.
+    pub fn new(username: &'a str, password: &'a str) -> Self {
         Self {
             username,
             password,
+            device_id: None,
             sent_password: false,
         }
+    }
+
+    /// Send a stable, caller-provided `unique-id-global` in the XML login.
+    /// Use a different opaque identifier for each gateway to avoid linking devices across sites.
+    #[must_use]
+    pub fn with_device_id(mut self, id: [u8; 16]) -> Self {
+        self.device_id = Some(id);
+        self
+    }
+
+    fn envelope(&self, typ: &str) -> Zeroizing<String> {
+        let platform = if cfg!(windows) { "win" } else { "linux-64" };
+        let attr = self.device_id.map_or_else(String::new, |id| {
+            format!(" unique-id-global=\"{:032x}\"", u128::from_be_bytes(id))
+        });
+        Zeroizing::new(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><config-auth client=\"vpn\" type=\"{typ}\">{CLIENT_VERSION}<device-id{attr}>{platform}</device-id>"
+        ))
+    }
+
+    pub(crate) fn init(&self, gateway: &Url) -> io::Result<Zeroizing<String>> {
+        let mut body = self.envelope("init");
+        body.push_str("<group-access>");
+        escape(gateway.as_str(), &mut body)?;
+        body.push_str("</group-access></config-auth>");
+        Ok(body)
     }
 
     pub(crate) fn respond(&mut self, xml: &str, current: &Url) -> io::Result<Reply> {
@@ -164,7 +179,7 @@ impl<'a> Login<'a> {
             return Err(unsupported());
         }
         let action = same_gateway(current, form.attribute("action").unwrap_or(""))?;
-        let mut body = envelope("auth-reply");
+        let mut body = self.envelope("auth-reply");
         if let Some(opaque) = child(root, "opaque") {
             body.push_str(&xml[opaque.range()]);
         }
