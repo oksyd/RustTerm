@@ -947,7 +947,8 @@ impl Workspace {
     }
 
     fn retry_window_busy(&self, id: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.modal_saving {
+        // The profile editor lives in the primary window even for detached panes.
+        if self.modal_saving || self.reviewing_connection(id, cx) {
             return true;
         }
         let Some(host) = self.pane_window(id) else {

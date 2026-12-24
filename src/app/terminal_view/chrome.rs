@@ -524,7 +524,7 @@ impl TerminalView {
     }
 
     pub(super) fn recovery_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let state = self.runs.last().map(Session::state);
+        let state = self.connection_state();
         let progress = self.retry_progress;
         if !ssh_recovery_visible(
             self.kind,
@@ -583,7 +583,7 @@ impl TerminalView {
                         reason,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(state) = this.runs.last().map(Session::state)
+                        if let Some(state) = this.connection_state()
                             && host_key_changed(Some(&state))
                         {
                             this.prompt_host_key(state, window, cx);

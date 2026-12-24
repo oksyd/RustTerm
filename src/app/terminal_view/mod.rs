@@ -51,8 +51,16 @@ enum TerminalKind {
     Telnet,
 }
 
+// Retain just the connection outcome once the history budget reclaims its grid.
+struct EvictedConnection {
+    id: rustterm::config::Uuid,
+    state: rustterm::session::SessionState,
+    production: bool,
+}
+
 pub struct TerminalView {
     runs: Vec<Session>,
+    evicted_connection: Option<Box<EvictedConnection>>,
     viewed_run: usize,
     awaiting_reconnect: bool,
     retry_progress: Option<crate::app::pane::RetryProgress>,
@@ -137,15 +145,24 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    pub fn production_protected(&self) -> bool {
+    /// An older archive can remain visible after the newest run has been evicted.
+    fn current_run(&self) -> Option<&Session> {
         self.runs
             .last()
+            .filter(|_| self.evicted_connection.is_none())
+    }
+
+    pub fn production_protected(&self) -> bool {
+        if let Some(connection) = &self.evicted_connection {
+            return connection.production;
+        }
+        self.current_run()
             .is_some_and(|run| run.protection().is_production())
     }
 
     pub fn protection_pending(&self) -> bool {
         self.kind == TerminalKind::Ssh
-            && !self.runs.is_empty()
+            && (self.evicted_connection.is_some() || !self.runs.is_empty())
             && self.production_protected() != self.configured_production
     }
 
@@ -225,7 +242,7 @@ impl TerminalView {
 
     pub fn resource_session(&self) -> Option<&Session> {
         (self.kind == TerminalKind::Ssh && self.viewed_run + 1 == self.runs.len())
-            .then(|| self.runs.last())
+            .then(|| self.current_run())
             .flatten()
     }
 

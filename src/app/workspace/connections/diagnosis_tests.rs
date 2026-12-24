@@ -725,6 +725,26 @@ fn failed_telnet(
     (_dir, owner, cx, id, socket)
 }
 
+fn evict_failed_history(owner: &Entity<Workspace>, id: usize, cx: &mut gpui::VisualTestContext) {
+    let view = owner.update_in(cx, |ws, _, cx| {
+        let crate::app::pane::Pane::Terminal(view) = &ws.panes[&id] else {
+            panic!("expected the original terminal");
+        };
+        // Reclaim this frozen grid without changing the process-wide history budget.
+        let mut settings = ws.config.settings.clone();
+        settings.history_bytes = 1024;
+        ws.panes[&id].apply_settings(&settings, cx);
+        view.clone()
+    });
+    await_result(cx, |cx| {
+        view.read_with(cx, |view, _| view.history_run().is_none())
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.diagnostic_state(), "failed_network");
+        assert!(view.may_auto_reconnect());
+    });
+}
+
 #[gpui::test]
 fn cancelling_a_detached_diagnosis_returns_only_to_the_original_session(
     app: &mut gpui::TestAppContext,
@@ -758,6 +778,8 @@ fn cancelling_a_detached_diagnosis_returns_only_to_the_original_session(
                 assert_ne!(ws.window_focus(window), id);
             });
             cx.update(|window, _| window.activate_window());
+            evict_failed_history(&owner, id, cx);
+            owner.read_with(cx, |ws, cx| assert!(ws.retry_on_save(cx).is_some()));
         }
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
@@ -850,6 +872,7 @@ fn saving_a_changed_destination_requires_review_before_retry(app: &mut gpui::Tes
 #[gpui::test]
 fn saving_a_diagnosis_retries_only_the_original_failed_pane(app: &mut gpui::TestAppContext) {
     let (_dir, owner, cx, id, socket) = failed_telnet(app);
+    evict_failed_history(&owner, id, cx);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()

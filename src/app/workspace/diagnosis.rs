@@ -95,6 +95,11 @@ impl Workspace {
             .filter(|current| current == retry)
     }
 
+    pub(super) fn reviewing_connection(&self, id: usize, cx: &App) -> bool {
+        self.retry_on_save(cx)
+            .is_some_and(|review| review.pane == id)
+    }
+
     pub(super) fn retry_after_save(
         &mut self,
         retry: ReviewedAttempt,

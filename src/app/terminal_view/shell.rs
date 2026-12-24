@@ -60,8 +60,7 @@ impl TerminalView {
         self.history_run() == Some(run)
             && self.viewed_run + 1 == self.runs.len()
             && self
-                .runs
-                .last()
+                .current_run()
                 .is_some_and(|session| session.can_insert_command())
             && !self.show_final_alternate
     }
@@ -108,7 +107,7 @@ impl TerminalView {
             && !self.configured_production
             && self.viewed_run + 1 == self.runs.len()
             && !self.show_final_alternate
-            && self.runs.last().is_some_and(|run| {
+            && self.current_run().is_some_and(|run| {
                 run.state() == rustterm::session::SessionState::Connected && !run.is_read_only()
             })
             && self.snapshot.as_ref().is_none_or(|snapshot| {
@@ -192,7 +191,7 @@ impl TerminalView {
 
     fn sftp_directory(&self) -> Result<Option<&str>, &'static str> {
         let disconnected = i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED;
-        let session = self.runs.last().ok_or(disconnected)?;
+        let session = self.current_run().ok_or(disconnected)?;
         if self.kind != super::TerminalKind::Ssh || session.sftp().is_none() {
             return Err(disconnected);
         }
@@ -223,7 +222,7 @@ impl TerminalView {
         if self.kind != super::TerminalKind::Ssh {
             return None;
         }
-        let session = self.runs.last()?;
+        let session = self.current_run()?;
         if !session.protection().allows_enhancements()
             || session.state() != rustterm::session::SessionState::Connected
         {
@@ -234,8 +233,7 @@ impl TerminalView {
 
     // On reconnect, the previous run can remain visible until the next poll.
     fn latest_directory(&self) -> Option<String> {
-        self.runs
-            .last()
+        self.current_run()
             .and_then(|session| session.current_directory())
     }
 

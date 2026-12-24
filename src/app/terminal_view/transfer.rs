@@ -46,7 +46,7 @@ impl TransferFeedback {
 
 impl TerminalView {
     pub(in crate::app) fn transfer_activity(&self) -> Option<Activity> {
-        let live = self.runs.last()?.id();
+        let live = self.current_run()?.id();
         let (run, status) = self
             .transfer_feedback
             .background
@@ -93,7 +93,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.runs.last().is_some_and(|live| {
+        if !self.current_run().is_some_and(|live| {
             live.id() == run && live.zmodem_status().is_some_and(|status| status.id == id)
         }) {
             return;
@@ -110,7 +110,7 @@ impl TerminalView {
     }
 
     pub(in crate::app) fn append_transfer_warnings(&self, warnings: &mut Vec<&'static str>) {
-        if let Some(status) = self.runs.last().and_then(Session::zmodem_status)
+        if let Some(status) = self.current_run().and_then(Session::zmodem_status)
             && status.is_active()
         {
             match status.progress.direction {
@@ -171,8 +171,7 @@ impl TerminalView {
         }
         let transfer = run.zip(status).map(|(run, status)| (run.id(), status));
         let background = self
-            .runs
-            .last()
+            .current_run()
             .filter(|last| run.is_none_or(|shown| last.id() != shown.id()))
             .and_then(|live| live.zmodem_status().map(|status| (live.id(), status)));
         if self.zmodem != transfer || self.transfer_feedback.background != background {

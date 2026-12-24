@@ -1,5 +1,5 @@
 use super::paint::terminal_font;
-use super::{TerminalKind, TerminalView};
+use super::{EvictedConnection, TerminalKind, TerminalView};
 use crate::app::{
     interaction::WindowState,
     pane::PaneEvent,
@@ -150,6 +150,7 @@ impl TerminalView {
         );
         let mut view = Self {
             runs: session.into_iter().collect(),
+            evicted_connection: None,
             viewed_run: 0,
             awaiting_reconnect: false,
             retry_progress: None,
@@ -292,7 +293,7 @@ impl TerminalView {
                         observe_session(&mut viewed_changes, viewed);
                         observe_session(
                             &mut live_changes,
-                            this.runs.last().filter(|live| {
+                            this.current_run().filter(|live| {
                                 viewed.is_none_or(|viewed| viewed.id() != live.id())
                             }),
                         );
@@ -383,42 +384,47 @@ impl TerminalView {
 
     pub fn sftp_client(&self) -> Option<rustterm::session::SftpClient> {
         // The file browser belongs to the live session, even while reading an earlier run.
-        self.runs.last().and_then(Session::sftp)
+        self.current_run().and_then(Session::sftp)
+    }
+
+    pub(super) fn connection_state(&self) -> Option<SessionState> {
+        self.evicted_connection
+            .as_ref()
+            .map(|connection| connection.state.clone())
+            .or_else(|| self.current_run().map(Session::state))
     }
 
     pub(in crate::app) fn connection_failed(&self) -> bool {
-        self.runs
-            .last()
-            .is_some_and(|run| matches!(run.state(), SessionState::Failed { .. }))
+        matches!(self.connection_state(), Some(SessionState::Failed { .. }))
     }
 
     pub(in crate::app) fn is_connecting(&self) -> bool {
-        self.runs
-            .last()
-            .is_some_and(|run| matches!(run.state(), SessionState::Connecting))
+        matches!(self.connection_state(), Some(SessionState::Connecting))
     }
 
     pub fn is_running(&self) -> bool {
-        self.runs.last().is_some_and(|s| s.state().is_running())
+        self.connection_state()
+            .is_some_and(|state| state.is_running())
     }
 
     pub fn refused_shell_run(&self) -> Option<rustterm::config::Uuid> {
-        let run = self.runs.last()?;
-        matches!(
-            run.state(),
-            SessionState::Failed {
-                kind: FailureKind::ShellIntegrationRefused,
-                ..
-            }
-        )
-        .then(|| run.id())
+        let SessionState::Failed {
+            kind: FailureKind::ShellIntegrationRefused,
+            ..
+        } = self.connection_state()?
+        else {
+            return None;
+        };
+        self.evicted_connection
+            .as_ref()
+            .map(|connection| connection.id)
+            .or_else(|| self.current_run().map(Session::id))
     }
 
     /// The newest run owns the connection even while the user browses an older run.
     pub fn connection_status_text(&self) -> String {
-        self.runs
-            .last()
-            .map(|run| match run.state() {
+        self.connection_state()
+            .map(|state| match state {
                 SessionState::Failed { .. } if self.is_ssh() => {
                     tr(i18n_key::COMMON_CONNECTION_FAILED).into()
                 }
@@ -484,7 +490,7 @@ impl TerminalView {
     }
 
     pub fn status_color(&self) -> u32 {
-        let state = self.runs.last().map(Session::state);
+        let state = self.connection_state();
         if self.notices.error().is_some() || matches!(state, Some(SessionState::Failed { .. })) {
             ui::colors().danger
         } else if self.viewing_archive() {
@@ -558,9 +564,9 @@ impl TerminalView {
         {
             return false;
         }
-        self.runs.last().is_some_and(|session| {
+        self.connection_state().is_some_and(|state| {
             matches!(
-                session.state(),
+                state,
                 SessionState::Failed {
                     kind: FailureKind::Dns
                         | FailureKind::Network
@@ -576,7 +582,7 @@ impl TerminalView {
 
     pub(in crate::app) fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.manually_disconnected = true;
-        if let Some(session) = self.runs.last() {
+        if let Some(session) = self.current_run() {
             session.disconnect();
         }
         cx.notify();
@@ -611,9 +617,8 @@ impl TerminalView {
     }
 
     pub fn diagnostic_state(&self) -> &'static str {
-        self.runs
-            .last()
-            .map(|s| diagnostic_label(s.state()))
+        self.connection_state()
+            .map(diagnostic_label)
             .unwrap_or("not_started")
     }
 
@@ -622,7 +627,20 @@ impl TerminalView {
             return;
         }
         let viewed_id = self.runs.get(self.viewed_run).map(Session::id);
-        self.runs.retain(|run| !run.is_evicted());
+        let newest = self.current_run().map(Session::id);
+        self.runs.retain(|run| {
+            if !run.is_evicted() {
+                return true;
+            }
+            if Some(run.id()) == newest {
+                self.evicted_connection = Some(Box::new(EvictedConnection {
+                    id: run.id(),
+                    state: run.state(),
+                    production: run.protection().is_production(),
+                }));
+            }
+            false
+        });
         if let Some(index) =
             viewed_id.and_then(|id| self.runs.iter().position(|run| run.id() == id))
         {
@@ -783,7 +801,7 @@ impl TerminalView {
         let following_live = self.awaiting_reconnect || self.viewed_run + 1 >= self.runs.len();
         self.release_input();
         self.show_final_alternate = false;
-        if let Some(old) = self.runs.last() {
+        if let Some(old) = self.current_run() {
             old.disconnect();
         }
         for run in &self.runs {
@@ -801,6 +819,7 @@ impl TerminalView {
                 && !self.window_state.is_locked(),
         );
         apply_view_settings(&session, &self.settings);
+        self.evicted_connection = None;
         self.runs.push(session);
         self.observe_output(cx);
         self.awaiting_reconnect = following_live && self.runs.len() > 1;
@@ -883,7 +902,7 @@ impl TerminalView {
         {
             return;
         }
-        let Some(session) = self.runs.last() else {
+        let Some(session) = self.current_run() else {
             return;
         };
         let SessionState::WaitingHostKey {
@@ -965,8 +984,7 @@ impl TerminalView {
 
     fn observe_output(&mut self, cx: &mut Context<Self>) {
         let output = self
-            .runs
-            .last()
+            .current_run()
             .map(|run| (run.id(), run.output_revision()));
         if self.output_activity.observe(output, self.surface_visible) && !self.unread {
             self.unread = true;
@@ -976,7 +994,7 @@ impl TerminalView {
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.awaiting_reconnect
-            && self.runs.last().is_some_and(|run| {
+            && self.current_run().is_some_and(|run| {
                 matches!(
                     run.state(),
                     SessionState::Connected | SessionState::WaitingHostKey { .. }
@@ -1023,16 +1041,19 @@ impl TerminalView {
         }
         self.poll_transfer(window, cx);
         self.observe_output(cx);
-        let (Some(session), Some(live)) = (self.runs.get(self.viewed_run), self.runs.last()) else {
+        let (Some(session), Some(session_state)) =
+            (self.runs.get(self.viewed_run), self.connection_state())
+        else {
             return;
         };
-        let session_state = live.state();
         let previous_status = self.status_text();
         let state = state_label(session_state.clone());
         let state_changed = state != self.state;
         let insert_ready = self.can_insert_history_command(session.id());
         let alternate_screen = session.alternate_screen();
-        let directory = live.current_directory().map(|path| (live.id(), path));
+        let directory = self
+            .current_run()
+            .and_then(|live| live.current_directory().map(|path| (live.id(), path)));
         // Keep the run identity: reconnecting to the same path must still
         // synchronize the replacement SFTP channel, without requesting a grid.
         // Locked workspaces reject pane events, so defer observing until unlock.
@@ -1458,6 +1479,42 @@ mod tests {
         });
         cx.simulate_keystrokes("ctrl-0");
         pane.read_with(cx, |view, _| assert_eq!(view.font_size, settings.font_size));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn evicting_the_latest_run_keeps_older_output_out_of_the_live_connection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
+        let original = first.id();
+        let (pane, cx) = super::super::test_support::terminal(app, first, &dir);
+        pane.update_in(cx, |view, _, cx| {
+            view.set_profile(&rustterm::config::Profile::ssh("Build", config), cx);
+            view.reconnect(second, cx);
+            let latest = view.runs.last().unwrap();
+            latest
+                .send(Command::SetHistoryBudget { lines: 0, bytes: 0 })
+                .unwrap();
+            latest.disconnect();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if pane.read_with(cx, |view, _| view.runs.len() < 2) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "latest grid was not reclaimed");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.background_executor
+                .advance_clock(Duration::from_millis(30));
+        }
+        pane.read_with(cx, |view, _| {
+            assert_eq!(view.history_run(), Some(original));
+            assert!(view.resource_session().is_none());
+            assert!(view.reconnect_directory().is_none());
+        });
     }
 
     #[cfg(target_os = "linux")]

@@ -60,14 +60,13 @@ fn wait_for_failures(owner: &Entity<Workspace>, cx: &mut gpui::VisualTestContext
     }
 }
 
-#[gpui::test]
-fn independent_retries_prioritize_the_active_pane_within_a_bounded_batch(
-    app: &mut gpui::TestAppContext,
-) {
+fn failed_targets<const N: usize>(
+    owner: &Entity<Workspace>,
+    cx: &mut gpui::VisualTestContext,
+) -> ([tokio::net::TcpSocket; N], [usize; N]) {
     use rustterm::config::TelnetConfig;
 
-    let (_dir, owner, cx) = workspace(app);
-    let sockets = std::array::from_fn::<_, 5, _>(|_| {
+    let sockets = std::array::from_fn(|_| {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
         socket
@@ -90,7 +89,43 @@ fn independent_retries_prioritize_the_active_pane_within_a_bounded_batch(
             ws.primary.focused()
         })
     });
-    wait_for_failures(&owner, cx, &ids);
+    wait_for_failures(owner, cx, &ids);
+    (sockets, ids)
+}
+
+#[gpui::test]
+fn detached_diagnosis_defers_automatic_retry_until_the_editor_closes(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, cx) = workspace(app);
+    let (_sockets, [id]) = failed_targets(&owner, cx);
+    owner.update_in(cx, |ws, window, cx| {
+        let tab = ws.primary.selected().unwrap().id;
+        ws.move_dragged_tab(tab, None, None, window, cx);
+        ws.review_connection(id, window, cx);
+        assert!(ws.retry_on_save(cx).is_some());
+        ws.config.settings.auto_reconnect = true;
+        ws.recovery.retry_ready(
+            id,
+            false,
+            false,
+            true,
+            Instant::now() - Duration::from_secs(3),
+        );
+        ws.reconnect_tick(window, cx);
+        assert!(!ws.recovery.retry_in_flight(id));
+        ws.dismiss_modal(cx);
+        ws.reconnect_tick(window, cx);
+        assert!(ws.recovery.retry_in_flight(id));
+    });
+}
+
+#[gpui::test]
+fn independent_retries_prioritize_the_active_pane_within_a_bounded_batch(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, cx) = workspace(app);
+    let (_sockets, ids) = failed_targets::<5>(&owner, cx);
     owner.update_in(cx, |ws, window, cx| {
         ws.config.settings.auto_reconnect = true;
         let now = Instant::now();

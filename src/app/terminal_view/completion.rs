@@ -21,7 +21,7 @@ fn background_completion(pane: usize, run: Uuid, command: &ShellCommand) -> Opti
 impl TerminalView {
     pub(super) fn watch_command_completions(&mut self, cx: &mut Context<Self>) {
         self.command_task = None;
-        let Some(session) = self.runs.last() else {
+        let Some(session) = self.current_run() else {
             return;
         };
         let run = session.id();
@@ -35,7 +35,7 @@ impl TerminalView {
                     .as_ref()
                     .and_then(|command| background_completion(pane, run, command));
                 let current = this.update(cx, |this, cx| {
-                    if this.runs.last().is_none_or(|session| session.id() != run) {
+                    if this.current_run().is_none_or(|session| session.id() != run) {
                         return false;
                     }
                     cx.notify();
