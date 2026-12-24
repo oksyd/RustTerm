@@ -3,6 +3,10 @@
 ### 🐛 Bug Fixes
 
 - *(cstp)* Reuse per-gateway device IDs and report HTTP status codes
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.51
 ## [0.1.50] - 2026-12-21
 
 ### 🚀 Features
