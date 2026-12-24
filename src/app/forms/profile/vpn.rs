@@ -24,7 +24,7 @@ impl From<&VpnGateway> for VpnKind {
     }
 }
 
-const GATEWAY_FIELDS: [&str; 2] = [
+pub(super) const GATEWAY_FIELDS: [&str; 2] = [
     key::CONNECTIONS_CSTP_GATEWAY_URL,
     key::CONNECTIONS_CSTP_USERNAME,
 ];
@@ -40,7 +40,9 @@ impl ProfileForm {
 
     pub(super) fn advanced_field_inputs(&self, fields: &[&str]) -> Vec<Entity<TextInput>> {
         let mut inputs = Vec::new();
-        if self.vpn_kind == Some(VpnKind::AnyConnect) {
+        if self.vpn_kind == Some(VpnKind::AnyConnect)
+            && (self.library.selected.is_none() || self.editing_vpn())
+        {
             inputs.extend(self.fields.selected_inputs(&GATEWAY_FIELDS));
             inputs.push(self.vpn_password.clone());
         }
@@ -53,10 +55,12 @@ impl ProfileForm {
         profiles: &[Profile],
         cx: &App,
     ) -> anyhow::Result<Option<VpnGateway>> {
-        let saved = profiles
-            .iter()
-            .find(|p| p.id == self.id)
-            .and_then(|p| p.connection.vpn_gateway());
+        let saved = self.saved_vpn(profiles);
+        if self.library.selected.is_some() && !self.editing_vpn() {
+            return saved.cloned().map(Some).ok_or_else(|| {
+                anyhow::anyhow!(rustterm::i18n::tr(key::CONNECTIONS_INVALID_VPN_REFERENCE))
+            });
+        }
         match self.vpn_kind {
             None => Ok(None),
             Some(VpnKind::AnyConnect) => {
@@ -118,6 +122,9 @@ impl ProfileForm {
         profiles: &[Profile],
         cx: &App,
     ) -> anyhow::Result<Option<Secret>> {
+        if self.library.selected.is_some() && !self.editing_vpn() {
+            return Ok(None);
+        }
         let Some(gateway) = self.vpn_config(profiles, cx)? else {
             return Ok(None);
         };
@@ -145,7 +152,7 @@ impl ProfileForm {
         Ok(None)
     }
 
-    pub(super) fn vpn_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn test_vpn_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let running = self
             .test
             .as_ref()
@@ -156,14 +163,18 @@ impl ProfileForm {
         } else {
             key::CONNECTIONS_TEST_VPN_GATEWAY
         };
-        let action = ui::text_button_with_reason(
+        ui::text_button_with_reason(
             "test-vpn-gateway",
             label,
             ui::ButtonStyle::Neutral,
             (running == Some(ProbeScope::Destination)).then_some(key::CONNECTIONS_WAIT_FOR_TEST),
         )
         .debug_selector(|| "test-vpn-gateway".into())
-        .on_click(cx.listener(|_, _, _, cx| cx.emit(ProbeScope::Gateway)));
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(ProbeScope::Gateway)))
+    }
+
+    pub(super) fn vpn_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let action = self.test_vpn_button(cx);
         if self.vpn_kind == Some(VpnKind::WireGuard) {
             return self.wireguard_fields(action, cx);
         }

@@ -159,6 +159,7 @@ impl TerminalView {
             output_activity,
             observed_view_revision: 0,
             observed_insert_ready: false,
+            observed_alternate_screen: false,
             observed_directory: None,
             sftp_follow_override: None,
             trust_prompt: None,
@@ -182,10 +183,8 @@ impl TerminalView {
             command_task: None,
             focus,
             menu_focus,
-            menu_open: false,
-            menu_pressed: None,
-            context_menu_position: None,
-            context_block: None,
+            menu: None,
+            menu_keys_down: Default::default(),
             layout_actions: Default::default(),
             selected_pane_action: super::chrome::PaneMenuAction::Pane(
                 crate::app::pane::PaneCommand::Split(crate::app::layout::Axis::Horizontal),
@@ -274,7 +273,7 @@ impl TerminalView {
             cx.notify();
         });
         let menu_blur = cx.on_blur(menu_focus, window, |this: &mut Self, _, cx| {
-            if this.menu_open {
+            if this.menu.is_some() {
                 this.dismiss_menu();
                 cx.notify();
             }
@@ -415,18 +414,10 @@ impl TerminalView {
         .then(|| run.id())
     }
 
-    fn status_session(&self) -> Option<&Session> {
-        if self.awaiting_reconnect {
-            self.runs.last()
-        } else {
-            self.runs.get(self.viewed_run)
-        }
-    }
-
-    /// Short, stable status for the workspace's shared status bar.
-    pub fn status_text(&self) -> String {
-        let mut label = self
-            .status_session()
+    /// The newest run owns the connection even while the user browses an older run.
+    pub fn connection_status_text(&self) -> String {
+        self.runs
+            .last()
             .map(|run| match run.state() {
                 SessionState::Failed { .. } if self.is_ssh() => {
                     tr(i18n_key::COMMON_CONNECTION_FAILED).into()
@@ -439,16 +430,22 @@ impl TerminalView {
                 } else {
                     tr(&self.state).to_owned()
                 }
-            });
+            })
+    }
+
+    /// The status bar also describes the buffer currently on screen.
+    pub fn status_text(&self) -> String {
+        let mut label = self.connection_status_text();
         if self.notices.error().is_some() && !(self.is_ssh() && self.runs.is_empty()) {
             label.push_str(tr(i18n_key::TERMINAL_STATUS_ATTENTION_NEEDED));
         }
         if self.show_final_alternate {
             label.push_str(tr(i18n_key::TERMINAL_STATUS_FINAL_ALTERNATE_READ_ONLY));
-        } else if self
-            .runs
-            .get(self.viewed_run)
-            .is_some_and(Session::is_read_only)
+        } else if self.viewing_archive()
+            || self
+                .runs
+                .get(self.viewed_run)
+                .is_some_and(Session::is_read_only)
         {
             label.push_str(tr(i18n_key::TERMINAL_STATUS_READ_ONLY_HISTORY));
         } else if self.notices.error().is_none()
@@ -487,12 +484,11 @@ impl TerminalView {
     }
 
     pub fn status_color(&self) -> u32 {
-        if self.notices.error().is_some()
-            || self
-                .status_session()
-                .is_some_and(|run| matches!(run.state(), SessionState::Failed { .. }))
-        {
+        let state = self.runs.last().map(Session::state);
+        if self.notices.error().is_some() || matches!(state, Some(SessionState::Failed { .. })) {
             ui::colors().danger
+        } else if self.viewing_archive() {
+            connection_color(state)
         } else if self
             .snapshot
             .as_ref()
@@ -509,15 +505,7 @@ impl TerminalView {
         {
             ui::colors().accent
         } else {
-            match self.runs.get(self.viewed_run).map(Session::state) {
-                Some(SessionState::Connected) => ui::colors().success,
-                Some(
-                    SessionState::Connecting
-                    | SessionState::WaitingHostKey { .. }
-                    | SessionState::WaitingAuthentication,
-                ) => ui::colors().warning,
-                _ => ui::colors().muted,
-            }
+            connection_color(state)
         }
     }
 
@@ -1007,8 +995,8 @@ impl TerminalView {
             self.dismiss_menu();
             self.selection_drag = None;
             self.selection_pointer = None;
-        } else if self.menu_open && !window.is_window_active() {
-            self.close_menu(window, cx);
+        } else if self.menu.is_some() && !window.is_window_active() {
+            self.cancel_menu(window, cx);
         }
         let surface_visible = self.visible
             && self.window_state.visibility.is_visible()
@@ -1035,21 +1023,16 @@ impl TerminalView {
         }
         self.poll_transfer(window, cx);
         self.observe_output(cx);
-        let Some(session) = self.runs.get(self.viewed_run) else {
+        let (Some(session), Some(live)) = (self.runs.get(self.viewed_run), self.runs.last()) else {
             return;
         };
-        let session_state = self
-            .status_session()
-            .map(Session::state)
-            .unwrap_or_else(|| session.state());
+        let session_state = live.state();
         let previous_status = self.status_text();
         let state = state_label(session_state.clone());
         let state_changed = state != self.state;
         let insert_ready = self.can_insert_history_command(session.id());
-        let directory = self
-            .runs
-            .last()
-            .and_then(|live| live.current_directory().map(|path| (live.id(), path)));
+        let alternate_screen = session.alternate_screen();
+        let directory = live.current_directory().map(|path| (live.id(), path));
         // Keep the run identity: reconnecting to the same path must still
         // synchronize the replacement SFTP channel, without requesting a grid.
         // Locked workspaces reject pane events, so defer observing until unlock.
@@ -1064,9 +1047,12 @@ impl TerminalView {
             }
             cx.emit(PaneEvent::DirectoryChanged(self.index));
         }
-        let mut changed =
-            state_changed || insert_ready != self.observed_insert_ready || directory_changed;
+        let mut changed = state_changed
+            || insert_ready != self.observed_insert_ready
+            || alternate_screen != self.observed_alternate_screen
+            || directory_changed;
         self.observed_insert_ready = insert_ready;
+        self.observed_alternate_screen = alternate_screen;
         self.state = state;
         if surface_visible && !self.show_final_alternate {
             let revision = session.revision();
@@ -1315,6 +1301,18 @@ fn failure_label(kind: FailureKind) -> &'static str {
         FailureKind::RemoteClosed => tr(i18n_key::TERMINAL_REMOTE_CONNECTION_CLOSED),
         FailureKind::ShellIntegrationRefused => tr(i18n_key::CONNECTIONS_SHELL_INTEGRATION),
         FailureKind::Protocol => tr(i18n_key::TERMINAL_PROTOCOL),
+    }
+}
+
+fn connection_color(state: Option<SessionState>) -> u32 {
+    match state {
+        Some(SessionState::Connected) => ui::colors().success,
+        Some(
+            SessionState::Connecting
+            | SessionState::WaitingHostKey { .. }
+            | SessionState::WaitingAuthentication,
+        ) => ui::colors().warning,
+        _ => ui::colors().muted,
     }
 }
 
@@ -1579,6 +1577,22 @@ mod tests {
         wait(cx, None, false);
         pane.update_in(cx, |view, window, cx| view.choose_run(0, window, cx));
         let rows = wait(cx, Some(1), true);
+        pane.read_with(cx, |view, _| {
+            let status = view.status_text();
+            assert_eq!(
+                view.connection_status_text(),
+                tr(i18n_key::COMMON_CONNECTED)
+            );
+            assert_eq!(view.status_color(), ui::colors().success);
+            assert!(
+                status.starts_with(tr(i18n_key::COMMON_CONNECTED)),
+                "{status}"
+            );
+            assert!(
+                status.contains(tr(i18n_key::TERMINAL_STATUS_READ_ONLY_HISTORY)),
+                "{status}"
+            );
+        });
         cx.simulate_resize(gpui::size(gpui::px(352.), gpui::px(600.)));
         assert!(wait(cx, Some(1), true) < rows);
         let input = cx.debug_bounds("terminal-search-input").unwrap();

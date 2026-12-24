@@ -184,6 +184,7 @@ terminal-loading-files = 正在读取文件…
 terminal-local = Local
 
 terminal-locate-command = 定位命令
+terminal-locate-main-screen-only = 退出全屏程序后可定位命令。
 
 terminal-copy-command = 复制命令
 
@@ -204,7 +205,7 @@ terminal-new-folder = 新建文件夹
 
 terminal-new-name = 新名称
 
-terminal-newlines-may-execute-commands-immediately-check-the-target-and-content = 换行可能立即执行命令，请确认目标与内容。
+terminal-paste-line-breaks = 含 { $count } 处换行，可能立即执行命令。
 
 terminal-next-command = 下一条命令
 

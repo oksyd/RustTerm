@@ -504,6 +504,7 @@ impl Workspace {
         tabs: &mut Vec<Tab>,
         active: usize,
         saved: rustterm::config::SavedWindow,
+        preferred: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
@@ -513,7 +514,8 @@ impl Workspace {
         let placement = saved.placement;
         let mut options =
             crate::app::window_placement::options(window.bounds(), placement.as_ref(), cx);
-        options.focus = false;
+        let focus = preferred && cx.active_window() == Some(window.window_handle());
+        options.focus = focus;
         let mut host = self.create_tab_window(options, placement.as_ref(), cx)?;
         host.state.handle.update(cx, |_, destination, cx| {
             #[cfg(windows)]
@@ -523,10 +525,16 @@ impl Workspace {
             if let Some(pane) = self.panes.get(&selected.focused) {
                 pane.focus_handle(cx).focus(destination);
             }
+            if focus && cx.active_window() == Some(window.window_handle()) {
+                destination.activate_window();
+            }
         })?;
         if let Some(panels) = saved.panels {
             host.ui.panels = panels;
         }
+        host.state
+            .rdp_toolbar_position
+            .set(saved.rdp_toolbar_position);
         host.collapsed_tab_groups = saved.collapsed_ssh_tab_groups.into_iter().collect();
         host.history.sync_open(tabs.iter().map(|tab| tab.id));
         host.history.visit(selected.id);

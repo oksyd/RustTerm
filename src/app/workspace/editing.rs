@@ -15,6 +15,11 @@ use std::time::Duration;
 
 mod credential_commit;
 
+enum DraftOutcome {
+    Discarded,
+    Saved,
+}
+
 impl super::window_ui::DialogState {
     pub(super) fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
         match &self.modal {
@@ -149,16 +154,12 @@ impl Workspace {
         durable: bool,
         cx: &mut Context<Self>,
     ) {
-        for reference in self
-            .config
-            .profiles
-            .iter()
-            .flat_map(Profile::credential_references)
-        {
-            if !candidate.uses_credential(reference) {
-                self.credential_cleanup.insert(reference);
-            }
-        }
+        let retained: std::collections::HashSet<_> = candidate.credential_references().collect();
+        self.credential_cleanup.extend(
+            self.config
+                .credential_references()
+                .filter(|id| !retained.contains(id)),
+        );
         self.config = candidate;
         self.pane_profiles.refresh(&self.config.profiles);
         self.regroup_tabs();
@@ -166,21 +167,12 @@ impl Workspace {
         self.invalidate_connection_results();
         self.persist_workspace(cx);
         if durable {
-            self.persisted_credentials = self
-                .config
-                .profiles
-                .iter()
-                .flat_map(Profile::credential_references)
-                .collect();
+            self.persisted_credentials = retained;
         } else {
             // The rename happened. Keep that state and protect both sets of
             // references until a later save confirms directory durability.
-            self.persisted_credentials.extend(
-                self.config
-                    .profiles
-                    .iter()
-                    .flat_map(Profile::credential_references),
-            );
+            self.persisted_credentials
+                .extend(self.config.credential_references());
         }
         self.updates.update(cx, |updates, cx| {
             updates.configure(&self.config.settings, cx)
@@ -220,7 +212,10 @@ impl Workspace {
 
     pub(super) fn modal_dirty(&self, cx: &App) -> bool {
         match &self.primary.ui.dialog.modal {
-            Some(Modal::Profile { form, .. }) => form.read(cx).is_dirty(cx),
+            Some(Modal::Profile { form, .. }) => {
+                let form = form.read(cx);
+                form.vpn_edit_dirty(cx) || form.is_dirty(cx)
+            }
             Some(Modal::Settings(form)) => {
                 form.read(cx).is_dirty(cx) || form.read(cx).has_sync_edits(cx)
             }
@@ -263,7 +258,11 @@ impl Workspace {
         }
         match event.keystroke.key.as_str() {
             "tab" => self.cycle_modal_focus(event.keystroke.modifiers.shift, window, cx),
-            "escape" => self.request_leave_modal(LeaveAction::CloseModal, window, cx),
+            "escape" => {
+                if !event.is_held {
+                    self.request_leave_modal(LeaveAction::CloseModal, window, cx);
+                }
+            }
             _ => return false,
         }
         window.prevent_default();
@@ -308,6 +307,10 @@ impl Workspace {
         }
         dialog.inputs_bound = Some(ids);
         dialog.subscriptions.clear();
+        if matches!(&dialog.modal, Some(Modal::Profile { form, .. }) if form.read(cx).deleting_vpn())
+        {
+            dialog.cancel.focus(window);
+        }
         let scroll = match &dialog.modal {
             Some(Modal::Settings(form)) => form.read(cx).scroll_handle(),
             Some(Modal::Profile { form, .. }) => form
@@ -443,6 +446,7 @@ impl Workspace {
                 self.host_state(window).prompts.clone(),
                 cx,
             );
+            form.set_vpn_library(&self.config);
             form.set_key_storage(&self.path, self.config.app_lock.password_hash.clone());
             form
         });
@@ -489,13 +493,31 @@ impl Workspace {
         {
             return;
         }
-        if window.window_handle() != self.primary.state.handle || !self.modal_dirty(cx) {
+        let gateway = match self.modal_in(window) {
+            Some(Modal::Profile { form, .. }) if form.read(cx).editing_vpn() => Some(form.clone()),
+            _ => None,
+        };
+        if let Some(form) = &gateway
+            && form.read(cx).deleting_vpn()
+        {
+            form.update(cx, |form, cx| form.cancel_vpn_deletion(window, cx));
+            self.primary.ui.dialog.error = None;
+            if matches!(action, LeaveAction::CloseModal) {
+                cx.notify();
+                return;
+            }
+        }
+        let dirty = gateway.as_ref().map_or_else(
+            || self.modal_dirty(cx),
+            |form| form.read(cx).vpn_edit_dirty(cx),
+        );
+        if window.window_handle() != self.primary.state.handle || !dirty {
             if matches!(action, LeaveAction::CloseModal)
                 && matches!(self.ui_for(window).dialog.modal, Some(Modal::Auth { .. }))
             {
                 self.cancel_reconnect_for_modal(window, cx);
             }
-            self.finish_leaving_modal(action, window, cx);
+            self.finish_leaving_modal(action, DraftOutcome::Discarded, window, cx);
             return;
         }
         let Some(permit) = self.host_state(window).prompts.acquire() else {
@@ -524,7 +546,9 @@ impl Workspace {
             } else {
                 i18n_key::WORKSPACE_SAVE_YOUR_CHANGES
             }),
-            Some(tr(if sync_pending {
+            Some(tr(if gateway.is_some() {
+                i18n_key::CONNECTIONS_VPN_UNSAVED
+            } else if sync_pending {
                 i18n_key::SYNC_DISCARD_DETAIL
             } else {
                 i18n_key::WORKSPACE_THIS_FORM_CONTAINS_UNSAVED_CHANGES
@@ -542,7 +566,7 @@ impl Workspace {
                         return;
                     }
                     if response == Ok(1) {
-                        this.finish_leaving_modal(action, window, cx);
+                        this.finish_leaving_modal(action, DraftOutcome::Discarded, window, cx);
                     } else {
                         this.resume_editor(previous, window, cx);
                         if response == Ok(2) && !only_sync {
@@ -563,9 +587,24 @@ impl Workspace {
     fn finish_leaving_modal(
         &mut self,
         action: LeaveAction,
+        outcome: DraftOutcome,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(Modal::Profile { form, .. }) = self.modal_in(window)
+            && form.read(cx).return_to_connection()
+        {
+            let form = form.clone();
+            self.cancel_profile_test(cx);
+            self.primary.ui.dialog.error = None;
+            let committed = matches!(outcome, DraftOutcome::Saved).then_some(&self.config);
+            form.update(cx, |form, cx| form.close_vpn_editor(committed, window, cx));
+            if matches!(action, LeaveAction::CloseWindow | LeaveAction::Exit) {
+                self.request_leave_modal(action, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if matches!(action, LeaveAction::ContinueSync)
             && !self.lock_screen.locked
             && let Some(Modal::Settings(form)) = &self.ui_for(window).dialog.modal
@@ -577,9 +616,19 @@ impl Workspace {
             });
             return;
         }
+        let returning = if matches!(action, LeaveAction::CloseModal)
+            && window.window_handle() == self.primary.state.handle
+        {
+            self.retry_on_save(cx)
+        } else {
+            None
+        };
         self.dismiss_window_modal(window, cx);
         self.restore_popup_focus(window, cx);
         match action {
+            LeaveAction::CloseModal if let Some(review) = returning => {
+                self.return_from_review(review, cx)
+            }
             LeaveAction::Retry(retry) => self.retry_after_save(retry, window, cx),
             LeaveAction::Exit => {
                 self.request_exit(window, cx);
@@ -595,8 +644,13 @@ impl Workspace {
         let mut config = self.config.clone();
         match &self.primary.ui.dialog.modal {
             Some(Modal::Profile { form, .. }) => {
-                let profile = form.read(cx).profile(&self.config.profiles, cx)?;
-                apply_profile(&mut config, profile);
+                let form = form.read(cx);
+                if form.editing_vpn() {
+                    form.apply_vpn_edit(&mut config, cx)?;
+                } else {
+                    let profile = form.profile(&self.config.profiles, cx)?;
+                    apply_profile(&mut config, profile);
+                }
             }
             Some(Modal::Settings(form)) => {
                 config.settings = form.read(cx).settings(cx)?;
@@ -666,7 +720,7 @@ impl Workspace {
                     self.sync_session_title(window);
                 }
             }
-            self.finish_leaving_modal(LeaveAction::CloseModal, window, cx);
+            self.finish_leaving_modal(LeaveAction::CloseModal, DraftOutcome::Saved, window, cx);
             return;
         }
         if !self.save_failed
@@ -705,14 +759,30 @@ impl Workspace {
                 Some(Modal::Settings(form)) => Ok((form.read(cx).lock_change(cx)?, None)),
                 Some(Modal::Profile { form, .. }) => {
                     let form = form.read(cx);
+                    if let Some(id) = form.vpn_editor_id() {
+                        let secret = if form.deleting_vpn() {
+                            None
+                        } else {
+                            form.vpn_password_override(&self.config.profiles, cx)?
+                        };
+                        return Ok((
+                            None,
+                            secret.map(|secret| credential_commit::CredentialEdit::Gateway {
+                                id,
+                                secret,
+                            }),
+                        ));
+                    }
                     Ok((
                         None,
-                        Some(credential_commit::ProfileCredentials {
-                            id: form.id(),
-                            destination: form.credential_change(cx)?,
-                            route_password: form
-                                .route_password_override(&self.config.profiles, cx)?,
-                        }),
+                        Some(credential_commit::CredentialEdit::Profile(
+                            credential_commit::ProfileCredentials {
+                                id: form.id(),
+                                destination: form.credential_change(cx)?,
+                                route_password: form
+                                    .route_password_override(&self.config.profiles, cx)?,
+                            },
+                        )),
                     ))
                 }
                 _ => Ok((None, None)),
@@ -823,63 +893,8 @@ impl Workspace {
                             return;
                         }
                     };
-                    let credential_commit::SaveOutcome {
-                        config: candidate,
-                        result,
-                        unused_credentials,
-                    } = saved;
                     let sync_error = this.apply_git_lock_change(binding, cx);
-                    let committed = result
-                        .as_ref()
-                        .map_or_else(|error| error.was_committed(), |_| true);
-                    if changing_lock && committed {
-                        this.apply_lock_settings(candidate.app_lock.clone(), cx);
-                        if let Some(Modal::Settings(form)) = &this.primary.ui.dialog.modal {
-                            form.update(cx, |form, cx| {
-                                form.accept_lock_config(&candidate.app_lock, cx)
-                            });
-                        }
-                    }
-                    if committed {
-                        this.adopt_committed_config(candidate, result.is_ok(), cx);
-                        if result.is_ok() {
-                            this.note_git_config_saved();
-                        }
-                    }
-                    this.credential_cleanup.extend(unused_credentials);
-                    match result {
-                        Ok(()) => {
-                            this.clear_save_failure();
-                            this.cleanup_credentials(cx);
-                            this.save_confirmation = Some(cx.spawn(async move |this, cx| {
-                                gpui::Timer::after(Duration::from_secs(3)).await;
-                                let _ = this.update(cx, |this, cx| {
-                                    this.save_confirmation = None;
-                                    cx.notify();
-                                });
-                            }));
-                            this.finish_leaving_modal(action, window, cx);
-                        }
-                        Err(error) => {
-                            let message =
-                                if matches!(&error, credential_commit::SaveError::Configuration(_))
-                                {
-                                    this.save_failed = true;
-                                    let message = rustterm::msg!(
-                                        i18n_key::WORKSPACE_CONFIGURATION_NEEDS_ATTENTION_ERROR,
-                                        error = Message::from_error(error)
-                                    );
-                                    this.last_save_error = Some(message.clone());
-                                    this.notices.report(NoticeSource::Save, message.clone());
-                                    message
-                                } else {
-                                    Message::from_error(error)
-                                };
-                            this.primary.ui.dialog.error = Some(message);
-                            this.cleanup_credentials(cx);
-                            this.resume_editor(previous, window, cx);
-                        }
-                    }
+                    this.finish_form_save(saved, changing_lock, action, previous, window, cx);
                     if let Some(error) = sync_error {
                         this.notices.report(NoticeSource::Sync, error);
                     }
@@ -891,52 +906,117 @@ impl Workspace {
         })
         .detach();
     }
+
+    fn finish_form_save(
+        &mut self,
+        saved: credential_commit::SaveOutcome,
+        changing_lock: bool,
+        action: LeaveAction,
+        previous: Option<WeakFocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let credential_commit::SaveOutcome {
+            config: candidate,
+            result,
+            unused_credentials,
+        } = saved;
+        let committed = result
+            .as_ref()
+            .map_or_else(|error| error.was_committed(), |_| true);
+        if changing_lock && committed {
+            self.apply_lock_settings(candidate.app_lock.clone(), cx);
+            if let Some(Modal::Settings(form)) = &self.primary.ui.dialog.modal {
+                form.update(cx, |form, cx| {
+                    form.accept_lock_config(&candidate.app_lock, cx)
+                });
+            }
+        }
+        if committed {
+            self.adopt_committed_config(candidate, result.is_ok(), cx);
+            if result.is_ok() {
+                self.note_git_config_saved();
+            }
+        }
+        self.credential_cleanup.extend(unused_credentials);
+        match result {
+            Ok(()) => {
+                self.clear_save_failure();
+                self.cleanup_credentials(cx);
+                self.save_confirmation = Some(cx.spawn(async move |this, cx| {
+                    gpui::Timer::after(Duration::from_secs(3)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.save_confirmation = None;
+                        cx.notify();
+                    });
+                }));
+                self.finish_leaving_modal(action, DraftOutcome::Saved, window, cx);
+            }
+            Err(error) => {
+                let message = if matches!(&error, credential_commit::SaveError::Configuration(_)) {
+                    self.save_failed = true;
+                    let message = rustterm::msg!(
+                        i18n_key::WORKSPACE_CONFIGURATION_NEEDS_ATTENTION_ERROR,
+                        error = Message::from_error(error)
+                    );
+                    self.last_save_error = Some(message.clone());
+                    self.notices.report(NoticeSource::Save, message.clone());
+                    message
+                } else {
+                    Message::from_error(error)
+                };
+                self.primary.ui.dialog.error = Some(message);
+                self.cleanup_credentials(cx);
+                if committed
+                    && let Some(Modal::Profile { form, .. }) = &self.primary.ui.dialog.modal
+                    && form.read(cx).editing_vpn()
+                {
+                    form.update(cx, |form, cx| {
+                        form.resume_vpn_after_commit(&self.config, window, cx)
+                    });
+                } else {
+                    self.resume_editor(previous, window, cx);
+                }
+            }
+        }
+    }
 }
 
 /// A gateway identity change changes the destination behind a remote address such
 /// as localhost. Clear dependent secrets in the same durable config transaction.
 fn apply_profile(config: &mut AppConfig, profile: Profile) {
-    let changed_route = config.profiles.iter().find(|previous| previous.id == profile.id)
-                    .is_some_and(|previous| matches!((&previous.connection, &profile.connection),
-                        (Connection::Ssh(before), Connection::Ssh(after)) if !before.same_auth_identity(after)));
+    let id = profile.id;
+    let Some(existing) = config.profiles.iter_mut().find(|p| p.id == id) else {
+        config.profiles.push(profile);
+        return;
+    };
+    let changed_route = matches!(
+        (&existing.connection, &profile.connection),
+        (Connection::Ssh(before), Connection::Ssh(after)) if existing.vpn_profile != profile.vpn_profile || !before.same_auth_identity(after)
+    );
+    *existing = profile;
     if changed_route {
         for dependent in &mut config.profiles {
-            if dependent.connection.ssh_profile() == Some(profile.id) {
-                match &mut dependent.connection {
-                    Connection::Rdp(config) => {
-                        config.credential = None;
-                        config.certificate_sha256 = None;
-                    }
-                    Connection::Redis(config) => config.credential = None,
-                    Connection::Pve(config) => {
-                        config.certificate_sha256 = None;
-                        config.credential = None;
-                        config.vm_connections.clear();
-                    }
-                    Connection::Elasticsearch(config) => config.credential = None,
-                    Connection::Mysql(config)
-                    | Connection::Postgres(config)
-                    | Connection::ClickHouse(config) => config.credential = None,
-                    _ => {}
-                }
+            if dependent.connection.ssh_profile() == Some(id) {
+                dependent.clear_destination_trust();
             }
         }
-    }
-    if let Some(existing) = config.profiles.iter_mut().find(|p| p.id == profile.id) {
-        *existing = profile;
-    } else {
-        config.profiles.push(profile);
     }
 }
 
 impl Workspace {
+    pub(super) fn review_tunnel_users(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_palette(super::palette::PaletteScope::TunnelUsers(id), window, cx);
+    }
+
     pub(super) fn delete_profile(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self.config.uses_ssh_profile(id) {
-            self.notices.report(
-                NoticeSource::Workspace,
-                i18n_key::CONNECTIONS_SSH_ROUTE_IN_USE.into(),
-            );
-            cx.notify();
+            self.review_tunnel_users(id, window, cx);
             return;
         }
         let Some(profile) = self.config.profiles.iter().find(|p| p.id == id).cloned() else {
@@ -1039,6 +1119,47 @@ mod tests {
     use rustterm::config::CredentialRef;
     use rustterm::config::{RedisConfig, SqlConfig, SshConfig};
 
+    #[gpui::test]
+    fn retrying_an_uncertain_gateway_save_uses_the_installed_revision(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{routed_desktops, workspace};
+        use rustterm::config::ConfigError;
+        let mut config = routed_desktops();
+        config.vpn_gateways[0]
+            .gateway
+            .set_credential(Some(CredentialRef::new()));
+        config.resolve_vpn_profiles().unwrap();
+        let profile = config.profiles[0].clone();
+        let (_dir, owner, cx) = workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| {
+            ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+            let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
+                panic!("missing editor");
+            };
+            form.update(cx, |form, cx| form.review_vpn(window, cx));
+            form.read(cx).inputs(cx)[0].update(cx, |name, cx| name.set_value("Branch", cx));
+            let saved = credential_commit::SaveOutcome {
+                config: ws.edited_config(cx).unwrap(),
+                result: Err(
+                    ConfigError::CommitUncertain(std::io::Error::other("directory sync")).into(),
+                ),
+                unused_credentials: Vec::new(),
+            };
+            ws.finish_form_save(saved, false, LeaveAction::CloseModal, None, window, cx);
+            assert_eq!(ws.config.vpn_gateways[0].name, "Branch");
+            assert!(ws.save_failed && ws.primary.ui.dialog.error.is_some());
+            ws.save_modal(window, cx);
+            assert!(ws.modal_saving, "retry was rejected as a stale edit");
+        });
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert!(!ws.save_failed && ws.primary.ui.dialog.modal.is_none());
+            assert_eq!(ws.config.vpn_gateways.len(), 2);
+            assert_eq!(ws.config.vpn_gateways[0].name, "Branch");
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn renaming_a_live_desktop_updates_the_switcher_until_the_target_changes(
@@ -1132,6 +1253,27 @@ mod tests {
             assert_eq!(ws.local.snapshot.panes.len(), 1);
             assert!(ws.panes.contains_key(&pane));
         });
+    }
+
+    #[test]
+    fn switching_an_ssh_hop_to_another_vpn_invalidates_downstream_passwords() {
+        let mut hop = Profile::ssh("Hop", SshConfig::default());
+        hop.vpn_profile = Some(Uuid::new_v4());
+        let redis = Profile::redis(
+            "Cache",
+            RedisConfig {
+                ssh_profile: Some(hop.id),
+                credential: Some(CredentialRef::new()),
+                ..Default::default()
+            },
+        );
+        let mut config = AppConfig {
+            profiles: vec![hop.clone(), redis],
+            ..Default::default()
+        };
+        hop.vpn_profile = Some(Uuid::new_v4());
+        apply_profile(&mut config, hop);
+        assert!(config.profiles[1].connection.credential_ref().is_none());
     }
 
     #[test]

@@ -308,6 +308,22 @@ impl From<&SelectionAnchor> for SelectionOrigin {
         }
     }
 }
+
+/// Only the first key chooses an edge of the viewport. Later keys move
+/// relative to that match, even if the scanner has not reached it yet.
+#[derive(Clone, Copy)]
+struct PendingNavigation {
+    first_backwards: bool,
+    steps: i32,
+}
+
+#[derive(PartialEq, Eq)]
+enum ResultCoverage {
+    Prefix,
+    Restoring,
+    Complete,
+}
+
 pub(super) struct SearchState {
     pub status: SearchStatus,
     pub results: Vec<SearchMatch>,
@@ -325,7 +341,8 @@ pub(super) struct SearchState {
     result_keys: HashSet<SearchKey>,
     result_bytes: usize,
     row_limit_reached: bool,
-    pending_navigation: Option<bool>,
+    coverage: ResultCoverage,
+    pending_navigation: Option<PendingNavigation>,
 }
 impl SearchState {
     pub fn new(id: u64, mut query: String, case_sensitive: bool, rows: Vec<u64>) -> Self {
@@ -378,6 +395,7 @@ impl SearchState {
             result_keys: HashSet::new(),
             result_bytes: 0,
             row_limit_reached,
+            coverage: ResultCoverage::Prefix,
             pending_navigation: None,
         };
         state.watermark.truncate(MAX_SEARCH_ROWS);
@@ -1303,6 +1321,8 @@ impl Terminal {
             state.result_bytes = item.charge();
             state.result_keys.insert(item.key());
             state.results.push(item);
+            // This restored hit can be anywhere ahead of the scan cursor.
+            state.coverage = ResultCoverage::Restoring;
             state.index_results(&self.main_tracker.positions);
             state.status.matches = 1;
             state.status.current = Some(0);
@@ -1521,16 +1541,14 @@ impl Terminal {
             state.map.clear();
             state.pending_rows.clear();
         }
-        let pending_navigation = state.pending_navigation;
-        self.search = Some(state);
-        if let Some(backwards) = pending_navigation {
-            self.search_next(backwards);
+        if state.status.complete {
+            // Refresh passes keep the previous index usable during live output.
+            state.coverage = ResultCoverage::Complete;
         }
-        self.search
-            .as_ref()
-            .expect("search navigation retains the query")
-            .status
-            .clone()
+        self.resume_navigation(&mut state);
+        let status = state.status.clone();
+        self.search = Some(state);
+        status
     }
     fn row_wrapped(&self, index: usize) -> bool {
         let line = Line(index as i32 - self.term.grid().history_size() as i32);
@@ -1596,74 +1614,93 @@ impl Terminal {
         {
             return false;
         }
-        let Some(state) = self.navigation_state() else {
+        let Some(mut state) = self.navigation_state() else {
             return false;
         };
-        self.reveal_search_match(state, index)
+        let moved = self.reveal_search_match(&mut state, index);
+        self.search = Some(state);
+        moved
     }
 
     pub fn search_next(&mut self, backwards: bool) -> bool {
         let Some(mut state) = self.navigation_state() else {
             return false;
         };
-        if state.results.is_empty() {
-            state.status.current = None;
-            state.pending_navigation = (!state.status.complete).then_some(backwards);
-            self.search = Some(state);
-            return false;
-        }
-        let n = state.results.len();
-        let index = match state.status.current {
-            None => {
-                let extent = self.viewport().physical_extent();
-                let top = extent.start;
-                let bottom = extent.end;
-                let candidate = if backwards {
-                    // The scan runs forward. A later match, including a soft
-                    // wrapped one, can still start inside the current viewport.
-                    state
-                        .status
-                        .complete
-                        .then(|| {
-                            state.results.iter().rposition(|item| {
-                                self.main_tracker.positions.get(&item.rows[0].id).unwrap() < bottom
-                            })
-                        })
-                        .flatten()
-                } else {
-                    state.results.iter().position(|item| {
-                        self.main_tracker
-                            .positions
-                            .get(&item.rows[item.rows.len() - 1].id)
-                            .unwrap()
-                            >= top
-                    })
-                };
-                if candidate.is_none() && !state.status.complete {
-                    state.pending_navigation = Some(backwards);
-                    self.search = Some(state);
-                    return false;
-                }
-                candidate.unwrap_or(if backwards { n - 1 } else { 0 })
-            }
-            Some(i) => {
-                if backwards {
-                    (i + n - 1) % n
-                } else {
-                    (i + 1) % n
-                }
-            }
-        };
-        self.reveal_search_match(state, index)
+        let pending = state.pending_navigation.get_or_insert(PendingNavigation {
+            first_backwards: backwards,
+            steps: 0,
+        });
+        pending.steps = pending.steps.saturating_add(if backwards { -1 } else { 1 });
+        let moved = self.resume_navigation(&mut state);
+        self.search = Some(state);
+        moved
     }
 
-    fn reveal_search_match(&mut self, mut state: SearchState, index: usize) -> bool {
+    fn resume_navigation(&mut self, state: &mut SearchState) -> bool {
+        let Some(pending) = state.pending_navigation else {
+            return false;
+        };
+        if let Some(index) = self.search_destination(state, pending) {
+            return self.reveal_search_match(state, index);
+        }
+        if state.status.complete {
+            state.pending_navigation = None;
+        }
+        false
+    }
+
+    fn search_destination(&self, state: &SearchState, pending: PendingNavigation) -> Option<usize> {
+        let count = state.results.len() as i64;
+        if count == 0 || state.coverage == ResultCoverage::Restoring {
+            return None;
+        }
+        let complete = state.coverage == ResultCoverage::Complete;
+        let origin = match state.status.current {
+            Some(current) => current as i64,
+            None => self.search_origin(state, pending.first_backwards)?,
+        };
+        let destination = origin + i64::from(pending.steps);
+        if !complete && !(0..count).contains(&destination) {
+            return None;
+        }
+        Some(destination.rem_euclid(count) as usize)
+    }
+
+    fn search_origin(&self, state: &SearchState, backwards: bool) -> Option<i64> {
+        let complete = state.coverage == ResultCoverage::Complete;
+        if backwards && !complete {
+            // A later match may still start inside the viewport.
+            return None;
+        }
+        let extent = self.viewport().physical_extent();
+        // Matches are in buffer order. Include soft-wrapped hits that overlap
+        // the viewport without walking the whole prefix on each scan slice.
+        let boundary = state.results.partition_point(|item| {
+            let (row, edge) = if backwards {
+                (item.rows.first(), extent.end)
+            } else {
+                (item.rows.last(), extent.start)
+            };
+            row.and_then(|row| self.main_tracker.positions.get(&row.id))
+                .is_some_and(|index| index < edge)
+        });
+        if boundary == state.results.len() && !complete {
+            return None;
+        }
+        // The first step enters the result set from outside the eligible hit.
+        Some(if backwards {
+            boundary as i64
+        } else {
+            boundary as i64 - 1
+        })
+    }
+
+    fn reveal_search_match(&mut self, state: &mut SearchState, index: usize) -> bool {
         let point = state
             .results
             .get(index)
             .and_then(|item| self.point_for(item.rows.first()?.id, item.start_column));
         let Some(point) = point else {
-            self.search = Some(state);
             return false;
         };
         state.pending_navigation = None;
@@ -1672,7 +1709,6 @@ impl Terminal {
         self.reveal_search_point(point);
         self.viewport_evicted = false;
         self.version = self.version.wrapping_add(1);
-        self.search = Some(state);
         true
     }
 

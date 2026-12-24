@@ -6,13 +6,12 @@ use rustterm::config::SavedWindow;
 impl Tab {
     pub(super) fn saved(&self, positions: &HashMap<usize, usize>) -> Option<SavedTab> {
         let layout = save_layout(&self.layout, positions)?;
+        let focused = positions.get(&self.focused).copied();
         Some(SavedTab {
             title: self.title.clone(),
             pinned: self.pinned,
-            focused: positions
-                .get(&self.focused)
-                .copied()
-                .unwrap_or_else(|| layout.first_pane()),
+            zoomed: self.zoomed && focused.is_some() && matches!(layout, SavedLayout::Split { .. }),
+            focused: focused.unwrap_or_else(|| layout.first_pane()),
             layout,
         })
     }
@@ -23,13 +22,21 @@ impl Workspace {
         &self,
         positions: &HashMap<usize, usize>,
         panes: Vec<PanePosition>,
+        cx: &gpui::App,
     ) -> WorkspaceSnapshot {
+        // A native quit prompt can temporarily own focus during the final save.
+        let front = cx
+            .active_window()
+            .filter(|handle| self.host_by_id(handle.window_id()).is_some())
+            .or_else(|| self.last_visited_pane.and_then(|id| self.pane_window(id)));
+        let mut foreground = None;
         let mut windows = Vec::new();
         for (index, host) in self.hosts().enumerate() {
             let (tabs, active, ui) = (&host.tabs, host.active, &host.ui);
             let mut window = SavedWindow {
                 placement: ui.placement.clone(),
                 panels: Some(ui.panels),
+                rdp_toolbar_position: host.state.rdp_toolbar_position.get(),
                 ..Default::default()
             };
             for (i, tab) in tabs.iter().enumerate() {
@@ -40,6 +47,9 @@ impl Workspace {
                 window.tabs.push(tab);
             }
             if index == 0 || !window.tabs.is_empty() {
+                if index != 0 && front == Some(host.state.handle) {
+                    foreground = Some(windows.len());
+                }
                 window.active = window.active.min(window.tabs.len().saturating_sub(1));
                 window.collapsed_ssh_tab_groups = host
                     .collapsed_tab_groups
@@ -51,7 +61,11 @@ impl Workspace {
                 windows.push(window);
             }
         }
-        WorkspaceSnapshot { windows, panes }
+        WorkspaceSnapshot {
+            windows,
+            foreground,
+            panes,
+        }
     }
 
     pub(super) fn restore_layout(
@@ -63,7 +77,17 @@ impl Workspace {
     ) {
         let mut main = Vec::new();
         let mut active = 0;
-        for (index, mut saved) in snapshot.windows.into_iter().enumerate() {
+        // Some window managers give the last mapped window focus. Map the
+        // preferred one last without relying on a delayed activation.
+        let mut windows = snapshot.windows;
+        let preferred = snapshot
+            .foreground
+            .filter(|i| (1..windows.len()).contains(i));
+        if let Some(index) = preferred {
+            windows[index..].rotate_left(1);
+        }
+        let last = windows.len().saturating_sub(1);
+        for (index, mut saved) in windows.into_iter().enumerate() {
             let (mut tabs, selected) =
                 self.rebuild_tabs(std::mem::take(&mut saved.tabs), saved.active, mapping);
             if index == 0 {
@@ -71,9 +95,14 @@ impl Workspace {
                 active = selected;
                 self.primary.collapsed_tab_groups =
                     saved.collapsed_ssh_tab_groups.into_iter().collect();
-            } else if let Err(error) =
-                self.restore_tab_window(&mut tabs, selected, saved, window, cx)
-            {
+            } else if let Err(error) = self.restore_tab_window(
+                &mut tabs,
+                selected,
+                saved,
+                preferred.is_some() && index == last,
+                window,
+                cx,
+            ) {
                 main.append(&mut tabs);
                 self.notices
                     .report(NoticeSource::Workspace, Message::from_error(error));
@@ -114,16 +143,14 @@ impl Workspace {
         mapping: &HashMap<usize, usize>,
     ) -> Option<Tab> {
         let layout = rebuild_layout(&tab.layout, mapping, &mut self.next_id)?;
-        let focused = mapping
-            .get(&tab.focused)
-            .copied()
-            .or_else(|| layout.pane_ids().next())?;
+        let focused = mapping.get(&tab.focused).copied();
+        let zoomed = tab.zoomed && focused.is_some() && layout.is_split();
         Some(Tab {
             id: self.id(),
             title: tab.title,
             pinned: tab.pinned,
-            focused,
-            zoomed: false,
+            focused: focused.or_else(|| layout.pane_ids().next())?,
+            zoomed,
             layout,
         })
     }

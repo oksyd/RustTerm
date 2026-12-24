@@ -39,7 +39,10 @@ impl MenuState {
     pub(super) fn select(&mut self, index: usize, action: menus::MenuAction) {
         self.index = index;
         self.tracked = match action {
-            menus::MenuAction::ShowTransfers(_)
+            menus::MenuAction::ActivateTab(_)
+            | menus::MenuAction::ShowTransfers(_)
+            | menus::MenuAction::DisconnectDesktop(_)
+            | menus::MenuAction::ReconnectDesktop(_)
             | menus::MenuAction::ReviewRdpFiles
             | menus::MenuAction::ShowNotice { .. }
             | menus::MenuAction::ReopenClosedTab(_) => Some(action),

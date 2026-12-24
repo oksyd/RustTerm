@@ -1018,6 +1018,7 @@ fn saved_tab(index: usize) -> SavedTab {
     SavedTab {
         title: format!("tab {index}"),
         pinned: false,
+        zoomed: false,
         focused: index,
         layout: SavedLayout::Pane { index },
     }
@@ -1025,6 +1026,7 @@ fn saved_tab(index: usize) -> SavedTab {
 
 fn saved_workspace(profile: Uuid, tabs: usize) -> WorkspaceSnapshot {
     WorkspaceSnapshot {
+        foreground: None,
         windows: vec![SavedWindow {
             tabs: (0..tabs).map(saved_tab).collect(),
             ..Default::default()
@@ -1083,6 +1085,19 @@ fn saved_collapsed_groups_are_scoped_to_windows_and_upgrade_the_main_window() {
         pane.profile = other;
     }
     assert!(shared.validate().is_err());
+}
+
+#[test]
+fn old_or_stale_window_focus_does_not_discard_the_saved_layout() {
+    let snapshot = saved_workspace(Uuid::new_v4(), 2);
+    let legacy = toml::to_string(&snapshot).unwrap();
+    assert!(!legacy.contains("zoomed"));
+    assert!(!legacy.contains("foreground"));
+    for source in [legacy.clone(), format!("foreground = 9\n{legacy}")] {
+        let loaded: WorkspaceSnapshot = toml::from_str(&source).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded, snapshot);
+    }
 }
 
 #[test]
@@ -1580,6 +1595,7 @@ fn network_profiles_bind_the_session_and_vault_to_their_vpn_route() {
             profiles: vec![
                 ssh.clone(),
                 Profile {
+                    vpn_profile: None,
                     id: Uuid::new_v4(),
                     name: "Internal".into(),
                     group: None,
@@ -1632,4 +1648,66 @@ fn wireguard_profiles_round_trip_only_endpoint_and_gateway_vault_reference() {
     ] {
         assert!(toml::from_str::<Connection>(&format!("{text}{extra}")).is_err());
     }
+}
+
+#[test]
+fn named_vpn_is_stored_once_and_resolved_for_each_destination() {
+    let dir = private_directory();
+    let path = dir.path().join("settings.toml");
+    let id = Uuid::new_v4();
+    let vpn = VpnGateway::AnyConnect(CstpGateway {
+        url: "https://vpn.example.invalid".into(),
+        username: "employee".into(),
+        credential: Some(CredentialRef::new()),
+    });
+    let profiles = ["one", "two"]
+        .map(|host| {
+            let mut profile = Profile::ssh(
+                host,
+                SshConfig {
+                    host: host.into(),
+                    username: "test".into(),
+                    vpn: Some(vpn.clone()),
+                    ..Default::default()
+                },
+            );
+            profile.vpn_profile = Some(id);
+            profile
+        })
+        .into();
+    let config = AppConfig {
+        profiles,
+        vpn_gateways: vec![VpnProfile {
+            id,
+            name: "Office".into(),
+            gateway: vpn.clone(),
+        }],
+        ..Default::default()
+    };
+    config.save(&path).unwrap();
+    let loaded = AppConfig::load(&path).unwrap();
+    for profile in &loaded.profiles {
+        assert_eq!(profile.connection.vpn_gateway(), Some(&vpn));
+    }
+    loaded.save(&path).unwrap();
+    let stored = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(stored.matches("https://vpn.example.invalid").count(), 1);
+    assert_eq!(stored.matches("vpn_profile").count(), 2);
+    let mut data: toml::Value = toml::from_str(&stored).unwrap();
+    let mut ambiguous = data.clone();
+    ambiguous["profiles"][0]["connection"]["options"]
+        .as_table_mut()
+        .unwrap()
+        .insert("vpn".into(), toml::Value::try_from(&vpn).unwrap());
+    write_private(&path, &toml::to_string(&ambiguous).unwrap());
+    assert!(
+        AppConfig::load(&path).is_err(),
+        "a route cannot be both named and inline"
+    );
+    data.as_table_mut().unwrap().remove("vpn_gateways");
+    write_private(&path, &toml::to_string(&data).unwrap());
+    assert!(
+        AppConfig::load(&path).is_err(),
+        "missing route must not fall back to direct"
+    );
 }

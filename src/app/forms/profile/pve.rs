@@ -94,7 +94,9 @@ impl ProfileForm {
             vpn: self.vpn_config(profiles, cx)?,
             ..PveConfig::default()
         };
-        if let Some(previous) = profiles.iter().find(|p| p.id == self.id)
+        if let Some(previous) = self
+            .credential_source_id()
+            .and_then(|id| profiles.iter().find(|p| p.id == id))
             && let Connection::Pve(previous) = &previous.connection
             && config.same_platform(previous)
         {

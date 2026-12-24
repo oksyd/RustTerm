@@ -227,11 +227,7 @@ impl Workspace {
             this.record_window_bounds(window, cx);
             cx.notify();
         });
-        let persisted_credentials = config
-            .profiles
-            .iter()
-            .flat_map(Profile::credential_references)
-            .collect();
+        let persisted_credentials = config.credential_references().collect();
         let session_filter = cx.new(|cx| {
             let mut input = TextInput::new(i18n_key::WORKSPACE_FILTER_CONNECTIONS, false, cx);
             input.set_compact(true, cx);
@@ -290,10 +286,11 @@ impl Workspace {
         cx.observe_global::<crate::app::rdp_view::staging::Staging>(|_, cx| cx.notify())
             .detach();
         let (local, state_status) = std::mem::take(&mut startup.workspace);
-        let panels = local
-            .snapshot
-            .windows
-            .first()
+        let saved = local.snapshot.windows.first();
+        window_state
+            .rdp_toolbar_position
+            .set(saved.and_then(|window| window.rdp_toolbar_position));
+        let panels = saved
             .and_then(|window| window.panels)
             .unwrap_or_else(|| config.settings.panel_defaults());
         let mut this = Self {
@@ -392,7 +389,19 @@ impl Workspace {
             return false;
         }
         if self.modal_dirty(cx) {
-            self.request_leave_modal(LeaveAction::Exit, window, cx);
+            // A detached window can request Quit, but only the primary window
+            // can resolve its draft before the application-wide confirmation.
+            let generation = self.modal_generation;
+            self.in_workspace_window(
+                self.primary.state.handle,
+                window,
+                cx,
+                move |ws, window, cx| {
+                    if ws.modal_generation == generation {
+                        ws.request_leave_modal(LeaveAction::Exit, window, cx);
+                    }
+                },
+            );
             return false;
         }
         self.primary.ui.menu.open = None;

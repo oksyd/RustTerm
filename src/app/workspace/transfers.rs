@@ -26,6 +26,18 @@ pub(super) struct TransferTarget {
     pub source: Source,
 }
 
+impl TransferTarget {
+    pub(super) fn element_id(self) -> gpui::ElementId {
+        let task = match self.source {
+            Source::Sftp(id) => format!("sftp-{id}"),
+            Source::Zmodem { run, id } => format!("zmodem-{run}-{id}"),
+            Source::RdpSend(id) => format!("send-{id}"),
+            Source::RdpReceive(id) => format!("receive-{id}"),
+        };
+        gpui::ElementId::NamedInteger(task.into(), self.view.as_u64())
+    }
+}
+
 pub(super) struct TransferStatus {
     pub target: TransferTarget,
     pub label: String,
@@ -434,6 +446,24 @@ mod tests {
             entries[0].target
         });
         cx.run_until_parked();
+        let (point, second_tab) = workspace.read_with(cx, |ws, _| {
+            let scroll = &ws.primary.ui.menu.scroll;
+            let point = scroll.bounds_for_item(0).unwrap().center() + scroll.offset();
+            assert!(scroll.bounds().contains(&point));
+            (point, ws.primary.tabs.last().unwrap().id)
+        });
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        workspace.update(cx, |ws, cx| ws.set_tab_pinned(second_tab, true, cx));
+        cx.run_until_parked();
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.primary.focused(),
+                home,
+                "a different job moved under the pointer"
+            );
+        });
         workspace.update_in(cx, |ws, window, cx| {
             assert!(matches!(ws.menu_in(window), Some(Menu::Transfers(_))));
             ws.remove_hosted_panes(&[one], window, cx);

@@ -7,8 +7,8 @@ mod restore;
 mod tests;
 
 use super::{
-    AppConfig, AppPaths, AuthMethod, Connection, CredentialStore, KnownHosts, Profile, Uuid,
-    credentials::CredentialError,
+    AppConfig, AppPaths, AuthMethod, Connection, CredentialRef, CredentialStore, KnownHosts,
+    Profile, Uuid, VpnProfile, credentials::CredentialError,
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -42,6 +42,8 @@ struct Document {
     version: u32,
     settings: Value,
     profiles: BTreeMap<Uuid, Positioned>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    vpn_gateways: BTreeMap<Uuid, Positioned>,
     groups: BTreeMap<Uuid, Positioned>,
     commands: BTreeMap<Uuid, Positioned>,
     hosts: BTreeMap<String, Value>,
@@ -99,6 +101,7 @@ impl Snapshot {
         a.version == b.version
             && a.settings == b.settings
             && a.profiles == b.profiles
+            && a.vpn_gateways == b.vpn_gateways
             && a.groups == b.groups
             && a.commands == b.commands
             && a.hosts == b.hosts
@@ -143,35 +146,32 @@ impl Snapshot {
         include_credentials: bool,
         include_keys: bool,
     ) -> Result<Self> {
+        // Resolve inconsistencies before binding any login secret to a routed endpoint.
+        config.validate_vpn_profiles()?;
         let mut data = portable::document(config)?;
         let mut missing_credentials = BTreeSet::new();
         data.hosts =
             portable::hosts_map(&KnownHosts::load(paths.config.join("known_hosts.toml"))?)?;
         if include_credentials {
             let mut credentials = BTreeMap::new();
-            for profile in &config.profiles {
-                for slot in Role::ALL {
-                    let Some(reference) = slot.reference(profile) else {
-                        continue;
-                    };
-                    let Some(binding) = data.binding(profile.id, slot) else {
-                        continue;
-                    };
-                    match store.get(reference) {
-                        Ok(secret) => {
-                            credentials.insert(
-                                slot.key(profile.id),
-                                SavedSecret {
-                                    binding,
-                                    value: Sensitive(secret.expose().to_owned()),
-                                },
-                            );
-                        }
-                        Err(CredentialError::Missing) => {
-                            missing_credentials.insert(slot.key(profile.id));
-                        }
-                        Err(error) => return Err(error.into()),
+            for (id, slot, reference) in credential_sources(config) {
+                let Some(binding) = data.binding(id, slot) else {
+                    continue;
+                };
+                match store.get(reference) {
+                    Ok(secret) => {
+                        credentials.insert(
+                            slot.key(id),
+                            SavedSecret {
+                                binding,
+                                value: Sensitive(secret.expose().to_owned()),
+                            },
+                        );
                     }
+                    Err(CredentialError::Missing) => {
+                        missing_credentials.insert(slot.key(id));
+                    }
+                    Err(error) => return Err(error.into()),
                 }
             }
             data.credentials = Some(credentials);
@@ -197,11 +197,38 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Role {
     Login,
     Gateway,
     RdpGateway,
+}
+
+/// A shared route has one credential owner, even if no connection currently uses it.
+fn credential_sources(
+    config: &AppConfig,
+) -> impl Iterator<Item = (Uuid, Role, CredentialRef)> + '_ {
+    config
+        .profiles
+        .iter()
+        .filter(|p| !matches!(p.connection, Connection::Local(_) | Connection::Sqlite(_)))
+        .flat_map(|profile| {
+            Role::ALL
+                .into_iter()
+                .filter_map(move |role| Some((profile.id, role, role.reference(profile)?)))
+        })
+        .chain(
+            config
+                .vpn_gateways
+                .iter()
+                .filter_map(|vpn| Some((vpn.id, Role::Gateway, vpn.gateway.credential()?))),
+        )
+}
+
+fn credential_index(config: &AppConfig) -> BTreeMap<(Uuid, Role), CredentialRef> {
+    credential_sources(config)
+        .map(|(id, role, reference)| ((id, role), reference))
+        .collect()
 }
 
 impl Role {
@@ -209,6 +236,7 @@ impl Role {
     fn reference(self, profile: &Profile) -> Option<crate::config::CredentialRef> {
         match self {
             Self::Login => profile.connection.credential_ref(),
+            Self::Gateway if profile.vpn_profile.is_some() => None,
             Self::Gateway => profile
                 .connection
                 .vpn_gateway()
@@ -285,12 +313,42 @@ impl Document {
             })
             .collect()
     }
-    fn binding(&self, id: Uuid, role: Role) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let connection = self.profiles.get(&id)?.value.get("connection")?;
+    fn shared_gateway_identity(&self, id: Uuid) -> Option<Value> {
+        let gateway = self.vpn_gateways.get(&id)?.value.get("gateway")?;
+        Some(serde_json::json!([id, gateway]))
+    }
+
+    fn endpoint_identity(&self, id: Uuid) -> Option<Vec<Value>> {
+        let profile = &self.profiles.get(&id)?.value;
+        let mut identity = portable::auth_identity(profile.get("connection")?);
+        if let Some(vpn) = profile.get("vpn_profile") {
+            identity.push(self.shared_gateway_identity(vpn.as_str()?.parse().ok()?)?);
+        }
+        Some(identity)
+    }
+
+    /// Include the public route, excluding mutable display names and local vault references.
+    fn target_identity(&self, id: Uuid) -> Option<Value> {
+        let mut identity = self.endpoint_identity(id)?;
+        let profile = &self.profiles.get(&id)?.value;
+        if let Some(route) = profile
+            .pointer("/connection/options/ssh_profile")
+            .and_then(Value::as_str)
+        {
+            identity.push(self.endpoint_identity(route.parse().ok()?)?.into());
+        }
+        Some(Value::Array(identity))
+    }
+
+    fn credential_identity(&self, id: Uuid, role: Role) -> Option<Value> {
+        if role == Role::Gateway && self.vpn_gateways.contains_key(&id) {
+            return self.shared_gateway_identity(id);
+        }
+        let profile = &self.profiles.get(&id)?.value;
+        let connection = profile.get("connection")?;
         let options = connection.get("options")?;
-        let mut identity = match role {
-            Role::Gateway => Value::Object(options.get("vpn")?.as_object()?.clone()),
+        match role {
+            Role::Gateway => Some(Value::Object(options.get("vpn")?.as_object()?.clone())),
             Role::RdpGateway => {
                 if connection.get("type")?.as_str()? != "rdp"
                     || options.get("gateway_account").is_none()
@@ -298,7 +356,12 @@ impl Document {
                     return None;
                 }
                 let rdp: super::RdpConfig = serde_json::from_value(options.clone()).ok()?;
-                serde_json::to_value(rdp.gateway_identity()?).ok()?
+                let identity = serde_json::to_value(rdp.gateway_identity()?).ok()?;
+                if profile.get("vpn_profile").is_some() || rdp.ssh_profile.is_some() {
+                    Some(serde_json::json!([identity, self.target_identity(id)?]))
+                } else {
+                    Some(identity)
+                }
             }
             Role::Login => {
                 let supported = if connection.get("type")?.as_str()? == "ssh" {
@@ -312,18 +375,14 @@ impl Document {
                 if !supported {
                     return None;
                 }
-                let mut identity = portable::auth_identity(connection);
-                if let Some(route) = options.get("ssh_profile").and_then(Value::as_str) {
-                    let route = self
-                        .profiles
-                        .get(&route.parse().ok()?)?
-                        .value
-                        .get("connection")?;
-                    identity.push(portable::auth_identity(route).into());
-                }
-                Value::Array(identity)
+                self.target_identity(id)
             }
-        };
+        }
+    }
+
+    fn binding(&self, id: Uuid, role: Role) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let mut identity = self.credential_identity(id, role)?;
         identity.sort_all_objects();
         Some(hex::encode(Sha256::digest(
             serde_json::to_vec(&identity).ok()?,
@@ -334,10 +393,11 @@ impl Document {
         ensure!(self.version == 1, "Unsupported configuration sync version");
         ensure!(
             self.profiles.len() <= 10000
+                && self.vpn_gateways.len() <= 1000
                 && self.groups.len() <= 1000
                 && self.commands.len() <= 256
                 && self.hosts.len() <= 10000
-                && self.credentials.as_ref().is_none_or(|v| v.len() <= 20000)
+                && self.credentials.as_ref().is_none_or(|v| v.len() <= 21000)
                 && self.keys.as_ref().is_none_or(|v| v.len() <= 90000),
             "Invalid configuration sync document"
         );

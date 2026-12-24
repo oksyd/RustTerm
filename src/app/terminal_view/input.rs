@@ -335,7 +335,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         if self.search_origin.is_none()
-            || self.menu_open
+            || self.menu.is_some()
             || !self.visible
             || !self.window_state.visibility.is_visible()
             || !window.is_window_active()
@@ -408,7 +408,9 @@ impl TerminalView {
     }
 
     pub(super) fn release_input(&mut self) {
-        self.menu_pressed = None;
+        if let Some(menu) = &mut self.menu {
+            menu.pressed = None;
+        }
         if let Some(preview) = &mut self.paste_preview {
             preview.confirm_pressed = false;
         }
@@ -443,9 +445,6 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.menu_key(event, window, cx) {
-            return;
-        }
         if !self.visible
             || !window.is_window_active()
             || !self.focus.is_focused(window)
@@ -1179,6 +1178,85 @@ mod tests {
             });
         });
         assert_eq!(sent, b"aabb\t");
+    }
+
+    #[gpui::test]
+    fn search_escape_first_cancels_ime_and_preserves_the_query_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, cx) = terminal(app, session, &dir);
+        let query = pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.open_search(window, cx);
+            view.search_input.clone()
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        query.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "cuo", None, window, cx);
+            assert!(input.is_composing());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            assert!(
+                pane.read(cx).search_origin.is_some(),
+                "Escape closed Find during IME"
+            );
+            let input = query.read(cx);
+            assert!(input.focus_handle().is_focused(window));
+            assert!(!input.is_composing());
+            assert_eq!(input.value(), "error X");
+            assert_eq!(input.selected_text(), Some("X"));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            assert!(pane.read(cx).search_origin.is_none());
+            assert!(pane.read(cx).focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn search_scope_click_keeps_the_in_progress_ime_replacement(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, _first_peer) = connected_pair();
+        let (second, _second_peer) = connected_pair();
+        let (pane, cx) = terminal(app, first, &dir);
+        let query = pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.reconnect(second, cx);
+            view.choose_run(1, window, cx);
+            view.open_search(window, cx);
+            view.search_input.clone()
+        });
+        for (width, retained) in [(920., true), (352., false)] {
+            cx.simulate_resize(gpui::size(px(width), px(500.)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input("error X");
+            cx.simulate_keystrokes("shift-left");
+            query.update_in(cx, |input, window, cx| {
+                assert_eq!(input.selected_text(), Some("X"));
+                input.replace_and_mark_text_in_range(None, "cuo", None, window, cx);
+                assert!(input.is_composing());
+            });
+            cx.run_until_parked();
+            let scope = cx.debug_bounds("search-retained-runs").unwrap();
+            cx.simulate_click(scope.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                pane.read_with(cx, |view, _| view.search_scope.includes_history()),
+                retained
+            );
+            query.update_in(cx, |input, window, cx| {
+                assert!(input.focus_handle().is_focused(window));
+                assert!(input.is_composing(), "lost composition at {width}px");
+                input.replace_text_in_range(None, "错", window, cx);
+                assert_eq!(input.value(), "error 错");
+            });
+        }
     }
 
     #[gpui::test]

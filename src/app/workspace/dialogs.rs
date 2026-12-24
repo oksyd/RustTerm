@@ -141,6 +141,18 @@ impl Workspace {
                 about().into_any_element(),
                 None,
             ),
+            Modal::Profile { form, .. } if form.read(cx).editing_vpn() => (
+                tr(i18n_key::CONNECTIONS_VPN_EDITOR),
+                form.clone().into_any_element(),
+                Some(tr(if form.read(cx).deleting_vpn() {
+                    i18n_key::CONNECTIONS_DELETE_VPN
+                } else if !form.read(cx).return_to_connection() && self.retry_on_save(cx).is_some()
+                {
+                    i18n_key::WORKSPACE_SAVE_AND_RETRY
+                } else {
+                    i18n_key::CONNECTIONS_SAVE_VPN
+                })),
+            ),
             Modal::Profile { form, .. } => (
                 if form.read(cx).original.is_some() {
                     tr(i18n_key::WORKSPACE_EDIT_SESSION)
@@ -298,8 +310,15 @@ impl Workspace {
             Modal::Profile { form, .. } => Some(form.read(cx)),
             _ => None,
         };
-        let pending_rule = profile_form.and_then(|form| form.pending_forward_hint());
+        let vpn_editor = profile_form.is_some_and(|f| f.editing_vpn());
+        let deleting_vpn = profile_form.is_some_and(|f| f.deleting_vpn());
+        let pending_rule = profile_form
+            .filter(|_| !vpn_editor)
+            .and_then(|form| form.pending_forward_hint());
         let profile_status = profile_form.and_then(|form| {
+            if vpn_editor {
+                return (!deleting_vpn && form.vpn_edit_dirty(cx)).then_some(false);
+            }
             (pending_rule.is_none() && form.original.is_some() && form.is_dirty(cx)).then(|| {
                 form.has_desktop_edits(cx)
                     && self
@@ -378,7 +397,7 @@ impl Workspace {
                         .on_mouse_up(MouseButton::Left, cx.listener(Self::end_settings_drag))
                         .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_settings_drag))
                 })
-                .when(profile, |header| {
+                .when(profile && !vpn_editor, |header| {
                     if let Modal::Profile { form, .. } = modal {
                         header.child(ui::icon(form.read(cx).kind.icon()).size(px(18.)))
                     } else {
@@ -520,7 +539,7 @@ impl Workspace {
                                 .when(sync_pending && !settings_dirty, |status| status.child(tr(i18n_key::SYNC_PENDING))),
                         ))
                 })
-                .when(matches!(modal, Modal::Profile { form, .. } if form.read(cx).kind != ProfileKind::Local), |footer| {
+                .when(!vpn_editor && matches!(modal, Modal::Profile { form, .. } if form.read(cx).kind != ProfileKind::Local), |footer| {
                     footer
                         .child(ui::text_button_with_reason("test-profile", if running == Some(ProbeScope::Destination) {
                             tr(i18n_key::CONNECTIONS_CANCEL_TEST)
@@ -572,7 +591,7 @@ impl Workspace {
                 )
                 .when_some(save_label, |d, label| {
                     d.child(
-                        ui::text_button_with_reason("save-modal", label, ui::ButtonStyle::Primary, (!save_enabled).then_some(
+                        ui::text_button_with_reason("save-modal", label, if deleting_vpn {ui::ButtonStyle::Danger} else {ui::ButtonStyle::Primary}, (!save_enabled).then_some(
                             if self.modal_saving {i18n_key::WORKSPACE_SAVING}
                             else if auth {i18n_key::WORKSPACE_AUTH_READING_CREDENTIALS}
                             else {i18n_key::SETTINGS_NO_CHANGES}

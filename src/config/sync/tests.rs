@@ -574,6 +574,155 @@ fn redis_restores_the_wireguard_route_separately_from_its_login() {
     }
 }
 
+fn shared_gateway(name: &str, endpoint: &str, vault: &TestVault) -> crate::config::VpnProfile {
+    use crate::config::{CredentialRef, Secret, VpnGateway, VpnProfile, WireGuardGateway};
+    let credential = CredentialRef::new();
+    vault
+        .set(credential, &Secret::new(format!("secret-{name}")))
+        .unwrap();
+    VpnProfile {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        gateway: VpnGateway::WireGuard(WireGuardGateway {
+            endpoint: endpoint.into(),
+            credential: Some(credential),
+        }),
+    }
+}
+
+#[test]
+fn shared_vpn_sync_preserves_unused_gateways_and_stores_each_secret_once() {
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let (va, vb) = (TestVault::default(), TestVault::default());
+    let mut config = AppConfig::default();
+    let shared = shared_gateway("office", "vpn.example:51820", &va);
+    let id = shared.id;
+    config.vpn_gateways = vec![
+        shared,
+        shared_gateway("backup", "backup.example:51820", &va),
+    ];
+    for name in ["build", "deploy"] {
+        let mut profile = ssh();
+        profile.name = name.into();
+        profile.vpn_profile = Some(id);
+        config.profiles.push(profile);
+    }
+    config.resolve_vpn_profiles().unwrap();
+    let portable = capture(&config, &pa);
+    let data = serde_json::to_string(&portable).unwrap();
+    assert_eq!(data.matches("vpn.example:51820").count(), 1);
+    assert!(data.contains("backup.example:51820"));
+    assert!(!data.contains("secret-"));
+    for reference in config.credential_references() {
+        assert!(!data.contains(&reference.0.to_string()));
+    }
+    let remote = Snapshot::capture(&config, &pa, &va, true, false).unwrap();
+    let serialized = serde_json::to_string(&remote).unwrap();
+    assert_eq!(serialized.matches("secret-office").count(), 1);
+    let restored = remote
+        .restore(&AppConfig::default(), &pb, &vb, true, false)
+        .unwrap();
+    assert_eq!(restored.vpn_gateways.len(), 2);
+    assert_eq!(vb.0.borrow().len(), 2);
+    let shared = &restored.vpn_gateways[0];
+    assert_eq!(shared.id, id);
+    assert_eq!(
+        vb.get(shared.gateway.credential().unwrap())
+            .unwrap()
+            .expose(),
+        "secret-office"
+    );
+    for profile in &restored.profiles[1..] {
+        assert_eq!(profile.vpn_profile, Some(id));
+        assert_eq!(profile.connection.vpn_gateway(), Some(&shared.gateway));
+    }
+    assert!(Snapshot::capture(&restored, &pb, &vb, true, false).unwrap() == remote);
+
+    let mut without_backup = config.clone();
+    without_backup.vpn_gateways.pop();
+    let change = Snapshot::capture(&without_backup, &pa, &va, true, false).unwrap();
+    assert!(!change.same_for_restore(&remote, false, false));
+    let remaining = change.restore(&restored, &pb, &vb, true, false).unwrap();
+    assert_eq!(remaining.vpn_gateways.len(), 1);
+    assert_eq!(vb.0.borrow().len(), 1);
+    assert_eq!(remaining.vpn_gateways[0].gateway, shared.gateway);
+}
+
+#[test]
+fn shared_vpn_sync_rejects_unresolved_routes_and_device_local_references() {
+    let (_dir, paths) = machine();
+    let vault = TestVault::default();
+    let mut config = AppConfig::default();
+    let gateway = shared_gateway("office", "vpn.example:51820", &vault);
+    let id = gateway.id;
+    let mut route = ssh();
+    route.vpn_profile = Some(id);
+    config.vpn_gateways.push(gateway);
+    config.profiles.push(route);
+    assert!(Snapshot::capture(&config, &paths, &vault, true, false).is_err());
+    config.resolve_vpn_profiles().unwrap();
+    let mut portable = capture(&config, &paths);
+    let mut broken = portable.clone();
+    broken.data.vpn_gateways.clear();
+    assert!(broken.validate_for(&AppConfig::default()).is_err());
+    portable.data.vpn_gateways.get_mut(&id).unwrap().value["gateway"]["credential"] =
+        serde_json::to_value(config.vpn_gateways[0].gateway.credential()).unwrap();
+    assert!(portable.validate_for(&AppConfig::default()).is_err());
+}
+
+#[test]
+fn shared_vpn_sync_revalidates_credentials_for_direct_and_ssh_routes() {
+    use crate::config::{CredentialRef, Secret, SqlConfig};
+    let (_a, pa) = machine();
+    let (_b, pb) = machine();
+    let vault = TestVault::default();
+    let mut config = AppConfig::default();
+    let gateway = shared_gateway("office", "vpn.example:51820", &vault);
+    let mut route = ssh();
+    route.vpn_profile = Some(gateway.id);
+    config.vpn_gateways.push(gateway);
+    let db = Profile::mysql(
+        "db",
+        SqlConfig {
+            host: "db.example".into(),
+            ssh_profile: Some(route.id),
+            ..SqlConfig::mysql()
+        },
+    );
+    for mut profile in [route, db] {
+        let reference = CredentialRef::new();
+        vault.set(reference, &Secret::new("login".into())).unwrap();
+        profile.connection.set_credential(Some(reference));
+        config.profiles.push(profile);
+    }
+    config.resolve_vpn_profiles().unwrap();
+    let original = Snapshot::capture(&config, &pa, &vault, true, false).unwrap();
+    assert_eq!(original.data.credentials.as_ref().unwrap().len(), 3);
+    let mut renamed = config.clone();
+    renamed.vpn_gateways[0].name = "Renamed".into();
+    let rename = capture(&renamed, &pb);
+    let saved = rename.restore(&config, &pa, &vault, false, false).unwrap();
+    assert!(
+        saved
+            .credential_references()
+            .eq(config.credential_references())
+    );
+    let mut changed = config.clone();
+    changed.vpn_gateways[0].gateway =
+        shared_gateway("replacement", "other.example:51820", &vault).gateway;
+    changed.vpn_gateways[0].gateway.set_credential(None);
+    changed.resolve_vpn_profiles().unwrap();
+    let target = capture(&changed, &pb);
+    let merged = Snapshot::merge(Some(&original), &original, &target, None).unwrap();
+    assert!(merged.data.credentials.as_ref().unwrap().is_empty());
+    let restored = merged.restore(&saved, &pb, &vault, false, false).unwrap();
+    assert_eq!(restored.credential_references().count(), 0);
+    let rebased = rebase_local_edits(&config, &changed, config.clone()).unwrap();
+    assert_eq!(rebased.vpn_gateways, changed.vpn_gateways);
+    assert_eq!(rebased.credential_references().count(), 0);
+}
+
 #[test]
 fn rdp_gateway_and_desktop_restore_as_separate_secrets() {
     use crate::config::{CredentialRef, RdpConfig, RdpGatewayAccount, Secret};

@@ -22,6 +22,21 @@ impl PastePreview {
         let input = self.input.read(cx);
         !input.is_composing() && input.validation_message().is_none() && !input.value().is_empty()
     }
+
+    fn trim_at(&self, cx: &gpui::App) -> Option<usize> {
+        if !self.can_confirm(cx) {
+            return None;
+        }
+        let text = self.input.read(cx).value();
+        // Preserve spaces on the last command. Indentation on blank lines can go.
+        let start = text.trim_end_matches([' ', '\t', '\n']).len();
+        text[start..].find('\n').map(|offset| start + offset)
+    }
+
+    fn newline_warning(&self, cx: &gpui::App) -> Option<String> {
+        let count = self.input.read(cx).value().matches('\n').count();
+        (count > 0).then(|| rustterm::trf!(key::TERMINAL_PASTE_LINE_BREAKS, count = count))
+    }
 }
 
 impl TerminalView {
@@ -115,7 +130,6 @@ impl TerminalView {
         });
         let target = self.operation_target();
         let can_confirm = preview.can_confirm(cx);
-        let can_trim = can_confirm && preview.input.read(cx).value().ends_with('\n');
         let actions = div()
             .flex()
             .flex_wrap()
@@ -126,16 +140,19 @@ impl TerminalView {
                     "paste-trim-newline",
                     key::TERMINAL_REMOVE_TRAILING_NEWLINES,
                     ui::ButtonStyle::Neutral,
-                    can_trim,
+                    preview.trim_at(cx).is_some(),
                 )
                 .debug_selector(|| "paste-trim-newline".into())
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                    window.prevent_default()
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(preview) = &this.paste_preview
-                        && preview.can_confirm(cx)
+                        && let Some(end) = preview.trim_at(cx)
                     {
                         preview.input.update(cx, |input, cx| {
-                            let text = input.value().trim_end_matches('\n').to_owned();
-                            input.set_value(text, cx);
+                            input.truncate(end, cx);
+                            input.focus(window);
                         });
                     }
                 })),
@@ -158,15 +175,38 @@ impl TerminalView {
                 .tooltip(ui::hint("Ctrl+Enter"))
                 .on_click(cx.listener(|this, _, window, cx| this.finish_paste(true, window, cx))),
             );
-        let content = div().flex().flex_col().gap(px(10.)).flex_shrink_0()
-            .child(div().text_size(px(14.)).child(rustterm::trf!(key::TERMINAL_PASTE_INTO_TARGET, target = target)))
-            .child(div().text_size(px(12.)).text_color(rgb(ui::colors().muted))
-                .child(tr(key::TERMINAL_NEWLINES_MAY_EXECUTE_COMMANDS_IMMEDIATELY_CHECK_THE_TARGET_AND_CONTENT)))
-            .when(preview.filtered, |d| d.child(div().text_size(px(12.))
-                .child(tr(key::TERMINAL_CONTROL_CHARACTERS_WERE_REMOVED))))
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_shrink_0()
+            .child(div().text_size(px(14.)).child(rustterm::trf!(
+                key::TERMINAL_PASTE_INTO_TARGET,
+                target = target
+            )))
+            .when_some(preview.newline_warning(cx), |d, warning| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::colors().muted))
+                        .child(warning),
+                )
+            })
+            .when(preview.filtered, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .child(tr(key::TERMINAL_CONTROL_CHARACTERS_WERE_REMOVED)),
+                )
+            })
             .child(preview.input.clone())
             .when_some(preview.send_error.as_ref(), |d, error| {
-                d.child(div().text_size(px(12.)).text_color(rgb(ui::colors().danger)).child(error.render()))
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::colors().danger))
+                        .child(error.render()),
+                )
             })
             .child(actions);
         let card = div()
@@ -334,6 +374,101 @@ mod tests {
     }
 
     #[gpui::test]
+    fn reviewing_a_script_starts_at_the_first_command(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, cx) = open_preview(app);
+        cx.simulate_keystrokes("escape");
+        let script = format!("{}echo 完成  ", "echo step\n".repeat(80));
+        let input = pane.update_in(cx, |view, window, cx| {
+            view.paste_text(format!("{script}\n \t\n  "), window, cx);
+            view.paste_preview.as_ref().unwrap().input.clone()
+        });
+        cx.run_until_parked();
+        input.update_in(cx, |editor, window, cx| {
+            assert_eq!(
+                editor.selected_text_range(false, window, cx).unwrap().range,
+                0..0
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn trimming_a_script_preserves_the_review_selection(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, cx) = open_preview(app);
+        let input = pane.read_with(cx, |view, _| {
+            view.paste_preview.as_ref().unwrap().input.clone()
+        });
+        cx.simulate_keystrokes("ctrl-home shift-end");
+        input.read_with(cx, |editor, _| {
+            assert_eq!(editor.selected_text(), Some("first"))
+        });
+        let trim = cx.debug_bounds("paste-trim-newline").unwrap();
+        cx.simulate_click(trim.center(), Default::default());
+        input.read_with(cx, |editor, _| {
+            assert_eq!(editor.value(), "first\nsecond");
+            assert_eq!(editor.selected_text(), Some("first"));
+        });
+    }
+
+    #[gpui::test]
+    fn paste_warning_tracks_newlines_during_review(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, cx) = open_preview(app);
+        let warning = |cx: &mut gpui::VisualTestContext| {
+            pane.read_with(cx, |view, cx| {
+                view.paste_preview.as_ref().unwrap().newline_warning(cx)
+            })
+        };
+        assert_eq!(
+            warning(cx),
+            Some(rustterm::trf!(key::TERMINAL_PASTE_LINE_BREAKS, count = 2))
+        );
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("echo ok");
+        assert_eq!(warning(cx), None);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            warning(cx),
+            Some(rustterm::trf!(key::TERMINAL_PASTE_LINE_BREAKS, count = 1))
+        );
+    }
+
+    #[gpui::test]
+    fn trim_removes_only_terminal_blank_lines(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, cx) = open_preview(app);
+        let input = pane.read_with(cx, |view, _| {
+            view.paste_preview.as_ref().unwrap().input.clone()
+        });
+        let script = "first\n\necho 完成  ";
+        input.update_in(cx, |editor, _, cx| {
+            editor.set_value(format!("{script}\n \t\n  "), cx)
+        });
+        cx.run_until_parked();
+        let trim = cx.debug_bounds("paste-trim-newline").unwrap();
+        cx.simulate_click(trim.center(), Default::default());
+        input.read_with(cx, |editor, _| assert_eq!(editor.value(), script));
+    }
+
+    #[gpui::test]
+    fn trimming_a_paste_returns_focus_for_a_fresh_confirmation(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, cx) = open_preview(app);
+        cx.simulate_keystrokes("ctrl-enter");
+        let trim = cx.debug_bounds("paste-trim-newline").unwrap();
+        cx.simulate_click(trim.center(), Default::default());
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        pane.update_in(cx, |view, window, cx| {
+            let edited = view
+                .paste_preview
+                .as_ref()
+                .expect("review the edit before sending");
+            assert_eq!(edited.input.read(cx).value(), "first\nsecond");
+            assert!(edited.input.read(cx).focus_handle().is_focused(window));
+        });
+        confirm(cx);
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
+    }
+
+    #[gpui::test]
     fn paste_release_after_blur_or_edit_does_not_approve_the_preview(
         app: &mut gpui::TestAppContext,
     ) {
@@ -400,7 +535,7 @@ mod tests {
     fn rejected_paste_survives_noop_delete(app: &mut gpui::TestAppContext) {
         let (_dir, _server, pane, cx) = open_preview(app);
         cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("bad\x1b".into())));
-        cx.simulate_keystrokes("ctrl-v delete");
+        cx.simulate_keystrokes("ctrl-end ctrl-v delete");
         confirm(cx);
         pane.update_in(cx, |view, _, _| assert!(view.paste_preview.is_some()));
     }

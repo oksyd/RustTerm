@@ -11,10 +11,19 @@ pub(super) enum TargetChange {
 }
 
 impl TargetChange {
-    pub(super) fn check(opened: &Connection, saved: Option<&Profile>) -> Option<Self> {
+    pub(super) fn check(
+        opened: &Connection,
+        vpn_profile: Option<Uuid>,
+        saved: Option<&Profile>,
+    ) -> Option<Self> {
         match saved {
             None => Some(Self::Deleted),
-            Some(profile) if opened.same_session_target(&profile.connection) => None,
+            Some(profile)
+                if vpn_profile == profile.vpn_profile
+                    && opened.same_session_target(&profile.connection) =>
+            {
+                None
+            }
             Some(_) => Some(Self::Edited),
         }
     }
@@ -31,40 +40,52 @@ impl TargetChange {
 struct PaneProfile {
     opened: Profile,
     saved: bool,
-    gateway: Option<Box<SshConfig>>,
+    gateway: Option<Box<BoundGateway>>,
     previous_target: bool,
 }
 
-fn gateway(profiles: &[Profile], id: Uuid) -> Option<&SshConfig> {
+struct BoundGateway {
+    ssh: SshConfig,
+    vpn_profile: Option<Uuid>,
+}
+
+fn gateway(profiles: &[Profile], id: Uuid) -> Option<(&SshConfig, Option<Uuid>)> {
     profiles
         .iter()
         .find_map(|profile| match &profile.connection {
-            Connection::Ssh(ssh) if profile.id == id => Some(ssh),
+            Connection::Ssh(ssh) if profile.id == id => Some((ssh, profile.vpn_profile)),
             _ => None,
         })
 }
 
-pub(super) fn gateway_matches(profiles: &[Profile], id: Uuid, opened: &SshConfig) -> bool {
-    gateway(profiles, id).is_some_and(|saved| opened.same_auth_identity(saved))
+pub(super) fn gateway_matches(
+    profiles: &[Profile],
+    id: Uuid,
+    opened: &SshConfig,
+    vpn_profile: Option<Uuid>,
+) -> bool {
+    gateway(profiles, id)
+        .is_some_and(|(saved, vpn)| vpn_profile == vpn && opened.same_auth_identity(saved))
 }
 
 impl PaneProfile {
-    fn route_matches(&self, profiles: &[Profile]) -> bool {
+    fn ssh_route_matches(&self, profiles: &[Profile]) -> bool {
         let Some(route) = self.opened.connection.ssh_profile() else {
             return true;
         };
-        self.gateway
-            .as_deref()
-            .is_some_and(|original| gateway_matches(profiles, route, original))
+        self.gateway.as_deref().is_some_and(|original| {
+            gateway_matches(profiles, route, &original.ssh, original.vpn_profile)
+        })
     }
 
     fn change(&self, saved: Option<&Profile>, profiles: &[Profile]) -> Option<TargetChange> {
         if (self.saved || saved.is_some())
-            && let Some(change) = TargetChange::check(&self.opened.connection, saved)
+            && let Some(change) =
+                TargetChange::check(&self.opened.connection, self.opened.vpn_profile, saved)
         {
             return Some(change);
         }
-        (!self.route_matches(profiles)).then_some(TargetChange::Edited)
+        (!self.ssh_route_matches(profiles)).then_some(TargetChange::Edited)
     }
 }
 
@@ -158,8 +179,12 @@ impl PaneProfiles {
         let route = current
             .connection
             .ssh_profile()
-            .and_then(|id| gateway(profiles, id));
-        let before = route_description(&pane.opened.connection, pane.gateway.as_deref());
+            .and_then(|id| gateway(profiles, id))
+            .map(|(ssh, _)| ssh);
+        let before = route_description(
+            &pane.opened.connection,
+            pane.gateway.as_ref().map(|hop| &hop.ssh),
+        );
         let after = route_description(&current.connection, route);
         if before == after {
             return Some(format!(
@@ -182,8 +207,16 @@ impl PaneProfiles {
         let entry = self.0.get(&id)?;
         match &entry.opened.connection {
             Connection::Ssh(ssh) => Some((entry.opened.id, ssh)),
-            target => Some((target.ssh_profile()?, entry.gateway.as_deref()?)),
+            target => Some((target.ssh_profile()?, &entry.gateway.as_ref()?.ssh)),
         }
+    }
+
+    pub(super) fn vpn_route(&self, id: usize) -> Option<Uuid> {
+        let entry = self.0.get(&id).filter(|entry| !entry.previous_target)?;
+        entry
+            .opened
+            .vpn_profile
+            .or_else(|| entry.gateway.as_ref()?.vpn_profile)
     }
 
     pub(super) fn current(&self, id: &usize) -> Option<&Profile> {
@@ -224,8 +257,12 @@ impl PaneProfiles {
                 .connection
                 .ssh_profile()
                 .and_then(|id| gateway(saved, id))
-                .cloned()
-                .map(Box::new),
+                .map(|(ssh, vpn_profile)| {
+                    Box::new(BoundGateway {
+                        ssh: ssh.clone(),
+                        vpn_profile,
+                    })
+                }),
             opened: profile,
             previous_target: false,
         };
@@ -253,9 +290,15 @@ impl PaneProfiles {
     }
 
     pub(super) fn route_matches(&self, id: usize, profiles: &[Profile]) -> bool {
-        self.0
-            .get(&id)
-            .is_some_and(|entry| entry.route_matches(profiles))
+        self.0.get(&id).is_some_and(|entry| {
+            if entry.opened.connection.vpn_gateway().is_some() {
+                return profiles
+                    .iter()
+                    .find(|item| item.id == entry.opened.id)
+                    .is_some_and(|saved| saved.vpn_profile == entry.opened.vpn_profile);
+            }
+            entry.ssh_route_matches(profiles)
+        })
     }
 
     pub(super) fn change(&self, id: usize, profiles: &[Profile]) -> Option<TargetChange> {

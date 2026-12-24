@@ -7,7 +7,11 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::timeout,
+};
 use tokio_util::{bytes::Bytes, sync::CancellationToken};
 
 const EVENT_CAPACITY: usize = 16;
@@ -50,6 +54,7 @@ enum Event {
 struct Write {
     payloads: Vec<Vec<u8>>,
     cancel: Option<CancellationToken>,
+    receipt: Option<oneshot::Sender<Result<()>>>,
 }
 
 struct Connection {
@@ -209,6 +214,7 @@ impl Sidebands {
         protocol: TransportProtocol,
         payloads: Vec<Vec<u8>>,
         cancel: Option<CancellationToken>,
+        receipt: Option<oneshot::Sender<Result<()>>>,
     ) -> Result<()> {
         if payloads
             .iter()
@@ -222,10 +228,17 @@ impl Sidebands {
             .get(&protocol)
             .and_then(|connection| connection.sender.as_ref())
             .ok_or(RdpError::Connection)?;
-        timeout(self.deadline, sender.send(Write { payloads, cancel }))
-            .await
-            .map_err(|_| RdpError::Timeout)?
-            .map_err(|_| RdpError::Connection)
+        timeout(
+            self.deadline,
+            sender.send(Write {
+                payloads,
+                cancel,
+                receipt,
+            }),
+        )
+        .await
+        .map_err(|_| RdpError::Timeout)?
+        .map_err(|_| RdpError::Connection)
     }
 
     pub fn connected(&self) -> usize {
@@ -268,6 +281,9 @@ async fn run(
                     // Do not cancel between fragments of the same dynamic-channel PDU.
                     timeout(deadline, writer.send_batch(&command.payloads))
                         .await.map_err(|_| RdpError::Timeout)??;
+                    if let Some(receipt) = command.receipt {
+                        let _ = receipt.send(Ok(()));
+                    }
                 }
             }
         }

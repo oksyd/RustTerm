@@ -738,7 +738,7 @@ impl Terminal {
         self.version = self.version.wrapping_add(1);
         self.content_version = self.content_version.wrapping_add(1);
     }
-    fn is_alternate(&self) -> bool {
+    pub(crate) fn is_alternate(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
     fn apply_history_limit(&mut self, limit: usize) {

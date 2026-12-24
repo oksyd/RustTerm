@@ -21,6 +21,7 @@ const DEFAULT_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct ShellState {
     pub(super) current_directory: Option<String>,
     pub(super) can_insert_command: bool,
+    pub(super) alternate_screen: bool,
 }
 
 fn input_loss_notice() -> &'static str {
@@ -223,6 +224,7 @@ impl Shared {
             shell_state: Mutex::new(ShellState {
                 current_directory: terminal.current_directory().map(str::to_owned),
                 can_insert_command: terminal.can_insert_command(),
+                alternate_screen: terminal.is_alternate(),
             }),
             revision: watch::Sender::new(1),
             output_revision: AtomicU64::new(0),

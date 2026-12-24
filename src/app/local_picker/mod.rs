@@ -164,7 +164,7 @@ enum Control {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListingState {
-    Ready,
+    Idle,
     Browsing,
     ResolvingInput,
 }
@@ -195,6 +195,7 @@ struct Picker {
     cursor: Option<usize>,
     sort: FileSort,
     listing_state: ListingState,
+    needs_refresh: bool,
     generation: u64,
     error: Option<String>,
     menu: Option<usize>,
@@ -278,7 +279,8 @@ impl Picker {
             scroll: UniformListScrollHandle::new(),
             cursor: None,
             sort: FileSort::default(),
-            listing_state: ListingState::Ready,
+            listing_state: ListingState::Idle,
+            needs_refresh: false,
             generation: 0,
             error: None,
             menu: None,
@@ -305,7 +307,6 @@ impl Picker {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.clear_search(cx);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.listing_state = if submitted.is_some() {
@@ -321,7 +322,7 @@ impl Picker {
         let sort = self.sort;
         let task = cx.background_executor().spawn(async move {
             let mut dir = read.await?;
-            let mut cursor = (0..dir.len()).find(|&i| dir.is_selected(i));
+            let mut cursor = dir.initial_cursor(previous.as_deref());
             if sort != FileSort::default() {
                 cursor = dir.sort(sort, cursor);
             }
@@ -336,7 +337,7 @@ impl Picker {
                 if this.generation != generation {
                     return;
                 }
-                this.listing_state = ListingState::Ready;
+                this.listing_state = ListingState::Idle;
                 if submitted
                     .as_deref()
                     .is_some_and(|s| s != this.path_input.read(cx).value())
@@ -369,6 +370,7 @@ impl Picker {
                             }
                         }
                         this.directory = Some(Arc::new(dir));
+                        this.needs_refresh = false;
                         this.update_matches(cx);
                         if this.editing && submitted.is_some() {
                             this.focus_control(Control::List, window, cx);
@@ -394,15 +396,22 @@ impl Picker {
     }
 
     fn refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.listing_state == ListingState::Ready
+        if self.listing_state == ListingState::Idle
             && let Some(dir) = &self.directory
         {
+            // Keep the snapshot for restoring checks on retry. Once a refresh
+            // starts, its paths are not actionable until a listing succeeds.
+            self.needs_refresh = true;
             self.navigate(dir.path.clone(), window, cx);
         }
     }
 
+    fn listing_ready(&self) -> bool {
+        self.listing_state == ListingState::Idle && !self.needs_refresh
+    }
+
     fn sort_files(&mut self, column: Column, window: &mut Window, cx: &mut Context<Self>) {
-        if self.listing_state != ListingState::Ready {
+        if !self.listing_ready() {
             return;
         }
         let Some(dir) = self.directory.as_mut().map(Arc::make_mut) else {
@@ -463,7 +472,7 @@ impl Picker {
     fn stop_editing_path(&mut self) {
         if self.listing_state == ListingState::ResolvingInput {
             self.generation = self.generation.wrapping_add(1);
-            self.listing_state = ListingState::Ready;
+            self.listing_state = ListingState::Idle;
         }
         self.editing = false;
     }
@@ -486,8 +495,8 @@ impl Picker {
         }
     }
 
-    fn open_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_control(Control::Places, window, cx);
+    fn open_places(&mut self, cx: &mut Context<Self>) {
+        // The picker captures menu keys. Keep the active edit intact until a place is chosen.
         if self.menu.take().is_none() {
             self.menu = Some(0);
             self.places_scroll.scroll_to_top_of_item(0);
@@ -519,7 +528,7 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.listing_state != ListingState::Ready {
+        if !self.listing_ready() {
             return;
         }
         let Some(dir) = self.directory.as_mut().map(Arc::make_mut) else {
@@ -565,8 +574,11 @@ impl Picker {
     // Source pickers have no local destination. Defer collecting their potentially
     // large selections until confirmation.
     fn local_target(&self, cx: &App) -> Result<Option<PathBuf>, &'static str> {
-        if self.listing_state != ListingState::Ready {
+        if self.listing_state != ListingState::Idle {
             return Err(key::TERMINAL_LOADING_FILES);
+        }
+        if self.needs_refresh {
+            return Err(key::TERMINAL_COULD_NOT_READ_THIS_DIRECTORY_CHANGE_THE_PATH_AND_TRY);
         }
         let Some(dir) = self.directory.as_ref().filter(|_| !self.editing) else {
             return Err(key::PICKER_CONFIRM_PATH_FIRST);
@@ -701,19 +713,20 @@ impl Picker {
             !k.modifiers.alt && !k.modifiers.shift && (k.modifiers.control || k.modifiers.platform);
         let searching = ui::speed_search::active(&self.query, window, cx);
         match k.key.as_str() {
-            "enter" | "return" if simple && event.is_held => {}
-            "l" if command => self.edit_path(window, cx),
-            "escape" if simple && searching => self.clear_search(cx),
-            "escape" if simple => {
-                if self.menu.take().is_none() {
-                    if self.editing {
-                        self.error = None;
-                        self.focus_control(Control::List, window, cx);
-                    } else {
-                        cx.emit(PromptResponse(0));
-                    }
-                }
+            "enter" | "return" | "escape" if simple && event.is_held => {}
+            "space"
+                if simple
+                    && event.is_held
+                    && (self.menu.is_some() || (!self.editing && name.is_none() && !searching)) => {
             }
+            "l" if command => self.edit_path(window, cx),
+            "escape" if simple && self.menu.is_some() => self.menu = None,
+            "escape" if simple && searching => self.clear_search(cx),
+            "escape" if simple && self.editing => {
+                self.error = None;
+                self.focus_control(Control::List, window, cx);
+            }
+            "escape" if simple => cx.emit(PromptResponse(0)),
             _ if self.menu.is_some() => {
                 let index = self.menu.unwrap_or_default();
                 if let Some(next) =
@@ -734,11 +747,12 @@ impl Picker {
             "enter" | "return" if simple && self.editing => self.submit_path(window, cx),
             "enter" | "return" if simple && name.is_some() => self.accept(cx),
             _ if self.editing || name.is_some() => return,
-            "up" | "down" if simple && searching => {
-                self.reveal_match(ui::speed_search::next_match(
+            key if simple && searching && ui::speed_search::navigation_key(key) => {
+                self.reveal_match(ui::speed_search::destination(
+                    key,
                     &self.matches,
-                    self.cursor.unwrap_or(usize::MAX),
-                    k.key == "up",
+                    self.cursor,
+                    ui::page_rows(&self.scroll, ROW_HEIGHT),
                 ));
             }
             "enter" | "return" if simple && searching => {
@@ -750,6 +764,14 @@ impl Picker {
                 }
             }
             _ if searching => return,
+            "up" if self.control == Control::List && k.modifiers == gpui::Modifiers::alt() => {
+                if !event.is_held
+                    && self.listing_state == ListingState::Idle
+                    && let Some(parent) = self.directory.as_ref().and_then(|dir| dir.path.parent())
+                {
+                    self.navigate(parent.to_owned(), window, cx);
+                }
+            }
             "v" if command => {
                 self.edit_path(window, cx);
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -758,7 +780,7 @@ impl Picker {
                 }
             }
             "enter" | "return" | "space" if simple => match self.control {
-                Control::Places => self.open_places(window, cx),
+                Control::Places => self.open_places(cx),
                 Control::Cancel => cx.emit(PromptResponse(0)),
                 Control::Accept => self.accept(cx),
                 Control::List => {
@@ -785,14 +807,13 @@ impl Picker {
         let modifiers = key.modifiers;
         let extend = modifiers.shift && self.purpose.selects_sources();
         let additive = modifiers.control || modifiers.platform;
-        if self.listing_state != ListingState::Ready || modifiers.alt || (additive && !extend) {
+        if !self.listing_ready() || modifiers.alt || (additive && !extend) {
             return false;
         }
         let Some(dir) = self.directory.as_mut().map(Arc::make_mut) else {
             return false;
         };
-        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
-        let page = (f32::from(height) / ROW_HEIGHT) as usize;
+        let page = ui::page_rows(&self.scroll, ROW_HEIGHT);
         let Some(index) = ui::list_destination(&key.key, self.cursor, dir.len(), page) else {
             return false;
         };

@@ -35,16 +35,11 @@ impl RdpView {
 
     pub(in crate::app) fn can_retry_now(&self) -> bool {
         !self.is_running()
-            && !matches!(
-                self.retry,
-                Some(
-                    DesktopRetry::Progress(RetryProgress::Connecting { .. })
-                        | DesktopRetry::Paused {
-                            can_retry: false,
-                            ..
-                        }
-                )
-            )
+            && match &self.retry {
+                Some(DesktopRetry::Progress(phase)) => !phase.in_flight(),
+                Some(DesktopRetry::Paused { can_retry, .. }) => *can_retry,
+                None => true,
+            }
     }
 
     fn can_cancel_handshake(&self) -> bool {
@@ -103,7 +98,7 @@ impl RdpView {
             .tab_index(0)
             .on_click(cx.listener(|this, _, window, cx| {
                 if this.can_act_on_delayed_frame(window) {
-                    this.request_disconnect_or_reconnect(window, cx);
+                    this.request_disconnect(window, cx);
                 }
             })),
         )
@@ -136,11 +131,7 @@ impl RdpView {
                         i18n_key::SETTINGS_SHORTCUT_RECONNECT,
                     )))
                     .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.can_retry_now() {
-                            cx.emit(PaneEvent::Reconnect(this.index));
-                        }
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.request_reconnect(cx))),
             );
         }
         if self
@@ -297,7 +288,7 @@ impl RdpView {
                     .tab_index(0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.can_cancel_handshake() {
-                            this.disconnect_or_reconnect(cx);
+                            this.disconnect_if_running(cx);
                         }
                     })),
                 )

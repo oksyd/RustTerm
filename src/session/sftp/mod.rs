@@ -186,6 +186,10 @@ impl SftpTransfer {
     pub fn cancel(&self) {
         self.0.cancel.cancel();
     }
+    /// An interrupted tree can reuse partial files or skip completed children.
+    pub fn has_resume_data(&self) -> bool {
+        self.1.as_ref().is_some_and(|plan| plan.has_resume_data())
+    }
     pub fn has_replacements(&self) -> bool {
         self.1.as_ref().is_some_and(|plan| plan.has_replacements())
     }
@@ -2291,11 +2295,13 @@ mod tests {
                 true,
                 SftpConflictPolicy::Rename,
             );
+            assert!(!plan.has_resume_data());
             assert!(
                 plan.run(&raw, &client.0, &running_transfer())
                     .await
                     .is_err()
             );
+            assert!(plan.has_resume_data());
             assert!(
                 !remote
                     .files
@@ -2324,6 +2330,7 @@ mod tests {
                     .await
                     .is_err()
             );
+            assert!(download.has_resume_data());
             assert!(!destination.join("nested/data.bin").exists());
             // A different source must not be appended to a retained local partial.
             remote

@@ -3,9 +3,10 @@ mod availability;
 mod render;
 mod tabs;
 
+use super::connection_kind::ConnectionKind;
 use super::sidebar::LibraryItem;
 use super::{Modal, Workspace};
-use crate::app::forms::{Fields, ProfileKind, SettingsSection};
+use crate::app::forms::{Fields, SettingsSection};
 use crate::app::layout::Axis;
 use crate::app::pane::{Pane, PaneCommand, PaneEvent, SessionTool};
 use crate::app::ui;
@@ -53,7 +54,7 @@ pub(super) const APPLICATION_MENUS: [(Menu, &str); 5] = [
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuAction {
-    FilterType(Option<super::connection_kind::ConnectionKind>),
+    FilterType(Option<ConnectionKind>),
     ActivateTab(usize),
     ShowTransfers(super::transfers::TransferTarget),
     ReviewRdpFiles,
@@ -64,17 +65,7 @@ pub(super) enum MenuAction {
     Session(PaneCommand),
     ReopenClosedTab(usize),
     OpenChild(ChildMenu),
-    NewLocal,
-    NewSsh,
-    NewTelnet,
-    NewRedis,
-    NewPve,
-    NewElasticsearch,
-    NewMysql,
-    NewClickHouse,
-    NewPostgres,
-    NewSqlite,
-    NewRdp,
+    NewProfile(ConnectionKind),
     ImportRdp,
     ExportRdp,
     NewGroup,
@@ -97,12 +88,15 @@ pub(super) enum MenuAction {
     LineTimestamps,
     Highlight,
     Disconnect,
+    DisconnectDesktop(gpui::EntityId),
+    ReconnectDesktop(gpui::EntityId),
     Trust,
     Help,
     EditProfile,
     OpenProfile,
     OpenProfileRight,
     OpenProfileBelow,
+    ReviewTunnelUsers,
     DeleteProfile,
     NewTabSession,
     SessionAlias,
@@ -221,6 +215,8 @@ impl Menu {
         use MenuAction::*;
         match self {
             Self::ConnectionType
+            | Self::Create
+            | Self::Child(ChildMenu::NewConnection)
             | Self::Tabs(_)
             | Self::Transfers(_)
             | Self::Notices(_)
@@ -307,36 +303,6 @@ impl Menu {
                     &[
                         MenuItem::new(i18n_key::UPDATES_TITLE, "", Updates),
                         MenuItem::new(i18n_key::WORKSPACE_ABOUT_RUSTTERM, "", Help),
-                    ]
-                }
-            }
-            Self::Child(ChildMenu::NewConnection) => {
-                let items = Self::Create.items();
-                &items[..items.len() - 1]
-            }
-            Self::Create => {
-                const {
-                    &[
-                        MenuItem::new(i18n_key::WORKSPACE_ADD_SSH_PROFILE, "", NewSsh),
-                        MenuItem::new(i18n_key::CONNECTIONS_ADD_TELNET_CONNECTION, "", NewTelnet),
-                        MenuItem::new(i18n_key::REDIS_ADD_REDIS_CONNECTION, "", NewRedis),
-                        MenuItem::new(i18n_key::PVE_ADD_CONNECTION, "", NewPve),
-                        MenuItem::new(i18n_key::ES_ADD_CONNECTION, "", NewElasticsearch),
-                        MenuItem::new(i18n_key::DATABASE_ADD_MYSQL_CONNECTION, "", NewMysql),
-                        MenuItem::new(
-                            i18n_key::DATABASE_ADD_CLICKHOUSE_CONNECTION,
-                            "",
-                            NewClickHouse,
-                        ),
-                        MenuItem::new(
-                            i18n_key::DATABASE_ADD_POSTGRESQL_CONNECTION,
-                            "",
-                            NewPostgres,
-                        ),
-                        MenuItem::new(i18n_key::DATABASE_ADD_SQLITE_DATABASE, "", NewSqlite),
-                        MenuItem::new(i18n_key::RDP_ADD_RDP_CONNECTION, "", NewRdp),
-                        MenuItem::new(i18n_key::WORKSPACE_ADD_LOCAL_PROFILE, "", NewLocal),
-                        MenuItem::new(i18n_key::WORKSPACE_NEW_GROUP, "", NewGroup),
                     ]
                 }
             }
@@ -427,13 +393,19 @@ impl Workspace {
             *counts.entry(name).or_insert(0usize) += 1;
         }
         let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
+        let routes = crate::app::route_labels::RouteLabels::new(&self.config);
         tabs.iter()
             .zip(&names)
             .map(|(tab, name)| {
                 let duplicate = counts.get(name).is_some_and(|count| *count > 1);
                 MenuItem {
                     label: name.clone().into(),
-                    details: self.tab_details(tab.focused, duplicate.then(|| &*groups), cx),
+                    details: self.tab_details(
+                        tab.focused,
+                        duplicate.then(|| &*groups),
+                        &routes,
+                        cx,
+                    ),
                     shortcut: "",
                     action: MenuAction::ActivateTab(tab.id),
                 }
@@ -443,6 +415,29 @@ impl Workspace {
 
     fn menu_items(&self, menu: Menu, cx: &App) -> Vec<MenuItem> {
         match menu {
+            Menu::Session => {
+                let mut items = menu.items().to_vec();
+                if let Some(Pane::Rdp(view)) = self.panes.get(&self.primary.focused())
+                    && let Some(item) = items
+                        .iter_mut()
+                        .find(|item| item.action == MenuAction::Disconnect)
+                {
+                    *item = if view.read(cx).is_running() {
+                        MenuItem::new(
+                            i18n_key::COMMON_DISCONNECT,
+                            "",
+                            MenuAction::DisconnectDesktop(view.entity_id()),
+                        )
+                    } else {
+                        MenuItem::new(
+                            i18n_key::COMMON_RECONNECT,
+                            "",
+                            MenuAction::ReconnectDesktop(view.entity_id()),
+                        )
+                    };
+                }
+                items
+            }
             Menu::File | Menu::Tab(_) => {
                 let mut items = menu.items().to_vec();
                 if let Some((id, _)) = self.last_closed_tab() {
@@ -458,7 +453,7 @@ impl Workspace {
                             MenuAction::ReopenClosedTab(id),
                         ),
                     );
-                    if self.recent_tabs().len() > 1 {
+                    if self.recent_tabs(false).len() > 1 {
                         let tab = if let Menu::Tab(context) = menu {
                             Some(context)
                         } else {
@@ -477,27 +472,29 @@ impl Workspace {
                 items
             }
             Menu::Child(ChildMenu::RecentlyClosed(_)) => self
-                .recent_tabs()
-                .map(|(id, label)| MenuItem {
+                .recent_tabs(false)
+                .map(|(id, label, details)| MenuItem {
                     label: label.into(),
-                    details: Vec::new(),
+                    details: details.to_vec(),
                     shortcut: "",
                     action: MenuAction::ReopenClosedTab(id),
                 })
                 .collect(),
-            Menu::ConnectionType => std::iter::once(MenuItem::new(
-                i18n_key::WORKSPACE_ALL_TYPES,
-                "",
-                MenuAction::FilterType(None),
-            ))
-            .chain(
-                super::connection_kind::ConnectionKind::ALL
-                    .into_iter()
-                    .map(|kind| {
-                        MenuItem::new(kind.label(), "", MenuAction::FilterType(Some(kind)))
-                    }),
-            )
-            .collect(),
+            Menu::Create | Menu::Child(ChildMenu::NewConnection) => ConnectionKind::ALL
+                .into_iter()
+                .map(|kind| MenuItem::new(kind.label(), "", MenuAction::NewProfile(kind)))
+                .collect(),
+            Menu::ConnectionType => {
+                std::iter::once(MenuItem::new(
+                    i18n_key::WORKSPACE_ALL_TYPES,
+                    "",
+                    MenuAction::FilterType(None),
+                ))
+                .chain(ConnectionKind::ALL.into_iter().map(|kind| {
+                    MenuItem::new(kind.label(), "", MenuAction::FilterType(Some(kind)))
+                }))
+                .collect()
+            }
             Menu::Notices(host) => self
                 .notice_entries(host)
                 .map(|(id, pane, caption)| MenuItem {
@@ -524,20 +521,28 @@ impl Workspace {
                 }))
                 .collect(),
             Menu::Tabs(host) => self.tab_menu_entries(host, cx),
-            Menu::Profile(_)
-                if menu
-                    .profile(&self.config.profiles)
-                    .is_some_and(|p| matches!(p.connection, Connection::Rdp(_))) =>
-            {
+            Menu::Profile(id) => {
                 let mut items = menu.items().to_vec();
-                let delete = items
+                let Some(delete) = items
                     .iter()
                     .position(|i| i.action == MenuAction::DeleteProfile)
-                    .unwrap_or(items.len());
-                items.insert(
-                    delete,
-                    MenuItem::new(i18n_key::RDP_FILE_EXPORT, "", MenuAction::ExportRdp),
-                );
+                else {
+                    return items;
+                };
+                match menu.profile(&self.config.profiles).map(|p| &p.connection) {
+                    Some(Connection::Rdp(_)) => items.insert(
+                        delete,
+                        MenuItem::new(i18n_key::RDP_FILE_EXPORT, "", MenuAction::ExportRdp),
+                    ),
+                    Some(Connection::Ssh(_)) if self.config.uses_ssh_profile(id) => {
+                        items[delete] = MenuItem::new(
+                            i18n_key::WORKSPACE_TUNNEL_USERS,
+                            "",
+                            MenuAction::ReviewTunnelUsers,
+                        );
+                    }
+                    _ => {}
+                }
                 items
             }
             _ => menu.items().to_vec(),
@@ -752,7 +757,8 @@ impl Workspace {
         cx: &App,
     ) -> bool {
         let minimum = match menu {
-            Menu::Transfers(_) => 1,
+            Menu::Session if self.ui_for(window).menu.tracked.is_some() => 1,
+            Menu::Tabs(_) | Menu::Transfers(_) => 1,
             Menu::Notices(_) | Menu::Child(ChildMenu::RecentlyClosed(_)) => 2,
             _ => return true,
         };
@@ -940,7 +946,12 @@ impl Workspace {
         use MenuAction::*;
         if matches!(
             action,
-            Copy | Paste | Search | Disconnect | Session(PaneCommand::Close | PaneCommand::Zoom)
+            Copy | Paste
+                | Search
+                | Disconnect
+                | DisconnectDesktop(_)
+                | ReconnectDesktop(_)
+                | Session(PaneCommand::Close | PaneCommand::Zoom)
         ) {
             self.restore_focus(window, cx);
         }
@@ -963,12 +974,12 @@ impl Workspace {
             Palette => self.toggle_palette(super::palette::PaletteScope::Commands, window, cx),
             QuickOpen => self.toggle_palette(super::palette::PaletteScope::Connections, window, cx),
             Forwards => self.open_all_ports(window, cx),
-            EditProfile | OpenProfile | OpenProfileRight | OpenProfileBelow | DeleteProfile => {
+            EditProfile | OpenProfile | OpenProfileRight | OpenProfileBelow | ReviewTunnelUsers
+            | DeleteProfile => {
                 let Some(profile) = profile else { return };
                 match action {
                     EditProfile => {
-                        let kind = super::connection_kind::ConnectionKind::of(&profile.connection)
-                            .profile_kind();
+                        let kind = ConnectionKind::of(&profile.connection).profile_kind();
                         self.edit_profile(Some(profile), kind, window, cx);
                     }
                     OpenProfile => self.open_or_focus_profile(profile, window, cx),
@@ -978,29 +989,20 @@ impl Workspace {
                     OpenProfileBelow => {
                         self.connect_profile(profile, Some(Axis::Vertical), window, cx)
                     }
+                    ReviewTunnelUsers => self.review_tunnel_users(profile.id, window, cx),
                     DeleteProfile => self.delete_profile(profile.id, window, cx),
                     _ => return,
                 }
             }
             Session(command) => self.pane_event(&command.event(focused), window, cx),
             ReopenClosedTab(id) => self.reopen_closed_tab(id, window, cx),
-            NewLocal => self.edit_profile(None, ProfileKind::Local, window, cx),
-            NewSsh => self.edit_profile(None, ProfileKind::Ssh, window, cx),
-            NewTelnet => self.edit_profile(None, ProfileKind::Telnet, window, cx),
-            NewPve => self.edit_profile(None, ProfileKind::Pve, window, cx),
-            NewElasticsearch => self.edit_profile(None, ProfileKind::Elasticsearch, window, cx),
-            NewRedis => self.edit_profile(None, ProfileKind::Redis, window, cx),
-            NewMysql => self.edit_profile(None, ProfileKind::Mysql, window, cx),
-            NewClickHouse => self.edit_profile(None, ProfileKind::ClickHouse, window, cx),
-            NewPostgres => self.edit_profile(None, ProfileKind::Postgres, window, cx),
-            NewSqlite => self.edit_profile(None, ProfileKind::Sqlite, window, cx),
+            NewProfile(kind) => self.edit_profile(None, kind.profile_kind(), window, cx),
             ImportRdp => self.pick_rdp_file(None, window, cx),
             ExportRdp => {
                 if let Some(profile) = profile {
                     self.pick_rdp_file(Some(profile), window, cx)
                 }
             }
-            NewRdp => self.edit_profile(None, ProfileKind::Rdp, window, cx),
             NewGroup => self.edit_group(None, None, window, cx),
             NewSubgroup => self.edit_group(None, group, window, cx),
             EditGroup => self.edit_group(group, None, window, cx),
@@ -1031,6 +1033,17 @@ impl Workspace {
             Search => {
                 if let Some(pane) = self.panes.get(&focused) {
                     pane.open_search(window, cx);
+                }
+            }
+            DisconnectDesktop(_) | ReconnectDesktop(_) => {
+                if let Some(Pane::Rdp(view)) = self.panes.get(&focused) {
+                    view.update(cx, |view, cx| {
+                        if matches!(action, DisconnectDesktop(_)) {
+                            view.request_disconnect(window, cx);
+                        } else {
+                            view.request_reconnect(cx);
+                        }
+                    });
                 }
             }
             Copy | Paste | Disconnect => match self.panes.get(&focused) {
@@ -1068,12 +1081,7 @@ impl Workspace {
                     Paste => p.paste_sql(window, cx),
                     _ => p.disconnect_or_reconnect(window, cx),
                 }),
-                Some(Pane::Rdp(pane)) => {
-                    if matches!(action, Disconnect) {
-                        pane.update(cx, |p, cx| p.request_disconnect_or_reconnect(window, cx));
-                    }
-                }
-                None => {}
+                Some(Pane::Rdp(_)) | None => {}
             },
             Filter => {
                 if !self.sidebar_visible {
@@ -1112,6 +1120,98 @@ impl Workspace {
 mod tests {
     use super::*;
     use rustterm::config::LocalConfig;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn session_menu_binds_rdp_to_the_original_desktop_and_intent(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let profile = Profile::rdp(
+            "Desktop",
+            rustterm::config::RdpConfig {
+                host: "127.0.0.1".into(),
+                username: "test".into(),
+                ..Default::default()
+            },
+        );
+        owner.update_in(cx, |ws, window, cx| {
+            let first = ws.open_test_desktop(&profile, None, window, cx);
+            let _frames = first.update(cx, |v, _| v.simulate_desktop());
+            let disconnect = MenuAction::DisconnectDesktop(first.entity_id());
+            let reconnect = MenuAction::ReconnectDesktop(first.entity_id());
+            let offers = |ws: &Workspace, action, cx: &App| {
+                ws.menu_items(Menu::Session, cx)
+                    .iter()
+                    .any(|item| item.action == action)
+            };
+            assert!(offers(ws, disconnect, cx));
+            assert!(!ws.action_enabled(reconnect, window, cx));
+            ws.menu_action(disconnect, window, cx);
+            assert!(offers(ws, reconnect, cx));
+            assert!(!ws.action_enabled(disconnect, window, cx));
+            let second = ws.open_test_desktop(&profile, Some(ws.primary.focused()), window, cx);
+            let _other_frames = second.update(cx, |v, _| v.simulate_desktop());
+            ws.menu_action(disconnect, window, cx);
+            assert!(second.read(cx).is_running());
+            assert!(offers(
+                ws,
+                MenuAction::DisconnectDesktop(second.entity_id()),
+                cx
+            ));
+            second.update(cx, |v, cx| v.disconnect_if_running(cx));
+            assert!(!ws.action_enabled(reconnect, window, cx));
+            assert!(ws.action_enabled(
+                MenuAction::ReconnectDesktop(second.entity_id()),
+                window,
+                cx
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn recently_closed_menu_distinguishes_duplicate_names_without_expanding_unique_rows(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::{Group, SshConfig};
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            let mut panes = Vec::new();
+            for (name, project) in [("Build", "East"), ("Build", "West"), ("Logs", "East")] {
+                let mut profile = Profile::ssh(
+                    name,
+                    SshConfig {
+                        host: format!("{}.example", project.to_lowercase()),
+                        ..Default::default()
+                    },
+                );
+                let group = Group::new(project);
+                profile.group = Some(group.id);
+                ws.config.groups.push(group);
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                panes.push(ws.primary.focused());
+            }
+            ws.remove_hosted_panes(&panes, window, cx);
+            let items = ws.menu_items(Menu::Child(ChildMenu::RecentlyClosed(None)), cx);
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].label, "Logs · SSH");
+            assert!(items[0].details.is_empty());
+            for (item, group) in items[1..].iter().zip(["West", "East"]) {
+                assert_eq!(item.label, "Build");
+                assert!(item.details.iter().any(|d| d.starts_with("SSH · ")));
+                assert!(
+                    item.details.iter().any(|d| d == group),
+                    "{:?}",
+                    item.details
+                );
+                assert!(
+                    item.details
+                        .iter()
+                        .any(|d| d.contains(&format!("{}.example", group.to_lowercase())))
+                );
+            }
+        });
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -1386,7 +1486,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.is_window_active()));
         for (menu, id) in [
-            (Menu::Create, "library-actions"),
+            (Menu::Create, "add-connection"),
             (Menu::ConnectionType, "connection-type-filter"),
         ] {
             workspace.update_in(cx, |ws, window, cx| ws.toggle_menu(menu, window, cx));
@@ -1414,6 +1514,30 @@ mod tests {
             }
             cx.update(|_, cx| assert!(workspace.read(cx).primary.ui.menu.open.is_none()));
         }
+    }
+
+    #[gpui::test]
+    fn referenced_tunnel_menu_offers_review_instead_of_delete(app: &mut gpui::TestAppContext) {
+        let config = super::super::test_support::routed_desktops();
+        let id = config.profiles[2].id;
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| {
+            ws.open_profile_menu(id, Default::default(), window, cx);
+            let items = ws.menu_items(Menu::Profile(id), cx);
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| item.action == MenuAction::DeleteProfile)
+            );
+            ws.menu_action(items.last().unwrap().action, window, cx);
+            assert!(ws.ui_for(window).palette.is_open());
+            ws.config.profiles.pop();
+            assert!(
+                ws.menu_items(Menu::Profile(id), cx)
+                    .iter()
+                    .any(|item| item.action == MenuAction::DeleteProfile)
+            );
+        });
     }
 
     #[test]

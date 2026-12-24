@@ -78,9 +78,8 @@ impl ProfileForm {
         };
         if config.auth != ElasticsearchAuth::None
             && let Some(previous) = self
-                .original
-                .as_ref()
-                .and_then(|original| profiles.iter().find(|profile| profile.id == original.id))
+                .credential_source_id()
+                .and_then(|id| profiles.iter().find(|profile| profile.id == id))
             && let Connection::Elasticsearch(previous) = &previous.connection
             && previous.same_auth_identity(&config)
         {

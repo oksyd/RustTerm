@@ -14,7 +14,6 @@ mod transfers;
 use queue::TransferQueue;
 use transfers::TransferPage;
 
-use actions::FileMenu;
 use picker::{LocalTarget, TransferJob};
 
 use crate::app::{
@@ -200,13 +199,14 @@ impl TransferRow {
                 }
             }
         }
-        if matches!(progress.state, SftpTransferState::Completed(_)) {
-            self.download_location = self
-                .transfer
-                .as_ref()
-                .and_then(SftpTransfer::download_location)
-                .cloned();
-            self.transfer = None;
+        if finished(&progress.state)
+            && let Some(transfer) = self.transfer.take()
+        {
+            if matches!(progress.state, SftpTransferState::Completed(_)) {
+                self.download_location = transfer.download_location().cloned();
+            } else if transfer.has_resume_data() {
+                self.transfer = Some(transfer);
+            }
         }
         self.progress = progress;
         self.uploaded_name().map(|_| remote_parent(&self.remote))
@@ -337,7 +337,7 @@ pub struct FileTransferView {
     prompt_pending: bool,
     closed: bool,
     followed_directory: Option<String>,
-    menu: Option<FileMenu>,
+    menu: Option<actions::OpenMenu>,
     menu_button: Option<gpui::Bounds<gpui::Pixels>>,
     menu_panel: Option<gpui::Bounds<gpui::Pixels>>,
     actions_focus: FocusHandle,
@@ -355,6 +355,7 @@ pub struct FileTransferView {
     transfer_page: TransferPage,
     transfers_collapsed: bool,
     revealed_transfer: Option<Highlight>,
+    reviewing_conflict: Option<usize>,
     apply_conflict: Option<SftpConflict>,
 }
 
@@ -426,6 +427,7 @@ impl FileTransferView {
             transfer_page: TransferPage::Queue,
             transfers_collapsed: false,
             revealed_transfer: None,
+            reviewing_conflict: None,
             apply_conflict: None,
         };
         view.open_initial_directory(cx);
@@ -448,6 +450,9 @@ impl FileTransferView {
     }
 
     fn detach_transport(&mut self, cx: &mut Context<Self>) {
+        self.cancel_file_search(cx);
+        self.reviewing_conflict = None;
+        self.apply_conflict = None;
         self.drop_target = None;
         self.generation = self.generation.wrapping_add(1);
         self.listing_task = None;
@@ -552,6 +557,7 @@ impl FileTransferView {
     }
 
     pub fn rehost(&mut self, prompts: &PromptGate, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_file_search(cx);
         self.drop_target = None;
         self.prompts = prompts.clone();
         self.menu = None;
@@ -632,28 +638,6 @@ impl FileTransferView {
         self.followed_directory = directory;
         self.navigate_pending(cx);
         cx.notify();
-    }
-
-    fn navigate_pending(&mut self, cx: &mut Context<Self>) {
-        if self.closed
-            || self.drop_target.is_some()
-            || self.loading
-            || self.mutating
-            || self.prompt_pending
-            || self.prompts.is_blocked()
-            || self.prompts.is_busy()
-            || self.editor.is_some()
-            || self.editing_path(cx)
-            || self.input_composing(cx)
-            || self.menu.is_some()
-        {
-            return;
-        }
-        if let Some(path) = self.pending_directory.take()
-            && (!self.directory_ready || path != self.directory)
-        {
-            self.navigate(path, cx);
-        }
     }
 
     /// Includes the remote path and inline filename editor, not just the file list.
@@ -764,6 +748,12 @@ impl FileTransferView {
         self.selected.extend(anchor.min(index)..=anchor.max(index));
     }
 
+    fn select_one(&mut self, index: usize) {
+        self.selected = BTreeSet::from([index]);
+        self.cursor = Some(index);
+        self.anchor = Some(index);
+    }
+
     fn row_mouse_down(
         &mut self,
         index: usize,
@@ -775,7 +765,7 @@ impl FileTransferView {
         if generation != self.generation || self.unavailable_reason(true).is_some() {
             return;
         }
-        self.clear_file_search(cx);
+        self.finish_file_search(cx);
         self.focus(window, cx);
         self.cursor = Some(index);
         if event.modifiers.shift {
@@ -786,9 +776,7 @@ impl FileTransferView {
             }
             self.anchor = Some(index);
         } else {
-            self.selected.clear();
-            self.selected.insert(index);
-            self.anchor = Some(index);
+            self.select_one(index);
         }
         if event.click_count == 2
             && !event.modifiers.shift
@@ -1207,14 +1195,9 @@ impl FileTransferView {
         let changed = self
             .queue
             .poll(self.client.is_connected().then_some(&self.client));
+        let conflict_changed = self.sync_conflict_review();
         self.refresh_completed_uploads(cx);
-        if changed {
-            if self.apply_conflict.is_some()
-                && self.apply_conflict.as_ref()
-                    != self.pending_conflict().map(|(_, current)| current)
-            {
-                self.apply_conflict = None;
-            }
+        if changed || conflict_changed {
             cx.emit(FileTransferEvent::Updated);
             cx.notify();
         }
@@ -1287,19 +1270,8 @@ impl FileTransferView {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if self.menu.is_some() {
-            match key {
-                "escape" => {
-                    self.menu = None;
-                    self.focus(window, cx);
-                    cx.notify();
-                }
-                "down" if !modifiers.modified() => window.focus_next(),
-                "up" if !modifiers.modified() => window.focus_prev(),
-                _ => return,
-            }
-            cx.stop_propagation();
-            window.prevent_default();
+        if let Some(menu) = self.menu.as_ref() {
+            self.menu_key_down(menu.target, event, window, cx);
             return;
         }
         let list_focused = self.search.query.read(cx).focus_handle().is_focused(window);
@@ -1309,8 +1281,7 @@ impl FileTransferView {
         }
         if key == "escape" {
             if searching {
-                self.restore_search_origin();
-                self.clear_file_search(cx);
+                self.cancel_file_search(cx);
                 cx.notify();
             } else if self.editor.is_some() {
                 self.cancel_name(window, cx);
@@ -1344,11 +1315,12 @@ impl FileTransferView {
             && ((key == "menu" && modifiers == gpui::Modifiers::default())
                 || (key == "f10" && modifiers == gpui::Modifiers::shift()))
         {
-            if !event.is_held {
-                let index = self
-                    .cursor
-                    .filter(|i| self.selected.contains(i))
-                    .or_else(|| self.selected.first().copied());
+            if !event.is_held && (!searching || self.search.current().is_some()) {
+                let index = self.search.current().or_else(|| {
+                    self.cursor
+                        .filter(|i| self.selected.contains(i))
+                        .or_else(|| self.selected.first().copied())
+                });
                 let scroll = self.scroll.0.borrow().base_handle.clone();
                 let y = index.map_or(px(12.), |i| {
                     scroll.offset().y + px((i as f32 + 0.5) * FILE_ROW_HEIGHT)
@@ -1356,27 +1328,32 @@ impl FileTransferView {
                 let position = scroll.bounds().origin + gpui::point(px(12.), y);
                 self.open_listing_menu(index, self.generation, position, window, cx);
             }
+        } else if list_focused && key == "f5" && modifiers == gpui::Modifiers::default() {
+            if !event.is_held && !self.loading {
+                self.refresh_directory(cx);
+            }
         } else if searching {
             if modifiers != gpui::Modifiers::default() || self.loading || self.mutating {
                 return;
             }
             match key {
-                "up" | "down" => {
-                    let index = ui::speed_search::next_match(
+                key if ui::speed_search::navigation_key(key) => {
+                    let index = ui::speed_search::destination(
+                        key,
                         &self.search.matches,
-                        self.cursor.unwrap_or(usize::MAX),
-                        key == "up",
+                        self.search.current(),
+                        ui::page_rows(&self.scroll, FILE_ROW_HEIGHT),
                     );
-                    self.select_match(index);
+                    self.preview_match(index);
                     cx.notify();
                 }
                 "enter" => {
                     if !event.is_held
-                        && let Some(index) = self
-                            .cursor
-                            .filter(|i| self.search.matches.binary_search(i).is_ok())
+                        && self.unavailable_reason(true).is_none()
+                        && let Some(index) = self.search.current()
                     {
-                        self.clear_file_search(cx);
+                        self.finish_file_search(cx);
+                        self.select_one(index);
                         self.open_entry(index, window, cx);
                     }
                 }
@@ -1385,7 +1362,6 @@ impl FileTransferView {
         } else if list_focused && !self.loading && !self.mutating {
             match key {
                 "enter" if event.is_held => {}
-                "f5" => self.refresh_directory(cx),
                 _ if opens_parent_folder(&event.keystroke) => {
                     self.navigate(remote_parent(&self.directory), cx)
                 }
@@ -1407,10 +1383,7 @@ impl FileTransferView {
                     if !self.entries.is_empty() =>
                 {
                     let current = self.cursor.unwrap_or(0);
-                    let page = (f32::from(self.scroll.0.borrow().base_handle.bounds().size.height)
-                        / FILE_ROW_HEIGHT)
-                        .floor()
-                        .max(1.) as usize;
+                    let page = ui::page_rows(&self.scroll, FILE_ROW_HEIGHT);
                     let Some(index) =
                         ui::list_destination(key, self.cursor, self.entries.len(), page)
                     else {
@@ -1482,7 +1455,8 @@ impl FileTransferView {
         let navigation_unavailable = self.unavailable_reason(false);
         let active_search = ui::speed_search::active(&self.search.query, window, cx);
         let match_number = self
-            .cursor
+            .search
+            .current()
             .and_then(|i| self.search.matches.binary_search(&i).ok())
             .map_or(0, |i| i + 1);
         let editing_path = self.editing_path(cx);
@@ -1660,7 +1634,11 @@ impl Render for FileTransferView {
         if self.drop_target.is_some() && (!cx.has_active_drag() || !self.accepts_drop(cx)) {
             self.end_drag(cx);
         }
-        if self.menu.is_some_and(|menu| !menu.is_current(self)) {
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| !menu.target.is_current(self))
+        {
             self.menu = None;
             if self.actions_focus.contains_focused(window, cx) {
                 self.focus(window, cx);
@@ -1679,23 +1657,17 @@ impl Render for FileTransferView {
                 )
                 .relative()
                 .child(ui::popup::measure_button(cx, |this, bounds| {
-                    this.menu_button.replace(bounds) != Some(bounds)
-                        && this.menu == Some(FileMenu::Panel)
+                    this.menu_button.replace(bounds) != Some(bounds) && this.panel_menu_open()
                 }))
-                .when(self.menu == Some(FileMenu::Panel), |d| {
-                    d.bg(rgb(ui::colors().selected))
-                })
+                .when(self.panel_menu_open(), |d| d.bg(rgb(ui::colors().selected)))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.menu = Some(FileMenu::Panel);
-                    this.actions_focus.focus(window);
-                    cx.notify();
+                    this.open_panel_menu(window, cx);
                 })),
             );
         let mut panel = div()
             .id("sftp-files")
             .child(ui::popup::measure_button(cx, |this, bounds| {
-                this.menu_panel.replace(bounds) != Some(bounds)
-                    && this.menu == Some(FileMenu::Panel)
+                this.menu_panel.replace(bounds) != Some(bounds) && this.panel_menu_open()
             }))
             .relative()
             .size_full()
@@ -1809,7 +1781,7 @@ impl Render for FileTransferView {
         }
         panel
             .child(self.directory_footer())
-            .when_some(self.menu, |p, menu| {
+            .when_some(self.menu.as_ref(), |p, menu| {
                 p.child(self.render_file_actions(menu, rendering, cx))
             })
     }

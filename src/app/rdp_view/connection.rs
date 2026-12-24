@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{PromptLevel, Timer};
 use rustterm::i18n::messages as i18n_key;
-use rustterm::rdp::CertificateDecision;
+use rustterm::rdp::{CertificateDecision, RdpError};
 use std::time::Duration;
 
 impl RdpView {
@@ -234,7 +234,13 @@ impl RdpView {
         let mut events = handle.events;
         let event_window = self.event_window.clone();
         self.event_task = Some(cx.spawn(async move |this, cx| {
-            while let Some(event) = events.recv().await {
+            loop {
+                // The event stream owns the final outcome. A closed input queue
+                // can precede it. Only a missing outcome needs a generic error.
+                let event = events
+                    .recv()
+                    .await
+                    .unwrap_or(RdpEvent::Failed(RdpError::Disconnected));
                 if event_window
                     .get()
                     .update(cx, |_, window, cx| {
@@ -243,7 +249,7 @@ impl RdpView {
                                 return false;
                             }
                             this.handle_event(event, window, cx);
-                            true
+                            this.sender.is_some()
                         })
                     })
                     .ok()
@@ -254,6 +260,60 @@ impl RdpView {
                 }
             }
         }));
+    }
+
+    fn worker_ended(&mut self, outcome: Result<(), RdpError>, cx: &mut Context<Self>) {
+        self.close_application_windows(cx);
+        if self.fullscreen {
+            self.show_fullscreen_bar(cx);
+        }
+        self.finish_connection(outcome);
+    }
+
+    pub(super) fn finish_connection(&mut self, outcome: Result<(), RdpError>) {
+        // Retire the mailbox before releasing input. Subsequent blur, lock and
+        // display changes must not overwrite the reason or the retry decision.
+        if let Some(sender) = self.sender.take() {
+            sender.close();
+        }
+        self.pending_launch = None;
+        self.displays = Default::default();
+        self.shares = Default::default();
+        #[cfg(target_os = "linux")]
+        self.clear_monitor_windows();
+        self.invalidate_frame_acknowledgements();
+        self.flush_connection_metrics();
+        self.suspend_metrics();
+        self.keyboard.clear_remote();
+        self.drop_control();
+        self.logon = None;
+        #[cfg(feature = "rdp-enterprise")]
+        {
+            self.sharing = None;
+        }
+        self.notice = None;
+        self.feedback = Default::default();
+        self.clipboard = clipboard::ClipboardState::default();
+        self.content_publication = None;
+        self.incoming_files = None;
+        self.file_export_snapshot = None;
+
+        match outcome {
+            Ok(()) => {
+                self.state = State::Disconnected;
+                self.reconnect_policy = ReconnectPolicy::Manual;
+                self.error = None;
+            }
+            Err(error) => {
+                self.record_error(&error);
+                self.state = State::Failed;
+                self.reconnect_policy = ReconnectPolicy::after(&error);
+                self.error = Some(Message::from_error(error));
+            }
+        }
+        if self.reconnect_policy != ReconnectPolicy::Automatic {
+            self.reconnect_ticket = None;
+        }
     }
 
     pub(super) fn handle_event(
@@ -356,9 +416,7 @@ impl RdpView {
                 self.close_application_windows(cx);
                 self.applications.shell.clear(window);
                 self.applications = remote_app::Applications::default();
-                self.displays.first_frame = Default::default();
-                self.displays.refresh_ready = false;
-                self.displays.reset_viewport(LastResize::Settled);
+                self.displays = Default::default();
                 self.cancel_file_clipboard_read();
                 self.content_publication = None;
                 self.incoming_files = None;
@@ -430,6 +488,16 @@ impl RdpView {
                 cx.notify();
                 return;
             }
+            RdpEvent::ViewportSent(layout) => {
+                self.viewport_sent(layout, cx);
+                cx.notify();
+                return;
+            }
+            RdpEvent::ViewportLimited(layout) => {
+                self.unmatched_viewport(layout, ResizePhase::Limited);
+                cx.notify();
+                return;
+            }
             RdpEvent::ServerMonitorLayout(rectangles) => {
                 self.observe_server_monitors(rectangles, cx);
                 return;
@@ -464,68 +532,12 @@ impl RdpView {
                 }
                 return;
             }
-            RdpEvent::Disconnected => {
-                self.shares = Default::default();
-                self.displays = Default::default();
-                #[cfg(target_os = "linux")]
-                self.clear_monitor_windows();
-                self.keyboard.clear_remote();
-                self.reconnect_ticket = None;
-                self.close_application_windows(cx);
-                self.content_publication = None;
-                self.flush_connection_metrics();
-                self.reconnect_policy = ReconnectPolicy::Manual;
-                self.incoming_files = None;
-                self.file_export_snapshot = None;
-                self.release_control(cx);
-                self.state = State::Disconnected;
-                self.logon = None;
-                #[cfg(feature = "rdp-enterprise")]
-                {
-                    self.sharing = None;
-                }
-                self.notice = None;
-                self.feedback = Default::default();
-                self.clipboard = clipboard::ClipboardState::default();
-            }
-            RdpEvent::Failed(error) => {
-                self.shares = Default::default();
-                self.displays = Default::default();
-                #[cfg(target_os = "linux")]
-                self.clear_monitor_windows();
-                self.keyboard.clear_remote();
-                self.close_application_windows(cx);
-                self.content_publication = None;
-                self.flush_connection_metrics();
-                self.reconnect_policy = ReconnectPolicy::after(&error);
-                if self.reconnect_policy != ReconnectPolicy::Automatic {
-                    self.reconnect_ticket = None;
-                }
-                self.incoming_files = None;
-                self.file_export_snapshot = None;
-                self.record_error(&error);
-                self.release_control(cx);
-                self.state = State::Failed;
-                self.logon = None;
-                #[cfg(feature = "rdp-enterprise")]
-                {
-                    self.sharing = None;
-                }
-                self.error = Some(Message::from_error(error));
-                self.notice = None;
-                self.feedback = Default::default();
-                self.clipboard = clipboard::ClipboardState::default();
-            }
+            RdpEvent::Disconnected => self.worker_ended(Ok(()), cx),
+            RdpEvent::Failed(error) => self.worker_ended(Err(error), cx),
             RdpEvent::RequestRejected(error) => {
                 self.window_state.record("rdp-request-rejected", self.index);
                 self.record_error(&error);
-                if !matches!(
-                    error,
-                    rustterm::rdp::RdpError::Limit("server display area" | "server monitor count")
-                ) || !self.unmatched_viewport(ResizeIssue::Limit)
-                {
-                    self.error = Some(Message::from_error(error));
-                }
+                self.error = Some(Message::from_error(error));
             }
             RdpEvent::CertificateAccepted { fingerprint, save } => {
                 self.state = State::Connecting;
@@ -866,6 +878,88 @@ fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn desktop_outcome_survives_locking_on_either_side_of_a_clean_disconnect(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for lock_first in [true, false] {
+            let (view, cx, mut session) = super::super::test_support::connected_desktop(app);
+            let event = session.stop_worker();
+            assert!(matches!(event, RdpEvent::Disconnected));
+            view.update_in(cx, |v, window, cx| {
+                if lock_first {
+                    v.set_locked(true, cx);
+                }
+                v.handle_event(event, window, cx);
+                if !lock_first {
+                    v.set_locked(true, cx);
+                }
+                v.set_locked(false, cx);
+                assert_eq!(v.status_text(), tr(i18n_key::COMMON_DISCONNECTED));
+                assert_eq!(v.status_details(), v.target());
+                assert!(v.can_retry_now() && !v.may_auto_reconnect());
+            });
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn desktop_outcome_keeps_the_retry_policy_when_input_races_the_last_event(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::rdp::RdpError;
+        use sspi::credssp::NStatusCode;
+        for (error, automatic, password) in [
+            (RdpError::Timeout, true, false),
+            (
+                RdpError::CredSspStatus(NStatusCode::LOGON_FAILURE),
+                false,
+                true,
+            ),
+        ] {
+            let (view, cx, mut session) = super::super::test_support::connected_desktop(app);
+            session.stop_worker();
+            view.update_in(cx, |v, window, cx| {
+                let reason = error.to_string();
+                assert!(!v.send(RdpCommand::Unicode("x".into()), cx));
+                v.handle_event(RdpEvent::Failed(error), window, cx);
+                v.set_locked(true, cx);
+                v.set_locked(false, cx);
+                assert!(
+                    v.status_details().contains(&reason),
+                    "{}",
+                    v.status_details()
+                );
+                assert_eq!(v.may_auto_reconnect(), automatic);
+                assert_eq!(v.prompts_for_password(&v.config), password);
+            });
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn desktop_outcome_drops_stale_request_errors_on_intentional_disconnect(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for local in [true, false] {
+            let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+            view.update_in(cx, |v, window, cx| {
+                let error = rustterm::rdp::RdpError::ClipboardUnavailable;
+                let reason = error.to_string();
+                v.handle_event(RdpEvent::RequestRejected(error), window, cx);
+                assert!(v.status_details().contains(&reason));
+                if local {
+                    v.request_disconnect(window, cx);
+                } else {
+                    v.handle_event(RdpEvent::Disconnected, window, cx);
+                }
+                assert_eq!(v.status_details(), v.target());
+                assert!(v.can_retry_now());
+            });
+        }
+    }
 
     #[cfg(not(windows))]
     #[gpui::test]

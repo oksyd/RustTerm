@@ -18,6 +18,8 @@ impl MenuAction {
                 | Paste
                 | Search
                 | Disconnect
+                | DisconnectDesktop(_)
+                | ReconnectDesktop(_)
                 | LineNumbers
                 | LineTimestamps
                 | Highlight
@@ -77,11 +79,14 @@ impl Workspace {
                 }
             }
             ExportRdp | EditProfile | OpenProfile | OpenProfileRight | OpenProfileBelow
-            | DeleteProfile => {
+            | ReviewTunnelUsers | DeleteProfile => {
                 let Some(profile) = menu.and_then(|m| m.profile(&self.config.profiles)) else {
                     return Some(key::WORKSPACE_CONNECTION_UNAVAILABLE);
                 };
                 match action {
+                    ReviewTunnelUsers if !self.config.uses_ssh_profile(profile.id) => {
+                        Some(key::WORKSPACE_ACTION_NOT_SUPPORTED)
+                    }
                     ExportRdp if !matches!(profile.connection, Connection::Rdp(_)) => {
                         Some(key::WORKSPACE_ACTION_NOT_SUPPORTED)
                     }
@@ -130,7 +135,16 @@ impl Workspace {
             {
                 Some(key::WORKSPACE_TOOL_NEEDS_SSH)
             }
-            Disconnect if matches!(pane, Pane::Pending(view) if view.read(cx).scheduled()) => {
+            DisconnectDesktop(target) => (!matches!(pane, Pane::Rdp(view)
+                if view.entity_id() == target && view.read(cx).is_running()))
+            .then_some(key::WORKSPACE_ACTION_NOT_SUPPORTED),
+            ReconnectDesktop(target) => (!matches!(pane, Pane::Rdp(view)
+                if view.entity_id() == target && view.read(cx).can_retry_now()))
+            .then_some(key::WORKSPACE_ACTION_NOT_SUPPORTED),
+            Disconnect
+                if matches!(pane, Pane::Rdp(_))
+                    || matches!(pane, Pane::Pending(view) if view.read(cx).scheduled()) =>
+            {
                 Some(key::WORKSPACE_ACTION_NOT_SUPPORTED)
             }
             LineNumbers | LineTimestamps | Highlight if !matches!(pane, Pane::Terminal(_)) => {

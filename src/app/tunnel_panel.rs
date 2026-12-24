@@ -48,6 +48,22 @@ enum RuleDetail {
     Remove { rule: PortForward, epoch: u64 },
 }
 
+// A panel may still show the previous status, and the editor can stay open
+// across many polls. Compare only the edited rule against its opening value.
+fn replace_rule<T: Clone + PartialEq>(
+    rules: &mut Vec<T>,
+    original: Option<&T>,
+    edited: &T,
+    same_id: impl Fn(&T) -> bool,
+) -> bool {
+    match rules.iter_mut().find(|item| same_id(item)) {
+        Some(current) if Some(&*current) == original => current.clone_from(edited),
+        None if original.is_none() => rules.push(edited.clone()),
+        _ => return false,
+    }
+    true
+}
+
 pub struct TunnelPanel {
     connections: Vec<PortSource>,
     selected_connection: usize,
@@ -138,6 +154,10 @@ impl TunnelPanel {
         self.connections.get(self.selected_connection)
     }
 
+    pub(super) fn has_editor(&self) -> bool {
+        self.editor.is_some()
+    }
+
     pub(super) fn update_connections(
         &mut self,
         connections: &[PortSource],
@@ -151,13 +171,27 @@ impl TunnelPanel {
         let selected = connections
             .iter()
             .position(|source| self.controller.same_instance(&source.controller));
+        if let Some(editor) = &self.editor {
+            let missing = selected.is_none();
+            editor.update(cx, |editor, cx| editor.set_source_missing(missing, cx));
+            if missing {
+                // Keep this draft bound to its original controller. Even a new
+                // SSH connection with the same profile ID may target a different host.
+                if !self.connections.is_empty() {
+                    self.connections.clear();
+                    self.error = None;
+                    cx.notify();
+                }
+                return;
+            }
+        }
         if selected.is_none() || (entering && self.editor.is_none()) {
             self.manual_source = false;
             self.choosing_connection = false;
         }
         let requested = preferred
             .filter(|_| !self.manual_source && !self.choosing_connection)
-            .filter(|_| selected.is_none() || self.editor.is_none())
+            .filter(|_| self.editor.is_none())
             .filter(|source| !self.controller.same_instance(source))
             .and_then(|source| {
                 connections
@@ -347,7 +381,7 @@ impl TunnelPanel {
     }
     fn edit(
         &mut self,
-        rule: Option<PortForward>,
+        original: Option<PortForward>,
         service: Option<DiscoveredService>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -355,64 +389,68 @@ impl TunnelPanel {
         if self.state.is_locked() {
             return;
         }
-        let editor = cx.new(|cx| match &service {
-            Some(service) => PortEditor::automatic(
-                service,
-                self.settings
-                    .automatic
-                    .services
-                    .iter()
-                    .find(|p| p.service == service.identity)
-                    .cloned(),
-                cx,
-            ),
-            None => PortEditor::new(rule, cx),
+        let policy = service.as_ref().and_then(|service| {
+            self.settings
+                .automatic
+                .services
+                .iter()
+                .find(|p| p.service == service.identity)
+                .cloned()
+        });
+        let prompts = self.state.prompts.clone();
+        let editor = cx.new(|cx| {
+            match &service {
+                Some(service) => PortEditor::automatic(service, policy.clone(), prompts, cx),
+                None => PortEditor::new(original.clone(), prompts, cx),
+            }
+            .dock(cx)
         });
         self.editor_subscription =
             Some(
-                cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
+                cx.subscribe_in(&editor, window, move |this, _, event, window, cx| {
                     if this.state.is_locked() {
                         return;
                     }
                     match event {
                         EditorEvent::Save { rule, automatic } => {
-                            let mut settings = this.settings.clone();
-                            if let Some(policy) = automatic {
-                                if let Some(old) = settings
-                                    .automatic
-                                    .services
-                                    .iter_mut()
-                                    .find(|p| p.service == policy.service)
-                                {
-                                    *old = policy.clone();
-                                } else {
-                                    settings.automatic.services.push(policy.clone());
-                                }
-                            } else if let Some(old) =
-                                settings.rules.iter_mut().find(|old| old.id == rule.id)
-                            {
-                                *old = rule.as_ref().clone();
+                            let mut settings = this.controller.settings();
+                            let saved = if let Some(edited) = automatic {
+                                replace_rule(
+                                    &mut settings.automatic.services,
+                                    policy.as_ref(),
+                                    edited,
+                                    |current| current.service == edited.service,
+                                )
                             } else {
-                                settings.rules.push(rule.as_ref().clone());
+                                replace_rule(
+                                    &mut settings.rules,
+                                    original.as_ref(),
+                                    rule.as_ref(),
+                                    |current| current.id == rule.id,
+                                )
+                            };
+                            if saved {
+                                this.apply(settings, cx);
+                            } else {
+                                this.error = Some(tr(key::PORTS_RULE_CHANGED).into());
                             }
-                            this.apply(settings, cx);
-                            if this.error.is_none() {
-                                this.editor = None;
-                                this.editor_subscription = None;
-                                this.focus_rules(window);
+                            if this.error.is_some() {
+                                cx.notify();
+                                return;
                             }
                         }
-                        EditorEvent::Cancel => {
-                            this.editor = None;
-                            this.editor_subscription = None;
-                            this.focus_rules(window);
-                        }
-                        EditorEvent::Changed => {}
+                        EditorEvent::Cancel | EditorEvent::Changed => this.error = None,
+                    }
+                    if !matches!(event, EditorEvent::Changed) {
+                        this.editor = None;
+                        this.editor_subscription = None;
+                        this.focus_rules(window);
                     }
                     cx.notify();
                 }),
             );
         editor.read(cx).focus(window, cx);
+        self.error = None;
         self.editor = Some(editor);
         self.detail = None;
         cx.notify();
@@ -421,20 +459,16 @@ impl TunnelPanel {
         if self.state.is_locked() {
             return;
         }
-        let mut settings = self.settings.clone();
-        if let Some(identity) = &status.service {
-            if let Some(policy) = settings
-                .automatic
-                .services
-                .iter_mut()
-                .find(|p| &p.service == identity)
-            {
-                policy.enabled = !status.enabled;
-            }
-        } else if let Some(rule) = settings.rules.iter_mut().find(|r| r.id == status.rule.id) {
-            rule.enabled = !status.enabled;
+        if status.service.is_none() && !self.controller.settings().rules.contains(&status.rule) {
+            self.error = Some(tr(key::PORTS_RULE_CHANGED).into());
+        } else {
+            self.error = self
+                .controller
+                .enable_rule(status.rule.id, !status.enabled)
+                .err()
+                .map(|error| error.to_string());
         }
-        self.apply(settings, cx);
+        cx.notify();
     }
     pub(super) fn pending_removal(&self) -> Option<&PortForward> {
         match &self.detail {
@@ -485,7 +519,7 @@ impl TunnelPanel {
             cx.notify();
             return;
         }
-        let mut settings = self.settings.clone();
+        let mut settings = self.controller.settings();
         if settings.automatic.enabled && (service.owned || service.project.is_some()) {
             if let Some(policy) = settings
                 .automatic
@@ -519,14 +553,16 @@ impl TunnelPanel {
         }
         self.apply(settings, cx);
     }
-    fn project(&mut self, project: &str, cx: &mut Context<Self>) {
+    fn project(&mut self, project: &str, enabled: bool, cx: &mut Context<Self>) {
         if !self.controller.protection().allows_enhancements() {
             self.error = Some(tr(key::CONNECTIONS_PRODUCTION_BLOCKED).into());
             cx.notify();
             return;
         }
-        let mut settings = self.settings.clone();
-        let enabled = !settings.automatic.projects.iter().any(|p| p == project);
+        let mut settings = self.controller.settings();
+        if settings.automatic.projects.iter().any(|p| p == project) == enabled {
+            return;
+        }
         if enabled {
             settings.automatic.enabled = true;
             settings.automatic.projects.push(project.to_owned());

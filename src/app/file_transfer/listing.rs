@@ -8,7 +8,8 @@ use ui::{
 pub(super) struct FileSearch {
     pub(super) query: Entity<TextInput>,
     pub(super) matches: Vec<usize>,
-    origin: Option<navigation::ListingPosition>,
+    preview: Option<(usize, navigation::SavedEntry)>,
+    origin: Option<navigation::ScrollPosition>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -23,15 +24,20 @@ impl FileSearch {
             }),
             cx.observe(&query, |_, _, cx| cx.notify()),
             cx.on_blur(&query.read(cx).focus_handle(), window, |this, _, cx| {
-                this.clear_file_search(cx)
+                this.cancel_file_search(cx)
             }),
         ];
         Self {
             query,
             matches: Vec::new(),
+            preview: None,
             origin: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(super) fn current(&self) -> Option<usize> {
+        self.preview.as_ref().map(|(row, _)| *row)
     }
 }
 
@@ -59,8 +65,15 @@ pub(super) fn wide_listing(width: f32) -> bool {
 }
 
 impl FileTransferView {
-    pub(super) fn clear_file_search(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_file_search(&mut self, cx: &mut Context<Self>) {
+        self.restore_search_origin();
+        self.finish_file_search(cx);
+    }
+
+    /// An explicit row action keeps the viewport where the user acted.
+    pub(super) fn finish_file_search(&mut self, cx: &mut Context<Self>) {
         self.search.origin = None;
+        self.search.preview = None;
         self.search.matches.clear();
         if !self.search.query.read(cx).value().is_empty()
             || self.search.query.read(cx).is_composing()
@@ -69,9 +82,9 @@ impl FileTransferView {
         }
     }
 
-    pub(super) fn restore_search_origin(&mut self) {
+    fn restore_search_origin(&mut self) {
         if let Some(origin) = self.search.origin.take() {
-            self.restore_position(origin);
+            self.restore_scroll(origin);
         }
     }
 
@@ -79,20 +92,29 @@ impl FileTransferView {
         let query = self.search.query.read(cx).value();
         self.search.matches = matching_files(&self.entries, query);
         if query.is_empty() {
+            self.search.preview = None;
             self.restore_search_origin();
         } else {
             if self.search.origin.is_none() {
-                self.search.origin = Some(self.listing_position());
+                self.search.origin = Some(self.scroll_position());
             }
-            self.select_match(nearest_match(&self.search.matches, self.cursor));
+            // Refresh and sort can move the preview independently of the selected files.
+            let current = self.search.preview.as_ref().and_then(|(_, saved)| {
+                self.search
+                    .matches
+                    .iter()
+                    .copied()
+                    .find(|&i| saved.matches(&self.entries[i]))
+            });
+            self.preview_match(
+                current.or_else(|| nearest_match(&self.search.matches, self.cursor)),
+            );
         }
         cx.notify();
     }
 
-    pub(super) fn select_match(&mut self, index: Option<usize>) {
-        self.selected = index.into_iter().collect();
-        self.cursor = index;
-        self.anchor = index;
+    pub(super) fn preview_match(&mut self, index: Option<usize>) {
+        self.search.preview = index.map(|i| (i, navigation::SavedEntry::capture(&self.entries[i])));
         if let Some(index) = index {
             self.scroll.scroll_to_item(index, ScrollStrategy::Center);
         }
@@ -145,6 +167,7 @@ impl FileTransferView {
 
     pub(super) fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let entry = &self.entries[index];
+        let selected = self.selected.contains(&index);
         let generation = self.generation;
         let name = escaped_name(&entry.name).into_owned();
         let modified = entry.modified;
@@ -195,8 +218,20 @@ impl FileTransferView {
             .into()
         })
         .when(self.loading, |d| d.opacity(0.5))
-        .when(self.selected.contains(&index), |d| {
-            d.bg(rgb(ui::colors().selected))
+        .when(selected, |d| d.bg(rgb(ui::colors().selected)))
+        .when(self.search.current() == Some(index), |row| {
+            row.debug_selector(|| "sftp-search-preview".into())
+                .when(!selected, |row| row.bg(rgb(ui::colors().hover)))
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(rgb(ui::colors().accent)),
+                )
         })
         .when(self.dropping_into(index), |row| {
             row.debug_selector(|| "sftp-drop-folder".into())
@@ -342,6 +377,67 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn file_search_pages_preserve_the_original_sftp_selection(app: &mut gpui::TestAppContext) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        navigation::finish_listing(&files, cx);
+        files.update_in(cx, |view, window, cx| {
+            view.entries = (0..100)
+                .map(|i| entry(&format!("file-{i:02}.log"), false, 1, None))
+                .collect();
+            view.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home shift-down");
+        cx.simulate_input("log");
+        cx.run_until_parked();
+        let current =
+            |cx: &gpui::VisualTestContext| files.read_with(cx, |view, _| view.search.current());
+        assert_eq!(current(cx), Some(1));
+        cx.simulate_keystrokes("pagedown");
+        assert!(current(cx).is_some_and(|i| i > 2 && i < 99));
+        cx.simulate_keystrokes("pageup pageup");
+        assert_eq!(current(cx), Some(0));
+        cx.simulate_keystrokes("escape");
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.selected, BTreeSet::from([0, 1]));
+            assert_eq!((view.anchor, view.cursor), (Some(0), Some(1)));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn file_search_refresh_finds_new_remote_files_without_retyping_the_query(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+        navigation::finish_listing(&files, cx);
+        files.update_in(cx, |view, window, cx| view.focus(window, cx));
+        cx.simulate_input("new-folder");
+        let client = files.read_with(cx, |view, _| view.client.clone());
+        server
+            .block_on(client.mkdir("/srv/build/new-folder"))
+            .unwrap();
+        cx.simulate_keystrokes("f5");
+        navigation::finish_listing(&files, cx);
+        files.read_with(cx, |view, cx| {
+            assert_eq!(view.search.query.read(cx).value(), "new-folder");
+            assert_eq!(view.search.current(), Some(0));
+            assert!(view.selected.is_empty());
+        });
+        cx.simulate_keystrokes("enter");
+        navigation::finish_listing(&files, cx);
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.directory, "/srv/build/new-folder")
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn cancelling_file_search_restores_multi_selection_anchor_and_scroll(
         app: &mut gpui::TestAppContext,
     ) {
@@ -368,13 +464,23 @@ mod tests {
             ("file-00", "escape"),
             ("missing", "escape"),
             ("x", "backspace"),
+            ("file-00", "blur"),
+            ("missing", "blur"),
         ] {
             cx.simulate_input(query);
             cx.run_until_parked();
             files.read_with(cx, |view, _| {
-                assert_eq!(view.cursor, (query == "file-00").then_some(0));
+                assert_eq!(view.search.current(), (query == "file-00").then_some(0));
+                assert_eq!(view.selected, BTreeSet::from([97, 98, 99]));
+                assert_eq!((view.cursor, view.anchor), (Some(97), Some(99)));
             });
-            cx.simulate_keystrokes(cancel);
+            if cancel == "blur" {
+                cx.update(|window, _| window.blur());
+                cx.run_until_parked();
+                files.update_in(cx, |view, window, cx| view.focus(window, cx));
+            } else {
+                cx.simulate_keystrokes(cancel);
+            }
             cx.run_until_parked();
             files.read_with(cx, |view, _| {
                 assert_eq!(view.selected, BTreeSet::from([97, 98, 99]));
@@ -385,6 +491,63 @@ mod tests {
         cx.simulate_keystrokes("shift-down");
         files.read_with(cx, |view, _| {
             assert_eq!(view.selected, BTreeSet::from([98, 99]))
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn file_search_preview_respects_mouse_ranges_menu_targets_and_rehosting(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        navigation::finish_listing(&files, cx);
+        files.update_in(cx, |view, window, cx| {
+            view.entries = ["alpha", "beta", "gamma", "log-1", "log-2"]
+                .map(|name| entry(name, false, 1, None))
+                .to_vec();
+            view.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home shift-down");
+        cx.simulate_input("log");
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        let preview = cx.debug_bounds("sftp-search-preview").unwrap();
+        cx.simulate_click(preview.center(), gpui::Modifiers::control());
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.selected, BTreeSet::from([0, 1, 4]))
+        });
+        cx.simulate_input("beta");
+        cx.run_until_parked();
+        let preview = cx.debug_bounds("sftp-search-preview").unwrap();
+        cx.simulate_click(preview.center(), gpui::Modifiers::shift());
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.selected, BTreeSet::from([1, 2, 3, 4]))
+        });
+        cx.simulate_input("missing");
+        cx.simulate_keystrokes("enter shift-f10");
+        files.read_with(cx, |view, _| {
+            assert!(view.menu.is_none());
+            assert!(!view.prompt_pending);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("alpha");
+        files.update_in(cx, |view, window, cx| {
+            view.rehost(&Default::default(), window, cx);
+            view.focus(window, cx);
+            assert_eq!(view.selected, BTreeSet::from([1, 2, 3, 4]));
+            assert!(view.search.current().is_none());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_input("alpha");
+        cx.simulate_keystrokes("shift-f10");
+        files.read_with(cx, |view, _| {
+            assert!(view.menu.is_some());
+            assert_eq!(view.selected, BTreeSet::from([0]));
         });
     }
 

@@ -1,6 +1,93 @@
 use super::*;
 
 impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
+    // A pending viewport may be encoded during a later capabilities update.
+    // Attach the receipt only to its final fragment, on whichever transport
+    // the dynamic channel uses. Other traffic can share this batch.
+    fn viewport_submission(&mut self) -> Option<usize> {
+        let (index, target) = self.session.take_viewport_submission()?;
+        let layout = RdpDesktopLayout {
+            size: (target.width, target.height),
+            desktop_scale: target.scale,
+        };
+        (self.viewport == Some(layout)).then_some(index)
+    }
+
+    pub(super) async fn request_rejected(
+        &mut self,
+        error: rustrdp::Error,
+        revision: Option<u64>,
+    ) -> Result<()> {
+        if let Some(layout) = self.viewport
+            && matches!(
+                error,
+                rustrdp::Error::Limit("server display area" | "server monitor count")
+            )
+        {
+            // Keep the target: rustrdp can satisfy it after a capabilities change.
+            self.events
+                .send(RdpEvent::ViewportLimited(layout))
+                .await
+                .map_err(|_| RdpError::Disconnected)
+        } else {
+            notify_rejection(error, revision, self.events, &mut self.last_rejection).await
+        }
+    }
+
+    pub(super) async fn delivered(
+        &mut self,
+        value: Option<std::result::Result<(Delivery, Result<()>), tokio::task::JoinError>>,
+    ) -> Result<Step> {
+        match value {
+            Some(Ok((Delivery::Viewport(revision), result))) => {
+                result?;
+                if revision == self.viewport_revision
+                    && let Some(layout) = self.viewport.take()
+                {
+                    self.events
+                        .send(RdpEvent::ViewportSent(layout))
+                        .await
+                        .map_err(|_| RdpError::Disconnected)?;
+                }
+                Ok(Step::Skip)
+            }
+            Some(Ok((Delivery::Paste { revision }, result))) => {
+                let event = match result {
+                    Ok(()) => RdpClipboardEvent::PasteSent,
+                    Err(RdpError::ClipboardUnavailable) => RdpClipboardEvent::PasteCancelled,
+                    Err(error) => return Err(error),
+                };
+                self.events
+                    .send(RdpEvent::Clipboard { revision, event })
+                    .await
+                    .map_err(|_| RdpError::Disconnected)?;
+                Ok(Step::Skip)
+            }
+            Some(Ok((Delivery::File { offer_id, bytes }, result))) => {
+                result?;
+                if let Some(event) = self.clipboard.files.sent(offer_id, bytes) {
+                    if matches!(
+                        event,
+                        RdpEvent::FileTransfer {
+                            stage: RdpFileStage::Released,
+                            ..
+                        }
+                    ) {
+                        self.clipboard.progress.remove(&(false, offer_id));
+                        self.events
+                            .send(event)
+                            .await
+                            .map_err(|_| RdpError::Disconnected)?;
+                    } else {
+                        self.queue_upload_progress(offer_id, event);
+                    }
+                }
+                Ok(Step::Skip)
+            }
+            _ => Err(RdpError::Runtime),
+        }
+    }
+
     pub(super) async fn output(
         &mut self,
         outputs: Vec<Event>,
@@ -8,8 +95,19 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         command_revision: Option<u64>,
         server_update: bool,
     ) -> Result<bool> {
+        let viewport = self.viewport_submission();
+        let mut index = 0;
         let mut outputs = std::collections::VecDeque::from(outputs);
         while let Some(output) = outputs.pop_front() {
+            let receipt = if viewport == Some(index) {
+                Some(delivery_receipt(
+                    &mut self.deliveries,
+                    Delivery::Viewport(self.viewport_revision),
+                )?)
+            } else {
+                None
+            };
+            index += 1;
             match output {
                 Event::ServerMonitorLayout(layout) => {
                     self.events
@@ -179,7 +277,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }
                 Event::Send(packet) => {
                     self.writer
-                        .enqueue(packet, capture_packet.clone(), None)
+                        .enqueue(packet, capture_packet.clone(), receipt)
                         .await?
                 }
                 Event::MultitransportRequest(request) => {
@@ -188,11 +286,12 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                         outputs.extend(self.session.complete_multitransport(id, 0x8000_4004)?);
                     }
                 }
-                Event::SendTunnel { protocol, payloads } => self
-                    .sidebands
-                    .send(protocol, payloads, capture_packet.clone())
-                    .await
-                    .map_err(|error| error.at_stage(ConnectionStage::Multitransport))?,
+                Event::SendTunnel { protocol, payloads } => {
+                    self.sidebands
+                        .send(protocol, payloads, capture_packet.clone(), receipt)
+                        .await
+                        .map_err(|error| error.at_stage(ConnectionStage::Multitransport))?;
+                }
                 Event::MultitransportSynchronized { mut packets } => {
                     let last = packets
                         .pop()
@@ -245,13 +344,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     &mut self.session,
                 )?),
                 Event::RequestRejected(error) => {
-                    notify_rejection(
-                        error,
-                        command_revision,
-                        self.events,
-                        &mut self.last_rejection,
-                    )
-                    .await?
+                    self.request_rejected(error, command_revision).await?
                 }
                 Event::Disconnected { .. } => return Ok(false),
                 event @ (Event::ClipboardFileRequest(_)

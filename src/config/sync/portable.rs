@@ -78,6 +78,7 @@ pub(super) fn portable_profile(original: &Profile) -> Option<Profile> {
         Connection::Elasticsearch(es) => es.ca_file = None,
         _ => {}
     }
+    profile.clear_resolved_vpn();
     profile.connection.set_credential(None);
     if let Some(account) = profile.connection.rdp_gateway_account_mut() {
         account.credential = None;
@@ -114,11 +115,19 @@ pub(super) fn profile_entries(profiles: &[Profile]) -> Result<BTreeMap<Uuid, Pos
     )
 }
 
+pub(super) fn vpn_entries(gateways: &[VpnProfile]) -> Result<BTreeMap<Uuid, Positioned>> {
+    positioned(gateways.iter().cloned().map(|mut vpn| {
+        vpn.gateway.set_credential(None);
+        (vpn.id, vpn)
+    }))
+}
+
 pub(super) fn document(config: &AppConfig) -> Result<Document> {
     Ok(Document {
         version: 1,
         settings: portable_settings(&config.settings)?,
         profiles: profile_entries(&config.profiles)?,
+        vpn_gateways: vpn_entries(&config.vpn_gateways)?,
         groups: positioned(config.groups.iter().map(|g| (g.id, g)))?,
         commands: positioned(config.quick_commands.iter().map(|c| (c.id, c)))?,
         hosts: BTreeMap::new(),
@@ -131,35 +140,7 @@ pub fn same_portable_config(a: &AppConfig, b: &AppConfig) -> bool {
     let (Ok(a_document), Ok(b_document)) = (document(a), document(b)) else {
         return false;
     };
-    fn references(
-        config: &AppConfig,
-    ) -> impl Iterator<
-        Item = (
-            Uuid,
-            Option<crate::config::CredentialRef>,
-            Option<crate::config::CredentialRef>,
-        ),
-    > + '_ {
-        config
-            .profiles
-            .iter()
-            .filter(|p| !matches!(p.connection, Connection::Local(_) | Connection::Sqlite(_)))
-            .map(|p| {
-                (
-                    p.id,
-                    p.connection.credential_ref(),
-                    p.connection
-                        .vpn_gateway()
-                        .and_then(|g| g.credential())
-                        .or_else(|| {
-                            p.connection
-                                .rdp_gateway_account()
-                                .and_then(|a| a.credential)
-                        }),
-                )
-            })
-    }
-    a_document == b_document && references(a).eq(references(b))
+    a_document == b_document && credential_sources(a).eq(credential_sources(b))
 }
 
 pub(super) fn hosts_map(hosts: &KnownHosts) -> Result<BTreeMap<String, Value>> {
@@ -263,6 +244,15 @@ pub(super) fn materialize(data: &Document, current: &AppConfig) -> Result<AppCon
     result.settings = restore_settings(&current.settings, &data.settings)?;
     result.groups = ordered(&data.groups, |g: &Group| g.id)?;
     result.quick_commands = ordered(&data.commands, |c: &QuickCommand| c.id)?;
+    result.vpn_gateways = ordered(&data.vpn_gateways, |vpn: &VpnProfile| vpn.id)?;
+    ensure!(
+        result
+            .vpn_gateways
+            .iter()
+            .all(|vpn| vpn.gateway.credential().is_none()),
+        "Unexpected device-local data in synchronized VPN gateway"
+    );
+    let existing = document(current)?;
     let mut remote = ordered(&data.profiles, |p: &Profile| p.id)?;
     let old: BTreeMap<_, _> = current.profiles.iter().map(|p| (p.id, p)).collect();
     for p in &mut remote {
@@ -280,7 +270,9 @@ pub(super) fn materialize(data: &Document, current: &AppConfig) -> Result<AppCon
                 ),
                 "Synchronized connection conflicts with a device-local connection"
             );
-            if device_identity_matches(data, p, original, &old)? {
+            if let Some(target) = data.target_identity(p.id)
+                && existing.target_identity(p.id).as_ref() == Some(&target)
+            {
                 restore_device_fields(&mut p.connection, &original.connection);
             }
         }
@@ -302,35 +294,9 @@ pub(super) fn materialize(data: &Document, current: &AppConfig) -> Result<AppCon
         })
         .collect();
     result.profiles.extend(remote);
+    result.resolve_vpn_profiles()?;
     result.validate()?;
     Ok(result)
-}
-
-fn device_identity_matches(
-    data: &Document,
-    target: &Profile,
-    original: &Profile,
-    old: &BTreeMap<Uuid, &Profile>,
-) -> Result<bool> {
-    fn matches(data: &Document, local: &Profile) -> Result<bool> {
-        let Some(portable) = portable_profile(local) else {
-            return Ok(false);
-        };
-        let Some(entry) = data.profiles.get(&local.id) else {
-            return Ok(false);
-        };
-        Ok(auth_identity(&entry.value["connection"])
-            == auth_identity(&serde_json::to_value(portable.connection)?))
-    }
-    if !matches(data, original)? {
-        return Ok(false);
-    }
-    if let Some(route) = target.connection.ssh_profile() {
-        return old
-            .get(&route)
-            .map_or(Ok(false), |previous| matches(data, previous));
-    }
-    Ok(true)
 }
 
 fn restore_device_fields(target: &mut Connection, local: &Connection) {

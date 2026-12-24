@@ -10,6 +10,9 @@ use rustterm::{
 
 impl ProfileForm {
     pub fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
+        if let Some(inputs) = self.vpn_editor_inputs() {
+            return inputs;
+        }
         if self.kind == ProfileKind::Rdp {
             return self.rdp_inputs(cx);
         }

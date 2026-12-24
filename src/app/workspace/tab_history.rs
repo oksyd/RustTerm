@@ -1,5 +1,6 @@
 use super::Workspace;
-use gpui::{Context, Window};
+use crate::app::route_labels::RouteLabels;
+use gpui::{Context, SharedString, Window};
 use rustterm::config::TabSwitchOrder;
 use std::collections::HashSet;
 
@@ -7,7 +8,13 @@ use std::collections::HashSet;
 pub(super) struct TabHistory {
     recent: Vec<usize>,
     // While Ctrl is held, keep the list stable and remember only the final choice.
-    pending: Option<usize>,
+    pending: Option<TabPreview>,
+}
+
+struct TabPreview {
+    tab: usize,
+    pane: usize,
+    detail: SharedString,
 }
 
 impl TabHistory {
@@ -21,7 +28,7 @@ impl TabHistory {
     }
 
     pub(super) fn preview(&self) -> Option<usize> {
-        self.pending
+        self.pending.as_ref().map(|target| target.tab)
     }
 
     pub(super) fn cancel(&mut self) -> bool {
@@ -76,6 +83,29 @@ pub(super) fn adjacent(index: usize, count: usize, reverse: bool) -> Option<usiz
 }
 
 impl Workspace {
+    // Resolve the group, actual route and directory once per key press. A
+    // repaint while Ctrl is down must not rebuild the connection tree.
+    fn tab_preview(&self, tab: &super::Tab, cx: &gpui::App) -> TabPreview {
+        let groups = self.tab_group_paths();
+        let routes = RouteLabels::new(&self.config);
+        let detail = self.tab_details(tab.focused, Some(&groups), &routes, cx);
+        TabPreview {
+            tab: tab.id,
+            pane: tab.focused,
+            detail: detail.join("  ·  ").into(),
+        }
+    }
+
+    pub(super) fn preview_target(&self, window: &Window) -> Option<(&super::Tab, &SharedString)> {
+        let host = self.host(window);
+        let preview = host.history.pending.as_ref()?;
+        let tab = host
+            .tabs
+            .iter()
+            .find(|tab| tab.id == preview.tab && tab.focused == preview.pane)?;
+        Some((tab, &preview.detail))
+    }
+
     pub(super) fn preview_tab_switch(
         &mut self,
         reverse: bool,
@@ -83,18 +113,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let order = self.config.settings.tab_switch_order;
-        let host = self.host_mut(window);
+        let host = self.host(window);
         let Some(tab) = host.selected() else { return };
         let current = host.history.preview().unwrap_or(tab.id);
-        host.history.pending = match order {
+        let target = match order {
             TabSwitchOrder::TabBar => host
                 .tabs
                 .iter()
                 .position(|tab| tab.id == current)
                 .and_then(|index| adjacent(index, host.tabs.len(), reverse))
-                .map(|index| host.tabs[index].id),
-            TabSwitchOrder::RecentlyUsed => host.history.step(current, reverse),
+                .map(|index| &host.tabs[index]),
+            TabSwitchOrder::RecentlyUsed => host
+                .history
+                .step(current, reverse)
+                .and_then(|id| host.tabs.iter().find(|tab| tab.id == id)),
         };
+        self.host_mut(window).history.pending = target.map(|tab| self.tab_preview(tab, cx));
         cx.notify();
     }
 
@@ -107,11 +141,13 @@ impl Workspace {
     }
 
     pub(super) fn commit_tab_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.host_mut(window).history.pending.take() else {
+        let destination = self.preview_target(window).map(|(tab, _)| tab.id);
+        if !self.host_mut(window).history.cancel() {
             return;
-        };
+        }
         let host = self.host(window);
-        if window.is_window_active()
+        if let Some(id) = destination
+            && window.is_window_active()
             && !self.lock_screen.locked
             && !self.closing
             && !host.ui.blocks_session_change()
@@ -127,6 +163,97 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn tab_preview_escape_keeps_a_held_tab_from_switching_on_ctrl_release(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let origin = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_profile(
+                rustterm::config::Profile::local("Second", Default::default()),
+                None,
+                window,
+                cx,
+            );
+            ws.primary.focused()
+        });
+        cx.run_until_parked();
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab escape");
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-tab").unwrap(),
+            is_held: true,
+        });
+        cx.simulate_modifiers_change(Default::default());
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), origin);
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.simulate_modifiers_change(Default::default());
+        cx.run_until_parked();
+        assert_ne!(owner.read_with(cx, |ws, _| ws.primary.focused()), origin);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn tab_preview_reveals_same_name_ssh_context_in_the_existing_footer(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        use rustterm::config::{Group, Profile};
+        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, ssh, sessions) = crate::app::test_ssh::with_session_outputs(
+            dir.path(),
+            [("/srv/one", "Ready"), ("/srv/two", "Ready")],
+            |_| {},
+        );
+        let [destination, origin] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.settings.tab_switch_order = TabSwitchOrder::RecentlyUsed;
+            let mut sessions = sessions.into_iter();
+            ["One", "Two"].map(|group| {
+                let group = Group::new(group);
+                let mut profile = Profile::ssh("Build", ssh.clone());
+                profile.group = Some(group.id);
+                ws.config.groups.push(group);
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Ok(sessions.next().unwrap()), slot, window, cx);
+                slot.id
+            })
+        });
+        cx.simulate_resize(size(px(1250.), px(720.)));
+        cx.run_until_parked();
+        let footer = cx.debug_bounds("focused-pane-status").unwrap();
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.run_until_parked();
+        let title = cx
+            .debug_bounds("tab-switch-title")
+            .expect("target name in footer");
+        let detail = cx
+            .debug_bounds("tab-switch-detail")
+            .expect("target group, host and directory");
+        cx.update(|window, cx| {
+            let (tab, detail) = owner.read(cx).preview_target(window).unwrap();
+            assert_eq!(tab.focused, destination);
+            assert!(detail.contains("One") && detail.contains("/srv/one"));
+            assert!(!detail.contains("/srv/two"));
+        });
+        assert!(title.size.width > px(0.) && detail.size.width > px(0.));
+        assert!(title.right() <= detail.left());
+        assert!(footer.top() <= title.center().y && footer.bottom() >= detail.center().y);
+        cx.simulate_resize(size(px(475.), px(430.)));
+        cx.run_until_parked();
+        let title = cx.debug_bounds("tab-switch-title").unwrap();
+        assert!(title.left() >= px(0.) && title.right() <= px(475.) && title.size.width > px(0.));
+        owner.read_with(cx, |ws, _| assert_eq!(ws.primary.focused(), origin));
+        cx.simulate_modifiers_change(Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| assert_eq!(ws.primary.focused(), destination));
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

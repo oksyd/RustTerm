@@ -160,6 +160,24 @@ impl Directory {
         self.entries.get(*self.order.get(row)?)
     }
 
+    /// Returning to an ancestor highlights the folder we came from. Only a
+    /// file explicitly entered in the address bar starts out checked.
+    pub(super) fn initial_cursor(&self, previous: Option<&Self>) -> Option<usize> {
+        if self.proposed.is_some() || !self.selected.is_empty() {
+            return (0..self.len()).find(|&row| self.is_selected(row));
+        }
+        let child = previous?
+            .path
+            .strip_prefix(&self.path)
+            .ok()?
+            .iter()
+            .next()?;
+        self.order.iter().position(|&i| {
+            let entry = &self.entries[i];
+            entry.is_dir && entry.path.file_name() == Some(child)
+        })
+    }
+
     /// A typed file path deliberately replaces the selection. Reopening a
     /// directory keeps entries by native path and kind, never by row number.
     pub(super) fn restore(

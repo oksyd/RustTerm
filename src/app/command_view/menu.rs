@@ -1,10 +1,10 @@
-use super::{CommandHistoryEvent, CommandHistoryView, CommandMenu};
+use super::{CommandHistoryEvent, CommandHistoryView, CommandMenu, Execution};
 use crate::app::ui::{self, Icon};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, KeyDownEvent, Pixels, Point, Window, anchored, div,
-    prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, KeyDownEvent, KeyUpEvent, Pixels, Point, Window,
+    anchored, div, prelude::*, px,
 };
-use rustterm::{config::Uuid, i18n::messages as i18n_key, i18n::tr};
+use rustterm::{config::Uuid, i18n::messages as i18n_key, i18n::tr, terminal::ShellCommand};
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -12,6 +12,23 @@ enum Action {
     Insert,
     CopyCommand,
     CopyOutput,
+}
+
+// Only hand focus back to the shell after the activation key is released.
+pub(super) enum Pressed {
+    Close,
+    Reveal(Execution),
+    Menu { menu: CommandMenu, space: bool },
+}
+
+impl Pressed {
+    fn matches(&self, key: &str) -> bool {
+        match self {
+            Self::Close => key == "escape",
+            Self::Menu { space: true, .. } => key == "space",
+            _ => matches!(key, "enter" | "return"),
+        }
+    }
 }
 
 const ACTIONS: [(Action, &str, Icon); 4] = [
@@ -47,63 +64,69 @@ impl CommandHistoryView {
         cx: &mut Context<Self>,
     ) {
         self.select(run, command, cx);
-        if self.selected_record(run, command, cx).is_none() {
-            return;
-        }
-        self.menu = Some(CommandMenu {
-            run,
-            command,
+        let target = Execution { run, command };
+        let mut menu = CommandMenu {
+            target,
             position,
             index: 0,
-        });
-        self.menu_scroll.scroll_to_item(0);
+        };
+        let Some(index) = ACTIONS
+            .iter()
+            .position(|(action, _, _)| self.command_for_action(target, *action, cx).is_ok())
+        else {
+            return;
+        };
+        menu.index = index;
+        self.menu = Some(menu);
+        self.menu_scroll.scroll_to_item(index);
         self.menu_focus.focus(window);
         cx.notify();
     }
 
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.pressed = None;
         self.focus.focus(window);
         cx.notify();
     }
 
-    fn action_disabled(&self, menu: CommandMenu, action: Action, cx: &App) -> Option<&'static str> {
-        let Some(command) = self.selected_record(menu.run, menu.command, cx) else {
-            return Some(i18n_key::TERMINAL_THE_SELECTED_COMMAND_IS_NO_LONGER_RETAINED_SELECT_ANOTHER_COMMAND);
+    fn command_for_action(
+        &self,
+        target: Execution,
+        action: Action,
+        cx: &App,
+    ) -> Result<&ShellCommand, &'static str> {
+        let Some(command) = self.selected_record(target, cx) else {
+            return Err(i18n_key::TERMINAL_THE_SELECTED_COMMAND_IS_NO_LONGER_RETAINED_SELECT_ANOTHER_COMMAND);
         };
         let terminal = self.terminal.read(cx);
-        match action {
+        let reason = match action {
+            Action::Reveal => terminal.command_location_unavailable(),
             Action::Insert if command.command.chars().any(char::is_control) => {
                 Some(i18n_key::COMMON_COMMANDS_WITH_CONTROL_CHARACTERS_CANNOT_BE_INSERTED)
             }
             Action::Insert if !terminal.is_running() => {
                 Some(i18n_key::COMMON_CONNECT_THE_TERMINAL_BEFORE_INSERTING_COMMANDS)
             }
-            Action::Insert if !terminal.can_insert_history_command(menu.run) => {
+            Action::Insert if !terminal.can_insert_history_command(target.run) => {
                 Some(i18n_key::TERMINAL_INSERT_REQUIRES_A_SINGLE_LINE_COMMAND_AND_AN_IDLE_SHELL)
             }
             Action::CopyOutput => super::command_output(command).err(),
             _ => None,
-        }
+        };
+        reason.map_or(Ok(command), Err)
     }
 
-    fn run_menu_action(
+    fn run_action(
         &mut self,
-        target: CommandMenu,
+        target: Execution,
         action: Action,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A reconnect or history eviction may have happened since the menu was drawn.
+        // Revalidate after a reconnect, a new command or history eviction.
         self.sync(cx);
-        if !self
-            .menu
-            .is_some_and(|menu| menu.run == target.run && menu.command == target.command)
-            || self.action_disabled(target, action, cx).is_some()
-        {
-            return;
-        }
-        let Some(command) = self.selected_record(target.run, target.command, cx) else {
+        let Ok(command) = self.command_for_action(target, action, cx) else {
             return;
         };
         match action {
@@ -120,7 +143,9 @@ impl CommandHistoryView {
             }
             Action::Reveal | Action::Insert => {}
         }
-        self.close_menu(window, cx);
+        if self.menu.is_some() {
+            self.close_menu(window, cx);
+        }
         match action {
             Action::Reveal => cx.emit(CommandHistoryEvent::Reveal {
                 run: target.run,
@@ -134,37 +159,156 @@ impl CommandHistoryView {
         }
     }
 
-    pub(super) fn menu_key(
+    pub(super) fn action_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(menu) = self.menu else {
-            return;
-        };
+    ) -> bool {
+        let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        match key {
-            "escape" => self.close_menu(window, cx),
-            "enter" | "return" | "space" => {
-                self.run_menu_action(menu, ACTIONS[menu.index].0, window, cx)
-            }
-            "up" | "down" | "tab" | "home" | "end" => {
-                let enabled: Vec<_> = ACTIONS
-                    .iter()
-                    .map(|(action, _, _)| self.action_disabled(menu, *action, cx).is_none())
-                    .collect();
-                let next = ui::popup::next_index(event, menu.index, &enabled);
-                if let Some(index) = next {
-                    self.menu.as_mut().unwrap().index = index;
-                    self.menu_scroll.scroll_to_item(index);
-                    cx.notify();
-                }
-            }
-            _ => {}
+        let copy = key == "c" && mods == gpui::Modifiers::secondary_key();
+        let enter = matches!(key, "enter" | "return") && !mods.modified();
+        let space = key == "space" && !mods.modified() && self.menu.is_some();
+        if self.menu.is_none()
+            && key != "escape"
+            && !(self.focus.is_focused(window) && (copy || enter))
+        {
+            return false;
         }
         window.prevent_default();
         cx.stop_propagation();
+        if !window.is_window_active() || matches!(self.pressed, Some(Pressed::Close)) {
+            return true;
+        }
+        if matches!(key, "up" | "down" | "tab" | "home" | "end") {
+            self.navigate_menu(event, cx);
+        } else if !event.is_held && key == "escape" {
+            self.pressed = Some(Pressed::Close);
+        } else if !event.is_held
+            && copy
+            && let Some(target) = self.selection_target()
+        {
+            self.pressed = None;
+            self.run_action(target, Action::CopyCommand, window, cx);
+        } else if !event.is_held && (enter || space) && self.pressed.is_none() {
+            self.pressed = self.pending_activation(space, cx);
+        }
+        true
+    }
+
+    fn pending_activation(&self, space: bool, cx: &App) -> Option<Pressed> {
+        let target = self.selection_target()?;
+        if let Some(menu) = self.menu {
+            self.command_for_action(target, ACTIONS[menu.index].0, cx)
+                .ok()?;
+            Some(Pressed::Menu { menu, space })
+        } else {
+            self.command_for_action(target, Action::Reveal, cx).ok()?;
+            Some(Pressed::Reveal(target))
+        }
+    }
+
+    pub(super) fn action_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pressed) = self.pressed.take_if(|p| p.matches(&event.keystroke.key)) else {
+            return;
+        };
+        window.prevent_default();
+        cx.stop_propagation();
+        if !window.is_window_active() {
+            return;
+        }
+        match pressed {
+            Pressed::Close if self.menu.is_some() => self.close_menu(window, cx),
+            Pressed::Close => cx.emit(CommandHistoryEvent::Close),
+            Pressed::Reveal(target) if self.focus.is_focused(window) => {
+                self.run_action(target, Action::Reveal, window, cx);
+            }
+            Pressed::Menu { menu, .. }
+                if self.menu_focus.is_focused(window)
+                    && self.menu.is_some_and(|current| {
+                        current.target == menu.target && current.index == menu.index
+                    }) =>
+            {
+                self.run_action(menu.target, ACTIONS[menu.index].0, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn navigate_menu(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu else {
+            return;
+        };
+        self.pressed = None;
+        let enabled =
+            ACTIONS.map(|(action, _, _)| self.command_for_action(menu.target, action, cx).is_ok());
+        if let Some(index) = ui::popup::next_index(event, menu.index, &enabled) {
+            self.menu = Some(CommandMenu { index, ..menu });
+            self.menu_scroll.scroll_to_item(index);
+            cx.notify();
+        }
+    }
+
+    fn menu_row(
+        &self,
+        menu: CommandMenu,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (action, label, icon) = ACTIONS[index];
+        let reason = self.command_for_action(menu.target, action, cx).err();
+        let shortcut = match action {
+            Action::Reveal => Some("Enter"),
+            Action::CopyCommand if cfg!(target_os = "macos") => Some("⌘C"),
+            Action::CopyCommand => Some("Ctrl+C"),
+            _ => None,
+        };
+        let hint = reason.or(matches!(action, Action::Insert)
+            .then_some(i18n_key::TERMINAL_INSERTS_A_DRAFT_AT_THE_SHELL_PROMPT_PRESS_ENTER_TO));
+        ui::popup::row(
+            ("command-context-action", index),
+            reason.is_none(),
+            menu.index == index,
+        )
+        .when(reason.is_none(), |row| {
+            row.on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if let Some(menu) = &mut this.menu
+                    && menu.index != index
+                {
+                    this.pressed = None;
+                    menu.index = index;
+                    cx.notify();
+                }
+            }))
+        })
+        .when_some(hint, |row, hint| {
+            row.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(hint).into())).into())
+        })
+        .child(ui::icon(icon))
+        .child(div().flex_1().min_w_0().truncate().child(tr(label)))
+        .when_some(shortcut, |row, shortcut| {
+            row.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(gpui::rgb(ui::colors().muted))
+                    .child(shortcut),
+            )
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if this
+                .menu
+                .is_some_and(|current| current.target == menu.target)
+            {
+                this.run_action(menu.target, action, window, cx);
+            }
+            cx.stop_propagation();
+        }))
     }
 
     pub(super) fn render_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
@@ -175,48 +319,16 @@ impl CommandHistoryView {
         let position = ui::popup::fit(menu.position, gpui::size(width, height), bounds).origin;
         let rendering = ui::RenderPolicy::for_window(window, cx);
         let popup = ui::popup::surface(rendering, "command-context-menu")
-            .w(width).max_h(height)
+            .w(width)
+            .max_h(height)
             .overflow_y_scroll()
             .map(ui::preserve_scroll_axes)
             .track_scroll(&self.menu_scroll)
             .track_focus(&self.menu_focus)
-            .on_key_down(cx.listener(Self::menu_key))
-            .on_any_mouse_down(|_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.close_menu(window, cx);
             }))
-            .children(
-                ACTIONS
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (action, label, icon))| {
-                        let reason = self.action_disabled(menu, action, cx);
-                        ui::popup::row(("command-context-action", index), reason.is_none(),menu.index == index)
-                    .when(reason.is_none(), |d| {
-                        d
-                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                if let Some(menu) = &mut this.menu && menu.index != index {
-                                    menu.index = index;
-                                    cx.notify();
-                                }
-                            }))
-                    })
-                    .when_some(reason.or(matches!(action, Action::Insert).then_some(
-                        i18n_key::TERMINAL_INSERTS_A_DRAFT_AT_THE_SHELL_PROMPT_PRESS_ENTER_TO,
-                    )), |d, hint| {
-                        d.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(hint).into())).into())
-                    })
-                    .child(ui::icon(icon))
-                    .child(div().flex_1().min_w_0().truncate().child(tr(label)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run_menu_action(menu, action, window, cx);
-                        cx.stop_propagation();
-                    }))
-                    }),
-            );
+            .children((0..ACTIONS.len()).map(|index| self.menu_row(menu, index, cx)));
         Some(
             anchored()
                 .position(position)

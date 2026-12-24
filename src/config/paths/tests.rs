@@ -12,9 +12,11 @@ fn fixture(root: &Path) -> AppPaths {
 
 fn with_workspace() -> WorkspaceState {
     let snapshot = WorkspaceSnapshot {
+        foreground: None,
         windows: vec![SavedWindow {
             tabs: vec![SavedTab {
                 pinned: false,
+                zoomed: false,
                 title: "Local".into(),
                 focused: 0,
                 layout: SavedLayout::Pane { index: 0 },

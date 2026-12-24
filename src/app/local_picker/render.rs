@@ -85,7 +85,10 @@ impl Picker {
             .items_center()
             .gap_2()
             .cursor_pointer()
-            .when(self.control == Control::Places, |d| d.bg(rgb(c.selected)))
+            .when(
+                self.menu.is_some() || self.control == Control::Places,
+                |d| d.bg(rgb(c.selected)),
+            )
             .hover(|s| s.bg(rgb(ui::colors().hover)))
             .child(ui::icon(ui::Icon::Desktop).text_color(rgb(c.muted)))
             .child(tr(key::PICKER_COMPUTER))
@@ -97,7 +100,8 @@ impl Picker {
                 })
                 .size(px(12.)),
             )
-            .on_click(cx.listener(|this, _, window, cx| this.open_places(window, cx)));
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|this, _, _, cx| this.open_places(cx)));
         let contents = if self.editing {
             div()
                 .min_w_0()
@@ -168,7 +172,7 @@ impl Picker {
             }
             path.into_any_element()
         };
-        let can_refresh = self.directory.is_some() && self.listing_state == ListingState::Ready;
+        let can_refresh = self.directory.is_some() && self.listing_state == ListingState::Idle;
         div()
             .h(px(38.))
             .w_full()
@@ -390,7 +394,7 @@ impl Picker {
             )
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                    if generation != this.generation || this.listing_state != ListingState::Ready {
+                    if generation != this.generation {
                         return;
                     }
                     let modifiers = event.modifiers();
@@ -462,9 +466,9 @@ impl Picker {
             .child(header(Column::Size).w(layout.size_width()).flex_none());
         let n = self.directory.as_deref().map_or(0, super::Directory::len);
         let body = if n == 0 {
-            let msg = if self.listing_state != ListingState::Ready {
+            let msg = if self.listing_state != ListingState::Idle {
                 key::TERMINAL_LOADING_FILES
-            } else if self.directory.is_none() {
+            } else if self.directory.is_none() || self.needs_refresh {
                 key::TERMINAL_COULD_NOT_READ_THIS_DIRECTORY_CHANGE_THE_PATH_AND_TRY
             } else {
                 key::TERMINAL_THIS_DIRECTORY_IS_EMPTY
@@ -473,17 +477,23 @@ impl Picker {
                 .flex_1()
                 .into_any_element()
         } else {
+            // GPUI retains a mouse press by element ID. A refreshed or sorted
+            // listing must not deliver it to the next file at the same row.
+            let ready = self.listing_ready();
+            let list_id = if ready {
+                "picker-files"
+            } else {
+                "picker-loading"
+            };
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
                 .pr(px(ui::SCROLLBAR_WIDTH))
-                .when(self.listing_state != ListingState::Ready, |d| {
-                    d.opacity(0.55)
-                })
+                .when(!ready, |d| d.opacity(0.55))
                 .child(
                     uniform_list(
-                        "picker-files",
+                        (list_id, self.generation),
                         n,
                         cx.processor(move |this, range: Range<usize>, _, cx| {
                             range

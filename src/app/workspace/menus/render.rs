@@ -1,4 +1,4 @@
-use super::{Menu, MenuAction, MenuItem};
+use super::{ChildMenu, Menu, MenuAction, MenuItem};
 use crate::app::ui::{Icon, icon};
 use crate::app::{pane::Pane, ui, window_frame::WindowFrame, workspace::Workspace};
 use gpui::{
@@ -112,11 +112,15 @@ impl Workspace {
         let width = match menu {
             Menu::Tab(_) => 240.,
             Menu::Notices(_) => 460.,
-            Menu::ConnectionType => 196.,
-            Menu::Tabs(_) if items.iter().any(|item| !item.details.is_empty()) => 440.,
+            Menu::ConnectionType | Menu::Create | Menu::Child(ChildMenu::NewConnection) => 196.,
+            Menu::Tabs(_) | Menu::Child(ChildMenu::RecentlyClosed(_))
+                if items.iter().any(|item| !item.details.is_empty()) =>
+            {
+                440.
+            }
             Menu::Tabs(_) => 320.,
             Menu::File => 320.,
-            Menu::Create | Menu::Child(_) | Menu::Profile(_) | Menu::Group(_) => 300.,
+            Menu::Child(_) | Menu::Profile(_) | Menu::Group(_) => 300.,
             _ => 380.,
         };
         let header = if menu.profile(&self.config.profiles).is_some() {
@@ -190,9 +194,13 @@ impl Workspace {
             );
         }
         let mut items = div()
-            .when(matches!(menu, Menu::Tabs(_)), |list| {
-                super::super::layout::reveal_on_resize(list, scroll, state.index, cx)
-            })
+            .when(
+                matches!(
+                    menu,
+                    Menu::Tabs(_) | Menu::Child(ChildMenu::RecentlyClosed(_))
+                ),
+                |list| ui::reveal_on_resize(list, scroll, state.index, cx),
+            )
             .id(if child {
                 "connection-submenu-items"
             } else {
@@ -265,9 +273,32 @@ impl Workspace {
                 }
                 _ => false,
             };
+            let title = match tab {
+                Some(tab) => self.workspace_tab_label(tab, self.pane_protected(tab.focused, cx)),
+                None => div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(caption.clone())
+                    .into_any_element(),
+            };
             items = items.child(
                 div()
-                    .id((if child { "submenu-item" } else { "menu-item" }, index))
+                    // GPUI carries the press across renders. Rows that move must
+                    // keep their own identity until the matching mouse release.
+                    .id(match action {
+                        MenuAction::ActivateTab(id) => ("switch-to-tab", id).into(),
+                        MenuAction::ReopenClosedTab(id) => ("reopen-tab", id).into(),
+                        MenuAction::ShowTransfers(target) => target.element_id(),
+                        MenuAction::ReviewRdpFiles => "review-rdp-files".into(),
+                        MenuAction::DisconnectDesktop(id) => {
+                            gpui::ElementId::from(("disconnect-desktop", id))
+                        }
+                        MenuAction::ReconnectDesktop(id) => {
+                            gpui::ElementId::from(("reconnect-desktop", id))
+                        }
+                        _ => (if child { "submenu-item" } else { "menu-item" }, index).into(),
+                    })
                     .when(
                         action == MenuAction::Session(super::PaneCommand::Zoom),
                         |row| row.debug_selector(|| "menu-zoom".into()),
@@ -275,7 +306,11 @@ impl Workspace {
                     .when_some(disabled, |row, reason| row.tooltip(ui::hint(tr(reason))))
                     .when(dynamic_label && enabled, |row| match tab {
                         Some(tab) => row.tooltip(Self::tab_hint(tab.id, caption.clone(), cx)),
-                        None => row.tooltip(ui::hint(caption.clone())),
+                        None => row.tooltip(ui::hint(if item.details.is_empty() {
+                            caption
+                        } else {
+                            format!("{caption}\n{}", item.details.join(" · "))
+                        })),
                     })
                     .h(px(item.height()))
                     .px_3()
@@ -327,7 +362,8 @@ impl Workspace {
                             .when(!checked, |d| {
                                 d.when_some(
                                     match action {
-                                        MenuAction::FilterType(Some(kind)) => Some(kind.icon()),
+                                        MenuAction::FilterType(Some(kind))
+                                        | MenuAction::NewProfile(kind) => Some(kind.icon()),
                                         MenuAction::ReviewRdpFiles => Some(Icon::Copy),
                                         MenuAction::ShowTransfers(target) => {
                                             Some(target.source.icon())
@@ -343,29 +379,17 @@ impl Workspace {
                                 )
                             }),
                     )
-                    .child(match tab {
-                        Some(tab) => {
-                            let title =
-                                self.workspace_tab_label(tab, self.pane_protected(tab.focused, cx));
-                            if item.details.is_empty() {
-                                title
-                            } else {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().flex().min_w_0().child(title))
-                                    .child(tab_details(&item.details))
-                                    .into_any_element()
-                            }
-                        }
-                        None => div()
+                    .child(if item.details.is_empty() {
+                        title
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .child(caption)
-                            .into_any_element(),
+                            .child(div().flex().min_w_0().child(title))
+                            .child(tab_details(&item.details))
+                            .into_any_element()
                     })
                     .when(submenu, |d| d.child(icon(Icon::ChevronRight).size(px(12.))))
                     .when(tab.is_some_and(|tab| tab.pinned), |d| {

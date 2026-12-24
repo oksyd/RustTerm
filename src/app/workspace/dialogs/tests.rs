@@ -5,6 +5,15 @@ use crate::app::workspace::NoticeSource;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
 use rustterm::config::{AppConfig, Profile, RdpConfig};
 
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let position = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"))
+        .center();
+    cx.simulate_click(position, Default::default());
+    cx.run_until_parked();
+}
+
 fn edit_ssh(
     owner: &gpui::Entity<Workspace>,
     cx: &mut VisualTestContext,
@@ -36,11 +45,6 @@ fn pending_forward_returns_save_test_and_enter_to_the_rule(app: &mut TestAppCont
     let (_directory, owner, cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(930.), px(650.)));
     let form = edit_ssh(&owner, cx);
-    let click = |cx: &mut VisualTestContext, selector| {
-        let position = cx.debug_bounds(selector).unwrap().center();
-        cx.simulate_click(position, Default::default());
-        cx.run_until_parked();
-    };
     click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
     form.update_in(cx, |form, _, cx| {
         form.scroll_handle().unwrap().scroll_to_bottom();
@@ -832,4 +836,296 @@ fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut Test
     cx.run_until_parked();
     assert!(scroll.offset().y < px(0.));
     assert_eq!(cx.debug_bounds("connection-auth-submit"), Some(submit));
+}
+
+fn edit_office_gateway(
+    app: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    gpui::Entity<Workspace>,
+    &mut VisualTestContext,
+    gpui::Entity<crate::app::forms::ProfileForm>,
+    rustterm::config::VpnProfile,
+) {
+    use rustterm::config::{CredentialRef, CstpGateway, Uuid, VpnGateway, VpnProfile};
+    let gateway = VpnProfile {
+        id: Uuid::new_v4(),
+        name: "Office".into(),
+        gateway: VpnGateway::AnyConnect(CstpGateway {
+            url: "https://office.example.invalid".into(),
+            username: "employee".into(),
+            credential: Some(CredentialRef::new()),
+        }),
+    };
+    let config = AppConfig {
+        vpn_gateways: vec![gateway.clone()],
+        ..Default::default()
+    };
+    let (_directory, owner, cx) = workspace(app, config);
+    cx.simulate_resize(size(px(960.), px(720.)));
+    let form = edit_ssh(&owner, cx);
+    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    click(cx, "ssh-tunnel");
+    cx.simulate_input("Office");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    click(cx, "manage-vpn");
+    (_directory, owner, cx, form, gateway)
+}
+
+#[gpui::test]
+fn gateway_cancel_protects_only_the_active_draft_and_resumes_the_same_field(
+    app: &mut TestAppContext,
+) {
+    let (_directory, owner, cx, form, gateway) = edit_office_gateway(app);
+    let name = form.read_with(cx, |form, cx| form.inputs(cx)[0].clone());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Renamed");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_KEEP_EDITING));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(name.read(cx).focus_handle().is_focused(window));
+        assert_eq!(name.read(cx).value(), "Renamed");
+    });
+    cx.simulate_keystrokes("escape");
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_DISCARD_CHANGES));
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert!(!form.read(cx).editing_vpn());
+        assert!(ws.modal_dirty(cx));
+        assert_eq!(ws.config.vpn_gateways, [gateway]);
+        assert_eq!(
+            form.read(cx)
+                .profile(&ws.config.profiles, cx)
+                .unwrap()
+                .vpn_profile,
+            Some(ws.config.vpn_gateways[0].id)
+        );
+    });
+    click(cx, "manage-vpn");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.has_pending_prompt(),
+        "the outer draft must not block closing an unchanged gateway"
+    );
+    assert!(!form.read_with(cx, |form, _| form.editing_vpn()));
+}
+
+#[gpui::test]
+fn gateway_held_escape_never_closes_a_second_layer(app: &mut TestAppContext) {
+    let (_directory, _owner, cx, form, _) = edit_office_gateway(app);
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+        is_held: true,
+    });
+    cx.run_until_parked();
+    assert!(form.read_with(cx, |form, _| form.editing_vpn()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!form.read_with(cx, |form, _| form.editing_vpn()));
+}
+
+#[gpui::test]
+fn gateway_cancel_delete_returns_to_the_unsaved_gateway(app: &mut TestAppContext) {
+    let (_directory, owner, cx, form, gateway) = edit_office_gateway(app);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("In progress");
+    click(cx, "delete-vpn");
+    assert!(form.read_with(cx, |form, _| form.deleting_vpn()));
+    cx.update(|window, cx| assert!(owner.read(cx).primary.ui.dialog.cancel.is_focused(window)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.config.vpn_gateways, [gateway]);
+        let editor = form.read(cx);
+        assert!(editor.editing_vpn() && !editor.deleting_vpn());
+        assert_eq!(editor.inputs(cx)[0].read(cx).value(), "In progress");
+    });
+}
+
+#[gpui::test]
+fn gateway_save_during_lock_keeps_the_password_field_focused(app: &mut TestAppContext) {
+    let (_dir, owner, cx, form, _) = edit_office_gateway(app);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Updated");
+    let password = owner.update_in(cx, |ws, window, cx| {
+        ws.config.app_lock.password_hash = Some(rustterm::app_lock::create("test lock").unwrap());
+        ws.save_modal(window, cx);
+        assert!(ws.modal_saving);
+        ws.lock_workspace(window, cx);
+        window.focused(cx).unwrap()
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert!(ws.lock_screen.locked && !ws.modal_saving);
+        assert_eq!(ws.config.vpn_gateways[0].name, "Updated");
+        assert!(!form.read(cx).editing_vpn());
+        assert!(
+            password.is_focused(window),
+            "hidden connection editor stole lock focus"
+        );
+    });
+}
+
+#[gpui::test]
+fn detached_quit_asks_the_window_that_owns_the_unsaved_connection(app: &mut TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    let other = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let pane = ws.primary.focused();
+        ws.open_profile(Profile::local("Main", Default::default()), None, window, cx);
+        ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        ws.pane_window(pane).unwrap()
+    });
+    let form = edit_ssh(&owner, cx);
+    cx.simulate_input("draft");
+    let before = owner.read_with(cx, |ws, cx| {
+        assert!(ws.modal_dirty(cx));
+        form.read(cx).inputs(cx)[0].read(cx).value().to_owned()
+    });
+    let mut detached = gpui::VisualTestContext::from_window(other, cx);
+    owner.update_in(&mut detached, |ws, window, cx| {
+        window.activate_window();
+        ws.menu_action(crate::app::workspace::menus::MenuAction::Quit, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    owner.read_with(cx, |ws, cx| {
+        assert!(cx.active_window() == Some(ws.primary.state.handle));
+        assert!(ws.primary.state.prompts.is_busy());
+    });
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_KEEP_EDITING));
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert!(!ws.closing && !ws.confirming_close);
+        assert!(ws.primary.ui.dialog.modal.is_some());
+        assert_eq!(ws.detached.len(), 1);
+        assert_eq!(form.read(cx).inputs(cx)[0].read(cx).value(), before);
+    });
+}
+
+#[gpui::test]
+fn gateway_quit_saves_the_gateway_then_checks_the_connection_separately(app: &mut TestAppContext) {
+    let (_directory, owner, cx, form, _) = edit_office_gateway(app);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Edited");
+    owner.update_in(cx, |ws, window, cx| assert!(!ws.request_exit(window, cx)));
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer(tr(i18n_key::COMMON_SAVE));
+    cx.run_until_parked();
+    assert!(
+        cx.has_pending_prompt(),
+        "the unfinished SSH draft still needs a decision"
+    );
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_KEEP_EDITING));
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.config.vpn_gateways[0].name, "Edited");
+        assert!(ws.config.profiles.iter().all(|p| p.vpn_profile.is_none()));
+        assert!(!form.read(cx).editing_vpn());
+        assert!(ws.modal_dirty(cx));
+        assert!(!ws.closing);
+    });
+}
+
+#[gpui::test]
+fn vpn_edits_commit_independently_and_used_gateways_cannot_be_deleted(app: &mut TestAppContext) {
+    let (_directory, owner, cx, form, gateway) = edit_office_gateway(app);
+    let delete_at = cx.debug_bounds("delete-vpn").unwrap().center();
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Shared");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| ws.save_modal(window, cx));
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.config.vpn_gateways[0].name, "Shared");
+        assert_eq!(ws.config.vpn_gateways[0].gateway, gateway.gateway);
+        assert!(ws.config.profiles.iter().all(|p| p.vpn_profile.is_none()));
+        let draft = form.read(cx).profile(&ws.config.profiles, cx).unwrap();
+        assert_eq!(draft.vpn_profile, Some(gateway.id));
+        assert_eq!(draft.connection.vpn_gateway(), Some(&gateway.gateway));
+    });
+    owner.update_in(cx, |ws, window, cx| ws.save_modal(window, cx));
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        let profile = ws
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.vpn_profile == Some(gateway.id))
+            .cloned()
+            .unwrap();
+        assert!(ws.config.remove_vpn_profile(gateway.id).is_err());
+        ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+    });
+    cx.run_until_parked();
+    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    click(cx, "manage-vpn");
+    assert!(cx.debug_bounds("vpn-affected-connections").is_some());
+    // GPUI retains old debug bounds. Dispatch the original click and check its effect.
+    cx.simulate_click(delete_at, Default::default());
+    cx.run_until_parked();
+    owner.read_with(cx, |ws,cx| {
+        assert!(matches!(&ws.primary.ui.dialog.modal,Some(Modal::Profile{form,..}) if form.read(cx).editing_vpn() && !form.read(cx).deleting_vpn()));
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws,cx| {
+        assert!(matches!(&ws.primary.ui.dialog.modal,Some(Modal::Profile{form,..}) if !form.read(cx).editing_vpn()));
+    });
+}
+
+#[gpui::test]
+fn cancelling_save_as_gateway_restores_the_private_route_draft(app: &mut TestAppContext) {
+    let (_directory, owner, cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(960.), px(720.)));
+    let form = edit_ssh(&owner, cx);
+    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    click(cx, "ssh-tunnel");
+    cx.simulate_input("AnyConnect");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let type_gateway = |cx: &mut VisualTestContext, url: &str, password: &str| {
+        let fields = form.read_with(cx, |form, cx| form.inputs(cx));
+        let index = usize::from(form.read_with(cx, |form, _| form.editing_vpn()));
+        for (input, value) in fields[index..].iter().zip([url, "user", password]) {
+            input.update(cx, |input, cx| input.set_value(value, cx));
+        }
+        cx.run_until_parked();
+    };
+    type_gateway(cx, "https://before.example.invalid", "before");
+    click(cx, "manage-vpn");
+    assert!(form.read_with(cx, |form, _| form.editing_vpn()));
+    type_gateway(cx, "https://after.example.invalid", "after");
+    cx.simulate_keystrokes("escape");
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_DISCARD_CHANGES));
+    cx.run_until_parked();
+    form.read_with(cx, |form, cx| {
+        assert!(!form.editing_vpn());
+        let (route, password) = form.gateway_for_test(&[], cx).unwrap();
+        let rustterm::config::VpnGateway::AnyConnect(gateway) = route else {
+            panic!("wrong route")
+        };
+        assert_eq!(gateway.url, "https://before.example.invalid");
+        assert!(password.is_some_and(|value| value.expose() == "before"));
+    });
+    click(cx, "manage-vpn");
+    form.update(cx, |form, cx| form.clear_sensitive(cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    form.read_with(cx, |form, cx| {
+        assert!(!form.editing_vpn());
+        assert!(
+            form.gateway_for_test(&[], cx).is_err(),
+            "cancelling after lock must not restore the password"
+        );
+    });
 }

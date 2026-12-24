@@ -1,10 +1,12 @@
-use super::super::connection_kind::matches_connection;
+use super::super::connection_kind::{ConnectionRank, describe_profile, matches_connection};
 use super::*;
+use crate::app::route_labels::RouteLabels;
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 type Groups = HashMap<Uuid, (usize, String)>;
+type ListOrder = HashMap<Uuid, (usize, usize)>;
 
 fn group_paths(config: &AppConfig) -> Groups {
     Group::tree(&config.groups)
@@ -16,8 +18,16 @@ fn group_paths(config: &AppConfig) -> Groups {
 
 #[derive(Default)]
 pub(super) struct QuickOpenResults {
-    cached: Option<(String, Rc<[Item]>)>,
+    cached: Option<SavedMatches>,
     groups: OnceCell<Groups>,
+    list_order: OnceCell<ListOrder>,
+}
+
+struct SavedMatches {
+    query: String,
+    scope: PaletteScope,
+    excluded: HashSet<Uuid>,
+    items: Rc<[Item]>,
 }
 
 impl QuickOpenResults {
@@ -25,48 +35,73 @@ impl QuickOpenResults {
         self.groups.get_or_init(|| group_paths(config))
     }
 
-    pub(super) fn items(&mut self, config: &AppConfig, recent: &[Uuid], query: &str) -> Rc<[Item]> {
-        if let Some((previous, items)) = &self.cached
-            && previous == query
+    fn list_order(&self, config: &AppConfig) -> &ListOrder {
+        self.list_order.get_or_init(|| {
+            let groups = self.groups(config);
+            config
+                .profiles
+                .iter()
+                .enumerate()
+                .map(|(index, profile)| {
+                    let group = profile.group.and_then(|id| groups.get(&id));
+                    (profile.id, (group.map_or(0, |(index, _)| *index), index))
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn items(
+        &mut self,
+        config: &AppConfig,
+        recent: &[Uuid],
+        query: &str,
+        scope: PaletteScope,
+        excluded: HashSet<Uuid>,
+    ) -> Rc<[Item]> {
+        if let Some(previous) = &self.cached
+            && previous.query == query
+            && previous.scope == scope
+            && previous.excluded == excluded
         {
-            return Rc::clone(items);
+            return Rc::clone(&previous.items);
         }
         let items = Rc::from(ranked_connections(
             config,
             recent,
             query,
-            PaletteScope::Connections,
+            scope,
             self.groups(config),
+            &excluded,
         ));
-        self.cached = Some((query.to_owned(), Rc::clone(&items)));
+        self.cached = Some(SavedMatches {
+            query: query.to_owned(),
+            scope,
+            excluded,
+            items: Rc::clone(&items),
+        });
         items
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.cached = None;
-        self.groups.take();
+        *self = Self::default();
     }
 }
 
-fn name_rank(name: &str, query: &str) -> u8 {
-    if name == query {
-        0
-    } else if name.starts_with(query) {
-        1
-    } else if name.contains(query) {
-        2
-    } else {
-        3
-    }
-}
-
+#[cfg(test)]
 pub(super) fn connection_items(
     config: &AppConfig,
     recent: &[Uuid],
     query: &str,
     scope: PaletteScope,
 ) -> Vec<Item> {
-    ranked_connections(config, recent, query, scope, &group_paths(config))
+    ranked_connections(
+        config,
+        recent,
+        query,
+        scope,
+        &group_paths(config),
+        &HashSet::new(),
+    )
 }
 
 fn ranked_connections(
@@ -75,6 +110,7 @@ fn ranked_connections(
     query: &str,
     scope: PaletteScope,
     groups: &Groups,
+    excluded: &HashSet<Uuid>,
 ) -> Vec<Item> {
     let query = query.trim().to_lowercase();
     let initial_list = scope == PaletteScope::Connections && query.is_empty();
@@ -90,21 +126,25 @@ fn ranked_connections(
             HashMap::new()
         };
     let mut matches = Vec::new();
+    let routes = RouteLabels::new(config);
     for (index, profile) in config.profiles.iter().enumerate() {
-        let mut detail = describe(&profile.connection);
+        if excluded.contains(&profile.id)
+            || matches!(scope, PaletteScope::TunnelUsers(tunnel) if profile.connection.ssh_profile() != Some(tunnel))
+        {
+            continue;
+        }
+        let mut detail = describe_profile(profile, &routes);
         let group = profile.group.and_then(|id| groups.get(&id));
         if let Some((_, path)) = group {
             detail.push_str(" · ");
             detail.push_str(path);
         }
-        let name = profile.name.to_lowercase();
-        let rank = name_rank(&name, &query);
-        if rank == 3 && !matches_connection(&query, profile, &profile.name, &detail) {
+        if !matches_connection(&query, profile, &profile.name, &detail) {
             continue;
         }
         matches.push((
             (
-                rank,
+                ConnectionRank::profile(profile, &query),
                 recent.get(&profile.id).copied().unwrap_or(usize::MAX),
                 if initial_list {
                     group.map_or(0, |(index, _)| *index)
@@ -120,13 +160,19 @@ fn ranked_connections(
     matches.sort_by_key(|(rank, ..)| *rank);
     matches
         .into_iter()
-        .take(128)
         .map(|(_, index, profile, detail)| Item {
             label: profile.name.clone().into(),
             detail: detail.into(),
-            action: Action::Connect {
-                index,
-                id: profile.id,
+            action: match scope {
+                PaletteScope::TunnelUsers(tunnel) => Action::EditRoute {
+                    index,
+                    id: profile.id,
+                    tunnel,
+                },
+                _ => Action::Connect {
+                    index,
+                    id: profile.id,
+                },
             },
         })
         .collect()
@@ -158,20 +204,13 @@ impl Workspace {
         let current = self.window_focus(window);
         let by_visit =
             initial && self.config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed;
-        let list_order = if initial && !by_visit {
-            let groups = self.ui_for(window).palette.quick_open.groups(&self.config);
-            self.config
-                .profiles
-                .iter()
-                .enumerate()
-                .map(|(index, profile)| {
-                    let group = profile.group.and_then(|id| groups.get(&id));
-                    (profile.id, (group.map_or(0, |(index, _)| *index), index))
-                })
-                .collect::<HashMap<_, _>>()
-        } else {
-            HashMap::new()
-        };
+        let list_order = (initial && !by_visit).then(|| {
+            self.ui_for(window)
+                .palette
+                .quick_open
+                .list_order(&self.config)
+        });
+        let routes = RouteLabels::new(&self.config);
         let mut items = self
             .picker_sessions(profile)
             .filter_map(|(host, pane, opened, view)| {
@@ -193,8 +232,8 @@ impl Workspace {
                 let mut detail = format!(
                     "{} · {} · {}",
                     location,
-                    view.status_text(cx),
-                    describe(&opened.connection)
+                    view.connection_status_text(cx),
+                    self.session_description(pane, opened, &routes)
                 );
                 if self.pane_profiles.saved_target(pane)
                     && let Some(group) = opened.group
@@ -242,7 +281,7 @@ impl Workspace {
                     initial && pane == current,
                     Reverse(visited),
                     list_order
-                        .get(&opened.id)
+                        .and_then(|order| order.get(&opened.id))
                         .copied()
                         .unwrap_or((usize::MAX, usize::MAX)),
                     other_window,
@@ -251,45 +290,60 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
         items.sort_by_key(|(rank, _)| *rank);
-        items.into_iter().take(128).map(|(_, item)| item).collect()
+        items.into_iter().map(|(_, item)| item).collect()
     }
 
-    fn session_rank(&self, item: &Item, query: &str, cx: &App) -> (bool, u8, bool, u8) {
-        let Action::Switch { pane, .. } = item.action else {
-            return (false, name_rank(&item.label.to_lowercase(), query), true, 0);
-        };
-        let mut name = name_rank(&item.label.to_lowercase(), query);
-        if let Some(original) = self.original_name_if_aliased(pane) {
-            name = name.min(name_rank(&original.to_lowercase(), query));
-        }
+    fn session_rank(
+        &self,
+        item: &Item,
+        query: &str,
+        cx: &App,
+    ) -> (bool, ConnectionRank, bool, ConnectionRank) {
+        let mut name = ConnectionRank::name(&item.label, query);
         let profile = self
-            .pane_profiles
-            .get(&pane)
-            .map_or(name, |p| name.min(name_rank(&p.name.to_lowercase(), query)));
+            .palette_connection_profile(item)
+            .map_or(name, |profile| ConnectionRank::profile(profile, query));
+        let Action::Switch { pane, .. } = item.action else {
+            return (false, profile, true, ConnectionRank::Name);
+        };
+        if let Some(original) = self.original_name_if_aliased(pane) {
+            name = name.min(ConnectionRank::name(&original, query));
+        }
         let inactive = self
             .panes
             .get(&pane)
             .is_none_or(|v| !v.is_running(cx) && !v.is_connecting(cx));
         (
             self.pane_profiles.previous_target(pane),
-            profile,
+            profile.min(name),
             inactive,
             name,
         )
     }
 
-    pub(super) fn quick_open_items(
-        &self,
-        saved: Rc<[Item]>,
+    pub(super) fn saved_matches(
+        &mut self,
+        scope: PaletteScope,
         query: &str,
         window: &Window,
-        cx: &App,
+        excluded: HashSet<Uuid>,
     ) -> Rc<[Item]> {
+        self.detached
+            .get_mut(&window.window_handle().window_id())
+            .map_or(&mut self.primary.ui, |host| &mut host.ui)
+            .palette
+            .quick_open
+            .items(
+                &self.config,
+                self.local.recent.ids(),
+                query,
+                scope,
+                excluded,
+            )
+    }
+
+    pub(super) fn quick_open_items(&mut self, query: &str, window: &Window, cx: &App) -> Results {
         let sessions = self.session_items(None, query, window, cx);
-        let Some(best_session) = sessions.first() else {
-            return saved;
-        };
-        let query = query.trim().to_lowercase();
         let mut singletons = HashSet::new();
         for item in &sessions {
             if let Action::Switch { pane, profile } = item.action
@@ -301,56 +355,34 @@ impl Workspace {
                 singletons.insert(profile);
             }
         }
-        let saved = saved.iter().filter(|item| {
-            !matches!(item.action, Action::Connect { id, .. } if singletons.contains(&id))
-        }).cloned().collect::<Vec<_>>();
+        let saved = self.saved_matches(PaletteScope::Connections, query, window, singletons);
+        let query = query.trim().to_lowercase();
         // A direct name or suffix match beats incidental matches in addresses.
         // On ties, prefer the live session and keep the new-session row explicit.
         let saved_first = saved.first().is_some_and(|first| {
-            self.session_rank(first, &query, cx) <= self.session_rank(best_session, &query, cx)
+            sessions.first().is_none_or(|best_session| {
+                self.session_rank(first, &query, cx) <= self.session_rank(best_session, &query, cx)
+            })
         });
-        let (mut first, second) = if saved_first {
-            (saved, sessions)
+        if saved_first {
+            Results::connections(saved, sessions.into())
         } else {
-            (sessions, saved)
-        };
-        first.truncate(128 - usize::from(!second.is_empty()));
-        first.extend(second.into_iter().take(128 - first.len()));
-        first.into()
+            Results::connections(sessions.into(), saved)
+        }
+    }
+
+    fn palette_connection_profile(&self, item: &Item) -> Option<&rustterm::config::Profile> {
+        match item.action {
+            Action::Switch { pane, .. } => self.pane_profiles.get(&pane),
+            Action::Connect { index, id } | Action::EditRoute { index, id, .. } => {
+                self.config.profiles.get(index).filter(|p| p.id == id)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn palette_connection(&self, item: &Item) -> Option<&Connection> {
-        let profile = match item.action {
-            Action::Switch { pane, .. } => self.pane_profiles.get(&pane),
-            Action::Connect { index, id } => self.config.profiles.get(index).filter(|p| p.id == id),
-            _ => None,
-        }?;
-        Some(&profile.connection)
+        self.palette_connection_profile(item)
+            .map(|profile| &profile.connection)
     }
-}
-
-pub(super) fn section(scope: PaletteScope, items: &[Item], index: usize) -> Option<gpui::Div> {
-    if scope != PaletteScope::Connections {
-        return None;
-    }
-    let open = |item: &Item| matches!(item.action, Action::Switch { .. });
-    let current = open(items.get(index)?);
-    if index > 0 && current == open(items.get(index - 1)?) {
-        return None;
-    }
-    let (id, label) = if current {
-        ("quick-open-sessions", i18n_key::WORKSPACE_OPEN_SESSIONS)
-    } else {
-        ("quick-open-saved", i18n_key::WORKSPACE_QUICK_OPEN_SAVED)
-    };
-    Some(
-        div()
-            .debug_selector(move || id.into())
-            .px_3()
-            .pt_2()
-            .pb_1()
-            .text_size(px(11.))
-            .text_color(rgb(ui::colors().muted))
-            .child(tr(label)),
-    )
 }

@@ -139,68 +139,87 @@ impl RdpView {
                     && this.state == State::Connected
                     && this.send(RdpCommand::SetDesktopLayout(requested), cx)
                 {
-                    this.watch_viewport(requested.size, cx);
+                    this.displays.response = None;
+                    this.displays
+                        .viewport
+                        .queued(requested.size, this.desktop_size);
                     this.desktop_scale = requested.desktop_scale;
-                    this.window_state.record_values(
-                        "rdp-resize-requested",
-                        [
-                            this.index as u64,
-                            u64::from(requested.size.0),
-                            u64::from(requested.size.1),
-                        ],
-                    );
                 }
                 cx.notify();
             });
         }));
     }
 
-    // This deadline is presentation-only. A late frame can still fulfill the
-    // request. Never reconnect or send extra display PDUs on a timer.
-    fn watch_viewport(&mut self, size: (u16, u16), cx: &mut Context<Self>) {
-        self.displays.viewport.sent(size, self.desktop_size);
-        self.displays.response = None;
-        if !matches!(self.displays.viewport, LastResize::Requested(_)) {
+    // A queued request can remain in rustrdp until capabilities are received
+    // or extended. Only a write receipt for this exact layout starts the timer.
+    pub(super) fn viewport_sent(&mut self, layout: RdpDesktopLayout, cx: &mut Context<Self>) {
+        if !matches!(self.displays.viewport, LastResize::Pending(size, ResizePhase::Queued | ResizePhase::Limited)
+            if size == layout.size && self.desktop_scale == layout.desktop_scale)
+        {
             return;
         }
+        self.displays.viewport = LastResize::Pending(layout.size, ResizePhase::Sent);
+        self.window_state.record_values(
+            "rdp-resize-requested",
+            [
+                self.index as u64,
+                u64::from(layout.size.0),
+                u64::from(layout.size.1),
+            ],
+        );
         let timeout = Duration::from_secs(self.config.timeout_secs);
         self.displays.response = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(timeout).await;
             let _ = this.update(cx, |view, cx| {
-                if view.unmatched_viewport(ResizeIssue::Timeout) {
-                    cx.notify();
-                }
+                view.unmatched_viewport(layout, ResizePhase::TimedOut);
+                cx.notify();
             });
         }));
     }
 
-    pub(super) fn unmatched_viewport(&mut self, issue: ResizeIssue) -> bool {
-        let target = match (self.displays.viewport, issue) {
-            (LastResize::Requested(target), _)
-            | (LastResize::Unmatched(target, _), ResizeIssue::Limit) => target,
-            _ => return false,
-        };
-        if target == self.desktop_size {
-            self.displays.observed(target);
-            return false;
+    pub(super) fn unmatched_viewport(&mut self, layout: RdpDesktopLayout, phase: ResizePhase) {
+        if !matches!(self.displays.viewport, LastResize::Pending(size, _)
+            if size == layout.size && self.desktop_scale == layout.desktop_scale)
+        {
+            return;
         }
-        self.displays.viewport = LastResize::Unmatched(target, issue);
+        self.displays.viewport = LastResize::Pending(layout.size, phase);
         self.displays.response = None;
-        true
+        self.displays.observed(self.desktop_size);
+    }
+
+    fn viewport_phase(&self) -> Option<ResizePhase> {
+        if self.zoom == Zoom::Dynamic
+            && self.follows_window()
+            && self.state == State::Connected
+            && !self.displays.switching()
+            && self.displays.debounce.is_none()
+            && let LastResize::Pending(target, phase) = self.displays.viewport
+            && target != self.desktop_size
+        {
+            Some(phase)
+        } else {
+            None
+        }
     }
 
     pub(super) fn can_retry_viewport(&self) -> bool {
-        self.state == State::Connected
-            && self.zoom == Zoom::Dynamic
-            && self.follows_window()
-            && !self.displays.switching()
-            && self.displays.debounce.is_none()
-            && matches!(self.displays.viewport, LastResize::Unmatched(..))
+        self.displays.ready && matches!(self.viewport_phase(), Some(ResizePhase::TimedOut))
+    }
+
+    pub(super) fn using_local_scaling(&self) -> bool {
+        self.viewport_phase().is_some_and(|phase| {
+            !self.displays.ready || matches!(phase, ResizePhase::TimedOut | ResizePhase::Limited)
+        })
     }
 
     pub(super) fn display_status(&self) -> Option<&'static str> {
-        if self.displays.switching() {
-            return Some(i18n_key::RDP_DISPLAY_WAITING);
+        if let Some(pending) = &self.displays.pending {
+            return Some(if pending.submitted {
+                i18n_key::RDP_DISPLAY_WAITING
+            } else {
+                i18n_key::RDP_DISPLAY_ADJUSTING
+            });
         }
         if self.zoom != Zoom::Dynamic || !self.follows_window() || self.state != State::Connected {
             return None;
@@ -208,14 +227,13 @@ impl RdpView {
         if self.displays.debounce.is_some() {
             return Some(i18n_key::RDP_DISPLAY_ADJUSTING);
         }
-        Some(match self.displays.viewport {
-            LastResize::Requested(target) if target != self.desktop_size => {
-                i18n_key::RDP_DISPLAY_WAITING
-            }
-            LastResize::Unmatched(_, ResizeIssue::Limit) => i18n_key::RDP_DISPLAY_LIMITED,
-            LastResize::Unmatched(..) if !self.displays.ready => i18n_key::RDP_DISPLAY_UNAVAILABLE,
-            LastResize::Unmatched(..) => i18n_key::RDP_DISPLAY_UNANSWERED,
-            _ => i18n_key::RDP_DISPLAY_MATCHED,
+        Some(match self.viewport_phase() {
+            Some(_) if !self.displays.ready => i18n_key::RDP_DISPLAY_LOCAL_SCALING,
+            Some(ResizePhase::Queued) => i18n_key::RDP_DISPLAY_ADJUSTING,
+            Some(ResizePhase::Sent) => i18n_key::RDP_DISPLAY_WAITING,
+            Some(ResizePhase::Limited) => i18n_key::RDP_DISPLAY_LIMITED,
+            Some(ResizePhase::TimedOut) => i18n_key::RDP_DISPLAY_UNANSWERED,
+            None => i18n_key::RDP_DISPLAY_MATCHED,
         })
     }
 

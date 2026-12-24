@@ -68,3 +68,42 @@ pub(in crate::app) fn workspace(
     });
     (directory, workspace, cx)
 }
+
+/// Identical destinations and bastions reached through two distinct VPNs.
+pub(in crate::app) fn routed_desktops() -> AppConfig {
+    use rustterm::config::{RdpConfig, SshConfig, Uuid, VpnGateway, VpnProfile, WireGuardGateway};
+    let mut config = AppConfig::default();
+    config.profiles.clear();
+    for site in ["West", "East"] {
+        let vpn = VpnProfile {
+            id: Uuid::new_v4(),
+            name: format!("{site} VPN"),
+            gateway: VpnGateway::WireGuard(WireGuardGateway {
+                endpoint: "relay.example.test:51820".into(),
+                credential: None,
+            }),
+        };
+        let mut hop = Profile::ssh(
+            "Bastion",
+            SshConfig {
+                host: "jump.example.test".into(),
+                username: "jump-user".into(),
+                ..Default::default()
+            },
+        );
+        hop.vpn_profile = Some(vpn.id);
+        let desktop = Profile::rdp(
+            "Desktop",
+            RdpConfig {
+                host: "desktop.example.test".into(),
+                username: "user".into(),
+                ssh_profile: Some(hop.id),
+                ..Default::default()
+            },
+        );
+        config.vpn_gateways.push(vpn);
+        config.profiles.extend([hop, desktop]);
+    }
+    config.resolve_vpn_profiles().unwrap();
+    config
+}

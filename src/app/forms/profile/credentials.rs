@@ -198,6 +198,7 @@ impl ProfileForm {
         self.vpn_password_cleared |= !self.vpn_password.read(cx).value().is_empty();
         self.vpn_password.update(cx, |input, cx| input.clear(cx));
         self.wireguard.clear_sensitive();
+        self.library.clear_sensitive();
         self.credentials.cleared_on_lock |= self.credentials.mode == Mode::Replace
             || !self.credentials.input.read(cx).value().is_empty();
         self.credentials

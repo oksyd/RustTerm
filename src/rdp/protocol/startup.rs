@@ -550,7 +550,7 @@ impl Handshake<'_> {
             }
             Event::SendTunnel { protocol, payloads } => self
                 .sidebands
-                .send(protocol, payloads, None)
+                .send(protocol, payloads, None, None)
                 .await
                 .map_err(|error| error.at_stage(ConnectionStage::Multitransport))?,
             Event::MultitransportSynchronized { packets } => {

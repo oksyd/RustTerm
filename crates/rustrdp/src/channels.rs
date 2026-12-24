@@ -78,6 +78,7 @@ pub(crate) enum ChannelEvent {
         generation: u64,
     },
     DisplayReady,
+    ViewportSubmitted(crate::Monitor),
     RemoteApp(crate::remote_app::RemoteAppEvent),
     #[cfg(feature = "graphics")]
     GraphicsOpened,
@@ -573,11 +574,21 @@ impl Channels {
         // Clipboard and RAIL (MS-RDPERP 1.5) require visible headers even for a single PDU.
         let endpoint_needs_header = matches!(channel.kind, Kind::Clipboard | Kind::Rail);
         let mut events = Vec::new();
+        let mut queued_fragment = false;
         for action in actions {
             let synchronize = matches!(action, Action::Synchronize(_));
             match action {
-                Action::Event(event) => events.push(event),
+                // Only static writes are queued during SUSPEND. A tunneled
+                // viewport and its receipt stay together in the current batch.
+                Action::Event(event @ ChannelEvent::ViewportSubmitted(_)) if queued_fragment => {
+                    self.queued.push(event);
+                }
+                Action::Event(event) => {
+                    queued_fragment = false;
+                    events.push(event);
+                }
                 Action::Send(message) | Action::Synchronize(message) => {
+                    queued_fragment = self.suspended;
                     if message.len() > self.limits.max_channel_message
                         || message.len() > u32::MAX as usize
                     {

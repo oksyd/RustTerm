@@ -239,23 +239,34 @@ fn enabled() -> bool {
 impl PortForward {
     pub fn validate(&self) -> Result<()> {
         if self.name.len() > 256 || self.name.chars().any(char::is_control) {
-            return Err(invalid(
-                i18n_key::CONNECTIONS_INVALID_SSH_PORT_FORWARDING_RULE,
-            ));
+            return Err(
+                invalid(i18n_key::CONNECTIONS_INVALID_SSH_PORT_FORWARDING_RULE)
+                    .at_field(i18n_key::PORTS_NAME),
+            );
         }
-        known_hosts::normalize_host(&self.bind_host)?;
-        if self.bind_port == 0 {
-            return Err(invalid(
-                i18n_key::CONNECTIONS_A_FORWARDING_PORT_MUST_BE_BETWEEN_1_AND_65535,
-            ));
-        }
-        if self.kind != ForwardKind::Dynamic {
-            known_hosts::normalize_host(&self.destination_host)?;
-            if self.destination_port == 0 {
+        let endpoint = |host: &str, port, host_field, port_field| {
+            known_hosts::normalize_host(host).map_err(|error| error.at_field(host_field))?;
+            if port == 0 {
                 return Err(invalid(
                     i18n_key::CONNECTIONS_A_FORWARDING_PORT_MUST_BE_BETWEEN_1_AND_65535,
-                ));
+                )
+                .at_field(port_field));
             }
+            Ok(())
+        };
+        endpoint(
+            &self.bind_host,
+            self.bind_port,
+            i18n_key::PORTS_BIND,
+            i18n_key::PORTS_LOCAL_PORT,
+        )?;
+        if self.kind != ForwardKind::Dynamic {
+            endpoint(
+                &self.destination_host,
+                self.destination_port,
+                i18n_key::PORTS_TARGET,
+                i18n_key::PORTS_TARGET_PORT,
+            )?;
         }
         Ok(())
     }

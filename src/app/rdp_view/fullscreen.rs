@@ -59,6 +59,7 @@ pub(super) struct ToolbarFocus {
     handles: [FocusHandle; ToolbarButton::ORDER.len()],
     pub(super) resume_remote: Option<control::ResumeControl>,
     pub(super) escape_pressed: bool,
+    activation: Option<(ToolbarButton, String)>,
 }
 
 impl ToolbarFocus {
@@ -67,12 +68,14 @@ impl ToolbarFocus {
             handles: std::array::from_fn(|_| cx.focus_handle()),
             resume_remote: None,
             escape_pressed: false,
+            activation: None,
         }
     }
 
     pub(super) fn reset_return(&mut self) {
         self.resume_remote = None;
         self.escape_pressed = false;
+        self.activation = None;
     }
 
     pub(super) fn handle(&self, button: ToolbarButton) -> &FocusHandle {
@@ -86,8 +89,8 @@ impl ToolbarFocus {
     }
 }
 
+#[derive(Default)]
 pub(super) struct ToolbarPosition {
-    fraction: f32,
     press: Option<TitlePress>,
     bounds: Bounds<Pixels>,
     handle_bounds: Bounds<Pixels>,
@@ -100,20 +103,7 @@ struct TitlePress {
     origin: Point<Pixels>,
     offset_x: Pixels,
     dragged: bool,
-}
-
-impl Default for ToolbarPosition {
-    fn default() -> Self {
-        Self {
-            fraction: 0.5,
-            press: None,
-            bounds: Bounds::default(),
-            handle_bounds: Bounds::default(),
-            pointer_in_trigger: false,
-            track_left: 0.,
-            travel: 0.,
-        }
-    }
+    preview: Option<f32>,
 }
 
 impl ToolbarPosition {
@@ -131,6 +121,7 @@ impl ToolbarPosition {
             origin: pointer,
             offset_x: pointer.x - self.bounds.left(),
             dragged: false,
+            preview: None,
         });
     }
 
@@ -145,7 +136,11 @@ impl ToolbarPosition {
         }
         let fraction =
             ((f32::from(pointer.x - press.offset_x) - self.track_left) / self.travel).clamp(0., 1.);
-        std::mem::replace(&mut self.fraction, fraction) != fraction
+        press.preview.replace(fraction) != Some(fraction)
+    }
+
+    fn preview(&self) -> Option<f32> {
+        self.press.as_ref()?.preview
     }
 
     pub(super) fn release(&mut self) {
@@ -159,7 +154,10 @@ impl ToolbarPosition {
 
 impl RdpView {
     pub(in crate::app) fn fullscreen_bar_position(&self) -> f32 {
-        self.toolbar_position.fraction
+        self.toolbar_position
+            .preview()
+            .or_else(|| self.window_state.rdp_toolbar_position.get())
+            .unwrap_or(0.5)
     }
 
     pub(in crate::app) fn set_fullscreen_bar_position(
@@ -167,10 +165,16 @@ impl RdpView {
         fraction: f32,
         cx: &mut Context<Self>,
     ) {
-        self.toolbar_position.fraction = fraction;
+        let position = (fraction != 0.5).then_some(fraction);
+        if self.window_state.rdp_toolbar_position.replace(position) != position {
+            cx.emit(PaneEvent::RdpToolbarMoved);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::app) fn reveal_fullscreen_bar(&mut self, cx: &mut Context<Self>) {
         self.show_fullscreen_bar(cx);
         self.hide_fullscreen_bar_later(cx);
-        cx.notify();
     }
 
     pub(super) fn show_toolbar_metrics(&self, window: &Window) -> bool {
@@ -375,27 +379,65 @@ impl RdpView {
         let Some(button) = self.toolbar_focus.focused(window) else {
             return false;
         };
-        let key = &event.keystroke;
-        match key.key.as_str() {
-            "tab" if !key.modifiers.modified() || key.modifiers == gpui::Modifiers::shift() => {
-                self.toolbar_focus
-                    .handle(button.adjacent(
-                        key.modifiers.shift,
-                        self.can_switch_desktop(),
-                        self.show_toolbar_metrics(window),
-                        window.window_controls().minimize,
-                    ))
-                    .focus(window);
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if !event.is_held {
+            self.toolbar_focus.activation = None;
+        }
+        if modifiers.modified() && !(key == "tab" && modifiers == gpui::Modifiers::shift()) {
+            return false;
+        }
+        let next = match key {
+            "left" | "right" | "tab" => Some(button.adjacent(
+                key == "left" || modifiers.shift,
+                self.can_switch_desktop(),
+                self.show_toolbar_metrics(window),
+                window.window_controls().minimize,
+            )),
+            "home" => Some(ToolbarButton::Pin),
+            "end" => Some(ToolbarButton::Exit),
+            "enter" | "space" => {
+                if !event.is_held && !self.toolbar_focus.escape_pressed {
+                    self.toolbar_focus.activation = Some((button, key.to_owned()));
+                }
+                None
             }
-            "escape" if !key.modifiers.modified() => {
+            "escape" => {
                 // Finish on key-up so a held Escape cannot repeat into the remote application.
                 self.toolbar_focus.escape_pressed |= !event.is_held;
+                None
             }
             _ => return false,
+        };
+        if let Some(next) = next {
+            self.toolbar_focus.handle(next).focus(window);
         }
         window.prevent_default();
         cx.stop_propagation();
         true
+    }
+
+    // GPUI synthesizes a click on key-up on whichever button currently has focus.
+    // Require the same local press, even when a menu was dismissed between events.
+    fn check_toolbar_release(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke.key;
+        if matches!(key.as_str(), "enter" | "space") {
+            let pressed = self
+                .toolbar_focus
+                .activation
+                .take_if(|(_, held)| held == key);
+            if !window.is_window_active()
+                || !pressed
+                    .is_some_and(|(button, _)| self.toolbar_focus.handle(button).is_focused(window))
+            {
+                window.prevent_default();
+            }
+        }
     }
 
     pub(super) fn connection_layout(&self) -> (f32, f32) {
@@ -535,6 +577,7 @@ impl RdpView {
                 }
             })
             .id(("rdp-floating-controls", index))
+            .capture_key_up(cx.listener(Self::check_toolbar_release))
             .child(self.render_toolbar_pin(cx).when(touch, touch_button))
             .child(self.render_session_title(cx).when(touch, touch_height))
             .when(self.show_toolbar_metrics(window), |bar| {
@@ -689,6 +732,7 @@ impl RdpView {
             spacer.style().flex_grow = Some(weight);
             spacer
         };
+        let fraction = self.fullscreen_bar_position();
         self.toolbar_track(window)
             .flex()
             .on_children_prepainted(move |children, _, cx| {
@@ -704,9 +748,9 @@ impl RdpView {
                     });
                 }
             })
-            .child(spacer(self.toolbar_position.fraction))
+            .child(spacer(fraction))
             .child(bar)
-            .child(spacer(1. - self.toolbar_position.fraction))
+            .child(spacer(1. - fraction))
             .into_any_element()
     }
 
@@ -814,6 +858,9 @@ impl RdpView {
     }
 
     fn finish_toolbar_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(fraction) = self.toolbar_position.preview() {
+            self.set_fullscreen_bar_position(fraction, cx);
+        }
         self.cancel_toolbar_drag();
         self.toolbar_hovered = self.toolbar_position.bounds.contains(&pointer);
         self.hide_fullscreen_bar_later(cx);
@@ -1198,9 +1245,17 @@ mod tests {
                 Some(ToolbarButton::Minimize)
             )
         });
-        cx.simulate_event(gpui::KeyUpEvent {
+        let release = gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
-        });
+        };
+        cx.simulate_event(release.clone());
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, PaneEvent::MinimizeWindow)),
+            "a key released over the toolbar was pressed elsewhere"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(release);
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
                 .any(|e| matches!(e, PaneEvent::MinimizeWindow))
@@ -1220,7 +1275,7 @@ mod tests {
                 view.fullscreen = true;
                 view.toolbar_visible = false;
                 view.toolbar_pinned = false;
-                view.toolbar_position.fraction = 0.25;
+                view.set_fullscreen_bar_position(0.25, cx);
                 cx.notify();
             });
         });
@@ -1402,7 +1457,7 @@ mod tests {
     fn fullscreen_toolbar_tracks_the_grab_point_and_clamps_to_either_edge() {
         let mut position = ToolbarPosition::default();
         // The pane starts at 100, with 600 pixels of horizontal travel.
-        assert_eq!(position.fraction, 0.5);
+        assert_eq!(position.preview(), None);
         position.bounds.origin.x = px(400.);
         position.track_left = 100.;
         position.travel = 600.;
@@ -1410,16 +1465,16 @@ mod tests {
         position.grab(at(427.));
         assert!(!position.move_to(at(427.)));
         assert!(position.move_to(at(577.)));
-        assert_eq!(position.fraction, 0.75);
+        assert_eq!(position.preview(), Some(0.75));
         assert!(position.move_to(at(-30.)));
-        assert_eq!(position.fraction, 0.);
+        assert_eq!(position.preview(), Some(0.));
         assert!(position.move_to(at(980.)));
-        assert_eq!(position.fraction, 1.);
+        assert_eq!(position.preview(), Some(1.));
         position.travel = 0.;
         assert!(!position.move_to(at(980.)));
         position.release();
         position.travel = 800.;
         assert!(!position.move_to(at(300.)));
-        assert_eq!(position.fraction, 1.);
+        assert_eq!(position.preview(), None);
     }
 }

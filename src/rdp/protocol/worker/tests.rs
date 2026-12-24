@@ -124,7 +124,7 @@ async fn terminal_paste_preserves_shift_for_local_and_remote_clipboards() {
         .unwrap()
         .unwrap();
     assert_eq!(formats[0], 3); // TPKT clipboard format list
-    assert!(worker.clipboard.deliveries.is_empty());
+    assert!(worker.deliveries.is_empty());
     worker.clipboard_packet(3, 1, &[]).await;
     let expected = crate::rdp::input_worker::test_session()
         .input(Input::PasteWithShift)
@@ -146,10 +146,10 @@ async fn terminal_paste_preserves_shift_for_local_and_remote_clipboards() {
             .unwrap();
         assert!(matches!(&expected[..], [Event::Send(packet)] if packet[..] == paste[..]));
         if remote {
-            assert!(worker.clipboard.deliveries.is_empty());
+            assert!(worker.deliveries.is_empty());
         } else {
-            assert_eq!(worker.clipboard.deliveries.len(), 1);
-            let delivered = worker.clipboard.deliveries.join_next().await;
+            assert_eq!(worker.deliveries.len(), 1);
+            let delivered = worker.deliveries.join_next().await;
             worker.delivered(delivered).await.unwrap();
         }
     }
@@ -2087,9 +2087,11 @@ async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions(
     let mut create = vec![0x10, 8];
     create.extend(b"Microsoft::Windows::RDS::DisplayControl\0");
     session.process(&dynamic_packet(&create)).unwrap();
-    let (socket, _peer) = tokio::io::duplex(65536);
+    // Force a partial write until the peer actually consumes the PDU.
+    let (socket, peer) = tokio::io::duplex(16);
+    let mut peer = Framed::new(peer);
     let (_source, mut commands) = commands::channel(16, 65536);
-    let (events, _received) = mpsc::channel(16);
+    let (events, mut received) = mpsc::channel(16);
     let (frames, _displayed) = watch::channel(None);
     let (_presented_sender, mut presented) = watch::channel(None);
     let (pointer, _) = watch::channel(None);
@@ -2108,6 +2110,7 @@ async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions(
         size: (1920, 1080),
         desktop_scale: 150,
     };
+    while received.try_recv().is_ok() {}
     let command = QueuedCommand::new(RdpCommand::SetDesktopLayout(layout), None);
     assert!(
         matches!(worker.command(command, None).await.unwrap(), Step::Outputs(packets) if packets.is_empty())
@@ -2116,15 +2119,12 @@ async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions(
     for field in [5_u32, 20, 1, 1280, 720] {
         limited.extend(field.to_le_bytes());
     }
+    assert!(received.is_empty());
+    let rejected = worker.session.process(&dynamic_packet(&limited)).unwrap();
+    worker.output(rejected, None, None, true).await.unwrap();
     assert!(matches!(
-        worker
-            .session
-            .process(&dynamic_packet(&limited))
-            .unwrap()
-            .as_slice(),
-        [Event::RequestRejected(rustrdp::Error::Limit(
-            "server display area"
-        ))]
+        received.try_recv(),
+        Ok(RdpEvent::ViewportLimited(target)) if target == layout
     ));
     assert!(
         worker
@@ -2146,11 +2146,22 @@ async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions(
     for field in [2_u32, 56, 40, 1, 1, 0, 0, 1920, 1080, 0, 0, 0, 150, 100] {
         expected.extend(field.to_le_bytes());
     }
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Send(packet) if packet.ends_with(&expected)))
-    );
+    worker.output(events, None, None, true).await.unwrap();
+    assert!(received.is_empty());
+    assert!(worker.deliveries.try_join_next().is_none());
+    let packet = timeout(Duration::from_secs(2), peer.read_pdu())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(packet.ends_with(&expected));
+    let delivered = timeout(Duration::from_secs(2), worker.deliveries.join_next())
+        .await
+        .unwrap();
+    worker.delivered(delivered).await.unwrap();
+    assert!(matches!(
+        received.try_recv(),
+        Ok(RdpEvent::ViewportSent(target)) if target == layout
+    ));
     assert!(
         worker
             .session
@@ -2158,6 +2169,41 @@ async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions(
             .unwrap()
             .is_empty()
     );
+
+    // Switching to Fit and back can request the same layout while the first
+    // write is still pending. Its receipt must not resolve the new request.
+    let request = || QueuedCommand::new(RdpCommand::SetDesktopLayout(layout), None);
+    let Step::Outputs(first) = worker.command(request(), None).await.unwrap() else {
+        panic!("expected the first viewport update");
+    };
+    worker.output(first, None, None, false).await.unwrap();
+    let cancel = QueuedCommand::new(RdpCommand::CancelDesktopLayout, None);
+    worker.command(cancel, None).await.unwrap();
+    let Step::Outputs(second) = worker.command(request(), None).await.unwrap() else {
+        panic!("expected the second viewport update");
+    };
+    worker.output(second, None, None, false).await.unwrap();
+    for latest in [false, true] {
+        let packet = timeout(Duration::from_secs(2), peer.read_pdu())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(packet.ends_with(&expected));
+        let delivered = timeout(Duration::from_secs(2), worker.deliveries.join_next())
+            .await
+            .unwrap();
+        worker.delivered(delivered).await.unwrap();
+        if latest {
+            assert!(
+                matches!(received.try_recv(), Ok(RdpEvent::ViewportSent(target)) if target == layout)
+            );
+        } else {
+            assert!(
+                received.is_empty(),
+                "a cancelled viewport receipt was published"
+            );
+        }
+    }
     worker.input_worker.finish(&mut commands).await.unwrap();
 }
 

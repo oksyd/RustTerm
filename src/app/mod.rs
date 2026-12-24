@@ -26,6 +26,7 @@ mod redis_view;
 mod resize;
 mod resource_monitor;
 mod resource_view;
+mod route_labels;
 mod startup_error;
 mod terminal_view;
 #[cfg(all(test, target_os = "linux"))]

@@ -155,31 +155,31 @@ pub struct DesktopPreview {
 enum LastResize {
     #[default]
     Settled,
-    Requested((u16, u16)),
-    Unmatched((u16, u16), ResizeIssue),
+    Pending((u16, u16), ResizePhase),
     Cancelled,
 }
 
 #[derive(Clone, Copy)]
-enum ResizeIssue {
-    Timeout,
-    Limit,
+enum ResizePhase {
+    Queued,
+    Sent,
+    TimedOut,
+    Limited,
 }
 
 impl LastResize {
-    fn sent(&mut self, requested: (u16, u16), displayed: (u16, u16)) {
+    fn queued(&mut self, requested: (u16, u16), displayed: (u16, u16)) {
         // A scale-only update need not change framebuffer dimensions. When
         // reversing a pending resize, its intermediate size can still arrive.
-        *self =
-            if requested != displayed || matches!(self, Self::Requested(_) | Self::Unmatched(..)) {
-                Self::Requested(requested)
-            } else {
-                Self::Settled
-            };
+        *self = if requested != displayed || matches!(self, Self::Pending(..)) {
+            Self::Pending(requested, ResizePhase::Queued)
+        } else {
+            Self::Settled
+        };
     }
 
     fn observed(&mut self, size: (u16, u16)) {
-        if matches!(*self, Self::Requested(target) | Self::Unmatched(target, _) if target == size) {
+        if matches!(*self, Self::Pending(target, _) if target == size) {
             *self = Self::Settled;
         }
     }
@@ -187,7 +187,7 @@ impl LastResize {
     fn current(self, size: (u16, u16), desktop_scale: u32) -> Option<RdpDesktopLayout> {
         let size = match self {
             Self::Settled => size,
-            Self::Requested(size) | Self::Unmatched(size, _) => size,
+            Self::Pending(size, _) => size,
             Self::Cancelled => return None,
         };
         Some(RdpDesktopLayout {
@@ -899,18 +899,28 @@ impl RdpView {
             .map(|source| (source, Direction::Upload))
     }
 
-    pub fn request_disconnect_or_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_disconnect(self.menu_control(), window, cx);
+    pub(in crate::app) fn request_reconnect(&self, cx: &mut Context<Self>) {
+        if self.can_retry_now() {
+            cx.emit(PaneEvent::Reconnect(self.index));
+        }
     }
 
-    fn request_disconnect(
+    pub(in crate::app) fn request_disconnect(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_disconnect(self.menu_control(), window, cx);
+    }
+
+    fn confirm_disconnect(
         &mut self,
         resume: Option<control::ResumeControl>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((source, direction)) = self.active_transfer() else {
-            self.disconnect_or_reconnect(cx);
+            self.disconnect_if_running(cx);
             return;
         };
         let Some(permit) = self.begin_local_prompt(resume, cx) else {
@@ -934,25 +944,22 @@ impl RdpView {
                 }
                 view.prompt_resume = None;
                 if decision == transfer::DisconnectDecision::Confirm
-                    && view.is_running()
                     && view
                         .active_transfer()
                         .is_none_or(|(current, _)| current == source)
                 {
-                    view.disconnect_or_reconnect(cx);
+                    view.disconnect_if_running(cx);
                 }
             },
         );
     }
 
-    pub(in crate::app) fn disconnect_or_reconnect(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn disconnect_if_running(&mut self, cx: &mut Context<Self>) {
         if self.is_running() {
             self.close_application_windows(cx);
             self.disconnect();
             cx.emit(PaneEvent::Activity);
             cx.notify();
-        } else if self.can_retry_now() {
-            cx.emit(PaneEvent::Reconnect(self.index));
         }
     }
 
@@ -1054,66 +1061,41 @@ impl RdpView {
         let Some(sender) = &self.sender else {
             return false;
         };
-        if let Err(error) = sender.try_send(command) {
-            self.window_state
-                .record(error.diagnostic_code(), self.index);
-            if error == rustterm::rdp::RdpError::FileSelection {
+        use rustterm::rdp::RdpError;
+        match sender.try_send(command) {
+            Ok(()) => return true,
+            // The command receiver closes before the worker delivers its final
+            // event. Keep that event authoritative for diagnostics and retries.
+            Err(RdpError::Disconnected) => return false,
+            Err(error @ RdpError::FileSelection) => {
+                self.window_state
+                    .record(error.diagnostic_code(), self.index);
                 self.clipboard.feedback = Some(clipboard::Feedback::Rejected(error));
-                cx.emit(PaneEvent::Activity);
-                cx.notify();
-                return false;
             }
-            if error == rustterm::rdp::RdpError::InputBusy {
+            Err(error @ RdpError::InputBusy) => {
+                self.window_state
+                    .record(error.diagnostic_code(), self.index);
                 // The mailbox reserves a release after accepted input. Release
                 // local capture too, so a rejected key cannot leave held state
                 // or an unfinished clipboard gesture on either side.
                 self.drop_control();
                 self.clipboard.begin();
-                self.clipboard.clear_files();
                 self.file_export_snapshot = None;
                 self.notice = Some(i18n_key::RDP_RDP_INPUT_IS_TEMPORARILY_BUSY_PLEASE_RETRY);
-                cx.emit(PaneEvent::Activity);
-                cx.notify();
-                return false;
             }
-            sender.close();
-            self.sender = None;
-            self.performance.flush(&self.window_state, self.index);
-            self.state = State::Failed;
-            self.error = Some(Message::from_error(error));
-            self.drop_control();
-            self.notice = None;
-            self.clipboard = clipboard::ClipboardState::default();
-            self.incoming_files = None;
-            self.file_export_snapshot = None;
-            cx.emit(PaneEvent::Activity);
-            cx.notify();
-            return false;
+            Err(error) => {
+                self.close_application_windows(cx);
+                self.finish_connection(Err(error));
+            }
         }
-        true
+        cx.emit(PaneEvent::Activity);
+        cx.notify();
+        false
     }
 
     fn disconnect(&mut self) {
-        self.pending_launch = None;
-        self.displays = Default::default();
-        self.shares = Default::default();
-        #[cfg(target_os = "linux")]
-        self.clear_monitor_windows();
-        self.reconnect_ticket = None;
-        self.content_publication = None;
-        self.invalidate_frame_acknowledgements();
-        self.performance.flush(&self.window_state, self.index);
-        self.reconnect_policy = ReconnectPolicy::Manual;
         self.menu = None;
-        self.drop_control();
-        if let Some(sender) = self.sender.take() {
-            sender.close();
-        }
-        self.state = State::Disconnected;
-        self.notice = None;
-        self.clipboard = clipboard::ClipboardState::default();
-        self.incoming_files = None;
-        self.file_export_snapshot = None;
+        self.finish_connection(Ok(()));
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -1311,7 +1293,7 @@ mod tests {
             size: (1280, 720),
             desktop_scale: 100,
         };
-        last.sent(requested.size, (800, 600));
+        last.queued(requested.size, (800, 600));
         for (received, next) in [
             ((800, 600), None),
             ((1024, 768), None),
@@ -1325,7 +1307,7 @@ mod tests {
                 "received {received:?}"
             );
             if let Some(request) = next {
-                last.sent(request.size, received);
+                last.queued(request.size, received);
             }
         }
         assert_eq!(
@@ -1339,10 +1321,10 @@ mod tests {
         let small = (800, 600);
         let large = (1280, 720);
         let mut last = LastResize::Settled;
-        last.sent(small, small);
+        last.queued(small, small);
         assert_eq!(last.current(large, 150).unwrap().size, large);
-        last.sent(large, small);
-        last.sent(small, small);
+        last.queued(large, small);
+        last.queued(small, small);
         last.observed(large);
         assert_eq!(last.current(large, 150).unwrap().size, small);
         last.observed(small);

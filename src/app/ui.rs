@@ -878,6 +878,64 @@ mod tests {
     }
 }
 
+/// Reveal a newly focused item once its layout is measured.
+pub(super) fn reveal_bounds(
+    scroll: &gpui::ScrollHandle,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    prefer_top: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let viewport = scroll.bounds();
+    let top = viewport.top() + px(6.);
+    let bottom = viewport.bottom() - px(6.);
+    let delta = if bounds.top() < top || (prefer_top && bounds.size.height > bottom - top) {
+        top - bounds.top()
+    } else if bounds.bottom() > bottom {
+        bottom - bounds.bottom()
+    } else {
+        px(0.)
+    };
+    let mut offset = scroll.offset();
+    offset.y = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
+    if offset != scroll.offset() {
+        let scroll = scroll.clone();
+        // Apply the measured offset after layout, even in an idle dialog.
+        window.defer(cx, move |window, _| {
+            scroll.set_offset(offset);
+            window.refresh();
+        });
+    }
+}
+
+// GPUI resolves scroll_to_item against the previous viewport. A newly shown
+// or resized list may need one more reveal after its actual bounds are known.
+pub(super) fn reveal_on_resize<T: 'static>(
+    list: gpui::Div,
+    scroll: &gpui::ScrollHandle,
+    index: usize,
+    cx: &Context<T>,
+) -> gpui::Div {
+    let scroll = scroll.clone();
+    let previous = scroll.bounds();
+    let view = cx.entity_id();
+    list.on_children_prepainted(move |_, _, cx| {
+        let bounds = scroll.bounds();
+        if bounds != previous
+            && let Some(item) = scroll.bounds_for_item(index)
+            && !(item + scroll.offset()).is_contained_within(&bounds)
+        {
+            scroll.scroll_to_item(index);
+            cx.defer(move |cx| cx.notify(view));
+        }
+    })
+}
+
+pub(super) fn page_rows(scroll: &gpui::UniformListScrollHandle, row_height: f32) -> usize {
+    let height = scroll.0.borrow().base_handle.bounds().size.height;
+    (f32::from(height) / row_height).floor().max(1.) as usize
+}
+
 /// Destination in a list of selectable rows. Section headings are excluded by the caller.
 pub(super) fn list_destination(
     key: &str,

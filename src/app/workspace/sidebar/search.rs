@@ -1,14 +1,15 @@
-use super::{LibraryItem, LibraryRow, Workspace, library_sections};
+use super::{LibraryItem, LibraryPosition, LibraryRow, Workspace, library_sections};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
 use gpui::{AnyElement, App, Context, Entity, Subscription, Window};
 use rustterm::config::Uuid;
+pub(super) use ui::speed_search::highlighted;
 #[cfg(test)]
 use ui::speed_search::match_ranges;
-pub(super) use ui::speed_search::{highlighted, next_match};
 
 pub(in crate::app::workspace) struct LibrarySearch {
     pub(in crate::app::workspace) query: Entity<TextInput>,
+    origin: Option<LibraryPosition>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -30,6 +31,7 @@ impl LibrarySearch {
         ];
         Self {
             query,
+            origin: None,
             _subscriptions: subscriptions,
         }
     }
@@ -77,7 +79,16 @@ impl Workspace {
         self.library_search.query.read(cx).focus(window);
     }
 
+    pub(super) fn cancel_library_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(origin) = self.library_search.origin.take() {
+            self.restore_library_position(origin, cx);
+        }
+        self.clear_library_search(cx);
+    }
+
+    // Explicit actions such as a click or Enter retain the chosen row.
     pub(in crate::app::workspace) fn clear_library_search(&mut self, cx: &mut Context<Self>) {
+        self.library_search.origin = None;
         self.library_search
             .query
             .update(cx, |input, cx| input.clear(cx));
@@ -107,18 +118,19 @@ impl Workspace {
     pub(super) fn update_library_match(&mut self, cx: &mut Context<Self>) {
         let query = self.library_search.query.read(cx).value().trim();
         if query.is_empty() {
-            cx.notify();
+            self.cancel_library_search(cx);
             return;
         }
         let rows = self.library_rows(cx);
+        let origin = self.library_search.origin.get_or_insert_with(|| {
+            LibraryPosition::capture(&rows, self.library_selection, &self.sidebar_scroll)
+        });
         let matches = matching_rows(&rows, query);
-        let selected = matches
-            .iter()
-            .copied()
-            .find(|&index| Some(rows[index].item) == self.library_selection)
-            .or_else(|| matches.first().copied());
+        let anchor = self.library_selection.or(origin.selection);
+        let cursor = rows.iter().position(|row| Some(row.item) == anchor);
+        let selected = ui::speed_search::nearest_match(&matches, cursor);
+        self.library_selection = selected.map(|index| rows[index].item);
         if let Some(index) = selected {
-            self.library_selection = Some(rows[index].item);
             self.sidebar_scroll.scroll_to_item(index);
         }
         cx.notify();
@@ -142,13 +154,11 @@ pub(super) fn visible_rows(
                 section.path
             },
         });
-        if !section.collapsed {
-            rows.extend(section.profiles.into_iter().map(|(_, profile)| LibraryRow {
-                item: LibraryItem::Profile(profile.id),
-                parent: profile.group,
-                name: profile.name.clone(),
-            }));
-        }
+        rows.extend(section.profiles.into_iter().map(|(_, profile)| LibraryRow {
+            item: LibraryItem::Profile(profile.id),
+            parent: profile.group,
+            name: profile.name.clone(),
+        }));
     }
     rows
 }
@@ -159,7 +169,7 @@ pub(super) fn matching_rows(rows: &[LibraryRow], query: &str) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LibraryItem, match_ranges, matching_rows, next_match, visible_rows};
+    use super::{LibraryItem, match_ranges, matching_rows, visible_rows};
     use std::collections::HashSet;
 
     #[test]
@@ -230,17 +240,5 @@ mod tests {
             let actual: Vec<_> = ranges.iter().map(|range| &name[range.clone()]).collect();
             assert_eq!(actual, expected, "{name}: {query}");
         }
-    }
-
-    #[test]
-    fn navigation_wraps_only_through_matches_and_handles_no_match() {
-        let matches = [1, 4, 7];
-        assert_eq!(next_match(&matches, 1, false), Some(4));
-        assert_eq!(next_match(&matches, 7, false), Some(1));
-        assert_eq!(next_match(&matches, 1, true), Some(7));
-        assert_eq!(next_match(&matches, usize::MAX, false), Some(1));
-        assert_eq!(next_match(&matches, usize::MAX, true), Some(7));
-        assert_eq!(next_match(&[4], 4, false), Some(4));
-        assert_eq!(next_match(&[], 4, false), None);
     }
 }

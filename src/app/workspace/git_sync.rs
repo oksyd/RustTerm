@@ -439,12 +439,8 @@ impl Workspace {
                     let edited = !same_portable_config(&original, &this.config);
                     let needs_rebase = edited || this.save_again;
                     if needs_rebase || warning.is_some() {
-                        this.persisted_credentials.extend(
-                            applied
-                                .profiles
-                                .iter()
-                                .flat_map(rustterm::config::Profile::credential_references),
-                        );
+                        this.persisted_credentials
+                            .extend(applied.credential_references());
                     }
                     let merged = if needs_rebase {
                         rebase_local_edits(&original, &this.config, applied)

@@ -14,10 +14,15 @@ use std::sync::Arc;
 
 mod menu;
 
-#[derive(Clone, Copy)]
-struct CommandMenu {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Execution {
     run: Uuid,
     command: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CommandMenu {
+    target: Execution,
     position: Point<Pixels>,
     index: usize,
 }
@@ -47,13 +52,15 @@ pub struct CommandHistoryView {
     integration_enabled: bool,
     integration_available: bool,
     insertion_available: bool,
+    location_unavailable: Option<&'static str>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     bounds: Option<Bounds<Pixels>>,
     menu: Option<CommandMenu>,
+    pressed: Option<menu::Pressed>,
     menu_focus: FocusHandle,
     menu_scroll: ScrollHandle,
-    _menu_blur: Subscription,
+    _window_events: [Subscription; 3],
     _observe: Subscription,
 }
 
@@ -90,8 +97,10 @@ impl CommandHistoryView {
         let integration_available = terminal.read(cx).can_enable_shell_integration(cx);
         let insertion_available =
             run.is_some_and(|run| terminal.read(cx).can_insert_history_command(run));
+        let location_unavailable = terminal.read(cx).command_location_unavailable();
+        let focus = cx.focus_handle().tab_stop(true);
         let menu_focus = cx.focus_handle();
-        let _menu_blur = Self::menu_blur(&menu_focus, window, cx);
+        let _window_events = Self::window_events(&focus, &menu_focus, window, cx);
         Self {
             terminal,
             run,
@@ -100,29 +109,46 @@ impl CommandHistoryView {
             integration_enabled,
             integration_available,
             insertion_available,
-            focus: cx.focus_handle().tab_stop(true),
+            location_unavailable,
+            focus,
             scroll: ScrollHandle::new(),
             bounds: None,
             menu: None,
+            pressed: None,
             menu_focus,
             menu_scroll: ScrollHandle::new(),
-            _menu_blur,
+            _window_events,
             _observe,
         }
     }
 
-    fn menu_blur(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
-        cx.on_blur(focus, window, |this: &mut Self, _, cx| {
-            if this.menu.take().is_some() {
-                cx.notify();
-            }
-        })
+    fn window_events(
+        focus: &FocusHandle,
+        menu_focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 3] {
+        [
+            cx.on_blur(menu_focus, window, |this, _, cx| {
+                if this.menu.take().is_some() {
+                    this.pressed = None;
+                    cx.notify();
+                }
+            }),
+            cx.on_focus_out(focus, window, |this, _, _, _| this.pressed = None),
+            cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.pressed = None;
+                }
+            }),
+        ]
     }
 
     pub fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.pressed = None;
         self.bounds = None;
-        self._menu_blur = Self::menu_blur(&self.menu_focus, window, cx);
+        self._window_events = Self::window_events(&self.focus, &self.menu_focus, window, cx);
     }
 
     pub fn focus(&self, window: &mut Window, _: &App) {
@@ -135,20 +161,26 @@ impl CommandHistoryView {
         let integration_enabled = terminal.history_integration_enabled();
         let integration_available = terminal.can_enable_shell_integration(cx);
         let insertion_available = run.is_some_and(|run| terminal.can_insert_history_command(run));
+        let location_unavailable = terminal.command_location_unavailable();
         if self.menu.is_some_and(|menu| {
-            Some(menu.run) != run
-                || !records.iter().any(|record| record.id == menu.command)
+            Some(menu.target.run) != run
+                || !records
+                    .iter()
+                    .any(|record| record.id == menu.target.command)
                 || !terminal.history_actions_allowed(cx)
         }) {
             self.menu = None;
+            self.pressed = None;
             cx.notify();
         }
         let actions_changed = self.integration_enabled != integration_enabled
             || self.integration_available != integration_available
+            || self.location_unavailable != location_unavailable
             || self.insertion_available != insertion_available;
         self.integration_enabled = integration_enabled;
         self.integration_available = integration_available;
         self.insertion_available = insertion_available;
+        self.location_unavailable = location_unavailable;
         if self.run == run && Arc::ptr_eq(&records, &self.records) {
             if actions_changed {
                 cx.notify();
@@ -172,7 +204,7 @@ impl CommandHistoryView {
             return Selection::Latest;
         }
         if let Some(menu) = self.menu {
-            return Selection::Reading(menu.command);
+            return Selection::Reading(menu.target.command);
         }
         match self.selection {
             Selection::Latest if self.scroll.offset().y < px(0.) => self
@@ -218,6 +250,7 @@ impl CommandHistoryView {
     fn select(&mut self, run: Uuid, id: u64, cx: &mut Context<Self>) {
         self.sync(cx);
         if self.run == Some(run) && self.records.iter().any(|command| command.id == id) {
+            self.pressed = None;
             self.selection = if self.records.last().is_some_and(|last| last.id == id) {
                 Selection::Latest
             } else {
@@ -227,23 +260,27 @@ impl CommandHistoryView {
         }
     }
 
-    fn selected_record(&self, run: Uuid, id: u64, cx: &App) -> Option<&ShellCommand> {
-        (self.run == Some(run)
-            && self.selected_id() == Some(id)
-            && self.terminal.read(cx).history_run() == Some(run)
+    fn selection_target(&self) -> Option<Execution> {
+        Some(Execution {
+            run: self.run?,
+            command: self.selected_id()?,
+        })
+    }
+
+    fn selected_record(&self, target: Execution, cx: &App) -> Option<&ShellCommand> {
+        (self.selection_target() == Some(target)
+            && self.terminal.read(cx).history_run() == Some(target.run)
             && self.terminal.read(cx).history_actions_allowed(cx))
-        .then(|| self.records.iter().find(|command| command.id == id))
+        .then(|| {
+            self.records
+                .iter()
+                .find(|record| record.id == target.command)
+        })
         .flatten()
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.is_some() {
-            self.menu_key(event, window, cx);
-            return;
-        }
-        if event.keystroke.key == "escape" {
-            cx.emit(CommandHistoryEvent::Close);
-            cx.stop_propagation();
+        if self.action_key_down(event, window, cx) {
             return;
         }
         if event.keystroke.modifiers.control
@@ -257,11 +294,13 @@ impl CommandHistoryView {
         };
         let current = self
             .selected_id()
-            .and_then(|id| self.records.iter().position(|record| record.id == id))
-            .unwrap_or(self.records.len() - 1);
+            .and_then(|id| self.records.iter().position(|record| record.id == id));
         if (event.keystroke.modifiers.shift && event.keystroke.key == "f10")
             || (!event.keystroke.modifiers.shift && event.keystroke.key == "menu")
         {
+            let Some(current) = current else {
+                return;
+            };
             let position = self
                 .scroll
                 .bounds_for_item(self.records.len() - 1 - current)
@@ -272,6 +311,7 @@ impl CommandHistoryView {
             cx.stop_propagation();
             return;
         }
+        let current = current.unwrap_or(self.records.len() - 1);
         let next = match event.keystroke.key.as_str() {
             "up" => (current + 1).min(self.records.len() - 1),
             "down" => current.saturating_sub(1),
@@ -404,11 +444,23 @@ impl CommandHistoryView {
             Ok(text) => {
                 // Command IDs restart on reconnect. A selection belongs to one
                 // execution, and survives unrelated updates to the same view.
+                let owner = cx.weak_entity();
+                let id = command.id;
                 let preview = window.with_id(run, |window| {
-                    window.use_keyed_state(("command-output", command.id), cx, |_, cx| {
+                    window.use_keyed_state(("command-output", id), cx, |window, cx| {
                         let mut input = TextInput::read_only_preview(text, cx);
                         let rows = text.lines().take(7).count();
                         input.set_multiline_height(20. + 20. * rows as f32, cx);
+                        // Reading the output pins the same execution as selecting
+                        // a row. Home or selecting the newest row resumes following.
+                        cx.on_focus(&input.focus_handle(), window, move |_, _, cx| {
+                            let _ = owner.update(cx, |history, _| {
+                                if history.run == Some(run) && history.selected_id() == Some(id) {
+                                    history.selection = Selection::Reading(id);
+                                }
+                            });
+                        })
+                        .detach();
                         input
                     })
                 });
@@ -501,6 +553,7 @@ impl Render for CommandHistoryView {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::action_key_up))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -562,6 +615,272 @@ mod tests {
             });
             CommandHistoryView::new(terminal, window, cx)
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_commands(
+        app: &mut gpui::TestAppContext,
+        test: impl FnOnce(
+            Entity<CommandHistoryView>,
+            &mut gpui::VisualTestContext,
+            Uuid,
+            &[ShellCommand],
+        ),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().into())).unwrap();
+        let output = concat!(
+            "\x1b]133;P;RustTerm=bash\x07",
+            "\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07/srv/build\r\n\x1b]133;D;0\x07",
+            "\x1b]133;A\x07$ \x1b]133;B\x07whoami\r\n\x1b]133;C\x07tester\r\n\x1b]133;D;0\x07",
+        );
+        let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), output);
+        let run = session.id();
+        let records = session.command_history();
+        let (history, cx) = open_history(app, session, &paths);
+        cx.simulate_resize(gpui::size(px(275.), px(390.)));
+        cx.update(|window, cx| {
+            window.activate_window();
+            history.read(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        test(history, cx, run, &records);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release(cx: &mut gpui::VisualTestContext, key: &str) {
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_list_copies_and_reveals_the_selected_execution_without_inserting(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, run, records| {
+            let mut events = cx.cx.events(&history);
+            cx.simulate_keystrokes("down ctrl-c enter");
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                    .as_deref(),
+                Some("pwd")
+            );
+            assert!(events.try_recv().is_err());
+            release(cx, "enter");
+            assert!(matches!(events.try_recv(),
+                Ok(CommandHistoryEvent::Reveal { run: target, command })
+                    if target == run && command == records[0].id
+            ));
+            assert!(events.try_recv().is_err());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_activation_waits_for_release_and_cancels_if_the_target_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, _, records| {
+            let mut events = cx.cx.events(&history);
+            cx.simulate_keystrokes("enter down");
+            release(cx, "enter");
+            assert!(events.try_recv().is_err());
+            for key in ["enter", "space"] {
+                cx.simulate_keystrokes("shift-f10 home");
+                cx.simulate_keystrokes(key);
+                cx.simulate_event(KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: true,
+                });
+                assert!(
+                    events.try_recv().is_err(),
+                    "focus left the menu before key-up"
+                );
+                release(cx, key);
+                assert!(matches!(events.try_recv(),
+                    Ok(CommandHistoryEvent::Reveal { command, .. }) if command == records[0].id
+                ));
+                assert!(events.try_recv().is_err());
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_menu_never_substitutes_the_latest_command_for_an_expired_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, run, records| {
+            cx.simulate_keystrokes("down");
+            history.update_in(cx, |view, _, cx| {
+                view.update_records(Some(run), records[1..].to_vec().into());
+                assert!(view.selected_id().is_none());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("shift-f10");
+            history.read_with(cx, |view, _| {
+                assert!(view.menu.is_none());
+                assert!(view.selected_id().is_none());
+            });
+            cx.simulate_keystrokes("home shift-f10");
+            assert!(history.read_with(cx, |view, _| view.menu.is_some()));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_menu_shortcuts_target_the_same_row_and_cancel_on_navigation(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, _, _| {
+            let mut events = cx.cx.events(&history);
+            cx.simulate_keystrokes("down shift-f10 home enter end");
+            release(cx, "enter");
+            assert!(events.try_recv().is_err());
+            assert!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                    .is_none()
+            );
+            cx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                    .as_deref(),
+                Some("pwd")
+            );
+            assert!(history.read_with(cx, |view, _| view.menu.is_none()));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_focus_change_cancels_pending_keys(app: &mut gpui::TestAppContext) {
+        with_commands(app, |history, cx, _, _| {
+            let mut events = cx.cx.events(&history);
+            for key in ["enter", "escape"] {
+                cx.simulate_keystrokes(key);
+                cx.update(|window, _| window.blur());
+                cx.run_until_parked();
+                cx.update(|window, cx| history.read(cx).focus(window, cx));
+                release(cx, key);
+                assert!(events.try_recv().is_err(), "stale {key}");
+            }
+            cx.simulate_keystrokes("enter");
+            release(cx, "enter");
+            assert!(matches!(
+                events.try_recv(),
+                Ok(CommandHistoryEvent::Reveal { .. })
+            ));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_menu_escape_dismisses_a_single_layer_until_released(app: &mut gpui::TestAppContext) {
+        with_commands(app, |history, cx, _, _| {
+            let mut events = cx.cx.events(&history);
+            cx.simulate_keystrokes("shift-f10 escape");
+            // X11 can report a repeated press without setting the repeat bit.
+            cx.simulate_keystrokes("escape");
+            cx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                is_held: true,
+            });
+            release(cx, "escape");
+            assert!(events.try_recv().is_err());
+            assert!(history.read_with(cx, |view, _| view.menu.is_none()));
+            cx.simulate_keystrokes("escape");
+            release(cx, "escape");
+            assert!(matches!(events.try_recv(), Ok(CommandHistoryEvent::Close)));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_output_selection_stays_on_the_execution_being_read(app: &mut gpui::TestAppContext) {
+        with_commands(app, |history, cx, run, records| {
+            let output = cx.debug_bounds("command-output-preview").unwrap();
+            cx.simulate_click(output.center(), Default::default());
+            cx.simulate_keystrokes("ctrl-a");
+            cx.run_until_parked();
+            history.update_in(cx, |view, _, _| {
+                let mut next = records.to_vec();
+                let mut command = records[1].clone();
+                command.id += 1;
+                next.push(command);
+                view.update_records(Some(run), next.into());
+                assert_eq!(view.selected_id(), Some(records[1].id));
+            });
+            cx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                    .as_deref(),
+                records[1].output.as_deref()
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn alternate_screen_keeps_history_copy_available_without_a_dead_locate_action(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::AppPaths;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(dir.path().into())).unwrap();
+        let output = "\x1b]133;P;RustTerm=bash\x07\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07/srv/build\r\n\x1b]133;D;0\x07\x1b[?1049h";
+        let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), output);
+        let run = session.id();
+        assert!(session.alternate_screen());
+        let (history, cx) = open_history(app, session, &paths);
+        let mut events = cx.cx.events(&history);
+        cx.simulate_resize(gpui::size(px(275.), px(390.)));
+        cx.update(|window, cx| {
+            window.activate_window();
+            history.read(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(window.is_window_active()));
+        cx.simulate_keystrokes("shift-f10 home enter");
+        release(cx, "enter");
+        assert!(!matches!(
+            events.try_recv(),
+            Ok(CommandHistoryEvent::Reveal { .. })
+        ));
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("pwd")
+        );
+
+        // Disconnecting freezes the main buffer. Navigation becomes available again
+        // even if the command list stayed open and no grid snapshot was requested.
+        cx.simulate_keystrokes("shift-f10");
+        history.update_in(cx, |view, _, cx| {
+            assert!(view.menu.is_some());
+            view.terminal
+                .update(cx, |terminal, cx| terminal.disconnect(cx));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while history.read_with(cx, |view, cx| {
+            view.terminal
+                .read(cx)
+                .command_location_unavailable()
+                .is_some()
+        }) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home enter");
+        release(cx, "enter");
+        assert!(
+            matches!(events.try_recv(), Ok(CommandHistoryEvent::Reveal { run: target, .. }) if target == run)
+        );
     }
 
     #[cfg(target_os = "linux")]

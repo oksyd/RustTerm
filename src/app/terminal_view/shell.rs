@@ -34,6 +34,16 @@ impl TerminalView {
         !self.chrome_blocked(cx)
     }
 
+    pub(in crate::app) fn command_location_unavailable(&self) -> Option<&'static str> {
+        if self.show_final_alternate {
+            return Some(i18n_key::TERMINAL_FINAL_ALTERNATE_SCREEN_SNAPSHOT_READ_ONLY);
+        }
+        self.runs
+            .get(self.viewed_run)
+            .is_some_and(|session| session.alternate_screen())
+            .then_some(i18n_key::TERMINAL_LOCATE_MAIN_SCREEN_ONLY)
+    }
+
     pub fn insert_history_command(
         &mut self,
         run: rustterm::config::Uuid,
@@ -85,7 +95,7 @@ impl TerminalView {
     pub fn offer_restore_directory(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         self.previous_directory = path
             .filter(|_| !self.production_protected() && !self.configured_production)
-            .filter(|path| self.current_directory().as_ref() != Some(path))
+            .filter(|path| self.latest_directory().as_ref() != Some(path))
             .filter(|path| {
                 path.starts_with('/') && path.len() <= 4096 && !path.chars().any(char::is_control)
             });
@@ -222,18 +232,17 @@ impl TerminalView {
         session.current_directory().filter(|s| !s.is_empty())
     }
 
-    pub fn current_directory(&self) -> Option<String> {
+    // On reconnect, the previous run can remain visible until the next poll.
+    fn latest_directory(&self) -> Option<String> {
         self.runs
-            .get(self.viewed_run)
+            .last()
             .and_then(|session| session.current_directory())
     }
 
     pub fn reconnect_directory(&self) -> Option<String> {
-        self.runs
-            .last()
-            .and_then(|session| session.current_directory())
-            // Failed attempts have no shell metadata. Keep the original target
-            // until a successful connection reports its own directory.
+        // Failed attempts have no shell metadata. Keep the original target
+        // until a successful connection reports its own directory.
+        self.latest_directory()
             .or_else(|| self.previous_directory.clone())
     }
 
@@ -358,6 +367,50 @@ impl<'a> SftpFollow<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn reconnect_offers_the_old_directory_only_on_the_new_shell(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, config, [first, second]) = crate::app::test_ssh::with_session_outputs(
+            dir.path(),
+            [("/srv/build", "Ready"), ("/home/test", "Ready")],
+            |_| {},
+        );
+        let previous = first.current_directory().unwrap();
+        let current = second.current_directory().unwrap();
+        assert_ne!(previous, current);
+        let (pane, cx) = super::super::test_support::terminal(app, first, &dir);
+        pane.update_in(cx, |view, window, cx| {
+            view.set_profile(&rustterm::config::Profile::ssh("Build", config), cx);
+            let directory = view.reconnect_directory();
+            view.reconnect(second, cx);
+            view.offer_restore_directory(directory, cx);
+            view.choose_run(1, window, cx);
+            assert!(
+                view.can_restore_directory(),
+                "the old shell still displayed during reconnect must not suppress the offer"
+            );
+            view.restore_previous_directory(window, cx);
+        });
+        let (_, detail) = cx
+            .cx
+            .pending_prompt()
+            .expect("ask before changing directories");
+        assert!(detail.contains(&previous));
+        cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
+        cx.run_until_parked();
+        pane.update_in(cx, |view, window, cx| {
+            view.choose_run(0, window, cx);
+            assert!(!view.can_restore_directory());
+            assert_eq!(
+                view.reconnect_directory(),
+                Some(current),
+                "workspace restore must not use an archived shell's directory"
+            );
+            view.close(cx);
+        });
+    }
 
     #[test]
     fn sftp_follows_reported_directory_using_the_session_choice_before_the_default() {

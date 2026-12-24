@@ -27,6 +27,21 @@ pub(super) struct TestConnection {
 }
 
 impl TestConnection {
+    /// Stop the real command receiver before delivering the final event to the view.
+    pub(super) fn stop_worker(&mut self) -> RdpEvent {
+        self.handle.close();
+        loop {
+            let event = self
+                .handle
+                .events
+                .blocking_recv()
+                .expect("RDP worker outcome");
+            if matches!(event, RdpEvent::Disconnected | RdpEvent::Failed(_)) {
+                return event;
+            }
+        }
+    }
+
     pub(super) fn paint_frame(
         &self,
         view: &gpui::Entity<RdpView>,

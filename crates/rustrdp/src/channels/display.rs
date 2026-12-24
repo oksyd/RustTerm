@@ -181,6 +181,14 @@ impl DisplayControl {
                 data.extend_from_slice(&value.to_le_bytes());
             }
         }
-        Ok(vec![Action::Send(data)])
+        let mut actions = vec![Action::Send(data)];
+        if !matches!(request.on_rejection, OnRejection::Discard)
+            && let [target] = request.monitors.as_slice()
+        {
+            actions.push(Action::Event(ChannelEvent::ViewportSubmitted(
+                target.clone(),
+            )));
+        }
+        Ok(actions)
     }
 }

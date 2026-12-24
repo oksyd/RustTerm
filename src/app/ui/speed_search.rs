@@ -152,23 +152,55 @@ pub(crate) fn nearest_match(matches: &[usize], cursor: Option<usize>) -> Option<
     matches.get(start).or(matches.first()).copied()
 }
 
-pub(crate) fn next_match(matches: &[usize], current: usize, backwards: bool) -> Option<usize> {
-    if matches.is_empty() {
-        return None;
-    }
-    let Some(index) = matches.iter().position(|index| *index == current) else {
-        return if backwards {
-            matches.last()
-        } else {
-            matches.first()
-        }
-        .copied();
-    };
-    Some(
-        matches[if backwards {
-            (index + matches.len() - 1) % matches.len()
-        } else {
-            (index + 1) % matches.len()
-        }],
+pub(crate) fn navigation_key(key: &str) -> bool {
+    matches!(
+        key,
+        "up" | "down" | "pageup" | "page-up" | "pagedown" | "page-down"
     )
+}
+
+/// Arrow keys wrap. Pages count all visible rows and advance by at least
+/// one match across a gap, stopping at the first or last match.
+pub(crate) fn destination(
+    key: &str,
+    matches: &[usize],
+    current: Option<usize>,
+    page: usize,
+) -> Option<usize> {
+    let last = matches.len().checked_sub(1)?;
+    let Some(index) = current.and_then(|row| matches.binary_search(&row).ok()) else {
+        return Some(matches[if key == "up" { last } else { 0 }]);
+    };
+    let row = matches[index];
+    let next = match key {
+        "up" => index.checked_sub(1).unwrap_or(last),
+        "down" => (index + 1) % matches.len(),
+        "pageup" | "page-up" => matches
+            .partition_point(|&i| i < row.saturating_sub(page))
+            .min(index.saturating_sub(1)),
+        "pagedown" | "page-down" => matches
+            .partition_point(|&i| i <= row.saturating_add(page))
+            .saturating_sub(1)
+            .max(index + 1)
+            .min(last),
+        _ => return None,
+    };
+    Some(matches[next])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::destination;
+
+    #[test]
+    fn navigation_wraps_only_through_matches_and_handles_no_match() {
+        let matches = [1, 4, 7];
+        assert_eq!(destination("down", &matches, Some(1), 4), Some(4));
+        assert_eq!(destination("down", &matches, Some(7), 4), Some(1));
+        assert_eq!(destination("up", &matches, Some(1), 4), Some(7));
+        assert_eq!(destination("down", &matches, None, 4), Some(1));
+        assert_eq!(destination("up", &matches, None, 4), Some(7));
+        assert_eq!(destination("down", &[4], Some(4), 4), Some(4));
+        assert_eq!(destination("down", &[], Some(4), 4), None);
+    }
 }

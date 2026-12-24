@@ -1235,6 +1235,60 @@ fn search_navigation_wraps_when_no_match_is_visible() {
 }
 
 #[test]
+fn search_navigation_keeps_every_step_before_the_first_visible_hit() {
+    for (keys, expected) in [
+        ([false, false, false], 11),
+        ([true, true, true], 9),
+        ([false, false, true], 9),
+        ([true, false, false], 1),
+    ] {
+        let mut t = Terminal::new(12, 3, 40);
+        t.feed("hit\r\n".repeat(11).as_bytes());
+        t.feed(b"hit");
+        t.start_search("hit".into(), true);
+        for backwards in keys {
+            assert!(!t.search_step(1).complete);
+            assert!(!t.search_next(backwards));
+        }
+        assert_eq!(finish_search(&mut t).current, Some(expected), "{keys:?}");
+    }
+}
+
+#[test]
+fn search_navigation_after_reflow_waits_for_the_actual_neighbor_of_the_restored_hit() {
+    let mut t = Terminal::new(12, 4, 20);
+    t.feed(b"hit\r\nhit\r\nhit\r\nhit");
+    t.start_search("hit".into(), true);
+    assert_eq!(finish_search(&mut t).matches, 4);
+    assert!(t.search_next(true));
+    assert_eq!(t.search_status().current, Some(3));
+    t.resize(10, 4);
+    assert_eq!(t.search_step(1).matches, 2);
+    assert!(
+        !t.search_next(true),
+        "jumped from the last hit straight to the first"
+    );
+    assert_eq!(finish_search(&mut t).current, Some(2));
+}
+
+#[test]
+fn search_navigation_never_wraps_at_a_partial_result_boundary() {
+    for (backwards, expected) in [(false, 1), (true, 3)] {
+        let mut t = Terminal::new(12, 4, 20);
+        t.feed(b"hit\r\nhit\r\nhit\r\nhit");
+        t.start_search("hit".into(), true);
+        assert_eq!(t.search_step(1).matches, 1);
+        assert!(t.search_next(false));
+        assert!(
+            !t.search_next(backwards),
+            "premature wrap to the only known hit"
+        );
+        assert_eq!(t.search_status().current, Some(0));
+        assert_eq!(finish_search(&mut t).current, Some(expected));
+    }
+}
+
+#[test]
 fn search_navigation_waits_for_the_scan_to_reach_the_viewport() {
     for (backwards, expected) in [(false, 147), (true, 149)] {
         let mut terminal = Terminal::new(12, 3, 200);

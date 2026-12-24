@@ -258,10 +258,7 @@ impl Workspace {
             self.focus_pane(destination, window, cx);
             return;
         }
-        let fraction = source.read(cx).fullscreen_bar_position();
-        target.update(cx, |view, cx| {
-            view.set_fullscreen_bar_position(fraction, cx)
-        });
+        target.update(cx, |view, cx| view.reveal_fullscreen_bar(cx));
         self.focus_pane(destination, window, cx);
     }
 
@@ -466,7 +463,9 @@ impl Workspace {
                     {
                         return None;
                     }
-                    let running = pane.is_running(cx) || pane.is_connecting(cx);
+                    let running = pane.is_running(cx)
+                        || pane.is_connecting(cx)
+                        || self.recovery.retry_in_flight(id);
                     Some((id, opened, running))
                 }),
         )
@@ -824,13 +823,12 @@ impl Workspace {
     ) {
         let id = slot.id;
         let refocus = self.reconnect_focus(id, window, cx);
-        let (preview, audio, bar_position) = match self.panes.get(&id) {
+        let (preview, audio) = match self.panes.get(&id) {
             Some(Pane::Rdp(previous)) => previous.update(cx, |view, _| {
                 launch.view = Some(view.view_state());
                 (
                     view.take_desktop_preview(&launch.config),
                     view.session_audio(),
-                    Some(view.fullscreen_bar_position()),
                 )
             }),
             _ => Default::default(),
@@ -845,9 +843,6 @@ impl Workspace {
                 window,
                 cx,
             );
-            if let Some(position) = bar_position {
-                view.set_fullscreen_bar_position(position, cx);
-            }
             if let Some(preview) = preview {
                 view.restore_desktop_preview(preview, cx);
             }
@@ -1228,8 +1223,8 @@ impl Workspace {
                     || self.lock_screen.locked
                     || self.host_state(window).prompts.is_busy()
                     || matches!(self.panes.get(id), Some(Pane::Terminal(view)) if view.read(cx).is_running())
-                    || matches!(self.panes.get(id), Some(Pane::Rdp(view)) if view.read(cx).is_running()
-                        || matches!(self.recovery.progress(*id, std::time::Instant::now()), Some(crate::app::pane::RetryProgress::Connecting { .. })))
+                    || matches!(self.panes.get(id), Some(Pane::Rdp(view)) if view.read(cx).is_running())
+                    || self.recovery.retry_in_flight(*id)
                     || matches!(self.panes.get(id), Some(Pane::Pending(view)) if view.read(cx).scheduled())
                 {
                     return;
@@ -1294,6 +1289,7 @@ impl Workspace {
             PaneEvent::RdpViewChanged { index, view } => {
                 self.save_rdp_view(*index, *view, cx);
             }
+            PaneEvent::RdpToolbarMoved => self.schedule_workspace_persistence(cx),
             PaneEvent::RdpCertificateTrusted { index, fingerprint }
             | PaneEvent::PveCertificateTrusted { index, fingerprint } => {
                 self.remember_server_certificate(*index, fingerprint, cx);
@@ -1435,7 +1431,7 @@ impl ProfileOpen {
     }
 }
 
-fn profile_for_launch(original: &Profile, profiles: &[Profile]) -> Profile {
+pub(super) fn profile_for_launch(original: &Profile, profiles: &[Profile]) -> Profile {
     profiles
         .iter()
         .find(|p| p.id == original.id)
@@ -1509,7 +1505,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
-    fn fullscreen_reconnect_keeps_the_dragged_connection_bar_in_place(
+    fn fullscreen_reconnect_and_new_desktops_keep_the_dragged_connection_bar_in_place(
         app: &mut gpui::TestAppContext,
     ) {
         let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
@@ -1536,6 +1532,12 @@ mod tests {
         let button = gpui::MouseButton::Left;
         cx.simulate_mouse_down(handle, button, Default::default());
         cx.simulate_mouse_move(destination, button, Default::default());
+        let saved_position = |cx: &mut gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, cx| {
+                ws.workspace_for_profiles(&ws.config.profiles, cx).windows[0].rdp_toolbar_position
+            })
+        };
+        assert_eq!(saved_position(cx), None);
         cx.simulate_mouse_up(destination, button, Default::default());
         assert_eq!(
             cx.debug_bounds("rdp-session-title").unwrap().center(),
@@ -1549,6 +1551,19 @@ mod tests {
         assert_eq!(
             cx.debug_bounds("rdp-session-title").unwrap().center(),
             destination
+        );
+        let (saved, fresh) = owner.update_in(cx, |ws, window, cx| {
+            let Pane::Rdp(desktop) = &ws.panes[&id] else {
+                panic!("expected RDP")
+            };
+            let saved = desktop.read(cx).fullscreen_bar_position();
+            (saved, ws.open_test_desktop(&profile, None, window, cx))
+        });
+        assert_ne!(saved, 0.5);
+        assert_eq!(saved_position(cx), Some(saved));
+        assert_eq!(
+            fresh.read_with(cx, |v, _| v.fullscreen_bar_position()),
+            saved
         );
     }
 
@@ -1650,7 +1665,7 @@ mod tests {
         });
         assert!(cx.debug_bounds("rdp-session-list").is_some());
         cx.simulate_keystrokes("up");
-        first.update(cx, |view, cx| view.disconnect_or_reconnect(cx));
+        first.update(cx, |view, cx| view.disconnect_if_running(cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("rdp-session-common-disconnected").is_some());
         cx.simulate_keystrokes("enter");
@@ -1705,6 +1720,8 @@ mod tests {
             assert!(window.is_window_active());
             assert!(window.is_fullscreen());
             assert_eq!(workspace.read(cx).primary.focused(), second_pane);
+            assert_eq!(replacement.read(cx).fullscreen_bar_position(), 0.5);
+            assert_eq!(second.read(cx).fullscreen_bar_position(), position);
             assert_eq!(
                 second.read(cx).desktop_instances().collect::<Vec<_>>(),
                 [second.entity_id(), replacement.entity_id()]

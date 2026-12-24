@@ -63,6 +63,9 @@ pub(super) struct Worker<'a, R> {
     session: bitmap_cache::CachedSession,
     framed: Framed<R>,
     writer: Writer,
+    deliveries: Deliveries,
+    viewport: Option<RdpDesktopLayout>,
+    viewport_revision: u64,
     sidebands: Sidebands,
     duration: Duration,
     pub(super) input_worker: crate::rdp::input_worker::InputWorker,
@@ -109,7 +112,6 @@ pub(super) struct Clipboard {
     download_deadline: Option<Instant>,
     progress: BTreeMap<(bool, u64), RdpEvent>,
     progress_deadline: Option<Instant>,
-    deliveries: Deliveries,
 }
 struct RemoteOffer {
     id: u64,
@@ -180,10 +182,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         let allow_updates = *self.graphics.display_updates.borrow_and_update();
         // Each iteration adds at most one receipt. Reap completions first and
         // apply backpressure before accepting work when all slots are occupied.
-        let incoming = if let Some(delivered) = self.clipboard.deliveries.try_join_next() {
+        let incoming = if let Some(delivered) = self.deliveries.try_join_next() {
             Incoming::Delivered(Some(delivered))
-        } else if self.clipboard.deliveries.len() >= MAX_DELIVERIES {
-            Incoming::Delivered(self.clipboard.deliveries.join_next().await)
+        } else if self.deliveries.len() >= MAX_DELIVERIES {
+            Incoming::Delivered(self.deliveries.join_next().await)
         } else if let Some(completed) = self
             .media
             .playback
@@ -268,7 +270,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     Some(offer) => offer.requests.recv().await,
                     None => std::future::pending().await,
                 } }, if self.clipboard.download_deadline.is_none() => Incoming::ReadRemoteFile(read),
-                delivered = self.clipboard.deliveries.join_next(), if !self.clipboard.deliveries.is_empty() => Incoming::Delivered(delivered),
+                delivered = self.deliveries.join_next(), if !self.deliveries.is_empty() => Incoming::Delivered(delivered),
                 error = self.writer.errors.recv() => return Err(error.unwrap_or(RdpError::Disconnected)),
                 captured = async { match &mut self.media.capture { Some(device) => device.events.recv().await, None => std::future::pending().await } } => Incoming::Capture(captured),
                 Some(result) = self.media.pending_shares.join_next(), if !self.media.pending_shares.is_empty() => {

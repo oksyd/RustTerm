@@ -4,6 +4,9 @@
 
 use rustterm::i18n::messages as i18n_key;
 mod password_ime;
+mod selection;
+#[cfg(test)]
+mod selection_tests;
 mod sql;
 
 use crate::app::ui;
@@ -82,7 +85,7 @@ pub struct TextInput {
     layout: Vec<InputLine>,
     scroll_x: Pixels,
     scroll_y: Pixels,
-    selecting: bool,
+    motion: selection::Motion,
     bound_window: Option<gpui::WindowId>,
     blur_subscription: Option<Subscription>,
     focus_subscription: Option<Subscription>,
@@ -127,7 +130,7 @@ impl TextInput {
             layout: Vec::new(),
             scroll_x: px(0.),
             scroll_y: px(0.),
-            selecting: false,
+            motion: selection::Motion::Idle,
             bound_window: None,
             blur_subscription: None,
             focus_subscription: None,
@@ -173,6 +176,7 @@ impl TextInput {
         if self.is_composing() {
             return;
         }
+        self.motion = selection::Motion::Idle;
         self.anchor = 0;
         self.move_cursor(grapheme_boundary(&self.content, end), true, cx);
     }
@@ -244,6 +248,22 @@ impl TextInput {
         }
     }
 
+    /// Remove a suffix without moving the reader to the end of the document.
+    pub(super) fn truncate(&mut self, end: usize, cx: &mut Context<Self>) {
+        let len = self.content.len();
+        if self.is_composing() || end >= len || grapheme_boundary(&self.content, end) != end {
+            return;
+        }
+        let (anchor, cursor, reveal) = (self.anchor, self.cursor, self.reveal_cursor);
+        if self.replace(end..len, "", cx) {
+            self.anchor = anchor.min(end);
+            self.cursor = cursor.min(end);
+            self.reveal_cursor = reveal;
+            cx.emit(InputEvent::Changed);
+            cx.notify();
+        }
+    }
+
     pub fn set_value(&mut self, value: impl AsRef<str>, cx: &mut Context<Self>) {
         let value = value.as_ref();
         if value.len() > MAX_INPUT_BYTES {
@@ -252,6 +272,7 @@ impl TextInput {
         let Some(text) = self.prepare(value) else {
             return;
         };
+        self.motion = selection::Motion::Idle;
         self.content = text;
         self.hide_password();
         self.validation_error = None;
@@ -475,7 +496,7 @@ impl TextInput {
     fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
         self.password_ime = None;
         self.cancel_composition();
-        self.selecting = false;
+        self.motion = selection::Motion::Idle;
         if let Some(editor) = &mut self.sql {
             editor.history.boundary();
         }
@@ -540,6 +561,7 @@ impl TextInput {
         if !preedit && self.validation_error.is_some() && next != self.value() {
             self.validation_error = None;
         }
+        self.motion = selection::Motion::Idle;
         self.content = Zeroizing::new(next); // The replaced allocation is cleared before release.
         self.cursor = range.start + text.len();
         self.anchor = self.cursor;
@@ -567,26 +589,13 @@ impl TextInput {
         cx.notify();
     }
 
-    fn previous(&self) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(i, _)| (i < self.cursor).then_some(i))
-            .unwrap_or(0)
-    }
-    fn next(&self) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .find_map(|(i, _)| (i > self.cursor).then_some(i))
-            .unwrap_or(self.content.len())
-    }
-
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() || !self.focus.is_focused(window) {
             return;
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        let motion = std::mem::take(&mut self.motion);
         if self.marked.is_some() {
             if key == "escape" {
                 self.cancel_composition();
@@ -614,7 +623,11 @@ impl TextInput {
             window.prevent_default();
             return;
         }
-        if command {
+        let by_word = modifiers.control
+            && !modifiers.platform
+            && !modifiers.alt
+            && matches!(key, "left" | "right" | "backspace" | "delete");
+        if command && !by_word {
             match key {
                 "enter" if self.literal && !modifiers.shift && !modifiers.alt => {
                     if !self.read_only {
@@ -665,22 +678,19 @@ impl TextInput {
                 }
             }
             "up" | "down" if self.multiline => {
-                let target = vertical_offset(&self.content, self.cursor, key == "down");
+                let (target, column) =
+                    motion.vertical_offset(&self.content, self.cursor, key == "down");
+                self.motion = selection::Motion::Column(column);
                 self.move_cursor(target, modifiers.shift, cx);
             }
-            "left" => {
-                let target = if !modifiers.shift && !selected.is_empty() {
-                    selected.start
-                } else {
-                    self.previous()
-                };
-                self.move_cursor(target, modifiers.shift, cx);
-            }
-            "right" => {
-                let target = if !modifiers.shift && !selected.is_empty() {
+            "left" | "right" => {
+                let forward = key == "right";
+                let target = if modifiers.shift || selected.is_empty() {
+                    self.horizontal_offset(forward, by_word)
+                } else if forward {
                     selected.end
                 } else {
-                    self.next()
+                    selected.start
                 };
                 self.move_cursor(target, modifiers.shift, cx);
             }
@@ -701,14 +711,13 @@ impl TextInput {
                 self.move_cursor(end, modifiers.shift, cx);
             }
             "backspace" | "delete" => {
-                let range = if !selected.is_empty() {
-                    selected
-                } else if key == "backspace" {
-                    self.previous()..self.cursor
+                let range = if selected.is_empty() {
+                    let end = self.horizontal_offset(key == "delete", by_word);
+                    self.cursor.min(end)..self.cursor.max(end)
                 } else {
-                    self.cursor..self.next()
+                    selected
                 };
-                if self.replace(range, "", cx) {
+                if !range.is_empty() && self.replace(range, "", cx) {
                     cx.emit(InputEvent::Changed);
                     cx.notify();
                 }
@@ -749,7 +758,7 @@ impl TextInput {
         }
     }
 
-    fn index_at(&self, position: Point<Pixels>) -> usize {
+    fn index_at(&self, position: Point<Pixels>, unit: selection::Unit) -> usize {
         let Some(bounds) = self.bounds else {
             return self.cursor;
         };
@@ -764,9 +773,15 @@ impl TextInput {
         let Some(line) = self.layout.iter().min_by_key(|line| line.row.abs_diff(row)) else {
             return self.cursor;
         };
-        let index = line
-            .shaped
-            .closest_index_for_x(position.x - bounds.left() + self.scroll_x);
+        if row > line.row && line.range.end == self.content.len() {
+            return self.content.len();
+        }
+        let x = position.x - bounds.left() + self.scroll_x;
+        let index = match unit {
+            selection::Unit::Caret => line.shaped.closest_index_for_x(x),
+            selection::Unit::Word => line.shaped.index_for_x(x).unwrap_or(line.range.len()),
+            selection::Unit::Line => 0,
+        };
         let byte = if self.multiline {
             line.range.start + index.min(line.range.len())
         } else {
@@ -992,28 +1007,7 @@ impl TextInput {
         let Some(scroll) = &self.scroll_container else {
             return;
         };
-        let viewport = scroll.bounds();
-        let top = viewport.top() + px(6.);
-        let bottom = viewport.bottom() - px(6.);
-        let delta = if bounds.top() < top
-            || (self.validation_error.is_some() && bounds.size.height > bottom - top)
-        {
-            top - bounds.top()
-        } else if bounds.bottom() > bottom {
-            bottom - bounds.bottom()
-        } else {
-            px(0.)
-        };
-        let mut offset = scroll.offset();
-        offset.y = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
-        if offset != scroll.offset() {
-            let scroll = scroll.clone();
-            // Apply the measured offset after layout, even in an idle dialog.
-            window.defer(cx, move |window, _| {
-                scroll.set_offset(offset);
-                window.refresh();
-            });
-        }
+        ui::reveal_bounds(scroll, bounds, self.validation_error.is_some(), window, cx);
     }
 
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -1201,30 +1195,22 @@ impl Render for TextInput {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window);
                     this.cancel_composition();
-                    this.selecting = true;
-                    let offset = this.index_at(event.position);
-                    if event.click_count >= 2 {
-                        this.anchor = 0;
-                        this.cursor = this.content.len();
-                        cx.notify();
-                    } else {
-                        this.move_cursor(offset, event.modifiers.shift, cx);
-                    }
+                    this.start_selection(event, cx);
                     cx.stop_propagation();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.selecting && event.pressed_button == Some(MouseButton::Left) {
-                    this.move_cursor(this.index_at(event.position), true, cx);
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.extend_selection(event.position, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
+                cx.listener(|this, _, _, _| this.motion = selection::Motion::Idle),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
+                cx.listener(|this, _, _, _| this.motion = selection::Motion::Idle),
             )
             .child(
                 canvas(
@@ -1548,7 +1534,11 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.content[..self.index_at(point)].encode_utf16().count())
+        Some(
+            self.content[..self.index_at(point, selection::Unit::Caret)]
+                .encode_utf16()
+                .count(),
+        )
     }
 }
 
@@ -1587,22 +1577,6 @@ fn line_range(text: &str, cursor: usize) -> Range<usize> {
         .find('\n')
         .map_or(text.len(), |offset| cursor + offset);
     start..end
-}
-
-fn vertical_offset(text: &str, cursor: usize, down: bool) -> usize {
-    let current = line_range(text, cursor);
-    let column = text[current.start..cursor].graphemes(true).count();
-    let next = if down && current.end < text.len() {
-        line_range(text, current.end + 1)
-    } else if !down && current.start > 0 {
-        line_range(text, current.start - 1)
-    } else {
-        return cursor;
-    };
-    text[next.clone()]
-        .grapheme_indices(true)
-        .nth(column)
-        .map_or(next.end, |(offset, _)| next.start + offset)
 }
 
 fn prepare_text(text: &str, password: bool) -> Zeroizing<String> {
@@ -1912,6 +1886,11 @@ mod tests {
 
     #[test]
     fn multiline_navigation_keeps_graphemes_and_line_edges() {
+        let vertical_offset = |text: &str, cursor, down| {
+            selection::Motion::Idle
+                .vertical_offset(text, cursor, down)
+                .0
+        };
         let text = "a😀中\ne\u{301}z\n\nlast";
         let second = text.find('e').unwrap();
         assert_eq!(vertical_offset(text, 5, true), second + "e\u{301}z".len());

@@ -48,7 +48,7 @@ impl ProfileForm {
         };
         preserve_redis_credential_reference(
             &mut config,
-            self.original.as_ref().map(|profile| profile.id),
+            self.credential_source_id(),
             current_profiles,
         );
         config.validate()?;
@@ -163,6 +163,7 @@ mod tests {
             ..RedisConfig::default()
         };
         let profiles = [Profile {
+            vpn_profile: None,
             id,
             name: "Cache".into(),
             group: None,

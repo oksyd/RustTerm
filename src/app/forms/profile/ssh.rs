@@ -144,7 +144,8 @@ impl ProfileForm {
         cx: &mut Context<Self>,
     ) {
         self.forward_error = None;
-        let editor = cx.new(|cx| crate::app::port_editor::PortEditor::new(rule, cx));
+        let editor =
+            cx.new(|cx| crate::app::port_editor::PortEditor::new(rule, self.prompts.clone(), cx));
         self.forward_subscription =
             Some(
                 cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
@@ -393,7 +394,7 @@ impl ProfileForm {
         };
         preserve_current_credential_reference(
             &mut config,
-            self.original.as_ref().map(|profile| profile.id),
+            self.credential_source_id(),
             current_profiles,
         );
         if let Some(original) = self.original.as_ref().and_then(|p| match &p.connection {
@@ -727,11 +728,13 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn ssh_editor_draft_keeps_the_unapplied_forward(app: &mut gpui::TestAppContext) {
+    fn port_form(
+        app: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<crate::app::forms::ProfileForm>,
+        &mut gpui::VisualTestContext,
+    ) {
         use crate::app::forms::{ProfileForm, ProfileKind};
-        use crate::app::port_editor::EditorEvent;
-        use gpui::{px, size};
 
         let (form, cx) = app.add_window_view(|window, cx| {
             window.activate_window();
@@ -748,13 +751,107 @@ mod tests {
             form.select_page(true, window, cx);
             form
         });
-        cx.simulate_resize(size(px(1040.), px(1400.)));
+        cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(1400.)));
         cx.run_until_parked();
-        let click = |cx: &mut gpui::VisualTestContext, selector| {
-            let position = cx.debug_bounds(selector).unwrap().center();
-            cx.simulate_click(position, Default::default());
+        (form, cx)
+    }
+
+    fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let position = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"))
+            .center();
+        cx.simulate_click(position, Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn viewing_a_port_rule_does_not_dirty_the_connection(app: &mut gpui::TestAppContext) {
+        let (form, cx) = port_form(app);
+        let saved = form.read_with(cx, |form, cx| form.draft(cx));
+        click(cx, "ssh-edit-port-0");
+        form.read_with(cx, |form, cx| {
+            assert!(form.forward_editor.is_some());
+            assert_eq!(form.draft(cx), saved);
+        });
+        cx.simulate_input("New name");
+        form.read_with(cx, |form, cx| assert_ne!(form.draft(cx), saved));
+        cx.simulate_keystrokes("ctrl-a backspace");
+        form.read_with(cx, |form, cx| assert_eq!(form.draft(cx), saved));
+    }
+
+    #[gpui::test]
+    fn port_rule_cancel_keeps_the_parent_and_the_field_being_edited(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::i18n_key;
+        let (form, cx) = port_form(app);
+        click(cx, "ssh-add-port");
+        let name = form.read_with(cx, |form, cx| {
+            form.forward_editor.as_ref().unwrap().read(cx).inputs()[0].clone()
+        });
+        cx.simulate_input("Development");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(rustterm::i18n::tr(i18n_key::WORKSPACE_KEEP_EDITING));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(name.read(cx).focus_handle().is_focused(window));
+            assert_eq!(name.read(cx).value(), "Development");
+        });
+        click(cx, "port-editor-cancel");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(rustterm::i18n::tr(i18n_key::WORKSPACE_DISCARD_CHANGES));
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert!(form.forward_editor.is_none());
+            assert_eq!(form.forwards.len(), 1);
+        });
+        click(cx, "ssh-add-port");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        form.read_with(cx, |form, _| assert!(form.forward_editor.is_none()));
+    }
+
+    #[gpui::test]
+    fn port_rule_validation_focuses_the_field_and_clears_on_correction(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = port_form(app);
+        click(cx, "ssh-add-port");
+        let inputs = form.read_with(cx, |form, cx| {
+            form.forward_editor.as_ref().unwrap().read(cx).inputs()
+        });
+        for (index, bad, good) in [(2, "70000", "8081"), (3, "", "localhost"), (4, "0", "8080")] {
+            let input = &inputs[index];
+            input.update(cx, |field, cx| field.set_value(bad, cx));
+            click(cx, "port-editor-save");
+            cx.update(|window, cx| {
+                let field = input.read(cx);
+                assert!(
+                    field.focus_handle().is_focused(window),
+                    "invalid field {index} must receive focus"
+                );
+                assert!(field.validation_message().is_some());
+            });
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(good);
             cx.run_until_parked();
-        };
+            input.read_with(cx, |field, _| assert!(field.validation_message().is_none()));
+        }
+        click(cx, "port-editor-save");
+        form.read_with(cx, |form, _| {
+            assert!(form.forward_editor.is_none());
+            assert_eq!(form.forwards[1].bind_port, 8081);
+        });
+    }
+
+    #[gpui::test]
+    fn ssh_editor_draft_keeps_the_unapplied_forward(app: &mut gpui::TestAppContext) {
+        use crate::app::port_editor::EditorEvent;
+        let (form, cx) = port_form(app);
         click(cx, "ssh-add-port");
         cx.simulate_input("Preview");
         for selector in ["ssh-add-port", "ssh-edit-port-0", "ssh-remove-port-0"] {
@@ -791,6 +888,7 @@ mod tests {
             };
             config.auto_forward.enabled = true;
             let profile = Profile {
+                vpn_profile: None,
                 id: Uuid::new_v4(),
                 name: "server".into(),
                 group: None,
@@ -910,6 +1008,7 @@ mod tests {
             ..SshConfig::default()
         };
         let profiles = vec![Profile {
+            vpn_profile: None,
             id: profile_id,
             name: "server".into(),
             group: None,

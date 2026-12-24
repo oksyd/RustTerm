@@ -104,8 +104,14 @@ impl Render for TunnelPanel {
                 {
                     return;
                 }
-                if this.editor.take().is_some() {
-                    this.editor_subscription = None;
+                if event.is_held {
+                    cx.stop_propagation();
+                    return;
+                }
+                if let Some(editor) = &this.editor {
+                    editor.update(cx, |editor, cx| editor.cancel(window, cx));
+                    cx.stop_propagation();
+                    return;
                 } else if this.choosing_connection {
                     this.choosing_connection = false;
                 } else if this.detail.take().is_none() && this.expanded.take().is_none() {
@@ -166,11 +172,23 @@ impl Render for TunnelPanel {
                 ),
             );
         }
+        if self.connections.is_empty() {
+            if self.editor.is_none() {
+                return panel.child(ui::empty_state(ui::Icon::Link, tr(key::WORKSPACE_NO_PORTS)));
+            }
+            panel = panel.child(ui::feedback(tr(key::PORTS_SOURCE_UNAVAILABLE), true));
+        } else if !self.choosing_connection
+            && let Some(error) = &self.error
+        {
+            panel = panel
+                .child(ui::feedback(error.clone(), true).debug_selector(|| "port-error".into()));
+        }
+        if let Some(editor) = &self.editor {
+            return panel.child(editor.clone());
+        }
         let mut list = div()
             .id(if self.choosing_connection {
                 "port-sources"
-            } else if self.editor.is_some() {
-                "port-editor"
             } else {
                 "port-rules"
             })
@@ -178,7 +196,7 @@ impl Render for TunnelPanel {
             .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
-            .when(self.editor.is_none(), |d| d.track_focus(&self.list_focus));
+            .track_focus(&self.list_focus);
         if self.choosing_connection {
             list = list
                 .child(ui::dock_section(
@@ -203,8 +221,6 @@ impl Render for TunnelPanel {
                         }
                     }))
                 }));
-        } else if let Some(editor) = &self.editor {
-            list = list.child(editor.clone());
         } else {
             list = list
                 .child(
@@ -224,15 +240,9 @@ impl Render for TunnelPanel {
                         .map(|(index, status)| self.rule_row(index, status, window, cx)),
                 )
                 .child(self.services(cx));
-        }
-        if !self.choosing_connection {
-            for error in [
-                &self.error,
-                &self.discovery.error,
-                &self.discovery.docker_error,
-            ]
-            .into_iter()
-            .flatten()
+            for error in [&self.discovery.error, &self.discovery.docker_error]
+                .into_iter()
+                .flatten()
             {
                 list = list.child(ui::feedback(error.clone(), true));
             }
@@ -452,11 +462,13 @@ impl TunnelPanel {
                         key::PORTS_START
                     },
                 )
+                .debug_selector(|| "port-toggle".into())
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx))),
             )
             .child(
-                ui::icon_button(("port-edit", index), ui::Icon::Edit, key::PORTS_EDIT).on_click(
-                    cx.listener(move |this, _, window, cx| {
+                ui::icon_button(("port-edit", index), ui::Icon::Edit, key::PORTS_EDIT)
+                    .debug_selector(|| "port-edit".into())
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         let service = edit
                             .service
                             .as_ref()
@@ -478,8 +490,7 @@ impl TunnelPanel {
                         if edit.service.is_none() || service.is_some() {
                             this.edit(Some(edit.rule.clone()), service, window, cx);
                         }
-                    }),
-                ),
+                    })),
             );
         if matches!(status.state, ForwardState::Failed(_)) {
             actions = actions.child(
@@ -587,31 +598,27 @@ impl TunnelPanel {
                 false,
             ));
         }
+        let automatic = self.settings.automatic.enabled;
         body = body.child(
-            ui::toggle_row(
-                "ports-auto",
-                tr(key::PORTS_AUTO),
-                None::<String>,
-                self.settings.automatic.enabled,
-            )
-            .mx_3()
-            .min_h(px(38.))
-            .py_1()
-            .tooltip(|_, cx| {
-                cx.new(|_| {
-                    ui::Tooltip(format!(
-                        "{} {}",
-                        tr(key::PORTS_AUTO_HINT),
-                        tr(key::PORTS_LOCAL_DEFAULT)
-                    ))
+            ui::toggle_row("ports-auto", tr(key::PORTS_AUTO), None::<String>, automatic)
+                .mx_3()
+                .min_h(px(38.))
+                .py_1()
+                .tooltip(|_, cx| {
+                    cx.new(|_| {
+                        ui::Tooltip(format!(
+                            "{} {}",
+                            tr(key::PORTS_AUTO_HINT),
+                            tr(key::PORTS_LOCAL_DEFAULT)
+                        ))
+                    })
+                    .into()
                 })
-                .into()
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                let mut settings = this.settings.clone();
-                settings.automatic.enabled = !settings.automatic.enabled;
-                this.apply(settings, cx);
-            })),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut settings = this.controller.settings();
+                    settings.automatic.enabled = !automatic;
+                    this.apply(settings, cx);
+                })),
         );
         let mut last_project = None;
         for (index, service) in self.discovery.services.iter().enumerate() {
@@ -651,9 +658,9 @@ impl TunnelPanel {
                                         key::PORTS_PROJECT_AUTO
                                     },
                                 )
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.project(&project, cx)),
-                                ),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.project(&project, !enabled, cx),
+                                )),
                             ),
                     );
                 }

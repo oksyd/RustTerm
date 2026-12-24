@@ -477,6 +477,57 @@ impl Workspace {
         )
     }
 
+    fn session_status(&self, available: f32, window: &Window, cx: &mut Context<Self>) -> Div {
+        let row = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .overflow_hidden();
+        if let Some((tab, detail)) = self.preview_target(window) {
+            let protected = self.pane_protected(tab.focused, cx);
+            row.px_2()
+                .gap_2()
+                .child(ui::icon(Icon::ChevronRight).text_color(rgb(ui::colors().accent)))
+                .child(
+                    div()
+                        .debug_selector(|| "tab-switch-title".into())
+                        .min_w_0()
+                        .max_w(relative(0.45))
+                        .flex()
+                        .text_color(rgb(ui::colors().text))
+                        .child(self.workspace_tab_label(tab, protected)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "tab-switch-detail".into())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(detail.clone()),
+                )
+                .when(available >= 570., |bar| {
+                    bar.child(
+                        div()
+                            .flex_shrink_0()
+                            .child(tr(i18n_key::WORKSPACE_TAB_SWITCH_HINT)),
+                    )
+                })
+        } else {
+            let metrics = self.resource_summary(window);
+            let room = available - CONNECTION_MIN;
+            let metrics_width = metrics.as_ref().map_or(0., |summary| {
+                summary.update(cx, |view, cx| view.fit(room - 2. * ACTIVITY_MIN, cx))
+            });
+            let activity_width = ((room - metrics_width) * 0.5).clamp(ACTIVITY_MIN, 196.);
+            row.child(self.connection_status(self.window_focus(window), available < 530., cx))
+                .children(self.render_command_notice(activity_width, window, cx))
+                .children(self.render_transfer_status(activity_width, window, cx))
+                .children(metrics)
+        }
+    }
+
     fn render_statusbar(
         &self,
         dock_width: Option<f32>,
@@ -509,28 +560,6 @@ impl Workspace {
             ((available - CONNECTION_MIN - 2. * ACTIVITY_MIN) * 0.55).clamp(min_width, 320.)
         };
         let available = available - notice_width;
-        let session_status = {
-            let metrics = self.resource_summary(window);
-            let room = available - CONNECTION_MIN;
-            let metrics_width = metrics.as_ref().map_or(0., |summary| {
-                summary.update(cx, |view, cx| view.fit(room - 2. * ACTIVITY_MIN, cx))
-            });
-            let activity_width = ((room - metrics_width) * 0.5).clamp(ACTIVITY_MIN, 196.);
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .items_center()
-                .overflow_hidden()
-                .child(self.connection_status(self.window_focus(window), available < 530., cx))
-                .children(self.render_command_notice(activity_width, window, cx))
-                .children(self.render_transfer_status(activity_width, window, cx))
-                .children(metrics)
-                .children(notice.map(|(entry, count)| {
-                    self.render_workspace_error(entry, count, notice_width, window, cx)
-                }))
-        };
         div()
             .h(px(ui::STATUS_HEIGHT))
             .flex_shrink_0()
@@ -545,7 +574,10 @@ impl Workspace {
             .border_color(rgb(ui::colors().border))
             .text_size(px(11.))
             .text_color(rgb(ui::colors().muted))
-            .child(session_status)
+            .child(self.session_status(available, window, cx))
+            .children(notice.map(|(entry, count)| {
+                self.render_workspace_error(entry, count, notice_width, window, cx)
+            }))
             .when(main, |bar| bar.child(self.save_feedback(cx)))
             .when(has_update, |bar| {
                 let tooltip = self.updates.read(cx).message().render();

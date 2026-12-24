@@ -192,6 +192,7 @@ terminal-loading-files = Loading files…
 terminal-local = Local
 
 terminal-locate-command = Locate command
+terminal-locate-main-screen-only = Exit the full-screen program to locate commands.
 
 terminal-copy-command = Copy command
 
@@ -212,7 +213,11 @@ terminal-new-folder = New folder
 
 terminal-new-name = New name
 
-terminal-newlines-may-execute-commands-immediately-check-the-target-and-content = Newlines may execute commands immediately. Check the target and content.
+terminal-paste-line-breaks =
+    { $count ->
+        [one] { $count } line break may run a command immediately.
+       *[other] { $count } line breaks may run commands immediately.
+    }
 
 terminal-next-command = Next command
 

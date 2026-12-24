@@ -382,7 +382,7 @@ impl ProfileForm {
         )?;
         preserve_references(
             &mut settings,
-            self.original.as_ref().map(|profile| profile.id),
+            self.credential_source_id(),
             current_profiles,
             self.rdp.clear_certificate,
         );

@@ -1,9 +1,26 @@
 use super::*;
-use gpui::{ClipboardItem, Pixels, Point};
+use gpui::{ClipboardItem, KeyboardButton, Pixels, Point, ScrollHandle};
+
+pub(super) struct OpenMenu {
+    pub target: FileMenu,
+    selected: Option<FileAction>,
+    pressed: Option<KeyboardButton>,
+    scroll: ScrollHandle,
+}
+
+fn activation_key(stroke: &gpui::Keystroke) -> Option<KeyboardButton> {
+    match stroke.key.as_str() {
+        "enter" | "return" => Some(KeyboardButton::Enter),
+        "space" => Some(KeyboardButton::Space),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum FileMenu {
-    Panel,
+    Panel {
+        generation: usize,
+    },
     Listing {
         generation: usize,
         position: Point<Pixels>,
@@ -13,10 +30,25 @@ pub(super) enum FileMenu {
 impl FileMenu {
     pub(super) fn is_current(self, view: &FileTransferView) -> bool {
         match self {
-            Self::Panel => true,
+            Self::Panel { generation } => generation == view.generation,
             Self::Listing { generation, .. } => {
                 generation == view.generation && view.unavailable_reason(true).is_none()
             }
+        }
+    }
+
+    fn actions(self, view: &FileTransferView) -> Vec<FileAction> {
+        match self {
+            Self::Listing { .. } => {
+                FileAction::for_selection(view.selected.iter().filter_map(|i| view.entries.get(*i)))
+            }
+            Self::Panel { .. } => FileAction::HISTORY
+                .into_iter()
+                .filter(|direction| !view.wide && view.history.destination(*direction).is_some())
+                .map(FileAction::Travel)
+                .chain(FileAction::DIRECTORY_ACTIONS)
+                .chain([FileAction::Disconnect])
+                .collect(),
         }
     }
 }
@@ -50,6 +82,14 @@ impl FileAction {
     const HISTORY: [NavigationDirection; 2] =
         [NavigationDirection::Back, NavigationDirection::Forward];
     const DIRECTORY_ACTIONS: [Self; 2] = [Self::Upload, Self::NewFolder];
+
+    fn unavailable(self, view: &FileTransferView) -> Option<&'static str> {
+        if self == Self::Disconnect {
+            None
+        } else {
+            view.unavailable_reason(true)
+        }
+    }
 
     fn for_selection<'a>(mut selected: impl Iterator<Item = &'a SftpEntry>) -> Vec<Self> {
         let Some(first) = selected.next() else {
@@ -149,28 +189,149 @@ impl FileTransferView {
         if index.is_some_and(|i| i >= self.entries.len()) || !menu.is_current(self) {
             return;
         }
-        self.clear_file_search(cx);
+        self.finish_file_search(cx);
         select_context_target(index, &mut self.selected, &mut self.anchor);
         self.cursor = index;
-        self.menu = Some(menu);
+        self.open_menu(menu, window, cx);
+    }
+
+    pub(super) fn panel_menu_open(&self) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|menu| matches!(menu.target, FileMenu::Panel { .. }))
+    }
+
+    pub(super) fn open_panel_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu(
+            FileMenu::Panel {
+                generation: self.generation,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn open_menu(&mut self, target: FileMenu, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = target
+            .actions(self)
+            .first()
+            .copied()
+            .filter(|action| action.unavailable(self).is_none());
+        self.menu = Some(OpenMenu {
+            target,
+            selected,
+            pressed: None,
+            scroll: ScrollHandle::new(),
+        });
         self.actions_focus.focus(window);
         cx.notify();
     }
 
+    fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn activate_action(
+        &mut self,
+        target: FileMenu,
+        action: FileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.menu.as_ref().is_none_or(|menu| menu.target != target) {
+            return;
+        }
+        self.dismiss_menu(window, cx);
+        if target.is_current(self)
+            && action.unavailable(self).is_none()
+            && target.actions(self).contains(&action)
+        {
+            action.activate(self, window, cx);
+        }
+    }
+
+    pub(super) fn menu_key_down(
+        &mut self,
+        target: FileMenu,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.prevent_default();
+        cx.stop_propagation();
+        if event.keystroke.key == "escape" {
+            self.dismiss_menu(window, cx);
+            return;
+        }
+        if let Some(button) = activation_key(&event.keystroke) {
+            if !event.is_held
+                && let Some(menu) = &mut self.menu
+            {
+                menu.pressed = (!event.keystroke.modifiers.modified() && menu.selected.is_some())
+                    .then_some(button);
+            }
+            return;
+        }
+        let actions = target.actions(self);
+        let enabled: Vec<_> = actions
+            .iter()
+            .map(|action| action.unavailable(self).is_none())
+            .collect();
+        let Some(menu) = &mut self.menu else { return };
+        menu.pressed = None;
+        let current = actions
+            .iter()
+            .position(|&a| Some(a) == menu.selected)
+            .unwrap_or(usize::MAX);
+        if let Some(index) = ui::popup::next_index(event, current, &enabled) {
+            menu.selected = actions.get(index).copied();
+            menu.scroll.scroll_to_item(index);
+            cx.notify();
+        }
+    }
+
+    fn menu_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(button) = activation_key(&event.keystroke) else {
+            return;
+        };
+        window.prevent_default();
+        cx.stop_propagation();
+        if let Some(menu) = &mut self.menu
+            && menu.pressed.take() == Some(button)
+            && let Some(action) = menu.selected
+            && !event.keystroke.modifiers.modified()
+            && window.is_window_active()
+            && self.actions_focus.is_focused(window)
+        {
+            let target = menu.target;
+            self.activate_action(target, action, window, cx);
+        }
+    }
+
     fn action_row(
         &self,
-        menu: FileMenu,
+        menu: &OpenMenu,
         action: FileAction,
-        reason: Option<&'static str>,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let (icon, label) = action.item();
-        ui::popup::row(label, reason.is_none(), false)
-            .tab_index(0)
-            .tab_stop(reason.is_none())
-            .focus(|s| s.bg(rgb(ui::colors().selected)))
+        let target = menu.target;
+        let reason = action.unavailable(self);
+        ui::popup::row(label, reason.is_none(), menu.selected == Some(action))
+            .when(action == FileAction::Disconnect, |row| {
+                row.mt_1()
+                    .border_t_1()
+                    .border_color(rgb(ui::colors().border))
+            })
             .child(ui::icon(icon).size(px(14.)))
-            .child(div().flex_1().child(tr(label)))
+            .child(div().flex_1().min_w_0().truncate().child(tr(label)))
             .when_some(reason, |row, reason| {
                 row.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(reason).into())).into())
             })
@@ -178,41 +339,51 @@ impl FileTransferView {
                 row.when(matches!(action, FileAction::Delete), |row| {
                     row.text_color(rgb(ui::colors().danger))
                 })
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    if let Some(menu) = &mut this.menu
+                        && menu.target == target
+                        && menu.selected != Some(action)
+                    {
+                        menu.pressed = None;
+                        menu.selected = Some(action);
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.menu != Some(menu) {
-                        return;
-                    }
-                    this.menu = None;
-                    this.focus(window, cx);
-                    if menu.is_current(this) {
-                        action.activate(this, window, cx);
-                    }
-                    cx.notify();
+                    this.activate_action(target, action, window, cx)
                 }))
             })
     }
 
     pub(super) fn render_file_actions(
         &self,
-        menu: FileMenu,
+        menu: &OpenMenu,
         rendering: ui::RenderPolicy,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let actions = menu.target.actions(self);
+        let index = actions.iter().position(|&a| Some(a) == menu.selected);
+        let items = div()
+            .when_some(index, |list, index| {
+                ui::reveal_on_resize(list, &menu.scroll, index, cx)
+            })
+            .id("file-action-rows")
+            .flex()
+            .flex_col()
+            .track_scroll(&menu.scroll)
+            .min_h_0()
+            .overflow_y_scroll()
+            .children(
+                actions
+                    .iter()
+                    .map(|&action| self.action_row(menu, action, cx)),
+            );
         let surface = ui::popup::surface(rendering, "file-actions-menu")
             .track_focus(&self.actions_focus)
-            .tab_group()
+            .on_key_up(cx.listener(Self::menu_key_up))
             .min_h_0()
-            .overflow_y_scroll();
-        let separator = || {
-            div()
-                .my_1()
-                .border_t_1()
-                .border_color(rgb(ui::colors().border))
-        };
-        if let FileMenu::Listing { position, .. } = menu {
-            let actions = FileAction::for_selection(
-                self.selected.iter().filter_map(|i| self.entries.get(*i)),
-            );
+            .child(items);
+        if let FileMenu::Listing { position, .. } = menu.target {
             let height = ui::popup::PADDING * 2. + ui::metrics::ROW * actions.len() as f32;
             let bounds = ui::popup::fit(
                 position,
@@ -222,23 +393,15 @@ impl FileTransferView {
             let popup = surface
                 .w(bounds.size.width)
                 .max_h(bounds.size.height)
-                .children(
-                    actions
-                        .into_iter()
-                        .map(|action| self.action_row(menu, action, None, cx)),
-                )
-                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                    this.menu = None;
-                    this.focus(window, cx);
-                    cx.notify();
-                }));
+                .on_mouse_down_out(
+                    cx.listener(|this, _, window, cx| this.dismiss_menu(window, cx)),
+                );
             return gpui::anchored()
                 .position(bounds.origin)
                 .child(popup)
                 .into_any_element();
         }
 
-        let unavailable = self.unavailable_reason(true);
         let Some(panel) = self.menu_panel else {
             return div().into_any_element();
         };
@@ -253,33 +416,14 @@ impl FileTransferView {
             .left(area.left())
             .top(area.top())
             .w(area.size.width)
-            .max_h(area.size.height)
-            .when(!self.wide, |popup| {
-                popup.children(
-                    FileAction::HISTORY
-                        .into_iter()
-                        .filter(|direction| self.history.destination(*direction).is_some())
-                        .map(|direction| {
-                            self.action_row(menu, FileAction::Travel(direction), unavailable, cx)
-                        }),
-                )
-            })
-            .children(
-                FileAction::DIRECTORY_ACTIONS
-                    .into_iter()
-                    .map(|action| self.action_row(menu, action, unavailable, cx)),
-            )
-            .child(separator())
-            .child(self.action_row(menu, FileAction::Disconnect, None, cx));
+            .max_h(area.size.height);
         div()
             .absolute()
             .inset_0()
             .occlude()
             .on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                this.menu = None;
-                this.focus(window, cx);
+                this.dismiss_menu(window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }))
             .child(popup)
             .into_any_element()

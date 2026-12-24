@@ -166,6 +166,17 @@ enum TransferAction {
 }
 
 impl TransferRow {
+    fn pending_conflict(&self) -> Option<&SftpConflict> {
+        match &self.progress.state {
+            SftpTransferState::Conflict(conflict)
+                if !self.cancel_requested && conflict.is_pending() =>
+            {
+                Some(conflict)
+            }
+            _ => None,
+        }
+    }
+
     /// Use the same decision at paint time and when a queued click arrives.
     fn actions(&self, view: &FileTransferView, cx: &App) -> impl Iterator<Item = TransferAction> {
         use TransferAction::*;
@@ -246,6 +257,11 @@ impl FileTransferView {
         let Some(index) = indices.iter().position(|&i| self.queue.rows[i].id == id) else {
             return;
         };
+        if row.pending_conflict().is_some() && self.reviewing_conflict != Some(id) {
+            self.reviewing_conflict = Some(id);
+            self.apply_conflict = None;
+            cx.emit(FileTransferEvent::Updated);
+        }
         self.transfers_collapsed = false;
         self.select_transfer_page(page);
         self.transfer_scroll
@@ -264,20 +280,37 @@ impl FileTransferView {
     }
 
     pub(super) fn pending_conflict(&self) -> Option<(&TransferRow, &SftpConflict)> {
-        self.queue
-            .rows
-            .iter()
-            .find_map(|row| match &row.progress.state {
-                SftpTransferState::Conflict(conflict)
-                    if !row.cancel_requested && conflict.is_pending() =>
-                {
-                    Some((row, conflict))
+        if !self.client.is_connected() {
+            return None;
+        }
+        let mut first = None;
+        for row in &self.queue.rows {
+            if let Some(conflict) = row.pending_conflict() {
+                if self.reviewing_conflict == Some(row.id) {
+                    return Some((row, conflict));
                 }
-                _ => None,
-            })
+                first.get_or_insert((row, conflict));
+            }
+        }
+        first
     }
 
-    fn render_conflict(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+    /// A second batch may reach a collision while the first question is being read.
+    /// Keep the visible job pinned, but never carry consent to another question.
+    pub(super) fn sync_conflict_review(&mut self) -> bool {
+        let current = self.pending_conflict();
+        let job = current.map(|(row, _)| row.id);
+        let reset = self.apply_conflict.is_some()
+            && self.apply_conflict.as_ref() != current.map(|(_, question)| question);
+        if reset {
+            self.apply_conflict = None;
+        }
+        let changed = self.reviewing_conflict != job;
+        self.reviewing_conflict = job;
+        reset || changed
+    }
+
+    fn render_conflict(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let (row, conflict) = self.pending_conflict()?;
         let incoming = &conflict.incoming;
         let existing = &conflict.existing;
@@ -300,7 +333,10 @@ impl FileTransferView {
         };
         let multiple = nested
             || self.queue.rows.iter().any(|other| {
-                other.id != row.id && other.batch == row.batch && !finished(&other.progress.state)
+                other.id != row.id
+                    && other.batch == row.batch
+                    && other.policy == row.policy
+                    && !finished(&other.progress.state)
             });
         let checked = self.apply_conflict.as_ref() == Some(conflict);
         let mut actions = div()
@@ -320,6 +356,7 @@ impl FileTransferView {
         };
         Some(
             div()
+                .id(("sftp-conflict-card", row.id))
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
@@ -459,6 +496,7 @@ impl FileTransferView {
             TransferAction::Skip => self.skip_download(id, cx),
             TransferAction::Cancel => {
                 self.queue.cancel(id);
+                self.sync_conflict_review();
                 cx.emit(FileTransferEvent::Updated);
                 cx.notify();
             }
@@ -599,11 +637,18 @@ impl FileTransferView {
     }
 
     fn submit_retry(&mut self, retry: Retry, cx: &mut Context<Self>) {
+        let target = match &retry {
+            Retry::Resume(id) | Retry::Restart(id) => Some(*id),
+            Retry::Failures(_) => None,
+        };
         if self.queue_actions_allowed()
             && self.client.is_connected()
             && retry.apply(&mut self.queue)
         {
             self.drive_queue(cx);
+            if let Some(id) = target {
+                self.reveal_transfer(id, cx);
+            }
         }
     }
 
@@ -860,6 +905,8 @@ impl FileTransferView {
         let name = escaped_name(row.displayed_name()).into_owned();
         let detail = row.path_hint();
         let (state, color) = row.status();
+        let conflict = row.pending_conflict();
+        let reviewing = conflict.is_some() && self.reviewing_conflict == Some(id);
         let status = if !self.wide && matches!(row.progress.state, SftpTransferState::Failed(_)) {
             tr(i18n_key::SFTP_TRANSFER_FAILED).to_owned()
         } else {
@@ -871,6 +918,7 @@ impl FileTransferView {
         };
         div()
             .id(("transfer", id))
+            .when(reviewing, |row| row.bg(rgb(ui::colors().selected)))
             .when(
                 self.revealed_transfer
                     .as_ref()
@@ -910,7 +958,29 @@ impl FileTransferView {
                     .child(name)
                     .tooltip(ui::hint(detail)),
             )
-            .child(
+            .child(if let Some(question) = conflict.filter(|_| !reviewing) {
+                let question = question.clone();
+                text_button(
+                    ("review-conflict", id),
+                    i18n_key::SFTP_REVIEW_CONFLICT,
+                    ButtonStyle::Neutral,
+                )
+                .debug_selector(move || format!("review-conflict-{id}"))
+                .tab_index(0)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.queue_actions_allowed()
+                        && view.client.is_connected()
+                        && view
+                            .queue
+                            .rows
+                            .iter()
+                            .any(|row| row.id == id && row.pending_conflict() == Some(&question))
+                    {
+                        view.reveal_transfer(id, cx);
+                    }
+                }))
+                .into_any_element()
+            } else {
                 div()
                     .max_w(gpui::relative(0.5))
                     .min_w_0()
@@ -918,8 +988,9 @@ impl FileTransferView {
                     .id(("transfer-state", id))
                     .tooltip(ui::hint(state))
                     .text_color(rgb(color))
-                    .child(status),
-            )
+                    .child(status)
+                    .into_any_element()
+            })
             .when_some(row.download_location.as_ref(), |d, location| {
                 d.child(Self::reveal_download_button(
                     ("show-download", id),

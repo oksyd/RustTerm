@@ -75,6 +75,26 @@ fn picker_search_cycles_matches_and_unmatched_enter_never_confirms_the_previous_
 }
 
 #[gpui::test]
+fn file_search_pages_across_sparse_results_without_selecting_intermediate_files(
+    app: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let [first, last] = ["a-log", "z-log"].map(|name| directory.path().join(name));
+    for file in [&first, &last] {
+        std::fs::write(file, "").unwrap();
+    }
+    for i in 0..40 {
+        std::fs::write(directory.path().join(format!("other-{i:02}")), "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    cx.simulate_keystrokes("home l o g pagedown pagedown enter");
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![last])));
+}
+
+#[gpui::test]
 fn picker_search_keeps_path_paste_and_tab_to_filename_separate(app: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("old.txt"), "").unwrap();
@@ -189,6 +209,115 @@ fn pasting_an_explorer_copy_as_path_selects_the_file_for_either_upload(app: &mut
 }
 
 #[gpui::test]
+fn picker_listing_changes_keep_search_guards_and_refresh_the_matches(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let old = directory.path().join("a");
+    let new = directory.path().join("zzz");
+    std::fs::write(&old, "").unwrap();
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+    enter_path(cx, &old);
+    cx.simulate_input("zzz");
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "refresh submitted an unmatched upload"
+    );
+    std::fs::write(&new, "").unwrap();
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![old, new])));
+}
+
+#[gpui::test]
+fn picker_failed_refresh_blocks_stale_uploads_until_the_folder_recovers(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("volume");
+    let offline = directory.path().join("offline");
+    std::fs::create_dir(&parent).unwrap();
+    let file = parent.join("item");
+    std::fs::write(&file, "").unwrap();
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+    enter_path(cx, &file);
+    std::fs::rename(&parent, &offline).unwrap();
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    accept(cx);
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "submitted a file from a missing directory"
+    );
+    std::fs::rename(&offline, &parent).unwrap();
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![file])));
+}
+
+#[gpui::test]
+fn picker_listing_changes_cannot_select_a_replacement_file_on_mouse_release(
+    app: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|n| directory.path().join(n));
+    std::fs::write(&b, "").unwrap();
+    std::fs::write(&c, "").unwrap();
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, &c);
+    let point = cx.debug_bounds("picker-row-0").unwrap().center();
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Modifiers::none());
+    std::fs::write(&a, "").unwrap();
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![c])));
+}
+
+#[gpui::test]
+fn picker_listing_changes_return_to_the_folder_row_without_checking_it(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let [first, nested, last] = ["a", "b", "c"].map(|name| directory.path().join(name));
+    for folder in [&first, &nested, &last] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::DownloadDirectory, "test", w, cx));
+    enter_path(cx, &nested);
+    click_row(cx, "picker-parent-crumb", Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![nested])));
+}
+
+#[gpui::test]
+fn picker_listing_changes_alt_up_returns_to_the_parent_from_the_list(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let nested = directory.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::DownloadDirectory, "test", w, cx));
+    enter_path(cx, &nested);
+    cx.simulate_keystrokes("alt-up");
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(
+        answer.now_or_never(),
+        Some(Some(vec![directory.path().into()]))
+    );
+}
+
+#[gpui::test]
 fn refresh_reloads_the_sorted_listing_and_keeps_only_surviving_uploads(app: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let [a, b, c, d, f, g] = ["a", "b", "c", "d", "f", "g"].map(|n| directory.path().join(n));
@@ -269,6 +398,96 @@ fn single_download_waits_for_a_slot_without_losing_the_filename(app: &mut TestAp
     cx.run_until_parked();
     accept(cx);
     assert_eq!(answer.now_or_never(), Some(Some(vec![path])));
+}
+
+#[gpui::test]
+fn picker_locations_cancel_never_submits_the_old_directory_over_a_typed_path(
+    app: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let nested = directory.path().join("destination");
+    std::fs::create_dir(&nested).unwrap();
+    let cx = app.add_empty_window();
+    let mut answer =
+        std::pin::pin!(cx.update(|w, cx| pick(Purpose::DownloadDirectory, "test", w, cx)));
+    enter_path(cx, directory.path());
+    cx.simulate_keystrokes("ctrl-l");
+    cx.simulate_input("destination");
+    click_row(cx, "picker-locations", Modifiers::none());
+    cx.simulate_keystrokes("escape");
+    accept(cx);
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "submitted the old directory"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![nested])));
+}
+
+#[gpui::test]
+fn picker_locations_outside_click_resumes_the_filename_selection(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::SaveFile("report1".into()), "test", w, cx));
+    enter_path(cx, directory.path());
+    click_row(cx, "picker-filename", Modifiers::none());
+    cx.simulate_keystrokes("end shift-left");
+    click_row(cx, "picker-locations", Modifiers::none());
+    cx.run_until_parked();
+    click_row(cx, "picker-filename", Modifiers::none());
+    cx.simulate_input("2");
+    accept(cx);
+    assert_eq!(
+        answer.now_or_never(),
+        Some(Some(vec![directory.path().join("report2")]))
+    );
+}
+
+#[gpui::test]
+fn picker_locations_cancel_resumes_the_list_search(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["a-log", "b", "c-log"] {
+        std::fs::write(directory.path().join(name), "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    cx.simulate_keystrokes("home l o g");
+    click_row(cx, "picker-locations", Modifiers::none());
+    cx.simulate_keystrokes("escape down enter");
+    accept(cx);
+    assert_eq!(
+        answer.now_or_never(),
+        Some(Some(vec![directory.path().join("c-log")]))
+    );
+}
+
+#[gpui::test]
+fn picker_held_keys_never_repeat_a_toggle_or_cancel_a_second_layer(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("a");
+    std::fs::write(&file, "").unwrap();
+    let cx = app.add_empty_window();
+    for key in ["space", "escape"] {
+        let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+        enter_path(cx, directory.path());
+        cx.simulate_keystrokes("home space");
+        if key == "escape" {
+            cx.simulate_keystrokes("ctrl-l escape");
+        }
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: true,
+        });
+        accept(cx);
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![file.clone()])),
+            "{key}"
+        );
+    }
 }
 
 #[gpui::test]

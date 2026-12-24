@@ -64,6 +64,108 @@ mod profile_picker {
     }
 
     #[gpui::test]
+    fn profile_chooser_preserves_the_current_tunnel_across_filter_edits(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, id) = picker(app, true);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("south");
+        cx.simulate_keystrokes("enter");
+        for filter in ["gateway", "no-such-route"] {
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input(filter);
+            if filter == "no-such-route" {
+                cx.simulate_keystrokes("ctrl-a backspace");
+            }
+            cx.simulate_keystrokes("enter");
+            view.update_in(cx, |form, window, _| {
+                assert_eq!(form.ssh_profile, Some(id), "{filter}");
+                assert!(form.tunnel_focus.is_focused(window));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn profile_chooser_restores_the_saved_group_after_a_cleared_search(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, id) = picker(app, false);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("south office");
+        cx.simulate_keystrokes("enter enter");
+        cx.simulate_input("west");
+        cx.simulate_keystrokes("ctrl-a backspace enter");
+        assert_eq!(view.read_with(cx, |form, _| form.group), Some(id));
+    }
+
+    #[gpui::test]
+    fn profile_chooser_edits_search_text_and_keeps_a_matching_keyboard_candidate(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, id) = picker(app, true);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("gateway");
+        cx.simulate_keystrokes("down");
+        cx.simulate_input(".example");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(view.read_with(cx, |form, _| form.ssh_profile), Some(id));
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("ateway");
+        cx.simulate_keystrokes("home");
+        cx.simulate_input("g");
+        cx.simulate_keystrokes("end enter");
+        view.update_in(cx, |form, window, _| {
+            assert!(form.tunnel_focus.is_focused(window));
+            assert_eq!(form.ssh_profile, Some(id));
+        });
+    }
+
+    #[gpui::test]
+    fn profile_chooser_pages_through_groups_and_tunnels_without_wrapping(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, _) = picker(app, routes);
+            cx.simulate_keystrokes("enter pagedown pagedown pagedown enter");
+            view.read_with(cx, |form, _| {
+                if routes {
+                    assert_eq!(form.ssh_profile, Some(form.ssh_profiles.last().unwrap().id));
+                } else {
+                    assert_eq!(form.group, Some(form.groups.last().unwrap().0));
+                }
+            });
+            cx.simulate_keystrokes("enter pageup pageup pageup enter");
+            view.read_with(cx, |form, _| {
+                assert_eq!(form.group, None);
+                assert_eq!(form.ssh_profile, None);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn profile_chooser_missing_tunnel_requires_an_explicit_replacement(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _) = picker(app, true);
+        let unavailable = Uuid::new_v4();
+        view.update(cx, |form, cx| {
+            form.ssh_profile = Some(unavailable);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("enter enter");
+        assert_eq!(
+            view.read_with(cx, |form, _| form.ssh_profile),
+            Some(unavailable)
+        );
+        cx.simulate_keystrokes("down enter");
+        view.update_in(cx, |form, window, _| {
+            assert!(form.tunnel_focus.is_focused(window));
+            assert_eq!(form.ssh_profile, None);
+            assert_eq!(form.selected_route_index(), Some(0));
+        });
+    }
+
+    #[gpui::test]
     fn a_group_search_keeps_the_form_still_and_selects_the_matching_path(
         app: &mut gpui::TestAppContext,
     ) {

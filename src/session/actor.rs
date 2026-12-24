@@ -389,6 +389,7 @@ fn publish_shell_state(terminal: &Terminal, shared: &Shared) {
             shell.current_directory = terminal.current_directory().map(str::to_owned);
         }
         shell.can_insert_command = terminal.can_insert_command();
+        shell.alternate_screen = terminal.is_alternate();
     }
     if shared.actor_stop.is_cancelled()
         || shared.io_stop.is_cancelled()
@@ -1001,6 +1002,12 @@ mod tests {
         assert!(session.can_insert_command());
         assert_eq!(session.snapshot_count(), 1);
         assert!(session.snapshot().shell.cwd.is_none());
+
+        for (sequence, alternate) in [(b"\x1b[?1049h", true), (b"\x1b[?1049l", false)] {
+            feed_output(sequence, &mut terminal, &session.shared, &mut outbox).unwrap();
+            assert_eq!(session.alternate_screen(), alternate);
+            assert_eq!(session.snapshot_count(), 1);
+        }
 
         session.disconnect();
         assert!(!session.can_insert_command());

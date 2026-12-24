@@ -238,6 +238,19 @@ impl TransferPlan {
         }
     }
 
+    pub(super) fn has_resume_data(&self) -> bool {
+        !self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            || !self
+                .completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
     pub(super) fn has_replacements(&self) -> bool {
         self.manifest
             .lock()

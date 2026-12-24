@@ -56,7 +56,7 @@ pub use storage::ConfigLock;
 pub(crate) use storage::ensure_directory;
 pub use telnet::TelnetConfig;
 pub use uuid::Uuid;
-pub use vpn::VpnGateway;
+pub use vpn::{VpnGateway, VpnProfile};
 pub use window_placement::WindowPlacement;
 pub(crate) use wireguard::WireGuardConfig;
 pub use wireguard::{WIREGUARD_CONFIG_LIMIT, WireGuardGateway};
@@ -185,7 +185,10 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub schema_version: u32,
+    #[serde(serialize_with = "vpn::store_profiles")]
     pub profiles: Vec<Profile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vpn_gateways: Vec<VpnProfile>,
     pub groups: Vec<Group>,
     #[serde(default = "Settings::persisted_defaults")]
     pub settings: Settings,
@@ -204,6 +207,7 @@ impl Default for AppConfig {
                 LocalConfig::default(),
             )],
             groups: Vec::new(),
+            vpn_gateways: Vec::new(),
             settings: Settings::default(),
             app_lock: AppLockConfig::default(),
             rdp_views: Default::default(),
@@ -238,6 +242,12 @@ impl AppConfig {
         }
         let mut config: Self = toml::from_str(&source)?;
         config.schema_version = SCHEMA_VERSION;
+        if config.profiles.iter().any(|profile| {
+            profile.vpn_profile.is_some() && profile.connection.vpn_gateway().is_some()
+        }) {
+            return Err(invalid(i18n_key::CONNECTIONS_INVALID_VPN_REFERENCE));
+        }
+        config.resolve_vpn_profiles()?;
         config.validate()?;
         if version == 0 {
             let mut backup = path.as_os_str().to_owned();
@@ -257,10 +267,18 @@ impl AppConfig {
     /// A credential can be shared by imported profiles. Delete it from the OS vault only
     /// after committing a configuration in which no connection references it anymore.
     pub fn uses_credential(&self, reference: CredentialRef) -> bool {
+        self.credential_references().any(|saved| saved == reference)
+    }
+
+    pub fn credential_references(&self) -> impl Iterator<Item = CredentialRef> {
         self.profiles
             .iter()
             .flat_map(Profile::credential_references)
-            .any(|saved| saved == reference)
+            .chain(
+                self.vpn_gateways
+                    .iter()
+                    .filter_map(|v| v.gateway.credential()),
+            )
     }
 
     /// Referenced SSH profiles must remain available until their connection routes are changed.
@@ -313,6 +331,7 @@ impl AppConfig {
             }
         }
         self.validate_group_tree()?;
+        self.validate_vpn_profiles()?;
         let mut ids = HashSet::new();
         let ssh_ids: HashSet<_> = self
             .profiles

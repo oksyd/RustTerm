@@ -1,11 +1,17 @@
 use super::TerminalView;
-use crate::app::{pane::PaneEvent, ui};
+use crate::app::ui;
 use gpui::{
     AnyElement, Context, CursorStyle, KeyDownEvent, Pixels, Point, Window, anchored, div,
     prelude::*, px, rgb,
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{i18n::tr, session::Command};
+
+#[derive(Clone, Copy)]
+pub(super) struct ContextTarget {
+    position: Point<Pixels>,
+    block: Option<(rustterm::config::Uuid, u64)>,
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::app) enum Action {
@@ -74,19 +80,20 @@ impl TerminalView {
         {
             return;
         }
-        self.menu_pressed = None;
-        self.menu_open = true;
-        self.context_menu_position = Some(position);
-        self.context_block = self.history_run().zip(block);
+        self.begin_menu(
+            Some(ContextTarget {
+                position,
+                block: self.history_run().zip(block),
+            }),
+            window,
+            cx,
+        );
         let first = self
             .context_actions()
             .position(|(action, _, _)| self.context_action_enabled(action))
             .unwrap_or(0);
         self.context_menu_index = first;
         self.menu_scroll.scroll_to_item(first);
-        cx.emit(PaneEvent::Focused(self.index));
-        self.menu_focus.focus(window);
-        cx.notify();
     }
 
     pub(super) fn open_keyboard_context_menu(
@@ -104,7 +111,7 @@ impl TerminalView {
     }
 
     fn selected_menu_block(&self) -> Option<&rustterm::terminal::CommandBlock> {
-        let (run, id) = self.context_block?;
+        let (run, id) = self.menu?.context?.block?;
         if Some(run) != self.history_run() || self.show_final_alternate {
             return None;
         }
@@ -168,7 +175,7 @@ impl TerminalView {
 
     fn context_actions(&self) -> impl Iterator<Item = (Action, &'static str, &'static str)> {
         ACTIONS.into_iter().filter(|(action, _, _)| {
-            self.context_block.is_some()
+            self.menu.and_then(|menu| menu.context?.block).is_some()
                 || !matches!(
                     action,
                     Action::SelectBlock | Action::CopyCommand | Action::CopyOutput
@@ -177,7 +184,10 @@ impl TerminalView {
     }
 
     fn context_menu_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.window_state.is_locked()
+        if !self
+            .menu
+            .is_some_and(|menu| menu.context.is_some() && !menu.cancelling())
+            || self.window_state.is_locked()
             || self.chrome_blocked(cx)
             || !self.context_action_enabled(action)
         {
@@ -231,10 +241,7 @@ impl TerminalView {
     }
 
     pub(super) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.menu_open {
-            return None;
-        }
-        let position = self.context_menu_position?;
+        let position = self.menu?.context?.position;
         let bounds = self.bounds?;
         // The pane can be smaller than the window. Constrain both size and anchor
         // before letting GPUI fit the popup to the window's visible bounds.
@@ -252,7 +259,6 @@ impl TerminalView {
             .map(ui::preserve_scroll_axes)
             .track_scroll(&self.menu_scroll)
             .track_focus(&self.menu_focus)
-            .on_key_up(cx.listener(Self::menu_key_up))
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
         for (index, (action, label, shortcut)) in self.context_actions().enumerate() {
             let shortcut = if matches!(action, Action::Find) {
@@ -274,8 +280,11 @@ impl TerminalView {
                 })
                 .when(enabled, |d| {
                     d.on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if this.context_menu_index != index {
-                            this.menu_pressed = None;
+                        if this.context_menu_index != index
+                            && let Some(menu) = &mut this.menu
+                            && !menu.cancelling()
+                        {
+                            menu.pressed = None;
                             this.context_menu_index = index;
                             cx.notify();
                         }
@@ -304,7 +313,7 @@ impl TerminalView {
                 .cursor(CursorStyle::Arrow)
                 .occlude()
                 .on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                    this.close_menu(window, cx);
+                    this.cancel_menu(window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                 }))

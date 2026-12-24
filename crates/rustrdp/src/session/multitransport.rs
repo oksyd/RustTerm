@@ -78,6 +78,7 @@ impl Session {
         packet: &[u8],
         mut on_frame: impl FnMut(GraphicsFrame<'_>),
     ) -> Result<Vec<Event>> {
+        self.viewport_submission = None;
         let result = (|| {
             if !self.multitransport.ready(protocol) || matches!(self.state, State::Closed) {
                 return Err(Error::Invalid("unestablished multitransport tunnel"));
@@ -183,6 +184,12 @@ mod tests {
         session
     }
 
+    fn flow_control(flags: u8) -> Vec<u8> {
+        let mut packet = wire::mcs_send_data(1002, 1004, &[0, 0, 0, 0, flags, 0, 0, 0]).unwrap();
+        packet[7] = 0x68;
+        packet
+    }
+
     #[test]
     fn soft_sync_flushes_early_udp_data_only_after_the_tcp_response() {
         let mut session = session_with_reliable_tunnel();
@@ -211,6 +218,54 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_viewport_follows_its_final_packet_on_the_reliable_tunnel() {
+        let mut session = session_with_reliable_tunnel();
+        session
+            .process(&channel_packet(
+                b"\x10\x02Microsoft::Windows::RDS::DisplayControl\0",
+            ))
+            .unwrap();
+        let sync = [
+            0x80, 0, 22, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+        ];
+        session.process(&channel_packet(&sync)).unwrap();
+        assert!(session.set_viewport(1920, 1080, 150).unwrap().is_empty());
+        assert!(session.take_viewport_submission().is_none());
+        let mut caps = vec![0x30, 2];
+        for field in [5_u32, 20, 1, 3840, 2160] {
+            caps.extend(field.to_le_bytes());
+        }
+        let events = session
+            .process_tunnel_with_frames(
+                TransportProtocol::Reliable,
+                &multitransport::data_pdu(&caps).unwrap(),
+                |_| {},
+            )
+            .unwrap();
+        let (index, target) = session.take_viewport_submission().unwrap();
+        assert!(matches!(events.get(index), Some(
+            Event::SendTunnel { protocol: TransportProtocol::Reliable, payloads }
+        ) if !payloads.is_empty()));
+        assert_eq!(
+            (target.width, target.height, target.scale),
+            (1920, 1080, 150)
+        );
+        assert!(session.take_viewport_submission().is_none());
+        // Suspending static-channel writes does not delay a tunneled PDU.
+        session.process(&flow_control(0x20)).unwrap();
+        assert!(matches!(
+            session.set_viewport(1280, 720, 100).unwrap().as_slice(),
+            [Event::SendTunnel { .. }]
+        ));
+        assert_eq!(
+            session.take_viewport_submission(),
+            Some((0, crate::Monitor::primary(1280, 720)))
+        );
+        session.process(&flow_control(0x40)).unwrap();
+        assert!(session.take_viewport_submission().is_none());
+    }
+
+    #[test]
     fn hiding_and_restoring_the_desktop_preserves_mixed_channel_transports() {
         let mut session = session_with_reliable_tunnel();
         session.process(&channel_packet(b"\x10\x02ECHO\0")).unwrap();
@@ -230,6 +285,23 @@ mod tests {
             session.set_viewport(1920, 1080, 100).unwrap().as_slice(),
             [Event::Send(_)]
         ));
+        assert_eq!(
+            session.take_viewport_submission(),
+            Some((0, crate::Monitor::primary(1920, 1080)))
+        );
+        session.process(&flow_control(0x20)).unwrap();
+        for (width, height) in [(1280, 720), (1600, 900), (1280, 720)] {
+            assert!(session.set_viewport(width, height, 100).unwrap().is_empty());
+            assert!(session.take_viewport_submission().is_none());
+        }
+        assert!(matches!(
+            session.process(&flow_control(0x40)).unwrap().as_slice(),
+            [Event::Send(_), Event::Send(_), Event::Send(_)]
+        ));
+        assert_eq!(
+            session.take_viewport_submission(),
+            Some((2, crate::Monitor::primary(1280, 720)))
+        );
         let echo = b"\x30\x02after-resume";
         let packet = multitransport::data_pdu(echo).unwrap();
         let udp = TransportProtocol::Reliable;

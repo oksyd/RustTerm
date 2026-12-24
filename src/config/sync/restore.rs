@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{CredentialRef, Secret, known_hosts::lock_trust_writer};
+use crate::config::{Secret, known_hosts::lock_trust_writer};
 use zeroize::Zeroizing;
 
 struct NewSecrets<'a> {
@@ -64,18 +64,39 @@ impl Snapshot {
             created: Vec::new(),
         };
 
-        let existing: BTreeMap<_, _> = current.profiles.iter().map(|p| (p.id, p)).collect();
+        let existing = credential_index(current);
+        let mut restore_secret = |id, role: Role| -> Result<Option<CredentialRef>> {
+            let binding = self.data.binding(id, role);
+            let prior = existing
+                .get(&(id, role))
+                .copied()
+                .filter(|_| binding.is_some() && binding == old.binding(id, role));
+            let Some(entries) = self
+                .data
+                .credentials
+                .as_ref()
+                .filter(|_| include_credentials)
+            else {
+                return Ok(prior);
+            };
+            let Some(secret) = entries.get(&role.key(id)) else {
+                return Ok(None);
+            };
+            ensure!(
+                Some(&secret.binding) == binding.as_ref(),
+                "Saved credential no longer matches its account or route"
+            );
+            Ok(Some(writes.reference(prior, &secret.value.0)?))
+        };
+        for vpn in &mut config.vpn_gateways {
+            vpn.gateway
+                .set_credential(restore_secret(vpn.id, Role::Gateway)?);
+        }
         for profile in &mut config.profiles {
             if !self.data.profiles.contains_key(&profile.id) {
                 continue;
             }
             for role in Role::ALL {
-                let binding = self.data.binding(profile.id, role);
-                let compatible = binding.is_some() && binding == old.binding(profile.id, role);
-                let prior = existing
-                    .get(&profile.id)
-                    .filter(|_| compatible)
-                    .and_then(|p| role.reference(p));
                 // An unbound SSH key may have been rebound to a local external
                 // file. Its passphrase belongs to that local file alone.
                 if matches!(role, Role::Login)
@@ -83,31 +104,10 @@ impl Snapshot {
                 {
                     continue;
                 }
-                let map = self
-                    .data
-                    .credentials
-                    .as_ref()
-                    .filter(|_| include_credentials);
-                let next = match map {
-                    None => prior,
-                    Some(entries) => match entries.get(&role.key(profile.id)) {
-                        Some(secret) => {
-                            ensure!(
-                                Some(&secret.binding) == binding.as_ref(),
-                                "Saved credential no longer matches its account or route"
-                            );
-                            ensure!(
-                                secret.value.0.len() <= 65536,
-                                "Synchronized credential exceeds its size limit"
-                            );
-                            Some(writes.reference(prior, &secret.value.0)?)
-                        }
-                        None => None,
-                    },
-                };
-                role.assign(profile, next);
+                role.assign(profile, restore_secret(profile.id, role)?);
             }
         }
+        config.resolve_vpn_profiles()?;
         config.validate()?;
         if include_keys && let Some(keys) = &self.data.keys {
             let referenced = managed_ids(&config.profiles);
@@ -169,16 +169,9 @@ impl Snapshot {
         }
         writes.created.clear();
         if include_credentials {
-            let kept: BTreeSet<_> = config
-                .profiles
-                .iter()
-                .flat_map(Profile::credential_references)
-                .map(|r| r.0)
-                .collect();
+            let kept: BTreeSet<_> = config.credential_references().map(|r| r.0).collect();
             for retired in current
-                .profiles
-                .iter()
-                .flat_map(Profile::credential_references)
+                .credential_references()
                 .map(|r| r.0)
                 .collect::<BTreeSet<_>>()
                 .difference(&kept)

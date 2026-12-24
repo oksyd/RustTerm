@@ -49,12 +49,33 @@ enum StoppedRetry {
     Dismissed,
 }
 const MAX_RETRIES: u32 = 5;
+const MAX_STARTING: usize = 3;
 
 struct Retry {
     attempts: u32,
-    due: Instant,
-    connecting: bool,
-    credentials: Option<gpui::Task<()>>,
+    phase: RetryPhase,
+}
+
+enum RetryPhase {
+    Scheduled(Instant),
+    Loading { _task: gpui::Task<()> },
+    Connecting,
+}
+
+impl Retry {
+    fn progress(&self, now: Instant) -> RetryProgress {
+        match self.phase {
+            RetryPhase::Scheduled(due) if due <= now => RetryProgress::Queued,
+            RetryPhase::Scheduled(due) => RetryProgress::Waiting {
+                attempt: self.attempts + 1,
+                seconds: (due - now).as_nanos().div_ceil(1_000_000_000) as u64,
+            },
+            RetryPhase::Loading { .. } => RetryProgress::LoadingCredentials,
+            RetryPhase::Connecting => RetryProgress::Connecting {
+                attempt: self.attempts,
+            },
+        }
+    }
 }
 
 enum ReconnectCredential {
@@ -131,22 +152,18 @@ fn reconnect_credential(connection: &Connection) -> Option<ReconnectCredential> 
 }
 
 impl Recovery {
+    pub(super) fn retry_in_flight(&self, id: usize) -> bool {
+        self.retries.get(&id).is_some_and(|retry| {
+            matches!(
+                retry.phase,
+                RetryPhase::Loading { .. } | RetryPhase::Connecting
+            )
+        })
+    }
+
     pub(super) fn progress(&self, id: usize, now: Instant) -> Option<RetryProgress> {
         if let Some(retry) = self.retries.get(&id) {
-            return Some(if retry.connecting || retry.credentials.is_some() {
-                RetryProgress::Connecting {
-                    attempt: retry.attempts + u32::from(!retry.connecting),
-                }
-            } else {
-                RetryProgress::Waiting {
-                    attempt: retry.attempts + 1,
-                    seconds: retry
-                        .due
-                        .saturating_duration_since(now)
-                        .as_millis()
-                        .div_ceil(1000) as u64,
-                }
-            });
+            return Some(retry.progress(now));
         }
         match self.stopped.get(&id)? {
             StoppedRetry::Dismissed => None,
@@ -191,22 +208,16 @@ impl Recovery {
         }
         let retry = self.retries.entry(id).or_insert(Retry {
             attempts: 0,
-            due: now + Duration::from_secs(2),
-            connecting: false,
-            credentials: None,
+            phase: RetryPhase::Scheduled(now + retry_delay(0)),
         });
-        if retry.credentials.is_some() {
-            return false;
-        }
-        if retry.connecting {
-            retry.connecting = false;
-            retry.due = now + retry_delay(retry.attempts);
+        if matches!(retry.phase, RetryPhase::Connecting) {
+            retry.phase = RetryPhase::Scheduled(now + retry_delay(retry.attempts));
         }
         if retry.attempts >= MAX_RETRIES {
             self.stop_reconnect(id, StoppedRetry::Summary);
             return false;
         }
-        now >= retry.due
+        matches!(retry.phase, RetryPhase::Scheduled(due) if now >= due)
     }
 }
 
@@ -215,7 +226,7 @@ impl Workspace {
         let Some(retry) = self.recovery.retries.get(&id) else {
             return;
         };
-        let connecting = retry.connecting;
+        let connecting = matches!(retry.phase, RetryPhase::Connecting);
         self.recovery.stop_reconnect(id, StoppedRetry::Summary);
         if connecting
             && let Some(pane) = self.panes.get(&id)
@@ -224,7 +235,7 @@ impl Workspace {
         {
             match pane {
                 Pane::Terminal(view) => view.update(cx, |view, cx| view.disconnect(cx)),
-                Pane::Rdp(view) => view.update(cx, |view, cx| view.disconnect_or_reconnect(cx)),
+                Pane::Rdp(view) => view.update(cx, |view, cx| view.disconnect_if_running(cx)),
                 _ => {}
             }
         }
@@ -316,10 +327,7 @@ impl Workspace {
                         .text_color(rgb(ui::colors().muted))
                         .child(tr(i18n_key::WORKSPACE_RETRY_SSH_DETAIL)),
                 );
-            (
-                content,
-                !running && !matches!(progress, RetryProgress::Connecting { .. }),
-            )
+            (content, !running && !progress.in_flight())
         } else {
             return None;
         };
@@ -561,18 +569,17 @@ impl Workspace {
         let task = cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = Self::update_primary(&this, cx, |this, window, cx| {
-                let Some(retry) = this.recovery.retries.get_mut(&id) else {
-                    return;
-                };
-                retry.credentials = None;
-                if this.closing {
+                if this.closing || !matches!(
+                    this.recovery.retries.get(&id).map(|retry| &retry.phase),
+                    Some(RetryPhase::Loading { .. })
+                ) {
                     return;
                 }
                 if this.primary.state.is_locked()
                     || this.retry_window_busy(id, window, cx)
                 {
                     if let Some(retry) = this.recovery.retries.get_mut(&id) {
-                        retry.due = Instant::now() + Duration::from_secs(2);
+                        retry.phase = RetryPhase::Scheduled(Instant::now() + retry_delay(0));
                     }
                     return;
                 }
@@ -587,7 +594,7 @@ impl Workspace {
                     Ok(login) if login.ready_for(&current) => {
                         if let Some(retry) = this.recovery.retries.get_mut(&id) {
                             retry.attempts += 1;
-                            retry.connecting = true;
+                            retry.phase = RetryPhase::Connecting;
                             this.reconnect_with_credentials(current, id, login, window, cx);
                         }
                     }
@@ -604,7 +611,7 @@ impl Workspace {
             });
         });
         if let Some(retry) = self.recovery.retries.get_mut(&id) {
-            retry.credentials = Some(task);
+            retry.phase = RetryPhase::Loading { _task: task };
         }
     }
 
@@ -638,7 +645,7 @@ impl Workspace {
             self.recovery
                 .retries
                 .get(&retry.pane())
-                .is_some_and(|retry| retry.connecting)
+                .is_some_and(|retry| matches!(retry.phase, RetryPhase::Connecting))
         });
         if (!auto_connect && !recovering) || secondary_secret.is_some() {
             return;
@@ -856,7 +863,7 @@ impl Workspace {
     ) -> WorkspaceSnapshot {
         let ids = self.all_tabs().flat_map(|tab| tab.layout.pane_ids());
         let (positions, panes) = self.snapshot_positions(ids, profiles, cx);
-        self.snapshot_layout(&positions, panes)
+        self.snapshot_layout(&positions, panes, cx)
     }
 
     fn snapshot_positions(
@@ -908,7 +915,7 @@ impl Workspace {
         };
         match self.panes.get(&id) {
             Some(Pane::Terminal(view)) => {
-                position.directory = view.read(cx).current_directory();
+                position.directory = view.read(cx).reconnect_directory();
                 if !known && let Connection::Local(local) = &profile.connection {
                     position.local = Some(local.clone());
                 }
@@ -987,10 +994,75 @@ impl Workspace {
             Pane::Rdp(view) => {
                 let desktop = view.read(cx);
                 desktop.may_auto_reconnect()
-                    || (desktop.connection_failed() && self.gateway_issue_step(id, cx).is_some())
+                    || (desktop.connection_failed() && self.ssh_gateway_failed(id, cx))
             }
             Pane::Pending(_) | Pane::Elasticsearch(_) | Pane::Pve(_) | Pane::PveConsole(_) => false,
         }
+    }
+
+    fn recovery_window(&self, cx: &gpui::App) -> gpui::AnyWindowHandle {
+        cx.active_window()
+            .filter(|handle| self.host_by_id(handle.window_id()).is_some())
+            .unwrap_or(self.primary.state.handle)
+    }
+
+    // Re-evaluate on each pass so changing tabs also promotes queued sessions.
+    fn recovery_priority(&self, id: usize, foreground: gpui::AnyWindowHandle) -> Option<u8> {
+        let window = self.pane_window(id)?;
+        let host = self.host_by_id(window.window_id())?;
+        if host.state.prompts.is_busy() {
+            return None;
+        }
+        let background = window != foreground;
+        Some(if host.focused() == id {
+            if background { 2 } else { 0 }
+        } else if host.visible_ids().any(|visible| visible == id) {
+            if background { 3 } else { 1 }
+        } else {
+            4
+        })
+    }
+
+    fn ready_retries(&mut self, cx: &gpui::App) -> Vec<(u8, usize)> {
+        let foreground = self.recovery_window(cx);
+        let now = Instant::now();
+        let waiting = self.gateway_waiters(foreground, cx);
+        let mut ready = Vec::new();
+        for (&id, pane) in &self.panes {
+            if !waiting.contains(&id)
+                && self.recovery.retry_ready(
+                    id,
+                    pane.diagnostic_state(cx) == "connected",
+                    pane.is_running(cx),
+                    self.may_auto_reconnect(id, cx),
+                    now,
+                )
+                && let Some(priority) = self.recovery_priority(id, foreground)
+            {
+                ready.push((priority, id));
+            }
+        }
+        ready.sort_unstable();
+        ready
+    }
+
+    fn retry_slots(&self, cx: &gpui::App) -> usize {
+        let active = self
+            .recovery
+            .retries
+            .iter()
+            .filter(|(id, retry)| match retry.phase {
+                RetryPhase::Loading { .. } => true,
+                RetryPhase::Connecting => {
+                    self.panes
+                        .get(id)
+                        .is_some_and(|pane| pane.is_connecting(cx))
+                        && !self.awaiting_verification(**id, cx)
+                }
+                RetryPhase::Scheduled(_) => false,
+            })
+            .count();
+        MAX_STARTING.saturating_sub(active)
     }
 
     fn reconnect_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1008,13 +1080,7 @@ impl Workspace {
             }
             return true;
         }
-        if self.lock_screen.locked
-            || self
-                .recovery
-                .retries
-                .values()
-                .any(|retry| retry.credentials.is_some())
-        {
+        if self.lock_screen.locked {
             return true;
         }
         let previous_count = self.recovery.retries.len();
@@ -1024,20 +1090,13 @@ impl Workspace {
         self.recovery
             .stopped
             .retain(|id, _| self.panes.contains_key(id));
-        let now = Instant::now();
-        let waiting = self.gateway_waiters(cx);
-        for (&id, pane) in &self.panes {
-            if waiting.contains(&id) {
-                continue;
+        let ready = self.ready_retries(cx);
+        let mut slots = self.retry_slots(cx);
+        for (_, id) in ready {
+            if slots == 0 {
+                break;
             }
-            if !self.recovery.retry_ready(
-                id,
-                pane.diagnostic_state(cx) == "connected",
-                pane.is_running(cx),
-                self.may_auto_reconnect(id, cx),
-                now,
-            ) || self.retry_window_busy(id, window, cx)
-            {
+            if self.retry_window_busy(id, window, cx) {
                 continue;
             }
             let Some(profile) = self.profile_for_pane(id, cx) else {
@@ -1045,8 +1104,9 @@ impl Workspace {
                 continue;
             };
             self.reconnect_in_background(profile, id, cx);
-            cx.notify();
-            break;
+            if self.recovery.retries.contains_key(&id) {
+                slots -= 1;
+            }
         }
         if previous_count != self.recovery.retries.len() || !self.recovery.retries.is_empty() {
             cx.notify();
@@ -1060,10 +1120,18 @@ impl Workspace {
 // must never cause a stale pane to launch a different destination.
 fn profile_revision(profile: &Profile, profiles: &[Profile]) -> Option<Uuid> {
     let route = match profile.connection.ssh_profile() {
-        Some(id) => Some(&profiles.iter().find(|saved| saved.id == id)?.connection),
+        Some(id) => Some(profiles.iter().find(|saved| saved.id == id)?),
         None => None,
     };
-    let bytes = serde_json::to_vec(&(&profile.connection, route)).ok()?;
+    let vpn = profile.vpn_profile.or_else(|| route?.vpn_profile);
+    let tunnel = route.map(|hop| &hop.connection);
+    // A different saved VPN is a new route, even if its endpoint is identical.
+    // Keep the revision of unrelated workspaces unchanged.
+    let bytes = match vpn {
+        Some(id) => serde_json::to_vec(&(&profile.connection, tunnel, id)),
+        None => serde_json::to_vec(&(&profile.connection, tunnel)),
+    }
+    .ok()?;
     Some(Uuid::new_v5(&profile.id, &bytes))
 }
 
@@ -1242,6 +1310,7 @@ fn rebuild_layout(
 mod tests {
     mod closed;
     mod gateway;
+    mod view_state;
     use super::*;
     use crate::app::workspace::NoticeSource;
     use rustterm::config::{AppConfig, LocalConfig};
@@ -1269,6 +1338,19 @@ mod tests {
         Entity<Workspace>,
         &mut gpui::VisualTestContext,
     ) {
+        workspace_with_focus(app, config, saved, false)
+    }
+
+    fn workspace_with_focus(
+        app: &mut gpui::TestAppContext,
+        config: AppConfig,
+        saved: Option<rustterm::config::WorkspaceState>,
+        active: bool,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Workspace>,
+        &mut gpui::VisualTestContext,
+    ) {
         use crate::app::Startup;
         use rustterm::config::{AppPaths, ConfigLock};
 
@@ -1277,6 +1359,9 @@ mod tests {
         let lock = ConfigLock::acquire(&paths.config).unwrap();
         let profile = config.profiles.last().unwrap().clone();
         let (workspace, cx) = app.add_window_view(|window, cx| {
+            if active {
+                window.activate_window();
+            }
             Workspace::new(
                 config,
                 paths,
@@ -1541,7 +1626,7 @@ mod tests {
             ws.recovery
                 .retry_ready(id, false, false, true, Instant::now());
             let retry = ws.recovery.retries.get_mut(&id).unwrap();
-            retry.connecting = true;
+            retry.phase = RetryPhase::Connecting;
             retry.attempts = 1;
             cx.notify();
         });
@@ -1719,6 +1804,7 @@ mod tests {
                 .map(|(index, profile)| SavedTab {
                     title: profile.name.clone(),
                     pinned: false,
+                    zoomed: false,
                     focused: index,
                     layout: SavedLayout::Pane { index },
                 })
@@ -1767,6 +1853,32 @@ mod tests {
             ws.panes[&ws.primary.focused()],
             Pane::Terminal(_)
         )));
+    }
+
+    #[gpui::test]
+    fn restoring_windows_keeps_independent_rdp_toolbar_positions(app: &mut gpui::TestAppContext) {
+        let (config, mut state) = startup_layout(
+            &[
+                Profile::local("Primary", LocalConfig::default()),
+                Profile::local("Other", LocalConfig::default()),
+            ],
+            0,
+        );
+        let tabs = state.snapshot.windows[0].tabs.split_off(1);
+        state.snapshot.windows[0].rdp_toolbar_position = Some(0.25);
+        state.snapshot.windows.push(rustterm::config::SavedWindow {
+            tabs,
+            rdp_toolbar_position: Some(0.75),
+            ..Default::default()
+        });
+        state.snapshot = toml::from_str(&toml::to_string(&state.snapshot).unwrap()).unwrap();
+        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+        owner.read_with(cx, |ws, cx| {
+            let snapshot = ws.workspace_for_profiles(&ws.config.profiles, cx);
+            assert_eq!(snapshot.windows.len(), 2);
+            assert_eq!(snapshot.windows[0].rdp_toolbar_position, Some(0.25));
+            assert_eq!(snapshot.windows[1].rdp_toolbar_position, Some(0.75));
+        });
     }
 
     #[gpui::test]
@@ -2207,6 +2319,7 @@ mod tests {
         let tab = |index, focused, layout| SavedTab {
             title: format!("tab {index}"),
             pinned: false,
+            zoomed: false,
             focused,
             layout,
         };
@@ -2643,6 +2756,15 @@ mod tests {
     }
 
     #[test]
+    fn due_retries_do_not_display_a_zero_second_countdown() {
+        let mut recovery = Recovery::default();
+        let now = Instant::now();
+        recovery.retry_ready(1, false, false, true, now);
+        let phase = recovery.progress(1, now + Duration::from_secs(2)).unwrap();
+        assert_eq!(phase, RetryProgress::Queued);
+    }
+
+    #[test]
     fn retry_progress_tracks_countdown_attempts_and_explicit_stop() {
         let mut recovery = Recovery::default();
         let now = Instant::now();
@@ -2657,7 +2779,7 @@ mod tests {
         );
         let retry = recovery.retries.get_mut(&1).unwrap();
         retry.attempts = 1;
-        retry.connecting = true;
+        retry.phase = RetryPhase::Connecting;
         assert_eq!(
             recovery.progress(1, now),
             Some(RetryProgress::Connecting { attempt: 1 })
@@ -2730,7 +2852,7 @@ mod tests {
             assert!(recovery.retry_ready(7, false, false, true, now));
             let retry = recovery.retries.get_mut(&7).unwrap();
             retry.attempts = attempt;
-            retry.connecting = true;
+            retry.phase = RetryPhase::Connecting;
             // An in-flight connection must not start another attempt.
             assert!(!recovery.retry_ready(7, false, true, false, now));
             now += Duration::from_secs(1);
@@ -2753,7 +2875,7 @@ mod tests {
         assert!(!recovery.retry_ready(1, false, false, true, now + Duration::from_secs(60)));
         assert!(recovery.retries.is_empty());
         recovery.retry_ready(2, false, false, true, now);
-        recovery.retries.get_mut(&2).unwrap().connecting = true;
+        recovery.retries.get_mut(&2).unwrap().phase = RetryPhase::Connecting;
         assert!(!recovery.retry_ready(2, false, false, false, now));
         assert!(recovery.stopped.contains_key(&2));
         assert!(recovery.retries.is_empty());

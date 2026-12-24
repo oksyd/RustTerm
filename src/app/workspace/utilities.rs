@@ -259,6 +259,17 @@ impl Workspace {
                         CommandHistoryEvent::Close => this.close_utility_panel(window, cx),
                         CommandHistoryEvent::Reveal { run, command }
                         | CommandHistoryEvent::Insert { run, command } => {
+                            let Some(Pane::Terminal(view)) = this.panes.get(&pane) else {
+                                return;
+                            };
+                            let terminal = view.read(cx);
+                            if terminal.history_run() != Some(*run)
+                                || !terminal.history_actions_allowed(cx)
+                                || matches!(event, CommandHistoryEvent::Reveal { .. })
+                                    && terminal.command_location_unavailable().is_some()
+                            {
+                                return;
+                            }
                             this.reveal_session(pane, window, cx);
                             if let Some(Pane::Terminal(terminal)) = this.panes.get(&pane) {
                                 terminal.update(cx, |terminal, cx| match event {

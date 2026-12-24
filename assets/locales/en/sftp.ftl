@@ -34,6 +34,7 @@ sftp-copy-remote-path = Copy remote path
 sftp-could-not-read-directory-error = Could not read directory: { $error }
 
 sftp-previous-directory-unavailable = Could not reopen the previous directory ({ $path }).
+sftp-terminal-directory-unavailable = Could not open the terminal directory ({ $path }) over SFTP.
 sftp-skipped-missing-folders = Skipped missing folders in history.
 
 sftp-could-not-rename-item-error = Could not rename item: { $error }
@@ -53,6 +54,7 @@ sftp-forward = Forward (Alt+→)
 sftp-file-list-help = Double-click to download files or open folders · Type to find · Ctrl/Shift to select
 
 sftp-conflict = Name conflict
+sftp-review-conflict = Review conflict
 sftp-keep-both = Keep both
 sftp-merge = Merge
 sftp-apply-batch = Apply to similar conflicts in this batch

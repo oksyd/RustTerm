@@ -230,6 +230,7 @@ pub struct Session {
     fragment: Option<Fragment>,
     frame_acknowledgements: Acknowledgements,
     last_display_updates: Option<bool>,
+    viewport_submission: Option<(usize, crate::Monitor)>,
     pub(crate) multitransport: crate::multitransport::State,
     pub(crate) message_channel: connection::MessageChannel,
     #[cfg(feature = "graphics")]
@@ -264,6 +265,7 @@ impl Session {
             input: SessionInput::new(&info),
             frame_acknowledgements: Acknowledgements::new(info.frame_acknowledgements),
             last_display_updates: Some(true),
+            viewport_submission: None,
             multitransport: crate::multitransport::State::default(),
             message_channel: connection::MessageChannel::default(),
             #[cfg(feature = "graphics")]
@@ -534,6 +536,7 @@ impl Session {
         packet: &[u8],
         mut on_frame: Option<&mut FrameCallback<'_>>,
     ) -> Result<Vec<Event>> {
+        self.viewport_submission = None;
         let result = self.process_packet(packet, &mut on_frame);
         #[cfg(feature = "graphics")]
         if self.config.remote_app.is_some()
@@ -1008,13 +1011,24 @@ impl Session {
     /// once for this request. A later capability update can satisfy it unless
     /// a newer layout has already replaced it.
     pub fn set_viewport(&mut self, width: u16, height: u16, scale: u32) -> Result<Vec<Event>> {
+        self.viewport_submission = None;
         self.channel_operation(|channels| {
             channels.monitor_layout(LayoutRequest::viewport(width, height, scale))
         })
     }
     /// Withdraw a pending viewport when local display sizing switches to a fixed mode.
     pub fn cancel_viewport(&mut self) {
+        self.viewport_submission = None;
         self.channels.cancel_viewport();
+    }
+
+    /// Returns the final send index and target of the latest [`Self::set_viewport`]
+    /// encoded into this operation's output, including requests deferred until
+    /// capabilities arrive. Take this immediately after each viewport or packet
+    /// operation, before submitting its [`Event::Send`] or [`Event::SendTunnel`].
+    /// Neither encoding nor writing confirms that the server applied the size.
+    pub fn take_viewport_submission(&mut self) -> Option<(usize, crate::Monitor)> {
+        self.viewport_submission.take()
     }
 
     /// True after the MS-RDPEI handshake, while both the desktop and input channel are active.
@@ -1220,6 +1234,12 @@ impl Session {
                 ChannelEvent::RequestRejected(error) => events.push(Event::RequestRejected(error)),
                 ChannelEvent::RemoteApp(event) => events.push(Event::RemoteApp(event)),
                 ChannelEvent::DisplayReady => {} // Channels sends any pending latest size itself.
+                ChannelEvent::ViewportSubmitted(target) => {
+                    self.viewport_submission = events
+                        .last()
+                        .filter(|event| matches!(event, Event::Send(_) | Event::SendTunnel { .. }))
+                        .map(|_| (events.len() - 1, target));
+                }
                 #[cfg(feature = "graphics")]
                 ChannelEvent::GraphicsOpened => {
                     let mut gfx = crate::gfx::Gfx::new(

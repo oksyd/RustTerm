@@ -62,6 +62,7 @@ pub struct TerminalView {
     output_activity: activity::OutputActivity,
     observed_view_revision: u64,
     observed_insert_ready: bool,
+    observed_alternate_screen: bool,
     observed_directory: Option<(rustterm::config::Uuid, String)>,
     sftp_follow_override: Option<bool>,
     trust_prompt: Option<rustterm::config::Uuid>,
@@ -85,10 +86,8 @@ pub struct TerminalView {
     command_task: Option<Task<()>>,
     focus: FocusHandle,
     menu_focus: FocusHandle,
-    menu_open: bool,
-    menu_pressed: Option<(chrome::MenuKey, u64)>,
-    context_menu_position: Option<Point<Pixels>>,
-    context_block: Option<(rustterm::config::Uuid, u64)>,
+    menu: Option<chrome::TerminalMenu>,
+    menu_keys_down: std::collections::BTreeSet<String>,
     selected_pane_action: chrome::PaneMenuAction,
     layout_actions: crate::app::pane::LayoutActions,
     context_menu_index: usize,
@@ -186,7 +185,7 @@ impl TerminalView {
     ) {
         if self.layout_actions != actions {
             self.layout_actions = actions;
-            if self.menu_open {
+            if self.menu.is_some() {
                 cx.notify();
             }
         }

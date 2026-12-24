@@ -1,7 +1,10 @@
 //! Keep only restorable positions in memory. A closed tab owns no live sessions.
 use super::*;
+use crate::app::route_labels::RouteLabels;
 use crate::app::workspace::{
-    connection_kind::ConnectionKind, panes::ProfileOpen, tab_windows::insert_tab,
+    connection_kind::ConnectionKind,
+    panes::{ProfileOpen, profile_for_launch},
+    tab_windows::insert_tab,
     targets::TargetChange,
 };
 
@@ -13,6 +16,7 @@ pub(super) struct ClosedTab {
     kind: Option<ConnectionKind>,
     // The live SSH label belongs to history. Keep the saved title for reopening.
     display_title: String,
+    details: Vec<String>,
     // Adjacent tabs can close together and reopen in a different order.
     following: Vec<usize>,
     tab: SavedTab,
@@ -26,6 +30,8 @@ impl Workspace {
         window: gpui::WindowId,
         tab: &Tab,
         order: &[usize],
+        groups: &HashMap<Uuid, String>,
+        routes: &RouteLabels<'_>,
         cx: &gpui::App,
     ) -> Option<ClosedTab> {
         // A local launch command must never be replayed by reopening its tab.
@@ -61,6 +67,11 @@ impl Workspace {
                 }
                 _ => tab.title.clone(),
             },
+            details: if positions.contains_key(&tab.focused) {
+                self.tab_details(tab.focused, Some(groups), routes, cx)
+            } else {
+                Vec::new()
+            },
             following: order[order.iter().position(|id| *id == tab.id)? + 1..].to_vec(),
             tab: tab.saved(&positions)?,
             panes,
@@ -94,11 +105,13 @@ impl Workspace {
                 .unwrap_or(order.len());
             order.insert(index, entry.id);
         }
+        let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
+        let routes = RouteLabels::new(&self.config);
         let mut tabs: Vec<_> = host
             .tabs
             .iter()
             .filter(|tab| tab.layout.pane_ids().all(|id| closing.contains(&id)))
-            .filter_map(|tab| self.closed_tab(window, tab, &order, cx))
+            .filter_map(|tab| self.closed_tab(window, tab, &order, &groups, &routes, cx))
             .collect();
         if let Some(selected) = host.selected() {
             tabs.sort_by_key(|entry| entry.id == selected.id);
@@ -118,19 +131,32 @@ impl Workspace {
 
     pub(in crate::app::workspace) fn recent_tabs(
         &self,
-    ) -> impl ExactSizeIterator<Item = (usize, String)> + '_ {
-        self.recovery.closed.iter().rev().map(|entry| {
+        searching: bool,
+    ) -> impl ExactSizeIterator<Item = (usize, String, &[String])> + '_ {
+        let closed = &self.recovery.closed;
+        closed.iter().rev().map(move |entry| {
             let title = &entry.display_title;
+            let detailed = searching
+                || closed
+                    .iter()
+                    .any(|other| other.id != entry.id && other.display_title == *title);
+            let details = if detailed {
+                entry.details.as_slice()
+            } else {
+                &[]
+            };
             let count = entry.panes.len() + entry.skipped.missing + entry.skipped.changed;
             let caption = if count > 1 {
                 let split = rustterm::trf!(i18n_key::WORKSPACE_CLOSED_SPLIT, count = count);
                 format!("{title} · {split}")
-            } else if let Some(kind) = entry.kind {
+            } else if let Some(kind) = entry.kind
+                && (details.is_empty() || kind == ConnectionKind::Local)
+            {
                 format!("{title} · {}", kind.label())
             } else {
                 title.clone()
             };
-            (entry.id, caption)
+            (entry.id, caption, details)
         })
     }
 
@@ -191,23 +217,46 @@ impl Workspace {
             }
             return;
         }
-        if let [RestorablePane { profile, .. }] = panes.as_slice()
-            && !matches!(
-                profile.connection,
+        // Keep existing sessions and sign-in dialogs in their own windows. Only
+        // navigate to one of them when no part of the split needs restoring.
+        let mut missing = Vec::new();
+        let mut existing = None;
+        let mut seen = std::collections::HashSet::new();
+        for pane in panes {
+            if matches!(
+                pane.profile.connection,
                 Connection::Ssh(_) | Connection::Local(_)
-            )
-            && let action @ (ProfileOpen::Focus(_) | ProfileOpen::Authenticate(_)) =
-                self.profile_open_action(profile, window, cx)
-        {
-            if self.apply_profile_open(profile.clone(), action, window, cx) {
+            ) {
+                missing.push(pane);
+                continue;
+            }
+            if !seen.insert(pane.profile.id) {
+                continue;
+            }
+            // A database selected while browsing is a position in the session,
+            // not a new login target. Compare the same profile as the sidebar.
+            let target = profile_for_launch(&pane.profile, &self.config.profiles);
+            let action = self.profile_open_action(&target, window, cx);
+            match action {
+                ProfileOpen::New | ProfileOpen::AnotherSsh(_) => missing.push(pane),
+                _ if existing.is_none() || pane.index == entry.tab.focused => {
+                    existing = Some((target, action));
+                }
+                _ => {}
+            }
+        }
+        if missing.is_empty() {
+            if let Some((profile, action)) = existing
+                && self.apply_profile_open(profile, action, window, cx)
+            {
                 self.recovery.closed.remove(index);
             }
             return;
         }
-        if self.can_add_panes(panes.len(), window, cx)
+        if self.can_add_panes(missing.len(), window, cx)
             && let Some(entry) = self.recovery.closed.remove(index)
         {
-            self.restore_closed_tab(entry, panes, window, cx);
+            self.restore_closed_tab(entry, missing, window, cx);
         }
     }
 

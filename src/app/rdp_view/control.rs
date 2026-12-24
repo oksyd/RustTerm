@@ -595,7 +595,7 @@ mod tests {
                 view.set_visible(true, cx);
                 view.request_control(window, cx);
                 assert!(view.remote_input_enabled());
-                view.disconnect_or_reconnect(cx);
+                view.disconnect_if_running(cx);
                 assert!(!view.captures_keyboard());
                 assert!(view.keyboard.observer.is_none());
             });

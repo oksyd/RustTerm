@@ -6,6 +6,16 @@ use rustterm::i18n::messages as i18n_key;
 use rustterm::{connection_progress::Step, rdp::ConnectionStage};
 
 impl ProfileForm {
+    pub(in crate::app) fn focus_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == ProfileKind::Rdp {
+            self.rdp_view.page = super::rdp::RdpPage::Advanced;
+        } else {
+            self.advanced = true;
+        }
+        self.tunnel_focus.focus(window);
+        cx.notify();
+    }
+
     /// A failed test must keep its draft intact, including any unsaved secret.
     pub(in crate::app) fn review_step(
         &mut self,
@@ -18,15 +28,11 @@ impl ProfileForm {
         }
         self.picker.close();
         if (self.ssh_profile.is_some() && crate::app::connection_progress::gateway_step(step))
-            || (step == Step::Vpn && self.vpn_kind == Some(super::vpn::VpnKind::WireGuard))
+            || (step == Step::Vpn
+                && (self.vpn_kind == Some(super::vpn::VpnKind::WireGuard)
+                    || self.library.selected.is_some()))
         {
-            if self.kind == ProfileKind::Rdp {
-                self.rdp_view.page = super::rdp::RdpPage::Advanced;
-            } else {
-                self.advanced = true;
-            }
-            self.tunnel_focus.focus(window);
-            cx.notify();
+            self.focus_route(window, cx);
             return;
         }
         let field = match step {
@@ -48,6 +54,9 @@ impl ProfileForm {
     }
 
     fn reveal_field_page(&mut self, field: &'static str, cx: &gpui::App) {
+        if self.editing_vpn() {
+            return;
+        }
         if self.kind == ProfileKind::Rdp {
             self.reveal_rdp_field(field);
         } else {
@@ -108,6 +117,12 @@ impl ProfileForm {
             return false;
         }
         let input = match field {
+            i18n_key::COMMON_NAME if self.editing_vpn() => {
+                let Some(name) = self.inputs(cx).first().cloned() else {
+                    return false;
+                };
+                name
+            }
             i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE => {
                 self.credentials.input.clone()
             }

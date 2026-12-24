@@ -30,6 +30,9 @@ pub struct Profile {
     pub id: Uuid,
     pub name: String,
     pub group: Option<Uuid>,
+    /// The session receives a resolved snapshot. On disk only the gateway ID is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_profile: Option<Uuid>,
     pub connection: Connection,
 }
 
@@ -56,6 +59,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Pve(config),
         }
     }
@@ -64,6 +68,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Elasticsearch(config),
         }
     }
@@ -72,6 +77,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Local(config),
         }
     }
@@ -80,6 +86,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Ssh(config),
         }
     }
@@ -88,6 +95,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Telnet(config),
         }
     }
@@ -96,6 +104,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Redis(config),
         }
     }
@@ -104,6 +113,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Rdp(Box::new(config)),
         }
     }
@@ -112,6 +122,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::ClickHouse(config),
         }
     }
@@ -120,6 +131,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Mysql(config),
         }
     }
@@ -128,6 +140,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Postgres(config),
         }
     }
@@ -136,6 +149,7 @@ impl Profile {
             id: Uuid::new_v4(),
             name: name.into(),
             group: None,
+            vpn_profile: None,
             connection: Connection::Sqlite(config),
         }
     }
@@ -277,14 +291,18 @@ impl Connection {
     }
 
     pub fn vpn_gateway_mut(&mut self) -> Option<&mut super::VpnGateway> {
+        self.vpn_slot()?.as_mut()
+    }
+
+    pub(super) fn vpn_slot(&mut self) -> Option<&mut Option<super::VpnGateway>> {
         match self {
-            Self::Ssh(c) => c.vpn.as_mut(),
-            Self::Rdp(c) => c.vpn.as_mut(),
-            Self::Pve(c) => c.vpn.as_mut(),
-            Self::Telnet(c) => c.vpn.as_mut(),
-            Self::Redis(c) => c.vpn.as_mut(),
-            Self::Elasticsearch(c) => c.vpn.as_mut(),
-            Self::Mysql(c) | Self::Postgres(c) | Self::ClickHouse(c) => c.vpn.as_mut(),
+            Self::Ssh(c) => Some(&mut c.vpn),
+            Self::Rdp(c) => Some(&mut c.vpn),
+            Self::Pve(c) => Some(&mut c.vpn),
+            Self::Telnet(c) => Some(&mut c.vpn),
+            Self::Redis(c) => Some(&mut c.vpn),
+            Self::Elasticsearch(c) => Some(&mut c.vpn),
+            Self::Mysql(c) | Self::Postgres(c) | Self::ClickHouse(c) => Some(&mut c.vpn),
             Self::Local(_) | Self::Sqlite(_) => None,
         }
     }

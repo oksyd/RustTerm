@@ -59,6 +59,14 @@ impl Attempt {
         self.path.borrow().ssh_outage
     }
 
+    pub fn negotiating_vpn(&self) -> bool {
+        self.path.borrow().current == Some(Step::Vpn)
+    }
+
+    pub fn vpn_established(&self) -> bool {
+        self.path.borrow().completed.contains(&Step::Vpn)
+    }
+
     pub fn ssh_password_rejected(&self) -> bool {
         self.path.borrow().ssh_password_rejected
     }

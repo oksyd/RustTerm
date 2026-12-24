@@ -292,6 +292,7 @@ impl Snapshot {
                 .map_err(|_| invalid())?
                 .settings,
             profiles: BTreeMap::new(),
+            vpn_gateways: BTreeMap::new(),
             groups: BTreeMap::new(),
             commands: BTreeMap::new(),
             hosts: BTreeMap::new(),
@@ -325,6 +326,7 @@ impl Snapshot {
                 )
                 .unwrap_or_else(|| json!({})),
             profiles: m.entries("connection", &base.profiles, &l.profiles, &r.profiles),
+            vpn_gateways: m.entries("VPN", &base.vpn_gateways, &l.vpn_gateways, &r.vpn_gateways),
             groups: m.entries("group", &base.groups, &l.groups, &r.groups),
             commands: m.entries("command", &base.commands, &l.commands, &r.commands),
             hosts: m.map(
@@ -449,33 +451,75 @@ pub fn rebase_local_edits(
             .map(|t| Ok(serde_json::from_value(t.value)?))
             .collect()
     }
-    let profiles = list(
+    fn unresolved(config: &AppConfig) -> std::borrow::Cow<'_, [Profile]> {
+        let mut profiles = std::borrow::Cow::Borrowed(config.profiles.as_slice());
+        if !config.vpn_gateways.is_empty() {
+            for profile in profiles.to_mut() {
+                profile.clear_resolved_vpn();
+            }
+        }
+        profiles
+    }
+    let mut profiles = list(
         &mut merge,
-        &before.profiles,
-        &current.profiles,
-        &applied.profiles,
+        &unresolved(before),
+        &unresolved(current),
+        &unresolved(&applied),
+        |p: &Profile| p.id,
+    )?;
+    let mut gateways = list(
+        &mut merge,
+        &before.vpn_gateways,
+        &current.vpn_gateways,
+        &applied.vpn_gateways,
         |p| p.id,
     )?;
     // A late credential write must not attach to a newly restored destination.
     let remote = portable::document(&applied)?;
     let local = portable::document(current)?;
-    let old_refs: BTreeMap<_, _> = before.profiles.iter().map(|p| (p.id, p)).collect();
+    let old_refs = credential_index(before);
+    let current_refs = credential_index(current);
+    let applied_refs = credential_index(&applied);
     let live: BTreeMap<_, _> = current.profiles.iter().map(|p| (p.id, p)).collect();
-    let received: BTreeMap<_, _> = applied.profiles.iter().map(|p| (p.id, p)).collect();
-    let mut profiles: Vec<Profile> = profiles;
     for profile in &mut profiles {
-        if let Some(old) = old_refs.get(&profile.id)
-            && let Some(now) = live.get(&profile.id)
-            && old.credential_references().ne(now.credential_references())
+        if let Some(now) = live.get(&profile.id)
+            && Role::ALL.into_iter().any(|role| {
+                let slot = (profile.id, role);
+                old_refs.get(&slot) != current_refs.get(&slot)
+            })
             && Role::ALL
                 .into_iter()
                 .any(|role| remote.binding(profile.id, role) != local.binding(profile.id, role))
         {
             profile.connection = now.connection.clone();
+            profile.vpn_profile = now.vpn_profile;
         }
     }
     let mut combined = remote.clone();
     combined.profiles = portable::profile_entries(&profiles)?;
+    combined.vpn_gateways = portable::vpn_entries(&gateways)?;
+    let original = portable::document(before)?;
+    let valid = |id, role, reference| {
+        let slot = (id, role);
+        let binding = combined.binding(id, role);
+        if old_refs.get(&slot) == Some(&reference) {
+            return binding.is_some() && original.binding(id, role) == binding;
+        }
+        [(&current_refs, &local), (&applied_refs, &remote)]
+            .into_iter()
+            .any(|(items, doc)| {
+                items.get(&slot) == Some(&reference)
+                    && binding.is_some()
+                    && doc.binding(id, role) == binding
+            })
+    };
+    for vpn in &mut gateways {
+        if let Some(reference) = vpn.gateway.credential()
+            && !valid(vpn.id, Role::Gateway, reference)
+        {
+            vpn.gateway.set_credential(None);
+        }
+    }
     for profile in &mut profiles {
         for role in Role::ALL {
             if matches!(role, Role::Login)
@@ -486,22 +530,14 @@ pub fn rebase_local_edits(
             let Some(reference) = role.reference(profile) else {
                 continue;
             };
-            let binding = combined.binding(profile.id, role);
-            let valid = [(&live, &local), (&received, &remote)]
-                .into_iter()
-                .any(|(items, doc)| {
-                    items
-                        .get(&profile.id)
-                        .is_some_and(|p| role.reference(p) == Some(reference))
-                        && binding.is_some()
-                        && doc.binding(profile.id, role) == binding
-                });
-            if !valid {
+            if !valid(profile.id, role, reference) {
                 role.assign(profile, None);
             }
         }
     }
     applied.profiles = profiles;
+    applied.vpn_gateways = gateways;
+    applied.resolve_vpn_profiles()?;
     applied.groups = list(
         &mut merge,
         &before.groups,

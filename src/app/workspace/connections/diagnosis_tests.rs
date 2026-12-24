@@ -219,7 +219,7 @@ fn login_password_desktop_cancel_ignores_a_late_ready_event(app: &mut gpui::Test
         let Pane::Rdp(desktop) = &ws.panes[&slot.id] else {
             panic!()
         };
-        desktop.update(cx, |view, cx| view.disconnect_or_reconnect(cx));
+        desktop.update(cx, |view, cx| view.disconnect_if_running(cx));
         assert!(!desktop.read(cx).is_running());
         progress.enter(|| Progress::connecting(async { Ok::<_, ()>(()) }))
     });
@@ -723,6 +723,58 @@ fn failed_telnet(
         owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
     });
     (_dir, owner, cx, id, socket)
+}
+
+#[gpui::test]
+fn cancelling_a_detached_diagnosis_returns_only_to_the_original_session(
+    app: &mut gpui::TestAppContext,
+) {
+    for switched in [false, true] {
+        let (_dir, owner, cx, id, _socket) = failed_telnet(app);
+        let other = owner.update_in(cx, |ws, window, cx| {
+            let tab = ws.primary.selected().unwrap().id;
+            ws.move_dragged_tab(tab, None, None, window, cx);
+            ws.pane_window(id).unwrap()
+        });
+        let mut detached = gpui::VisualTestContext::from_window(other, cx);
+        owner.update_in(&mut detached, |ws, window, cx| {
+            assert!(window.window_handle() != ws.primary.state.handle);
+            window.activate_window();
+            ws.review_connection(id, window, cx);
+        });
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert!(cx.active_window() == Some(ws.primary.state.handle));
+            assert!(ws.retry_on_save(cx).is_some());
+        });
+        if switched {
+            owner.update_in(&mut detached, |ws, window, cx| {
+                ws.open_profile(
+                    Profile::local("Another", Default::default()),
+                    None,
+                    window,
+                    cx,
+                );
+                assert_ne!(ws.window_focus(window), id);
+            });
+            cx.update(|window, _| window.activate_window());
+        }
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert!(ws.primary.ui.dialog.modal.is_none());
+            assert!(ws.panes[&id].connection_failed(cx));
+            if switched {
+                assert!(cx.active_window() == Some(ws.primary.state.handle));
+                assert_ne!(ws.detached[&other.window_id()].focused(), id);
+            } else {
+                assert!(
+                    cx.active_window() == Some(other),
+                    "lost the originating window"
+                );
+            }
+        });
+    }
 }
 
 #[gpui::test]

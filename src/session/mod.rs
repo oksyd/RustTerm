@@ -672,6 +672,18 @@ impl Session {
                 .unwrap_or_else(|error| error.into_inner())
                 .can_insert_command
     }
+    /// A docked command list can cover the terminal and suspend grid snapshots.
+    pub fn alternate_screen(&self) -> bool {
+        // Freezing an archive restores its main grid and keeps the last alternate frame separately.
+        !self.is_read_only()
+            && self
+                .shared
+                .shell_state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .alternate_screen
+    }
+
     pub fn id(&self) -> uuid::Uuid {
         self.shared.id
     }

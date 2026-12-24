@@ -24,12 +24,22 @@ pub enum SessionTool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RetryProgress {
     Waiting { attempt: u32, seconds: u64 },
+    Queued,
+    LoadingCredentials,
     Connecting { attempt: u32 },
     Stopped,
     TargetChanged,
 }
 
 impl RetryProgress {
+    pub(super) fn in_flight(self) -> bool {
+        matches!(self, Self::LoadingCredentials | Self::Connecting { .. })
+    }
+
+    pub(super) fn can_stop(self) -> bool {
+        !matches!(self, Self::Stopped | Self::TargetChanged)
+    }
+
     pub(super) fn label(self) -> String {
         use rustterm::i18n::{messages as i18n_key, tr};
         match self {
@@ -38,6 +48,8 @@ impl RetryProgress {
                 attempt = attempt,
                 seconds = seconds
             ),
+            RetryProgress::Queued => tr(i18n_key::WORKSPACE_RETRY_QUEUED).into(),
+            RetryProgress::LoadingCredentials => tr(i18n_key::WORKSPACE_RETRY_CREDENTIALS).into(),
             RetryProgress::Connecting { attempt } => {
                 rustterm::trf!(i18n_key::WORKSPACE_RETRY_CONNECTING, attempt = attempt)
             }
@@ -94,6 +106,7 @@ pub enum PaneEvent {
         index: usize,
         view: rustterm::config::RdpViewState,
     },
+    RdpToolbarMoved,
     RdpCertificateTrusted {
         index: usize,
         fingerprint: String,
@@ -320,6 +333,14 @@ impl Pane {
             Self::Elasticsearch(view) => view.read(cx).status_text(),
             Self::Database(view) => view.read(cx).status_text(),
             Self::Rdp(view) => view.read(cx).status_text(),
+        }
+    }
+
+    /// Connection lists describe the endpoint, independent of the visible terminal buffer.
+    pub fn connection_status_text(&self, cx: &App) -> String {
+        match self {
+            Self::Terminal(view) => view.read(cx).connection_status_text(),
+            _ => self.status_text(cx),
         }
     }
 

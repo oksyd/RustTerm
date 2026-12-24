@@ -111,7 +111,8 @@ impl ProfileForm {
                 {
                     form.test = None;
                     form.pve_certificate = None;
-                    form.wireguard = result;
+                    form.library
+                        .replacing_import(std::mem::replace(&mut form.wireguard, result));
                 }
                 cx.notify();
             });
@@ -125,10 +126,7 @@ impl ProfileForm {
         test: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let saved = self
-            .original
-            .as_ref()
-            .and_then(|p| p.connection.vpn_gateway());
+        let saved = self.saved_vpn(self.original.as_slice());
         let gateway = self.wireguard.gateway(saved).ok();
         let import = ui::text_button_with_reason(
             "import-wireguard",

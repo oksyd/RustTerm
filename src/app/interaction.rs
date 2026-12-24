@@ -265,6 +265,7 @@ impl ShortcutKeys {
 #[derive(Clone)]
 pub struct WindowState {
     pub handle: gpui::AnyWindowHandle,
+    pub(super) rdp_toolbar_position: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     pub(super) shortcuts: std::rc::Rc<ShortcutKeys>,
     pub prompts: PromptGate,
     #[cfg(target_os = "linux")]
@@ -282,6 +283,7 @@ impl WindowState {
     pub fn for_window(&self, window: &mut gpui::Window) -> Self {
         Self {
             handle: window.window_handle(),
+            rdp_toolbar_position: Default::default(),
             shortcuts: Default::default(),
             prompts: self.prompts.for_window(),
             #[cfg(target_os = "linux")]
@@ -294,6 +296,7 @@ impl WindowState {
     pub fn new(window: &gpui::Window, paths: &rustterm::config::AppPaths) -> Self {
         Self {
             handle: window.window_handle(),
+            rdp_toolbar_position: Default::default(),
             shortcuts: Default::default(),
             prompts: PromptGate::default(),
             #[cfg(target_os = "linux")]

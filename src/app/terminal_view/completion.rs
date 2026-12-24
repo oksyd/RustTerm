@@ -69,6 +69,11 @@ impl TerminalView {
             if index != self.viewed_run {
                 self.choose_run(index, window, cx);
             }
+            if let Some(reason) = self.command_location_unavailable() {
+                self.notices.report(reason.into());
+                cx.notify();
+                return;
+            }
             self.send(Command::RevealCommand { id: command }, cx);
         }
     }

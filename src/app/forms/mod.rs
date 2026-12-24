@@ -44,7 +44,7 @@ impl Fields {
     pub fn is_dirty(&self, cx: &App) -> bool {
         self.any_changed(cx, |_| true)
     }
-    fn mark_saved(&mut self, cx: &App) {
+    pub(super) fn mark_saved(&mut self, cx: &App) {
         self.1 = self.values(cx);
     }
     fn changed_in(&self, keys: &[&str], cx: &App) -> bool {
@@ -116,7 +116,7 @@ struct FieldError {
     message: Message,
 }
 
-fn field_error(field: &'static str, message: impl Into<Message>) -> anyhow::Error {
+pub(super) fn field_error(field: &'static str, message: impl Into<Message>) -> anyhow::Error {
     FieldError {
         field,
         message: message.into(),
@@ -124,7 +124,7 @@ fn field_error(field: &'static str, message: impl Into<Message>) -> anyhow::Erro
     .into()
 }
 
-fn validation_details(error: &anyhow::Error) -> Option<(&'static str, Message)> {
+pub(super) fn validation_details(error: &anyhow::Error) -> Option<(&'static str, Message)> {
     if let Some(error) = error.downcast_ref::<FieldError>() {
         return Some((error.field, error.message.clone()));
     }

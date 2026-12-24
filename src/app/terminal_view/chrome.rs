@@ -31,6 +31,19 @@ impl MenuKey {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TerminalMenu {
+    pub(super) context: Option<super::context_menu::ContextTarget>,
+    return_to_search: bool,
+    pub(super) pressed: Option<(MenuKey, u64)>,
+}
+
+impl TerminalMenu {
+    pub(super) fn cancelling(self) -> bool {
+        matches!(self.pressed, Some((MenuKey::Escape, _)))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PaneMenuAction {
     Pane(PaneCommand),
@@ -125,16 +138,31 @@ impl TerminalView {
             || self.window_state.prompts.is_blocked()
     }
 
+    pub(super) fn begin_menu(
+        &mut self,
+        context: Option<super::context_menu::ContextTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = Some(TerminalMenu {
+            context,
+            return_to_search: self.search_origin.is_some()
+                && self.search_input.read(cx).focus_handle().is_focused(window),
+            pressed: None,
+        });
+        cx.emit(PaneEvent::Focused(self.index));
+        self.menu_focus.focus(window);
+        cx.notify();
+    }
+
     pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.chrome_blocked(cx) {
             return;
         }
-        if self.menu_open && self.context_menu_position.is_none() {
-            self.close_menu(window, cx);
+        if self.menu.is_some_and(|menu| menu.context.is_none()) {
+            self.cancel_menu(window, cx);
         } else {
-            self.menu_pressed = None;
-            self.menu_open = true;
-            self.context_menu_position = None;
+            self.begin_menu(None, window, cx);
             if let Some(item) = self
                 .menu_items()
                 .into_iter()
@@ -143,17 +171,24 @@ impl TerminalView {
                 self.selected_pane_action = item.action;
             }
             self.menu_scroll.scroll_to_item(0);
-            cx.emit(PaneEvent::Focused(self.index));
-            self.menu_focus.focus(window);
-            cx.notify();
         }
     }
 
     pub(super) fn dismiss_menu(&mut self) {
-        self.menu_pressed = None;
-        self.menu_open = false;
-        self.context_menu_position = None;
-        self.context_block = None;
+        self.menu = None;
+    }
+
+    pub(super) fn cancel_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some_and(|menu| menu.return_to_search)
+            && self.search_origin.is_some()
+            && !self.window_state.is_locked()
+        {
+            self.dismiss_menu();
+            self.search_input.read(cx).focus(window);
+            cx.notify();
+        } else {
+            self.close_menu(window, cx);
+        }
     }
 
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -351,7 +386,10 @@ impl TerminalView {
     }
 
     fn menu_action(&mut self, action: PaneMenuAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chrome_blocked(cx) || !self.menu_action_enabled(action) {
+        if self.menu.is_some_and(TerminalMenu::cancelling)
+            || self.chrome_blocked(cx)
+            || !self.menu_action_enabled(action)
+        {
             return;
         }
         self.close_menu(window, cx);
@@ -381,37 +419,50 @@ impl TerminalView {
         }
     }
 
-    pub(super) fn menu_key(
+    pub(super) fn menu_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.menu_open {
-            return false;
-        }
-        // Keep the popup focused until release. Otherwise repeating Enter
-        // after a paste also sends a carriage return to the shell.
+    ) {
         let key = event.keystroke.key.as_str();
+        let Some(menu) = self.menu.as_mut() else {
+            // Escape may close the menu while another consumed key is repeating.
+            if !event.is_held {
+                self.menu_keys_down.remove(key);
+            } else if self.menu_keys_down.contains(key) {
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+            return;
+        };
+        if !event.is_held {
+            self.menu_keys_down.insert(key.to_owned());
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        // Keep the cancellation pending until Escape is released, regardless of
+        // overlapping keyboard activation, navigation or mouse gestures.
+        if menu.cancelling() {
+            return;
+        }
         if let Some(activation) = MenuKey::from_key(key) {
             if window.is_window_active()
                 && self.menu_focus.is_focused(window)
                 && self.window_state.shortcuts.press(event, cx)
+                && (activation == MenuKey::Escape || menu.pressed.is_none())
             {
-                self.menu_pressed = Some((activation, self.window_state.prompts.lock_epoch()));
+                menu.pressed = Some((activation, self.window_state.prompts.lock_epoch()));
             }
         } else if matches!(key, "up" | "down" | "tab" | "home" | "end") {
-            self.menu_pressed = None;
-            if self.context_menu_position.is_some() {
+            menu.pressed = None;
+            if menu.context.is_some() {
                 self.navigate_context_menu(event);
             } else {
                 self.navigate_pane_menu(event);
             }
             cx.notify();
         }
-        cx.stop_propagation();
-        window.prevent_default();
-        true
     }
 
     fn navigate_pane_menu(&mut self, event: &KeyDownEvent) {
@@ -436,16 +487,22 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((key, epoch)) = self
-            .menu_pressed
+        if self.menu_keys_down.remove(&event.keystroke.key) {
+            cx.stop_propagation();
+            window.prevent_default();
+        }
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let Some((key, epoch)) = menu
+            .pressed
             .take_if(|(pressed, _)| Some(*pressed) == MenuKey::from_key(&event.keystroke.key))
         else {
             return;
         };
         cx.stop_propagation();
         window.prevent_default();
-        if !self.menu_open
-            || !self.menu_focus.is_focused(window)
+        if !self.menu_focus.is_focused(window)
             || !window.is_window_active()
             || epoch != self.window_state.prompts.lock_epoch()
             || !self.visible
@@ -454,8 +511,8 @@ impl TerminalView {
             return;
         }
         if key == MenuKey::Escape {
-            self.close_menu(window, cx);
-        } else if self.context_menu_position.is_some() {
+            self.cancel_menu(window, cx);
+        } else if menu.context.is_some() {
             self.activate_context_item(window, cx);
         } else if self
             .menu_items()
@@ -539,7 +596,7 @@ impl TerminalView {
         if let Some(progress) = progress {
             bar = bar.child(div().flex_shrink_0().child(progress.label()));
         }
-        if !self.is_running() && !matches!(progress, Some(RetryProgress::Connecting { .. })) {
+        if !self.is_running() && !progress.is_some_and(RetryProgress::in_flight) {
             let label = if changed {
                 i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE
             } else if plain.is_some() {
@@ -567,10 +624,7 @@ impl TerminalView {
                 })),
             );
         }
-        if matches!(
-            progress,
-            Some(RetryProgress::Waiting { .. } | RetryProgress::Connecting { .. })
-        ) {
+        if progress.is_some_and(RetryProgress::can_stop) {
             bar = bar.child(
                 ui::text_button_with_reason(
                     ("ssh-stop-retry", self.index),
@@ -709,10 +763,14 @@ impl TerminalView {
                 )
                 .relative()
                 .child(ui::popup::measure_button(cx, |this, bounds| {
-                    this.menu_button.replace(bounds) != Some(bounds) && this.menu_open
+                    this.menu_button.replace(bounds) != Some(bounds) && this.menu.is_some()
                 }))
                 .debug_selector(|| "terminal-menu-trigger".into())
-                .when(self.menu_open, |d| d.bg(rgb(ui::colors().selected)))
+                .when(self.menu.is_some_and(|menu| menu.context.is_none()), |d| {
+                    d.bg(rgb(ui::colors().selected))
+                })
+                // Capture the current input owner on click before GPUI moves focus to the button.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.visible && !this.chrome_blocked(cx) {
                         this.toggle_menu(window, cx);
@@ -805,7 +863,7 @@ impl TerminalView {
     }
 
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.menu_open || self.context_menu_position.is_some() {
+        if self.menu?.context.is_some() {
             return None;
         }
         // The canvas excludes the toolbar and search/transfer rows. The toolbar
@@ -842,7 +900,6 @@ impl TerminalView {
             .map(ui::preserve_scroll_axes)
             .track_scroll(&self.menu_scroll)
             .track_focus(&self.menu_focus)
-            .on_key_up(cx.listener(Self::menu_key_up))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for item in items {
             let action = item.action;
@@ -857,8 +914,12 @@ impl TerminalView {
                     row.tooltip(ui::hint(tr(self.menu_disabled_reason(action))))
                 })
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    if enabled && this.selected_pane_action != action {
-                        this.menu_pressed = None;
+                    if enabled
+                        && this.selected_pane_action != action
+                        && let Some(menu) = &mut this.menu
+                        && !menu.cancelling()
+                    {
+                        menu.pressed = None;
                         this.selected_pane_action = action;
                         cx.notify();
                     }
@@ -889,7 +950,7 @@ impl TerminalView {
                 .occlude()
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                    this.close_menu(window, cx);
+                    this.cancel_menu(window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                 }))
@@ -965,9 +1026,7 @@ fn ssh_recovery_visible(
     }
     match state {
         Some(SessionState::Connected | SessionState::Closing) => false,
-        Some(state) => {
-            !state.is_running() || matches!(progress, Some(RetryProgress::Connecting { .. }))
-        }
+        Some(state) => !state.is_running() || progress.is_some_and(RetryProgress::in_flight),
         None => startup_error || progress.is_some(),
     }
 }
@@ -1006,6 +1065,168 @@ mod menu_tests {
     }
 
     #[gpui::test]
+    fn escape_cancels_terminal_menu_activation_in_either_release_order(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let sent = captured_input(app, |cx| {
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("do not paste".into()))
+            });
+            for key in ["enter", "space"] {
+                cx.simulate_keystrokes("shift-f10 escape");
+                cx.simulate_keystrokes(key);
+                release(cx, key);
+                release(cx, "escape");
+
+                cx.simulate_keystrokes("shift-f10");
+                cx.simulate_keystrokes(key);
+                cx.simulate_keystrokes("escape");
+                release(cx, "escape");
+                cx.simulate_event(KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: true,
+                });
+                release(cx, key);
+            }
+            cx.simulate_keystrokes("enter");
+        });
+        assert_eq!(sent, b"\r\n");
+    }
+
+    #[gpui::test]
+    fn escape_cancels_terminal_menu_navigation_and_mouse_activation(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, cx) = terminal(app, session, &dir);
+        let mut events = cx.cx.events(&pane);
+        let mut close_requested = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, PaneEvent::Close(0)))
+        };
+        for gesture in ["navigation", "hover", "press", "click", "normal"] {
+            pane.update_in(cx, |pane, window, cx| {
+                window.activate_window();
+                pane.toggle_menu(window, cx);
+            });
+            cx.run_until_parked();
+            let close = pane.read_with(cx, |pane, _| {
+                let index = pane.menu_items().len() - 1;
+                pane.menu_scroll.bounds_for_item(index).unwrap().center()
+                    + pane.menu_scroll.offset()
+            });
+            if gesture == "press" {
+                cx.simulate_mouse_down(close, MouseButton::Left, Default::default());
+            }
+            if gesture != "normal" {
+                cx.simulate_keystrokes("escape");
+            }
+            match gesture {
+                "navigation" => cx.simulate_keystrokes("end"),
+                "hover" => cx.simulate_mouse_move(close, None, Default::default()),
+                "press" => cx.simulate_mouse_up(close, MouseButton::Left, Default::default()),
+                _ => cx.simulate_click(close, Default::default()),
+            }
+            release(cx, "escape");
+            assert_eq!(close_requested(), gesture == "normal", "{gesture}");
+            assert!(
+                pane.read_with(cx, |pane, _| pane.menu.is_none()),
+                "{gesture}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn cancelling_terminal_context_menu_preserves_the_query_and_blocks_paste(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, cx) = terminal(app, session, &dir);
+        pane.update_in(cx, |pane, window, cx| {
+            window.activate_window();
+            pane.open_search(window, cx);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("one\ntwo".into()));
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        for cancel in ["escape", "outside", "pending paste"] {
+            cx.simulate_keystrokes("shift-left");
+            let canvas = pane.read_with(cx, |pane, _| pane.bounds.unwrap());
+            cx.simulate_mouse_down(canvas.center(), MouseButton::Right, Default::default());
+            cx.simulate_mouse_up(canvas.center(), MouseButton::Right, Default::default());
+            cx.run_until_parked();
+            let paste = pane.read_with(cx, |pane, _| {
+                assert!(pane.menu.is_some_and(|menu| menu.context.is_some()));
+                pane.menu_scroll.bounds_for_item(1).unwrap().center() + pane.menu_scroll.offset()
+            });
+            if cancel == "outside" {
+                cx.simulate_click(
+                    canvas.origin + gpui::point(px(4.), px(4.)),
+                    Default::default(),
+                );
+            } else {
+                if cancel == "pending paste" {
+                    cx.simulate_mouse_down(paste, MouseButton::Left, Default::default());
+                }
+                cx.simulate_keystrokes("escape");
+                if cancel == "pending paste" {
+                    cx.simulate_mouse_up(paste, MouseButton::Left, Default::default());
+                }
+                release(cx, "escape");
+            }
+            cx.run_until_parked();
+            pane.update_in(cx, |pane, window, cx| {
+                assert!(
+                    pane.menu.is_none() && pane.paste_preview.is_none(),
+                    "{cancel}"
+                );
+                let query = pane.search_input.read(cx);
+                assert!(query.focus_handle().is_focused(window), "{cancel}");
+                assert_eq!(query.selected_text(), Some("X"));
+            });
+            cx.simulate_keystrokes("right");
+        }
+    }
+
+    #[gpui::test]
+    fn cancelling_pane_menu_restores_find_instead_of_typing_into_the_shell(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, cx) = terminal(app, session, &dir);
+        pane.update_in(cx, |pane, window, cx| {
+            window.activate_window();
+            pane.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        let trigger = cx.debug_bounds("terminal-menu-trigger").unwrap().center();
+        cx.simulate_click(trigger, Default::default());
+        cx.run_until_parked();
+        assert!(pane.read_with(cx, |pane, _| pane.menu.is_some()));
+        cx.simulate_keystrokes("escape");
+        release(cx, "escape");
+        assert!(pane.read_with(cx, |pane, _| pane.menu.is_none()));
+        cx.simulate_input("500");
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.search_input.read(cx).value(), "error 500");
+        });
+
+        // The bar may also be visible while the terminal itself had focus.
+        pane.update_in(cx, |pane, window, _| pane.focus.focus(window));
+        cx.run_until_parked();
+        cx.simulate_click(trigger, Default::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        release(cx, "escape");
+        cx.update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+    }
+
+    #[gpui::test]
     fn pane_menu_release_never_activates_a_different_row(app: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
@@ -1025,13 +1246,13 @@ mod menu_tests {
         assert!(!close_requested());
         cx.simulate_keystrokes("up");
         release(cx, "space");
-        assert!(pane.read_with(cx, |pane, _| pane.menu_open));
+        assert!(pane.read_with(cx, |pane, _| pane.menu.is_some()));
         cx.simulate_keystrokes("end enter");
         cx.deactivate_window();
         cx.run_until_parked();
         cx.update(|window, _| window.activate_window());
         pane.update_in(cx, |pane, window, cx| {
-            if !pane.menu_open {
+            if pane.menu.is_none() {
                 pane.toggle_menu(window, cx);
             }
         });

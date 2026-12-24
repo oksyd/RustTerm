@@ -18,6 +18,7 @@ mod tests;
 mod tunnel;
 mod validation;
 mod vpn;
+mod vpn_library;
 mod wireguard;
 
 pub use credentials::CredentialChange;
@@ -98,7 +99,7 @@ struct ConnectionDraft {
     production_protection: bool,
     forwards: Vec<rustterm::config::PortForward>,
     auto_forward: rustterm::config::ssh::AutoForwardConfig,
-    forward_draft: Option<Vec<String>>,
+    forward_draft: Option<crate::app::port_editor::PortDraft>,
     database_tls: bool,
     es_auth: rustterm::config::ElasticsearchAuth,
     pve_auth: pve::AuthMode,
@@ -106,6 +107,7 @@ struct ConnectionDraft {
     redis_topology: rustterm::config::RedisTopology,
     ssh_profile: Option<Uuid>,
     vpn_kind: Option<vpn::VpnKind>,
+    vpn_profile: Option<Uuid>,
     rdp: rdp::RdpFormState,
 }
 
@@ -142,6 +144,7 @@ pub struct ProfileForm {
     ssh_profiles: Vec<Profile>,
     ssh_profile: Option<Uuid>,
     vpn_kind: Option<vpn::VpnKind>,
+    library: vpn_library::Library,
     wireguard: wireguard::WireGuardDraft,
     vpn_password: Entity<TextInput>,
     vpn_password_cleared: bool,
@@ -205,8 +208,9 @@ impl ProfileForm {
         let ssh_profile = profile.as_ref().and_then(|p| p.connection.ssh_profile());
         let vpn = profile.as_ref().and_then(|p| p.connection.vpn_gateway());
         let vpn_kind = vpn.map(vpn::VpnKind::from);
+        let vpn_profile = profile.as_ref().and_then(|p| p.vpn_profile);
         if kind.uses_network() {
-            let anyconnect = match vpn {
+            let anyconnect = match vpn.filter(|_| vpn_profile.is_none()) {
                 Some(rustterm::config::VpnGateway::AnyConnect(gateway)) => Some(gateway),
                 _ => None,
             };
@@ -440,6 +444,7 @@ impl ProfileForm {
                 .collect(),
             ssh_profile,
             vpn_kind,
+            library: vpn_library::Library::new(vpn_profile),
             wireguard: Default::default(),
             vpn_password: cx
                 .new(|cx| TextInput::new(i18n_key::CONNECTIONS_CSTP_PASSWORD, true, cx)),
@@ -538,7 +543,7 @@ impl ProfileForm {
             forward_draft: self
                 .forward_editor
                 .as_ref()
-                .map(|editor| editor.read(cx).draft(cx)),
+                .and_then(|editor| editor.read(cx).draft(cx)),
             database_tls: self.database_tls,
             es_auth: self.es_auth,
             pve_auth: self.pve_auth,
@@ -546,6 +551,7 @@ impl ProfileForm {
             redis_topology: self.redis_topology,
             ssh_profile: self.ssh_profile,
             vpn_kind: self.vpn_kind,
+            vpn_profile: self.library.selected,
             rdp: self.rdp.clone(),
         }
     }
@@ -640,6 +646,7 @@ impl ProfileForm {
             ProfileKind::Rdp => Connection::Rdp(Box::new(self.rdp_config(current_profiles, cx)?)),
         };
         Ok(Profile {
+            vpn_profile: self.library.selected,
             id: self.id,
             name,
             group: self.group,
@@ -655,7 +662,9 @@ impl Render for ProfileForm {
             .content_size(window.viewport_size())
             .width
             < px(720.);
-        let content = if self.kind == ProfileKind::Rdp {
+        let content = if self.editing_vpn() {
+            self.vpn_editor_body(cx)
+        } else if self.kind == ProfileKind::Rdp {
             self.rdp_body(compact, cx)
         } else {
             self.standard_pages(compact, cx)

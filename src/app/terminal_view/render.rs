@@ -247,7 +247,7 @@ impl TerminalView {
                         header_entity.update(cx, |this, cx| {
                             if this.header_bounds != Some(bounds) {
                                 this.header_bounds = Some(bounds);
-                                if this.menu_open {
+                                if this.menu.is_some() {
                                     cx.notify();
                                 }
                             }
@@ -499,6 +499,8 @@ impl Render for TerminalView {
             .bg(rgb(self.settings.theme.background))
             .text_color(rgb(ui::colors().text))
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::menu_key_down))
+            .capture_key_up(cx.listener(Self::menu_key_up))
             .on_key_down(cx.listener(Self::key_down))
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui::ModifiersChangedEvent, window, cx| {
@@ -526,18 +528,7 @@ impl Render for TerminalView {
                     .header_bounds
                     .map_or(viewport, |b| b.size.width.min(viewport))
                     < px(520.);
-                // Mouse clicks keep the edit and IME composition in place. Tab can
-                // still focus each button independently for keyboard activation.
-                let query = self.search_input.read(cx).focus_handle();
-                let search_button = |button: gpui::Stateful<gpui::Div>| {
-                    let query = query.clone();
-                    button
-                        .tab_index(0)
-                        .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                            window.prevent_default();
-                            query.focus(window);
-                        })
-                };
+                let search_button = |button| self.search_button(button, cx);
                 d.child(
                     div()
                         .capture_key_down(cx.listener(Self::search_key))
@@ -665,10 +656,15 @@ impl Render for TerminalHeader {
             .h(px(ui::PANE_HEADER_HEIGHT))
             .flex_shrink_0()
             .w_full()
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let _ = this
                     .terminal
-                    .update(cx, |terminal, cx| terminal.key_down(event, window, cx));
+                    .update(cx, |terminal, cx| terminal.menu_key_down(event, window, cx));
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                let _ = this
+                    .terminal
+                    .update(cx, |terminal, cx| terminal.menu_key_up(event, window, cx));
             }))
             .when_some(content, |root, (header, menu)| {
                 root.child(header).children(menu.map(gpui::deferred))

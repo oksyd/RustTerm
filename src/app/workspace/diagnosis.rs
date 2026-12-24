@@ -12,6 +12,7 @@ use rustterm::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReviewedAttempt {
     pane: usize,
+    origin: gpui::WindowId,
     attempt: Uuid,
     lock_epoch: u64,
 }
@@ -55,14 +56,32 @@ impl Workspace {
 
     fn failed_attempt(&self, pane: usize, cx: &App) -> Option<ReviewedAttempt> {
         let attempt = self.pane_ui.get(&pane)?.attempt.as_ref()?;
+        let origin = self.pane_window(pane)?.window_id();
         self.panes
             .get(&pane)?
             .connection_failed(cx)
             .then(|| ReviewedAttempt {
                 pane,
+                origin,
                 attempt: attempt.id,
                 lock_epoch: self.primary.state.prompts.lock_epoch(),
             })
+    }
+
+    pub(super) fn return_from_review(&self, review: ReviewedAttempt, cx: &mut App) {
+        // Keep the original tab and input untouched, including any new work
+        // started in the detached window while the editor was open.
+        if cx.active_window() == Some(self.primary.state.handle)
+            && let Some(host) = self.detached.get(&review.origin)
+            && host.focused() == review.pane
+            && !host.ui.blocks_session_change()
+            && !host.state.prompts.is_busy()
+        {
+            let _ = host
+                .state
+                .handle
+                .update(cx, |_, window, _| window.activate_window());
+        }
     }
 
     pub(super) fn retry_on_save(&self, cx: &App) -> Option<ReviewedAttempt> {
@@ -124,6 +143,7 @@ impl Workspace {
                 let Some(profile) = ws.review_target(id, step).cloned() else {
                     return;
                 };
+                let vpn = step == Step::Vpn && profile.vpn_profile.is_some();
                 let kind = ConnectionKind::of(&profile.connection).profile_kind();
                 ws.edit_profile(Some(profile), kind, window, cx);
                 if let Some(Modal::Profile {
@@ -132,7 +152,13 @@ impl Workspace {
                 }) = &mut ws.primary.ui.dialog.modal
                 {
                     *pending = Some(retry);
-                    form.update(cx, |form, cx| form.review_step(step, window, cx));
+                    form.update(cx, |form, cx| {
+                        if vpn {
+                            form.review_vpn(window, cx);
+                        } else {
+                            form.review_step(step, window, cx);
+                        }
+                    });
                 }
             },
         );

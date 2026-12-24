@@ -528,6 +528,10 @@ pub enum RdpEvent {
     },
     /// Display Control is available only after the server sends capabilities.
     DisplayControlReady(bool),
+    /// The transport finished writing this viewport, prior to any framebuffer change.
+    ViewportSent(RdpDesktopLayout),
+    /// The negotiated display limits exclude this viewport.
+    ViewportLimited(RdpDesktopLayout),
     RefreshReady(bool),
     #[cfg(feature = "rdp-enterprise")]
     Sharing(rustrdp::multiparty::Status),

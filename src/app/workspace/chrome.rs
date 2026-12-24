@@ -5,6 +5,7 @@ use super::tab_groups::{TabGroup, group_tabs};
 use super::tab_windows::SessionWindow;
 use super::{Tab, Workspace};
 use crate::app::pane::{Pane, PaneEvent};
+use crate::app::route_labels::RouteLabels;
 use crate::app::ui;
 use crate::app::ui::{Icon, icon, icon_button};
 use crate::app::window_controls;
@@ -582,11 +583,25 @@ impl Workspace {
             .collect()
     }
 
-    /// Use the live session's endpoint, even if its saved profile has since changed.
+    /// Never attach a newly saved route to a session that is still using the old one.
+    pub(super) fn session_description(
+        &self,
+        pane: usize,
+        profile: &rustterm::config::Profile,
+        routes: &RouteLabels<'_>,
+    ) -> String {
+        if self.pane_profiles.saved_target(pane) {
+            super::connection_kind::describe_profile(profile, routes)
+        } else {
+            super::connection_kind::describe(&profile.connection)
+        }
+    }
+
     pub(super) fn tab_details(
         &self,
         pane: usize,
         groups: Option<&HashMap<Uuid, String>>,
+        routes: &RouteLabels<'_>,
         cx: &App,
     ) -> Vec<String> {
         let mut details = Vec::new();
@@ -599,7 +614,7 @@ impl Workspace {
             if self.pane_profiles.previous_target(pane)
                 || (groups.is_some() && !matches!(profile.connection, Connection::Local(_)))
             {
-                details.push(super::connection_kind::describe(&profile.connection));
+                details.push(self.session_description(pane, profile, routes));
             }
         }
         if let Some(path) = self.session_directory(pane, cx) {
@@ -613,6 +628,7 @@ impl Workspace {
         let tab = self.all_tabs().find(|tab| tab.id == id)?;
         let mut lines = Vec::new();
         let groups = self.tab_group_paths();
+        let routes = RouteLabels::new(&self.config);
         for pane in tab.layout.pane_ids() {
             let mut line = self
                 .pane_display_name(pane)
@@ -625,7 +641,7 @@ impl Workspace {
                 line.push_str(" · ");
                 line.push_str(tr(i18n_key::CONNECTIONS_PRODUCTION));
             }
-            for detail in self.tab_details(pane, Some(&groups), cx) {
+            for detail in self.tab_details(pane, Some(&groups), &routes, cx) {
                 line.push_str(" · ");
                 line.push_str(&detail);
             }

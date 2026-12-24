@@ -26,6 +26,7 @@ sftp-copy-remote-path = 复制远程路径
 sftp-could-not-read-directory-error = 读取目录失败：{ $error }
 
 sftp-previous-directory-unavailable = 无法重新打开上次浏览的目录（{ $path }）。
+sftp-terminal-directory-unavailable = SFTP 无法打开终端当前目录（{ $path }）。
 sftp-skipped-missing-folders = 已跳过历史记录中不存在的目录。
 
 sftp-could-not-rename-item-error = 重命名失败：{ $error }
@@ -41,6 +42,7 @@ sftp-forward = 前进（Alt+→）
 sftp-file-list-help = 双击文件下载，双击文件夹进入 · 输入文件名定位 · Ctrl/Shift 多选
 
 sftp-conflict = 同名冲突
+sftp-review-conflict = 处理冲突
 sftp-keep-both = 保留两者
 sftp-merge = 合并
 sftp-apply-batch = 应用于本批次同类冲突

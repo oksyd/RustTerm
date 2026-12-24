@@ -33,8 +33,9 @@ pub(super) struct OpenMenu {
 }
 
 impl OpenMenu {
-    pub(super) fn cancel_menu_activation(&mut self) {
-        self.pressed_key = None;
+    fn cancel_row_activation(&mut self) {
+        // A selection belongs to its row. Escape and Back belong to the page.
+        self.pressed_key.take_if(|key| !is_back_key(key));
     }
 }
 
@@ -58,9 +59,7 @@ enum Action {
     Release,
     Back,
     ToolbarMetrics,
-    Dynamic,
-    Fit,
-    Actual,
+    Scale(Zoom),
     Monitors,
     VirtualMonitors,
     RefreshDesktop,
@@ -80,6 +79,7 @@ enum Action {
     ConnectionInfo,
     KeyboardHelp,
     Disconnect,
+    Reconnect,
 }
 
 fn popup_bounds(trigger: Page, pane: Bounds<Pixels>, button: Bounds<Pixels>) -> Bounds<Pixels> {
@@ -124,13 +124,14 @@ const ACTIONS: &[Action] = &[
     Action::ConnectionInfo,
     Action::KeyboardHelp,
     Action::Disconnect,
+    Action::Reconnect,
 ];
 
 const DISPLAY_ACTIONS: [Action; 7] = [
     Action::Back,
-    Action::Dynamic,
-    Action::Fit,
-    Action::Actual,
+    Action::Scale(Zoom::Dynamic),
+    Action::Scale(Zoom::Fit),
+    Action::Scale(Zoom::Actual),
     Action::Monitors,
     Action::VirtualMonitors,
     Action::RefreshDesktop,
@@ -186,13 +187,13 @@ impl Action {
 
     fn help(self) -> Option<&'static str> {
         match self {
-            Self::Dynamic => Some(i18n_key::RDP_DISPLAY_DYNAMIC_HELP),
+            Self::Scale(Zoom::Dynamic) => Some(i18n_key::RDP_DISPLAY_DYNAMIC_HELP),
             Self::RelativeMouse => Some(i18n_key::RDP_RELATIVE_MOUSE_HELP),
             Self::Monitors => Some(i18n_key::RDP_DISPLAY_MONITORS_HELP),
             Self::RefreshDesktop => Some(i18n_key::RDP_REFRESH_DESKTOP_HELP),
             Self::VirtualMonitors => Some(i18n_key::RDP_DISPLAY_VIRTUAL_HELP),
-            Self::Fit => Some(i18n_key::RDP_SCALE_DESKTOP_TO_FIT_THE_PANE),
-            Self::Actual => {
+            Self::Scale(Zoom::Fit) => Some(i18n_key::RDP_SCALE_DESKTOP_TO_FIT_THE_PANE),
+            Self::Scale(Zoom::Actual) => {
                 Some(i18n_key::RDP_RELEASE_CONTROL_FIRST_CTRL_SHIFT_WHEEL_PANS_AT_100_ADD)
             }
             _ => None,
@@ -320,7 +321,7 @@ impl RdpView {
         {
             // Keep the live details open through a resize or a change of preference.
             menu.trigger = Page::Actions;
-            menu.cancel_menu_activation();
+            menu.cancel_row_activation();
             self.scroll_to_menu_selection();
             cx.notify();
         } else if self.fullscreen
@@ -383,7 +384,7 @@ impl RdpView {
 
     pub(super) fn display_label(&self) -> &'static str {
         match self.zoom {
-            Zoom::Dynamic if self.can_retry_viewport() => i18n_key::RDP_DISPLAY_SCALED_SHORT,
+            Zoom::Dynamic if self.using_local_scaling() => i18n_key::RDP_DISPLAY_SCALED_SHORT,
             Zoom::Dynamic => i18n_key::RDP_DISPLAY_AUTO_SHORT,
             Zoom::Fit => i18n_key::RDP_DISPLAY_FIT_SHORT,
             Zoom::Actual => i18n_key::RDP_DISPLAY_ACTUAL_SHORT,
@@ -464,6 +465,15 @@ impl RdpView {
             && !self.window_state.prompts.is_busy()
     }
 
+    pub(super) fn menu_accepts_activation(&self, window: &Window) -> bool {
+        // A mouse release can arrive before Escape or Back is released.
+        self.local_action_available(window)
+            && self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| !menu.pressed_key.as_deref().is_some_and(is_back_key))
+    }
+
     pub(super) fn toggle_menu(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if !self.local_action_available(window)
             || (page == Page::Sessions && (!self.fullscreen || !self.can_switch_desktop()))
@@ -519,6 +529,8 @@ impl RdpView {
                     .map(move |(i, (id, _))| (first + i, Action::UnshareFolder(*id))),
             )
             .filter(|(_, action)| match action {
+                // Keep distinct selection and hit-test identities across a disconnect.
+                Action::Disconnect | Action::Reconnect => self.menu_action_enabled(*action),
                 Action::SharedFolders => self.shares.enabled,
                 Action::RefreshDesktop => self.can_refresh_desktop(),
                 #[cfg(feature = "rdp-enterprise")]
@@ -537,21 +549,33 @@ impl RdpView {
             self.sample_live_metrics(cx);
         }
         let index = if page == Page::Sessions {
-            self.current_session_row()
+            // GPUI's scroll_to_item uses the preceding layout's viewport. Seed
+            // the first frame too, before the switcher has been measured.
+            let current = self.current_session_row();
+            self.menu_scroll
+                .set_offset(point(px(0.), px(-(current as f32) * switcher::ROW_HEIGHT)));
+            current
         } else {
             page.actions(self.fullscreen)
                 .iter()
-                .position(|action| {
-                    *action != Action::CancelFiles && self.menu_action_enabled(*action)
+                .copied()
+                .enumerate()
+                .filter(|&(_, action)| {
+                    action != Action::CancelFiles && self.menu_action_enabled(action)
                 })
-                .unwrap_or_default()
+                .min_by_key(|&(_, action)| action != Action::Scale(self.zoom))
+                .map_or(0, |(index, _)| index)
         };
         self.select_menu_item(page, index);
     }
 
-    fn select_menu_item(&mut self, page: Page, index: usize) {
+    pub(super) fn select_menu_item(&mut self, page: Page, index: usize) {
         if let Some(menu) = &mut self.menu {
-            menu.cancel_menu_activation();
+            if self.menu_page == page {
+                menu.cancel_row_activation();
+            } else {
+                menu.pressed_key = None;
+            }
         }
         self.menu_page = page;
         self.menu_index = index;
@@ -562,13 +586,23 @@ impl RdpView {
         if self.menu_index == index {
             return;
         }
-        // Row activation belongs to the original selection. Back and Escape
-        // still apply to the page even if the pointer crosses another row.
         if let Some(menu) = &mut self.menu {
-            menu.pressed_key.take_if(|key| !is_back_key(key));
+            menu.cancel_row_activation();
         }
         self.menu_index = index;
         cx.notify();
+    }
+
+    fn selected_menu_row(&self) -> Option<usize> {
+        if self.menu_page == Page::Sessions {
+            return Some(self.menu_index);
+        }
+        let row = self
+            .menu_rows()
+            .position(|(index, _)| index == self.menu_index)?;
+        let summary = (self.menu_page == Page::Display && !self.fullscreen)
+            || (self.menu_page == Page::Actions && self.menu_transfer().is_some());
+        Some(row + usize::from(summary))
     }
 
     fn scroll_to_menu_selection(&self) {
@@ -576,15 +610,8 @@ impl RdpView {
             && matches!(self.menu_page, Page::ConnectionInfo | Page::KeyboardHelp)
         {
             self.menu_scroll.set_offset(Default::default());
-        } else if self.menu_page == Page::Sessions {
-            self.menu_scroll.scroll_to_item(self.menu_index);
-        } else if let Some(row) = self
-            .menu_rows()
-            .position(|(index, _)| index == self.menu_index)
-        {
-            let summary = (self.menu_page == Page::Display && !self.fullscreen)
-                || (self.menu_page == Page::Actions && self.menu_transfer().is_some());
-            self.menu_scroll.scroll_to_item(row + usize::from(summary));
+        } else if let Some(row) = self.selected_menu_row() {
+            self.menu_scroll.scroll_to_item(row);
         }
     }
 
@@ -609,8 +636,8 @@ impl RdpView {
         offset.y = match key {
             "up" if offset.y < px(0.) => offset.y + px(24.),
             "down" if offset.y < px(0.) || self.menu_index == last => offset.y - px(24.),
-            "pageup" => offset.y + page,
-            "pagedown" => offset.y - page,
+            "pageup" | "page-up" => offset.y + page,
+            "pagedown" | "page-down" => offset.y - page,
             "end" => bottom,
             _ => return false,
         }
@@ -741,23 +768,18 @@ impl RdpView {
                     && self.has_desktop()
                     && (action == Action::Monitors || self.config.monitor_count > 1)
             }
-            Action::Dynamic => {
+            Action::Scale(Zoom::Dynamic) => {
                 !self.displays.switching()
                     && (self.follows_window() || (self.displays.ready && self.has_desktop()))
             }
-            Action::Disconnect => self.is_running() || self.can_retry_now(),
-            Action::Fit | Action::Actual | Action::KeyboardHelp => true,
+            Action::Disconnect => self.is_running(),
+            Action::Reconnect => self.can_retry_now(),
+            Action::Scale(_) | Action::KeyboardHelp => true,
         }
     }
 
     fn run_menu_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.is_none()
-            || !self.surface_visible()
-            || !window.is_window_active()
-            || self.closed
-            || self.window_state.prompts.is_busy()
-            || !self.menu_action_enabled(action)
-        {
+        if !self.menu_accepts_activation(window) || !self.menu_action_enabled(action) {
             return;
         }
         if let Some(page) = action.submenu() {
@@ -780,6 +802,7 @@ impl RdpView {
                 | Action::SendFiles
                 | Action::ShareFolder
                 | Action::Disconnect
+                | Action::Reconnect
                 | Action::Release
         );
         let deferred = self.return_from_menu(restore, window, cx);
@@ -801,20 +824,17 @@ impl RdpView {
             Action::RefreshDesktop => self.request_desktop_refresh(cx),
             Action::Monitors => self.select_local_displays(cx),
             Action::VirtualMonitors => self.request_virtual_layout(cx),
-            Action::Dynamic if !self.follows_window() => self.request_window_layout(cx),
-            Action::Dynamic | Action::Fit | Action::Actual => {
+            Action::Scale(Zoom::Dynamic) if !self.follows_window() => {
+                self.request_window_layout(cx)
+            }
+            Action::Scale(zoom) => {
                 if self.zoom == Zoom::Dynamic
-                    && !matches!(action, Action::Dynamic)
+                    && zoom != Zoom::Dynamic
                     && self.state == State::Connected
                     && !self.send(RdpCommand::CancelDesktopLayout, cx)
                 {
                     return;
                 }
-                let zoom = match action {
-                    Action::Dynamic => Zoom::Dynamic,
-                    Action::Fit => Zoom::Fit,
-                    _ => Zoom::Actual,
-                };
                 if self.zoom != zoom || self.can_retry_viewport() {
                     self.displays.reset_viewport(LastResize::Cancelled);
                 }
@@ -850,7 +870,8 @@ impl RdpView {
             | Action::ConnectionInfo => {
                 return;
             }
-            Action::Disconnect => self.request_disconnect(deferred, window, cx),
+            Action::Disconnect => self.confirm_disconnect(deferred, window, cx),
+            Action::Reconnect => self.request_reconnect(cx),
         }
         cx.emit(PaneEvent::Activity);
         cx.notify();
@@ -882,16 +903,17 @@ impl RdpView {
         }
         // Commit on key-up so holding the menu key cannot type into the desktop
         // or activate the parent menu after leaving the information page.
-        let nested = self.menu_page != menu.trigger;
-        let activate = matches!(key, "enter" | "return" | "space")
-            || (is_back_key(key) && (nested || key == "escape"))
+        let back = key == "escape" || (self.menu_page != menu.trigger && is_back_key(key));
+        let activate = back
+            || matches!(key, "enter" | "return" | "space")
             || (key == "right"
                 && self
                     .menu_page
                     .actions(self.fullscreen)
                     .get(self.menu_index)
                     .is_some_and(|action| action.submenu().is_some()));
-        if menu.pressed_key.is_none() && activate && !event.is_held {
+        // Back cancels a pending selection even if its key is still held.
+        if activate && !event.is_held && (back || menu.pressed_key.is_none()) {
             menu.pressed_key = Some(key.to_owned());
         } else if menu.pressed_key.is_none() && !activate {
             self.navigate_menu(event, cx);
@@ -901,24 +923,45 @@ impl RdpView {
         true
     }
 
+    // Menu IDs survive capability changes, but a page is measured in rendered rows.
+    fn page_menu(&self, key: &str) -> Option<usize> {
+        let mut current = None;
+        let mut enabled = Vec::new();
+        for (row, (index, action)) in self.menu_rows().enumerate() {
+            if index == self.menu_index {
+                current = Some(row);
+            }
+            if self.menu_action_enabled(action) {
+                enabled.push(row);
+            }
+        }
+        let page = (f32::from(self.menu_scroll.bounds().size.height) / ui::metrics::ROW) as usize;
+        let row = ui::speed_search::destination(key, &enabled, current, page)?;
+        self.menu_rows().nth(row).map(|(index, _)| index)
+    }
+
     fn navigate_menu(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if self.scroll_menu_details(&event.keystroke.key) {
             cx.notify();
             return;
         }
-        let enabled = if self.menu_page == Page::Sessions {
-            vec![true; self.session_rows()]
+        let next = if self.menu_page == Page::Sessions {
+            self.next_session_row(event)
+        } else if matches!(
+            event.keystroke.key.as_str(),
+            "pageup" | "page-up" | "pagedown" | "page-down"
+        ) {
+            self.page_menu(&event.keystroke.key)
         } else {
             let mut enabled = Vec::new();
             for (index, action) in self.menu_rows() {
                 enabled.resize(index + 1, false);
                 enabled[index] = self.menu_action_enabled(action);
             }
-            enabled
+            ui::popup::next_index(event, self.menu_index, &enabled)
         };
-        if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
-            self.menu_index = index;
-            self.scroll_to_menu_selection();
+        if let Some(index) = next {
+            self.select_menu_item(self.menu_page, index);
             cx.notify();
         }
     }
@@ -976,7 +1019,15 @@ impl RdpView {
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let trigger = self.menu_trigger()?;
         let mut popup = div()
-            .id(("rdp-actions-popup", self.index))
+            .when_some(
+                self.selected_menu_row().filter(|_| {
+                    !matches!(self.menu_page, Page::KeyboardHelp | Page::ConnectionInfo)
+                }),
+                |popup, row| ui::reveal_on_resize(popup, &self.menu_scroll, row, cx),
+            )
+            // GPUI keeps the mouse-down with the element ID until mouse-up.
+            // Row positions are only meaningful inside the same menu page.
+            .id(("rdp-actions-popup", self.menu_page as usize))
             .py(px(4.))
             .bg(rgb(ui::colors().raised))
             .border_1()
@@ -1063,28 +1114,16 @@ impl RdpView {
                             Icon::Desktop
                         },
                     ),
-                    Action::Dynamic if self.can_retry_viewport() => {
+                    Action::Scale(Zoom::Dynamic) if self.can_retry_viewport() => {
                         (i18n_key::RDP_DISPLAY_RETRY, Icon::Refresh)
                     }
-                    Action::Dynamic => (
-                        i18n_key::RDP_DISPLAY_DYNAMIC,
-                        if self.zoom == Zoom::Dynamic {
-                            Icon::Check
-                        } else {
-                            Icon::Desktop
+                    Action::Scale(zoom) => (
+                        match zoom {
+                            Zoom::Dynamic => i18n_key::RDP_DISPLAY_DYNAMIC,
+                            Zoom::Fit => i18n_key::RDP_DISPLAY_FIT,
+                            Zoom::Actual => i18n_key::RDP_SCALE_100_PERCENT,
                         },
-                    ),
-                    Action::Fit => (
-                        i18n_key::RDP_DISPLAY_FIT,
-                        if self.zoom == Zoom::Fit {
-                            Icon::Check
-                        } else {
-                            Icon::Desktop
-                        },
-                    ),
-                    Action::Actual => (
-                        i18n_key::RDP_SCALE_100_PERCENT,
-                        if self.zoom == Zoom::Actual {
+                        if self.zoom == zoom {
                             Icon::Check
                         } else {
                             Icon::Desktop
@@ -1117,10 +1156,8 @@ impl RdpView {
                     Action::RelativeMouse => (i18n_key::RDP_RELATIVE_MOUSE, Icon::Check),
                     Action::ConnectionInfo => (i18n_key::RDP_CONNECTION_INFORMATION, Icon::Desktop),
                     Action::KeyboardHelp => (i18n_key::RDP_RDP_KEYBOARD_SHORTCUTS, Icon::Key),
-                    Action::Disconnect if self.is_running() => {
-                        (i18n_key::COMMON_DISCONNECT, Icon::Disconnect)
-                    }
-                    Action::Disconnect => (i18n_key::COMMON_RECONNECT, Icon::Refresh),
+                    Action::Disconnect => (i18n_key::COMMON_DISCONNECT, Icon::Disconnect),
+                    Action::Reconnect => (i18n_key::COMMON_RECONNECT, Icon::Refresh),
                 };
                 let enabled = self.menu_action_enabled(action);
                 let folder = match action {
@@ -1148,8 +1185,11 @@ impl RdpView {
                 };
                 popup = popup.child(
                     div()
-                        .id(("rdp-menu-action", index))
-                        .h(px(30.))
+                        .id(match action {
+                            Action::UnshareFolder(id) => ("rdp-unshare-folder", id as usize),
+                            _ => ("rdp-menu-action", index),
+                        })
+                        .h(px(ui::metrics::ROW))
                         .flex_shrink_0()
                         .px(px(10.))
                         .flex()
@@ -1468,7 +1508,7 @@ mod tests {
                 view.desktop_size = (2560, 720);
                 view.apply_monitor_layout(cx);
                 assert_eq!(view.physical_layout.as_ref(), Some(&layout));
-                assert!(view.menu_action_enabled(Action::Dynamic));
+                assert!(view.menu_action_enabled(Action::Scale(Zoom::Dynamic)));
                 view.device_scale = 1.;
                 view.layout_size = (1280., 720. + ui::PANE_HEADER_HEIGHT);
                 view.request_window_layout(cx);

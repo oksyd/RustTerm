@@ -417,6 +417,7 @@ mod tests {
         let id = Uuid::new_v4();
         let credential = Some(CredentialRef::new());
         let profile = Profile {
+            vpn_profile: None,
             id: Uuid::new_v4(),
             name: "server".into(),
             group: None,

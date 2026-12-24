@@ -156,6 +156,7 @@ impl InteractionBudget {
 }
 
 enum Delivery {
+    Viewport(u64),
     Paste { revision: u64 },
     File { offer_id: u64, bytes: u64 },
 }
@@ -171,18 +172,25 @@ async fn send_with_receipt(
     cancel: Option<CancellationToken>,
     delivery: Delivery,
 ) -> Result<()> {
+    let receipt = delivery_receipt(deliveries, delivery)?;
+    writer.enqueue(packet, cancel, Some(receipt)).await
+}
+
+fn delivery_receipt(
+    deliveries: &mut Deliveries,
+    delivery: Delivery,
+) -> Result<oneshot::Sender<Result<()>>> {
     if deliveries.len() >= MAX_DELIVERIES {
         return Err(RdpError::Limit("pending transport receipts"));
     }
     let (receipt, received) = oneshot::channel();
-    writer.enqueue(packet, cancel, Some(receipt)).await?;
     deliveries.spawn(async move {
         (
             delivery,
             received.await.unwrap_or(Err(RdpError::Disconnected)),
         )
     });
-    Ok(())
+    Ok(receipt)
 }
 
 #[derive(Clone, Debug)]

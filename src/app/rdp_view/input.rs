@@ -12,6 +12,7 @@ use rustterm::i18n::messages as i18n_key;
 pub(super) mod win32_wheel;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_PASTE_REPEATS: usize = 32;
 pub(super) const DESKTOP_MOUSE_BUTTONS: &[(MouseButton, RdpMouseButton)] = &[
     (MouseButton::Left, RdpMouseButton::Left),
     (MouseButton::Right, RdpMouseButton::Right),
@@ -272,6 +273,7 @@ impl RdpView {
         // even when no physical key is held. Blur cancels that operation too.
         if let Some(sender) = &self.sender
             && let Err(error) = sender.try_send(RdpCommand::ReleaseAll)
+            && error != rustterm::rdp::RdpError::Disconnected
         {
             self.window_state
                 .record(error.diagnostic_code(), self.index);
@@ -940,11 +942,12 @@ impl RdpView {
         {
             // Keep the first publication alive while its clipboard formats are
             // being read or acknowledged. Every accepted gesture keeps its chord.
-            if pending.shortcuts.len() < 32 {
+            if pending.shortcuts.len() < MAX_PASTE_REPEATS {
                 pending.shortcuts.push(shortcut);
             } else {
+                // Only this repeat was refused. The original offer can still be confirmed.
                 self.clipboard.feedback =
-                    Some(Feedback::Rejected(rustterm::rdp::RdpError::InputBusy));
+                    Some(Feedback::Message(i18n_key::RDP_CLIPBOARD_PASTE_QUEUE_FULL));
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             }
@@ -1433,7 +1436,7 @@ impl RdpView {
                 self.publish_formats(revision, action, cx);
             }
             result => {
-                self.release_input();
+                self.clipboard.pending_paste = None;
                 if self.send(
                     RdpCommand::Clipboard {
                         revision,
@@ -1843,6 +1846,102 @@ fn is_x11() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn failed_host_paste_preserves_the_remote_drag_and_modifiers(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        let desktop = view.update_in(cx, |view, _, _| {
+            view.control = control::KeyboardControl::LocalShortcuts;
+            view.bounds.unwrap().center()
+        });
+        cx.simulate_mouse_down(desktop, MouseButton::Left, Modifiers::default());
+        cx.simulate_modifiers_change(Modifiers::control());
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.pressed_keys.contains(&0x1d));
+                assert!(view.pressed_buttons.contains(&RdpMouseButton::Left));
+                for item in [
+                    None,
+                    Some(ClipboardItem::new_string("invalid\0text".into())),
+                ] {
+                    let revision = view.begin_clipboard(cx).unwrap();
+                    view.finish_text_paste(
+                        revision,
+                        clipboard_text(item),
+                        Some(RdpPasteShortcut::CtrlV),
+                        cx,
+                    );
+                    assert!(matches!(
+                        view.clipboard.feedback,
+                        Some(Feedback::Message(_))
+                    ));
+                    assert!(view.pressed_buttons.contains(&RdpMouseButton::Left));
+                    assert!(view.pressed_keys.contains(&0x1d));
+                }
+            });
+        });
+        cx.simulate_mouse_up(desktop, MouseButton::Left, Modifiers::control());
+        cx.simulate_modifiers_change(Modifiers::default());
+        cx.update(|_, cx| {
+            assert!(view.read(cx).pressed_keys.is_empty());
+            assert!(view.read(cx).pressed_buttons.is_empty());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn saturated_paste_queue_still_accepts_confirmation_and_new_pastes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, _, cx| {
+            view.control = control::KeyboardControl::LocalShortcuts;
+            cx.write_to_clipboard(ClipboardItem::new_string("copied".into()));
+        });
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let paste = Some(RdpPasteShortcut::CtrlV);
+                let revision = view.clipboard.revision();
+                for _ in 0..=MAX_PASTE_REPEATS {
+                    view.start_clipboard_action(paste, window, cx);
+                }
+                assert_eq!(revision, view.clipboard.revision());
+                assert_eq!(
+                    view.clipboard
+                        .pending_paste
+                        .as_ref()
+                        .unwrap()
+                        .shortcuts
+                        .len(),
+                    MAX_PASTE_REPEATS
+                );
+                assert!(
+                    view.clipboard
+                        .feedback_text()
+                        .unwrap()
+                        .contains(tr(i18n_key::RDP_CLIPBOARD_PASTE_QUEUE_FULL))
+                );
+                view.handle_event(
+                    RdpEvent::Clipboard {
+                        revision,
+                        event: RdpClipboardEvent::PasteSent,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    view.clipboard.pending_paste.is_none(),
+                    "accepted repeats stayed queued after confirmation"
+                );
+                assert!(view.clipboard.feedback_text().is_none());
+                view.start_clipboard_action(paste, window, cx);
+                assert_ne!(revision, view.clipboard.revision());
+            });
+        });
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

@@ -1214,6 +1214,63 @@ fn a_detached_transfer_menu_keeps_its_own_focus_and_selection(app: &mut gpui::Te
 }
 
 #[gpui::test]
+fn overflow_keeps_the_keyboard_target_when_another_tab_moves(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, 1);
+    let (first, last) = open_tab_list(&owner, cx);
+    cx.simulate_keystrokes("home");
+    owner.update(cx, |ws, cx| ws.set_tab_pinned(last, true, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(ws.primary.selected().unwrap().id, first)
+    });
+}
+
+#[gpui::test]
+fn overflow_never_activates_a_replacement_under_the_pointer(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, 1);
+    let (_, last) = open_tab_list(&owner, cx);
+    let row = owner.read_with(cx, |ws, _| {
+        let scroll = &ws.primary.ui.menu.scroll;
+        let row = scroll.bounds_for_item(1).unwrap().center() + scroll.offset();
+        assert!(scroll.bounds().contains(&row));
+        row
+    });
+    cx.simulate_mouse_down(row, MouseButton::Left, Default::default());
+    owner.update(cx, |ws, cx| ws.set_tab_pinned(last, true, cx));
+    cx.run_until_parked();
+    cx.simulate_mouse_up(row, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(ws.primary.selected().unwrap().id, last)
+    });
+}
+
+fn open_tab_list(
+    owner: &gpui::Entity<Workspace>,
+    cx: &mut gpui::VisualTestContext,
+) -> (usize, usize) {
+    let tabs = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        for i in 1..6 {
+            ws.open_profile(
+                Profile::local(format!("Session {i}"), LocalConfig::default()),
+                None,
+                window,
+                cx,
+            );
+        }
+        (ws.primary.tabs[0].id, ws.primary.selected().unwrap().id)
+    });
+    cx.simulate_resize(size(px(520.), px(520.)));
+    cx.run_until_parked();
+    let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+    cx.simulate_click(trigger.center(), Default::default());
+    cx.run_until_parked();
+    tabs
+}
+
+#[gpui::test]
 fn navigation_overflow_starts_at_the_current_tab_and_keeps_it_visible(
     app: &mut gpui::TestAppContext,
 ) {
@@ -1413,6 +1470,18 @@ fn detached_tool_resize_persists_and_limits_a_pending_split(app: &mut gpui::Test
     });
 }
 
+fn escape_commands(owner: &gpui::Entity<Workspace>, cx: &mut gpui::VisualTestContext, pane: usize) {
+    cx.simulate_keystrokes("escape");
+    // Keep repeat events in the panel until the user releases Escape.
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(ws.active_tool(pane), Some(SessionTool::Commands));
+    });
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+    });
+    cx.run_until_parked();
+}
+
 #[gpui::test]
 fn detached_tools_open_in_place_without_disturbing_the_main_window(app: &mut gpui::TestAppContext) {
     use crate::app::pane::PaneEvent;
@@ -1464,8 +1533,7 @@ fn detached_tools_open_in_place_without_disturbing_the_main_window(app: &mut gpu
             "opening the tool should focus it"
         );
     });
-    other.simulate_keystrokes("escape");
-    other.run_until_parked();
+    escape_commands(&owner, &mut other, id);
     other.update(|window, cx| {
         let ws = owner.read(cx);
         assert_eq!(ws.active_tool(id), None);
@@ -1675,8 +1743,7 @@ fn dock_selection_and_input_follow_the_session_but_width_stays_with_the_window(
         assert_eq!(ws.active_tool(second), Some(SessionTool::Ports));
         assert!(commands.is_focused(window));
     });
-    other.simulate_keystrokes("escape");
-    other.run_until_parked();
+    escape_commands(&owner, &mut other, first);
     other.update(|window, cx| {
         let ws = owner.read(cx);
         assert!(

@@ -133,6 +133,9 @@ impl RdpFormView {
 
 impl ProfileForm {
     pub fn scroll_handle(&self) -> Option<ScrollHandle> {
+        if self.editing_vpn() {
+            return self.vpn_editor_scroll();
+        }
         Some(if self.kind == super::super::ProfileKind::Rdp {
             self.rdp_view.page_scroll()
         } else {

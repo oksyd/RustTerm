@@ -65,24 +65,47 @@ struct Picker {
     options: Vec<Choice>,
     visible: Vec<usize>,
     selected: Option<usize>,
-    cursor: usize,
+    cursor: Option<usize>,
     scroll: UniformListScrollHandle,
 }
 
 impl Picker {
+    fn candidate(&self) -> Option<usize> {
+        self.cursor.and_then(|row| self.visible.get(row).copied())
+    }
+
+    fn highlight(&mut self, row: Option<usize>) {
+        self.cursor = row;
+        if let Some(row) = row {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
     fn filter(&mut self, query: &str) {
-        let query = query.to_lowercase();
+        let candidate = self.candidate();
+        let query = query.trim().to_lowercase();
         self.visible.clear();
-        self.visible
-            .extend(self.options.iter().enumerate().filter_map(|(index, item)| {
-                let text = item.caption().to_lowercase();
-                query
-                    .split_whitespace()
-                    .all(|term| text.contains(term))
-                    .then_some(index)
-            }));
-        self.cursor = 0;
-        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        let cursor = if query.is_empty() {
+            self.visible.extend(0..self.options.len());
+            // Clearing a search restores the actual choice. A missing tunnel
+            // must not silently turn into the first option (Direct).
+            self.selected
+        } else {
+            self.visible
+                .extend(self.options.iter().enumerate().filter_map(|(index, item)| {
+                    let text = item.caption().to_lowercase();
+                    query
+                        .split_whitespace()
+                        .all(|term| text.contains(term))
+                        .then_some(index)
+                }));
+            [candidate, self.selected]
+                .into_iter()
+                .flatten()
+                .find_map(|index| self.visible.binary_search(&index).ok())
+                .or_else(|| (!self.visible.is_empty()).then_some(0))
+        };
+        self.highlight(cursor);
     }
 
     fn navigate(&mut self, key: &str) {
@@ -90,14 +113,15 @@ impl Picker {
         if len == 0 {
             return;
         }
-        self.cursor = match key {
-            "home" => 0,
-            "end" => len - 1,
-            "up" => self.cursor.checked_sub(1).unwrap_or(len - 1),
-            _ => (self.cursor + 1) % len,
+        let next = match key {
+            "up" => Some((self.cursor.unwrap_or(0) + len - 1) % len),
+            "down" => Some(self.cursor.map_or(0, |row| (row + 1) % len)),
+            _ => {
+                let page = ui::page_rows(&self.scroll, self.row_height());
+                ui::list_destination(key, self.cursor, len, page)
+            }
         };
-        self.scroll
-            .scroll_to_item(self.cursor, ScrollStrategy::Center);
+        self.highlight(next);
     }
 
     fn row_height(&self) -> f32 {
@@ -158,21 +182,20 @@ impl ProfileForm {
                 cx.notify();
             }
         });
-        let cursor = selected.unwrap_or_default();
-        let scroll = UniformListScrollHandle::new();
-        scroll.scroll_to_item(cursor, ScrollStrategy::Center);
         // Tab traverses the form before GPUI redraws the closed popup.
         query.read(cx).focus_handle().tab_stop(false).focus(window);
-        self.picker.open = Some(Picker {
+        let mut picker = Picker {
             field,
             query,
             _changes: changes,
-            visible: (0..options.len()).collect(),
+            visible: Vec::with_capacity(options.len()),
             options,
             selected,
-            cursor,
-            scroll,
-        });
+            cursor: None,
+            scroll: UniformListScrollHandle::new(),
+        };
+        picker.filter("");
+        self.picker.open = Some(picker);
         cx.notify();
     }
 
@@ -209,14 +232,15 @@ impl ProfileForm {
                 return; // Continue modal traversal from the trigger.
             }
             _ if event.keystroke.modifiers.modified() => return,
-            "up" | "down" | "home" | "end" => {
+            "home" | "end" if !picker.query.read(cx).value().is_empty() => return,
+            "up" | "down" | "home" | "end" | "pageup" | "page-up" | "pagedown" | "page-down" => {
                 picker.navigate(key);
                 cx.notify();
             }
             "escape" => self.finish_picker(None, window, cx),
             "enter" | "return" => {
                 if !event.is_held
-                    && let Some(&index) = picker.visible.get(picker.cursor)
+                    && let Some(index) = picker.candidate()
                 {
                     self.finish_picker(Some(index), window, cx);
                 }
@@ -386,7 +410,7 @@ impl ProfileForm {
         let &index = picker.visible.get(row)?;
         let item = picker.options.get(index)?;
         Some(
-            popup::row(("profile-option", index), true, picker.cursor == row)
+            popup::row(("profile-option", index), true, picker.cursor == Some(row))
                 .debug_selector(move || format!("profile-option-{row}"))
                 .h(px(picker.row_height()))
                 .tooltip(ui::hint(item.caption()))

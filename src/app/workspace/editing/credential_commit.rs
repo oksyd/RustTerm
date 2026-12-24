@@ -32,6 +32,54 @@ pub(super) struct ProfileCredentials {
     pub route_password: Option<Secret>,
 }
 
+impl ProfileCredentials {
+    fn apply(
+        self,
+        config: &mut AppConfig,
+        mut save_secret: impl FnMut(Secret) -> Result<CredentialRef, SaveError>,
+    ) -> Result<(), SaveError> {
+        let profile = config
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == self.id)
+            .ok_or(SaveError::InvalidTarget)?;
+        if profile.vpn_profile.is_some() && self.route_password.is_some() {
+            return Err(SaveError::InvalidTarget);
+        }
+        match self.destination {
+            CredentialChange::Keep => {}
+            CredentialChange::Remove => {
+                if !profile.connection.set_credential(None) {
+                    return Err(SaveError::InvalidTarget);
+                }
+            }
+            CredentialChange::Store(secret) => {
+                let reference = save_secret(secret)?;
+                if !profile.connection.set_credential(Some(reference)) {
+                    return Err(SaveError::InvalidTarget);
+                }
+            }
+        }
+        if let Some(password) = self.route_password {
+            if let Some(account) = profile.connection.rdp_gateway_account_mut() {
+                account.credential = Some(save_secret(password)?);
+            } else {
+                profile
+                    .connection
+                    .vpn_gateway_mut()
+                    .ok_or(SaveError::InvalidTarget)?
+                    .set_credential(Some(save_secret(password)?));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) enum CredentialEdit {
+    Profile(ProfileCredentials),
+    Gateway { id: Uuid, secret: Secret },
+}
+
 pub(super) struct SaveOutcome {
     pub config: AppConfig,
     pub result: Result<(), SaveError>,
@@ -40,7 +88,7 @@ pub(super) struct SaveOutcome {
 
 pub(super) fn save(
     config: AppConfig,
-    credential: Option<ProfileCredentials>,
+    credential: Option<CredentialEdit>,
     paths: &AppPaths,
 ) -> SaveOutcome {
     commit(
@@ -53,7 +101,7 @@ pub(super) fn save(
 
 fn commit(
     mut config: AppConfig,
-    credential: Option<ProfileCredentials>,
+    credential: Option<CredentialEdit>,
     store: &impl CredentialStore,
     save_config: impl FnOnce(&AppConfig) -> Result<(), ConfigError>,
 ) -> SaveOutcome {
@@ -66,37 +114,21 @@ fn commit(
         Ok(reference)
     };
     let result = (|| {
-        if let Some(changes) = credential {
-            let profile = config
-                .profiles
-                .iter_mut()
-                .find(|profile| profile.id == changes.id)
-                .ok_or(SaveError::InvalidTarget)?;
-            match changes.destination {
-                CredentialChange::Keep => {}
-                CredentialChange::Remove => {
-                    if !profile.connection.set_credential(None) {
-                        return Err(SaveError::InvalidTarget);
-                    }
-                }
-                CredentialChange::Store(secret) => {
-                    let reference = save_secret(secret)?;
-                    if !profile.connection.set_credential(Some(reference)) {
-                        return Err(SaveError::InvalidTarget);
-                    }
-                }
+        match credential {
+            None => {}
+            Some(CredentialEdit::Gateway { id, secret }) => {
+                let mut vpn = config
+                    .vpn_gateways
+                    .iter()
+                    .find(|vpn| vpn.id == id)
+                    .cloned()
+                    .ok_or(SaveError::InvalidTarget)?;
+                vpn.gateway.set_credential(Some(save_secret(secret)?));
+                // A WireGuard reference is part of the route identity. Recheck
+                // it and resolve all users before committing the new reference.
+                config.upsert_vpn_profile(vpn)?;
             }
-            if let Some(password) = changes.route_password {
-                if let Some(account) = profile.connection.rdp_gateway_account_mut() {
-                    account.credential = Some(save_secret(password)?);
-                } else {
-                    profile
-                        .connection
-                        .vpn_gateway_mut()
-                        .ok_or(SaveError::InvalidTarget)?
-                        .set_credential(Some(save_secret(password)?));
-                }
-            }
+            Some(CredentialEdit::Profile(changes)) => changes.apply(&mut config, save_secret)?,
         }
         save_config(&config).map_err(SaveError::from)
     })();
@@ -178,6 +210,75 @@ mod tests {
     }
 
     #[test]
+    fn named_gateway_rotation_commits_one_reference_to_all_users_or_rolls_back() {
+        use rustterm::config::{CstpGateway, VpnGateway, VpnProfile};
+        let (mut config, _, destination, vault) = fixture();
+        let id = Uuid::new_v4();
+        let previous = CredentialRef::new();
+        vault.set(previous, &Secret::new("old".into())).unwrap();
+        config.vpn_gateways.push(VpnProfile {
+            id,
+            name: "Office".into(),
+            gateway: VpnGateway::AnyConnect(CstpGateway {
+                url: "https://vpn.example".into(),
+                username: "user".into(),
+                credential: Some(previous),
+            }),
+        });
+        config
+            .profiles
+            .push(Profile::ssh("Second", SshConfig::default()));
+        for profile in &mut config.profiles {
+            profile.vpn_profile = Some(id);
+        }
+        config.resolve_vpn_profiles().unwrap();
+        let stale = CredentialEdit::Profile(ProfileCredentials {
+            id: config.profiles[0].id,
+            destination: CredentialChange::Keep,
+            route_password: Some(Secret::new("wrong target".into())),
+        });
+        let rejected = commit(config.clone(), Some(stale), &vault, |_| {
+            panic!("unexpected save")
+        });
+        assert!(matches!(rejected.result, Err(SaveError::InvalidTarget)));
+        assert_eq!(vault.entries.borrow().len(), 2);
+        for fail in [false, true] {
+            let result = commit(
+                config.clone(),
+                Some(CredentialEdit::Gateway {
+                    id,
+                    secret: Secret::new("rotated".into()),
+                }),
+                &vault,
+                |candidate| {
+                    let route = &candidate.vpn_gateways[0].gateway;
+                    let reference = route.credential().unwrap();
+                    assert_ne!(reference, previous);
+                    assert_eq!(vault.get(reference).unwrap().expose(), "rotated");
+                    assert!(
+                        candidate
+                            .profiles
+                            .iter()
+                            .all(|p| p.connection.vpn_gateway() == Some(route))
+                    );
+                    assert_eq!(
+                        candidate.profiles[0].connection.credential_ref(),
+                        Some(destination)
+                    );
+                    if fail {
+                        Err(ConfigError::Io(std::io::Error::other("rollback")))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result.result.is_err(), fail);
+            assert_eq!(result.unused_credentials.len(), usize::from(fail));
+            assert_eq!(vault.get(previous).unwrap().expose(), "old");
+        }
+    }
+
+    #[test]
     fn rdp_gateway_has_its_own_vault_reference_and_never_aliases_the_desktop() {
         use rustterm::config::{Connection, Profile, RdpConfig, RdpGatewayAccount};
         let mut profile = Profile::rdp(
@@ -201,11 +302,11 @@ mod tests {
         };
         let result = commit(
             app,
-            Some(ProfileCredentials {
+            Some(CredentialEdit::Profile(ProfileCredentials {
                 id,
                 destination: CredentialChange::Store(Secret::new("desk-value".into())),
                 route_password: Some(Secret::new("gate-value".into())),
-            }),
+            })),
             &vault,
             |_| Ok(()),
         );
@@ -247,11 +348,11 @@ mod tests {
             ssh.vpn = Some(route);
             let outcome = commit(
                 config,
-                Some(ProfileCredentials {
+                Some(CredentialEdit::Profile(ProfileCredentials {
                     id,
                     destination: CredentialChange::Store(Secret::new("destination".into())),
                     route_password: Some(Secret::new("gateway".into())),
-                }),
+                })),
                 &vault,
                 |candidate| {
                     let connection = &candidate.profiles[0].connection;
@@ -273,11 +374,11 @@ mod tests {
         let (config, id, previous, vault) = fixture();
         let outcome = commit(
             config,
-            Some(ProfileCredentials {
+            Some(CredentialEdit::Profile(ProfileCredentials {
                 id,
                 destination: CredentialChange::Store(Secret::new("new password".into())),
                 route_password: None,
-            }),
+            })),
             &vault,
             |candidate| {
                 let reference = candidate.profiles[0].connection.credential_ref().unwrap();
@@ -299,11 +400,11 @@ mod tests {
             vault.fail_write = stage == 0;
             let outcome = commit(
                 config,
-                Some(ProfileCredentials {
+                Some(CredentialEdit::Profile(ProfileCredentials {
                     id,
                     destination: CredentialChange::Store(Secret::new("new password".into())),
                     route_password: None,
-                }),
+                })),
                 &vault,
                 |_| {
                     assert_ne!(
@@ -348,11 +449,11 @@ mod tests {
             };
             let outcome = commit(
                 config,
-                Some(ProfileCredentials {
+                Some(CredentialEdit::Profile(ProfileCredentials {
                     id,
                     destination: change,
                     route_password: None,
-                }),
+                })),
                 &vault,
                 |candidate| {
                     assert_eq!(

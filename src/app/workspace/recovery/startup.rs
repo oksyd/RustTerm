@@ -4,8 +4,6 @@ use super::*;
 use crate::app::pane::{PendingSession, PendingState};
 use crate::app::workspace::connections::{self, Login};
 
-const MAX_STARTING: usize = 3;
-
 pub(super) struct Restore {
     pending: Vec<usize>,
     starting: Vec<usize>,
@@ -120,22 +118,6 @@ impl Workspace {
         });
     }
 
-    // Re-evaluate on each turn so a tab the user just selected goes first.
-    fn startup_priority(&self, id: usize, foreground: gpui::AnyWindowHandle) -> Option<u8> {
-        let window = self.pane_window(id)?;
-        let host = self.host_by_id(window.window_id())?;
-        if host.state.prompts.is_busy() {
-            return None;
-        }
-        Some(if host.focused() == id {
-            u8::from(window != foreground)
-        } else if host.visible_ids().any(|visible| visible == id) {
-            2
-        } else {
-            3
-        })
-    }
-
     pub(super) fn advance_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
             self.recovery.restoring = None;
@@ -154,17 +136,14 @@ impl Workspace {
                 && !self.awaiting_verification(*id, cx)
         });
         restore.pending.retain(|id| matches!(self.panes.get(id), Some(Pane::Pending(view)) if view.read(cx).scheduled()));
-        let foreground = cx
-            .active_window()
-            .filter(|handle| self.host_by_id(handle.window_id()).is_some())
-            .unwrap_or(self.primary.state.handle);
+        let foreground = self.recovery_window(cx);
         if restore.starting.len() < MAX_STARTING
             && let Some((index, _)) = restore
                 .pending
                 .iter()
                 .enumerate()
                 .filter_map(|(index, &id)| {
-                    self.startup_priority(id, foreground)
+                    self.recovery_priority(id, foreground)
                         .map(|priority| (index, priority))
                 })
                 .min_by_key(|(_, priority)| *priority)

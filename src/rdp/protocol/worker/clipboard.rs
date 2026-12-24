@@ -1,48 +1,7 @@
 use super::*;
 
 impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
-    pub(super) async fn delivered(
-        &mut self,
-        value: Option<std::result::Result<(Delivery, Result<()>), tokio::task::JoinError>>,
-    ) -> Result<Step> {
-        match value {
-            Some(Ok((Delivery::Paste { revision }, result))) => {
-                let event = match result {
-                    Ok(()) => RdpClipboardEvent::PasteSent,
-                    Err(RdpError::ClipboardUnavailable) => RdpClipboardEvent::PasteCancelled,
-                    Err(error) => return Err(error),
-                };
-                self.events
-                    .send(RdpEvent::Clipboard { revision, event })
-                    .await
-                    .map_err(|_| RdpError::Disconnected)?;
-                Ok(Step::Skip)
-            }
-            Some(Ok((Delivery::File { offer_id, bytes }, result))) => {
-                result?;
-                if let Some(event) = self.clipboard.files.sent(offer_id, bytes) {
-                    if matches!(
-                        event,
-                        RdpEvent::FileTransfer {
-                            stage: RdpFileStage::Released,
-                            ..
-                        }
-                    ) {
-                        self.clipboard.progress.remove(&(false, offer_id));
-                        self.events
-                            .send(event)
-                            .await
-                            .map_err(|_| RdpError::Disconnected)?;
-                    } else {
-                        self.queue_upload_progress(offer_id, event);
-                    }
-                }
-                Ok(Step::Skip)
-            }
-            _ => Err(RdpError::Runtime),
-        }
-    }
-    fn queue_upload_progress(&mut self, offer_id: u64, event: RdpEvent) {
+    pub(super) fn queue_upload_progress(&mut self, offer_id: u64, event: RdpEvent) {
         self.clipboard.progress.insert((false, offer_id), event);
         self.clipboard
             .progress_deadline
@@ -113,7 +72,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                                 Event::Send(packet) if Some(index) == last_packet => {
                                     send_with_receipt(
                                         &self.writer,
-                                        &mut self.clipboard.deliveries,
+                                        &mut self.deliveries,
                                         packet,
                                         None,
                                         Delivery::File {

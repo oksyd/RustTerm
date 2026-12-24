@@ -45,9 +45,9 @@ impl TransferRow {
         }
     }
 
-    fn requeue(&mut self, resume: bool) {
+    fn requeue(&mut self, resume: bool, ask: impl FnOnce(usize) -> SftpConflictPolicy) {
         if matches!(self.policy, SftpConflictPolicy::Ask(_)) {
-            self.policy = SftpConflictPolicy::ask();
+            self.policy = ask(self.batch);
         }
         let previous = self.transfer.take();
         self.retry = if resume { previous } else { None };
@@ -330,7 +330,7 @@ impl TransferQueue {
         }) else {
             return false;
         };
-        row.requeue(resume);
+        row.requeue(resume, |_| SftpConflictPolicy::ask());
         true
     }
 
@@ -341,9 +341,17 @@ impl TransferQueue {
     /// Do not include a job that failed while an overwrite confirmation was open.
     pub(super) fn retry_failed(&mut self, selected: &[usize]) -> bool {
         let mut changed = false;
+        // A retry never inherits an old overwrite decision. Share new answers
+        // only between the selected jobs from the same original batch.
+        let mut batches = std::collections::BTreeMap::new();
         for row in &mut self.rows {
             if row.can_retry_with_batch() && selected.contains(&row.id) {
-                row.requeue(true);
+                row.requeue(true, |batch| {
+                    batches
+                        .entry(batch)
+                        .or_insert_with(SftpConflictPolicy::ask)
+                        .clone()
+                });
                 changed = true;
             }
         }
@@ -582,6 +590,33 @@ mod tests {
             view.queue.rows[0].progress.state,
             SftpTransferState::Cancelled
         )));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn retrying_a_single_upload_reveals_it_even_behind_a_full_queue(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        let source = dir.path().join("report.txt");
+        std::fs::write(&source, b"new report").unwrap();
+        files.update_in(cx, |view, _, cx| {
+            view.enqueue_upload("/data".into(), &vec![source; 8], cx);
+            view.queue.rows[7].progress.state = SftpTransferState::Failed("interrupted".into());
+            view.reveal_transfer(7, cx);
+        });
+        cx.run_until_parked();
+        let restart = cx.debug_bounds("restart-transfer-7").unwrap();
+        cx.simulate_click(restart.center(), Default::default());
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("cancel-transfer-7")
+            .expect("retried upload should stay in view");
+        let header = cx.debug_bounds("toggle-file-transfers").unwrap();
+        let badge = cx.debug_bounds("background-transfers").unwrap();
+        assert!(row.top() >= header.bottom() && row.bottom() <= badge.top());
     }
 
     #[cfg(target_os = "linux")]

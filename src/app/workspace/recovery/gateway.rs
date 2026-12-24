@@ -1,4 +1,4 @@
-//! Group only explicit SSH transport failures on the same saved route.
+//! Group only explicit VPN setup or SSH transport failures on the same saved route.
 //! Never infer an outage from localised error messages or target login failures.
 use super::super::connection_kind::ConnectionKind;
 use super::{StoppedRetry, Workspace};
@@ -16,9 +16,25 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Gateway {
-    profile: Uuid,
-    failure: SshOutage,
+enum Gateway {
+    Ssh { profile: Uuid, failure: SshOutage },
+    Vpn(Uuid),
+}
+
+impl Gateway {
+    fn matches_route(self, workspace: &Workspace, id: usize) -> bool {
+        match self {
+            Self::Ssh { profile, .. } => workspace.ssh_route(id) == Some(profile),
+            Self::Vpn(profile) => workspace.pane_profiles.vpn_route(id) == Some(profile),
+        }
+    }
+
+    fn reached(self, attempt: &crate::app::connection_progress::Attempt) -> bool {
+        match self {
+            Self::Ssh { .. } => attempt.gateway_reached(),
+            Self::Vpn(_) => attempt.vpn_established(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -50,9 +66,20 @@ impl Workspace {
     }
 
     fn failed_gateway(&self, id: usize, cx: &App) -> Option<Gateway> {
-        let failure = self.pane_ui.get(&id)?.attempt.as_ref()?.ssh_outage()?;
-        let profile = self.ssh_route(id)?;
-        if self.panes.get(&id)?.is_running(cx)
+        let attempt = self.pane_ui.get(&id)?.attempt.as_ref()?;
+        let pane = self.panes.get(&id)?;
+        let gateway = if let Some(failure) = attempt.ssh_outage() {
+            Gateway::Ssh {
+                profile: self.ssh_route(id)?,
+                failure,
+            }
+        } else if attempt.negotiating_vpn() && pane.connection_failed(cx) {
+            // Step::Vpn ends before opening the individual target socket.
+            Gateway::Vpn(self.pane_profiles.vpn_route(id)?)
+        } else {
+            return None;
+        };
+        if pane.is_running(cx)
             || self
                 .pane_profiles
                 .change(id, &self.config.profiles)
@@ -60,7 +87,11 @@ impl Workspace {
         {
             return None;
         }
-        Some(Gateway { profile, failure })
+        Some(gateway)
+    }
+
+    pub(super) fn ssh_gateway_failed(&self, id: usize, cx: &App) -> bool {
+        matches!(self.failed_gateway(id, cx), Some(Gateway::Ssh { .. }))
     }
 
     pub(in crate::app::workspace) fn gateway_issue_step(
@@ -68,9 +99,12 @@ impl Workspace {
         id: usize,
         cx: &App,
     ) -> Option<Step> {
-        Some(match self.failed_gateway(id, cx)?.failure {
-            SshOutage::Gateway => Step::Ssh,
-            SshOutage::Jump(index) => Step::Jump(index),
+        Some(match self.failed_gateway(id, cx)? {
+            Gateway::Vpn(_) => Step::Vpn,
+            Gateway::Ssh { failure, .. } => match failure {
+                SshOutage::Gateway => Step::Ssh,
+                SshOutage::Jump(index) => Step::Jump(index),
+            },
         })
     }
 
@@ -125,7 +159,11 @@ impl Workspace {
 
     /// Use one of the already eligible sessions as the probe. Non-retryable
     /// sessions (in particular SQL editors) never enter the automatic queue.
-    pub(super) fn gateway_waiters(&mut self, cx: &App) -> HashSet<usize> {
+    pub(super) fn gateway_waiters(
+        &mut self,
+        foreground: gpui::AnyWindowHandle,
+        cx: &App,
+    ) -> HashSet<usize> {
         let mut routes = HashMap::<Gateway, Vec<usize>>::new();
         for &id in self.panes.keys() {
             if let Some(key) = self.failed_gateway(id, cx)
@@ -138,20 +176,21 @@ impl Workspace {
         let mut waiting = HashSet::new();
         for (key, ids) in routes {
             // The active probe has a new attempt, so it no longer appears in
-            // the failed group while negotiating with the SSH server.
-            if self.panes.iter().any(|(&id, pane)| {
-                self.ssh_route(id) == Some(key.profile) && pane.is_connecting(cx)
-            }) {
+            // the failed group while negotiating with the gateway.
+            if self
+                .panes
+                .iter()
+                .any(|(&id, pane)| pane.is_connecting(cx) && key.matches_route(self, id))
+            {
                 waiting.extend(ids);
                 continue;
             }
+            // Prefer the active pane on the first failure. Once a probe owns
+            // the countdown, switching tabs must not restart its retry budget.
             let Some(&leader) = ids.iter().min_by_key(|&&id| {
-                let attempts = self
-                    .recovery
-                    .retries
-                    .get(&id)
-                    .map_or(0, |retry| retry.attempts);
-                (Reverse(attempts), id)
+                let attempts = self.recovery.retries.get(&id).map(|retry| retry.attempts);
+                let priority = self.recovery_priority(id, foreground).unwrap_or(u8::MAX);
+                (Reverse(attempts), priority, id)
             }) else {
                 continue;
             };
@@ -179,15 +218,28 @@ impl Workspace {
     ) -> Option<Div> {
         let id = self.host(window).focused();
         let issue = self.gateway_issue(id, cx)?;
-        let route = self
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.id == issue.gateway.profile)?;
-        let title = rustterm::trf!(
-            key::WORKSPACE_GATEWAY_OUTAGE,
-            name = ui::display_name(&route.name)
-        );
+        let (title, review) = match issue.gateway {
+            Gateway::Ssh { profile, .. } => {
+                let route = self.config.profiles.iter().find(|p| p.id == profile)?;
+                (
+                    rustterm::trf!(
+                        key::WORKSPACE_GATEWAY_OUTAGE,
+                        name = ui::display_name(&route.name)
+                    ),
+                    key::WORKSPACE_GATEWAY_REVIEW,
+                )
+            }
+            Gateway::Vpn(profile) => {
+                let route = self.config.vpn_gateways.iter().find(|p| p.id == profile)?;
+                (
+                    rustterm::trf!(
+                        key::WORKSPACE_VPN_OUTAGE,
+                        name = ui::display_name(&route.name)
+                    ),
+                    key::WORKSPACE_VPN_REVIEW,
+                )
+            }
+        };
         let mut impact = self.gateway_impact(&issue);
         if let Some(progress) = issue.members.iter().find_map(|&member| {
             self.recovery.retries.get(&member)?;
@@ -251,7 +303,7 @@ impl Workspace {
                 )
                 .child(button(
                     "gateway-review",
-                    key::WORKSPACE_GATEWAY_REVIEW,
+                    review,
                     Action::Review,
                     ui::ButtonStyle::Neutral,
                 ))
@@ -323,7 +375,7 @@ impl Workspace {
     ) {
         let id = batch.current;
         if batch.epoch != self.primary.state.prompts.lock_epoch()
-            || self.ssh_route(id) != Some(batch.gateway.profile)
+            || !batch.gateway.matches_route(self, id)
             || self
                 .pane_profiles
                 .change(id, &self.config.profiles)
@@ -344,7 +396,7 @@ impl Workspace {
             .pane_ui
             .get(&id)
             .and_then(|ui| ui.attempt.as_ref())
-            .is_some_and(|attempt| attempt.gateway_reached());
+            .is_some_and(|attempt| batch.gateway.reached(attempt));
         if !reached {
             cx.notify();
             return;

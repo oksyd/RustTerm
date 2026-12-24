@@ -40,6 +40,11 @@ fn failed_pair(
             ws.primary.focused()
         })
     });
+    wait_for_failures(owner, cx, &ids);
+    (reserved, ids)
+}
+
+fn wait_for_failures(owner: &Entity<Workspace>, cx: &mut gpui::VisualTestContext, ids: &[usize]) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         cx.run_until_parked();
@@ -53,7 +58,258 @@ fn failed_pair(
         cx.background_executor
             .advance_clock(Duration::from_millis(30));
     }
-    (reserved, ids)
+}
+
+#[gpui::test]
+fn independent_retries_prioritize_the_active_pane_within_a_bounded_batch(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::TelnetConfig;
+
+    let (_dir, owner, cx) = workspace(app);
+    let sockets = std::array::from_fn::<_, 5, _>(|_| {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        socket
+    });
+    let ids = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.settings.auto_reconnect = false;
+        sockets.each_ref().map(|socket| {
+            let port = socket.local_addr().unwrap().port();
+            let profile = Profile::telnet(
+                format!("Target {port}"),
+                TelnetConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    ..Default::default()
+                },
+            );
+            ws.config.profiles.push(profile.clone());
+            ws.open_profile(profile, None, window, cx);
+            ws.primary.focused()
+        })
+    });
+    wait_for_failures(&owner, cx, &ids);
+    owner.update_in(cx, |ws, window, cx| {
+        ws.config.settings.auto_reconnect = true;
+        let now = Instant::now();
+        for id in ids {
+            assert!(ws.may_auto_reconnect(id, cx));
+            ws.recovery
+                .retry_ready(id, false, false, true, now - Duration::from_secs(3));
+        }
+        let active = ws.primary.focused();
+        ws.reconnect_tick(window, cx);
+        let started = |ws: &Workspace| {
+            ids.into_iter()
+                .filter(|id| {
+                    ws.recovery.progress(*id, now) == Some(RetryProgress::LoadingCredentials)
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = started(ws);
+        assert_eq!(first.len(), 3);
+        assert!(first.contains(&active));
+        let profile = ws.profile_for_pane(active, cx).unwrap();
+        assert_eq!(
+            ws.profile_open_action(&profile, window, cx),
+            crate::app::workspace::panes::ProfileOpen::Focus(active),
+            "opening a session during credential lookup must not launch a second login"
+        );
+        ws.reconnect_tick(window, cx);
+        assert_eq!(started(ws), first);
+        ws.stop_pane_retry(active, cx);
+        ws.reconnect_tick(window, cx);
+        assert_eq!(started(ws).len(), 3);
+        assert!(!started(ws).contains(&active));
+    });
+}
+
+fn vpn_with_ssh_hop() -> [Profile; 2] {
+    use rustterm::config::{TelnetConfig, VpnGateway, WireGuardGateway};
+    let mut hop = Profile::ssh(
+        "Jump",
+        SshConfig {
+            host: "127.0.0.1".into(),
+            vpn: Some(VpnGateway::WireGuard(WireGuardGateway {
+                endpoint: "127.0.0.1:51820".into(),
+                credential: None,
+            })),
+            ..Default::default()
+        },
+    );
+    hop.vpn_profile = Some(Uuid::new_v4());
+    let destination = Profile::telnet(
+        "Target",
+        TelnetConfig {
+            ssh_profile: Some(hop.id),
+            ..Default::default()
+        },
+    );
+    [hop, destination]
+}
+
+#[gpui::test]
+fn pending_login_cannot_follow_a_vpn_rebind(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app);
+    owner.update_in(cx, |ws, window, cx| {
+        for index in [0, 1] {
+            let profiles = vpn_with_ssh_hop();
+            ws.config.profiles = profiles.to_vec();
+            ws.open_profile(profiles[index].clone(), None, window, cx);
+            let modal = ws.modal_in(window).expect("pending login");
+            assert!(ws.stale_login(modal, cx).is_none());
+            ws.config.profiles[0].vpn_profile = Some(Uuid::new_v4());
+            let modal = ws.modal_in(window).expect("pending login");
+            assert!(ws.stale_login(modal, cx).is_some());
+            ws.dismiss_modal(cx);
+        }
+    });
+}
+
+#[test]
+fn saved_positions_do_not_follow_an_ssh_or_direct_vpn_rebind() {
+    let mut profiles = vpn_with_ssh_hop();
+    let mut open = crate::app::workspace::targets::PaneProfiles::default();
+    for (id, profile) in profiles.iter().enumerate() {
+        open.bind(id, profile.clone(), &profiles);
+    }
+    let positions = profiles.each_ref().map(|profile| PanePosition {
+        profile: profile.id,
+        revision: profile_revision(profile, &profiles),
+        ..Default::default()
+    });
+    assert!(
+        positions
+            .iter()
+            .all(|pos| profile_at_position(pos, &profiles).is_some())
+    );
+    profiles[0].vpn_profile = Some(Uuid::new_v4());
+    for (id, pos) in positions.into_iter().enumerate() {
+        assert!(profile_at_position(&pos, &profiles).is_none());
+        assert!(!open.route_matches(id, &profiles));
+    }
+}
+
+#[gpui::test]
+fn shared_vpn_groups_direct_and_ssh_routes_but_keeps_other_profiles_separate(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{TelnetConfig, VpnGateway, VpnProfile, WireGuardGateway};
+    use rustterm::connection_progress::Step;
+    let (_dir, owner, cx) = workspace(app);
+    // No imported configuration. All attempts stop at the VPN before opening a socket.
+    let [direct, other, via_ssh] = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.settings.auto_reconnect = false;
+        let [shared, separate] = ["Shared", "Separate"].map(|name| {
+            let id = Uuid::new_v4();
+            ws.config.vpn_gateways.push(VpnProfile {
+                id,
+                name: name.into(),
+                gateway: VpnGateway::WireGuard(WireGuardGateway {
+                    endpoint: "127.0.0.1:51820".into(),
+                    credential: None,
+                }),
+            });
+            id
+        });
+        let mut ssh = Profile::ssh(
+            "Jump",
+            SshConfig {
+                host: "127.0.0.1".into(),
+                username: "test".into(),
+                auth: AuthMethod::Agent { socket: None },
+                ..Default::default()
+            },
+        );
+        ssh.vpn_profile = Some(shared);
+        let gateway = ssh.id;
+        ws.config.profiles.push(ssh);
+        let profiles = [
+            ("Direct", Some(shared)),
+            ("Other", Some(separate)),
+            ("Via SSH", None),
+        ]
+        .map(|(name, vpn)| {
+            let mut profile = Profile::telnet(
+                name,
+                TelnetConfig {
+                    host: "destination.invalid".into(),
+                    ssh_profile: vpn.is_none().then_some(gateway),
+                    ..Default::default()
+                },
+            );
+            profile.vpn_profile = vpn;
+            ws.config.profiles.push(profile);
+            ws.config.profiles.len() - 1
+        });
+        ws.config.resolve_vpn_profiles().unwrap();
+        profiles.map(|index| {
+            ws.open_profile(ws.config.profiles[index].clone(), None, window, cx);
+            ws.primary.focused()
+        })
+    });
+    wait_for_failures(&owner, cx, &[direct, other, via_ssh]);
+    owner.read_with(cx, |ws, cx| {
+        for id in [direct, other, via_ssh] {
+            assert_eq!(ws.connection_note(id, cx).unwrap().current, Step::Vpn);
+        }
+        assert!(ws.grouped_gateway(direct, cx));
+        assert!(ws.grouped_gateway(via_ssh, cx));
+        assert!(!ws.grouped_gateway(other, cx));
+    });
+    let review = cx.debug_bounds("gateway-review").unwrap();
+    cx.simulate_click(review.center(), Default::default());
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, _, cx| {
+        let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
+            panic!("expected gateway editor");
+        };
+        let source = ws
+            .pane_profiles
+            .current(&via_ssh)
+            .unwrap()
+            .connection
+            .ssh_profile();
+        assert_eq!(Some(form.read(cx).id()), source);
+        assert_eq!(
+            form.read(cx).vpn_editor_id(),
+            ws.pane_profiles.vpn_route(via_ssh)
+        );
+        ws.dismiss_modal(cx);
+        cx.notify();
+    });
+    click_retry(cx);
+    wait_for_failures(&owner, cx, &[via_ssh]);
+    owner.update_in(cx, |ws, window, cx| {
+        ws.reconnect_tick(window, cx);
+        assert!(ws.recovery.gateway_retries.is_empty());
+        assert!(ws.recovery.stopped.contains_key(&direct));
+        assert!(!ws.recovery.stopped.contains_key(&other));
+
+        // Rebinding a route to a different saved gateway at the same address
+        // cannot make a previous failure evidence against the new gateway.
+        let replacement = ws.pane_profiles.current(&other).unwrap().vpn_profile;
+        let target = ws.pane_profiles.current(&direct).unwrap().id;
+        let hop = ws
+            .pane_profiles
+            .current(&via_ssh)
+            .unwrap()
+            .connection
+            .ssh_profile()
+            .unwrap();
+        for profile in &mut ws.config.profiles {
+            if profile.id == target || profile.id == hop {
+                profile.vpn_profile = replacement;
+            }
+        }
+        ws.pane_profiles.refresh(&ws.config.profiles);
+        assert!(!ws.grouped_gateway(other, cx));
+        assert!(!ws.grouped_gateway(direct, cx));
+        assert!(!ws.grouped_gateway(via_ssh, cx));
+    });
 }
 
 fn sign_in(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -86,9 +342,22 @@ fn an_unreachable_gateway_uses_one_retry_budget_across_its_sessions(
             1,
             "one countdown for one gateway"
         );
-        let retry = ws.recovery.retries.get_mut(&ids[0]).unwrap();
+        let active = ws.primary.focused();
+        assert_eq!(active, ids[1]);
+        assert!(
+            ws.recovery.retries.contains_key(&active),
+            "probe the foreground session first"
+        );
+        ws.focus_pane(ids[0], window, cx);
+        ws.reconnect_tick(window, cx);
+        assert_eq!(ws.recovery.retries.len(), 1);
+        let retry = ws
+            .recovery
+            .retries
+            .get_mut(&active)
+            .expect("changing tabs keeps the existing countdown");
         retry.attempts = 5;
-        retry.connecting = true;
+        retry.phase = RetryPhase::Connecting;
         ws.reconnect_tick(window, cx);
         ws.reconnect_tick(window, cx);
         assert!(ws.recovery.retries.is_empty());

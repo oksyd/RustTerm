@@ -477,7 +477,8 @@ rdp-display-waiting = Resize requested · Waiting for server
 rdp-display-adjusting = Matching window size
 rdp-display-matched = Matched to window
 rdp-display-unanswered = No size change received · Scaled locally
-rdp-display-limited = Server size limit · Scaled locally
+rdp-display-limited = Server display limit exceeded · Reduce window size
+rdp-display-local-scaling = Display control unavailable · Scaling locally
 rdp-display-scaled-short = Display: Scaled
 rdp-display-retry = Match window again
 
@@ -498,6 +499,7 @@ rdp-clipboard-content = Clipboard
 rdp-clipboard-text = Text
 
 rdp-clipboard-image = Image
+rdp-clipboard-paste-queue-full = Paste queue full. Wait for clipboard confirmation.
 
 rdp-clipboard-waiting-for-file-read = Remote clipboard ready. Waiting for a file request…
 rdp-clipboard-no-file-request = No file request yet. Try pasting in the remote file manager.

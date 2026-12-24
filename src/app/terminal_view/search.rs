@@ -151,14 +151,30 @@ impl TerminalView {
         }
     }
 
-    pub(super) fn render_search_scope(&self, compact: bool, cx: &mut Context<Self>) -> gpui::Div {
+    /// A pointer click keeps the edit and IME composition. Tab can still focus
+    /// any control independently for keyboard activation.
+    pub(super) fn search_button(
+        &self,
+        button: gpui::Stateful<gpui::Div>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let query = self.search_input.read(cx).focus_handle();
+        button
+            .tab_index(0)
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
+                window.prevent_default();
+                query.focus(window);
+            })
+    }
+
+    pub(super) fn render_search_scope(&self, compact: bool, cx: &Context<Self>) -> gpui::Div {
         let selected = match self.search_scope {
             Scope::Command(id) => Some(id),
             _ => None,
         };
         let retained = self.search_scope.includes_history();
         let choice = |id, icon, label, hint, active| {
-            if compact {
+            let button = if compact {
                 ui::icon_button((id, self.index), icon, hint)
                     .size(px(24.))
                     .when(active, |d| {
@@ -171,8 +187,8 @@ impl TerminalView {
                     .h(px(24.))
                     .px(px(6.))
                     .text_size(px(11.))
-                    .tab_index(0)
-            }
+            };
+            self.search_button(button, cx)
         };
         div()
             .flex()

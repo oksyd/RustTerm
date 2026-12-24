@@ -63,7 +63,10 @@ fn recently_closed_preserves_ssh_numbers_and_aliases_only_for_display(
         for id in [second, third, fourth] {
             ws.remove_hosted_panes(&[id], window, cx);
         }
-        let titles = ws.recent_tabs().map(|(_, title)| title).collect::<Vec<_>>();
+        let titles = ws
+            .recent_tabs(false)
+            .map(|(_, title, _)| title)
+            .collect::<Vec<_>>();
         assert_eq!(titles, ["Logs · SSH", "build:3 · SSH", "build:2 · SSH"]);
         let (closed, title) = ws.last_closed_tab().unwrap();
         assert_eq!(title, "Logs");
@@ -71,6 +74,44 @@ fn recently_closed_preserves_ssh_numbers_and_aliases_only_for_display(
         let restored = ws.primary.selected().unwrap();
         assert_eq!(restored.title, "build");
         assert_eq!(ws.workspace_tab_title(restored), "build:4");
+    });
+}
+
+#[gpui::test]
+fn recently_closed_search_reopens_the_matching_host_among_equal_names(
+    app: &mut gpui::TestAppContext,
+) {
+    use crate::app::workspace::palette::PaletteScope;
+    use rustterm::config::SshConfig;
+    let profiles = ["east.example", "west.example"].map(|host| {
+        Profile::ssh(
+            "Build",
+            SshConfig {
+                host: host.into(),
+                ..Default::default()
+            },
+        )
+    });
+    let (config, state) = startup_layout(&profiles, 1);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.cancel_workspace_recovery(window, cx);
+        let panes: Vec<_> = ws.primary.tabs.iter().map(|tab| tab.focused).collect();
+        ws.remove_hosted_panes(&panes, window, cx);
+        ws.toggle_palette(PaletteScope::Commands, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("east.example");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(ws.primary.tabs.len(), 1);
+        assert_eq!(
+            ws.pane_profiles.get(&ws.primary.focused()).unwrap().id,
+            profiles[0].id
+        );
+        assert_eq!(ws.recent_tabs(false).len(), 1);
     });
 }
 
@@ -89,6 +130,7 @@ fn reopening_a_closed_split_creates_fresh_sessions_in_the_original_layout(
     let saved = SavedTab {
         title: "Pair".into(),
         pinned: true,
+        zoomed: false,
         focused: 1,
         layout: SavedLayout::Split {
             vertical: true,
@@ -428,16 +470,181 @@ fn reopening_an_older_tab_first_preserves_order_across_separate_closes(
     });
 }
 
-#[gpui::test]
-fn blocked_reopen_preserves_history_and_the_existing_login_focus(app: &mut gpui::TestAppContext) {
-    let desktop = Profile::rdp(
+fn desktop() -> Profile {
+    Profile::rdp(
         "Desktop",
         rustterm::config::RdpConfig {
             host: "desktop.invalid".into(),
             username: "user".into(),
             ..Default::default()
         },
+    )
+}
+
+#[gpui::test]
+fn disconnected_desktop_tooltip_offers_reconnect_instead_of_switching(
+    app: &mut gpui::TestAppContext,
+) {
+    let (mut config, state) = startup_layout(&[desktop()], 0);
+    config
+        .profiles
+        .retain(|p| matches!(p.connection, Connection::Rdp(_)));
+    config.settings.sidebar_visible = true;
+    config.settings.sidebar_connection_details = true;
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    cx.simulate_resize(gpui::size(gpui::px(1450.), gpui::px(800.)));
+    let hint = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let observed = hint.clone();
+    let _observer = cx.update(|_, cx| {
+        cx.observe_new::<ui::Tooltip>(move |tip, _, _| observed.borrow_mut().clone_from(&tip.0))
+    });
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.cancel_workspace_recovery(window, cx);
+    });
+    cx.run_until_parked();
+    let row = cx.debug_bounds("profile-address-0").unwrap();
+    cx.simulate_mouse_move(row.center(), None, Default::default());
+    cx.run_until_parked();
+    cx.background_executor.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        hint.borrow().lines().last(),
+        Some(tr(
+            i18n_key::WORKSPACE_DOUBLE_CLICK_OR_PRESS_ENTER_TO_RECONNECT
+        ))
     );
+    assert!(cx.debug_bounds("open-sessions-0").is_some());
+}
+
+#[gpui::test]
+fn reopening_a_mixed_split_only_queues_missing_panes(app: &mut gpui::TestAppContext) {
+    let desktop = desktop();
+    let terminal = Profile::ssh("Shell", Default::default());
+    let (mut config, mut state) =
+        startup_layout(&[desktop.clone(), terminal.clone(), desktop.clone()], 0);
+    config.profiles.pop();
+    let existing = state.snapshot.windows[0].tabs.pop().unwrap();
+    split_first_pair(&mut state);
+    state.snapshot.windows[0].tabs.push(existing);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        let existing = ws.primary.tabs[1].focused;
+        let ids = ws.primary.tabs[0].layout.leaves();
+        ws.remove_hosted_panes(&ids, window, cx);
+        ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
+        assert!(ws.last_closed_tab().is_none());
+        assert_eq!(ws.panes.len(), 2);
+        assert!(ws.panes[&existing].is_connecting(cx));
+        assert_eq!(ws.pane_profiles.get(&existing).unwrap().id, desktop.id);
+        let reopened = ws.primary.selected().unwrap();
+        assert_eq!(reopened.title, terminal.name);
+        assert_eq!(
+            ws.pane_profiles.get(&reopened.focused).unwrap().id,
+            terminal.id
+        );
+        assert!(ws.panes[&reopened.focused].is_connecting(cx));
+    });
+}
+
+#[gpui::test]
+fn reopening_a_mixed_split_reuses_sign_in_in_another_window(app: &mut gpui::TestAppContext) {
+    let desktop = desktop();
+    let (config, mut state) = startup_layout(
+        &[
+            desktop.clone(),
+            Profile::local("Shell", Default::default()),
+            Profile::local("Other window", Default::default()),
+        ],
+        0,
+    );
+    let tabs = state.snapshot.windows[0].tabs.split_off(2);
+    split_first_pair(&mut state);
+    state.snapshot.windows.push(rustterm::config::SavedWindow {
+        tabs,
+        ..Default::default()
+    });
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    let handle = owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let ids = ws.primary.tabs[0].layout.leaves();
+        ws.remove_hosted_panes(&ids, window, cx);
+        ws.detached.values().next().unwrap().state.handle
+    });
+    let mut other = gpui::VisualTestContext::from_window(handle, cx);
+    owner.update_in(&mut other, |ws, window, cx| {
+        ws.open_or_focus_profile(desktop, window, cx);
+        assert!(ws.modal_in(window).is_some());
+    });
+    owner.update_in(cx, |ws, window, cx| {
+        ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
+        assert_eq!(ws.panes.len(), 2);
+        assert_eq!(ws.primary.selected().unwrap().title, "Shell");
+        assert!(ws.modal_in(window).is_none());
+        assert!(ws.last_closed_tab().is_none());
+    });
+    owner.update_in(&mut other, |ws, window, _| {
+        assert!(ws.modal_in(window).is_some());
+    });
+}
+
+#[gpui::test]
+fn reopening_a_disconnected_desktop_retries_the_existing_pane(app: &mut gpui::TestAppContext) {
+    let desktop = desktop();
+    let (mut config, state) = startup_layout(&[desktop.clone(), desktop], 0);
+    config.profiles.pop();
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let existing = ws.primary.tabs[1].focused;
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
+        assert_eq!(ws.panes.len(), 1);
+        assert_eq!(ws.primary.focused(), existing);
+        assert!(ws.modal_in(window).is_some());
+        assert!(ws.last_closed_tab().is_none());
+    });
+}
+
+#[gpui::test]
+fn reopening_a_split_with_duplicate_desktops_queues_one_login(app: &mut gpui::TestAppContext) {
+    let desktop = desktop();
+    let (mut config, mut state) = startup_layout(&[desktop.clone(), desktop], 0);
+    config.profiles.pop();
+    split_first_pair(&mut state);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let ids = ws.primary.tabs[0].layout.leaves();
+        ws.remove_hosted_panes(&ids, window, cx);
+        ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
+        assert_eq!(ws.panes.len(), 1);
+        assert!(ws.panes[&ws.primary.focused()].is_connecting(cx));
+    });
+}
+
+#[gpui::test]
+fn reopening_a_redis_tab_after_switching_databases_reuses_the_existing_session(
+    app: &mut gpui::TestAppContext,
+) {
+    let redis = Profile::redis("Cache", Default::default());
+    let (mut config, mut state) = startup_layout(&[redis.clone(), redis], 0);
+    config.profiles.pop();
+    state.snapshot.panes[0].database = Some(8);
+    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    owner.update_in(cx, |ws, window, cx| {
+        let existing = ws.primary.tabs[1].focused;
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
+        assert_eq!(ws.panes.len(), 1);
+        assert_eq!(ws.primary.focused(), existing);
+        assert!(ws.last_closed_tab().is_none());
+    });
+}
+
+#[gpui::test]
+fn blocked_reopen_preserves_history_and_the_existing_login_focus(app: &mut gpui::TestAppContext) {
+    let desktop = desktop();
     let (config, mut state) = startup_layout(
         &[
             desktop.clone(),

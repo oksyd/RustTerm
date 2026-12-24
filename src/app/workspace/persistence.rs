@@ -39,22 +39,14 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         this.clear_save_failure();
-                        this.persisted_credentials = saved
-                            .profiles
-                            .iter()
-                            .flat_map(Profile::credential_references)
-                            .collect();
+                        this.persisted_credentials = saved.credential_references().collect();
                         this.cleanup_credentials(cx);
                         this.note_git_config_saved();
                     }
                     Err(error) => {
                         if error.was_committed() {
-                            this.persisted_credentials.extend(
-                                saved
-                                    .profiles
-                                    .iter()
-                                    .flat_map(Profile::credential_references),
-                            );
+                            this.persisted_credentials
+                                .extend(saved.credential_references());
                         }
                         this.save_failed = true;
                         let message = rustterm::msg!(
@@ -81,11 +73,7 @@ impl Workspace {
             .iter()
             .copied()
             .filter(|reference| {
-                cleanup_allowed(
-                    *reference,
-                    &self.persisted_credentials,
-                    &self.config.profiles,
-                )
+                cleanup_allowed(*reference, &self.persisted_credentials, &self.config)
             })
             .take(4usize.saturating_sub(self.pending_credentials))
             .collect();
@@ -117,13 +105,9 @@ impl Workspace {
 fn cleanup_allowed(
     reference: CredentialRef,
     committed: &HashSet<CredentialRef>,
-    current: &[Profile],
+    current: &rustterm::config::AppConfig,
 ) -> bool {
-    !committed.contains(&reference)
-        && !current
-            .iter()
-            .flat_map(Profile::credential_references)
-            .any(|saved| saved == reference)
+    !committed.contains(&reference) && !current.uses_credential(reference)
 }
 pub(super) fn profile_reference(profile: &Profile) -> Option<CredentialRef> {
     profile.connection.credential_ref()
@@ -137,8 +121,9 @@ mod tests {
     fn credentials_survive_unsaved_removal_and_shared_references() {
         let reference = CredentialRef::new();
         let committed = HashSet::from([reference]);
+        let mut config = rustterm::config::AppConfig::default();
         // In-memory deletion is insufficient: the on-disk config can still need this secret.
-        assert!(!cleanup_allowed(reference, &committed, &[]));
+        assert!(!cleanup_allowed(reference, &committed, &config));
         let shared = Profile::ssh(
             "other profile",
             rustterm::config::SshConfig {
@@ -150,7 +135,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(!cleanup_allowed(reference, &HashSet::new(), &[shared]));
-        assert!(cleanup_allowed(reference, &HashSet::new(), &[]));
+        config.profiles.push(shared);
+        assert!(!cleanup_allowed(reference, &HashSet::new(), &config));
+        config.profiles.clear();
+        assert!(cleanup_allowed(reference, &HashSet::new(), &config));
     }
 }

@@ -244,6 +244,7 @@ impl TerminalView {
                 cx,
             );
             input.set_value(&text, cx);
+            input.select_prefix(0, cx);
             input
         });
         let subscription = cx.subscribe(&input, |this, input, event, cx| {

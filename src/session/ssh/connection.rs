@@ -30,14 +30,12 @@ use std::{
 };
 use std::{
     path::PathBuf,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -97,10 +95,23 @@ pub(in crate::session) enum Ui {
 struct Verification {
     ui: Ui,
     stop: CancellationToken,
-    waiting: AtomicBool,
+    review_time: tokio::sync::Mutex<Duration>,
     failure: Mutex<Option<(FailureKind, String)>>,
 }
 impl Verification {
+    async fn handshake_timeout(&self, timeout: Duration) {
+        let original = Instant::now() + timeout;
+        let mut deadline = original;
+        loop {
+            tokio::time::sleep_until(deadline).await;
+            // If a review is open, wait for its full duration to be recorded.
+            deadline = original + *self.review_time.lock().await;
+            if Instant::now() >= deadline {
+                return;
+            }
+        }
+    }
+
     fn fail(&self, kind: FailureKind, message: impl Into<String>) {
         let message = message.into();
         if let Ui::Terminal(shared) = &self.ui {
@@ -208,7 +219,9 @@ impl HostVerifier {
     ) -> bool {
         let state = &self.verification;
         let (reply, answer) = oneshot::channel();
-        state.waiting.store(true, Ordering::Release);
+        // Only the handshake timer shares this lock. Cancellation stays independent.
+        let mut review_time = state.review_time.lock().await;
+        let started = Instant::now();
         let delivered = match &state.ui {
             Ui::Terminal(shared) => {
                 let review_id = uuid::Uuid::new_v4();
@@ -243,7 +256,8 @@ impl HostVerifier {
                 _ = state.stop.cancelled() => false,
                 accepted = answer => accepted.unwrap_or(false),
             };
-        state.waiting.store(false, Ordering::Release);
+        *review_time += started.elapsed();
+        drop(review_time);
         if let Ui::Terminal(shared) = &state.ui {
             shared
                 .trust
@@ -578,7 +592,7 @@ async fn connect_one(
     let verification = Arc::new(Verification {
         ui,
         stop: stop.clone(),
-        waiting: AtomicBool::new(false),
+        review_time: Default::default(),
         failure: Mutex::new(None),
     });
     let verifier = HostVerifier {
@@ -593,23 +607,11 @@ async fn connect_one(
     };
     let connection =
         client::connect_stream(config, CancelStream::new(stream, stop.clone()), verifier);
-    tokio::pin!(connection);
-    let mut remaining = timeout;
-    let mut previous = tokio::time::Instant::now();
-    let mut timer = tokio::time::interval(Duration::from_millis(100));
-    let mut handle = loop {
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => return Err((FailureKind::Network, crate::i18n::tr(i18n_key::CONNECTIONS_CONNECTION_CANCELLED).into())),
-            result = &mut connection => break result.map_err(|error| verification.failure.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or((FailureKind::Protocol, error.to_string())))?,
-            _ = timer.tick() => {
-                let now = tokio::time::Instant::now(); let elapsed = now - previous; previous = now;
-                if !verification.waiting.load(Ordering::Acquire) {
-                    remaining = remaining.saturating_sub(elapsed);
-                    if remaining.is_zero() { return Err((FailureKind::Timeout, crate::i18n::tr(i18n_key::CONNECTIONS_SSH_HANDSHAKE_TIMED_OUT).into())); }
-                }
-            }
-        }
+    let mut handle = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Err((FailureKind::Network, crate::i18n::tr(i18n_key::CONNECTIONS_CONNECTION_CANCELLED).into())),
+        result = connection => result.map_err(|error| verification.failure.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or((FailureKind::Protocol, error.to_string())))?,
+        _ = verification.handshake_timeout(timeout) => return Err((FailureKind::Timeout, crate::i18n::tr(i18n_key::CONNECTIONS_SSH_HANDSHAKE_TIMED_OUT).into())),
     };
     if !is_jump {
         Step::Ssh.passed();
@@ -1328,10 +1330,38 @@ mod tests {
             verification: Arc::new(Verification {
                 ui: Ui::Terminal(shared.clone()),
                 stop: shared.io_stop.child_token(),
-                waiting: AtomicBool::new(false),
+                review_time: Default::default(),
                 failure: Mutex::new(None),
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn ssh_handshake_ignores_the_whole_host_key_review_even_if_the_timer_was_not_polled() {
+        use futures_util::FutureExt as _;
+
+        let shared = Shared::new(&Terminal::new(10, 2, 0));
+        let verifier = terminal_verifier(&shared);
+        let budget = Duration::from_millis(200);
+        let deadline = verifier.verification.handshake_timeout(budget);
+        tokio::pin!(deadline);
+        assert!(deadline.as_mut().now_or_never().is_none());
+        let prompt = verifier.confirm("ssh-ed25519", "test".into(), Vec::new());
+        tokio::pin!(prompt);
+        assert!(prompt.as_mut().now_or_never().is_none());
+        let (_, reply) = shared.trust.lock().unwrap().take().unwrap();
+
+        // Simulate the verifier finishing the review before the network task runs again.
+        tokio::time::sleep(budget + Duration::from_millis(25)).await;
+        reply.send(true).unwrap();
+        assert!(prompt.await);
+        assert!(
+            deadline.as_mut().now_or_never().is_none(),
+            "the host key review consumed the SSH handshake timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(2), deadline)
+            .await
+            .expect("the handshake still has a deadline after approval");
     }
 
     #[tokio::test]
@@ -1391,7 +1421,7 @@ mod tests {
             verifier.verification = Arc::new(Verification {
                 ui,
                 stop: stop.clone(),
-                waiting: AtomicBool::new(false),
+                review_time: Default::default(),
                 failure: Mutex::new(None),
             });
 

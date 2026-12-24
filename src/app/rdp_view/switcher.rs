@@ -2,6 +2,8 @@ use super::*;
 use crate::app::pane::RetryProgress;
 use gpui::{Div, EntityId, MouseButton, SharedString, Stateful, div, px, rgb};
 
+pub(super) const ROW_HEIGHT: f32 = 40.;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) struct DesktopStatus {
     other_window: bool,
@@ -79,10 +81,10 @@ impl RdpView {
             (State::WaitingCertificate | State::WaitingHostKey, _) => {
                 Some((i18n_key::RDP_SWITCH_CONFIRM, self.status_color()))
             }
-            (_, Some(RetryProgress::Connecting { .. })) => {
+            (_, Some(phase)) if phase.in_flight() => {
                 Some((i18n_key::RDP_SWITCH_RECONNECTING, ui::colors().warning))
             }
-            (_, Some(RetryProgress::Waiting { .. })) => {
+            (_, Some(RetryProgress::Waiting { .. } | RetryProgress::Queued)) => {
                 Some((i18n_key::RDP_SWITCH_WAITING, ui::colors().warning))
             }
             (State::Failed | State::Disconnected, Some(RetryProgress::Stopped)) => {
@@ -145,17 +147,14 @@ impl RdpView {
             .get(self.menu_index)
             .map(|session| session.pane);
         self.desktop_sessions = sessions;
-        if self.menu_page == menu::Page::Sessions
-            && let Some(menu) = &mut self.menu
-        {
-            menu.cancel_menu_activation();
+        if self.menu_page == menu::Page::Sessions && self.menu.is_some() {
             if self.can_switch_desktop() {
-                self.menu_index = self
+                let index = self
                     .desktop_sessions
                     .iter()
                     .position(|session| Some(session.pane) == selected)
                     .unwrap_or_else(|| self.current_session_row());
-                self.menu_scroll.scroll_to_item(self.menu_index);
+                self.select_menu_item(menu::Page::Sessions, index);
             } else {
                 self.close_menu(window, cx);
             }
@@ -177,8 +176,15 @@ impl RdpView {
         self.desktop_sessions.len() > 1
     }
 
-    pub(super) fn session_rows(&self) -> usize {
-        self.desktop_sessions.len()
+    pub(super) fn next_session_row(&self, event: &gpui::KeyDownEvent) -> Option<usize> {
+        let count = self.desktop_sessions.len();
+        let key = event.keystroke.key.as_str();
+        // Arrows and Tab cycle like other menus. Page keys stop at the ends.
+        if matches!(key, "up" | "down" | "tab") {
+            return ui::popup::next_index(event, self.menu_index, &vec![true; count]);
+        }
+        let page = (f32::from(self.menu_scroll.bounds().size.height) / ROW_HEIGHT) as usize;
+        ui::list_destination(key, Some(self.menu_index), count, page)
     }
 
     pub(super) fn current_session_row(&self) -> usize {
@@ -200,12 +206,9 @@ impl RdpView {
     }
 
     fn activate_desktop(&mut self, to: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.is_none()
+        if !self.menu_accepts_activation(window)
             || self.menu_page != menu::Page::Sessions
             || !self.fullscreen
-            || !self.surface_visible()
-            || !window.is_window_active()
-            || self.window_state.prompts.is_busy()
             || !self.desktop_instances().any(|id| id == to)
         {
             return;
@@ -236,9 +239,9 @@ impl RdpView {
                     let instance = session.instance;
                     let current = session.pane == self.index;
                     div()
-                        .id(("rdp-session", session.pane))
+                        .id(("rdp-session", instance))
                         .tooltip(ui::hint(format!("{}\n{}", session.title, session.target)))
-                        .h(px(40.))
+                        .h(px(ROW_HEIGHT))
                         .px(px(10.))
                         .flex_shrink_0()
                         .flex()

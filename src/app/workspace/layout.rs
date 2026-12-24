@@ -23,29 +23,6 @@ enum SessionVisit {
     SignIn,
 }
 
-// GPUI resolves scroll_to_item against the previous viewport. A newly shown
-// or resized list may need one more reveal after its actual bounds are known.
-pub(super) fn reveal_on_resize(
-    list: gpui::Div,
-    scroll: &gpui::ScrollHandle,
-    index: usize,
-    cx: &Context<Workspace>,
-) -> gpui::Div {
-    let scroll = scroll.clone();
-    let previous = scroll.bounds();
-    let view = cx.entity_id();
-    list.on_children_prepainted(move |_, _, cx| {
-        let bounds = scroll.bounds();
-        if bounds != previous
-            && let Some(item) = scroll.bounds_for_item(index)
-            && !(item + scroll.offset()).is_contained_within(&bounds)
-        {
-            scroll.scroll_to_item(index);
-            cx.defer(move |cx| cx.notify(view));
-        }
-    })
-}
-
 impl Workspace {
     pub(super) fn rdp_captures_keyboard(&self, window: &Window, cx: &App) -> bool {
         matches!(
@@ -406,6 +383,7 @@ impl Workspace {
             && tab.layout.is_split()
         {
             tab.zoomed = !tab.zoomed;
+            self.mark_workspace_dirty(cx);
         }
         self.sync_visibility(cx);
         self.restore_focus(window, cx);
@@ -689,7 +667,7 @@ impl Workspace {
         });
         let strip = strip
             .when_some(target, |strip, (_, position)| {
-                reveal_on_resize(strip, &scroll, position, cx)
+                ui::reveal_on_resize(strip, &scroll, position, cx)
             })
             .id("compact-pane-switcher")
             .debug_selector(|| "compact-pane-switcher".into())

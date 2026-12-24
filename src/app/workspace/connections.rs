@@ -776,12 +776,18 @@ impl Workspace {
         };
         let saved = |id| self.config.profiles.iter().find(|item| item.id == id);
         if let Some(target) = saved_target
-            && let Some(change) = TargetChange::check(target, saved(profile.id))
+            && let Some(change) =
+                TargetChange::check(target, profile.vpn_profile, saved(profile.id))
         {
             return Some(change.message());
         }
         if let Some(tunnel) = tunnel
-            && TargetChange::check(&tunnel.profile.connection, saved(tunnel.profile.id)).is_some()
+            && TargetChange::check(
+                &tunnel.profile.connection,
+                tunnel.profile.vpn_profile,
+                saved(tunnel.profile.id),
+            )
+            .is_some()
         {
             return Some(TargetChange::Edited.message());
         }
@@ -881,7 +887,7 @@ impl Workspace {
                     .profiles
                     .iter()
                     .find(|profile| profile.id == id)
-                    .map(|profile| (id, profile.connection.clone()))
+                    .cloned()
             });
             let reference = CredentialRef::new();
             self.pending_credential_writes.insert(profile.id, reference);
@@ -1013,7 +1019,7 @@ fn complete_credential_write(
     profiles: &mut [Profile],
     original: &Profile,
     reference: CredentialRef,
-    route: Option<&(Uuid, Connection)>,
+    route: Option<&Profile>,
     result: Result<(), CredentialError>,
 ) -> Result<bool, CredentialError> {
     // Submission order owns the result, regardless of the vault's completion order.
@@ -1022,12 +1028,14 @@ fn complete_credential_write(
     }
     pending.remove(&original.id);
     result?;
-    if !route_matches(route, profiles) {
+    if original.connection.ssh_profile() != route.map(|hop| hop.id)
+        || !route_matches(route, profiles)
+    {
         return Ok(false);
     }
     Ok(profiles
         .iter_mut()
-        .find(|profile| profile.id == original.id)
+        .find(|profile| profile.id == original.id && profile.vpn_profile == original.vpn_profile)
         .is_some_and(|profile| attach_credential(profile, &original.connection, reference)))
 }
 
@@ -1152,11 +1160,12 @@ pub(super) fn credential_optional(profile: &Profile) -> bool {
         )
 }
 
-fn route_matches(route: Option<&(Uuid, Connection)>, profiles: &[Profile]) -> bool {
-    let Some((id, Connection::Ssh(original))) = route else {
-        return route.is_none();
+fn route_matches(route: Option<&Profile>, profiles: &[Profile]) -> bool {
+    let Some(route) = route else {
+        return true;
     };
-    super::targets::gateway_matches(profiles, *id, original)
+    matches!(&route.connection, Connection::Ssh(ssh)
+        if super::targets::gateway_matches(profiles, route.id, ssh, route.vpn_profile))
 }
 
 impl Workspace {
@@ -1992,6 +2001,36 @@ mod tests {
     }
 
     #[test]
+    fn credential_completion_cannot_write_through_a_rebound_vpn() {
+        let mut hop = Profile::ssh("Gateway", SshConfig::default());
+        hop.vpn_profile = Some(Uuid::new_v4());
+        let target = Profile::mysql(
+            "Target",
+            SqlConfig {
+                ssh_profile: Some(hop.id),
+                ..SqlConfig::mysql()
+            },
+        );
+        let mut profiles = [hop.clone(), target.clone()];
+        profiles[0].vpn_profile = Some(Uuid::new_v4());
+        for (profile, route) in [(&hop, None), (&target, Some(&hop))] {
+            let reference = CredentialRef::new();
+            let mut pending = HashMap::from([(profile.id, reference)]);
+            assert!(
+                !complete_credential_write(
+                    &mut pending,
+                    &mut profiles,
+                    profile,
+                    reference,
+                    route,
+                    Ok(())
+                )
+                .unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn latest_credential_write_still_requires_the_original_identity_and_route() {
         let original = Profile::ssh("SSH", SshConfig::default());
         let mut changed = original.clone();
@@ -2022,7 +2061,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        let route = (original.id, original.connection.clone());
         let mut pending = HashMap::from([(redis.id, reference)]);
         let mut profiles = vec![redis.clone(), changed];
         assert!(
@@ -2031,7 +2069,7 @@ mod tests {
                 &mut profiles,
                 &redis,
                 reference,
-                Some(&route),
+                Some(&original),
                 Ok(()),
             )
             .unwrap()
@@ -2198,7 +2236,7 @@ mod tests {
     #[test]
     fn saving_credentials_requires_the_original_gateway_identity() {
         let mut gateway = Profile::ssh("Gateway", SshConfig::default());
-        let original = (gateway.id, gateway.connection.clone());
+        let original = gateway.clone();
         assert!(route_matches(Some(&original), &[gateway.clone()]));
         let Connection::Ssh(ssh) = &mut gateway.connection else {
             unreachable!()

@@ -1581,12 +1581,17 @@ mod tests {
         let [
             Action::Event(ChannelEvent::DisplayReady),
             Action::Send(layout),
+            Action::Event(ChannelEvent::ViewportSubmitted(target)),
         ] = update.as_slice()
         else {
             panic!("expected the latest viewport on the newly capable channel");
         };
         assert_eq!(&layout[30..34], &1920u32.to_le_bytes());
         assert_eq!(&layout[50..54], &150u32.to_le_bytes());
+        assert_eq!(
+            (target.width, target.height, target.scale),
+            (1920, 1080, 150)
+        );
         display.receive(&low).unwrap();
         assert_eq!(
             display
@@ -1599,7 +1604,10 @@ mod tests {
                 .layout(LayoutRequest::viewport(1024, 768, 100))
                 .unwrap()
                 .as_slice(),
-            [Action::Send(_)]
+            [
+                Action::Send(_),
+                Action::Event(ChannelEvent::ViewportSubmitted(_))
+            ]
         ));
         assert!(matches!(
             display.receive(&caps(7)).unwrap().as_slice(),

@@ -216,10 +216,6 @@ impl Workspace {
             if host.dock.tool() != Some(SessionTool::Ports) {
                 continue;
             }
-            let Some(first) = sources.first() else {
-                host.dock.ports = None;
-                continue;
-            };
             // SSH can finish connecting after the panel has already shown a fallback.
             let preferred = self
                 .pane_profiles
@@ -231,7 +227,10 @@ impl Workspace {
                 panel.update(cx, |panel, cx| {
                     panel.update_connections(&sources, preferred, entering, cx)
                 });
-            } else {
+                if sources.is_empty() && !panel.read(cx).has_editor() {
+                    host.dock.ports = None;
+                }
+            } else if let Some(first) = sources.first() {
                 let controller = preferred.unwrap_or(&first.controller);
                 host.dock.ports = Some(cx.new(|cx| {
                     TunnelPanel::new(sources.clone(), controller.clone(), host.state.clone(), cx)
@@ -352,8 +351,15 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[gpui::test]
-    fn ports_removing_a_saved_rule_requires_confirmation(app: &mut gpui::TestAppContext) {
+    fn open_saved_rule(
+        app: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        tokio::runtime::Runtime,
+        Entity<Workspace>,
+        rustterm::session::ForwardController,
+        &mut gpui::VisualTestContext,
+    ) {
         use rustterm::config::Profile;
         let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
         let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
@@ -380,6 +386,126 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         let controller = registry.get(id).unwrap();
+        (dir, _server, ws, controller, cx)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_keep_the_draft_when_the_ssh_source_is_removed(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, ws, controller, cx) = open_saved_rule(app);
+        let rules = controller.settings();
+        click(cx, "port-edit");
+        cx.simulate_input("Proxy");
+        ws.update_in(cx, |ws, window, cx| {
+            let id = ws
+                .active_ports(window)
+                .unwrap()
+                .read(cx)
+                .selected_source()
+                .unwrap()
+                .id;
+            ws.ports.registry.remove(id);
+            ws.sync_port_panel(None, cx);
+            assert!(ws.active_ports(window).is_some(), "retain the unsaved form");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("Proxy")
+            );
+        });
+        click(cx, "port-editor-save");
+        assert_eq!(controller.settings(), rules);
+        let cancel = cx.debug_bounds("port-editor-cancel").unwrap();
+        let list = cx.debug_bounds("port-editor-panel").unwrap();
+        assert!(
+            cancel.is_contained_within(&list),
+            "{cancel:?} outside {list:?}"
+        );
+        click(cx, "port-editor-cancel");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(rustterm::i18n::tr(
+            rustterm::i18n::messages::WORKSPACE_DISCARD_CHANGES,
+        ));
+        cx.run_until_parked();
+        ws.update_in(cx, |ws, window, cx| {
+            ws.sync_port_panel(None, cx);
+            assert!(ws.active_ports(window).is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_saving_preserves_other_rules_from_another_window(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, _ws, controller, cx) = open_saved_rule(app);
+        click(cx, "port-edit");
+        cx.simulate_input("Proxy");
+        let mut latest = controller.settings();
+        let mut other = saved_rules().pop().unwrap();
+        other.bind_port = 8081;
+        latest.rules.push(other);
+        controller.configure(latest.clone()).unwrap();
+        click(cx, "port-editor-save");
+        latest.rules[0].name = "Proxy".into();
+        assert_eq!(controller.settings(), latest);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_saving_does_not_recreate_a_rule_removed_elsewhere(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, _ws, controller, cx) = open_saved_rule(app);
+        click(cx, "port-edit");
+        cx.simulate_input("Proxy");
+        controller.configure(ForwardSettings::default()).unwrap();
+        click(cx, "port-editor-save");
+        assert!(controller.settings().rules.is_empty());
+        assert!(cx.debug_bounds("port-error").is_some());
+        let cancel = cx.debug_bounds("port-editor-cancel").unwrap();
+        let list = cx.debug_bounds("port-editor-panel").unwrap();
+        assert!(
+            cancel.is_contained_within(&list),
+            "{cancel:?} outside {list:?}"
+        );
+        click(cx, "port-editor-cancel");
+        assert!(
+            cx.cx.pending_prompt().is_some(),
+            "keep the draft after conflict"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_saving_does_not_overwrite_a_retargeted_rule(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, _ws, controller, cx) = open_saved_rule(app);
+        click(cx, "port-edit");
+        cx.simulate_input("Proxy");
+        let mut latest = controller.settings();
+        latest.rules[0].destination_port = 8888;
+        controller.configure(latest.clone()).unwrap();
+        click(cx, "port-editor-save");
+        assert_eq!(controller.settings(), latest);
+        assert!(cx.debug_bounds("port-error").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_toggling_does_not_restore_a_removed_rule(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, _ws, controller, cx) = open_saved_rule(app);
+        controller.configure(ForwardSettings::default()).unwrap();
+        click(cx, "port-toggle");
+        assert!(controller.settings().rules.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_removing_a_saved_rule_requires_confirmation(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, ws, controller, cx) = open_saved_rule(app);
+        let rules = controller.settings().rules;
         click(cx, "port-remove");
         assert_eq!(controller.settings().rules, rules);
         assert!(cx.debug_bounds("port-remove-confirm").is_some());

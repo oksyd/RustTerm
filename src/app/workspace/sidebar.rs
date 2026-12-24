@@ -1,9 +1,12 @@
-use super::menus::Menu;
+use super::menus::{Menu, MenuAction};
+use super::panes::ProfileOpen;
 use super::{
     Workspace,
-    connection_kind::{ConnectionKind, address_label, describe, matches_connection, target},
+    connection_kind::{
+        ConnectionKind, ConnectionRank, address_label, describe_profile, matches_connection, target,
+    },
 };
-use crate::app::forms::ProfileKind;
+use crate::app::route_labels::RouteLabels;
 use crate::app::ui;
 use crate::app::ui::{Icon, icon, icon_button};
 use crate::app::workspace::targets::PaneProfiles;
@@ -37,6 +40,22 @@ pub(super) struct LibraryPosition {
     top: Option<LibraryItem>,
     index: usize,
     offset: gpui::Pixels,
+}
+
+impl LibraryPosition {
+    fn capture(
+        rows: &[LibraryRow],
+        selection: Option<LibraryItem>,
+        scroll: &gpui::ScrollHandle,
+    ) -> Self {
+        let (index, offset) = scroll.logical_scroll_top();
+        Self {
+            selection,
+            top: rows.get(index).map(|row| row.item),
+            index,
+            offset,
+        }
+    }
 }
 
 // None is the ungrouped section. A new query opens its results without
@@ -83,13 +102,13 @@ impl gpui::Render for LibraryDrag {
     }
 }
 
-fn profile_matches(profile: &Profile, group: &str, query: &str) -> bool {
+fn profile_matches(profile: &Profile, group: &str, query: &str, routes: &RouteLabels<'_>) -> bool {
     query.is_empty()
         || matches_connection(
             query,
             profile,
             &profile.name,
-            &format!("{} · {group}", describe(&profile.connection)),
+            &format!("{} · {group}", describe_profile(profile, routes)),
         )
 }
 
@@ -103,6 +122,16 @@ struct LibrarySection<'a> {
     count: usize,
     matched: bool,
     collapsed: bool,
+}
+
+// Each section contributes one heading before its visible connections.
+fn profile_rows<'a>(sections: &[LibrarySection<'a>]) -> impl Iterator<Item = (usize, &'a Profile)> {
+    let mut row = 0;
+    sections.iter().flat_map(move |section| {
+        let start = row + 1;
+        row = start + section.profiles.len();
+        (start..row).zip(section.profiles.iter().map(|(_, profile)| *profile))
+    })
 }
 
 fn open_panes_by_profile<'a, T>(
@@ -119,6 +148,41 @@ fn open_panes_by_profile<'a, T>(
     open
 }
 
+fn profile_hint(action: ProfileOpen, open_count: usize) -> String {
+    match action {
+        ProfileOpen::New => {
+            tr(i18n_key::WORKSPACE_DOUBLE_CLICK_OR_PRESS_ENTER_TO_OPEN_CONNECTION).to_owned()
+        }
+        ProfileOpen::Authenticate(_) => {
+            tr(i18n_key::WORKSPACE_DOUBLE_CLICK_OR_PRESS_ENTER_TO_RESUME_LOGIN).to_owned()
+        }
+        ProfileOpen::Reconnect(_) => {
+            tr(i18n_key::WORKSPACE_DOUBLE_CLICK_OR_PRESS_ENTER_TO_RECONNECT).to_owned()
+        }
+        ProfileOpen::Focus(_) => rustterm::trf!(
+            i18n_key::WORKSPACE_OPEN_PANE_COUNT_FOCUS_HELP,
+            count = open_count
+        ),
+        ProfileOpen::AnotherSsh(1) => {
+            tr(i18n_key::WORKSPACE_CONNECTION_OPEN_DOUBLE_CLICK_OR_PRESS_ENTER_TO_OPEN_ANOTHER)
+                .to_owned()
+        }
+        ProfileOpen::AnotherSsh(count) => {
+            rustterm::trf!(i18n_key::WORKSPACE_OPEN_PANE_COUNT_HELP, count = count)
+        }
+    }
+}
+
+// Keep names distinguishable even when filtering hides the other matching rows.
+fn repeated_names(profiles: &[Profile]) -> HashSet<(Option<Uuid>, &str)> {
+    let mut seen = HashSet::new();
+    profiles
+        .iter()
+        .map(|p| (p.group, p.name.as_str()))
+        .filter(|key| !seen.insert(*key))
+        .collect()
+}
+
 // Rendering and keyboard navigation share the same visible tree and row order.
 fn library_sections<'a>(
     config: &'a AppConfig,
@@ -126,6 +190,7 @@ fn library_sections<'a>(
     query: &str,
     kind: Option<ConnectionKind>,
 ) -> Vec<LibrarySection<'a>> {
+    let routes = RouteLabels::new(config);
     let collapsed = if LibraryFolds::filtering(query, kind) {
         &folds.filtered
     } else {
@@ -165,7 +230,7 @@ fn library_sections<'a>(
                 .remove(&id)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|(_, profile)| profile_matches(profile, &path, query))
+                .filter(|(_, profile)| profile_matches(profile, &path, query, &routes))
                 .collect();
             LibrarySection {
                 id,
@@ -197,7 +262,7 @@ fn library_sections<'a>(
         }
     }
     let mut hidden_depth = None;
-    sections.retain(|section| {
+    sections.retain_mut(|section| {
         if section.id.is_none() && section.profiles.is_empty() {
             return false;
         }
@@ -210,6 +275,8 @@ fn library_sections<'a>(
         }
         if section.collapsed {
             hidden_depth = Some(section.depth);
+            // Keep the recursive count, but omit hidden rows for all consumers.
+            section.profiles.clear();
         }
         true
     });
@@ -269,50 +336,83 @@ impl Workspace {
                 // The input already contains the new query, but the scroll handle
                 // still describes the unfiltered tree.
                 let rows = search::visible_rows(&self.config, &self.library_folds, "", None);
-                let (index, offset) = self.sidebar_scroll.logical_scroll_top();
-                LibraryPosition {
-                    selection: self.library_selection,
-                    top: rows.get(index).map(|row| row.item),
-                    index,
-                    offset,
-                }
+                LibraryPosition::capture(&rows, self.library_selection, &self.sidebar_scroll)
             });
-            self.library_selection = None;
-            self.move_filter_selection(false, cx);
+            let query = self.session_filter.read(cx).value().trim().to_lowercase();
+            let sections = library_sections(
+                &self.config,
+                &self.library_folds,
+                &query,
+                self.connection_type,
+            );
+            self.library_selection = profile_rows(&sections)
+                .min_by_key(|(_, profile)| ConnectionRank::profile(profile, &query))
+                .map(|(index, profile)| {
+                    self.sidebar_scroll.scroll_to_item(index);
+                    LibraryItem::Profile(profile.id)
+                });
         } else if let Some(origin) = self.library_filter_origin.take() {
-            let rows = self.library_rows(cx);
-            self.library_selection = origin
-                .selection
-                .filter(|id| rows.iter().any(|row| row.item == *id));
-            let index = rows
-                .iter()
-                .position(|row| Some(row.item) == origin.top)
-                .unwrap_or(origin.index);
-            let details = self.config.settings.sidebar_connection_details;
-            let offset = rows
-                .iter()
-                .take(index)
-                .fold(origin.offset, |y, row| y - row.item.height(details));
-            // A pending scroll request for the filtered results is no longer valid.
-            self.sidebar_scroll = gpui::ScrollHandle::new();
-            self.sidebar_scroll.set_offset(gpui::point(px(0.), offset));
+            self.restore_library_position(origin, cx);
         }
         cx.notify();
     }
 
-    fn move_filter_selection(&mut self, backwards: bool, cx: &App) {
+    fn restore_library_position(&mut self, origin: LibraryPosition, cx: &App) {
+        let rows = self.library_rows(cx);
+        self.library_selection = origin
+            .selection
+            .filter(|id| rows.iter().any(|row| row.item == *id));
+        let index = rows
+            .iter()
+            .position(|row| Some(row.item) == origin.top)
+            .unwrap_or(origin.index);
+        let details = self.config.settings.sidebar_connection_details;
+        let offset = rows
+            .iter()
+            .take(index)
+            .fold(origin.offset, |y, row| y - row.item.height(details));
+        // Forget any pending scroll to a temporary search result.
+        self.sidebar_scroll = gpui::ScrollHandle::new();
+        self.sidebar_scroll.set_offset(gpui::point(px(0.), offset));
+    }
+
+    fn move_filter_selection(&mut self, key: &str, cx: &App) {
         let rows = self.library_rows(cx);
         let profiles: Vec<_> = rows
             .iter()
             .enumerate()
             .filter_map(|(index, row)| matches!(row.item, LibraryItem::Profile(_)).then_some(index))
             .collect();
-        let current = rows
-            .iter()
-            .position(|row| Some(row.item) == self.library_selection);
-        let next = search::next_match(&profiles, current.unwrap_or(usize::MAX), backwards);
+        let current = self.library_index(&rows, Some(&profiles));
+        self.move_library_selection(&rows, current, Some(&profiles), key);
+    }
+
+    fn library_index(&self, rows: &[LibraryRow], choices: Option<&[usize]>) -> Option<usize> {
+        rows.iter()
+            .position(|row| Some(row.item) == self.library_selection)
+            .filter(|index| choices.is_none_or(|indices| indices.binary_search(index).is_ok()))
+    }
+
+    fn move_library_selection(
+        &mut self,
+        rows: &[LibraryRow],
+        current: Option<usize>,
+        choices: Option<&[usize]>,
+        key: &str,
+    ) {
+        let page = self
+            .sidebar_scroll
+            .bottom_item()
+            .saturating_sub(self.sidebar_scroll.top_item());
+        let next = match choices {
+            Some(matches) => ui::speed_search::destination(key, matches, current, page),
+            None if key == "up" && current.is_none() => rows.len().checked_sub(1),
+            None => ui::list_destination(key, current, rows.len(), page),
+        };
         self.library_selection = next.map(|index| rows[index].item);
-        self.sidebar_scroll.scroll_to_item(next.unwrap_or(0));
+        if let Some(index) = next {
+            self.sidebar_scroll.scroll_to_item(index);
+        }
     }
 
     pub(super) fn selected_filtered_profile(&self, cx: &App) -> Option<Profile> {
@@ -333,10 +433,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let vertical = ui::speed_search::navigation_key(key);
         let filter = self.session_filter.read(cx);
-        let navigating_filter = filter.focus_handle().is_focused(window)
-            && !filter.is_composing()
-            && matches!(event.keystroke.key.as_str(), "up" | "down");
+        let navigating_filter =
+            vertical && filter.focus_handle().is_focused(window) && !filter.is_composing();
         let input = self.library_search.query.read(cx);
         let typing = input.focus_handle().is_focused(window);
         if !self.sidebar_visible
@@ -351,9 +452,8 @@ impl Workspace {
         {
             return false;
         }
-        let query = input.value().trim().to_owned();
-        let searching = !input.value().is_empty();
-        let key = event.keystroke.key.as_str();
+        let query = input.value().trim();
+        let searching = !query.is_empty();
         let modifiers = event.keystroke.modifiers;
         let context_menu = key == "menu"
             || (key == "f10"
@@ -368,18 +468,25 @@ impl Workspace {
             return false; // Text input handles layouts, AltGr and editing shortcuts.
         }
         if navigating_filter {
-            self.move_filter_selection(key == "up", cx);
+            self.move_filter_selection(key, cx);
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();
             return true;
         }
+        let moving = vertical || (!searching && matches!(key, "home" | "end"));
+        if !moving
+            && !context_menu
+            && !matches!(key, "enter" | "escape" | "left" | "right" | "f2" | "delete")
+        {
+            return false;
+        }
         let rows = self.library_rows(cx);
-        let current = rows
-            .iter()
-            .position(|row| Some(row.item) == self.library_selection);
-        let matches = search::matching_rows(&rows, &query);
-        if context_menu {
+        let matches = searching.then(|| search::matching_rows(&rows, query));
+        let current = self.library_index(&rows, matches.as_deref());
+        if moving {
+            self.move_library_selection(&rows, current, matches.as_deref(), key);
+        } else if context_menu {
             if let Some(index) = current
                 && let Some(bounds) = self.sidebar_scroll.bounds_for_item(index)
             {
@@ -397,33 +504,9 @@ impl Workspace {
             }
         } else {
             match key {
-                "up" | "down" | "home" | "end" => {
-                    if searching && matches!(key, "home" | "end") {
-                        return false;
-                    }
-                    let next = if searching {
-                        search::next_match(&matches, current.unwrap_or(usize::MAX), key == "up")
-                    } else if rows.is_empty() {
-                        None
-                    } else {
-                        Some(match key {
-                            "home" => 0,
-                            "end" => rows.len() - 1,
-                            "up" => current
-                                .map(|i| i.saturating_sub(1))
-                                .unwrap_or(rows.len() - 1),
-                            _ => current.map(|i| (i + 1).min(rows.len() - 1)).unwrap_or(0),
-                        })
-                    };
-                    if let Some(index) = next {
-                        self.library_selection = Some(rows[index].item);
-                        self.sidebar_scroll.scroll_to_item(index);
-                    }
-                }
                 "enter" => {
                     if !event.is_held
-                        && let Some(index) =
-                            current.filter(|index| !searching || matches.contains(index))
+                        && let Some(index) = current
                     {
                         let item = rows[index].item;
                         self.clear_library_search(cx);
@@ -496,10 +579,12 @@ impl Workspace {
                     _ => {}
                 },
                 "escape" => {
-                    if !self.library_search.query.read(cx).value().is_empty() {
-                        self.clear_library_search(cx);
-                    } else {
-                        self.restore_focus(window, cx);
+                    if !event.is_held {
+                        if searching {
+                            self.cancel_library_search(cx);
+                        } else {
+                            self.restore_focus(window, cx);
+                        }
                     }
                 }
                 _ => return false,
@@ -609,28 +694,29 @@ impl Workspace {
                             .child(self.config.profiles.len().to_string()),
                     )
                     .child(
+                        icon_button("add-group", Icon::Folder, i18n_key::WORKSPACE_NEW_GROUP)
+                            .debug_selector(|| "add-group".into())
+                            .tab_index(0)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.menu_action(MenuAction::NewGroup, window, cx)
+                            })),
+                    )
+                    .child(
                         icon_button(
                             "add-connection",
                             Icon::Plus,
                             i18n_key::COMMON_NEW_CONNECTION,
                         )
-                        .tab_index(0)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.edit_profile(None, ProfileKind::Ssh, window, cx)
-                        })),
-                    )
-                    .child(
-                        icon_button(
-                            "library-actions",
-                            Icon::More,
-                            i18n_key::WORKSPACE_CONNECTIONS,
-                        )
-                        .debug_selector(|| "library-actions".into())
+                        .debug_selector(|| "add-connection".into())
                         .relative()
                         .child(self.menu_button_bounds(Menu::Create, cx))
                         .tab_index(0)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_menu(Menu::Create, window, cx)
+                            if let Some(kind) = this.connection_type {
+                                this.menu_action(MenuAction::NewProfile(kind), window, cx)
+                            } else {
+                                this.toggle_menu(Menu::Create, window, cx)
+                            }
                         })),
                     ),
             )
@@ -715,7 +801,14 @@ impl Workspace {
             self.connection_type,
         );
         let has_matches = !sections.is_empty();
+        let reveal = selected
+            .filter(|_| LibraryFolds::filtering(&query, self.connection_type))
+            .and_then(|id| profile_rows(&sections).find(|(_, p)| p.id == id))
+            .map(|(index, _)| index);
         let mut tree = div()
+            .when_some(reveal, |tree, index| {
+                ui::reveal_on_resize(tree, &self.sidebar_scroll, index, cx)
+            })
             .id("session-tree")
             .flex_1()
             .min_h_0()
@@ -724,6 +817,8 @@ impl Workspace {
             .track_scroll(&self.sidebar_scroll)
             .pb_2();
         let mut matched = 0;
+        let routes = RouteLabels::new(&self.config);
+        let repeated = std::cell::LazyCell::new(|| repeated_names(&self.config.profiles));
         let open_by_profile = std::cell::LazyCell::new(|| {
             open_panes_by_profile(
                 self.all_tabs().flat_map(|tab| tab.layout.pane_ids()),
@@ -752,7 +847,10 @@ impl Workspace {
             let heading_path = path.clone();
             let drag_name = name.clone();
             let mut heading = div()
-                .id(("library-group", group_index))
+                .id(group.map_or_else(
+                    || "ungrouped".into(),
+                    |id| gpui::ElementId::from((gpui::ElementId::from(id), "library-group")),
+                ))
                 .debug_selector(move || format!("group-row-{group_index}"))
                 .relative()
                 .h(LibraryItem::Group(group).height(show_details))
@@ -782,7 +880,7 @@ impl Workspace {
                 }))
                 .child(
                     div()
-                        .id(("group", group_index))
+                        .id("group")
                         .debug_selector(move || format!("group-name-{group_index}"))
                         .flex_1()
                         .min_w_0()
@@ -796,7 +894,7 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .child(
                             div()
-                                .id(("group-disclosure", group_index))
+                                .id("group-disclosure")
                                 .size(px(16.))
                                 .flex()
                                 .items_center()
@@ -870,7 +968,7 @@ impl Workspace {
                 // dropping on the rest of the heading reparents the subtree.
                 heading = heading.child(
                     div()
-                        .id(("group-insert-before", group_index))
+                        .id("group-insert-before")
                         .absolute()
                         .top_0()
                         .left_0()
@@ -906,13 +1004,13 @@ impl Workspace {
                 );
             }
             tree = tree.child(heading);
-            if collapsed {
-                continue;
-            }
             for (index, profile) in profiles {
-                let connect = profile.clone();
                 let id = profile.id;
                 let glyph = Icon::for_connection(&profile.connection);
+                let route = show_details
+                    .then(|| routes.via(profile))
+                    .flatten()
+                    .filter(|_| repeated.contains(&(profile.group, profile.name.as_str())));
                 let selected = selected == Some(id);
                 let open = open_by_profile.get(&id).map_or(&[][..], Vec::as_slice);
                 let open_count = open.len();
@@ -922,26 +1020,12 @@ impl Workspace {
                     .or_else(|| open.first())
                     .map(|pane| pane.status_color(cx))
                     .unwrap_or(ui::colors().faint);
-                let detail = describe(&profile.connection);
-                let hint = if open_count == 0 {
-                    tr(i18n_key::WORKSPACE_DOUBLE_CLICK_OR_PRESS_ENTER_TO_OPEN_CONNECTION)
-                        .to_owned()
-                } else if !matches!(profile.connection, Connection::Ssh(_)) {
-                    rustterm::trf!(
-                        i18n_key::WORKSPACE_OPEN_PANE_COUNT_FOCUS_HELP,
-                        count = open_count
-                    )
-                } else if open_count == 1 {
-                    tr(i18n_key::WORKSPACE_CONNECTION_OPEN_DOUBLE_CLICK_OR_PRESS_ENTER_TO_OPEN_ANOTHER)
-                        .to_owned()
-                } else {
-                    rustterm::trf!(i18n_key::WORKSPACE_OPEN_PANE_COUNT_HELP, count = open_count)
-                };
                 let protected = matches!(&profile.connection, Connection::Ssh(config) if config.production_protection);
-                let tooltip = format!("{path} / {}\n{detail}\n{hint}", profile.name);
+                let owner = cx.weak_entity();
+                let path = path.clone();
                 tree = tree.child(
                     div()
-                        .id(("profile", index))
+                        .id(id)
                         .h(LibraryItem::Profile(id).height(show_details))
                         .mx_2()
                         .pl(px(24. + indent))
@@ -958,7 +1042,20 @@ impl Workspace {
                         }))
                         .when(selected, |d| d.bg(rgb(ui::colors().selected)))
                         .hover(|s| s.bg(rgb(ui::colors().hover)))
-                        .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tooltip.clone())).into())
+                        .tooltip(move |window, cx| {
+                            let tooltip = owner.upgrade().and_then(|owner| {
+                                let ws = owner.read(cx);
+                                let profile = ws.config.profiles.iter().find(|p| p.id == id)?;
+                                let detail =
+                                    describe_profile(profile, &RouteLabels::new(&ws.config));
+                                let hint = profile_hint(
+                                    ws.profile_open_action(profile, window, cx),
+                                    open_count,
+                                );
+                                Some(format!("{path} / {}\n{detail}\n{hint}", profile.name))
+                            });
+                            cx.new(|_| ui::Tooltip(tooltip.unwrap_or_default())).into()
+                        })
                         .child(
                             icon(glyph).when(glyph == Icon::Ssh && open_count > 0, |icon| {
                                 icon.text_color(rgb(ui::colors().blue))
@@ -988,11 +1085,25 @@ impl Workspace {
                                                     speed_query,
                                                 )),
                                         )
+                                        .when_some(route, |row, route| {
+                                            row.child(
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!("profile-route-{index}")
+                                                    })
+                                                    .max_w(gpui::relative(0.5))
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(rgb(ui::colors().muted))
+                                                    .text_size(px(11.))
+                                                    .child(route),
+                                            )
+                                        })
                                         .when(protected, |row| row.child(ui::production_badge()))
                                         .when(open_count > 0, |row| {
                                             row.child(
                                                 div()
-                                                    .id(("open-sessions", index))
+                                                    .id("open-sessions")
                                                     .debug_selector(move || {
                                                         format!("open-sessions-{index}")
                                                     })
@@ -1082,8 +1193,11 @@ impl Workspace {
                                 this.library_selection = Some(LibraryItem::Profile(id));
                                 this.release_rdp_control(cx);
                                 this.focus_library(window, cx);
-                                if event.click_count() == 2 {
-                                    this.open_or_focus_profile(connect.clone(), window, cx);
+                                if event.click_count() == 2
+                                    && let Some(profile) =
+                                        this.config.profiles.iter().find(|p| p.id == id).cloned()
+                                {
+                                    this.open_or_focus_profile(profile, window, cx);
                                 }
                                 cx.notify();
                             }),
@@ -1127,7 +1241,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::workspace::{menus::MenuAction, test_support::workspace};
+    use crate::app::forms::ProfileKind;
+    use crate::app::workspace::test_support::workspace;
     use rustterm::config::LocalConfig;
 
     fn filter_workspace(
@@ -1148,6 +1263,236 @@ mod tests {
         });
         cx.run_until_parked();
         (dir, owner, cx)
+    }
+
+    #[gpui::test]
+    fn library_search_starts_at_the_current_branch_and_escape_restores_it(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let config = library();
+        let group = |index: usize| Some(LibraryItem::Group(Some(config.groups[index].id)));
+        let (_dir, owner, cx) = filter_workspace(app, config.clone());
+        let heading = cx.debug_bounds("group-name-2").unwrap();
+        cx.simulate_click(heading.center(), Default::default());
+        let selected =
+            |cx: &gpui::VisualTestContext| owner.read_with(cx, |ws, _| ws.library_selection);
+        assert_eq!(selected(cx), group(2));
+        cx.simulate_input("project");
+        assert_eq!(selected(cx), group(3));
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(cx), group(1));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(selected(cx), group(2));
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(cx), group(3));
+        cx.simulate_keystrokes("home");
+        cx.simulate_input("company");
+        assert_eq!(selected(cx), group(0));
+        cx.simulate_keystrokes("pageup");
+        assert_eq!(selected(cx), group(0), "Page Up moved past the first group");
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!(selected(cx), group(2));
+    }
+
+    #[gpui::test]
+    fn library_search_no_match_cannot_act_on_a_previous_connection(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = filter_workspace(app, library());
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("home");
+        cx.simulate_input("data");
+        cx.simulate_input("xyz");
+        cx.simulate_keystrokes("shift-f10");
+        owner.read_with(cx, |ws, _| {
+            assert!(
+                ws.primary.ui.menu.open.is_none(),
+                "shortcut targeted a stale match"
+            );
+            assert!(ws.library_selection.is_none());
+        });
+        cx.simulate_keystrokes("backspace backspace backspace");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.selected_library_profile(),
+                Some(ws.config.profiles[1].id)
+            );
+        });
+    }
+
+    fn long_library() -> AppConfig {
+        AppConfig {
+            profiles: (0..72)
+                .map(|i| Profile::local(format!("Node {i:02}"), LocalConfig::default()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn filtered_selection_stays_visible_when_the_window_shrinks(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = filter_workspace(app, long_library());
+        cx.simulate_input("Node");
+        cx.simulate_keystrokes("pagedown pagedown");
+        cx.run_until_parked();
+        let selected = owner.read_with(cx, |ws, _| ws.selected_library_profile().unwrap());
+        cx.simulate_resize(gpui::size(px(1080.), px(420.)));
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.selected_filtered_profile(cx).unwrap().id, selected);
+            let index = ws.library_index(&ws.library_rows(cx), None).unwrap();
+            let scroll = &ws.sidebar_scroll;
+            let row = scroll.bounds_for_item(index).unwrap() + scroll.offset();
+            assert!(
+                row.is_contained_within(&scroll.bounds()),
+                "{row:?} outside {:?}",
+                scroll.bounds()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn library_search_clearing_the_query_restores_selection_and_partial_scroll(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = filter_workspace(app, long_library());
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("end");
+        owner.update(cx, |ws, cx| {
+            let mut offset = ws.sidebar_scroll.offset();
+            offset.y += px(9.);
+            ws.sidebar_scroll.set_offset(offset);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let position = |cx: &gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, _| {
+                (ws.selected_library_profile(), ws.sidebar_scroll.offset().y)
+            })
+        };
+        let initial = position(cx);
+        assert!(initial.0.is_some() && initial.1 < px(-200.));
+        cx.simulate_input("zzz");
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        assert_eq!(
+            position(cx),
+            (None, initial.1),
+            "no match should keep the viewport in place"
+        );
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.simulate_input("Node 01");
+        cx.run_until_parked();
+        assert_ne!(position(cx).0, initial.0);
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.run_until_parked();
+        assert_eq!(position(cx), initial);
+    }
+
+    #[gpui::test]
+    fn library_search_pages_in_the_tree_and_its_filters_without_losing_focus(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = filter_workspace(app, long_library());
+        let index = |cx: &gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, _| {
+                ws.config
+                    .profiles
+                    .iter()
+                    .position(|p| Some(p.id) == ws.selected_library_profile())
+                    .unwrap()
+            })
+        };
+        cx.simulate_input("node");
+        cx.simulate_keystrokes("pagedown");
+        assert!(index(cx) > 1);
+        cx.simulate_keystrokes("pageup");
+        assert_eq!(index(cx), 0);
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "node");
+            assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+            ws.focus_library(window, cx);
+        });
+        cx.simulate_keystrokes("end pageup");
+        assert!(index(cx) < 70);
+        cx.simulate_input("node");
+        let before = index(cx);
+        cx.simulate_keystrokes("pageup");
+        assert!(index(cx) + 1 < before);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(index(cx), before);
+    }
+
+    #[gpui::test]
+    fn library_search_mouse_release_cannot_select_a_replacement_profile(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, cx) = filter_workspace(app, long_library());
+        let point = owner.read_with(cx, |ws, _| {
+            ws.sidebar_scroll.bounds_for_item(1).unwrap().center()
+        });
+        cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+        owner.update(cx, |ws, cx| {
+            ws.config.profiles.swap(0, 1);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| assert!(ws.library_selection.is_none()));
+    }
+
+    #[gpui::test]
+    fn filtered_add_opens_the_selected_protocol(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, cx) = filter_workspace(app, library());
+        owner.update_in(cx, |ws, window, cx| {
+            ws.menu_action(
+                MenuAction::FilterType(Some(ConnectionKind::Rdp)),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let add = cx.debug_bounds("add-connection").unwrap();
+        cx.simulate_click(add.center(), Default::default());
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let Some(crate::app::workspace::Modal::Profile { form, .. }) = ws.modal_in(window)
+            else {
+                panic!("expected a new profile");
+            };
+            assert_eq!(form.read(cx).kind, ProfileKind::Rdp);
+            assert!(form.read(cx).original.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn unfiltered_add_offers_all_connection_types(app: &mut gpui::TestAppContext) {
+        let config = library();
+        let group = config.groups[1].id;
+        let (_dir, owner, cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, _, _| {
+            ws.library_selection = Some(LibraryItem::Group(Some(group)))
+        });
+        let add = cx.debug_bounds("add-connection").unwrap();
+        cx.simulate_click(add.center(), Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.ui.menu.open, Some(Menu::Create))
+        });
+        assert!(cx.debug_bounds("workspace-popup").is_some());
+        cx.simulate_keystrokes("end enter");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let Some(crate::app::workspace::Modal::Profile { form, .. }) = ws.modal_in(window)
+            else {
+                panic!("expected the local connection editor");
+            };
+            let form = form.read(cx);
+            assert_eq!(form.kind, ProfileKind::Local);
+            assert_eq!(
+                form.profile(&ws.config.profiles, cx).unwrap().group,
+                Some(group)
+            );
+        });
     }
 
     #[gpui::test]
@@ -1558,11 +1903,13 @@ mod tests {
             library_sections(&config, &collapsed, "database", Some(ConnectionKind::Ssh)).is_empty()
         );
         assert!(library_sections(&config, &collapsed, "", Some(ConnectionKind::Rdp)).is_empty());
-        assert!(profile_matches(&config.profiles[0], "", "ssh"));
+        let routes = RouteLabels::new(&config);
+        assert!(profile_matches(&config.profiles[0], "", "ssh", &routes));
         assert!(profile_matches(
             &config.profiles[1],
             "",
-            &ConnectionKind::Local.label().to_lowercase()
+            &ConnectionKind::Local.label().to_lowercase(),
+            &routes
         ));
     }
 }

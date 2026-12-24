@@ -9,6 +9,9 @@ use uuid::Uuid;
 pub struct WorkspaceSnapshot {
     /// The first window is the main window, even when all tabs are detached.
     pub windows: Vec<SavedWindow>,
+    /// Index of the active detached window. The main window is the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<usize>,
     pub panes: Vec<PanePosition>,
 }
 
@@ -18,6 +21,7 @@ pub struct WorkspaceSnapshot {
 #[serde(default, deny_unknown_fields)]
 struct StoredWorkspace {
     windows: Vec<SavedWindow>,
+    foreground: Option<usize>,
     panes: Vec<PanePosition>,
     collapsed_ssh_tab_groups: Vec<Uuid>,
 }
@@ -30,6 +34,9 @@ impl From<StoredWorkspace> for WorkspaceSnapshot {
             main.collapsed_ssh_tab_groups = stored.collapsed_ssh_tab_groups;
         }
         Self {
+            foreground: stored
+                .foreground
+                .filter(|i| (1..stored.windows.len()).contains(i)),
             windows: stored.windows,
             panes: stored.panes,
         }
@@ -55,6 +62,9 @@ impl WindowPanels {
 pub struct SavedWindow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub panels: Option<WindowPanels>,
+    /// Fraction of available horizontal travel, local to this window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdp_toolbar_position: Option<f32>,
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,6 +100,9 @@ pub struct SavedTab {
     pub focused: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// Explicit pane zoom only. A narrow window can temporarily show one pane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zoomed: bool,
     pub layout: SavedLayout,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -187,6 +200,9 @@ impl WorkspaceSnapshot {
         if self.panes.len() > Self::MAX_PANES
             || self.windows.iter().enumerate().any(|(index, window)| {
                 window.panels.is_some_and(|panels| !panels.valid())
+                    || window
+                        .rdp_toolbar_position
+                        .is_some_and(|x| !(0.0..=1.0).contains(&x))
                     || (index != 0 && window.tabs.is_empty())
                     || window.active >= window.tabs.len().max(1)
                     || !window.valid_groups(&self.panes)

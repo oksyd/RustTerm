@@ -1,3 +1,4 @@
+use crate::app::route_labels::RouteLabels;
 use crate::app::ui::Icon;
 use gpui::{Div, TextOverflow, div, prelude::*};
 use rustterm::config::{Connection, Profile};
@@ -103,13 +104,17 @@ pub(super) fn host(host: &str, port: u16) -> String {
     }
 }
 
-/// Reserve the port and let the text layout preserve both ends of a long host.
-pub(super) fn address_label(mut address: String) -> Div {
-    let port = address
+fn without_port(address: &str) -> &str {
+    address
         .rsplit_once(':')
         .filter(|(_, port)| port.parse::<u16>().is_ok())
-        .map(|(host, _)| host.len())
-        .map(|at| address.split_off(at));
+        .map_or(address, |(host, _)| host)
+}
+
+/// Reserve the port and let the text layout preserve both ends of a long host.
+pub(super) fn address_label(mut address: String) -> Div {
+    let end = without_port(&address).len();
+    let port = (end < address.len()).then(|| address.split_off(end));
     let ellipsis = address.grapheme_indices(true).rev().nth(4).map_or_else(
         || "…".into(),
         |(at, _)| format!("…{}", &address[at..]).into(),
@@ -189,6 +194,64 @@ pub(super) fn describe(connection: &Connection) -> String {
         }
         _ if address.is_empty() => kind.to_owned(),
         _ => format!("{kind} · {address}"),
+    }
+}
+
+pub(super) fn describe_profile(profile: &Profile, routes: &RouteLabels<'_>) -> String {
+    let mut detail = describe(&profile.connection);
+    if let Some(route) = routes.via(profile) {
+        detail.push_str(" · ");
+        detail.push_str(&rustterm::trf!(key::WORKSPACE_VIA_ROUTE, route = route));
+    }
+    detail
+}
+
+/// Both pickers keep partial matches, but Enter should prefer a complete destination.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ConnectionRank {
+    Name,
+    Address,
+    Prefix,
+    Substring,
+    Detail,
+}
+
+impl ConnectionRank {
+    pub(super) fn name(name: &str, query: &str) -> Self {
+        if query.is_empty() {
+            return Self::Detail;
+        }
+        let name = name.to_lowercase();
+        if name == query {
+            Self::Name
+        } else if name.starts_with(query) {
+            Self::Prefix
+        } else if name.contains(query) {
+            Self::Substring
+        } else {
+            Self::Detail
+        }
+    }
+
+    pub(super) fn profile(profile: &Profile, query: &str) -> Self {
+        let rank = Self::name(&profile.name, query);
+        if query.is_empty() || rank == Self::Name {
+            return rank;
+        }
+        let address = target(&profile.connection).to_lowercase();
+        let host = without_port(&address);
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if query.split_whitespace().any(|term| {
+            let value = term.rsplit_once('@').map_or(term, |(_, endpoint)| endpoint);
+            !value.is_empty() && (value == address || value == host || value == bare)
+        }) {
+            Self::Address
+        } else {
+            rank
+        }
     }
 }
 

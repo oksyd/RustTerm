@@ -15,6 +15,176 @@ fn start_editor(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Worksp
     ws.edit_quick_command(Some(id), String::new(), window, cx);
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
+    app: &mut gpui::TestAppContext,
+) {
+    let mut config = AppConfig::default();
+    config.settings.sidebar_visible = true;
+    let (dir, owner, cx) = workspace(app, config);
+    let (_server, ssh, [session]) =
+        crate::app::test_ssh::with_output(dir.path(), "\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B\x07");
+    cx.simulate_resize(gpui::size(px(1320.), px(820.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(
+            rustterm::config::Profile::ssh("test", ssh),
+            Ok(session),
+            slot,
+            window,
+            cx,
+        );
+        ws.config.quick_commands = vec![QuickCommand {
+            name: "lookup-example".into(),
+            ..saved()
+        }];
+    });
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.session_filter.read(cx).focus(window);
+        ws.toggle_palette(PaletteScope::Commands, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("lookup-example");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert!(matches!(
+            ws.palette_items(window, cx)[0].action,
+            Action::PasteSaved { .. }
+        ));
+    });
+    let enter = gpui::Keystroke::parse("enter").unwrap();
+    let release = |cx: &mut gpui::VisualTestContext| {
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: enter.clone(),
+        });
+        cx.run_until_parked();
+    };
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()),
+        "a held Enter must not reach the shell"
+    );
+    cx.simulate_keystrokes("down");
+    cx.simulate_event(KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: true,
+    });
+    release(cx);
+    owner.read_with(cx, |ws, _| {
+        let panel = &ws.primary.ui.palette;
+        assert!(panel.is_open() && !panel.editing_command());
+        assert_eq!(panel.selected, Some(1));
+    });
+    cx.simulate_keystrokes("up enter");
+    cx.simulate_event(KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: true,
+    });
+    release(cx);
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert!(!ws.primary.ui.palette.is_open());
+        let Some(Pane::Terminal(view)) = ws.panes.get(&ws.window_focus(window)) else {
+            panic!()
+        };
+        assert!(view.read(cx).focus_handle().is_focused(window));
+    });
+}
+
+#[gpui::test]
+fn palette_mouse_release_does_not_edit_a_replacement_command(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.quick_commands = ["edit-example-1", "edit-example-2"]
+            .map(|name| QuickCommand {
+                name: name.into(),
+                ..saved()
+            })
+            .into();
+        ws.toggle_palette(PaletteScope::Commands, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("edit-example");
+    cx.run_until_parked();
+    let point = cx.debug_bounds("palette-name-1").unwrap().center();
+    cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+    owner.update_in(cx, |ws, _, cx| {
+        ws.config.quick_commands[1].id = Uuid::new_v4();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(!owner.read_with(cx, |ws, _| ws.primary.ui.palette.editing_command()));
+    cx.simulate_click(point, Default::default());
+    cx.run_until_parked();
+    assert!(owner.read_with(cx, |ws, _| ws.primary.ui.palette.editing_command()));
+}
+
+#[gpui::test]
+fn palette_empty_search_cannot_select_an_invisible_row(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.toggle_palette(PaletteScope::Commands, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("no-such-command-8137");
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        owner.read_with(cx, |ws, _| ws.primary.ui.palette.selected),
+        None
+    );
+    assert!(cx.debug_bounds("palette-empty").is_some());
+    cx.simulate_keystrokes("ctrl-a backspace");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("palette-name-0").is_some());
+    owner.read_with(cx, |ws, cx| {
+        let panel = &ws.primary.ui.palette;
+        assert_eq!(panel.query.read(cx).value(), "");
+        assert_eq!(panel.selected, Some(0));
+        assert!(!panel.displayed_items.as_ref().unwrap().items.is_empty());
+    });
+}
+
+#[gpui::test]
+fn palette_page_keys_follow_the_visible_height_and_skip_headings(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    cx.simulate_resize(gpui::size(px(440.), px(410.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.profiles = (0..60)
+            .map(|n| rustterm::config::Profile::local(format!("sample-{n:02}"), Default::default()))
+            .collect();
+        ws.toggle_palette(PaletteScope::Connections, window, cx);
+    });
+    cx.run_until_parked();
+    let index = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| ws.primary.ui.palette.selected.unwrap())
+    };
+    cx.simulate_keystrokes("pagedown");
+    let narrow = index(cx);
+    assert!(narrow > 1 && narrow < 8, "selected row {narrow}");
+    cx.simulate_keystrokes("pageup");
+    assert_eq!(index(cx), 0);
+    cx.simulate_resize(gpui::size(px(1050.), px(800.)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("pagedown");
+    assert!(index(cx) > narrow);
+    cx.simulate_keystrokes("pageup up");
+    let last = index(cx);
+    assert!(last >= 59);
+    cx.simulate_keystrokes("pagedown");
+    assert_eq!(index(cx), last);
+}
+
 #[gpui::test]
 fn quick_command_duplicate_names_keep_new_and_renamed_drafts(app: &mut gpui::TestAppContext) {
     let (_dir, owner, cx) = workspace(app, AppConfig::default());
@@ -96,13 +266,20 @@ fn quick_command_same_text_keeps_the_selected_paste_row(app: &mut gpui::TestAppC
             .unwrap()
             .0;
         let panel = &mut ws.primary.ui.palette;
-        panel.display(&items, cx);
+        panel.display(&items, window, cx);
         panel.selected = Some(second);
-        panel.display(&items, cx);
+        panel.display(&items, window, cx);
         assert_eq!(panel.selected, Some(second));
         assert!(items[second].label.contains("[2/2] List"));
-        ws.config.quick_commands[1].command = "pwd".into();
         ws.run_palette_selection(window, cx);
+        ws.config.quick_commands[1].command = "pwd".into();
+        ws.release_palette_insert(
+            &gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            },
+            window,
+            cx,
+        );
         assert!(
             ws.primary.ui.palette.is_open(),
             "a stale result cannot paste a command"

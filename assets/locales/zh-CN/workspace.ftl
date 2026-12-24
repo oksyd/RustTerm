@@ -167,6 +167,8 @@ workspace-disconnect-reconnect = 断开 / 重新连接
 workspace-disconnect-reconnect-current-pane = 断开 / 重连当前分屏
 
 workspace-double-click-or-press-enter-to-open-connection = 双击或按 Enter 打开连接
+workspace-double-click-or-press-enter-to-reconnect = 双击或按 Enter 重新连接
+workspace-double-click-or-press-enter-to-resume-login = 双击或按 Enter 继续登录
 
 workspace-duplicate-connection-below = 在下方复制当前连接
 
@@ -208,7 +210,10 @@ workspace-exit-status = 退出状态
 
 workspace-file-transfers-in-these-panes-will-be-cancelled-and-their = 这些分屏的文件传输将取消，历史将释放。远端已脱离终端的进程不一定退出。
 
-workspace-filter-by-name-host-or-group = 筛选名称、主机或分组…
+workspace-filter-by-name-host-or-group = 筛选名称、主机、分组或网络路径…
+workspace-via-route = 经由 { $route }
+workspace-tunnel-users = 使用此隧道的连接
+workspace-edit-tunnel-route = 按 Enter 编辑网络路径。解除全部引用后可删除隧道。
 
 workspace-filter-connection-profiles = 筛选连接配置
 
@@ -315,6 +320,7 @@ workspace-new-tab = 新标签
 workspace-next-pane = 下一个分屏
 
 workspace-next-tab = 下一个标签
+workspace-tab-switch-hint = 松开 Ctrl 切换 · Esc 取消
 
 workspace-no-connection-profiles-yet-click-to-add-one = 还没有连接配置，点击 + 添加。
 
@@ -542,6 +548,8 @@ workspace-all-connections = 所有连接
 workspace-speed-search = 快速定位：↑↓切换匹配项，回车打开，Esc 退出搜索。
 
 workspace-retry-countdown = { $seconds } 秒后重试 · 第 { $attempt }/5 次
+workspace-retry-queued = 等待重连
+workspace-retry-credentials = 正在读取凭据
 
 workspace-retry-connecting = 正在重连 · 第 { $attempt }/5 次
 
@@ -603,6 +611,8 @@ workspace-alias-hint = 仅此会话生效，留空恢复原名。
 
 workspace-alias-invalid = 请输入不超过 64 个字符的单行名称。
 workspace-gateway-outage = SSH 跳板机「{ $name }」连接中断
+workspace-vpn-outage = 无法连接 VPN 网关「{ $name }」
+workspace-vpn-review = 检查 VPN 网关
 workspace-gateway-impact = 影响 { $count } 个会话 · { $services }
 workspace-gateway-retry = 重连受影响会话
 workspace-gateway-pause = 暂停重连

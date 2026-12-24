@@ -197,7 +197,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     Err(rustrdp::Error::Unsupported("display control"))
                 };
                 let (event, step) = match result {
-                    Ok(packets) => (RdpEvent::MonitorLayoutSubmitted, Step::Outputs(packets)),
+                    Ok(packets) => {
+                        self.viewport = None;
+                        (RdpEvent::MonitorLayoutSubmitted, Step::Outputs(packets))
+                    }
                     Err(rustrdp::Error::Unsupported(_) | rustrdp::Error::Limit(_)) => {
                         (RdpEvent::MonitorLayoutRejected, Step::Skip)
                     }
@@ -211,10 +214,25 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             }
             RdpCommand::SetDesktopLayout(layout) => {
                 let (width, height) = layout.size;
-                self.session
+                // Fit → Dynamic can queue the very same layout again before
+                // the cancelled request's transport receipt comes back.
+                self.viewport_revision = self.viewport_revision.wrapping_add(1);
+                self.viewport = Some(layout);
+                match self
+                    .session
                     .set_viewport(width, height, layout.desktop_scale)
+                {
+                    Err(rustrdp::Error::Unsupported(_))
+                        if !self.session.display_control_ready() =>
+                    {
+                        self.viewport = None;
+                        return Ok(Step::Skip);
+                    }
+                    result => result,
+                }
             }
             RdpCommand::CancelDesktopLayout => {
+                self.viewport = None;
                 self.session.cancel_viewport();
                 return Ok(Step::Skip);
             }
@@ -235,7 +253,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         self.clipboard.queued_paste = Some(paste.cancel.clone());
         send_with_receipt(
             &self.writer,
-            &mut self.clipboard.deliveries,
+            &mut self.deliveries,
             std::mem::take(packet),
             Some(paste.cancel),
             Delivery::Paste { revision },
@@ -250,7 +268,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         match result {
             Ok(outputs) => Ok(Step::Outputs(outputs)),
             Err(error @ (rustrdp::Error::Unsupported(_) | rustrdp::Error::Limit(_))) => {
-                notify_rejection(error, revision, self.events, &mut self.last_rejection).await?;
+                self.request_rejected(error, revision).await?;
                 Ok(Step::Skip)
             }
             Err(error) => Err(error.into()),

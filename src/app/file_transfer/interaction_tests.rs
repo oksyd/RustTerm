@@ -15,6 +15,104 @@ fn select_report(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestCont
 }
 
 #[gpui::test]
+fn file_menu_will_not_upload_into_a_different_directory_on_release(app: &mut gpui::TestAppContext) {
+    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    files.update_in(cx, |view, window, cx| view.open_panel_menu(window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end up up enter");
+    files.update_in(cx, |view, _, cx| view.reveal_path("/".into(), cx));
+    finish_listing(&files, cx);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.directory, "/");
+        assert!(
+            !view.prompt_pending,
+            "an old Upload press must not open a picker for /"
+        );
+        assert!(view.menu.is_none());
+    });
+}
+
+#[gpui::test]
+fn file_menu_keyboard_copies_the_remote_path_and_returns_to_the_selected_row(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    cx.simulate_keystrokes("shift-f10 home down enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    files.update_in(cx, |view, window, cx| {
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("/data/report.txt")
+        );
+        assert!(view.menu.is_none());
+        assert!(!view.prompt_pending);
+        assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+        assert!(view.search.query.read(cx).focus_handle().is_focused(window));
+    });
+}
+
+#[gpui::test]
+fn file_menu_ignores_stray_releases_and_keeps_navigation_inside_the_menu(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    cx.simulate_keystrokes("shift-f10 down");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    files.read_with(cx, |view, _| {
+        assert!(
+            view.menu.is_some(),
+            "an unrelated release must not activate a file action"
+        );
+        assert!(!view.prompt_pending);
+    });
+    cx.simulate_keystrokes("home enter down");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    files.read_with(cx, |view, _| {
+        assert!(
+            view.menu.is_some(),
+            "navigation must cancel pending activation"
+        );
+    });
+    cx.simulate_keystrokes("end up enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    files.read_with(cx, |view, cx| {
+        let editor = view
+            .editor
+            .as_ref()
+            .expect("the row above Delete is Rename");
+        assert_eq!(editor.input.read(cx).selected_text(), Some("report"));
+    });
+    cx.simulate_keystrokes("escape");
+    files.read_with(cx, |view, _| {
+        assert!(view.editor.is_none());
+        assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+    });
+}
+
+#[gpui::test]
 fn file_list_keeps_selection_until_enter_opens_the_download_picker(app: &mut gpui::TestAppContext) {
     let (dir, ws, cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
@@ -310,6 +408,159 @@ fn completed_upload_appears_while_another_waits_for_a_decision(app: &mut gpui::T
         }
         assert_eq!(view.generation, generation + 1);
         assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+    });
+}
+
+#[gpui::test]
+fn transfer_menu_targets_the_selected_conflict_until_its_decision(app: &mut gpui::TestAppContext) {
+    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+    finish_listing(&files, cx);
+    let client = files.read_with(cx, |view, _| view.client.clone());
+    server.block_on(client.mkdir("/data/logs")).unwrap();
+    let report = dir.path().join("report.txt");
+    let logs = dir.path().join("logs");
+    std::fs::write(&report, b"new report").unwrap();
+    std::fs::create_dir(&logs).unwrap();
+    files.update_in(cx, |view, _, cx| {
+        view.enqueue_upload("/data".into(), &[report], cx);
+        view.enqueue_upload("/data".into(), &[logs], cx);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while files.update_in(cx, |view, _, cx| {
+        view.poll_transfers(cx);
+        view.queue
+            .rows
+            .iter()
+            .filter(|row| matches!(row.progress.state, SftpTransferState::Conflict(_)))
+            .count()
+            != 2
+    }) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.run_until_parked();
+    let badge = cx.debug_bounds("background-transfers").unwrap();
+    cx.simulate_click(badge.center(), Default::default());
+    cx.simulate_keystrokes("end enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("revealed-file-transfer-1").is_some());
+    cx.background_executor.advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    let folder_question = files.read_with(cx, |view, _| {
+        let (row, question) = view.pending_conflict().unwrap();
+        assert_eq!(row.remote, "/data/logs");
+        question.clone()
+    });
+    assert!(cx.debug_bounds("sftp-conflict-merge").is_some());
+    for (selector, target, expected) in [
+        ("review-conflict-0", 0, "/data/report.txt"),
+        ("review-conflict-1", 1, "/data/logs"),
+    ] {
+        let review = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(review.center(), Default::default());
+        cx.run_until_parked();
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.pending_conflict().unwrap().0.remote, expected);
+            assert_eq!(
+                view.transfer_activity().unwrap().source,
+                Source::Sftp(target)
+            );
+        });
+    }
+    let skip = cx.debug_bounds("sftp-conflict-skip").unwrap();
+    cx.simulate_click(skip.center(), Default::default());
+    cx.run_until_parked();
+    assert!(!folder_question.is_pending());
+    files.read_with(cx, |view, _| {
+        assert_eq!(
+            view.pending_conflict().unwrap().0.remote,
+            "/data/report.txt"
+        );
+    });
+    assert!(cx.debug_bounds("sftp-conflict-overwrite").is_some());
+}
+
+#[gpui::test]
+fn failed_upload_without_a_checkpoint_offers_only_a_fresh_attempt(app: &mut gpui::TestAppContext) {
+    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    finish_listing(&files, cx);
+    files.update_in(cx, |view, _, cx| {
+        view.enqueue_upload("/data".into(), &[dir.path().join("missing.txt")], cx);
+    });
+    poll_until(&files, cx, |view| !view.queue.has_work());
+    assert!(cx.debug_bounds("restart-transfer-0").is_some());
+    assert!(
+        cx.debug_bounds("retry-transfer-0").is_none(),
+        "failure before planning has no progress to resume"
+    );
+}
+
+fn poll_until(
+    files: &Entity<FileTransferView>,
+    cx: &mut gpui::VisualTestContext,
+    ready: impl Fn(&FileTransferView) -> bool,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !files.update_in(cx, |view, _, cx| {
+        view.poll_transfers(cx);
+        ready(view)
+    }) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn retry_failed_uploads_applies_one_conflict_choice_per_original_batch(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    finish_listing(&files, cx);
+    let source = dir.path().join("report.txt");
+    files.update_in(cx, |view, _, cx| {
+        view.enqueue_upload("/data".into(), &[source.clone(), source.clone()], cx);
+        view.enqueue_upload("/data".into(), std::slice::from_ref(&source), cx);
+    });
+    poll_until(&files, cx, |view| !view.queue.has_work());
+    assert_eq!(
+        files.read_with(cx, |view, _| view.queue.failed_jobs().count()),
+        3
+    );
+    std::fs::write(source, b"new report").unwrap();
+    let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+        let button = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+    };
+    click(cx, "retry-failed-transfers");
+    poll_until(&files, cx, |view| view.pending_conflict().is_some());
+    click(cx, "sftp-conflict-apply");
+    click(cx, "sftp-conflict-skip");
+    poll_until(&files, cx, |view| {
+        let rows = &view.queue.rows;
+        let repeated = rows[..2].iter().any(|row| {
+            matches!(&row.progress.state, SftpTransferState::Conflict(question) if question.is_pending())
+        });
+        repeated
+            || (rows[..2].iter().all(|row| finished(&row.progress.state))
+                && (view.pending_conflict().is_some() || !view.queue.has_work()))
+    });
+    files.read_with(cx, |view, _| {
+        for row in &view.queue.rows[..2] {
+            assert_eq!(
+                row.progress.state,
+                SftpTransferState::Completed(SftpTransferOutcome::Skipped)
+            );
+        }
+        assert_eq!(
+            view.pending_conflict().unwrap().0.id,
+            2,
+            "another batch needs its own decision"
+        );
     });
 }
 

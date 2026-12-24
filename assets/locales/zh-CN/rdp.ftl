@@ -465,7 +465,8 @@ rdp-display-waiting = 已请求调整分辨率 · 等待服务端
 rdp-display-adjusting = 正在匹配窗口
 rdp-display-matched = 已匹配窗口
 rdp-display-unanswered = 服务端未调整分辨率 · 本地缩放中
-rdp-display-limited = 超出服务端显示限制 · 本地缩放中
+rdp-display-limited = 超出服务端显示限制 · 请缩小窗口
+rdp-display-local-scaling = 显示控制尚不可用 · 本地缩放中
 rdp-display-scaled-short = 显示：本地缩放
 rdp-display-retry = 重新匹配窗口
 
@@ -486,6 +487,7 @@ rdp-clipboard-content = 剪贴板
 rdp-clipboard-text = 文本
 
 rdp-clipboard-image = 图片
+rdp-clipboard-paste-queue-full = 粘贴队列已满，请等待剪贴板确认。
 
 rdp-clipboard-waiting-for-file-read = 远程剪贴板已就绪，等待远端读取文件…
 rdp-clipboard-no-file-request = 远端尚未请求文件，可尝试在远程文件管理器中粘贴。

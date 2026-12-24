@@ -183,6 +183,8 @@ workspace-disconnect-reconnect = Disconnect / reconnect
 workspace-disconnect-reconnect-current-pane = Disconnect / reconnect current pane
 
 workspace-double-click-or-press-enter-to-open-connection = Double-click or press Enter to open connection
+workspace-double-click-or-press-enter-to-reconnect = Double-click or press Enter to reconnect
+workspace-double-click-or-press-enter-to-resume-login = Double-click or press Enter to continue signing in
 
 workspace-duplicate-connection-below = Duplicate connection below
 
@@ -232,7 +234,10 @@ workspace-exit-status = Exit status
 
 workspace-file-transfers-in-these-panes-will-be-cancelled-and-their = File transfers in these panes will be cancelled and their history discarded. Detached remote processes may continue running.
 
-workspace-filter-by-name-host-or-group = Filter by name, host or group…
+workspace-filter-by-name-host-or-group = Filter by name, host, group or route…
+workspace-via-route = via { $route }
+workspace-tunnel-users = Connections using this tunnel
+workspace-edit-tunnel-route = Enter to edit the route. Remove all references before deleting the tunnel.
 
 workspace-filter-connection-profiles = Filter connection profiles
 
@@ -351,6 +356,7 @@ workspace-new-tab = New tab
 workspace-next-pane = Next pane
 
 workspace-next-tab = Next tab
+workspace-tab-switch-hint = Release Ctrl to switch · Esc to cancel
 
 workspace-no-connection-profiles-yet-click-to-add-one = No connection profiles yet. Click + to add one.
 
@@ -598,6 +604,8 @@ workspace-all-connections = All connections
 workspace-speed-search = Quick locate: ↑/↓ selects a match, Enter opens it, Esc closes search.
 
 workspace-retry-countdown = Retry { $attempt }/5 in { $seconds }s
+workspace-retry-queued = Queued for reconnect
+workspace-retry-credentials = Loading saved credentials
 
 workspace-retry-connecting = Reconnecting · Attempt { $attempt }/5
 
@@ -607,6 +615,8 @@ workspace-retry-now = Retry now
 
 workspace-retry-stop = Stop retrying
 workspace-gateway-outage = SSH gateway “{ $name }” unavailable
+workspace-vpn-outage = Could not connect to VPN gateway “{ $name }”
+workspace-vpn-review = Review VPN gateway
 workspace-gateway-impact = { $count } sessions affected · { $services }
 workspace-gateway-retry = Retry affected sessions
 workspace-gateway-pause = Pause retries

@@ -51,7 +51,6 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         framed.set_stage(ConnectionStage::Session);
         let (framed, outgoing) = framed.split();
         let writer = Writer::new(outgoing, duration);
-        let deliveries = Deliveries::new();
         let frame_clock = FrameClock::new(frame_interval, Instant::now());
         let mut performance = RdpPerformance {
             network_rtt: session.network_rtt(),
@@ -181,6 +180,9 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             sidebands,
             duration,
             input_worker,
+            deliveries: Deliveries::new(),
+            viewport: None,
+            viewport_revision: 0,
             input_order,
             last_rejection,
             touch_channel: None,
@@ -219,7 +221,6 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
                 download_deadline,
                 progress,
                 progress_deadline,
-                deliveries,
             },
             media: Media {
                 capture,
